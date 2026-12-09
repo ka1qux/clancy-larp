@@ -340,8 +340,18 @@ pub(crate) enum Sharing {
 }
 
 pub(crate) fn sharing() -> Sharing {
-    static WAY: std::sync::LazyLock<Sharing> =
-        std::sync::LazyLock::new(|| sharing_asked(std::env::var("CLANCY_ALIAS_SHARE").ok().as_deref()));
+    static WAY: std::sync::LazyLock<Sharing> = std::sync::LazyLock::new(|| {
+        let asked = sharing_asked(std::env::var("CLANCY_ALIAS_SHARE").ok().as_deref());
+        // Intel: unset is apart, never shared. Arc B580 showed multicolour noise in blocks on
+        // glass (and the auto exposure washed the frame white from it) with the members sharing
+        // memory, none apart (the render targets' compression state on memory another member
+        // left); Auto shares where apart does not fit. `CLANCY_ALIAS_SHARE=1` shares.
+        if asked == Sharing::Auto && clancy_shader::emit::host_is_intel_now() {
+            tracing::info!("alias pool: members get memory of their own on Intel (CLANCY_ALIAS_SHARE=1 shares it)");
+            return Sharing::Apart;
+        }
+        asked
+    });
     *WAY
 }
 

@@ -4249,6 +4249,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        #[cfg(feature = "diagnostics")]
+        let strip_op = crate::capture::last_op();
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
@@ -4274,6 +4276,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
+        #[cfg(feature = "diagnostics")]
+        self.strips_after(list, true, strip_op);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -4329,6 +4333,45 @@ impl State {
             }
         }
         out
+    }
+
+    /// In a frame whose targets are dumped, after the draw or dispatch of
+    /// line `op` of the frame's operations: the strips around a quarter of
+    /// the width of what it wrote (`capture::probe_strip`): the first
+    /// render target of a draw, each texture a dispatch's tables name for
+    /// unordered access; with `CLANCY_CAPTURE_AFTER` naming its program, those
+    /// textures whole as well (`capture::snapshot`).
+    #[cfg(feature = "diagnostics")]
+    fn strips_after(&self, list: &HostList, compute: bool, op: u64) {
+        if !crate::capture::dumping() {
+            return;
+        }
+        if !compute {
+            // The first target alone: thousands of draws a frame.
+            if let Some(&target) = self.targets.first()
+                && let Some(texture) = crate::resource::host_made(target as This)
+            {
+                crate::capture::probe_strip(&list.list, texture, target, 'd', op);
+            }
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let whole = crate::capture::snapshot_wanted(&p.name);
+        let mut seen: Vec<usize> = Vec::new();
+        for named in self.record_views(p, true) {
+            if let View::Unordered(resource, _, _) = named.view
+                && resource != 0
+                && !seen.contains(&resource)
+            {
+                seen.push(resource);
+                if let Some(texture) = crate::resource::host_made(resource as This) {
+                    crate::capture::probe_strip(&list.list, texture, resource, 'u', op);
+                    if whole {
+                        crate::capture::snapshot(&list.list, texture, resource, op);
+                    }
+                }
+            }
+        }
     }
 
     /// Before a draw in a frame whose targets are dumped: the grid of
@@ -5086,6 +5129,8 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
+                    let strip_op = crate::capture::last_op();
+                    #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
@@ -5093,6 +5138,8 @@ impl State {
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
                     self.cells_after(list, cells);
+                    #[cfg(feature = "diagnostics")]
+                    self.strips_after(list, false, strip_op);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6457,6 +6504,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
+            let strip_op = crate::capture::last_op();
+            #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             let hud = self.hud_viewport();
@@ -6478,6 +6527,8 @@ impl State {
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
             self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.strips_after(list, false, strip_op);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6757,6 +6808,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
+            let strip_op = crate::capture::last_op();
+            #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
@@ -6778,6 +6831,8 @@ impl State {
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
             self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.strips_after(list, false, strip_op);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6980,6 +7035,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let cells = if kind == DISPATCH { None } else { self.cells_before(list) };
         #[cfg(feature = "diagnostics")]
+        let strip_op = crate::capture::last_op();
+        #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
@@ -7009,6 +7066,8 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.cells_after(list, cells);
+        #[cfg(feature = "diagnostics")]
+        self.strips_after(list, kind == DISPATCH, strip_op);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {

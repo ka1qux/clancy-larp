@@ -654,7 +654,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
     {
         h.hit = true;
         h.t = q.CommittedRayT();
-        float2 b = q.CommittedTriangleBarycentrics();
+        float2 b = (float2)0; if (q.CommittedStatus() != 0u) { b = q.CommittedTriangleBarycentrics(); }
         h.i = b.x;
         h.j = b.y;
         h.contribution = q.CommittedInstanceContributionToHitGroupIndex();

@@ -1093,13 +1093,13 @@ void comp_main()
                                     {
                                         uint _1171 = _1116.CommittedStatus();
                                         float _1173 = _1116.CommittedRayT();
-                                        bool _1174 = _1116.CommittedTriangleFrontFace();
-                                        float2 _1175 = _1116.CommittedTriangleBarycentrics();
-                                        float2 _1177 = _1116.CommittedTriangleBarycentrics();
-                                        uint _1179 = _1116.CommittedInstanceContributionToHitGroupIndex();
-                                        uint _1180 = _1116.CommittedInstanceIndex();
-                                        uint _1181 = _1116.CommittedGeometryIndex();
-                                        uint _1183 = _1116.CommittedPrimitiveIndex();
+                                        bool _1174 = (bool)0; if (_1171 != 0u) { _1174 = _1116.CommittedTriangleFrontFace(); }
+                                        float2 _1175 = (float2)0; if (_1171 != 0u) { _1175 = _1116.CommittedTriangleBarycentrics(); }
+                                        float2 _1177 = (float2)0; if (_1171 != 0u) { _1177 = _1116.CommittedTriangleBarycentrics(); }
+                                        uint _1179 = (uint)0; if (_1171 != 0u) { _1179 = _1116.CommittedInstanceContributionToHitGroupIndex(); }
+                                        uint _1180 = (uint)0; if (_1171 != 0u) { _1180 = _1116.CommittedInstanceIndex(); }
+                                        uint _1181 = (uint)0; if (_1171 != 0u) { _1181 = _1116.CommittedGeometryIndex(); }
+                                        uint _1183 = (uint)0; if (_1171 != 0u) { _1183 = _1116.CommittedPrimitiveIndex(); }
                                         _1184 = _1171 == 1u;
                                         _1185 = _1173;
                                         _1186 = _1174;

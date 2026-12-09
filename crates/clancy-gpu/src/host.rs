@@ -2780,6 +2780,21 @@ fn create() -> windows::core::Result<Host> {
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
         }
+        // Intel (VendorId 0x8086): the Intel-only workarounds (`quad_live` asks no lane
+        // `IsHelperLane`, which Arc's shader compiler crashes on in mesh pipelines; a ray query's
+        // committed-hit getters read only on a hit, without which Arc hangs; the alias pool's
+        // members with memory of their own, `crate::cardmem::sharing`).
+        let is_intel = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x8086);
+        clancy_shader::emit::set_host_intel(is_intel);
+        if is_intel {
+            tracing::info!(
+                committed_guard = std::env::var("CLANCY_INTEL_COMMITTED_GUARD").map_or(true, |v| v.trim() != "0"),
+                "host device: Intel GPU detected (Intel workarounds active: a pixel program's live-quad test asks no lane IsHelperLane, which Arc's shader compiler crashes on in mesh pipelines; a ray query's committed-hit getters are read only on a hit)"
+            );
+        }
         if let Some(programs) = clancy_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs,
@@ -3210,6 +3225,22 @@ pub(crate) const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads.
 type Note = (String, Option<(u64, u64)>);
+
+/// With device-removed data on: the marker texts and pipelines of the lists closed lately, by
+/// the host list's address, the newest last. A removal found where no submission is at hand
+/// (a list that did not reset on another thread: `removal_data` of no lists) names the
+/// commands of the lists the card stopped in from these.
+static CLOSED_NOTES: Mutex<std::collections::VecDeque<(usize, Vec<Note>, std::collections::BTreeSet<String>)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// The most lists [`CLOSED_NOTES`] keeps.
+const CLOSED_KEPT: usize = 512;
+
+/// The notes and pipelines [`CLOSED_NOTES`] has for the host list at `list`.
+fn closed_notes(list: usize) -> Option<(Vec<Note>, std::collections::BTreeSet<String>)> {
+    let kept = CLOSED_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    kept.iter().rev().find(|(at, ..)| *at == list).map(|(_, notes, pipelines)| (notes.clone(), pipelines.clone()))
+}
 
 /// What a title list submitted holds beside its host list
 /// (`crate::list`'s `taking`).
@@ -11390,9 +11421,17 @@ impl Host {
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    // The list's notes and pipelines: from the submission at hand, else as the
+                    // list was when it closed (`CLOSED_NOTES`).
+                    let found = match run {
+                        Some(r) => Some((
+                            r.notes.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                            r.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                        )),
+                        None => list.and_then(|l| closed_notes(l as usize)),
+                    };
                     // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
+                    let markers: Vec<(u32, String)> = found.as_ref().map_or_else(Vec::new, |(notes, _)| {
                         history
                             .iter()
                             .enumerate()
@@ -11406,8 +11445,14 @@ impl Host {
                     });
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
-                    } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((notes, pipelines)) = &found {
+                            let markers_in = history.iter().filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
+                            text.push_str(&format!(
+                                "; that list: {} notes, {markers_in} marker commands, its pipelines {pipelines:?}",
+                                notes.len()
+                            ));
+                        }
+                    } else if let (Some(_), Some((_, pipelines))) = (run, &found) {
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -11653,6 +11698,17 @@ impl HostList {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
+        }
+        if dred_on() {
+            let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let at = self.list.as_raw() as usize;
+            let mut kept = CLOSED_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+            kept.retain(|(other, ..)| *other != at);
+            if kept.len() >= CLOSED_KEPT {
+                kept.pop_front();
+            }
+            kept.push_back((at, notes, pipelines));
         }
         self.closed_side(LEASE_LIST);
     }

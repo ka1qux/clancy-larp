@@ -49,6 +49,11 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // AMD: a scalar descriptor joined after a per-lane skip made non-uniform, not widened
     // (`lower::Lower::split_join`).
     ("amd_split_joins", 1),
+    // Intel: a pixel program's live-quad test asks no lane `IsHelperLane` (`Lower::quad_live`).
+    ("intel_quad_live_no_helper", 1),
+    // Intel: a ray query's committed-hit getters are read only where it committed a hit
+    // (`rayquery` `ray_committed`).
+    ("intel_committed_on_hit", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -64,6 +69,8 @@ fn takes(name: &str) -> bool {
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "amd_split_joins" => lower::host_is_amd(),
+        "intel_quad_live_no_helper" => lower::host_is_intel() && lower::quad_live_on(),
+        "intel_committed_on_hit" => lower::intel_committed_guard(),
         _ => true,
     }
 }
