@@ -472,6 +472,13 @@ fn dumped(window: u64) -> bool {
     })
 }
 
+/// Whether what is recorded now is dumped ([`dumped`], for the frame the
+/// next present shows).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn dumping() -> bool {
+    dumped(crate::queue::presented() + 1)
+}
+
 #[cfg(feature = "diagnostics")]
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
@@ -502,6 +509,10 @@ pub(crate) fn dump_targets(frame: u64) {
     }
     #[cfg(feature = "diagnostics")]
     dump_cells(frame);
+    #[cfg(feature = "diagnostics")]
+    dump_strips(frame);
+    #[cfg(feature = "diagnostics")]
+    dump_snapshots(frame);
     #[cfg(feature = "diagnostics")]
     dump_bytes(frame);
 }
@@ -1180,6 +1191,331 @@ fn dump_cells(frame: u64) {
     }
 }
 
+/// Rows of a target [`probe_strip`] reads: row `i` is at (2i + 1) height / 12.
+#[cfg(feature = "diagnostics")]
+const STRIP_ROWS: u32 = 6;
+/// Pixels across of each row [`probe_strip`] reads, half on either side of
+/// a quarter of the width (the Arc's quarter seam: the step between pixels
+/// STRIP_W / 2 - 1 and STRIP_W / 2).
+#[cfg(feature = "diagnostics")]
+const STRIP_W: u32 = 8;
+/// Strips the readback buffer of [`probe_strip`] holds.
+#[cfg(feature = "diagnostics")]
+const STRIPS: u64 = 1 << 15;
+
+/// The strips read in the dumped frames ([`probe_strip`]).
+#[cfg(feature = "diagnostics")]
+struct Strips {
+    buffer: ID3D12Resource,
+    /// Strips handed out.
+    next: u64,
+    /// Per strip: frame, line in the frame's operations, what wrote
+    /// (`d` draw target, `u` unordered view of a dispatch), the title
+    /// resource, width, height, footprint format, bytes a pixel, strip.
+    read: Vec<(u64, u64, char, usize, u32, u32, i32, u32, u64)>,
+    /// Strips not read for want of room.
+    full: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+static STRIP_READS: std::sync::Mutex<Option<Strips>> = std::sync::Mutex::new(None);
+
+/// In a frame whose targets are dumped, after a draw or dispatch (line `op`
+/// of the frame's operations) that wrote `texture` (title resource
+/// `resource`; `kind` `d` a bound render target, in its layout; `u` a view
+/// of unordered access, in that layout): records copies of
+/// [`STRIP_ROWS`] rows of [`STRIP_W`] pixels around a quarter of its width
+/// of level 0 into a readback buffer, written to `frame-<n>-strips.txt` at
+/// the present ([`dump_strips`]). The first line whose strips step at the
+/// quarter names the pass that made the quarter seam on the Arc.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn probe_strip(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, resource: usize, kind: char, op: u64) {
+    if !dumped(crate::queue::presented() + 1) {
+        return;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if d.SampleDesc.Count != 1
+        || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+        || d.Width < 32
+        || d.Height < 16
+    {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let mut one = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let (mut rows, mut row_bytes) = (0u32, 0u64);
+    // SAFETY: a plain query into our locals.
+    unsafe {
+        host.device.GetCopyableFootprints(&d, 0, 1, 0, Some(&mut one), Some(&mut rows), Some(&mut row_bytes), None);
+    }
+    // Plain formats alone: one row a pixel row, whole bytes a pixel.
+    if rows != d.Height || row_bytes == 0 || row_bytes % d.Width != 0 {
+        return;
+    }
+    let bpp = (row_bytes / d.Width) as u32;
+    if bpp == 0 || bpp * STRIP_W > 256 {
+        return;
+    }
+    let (buffer, slot) = {
+        let mut strips = STRIP_READS.lock().unwrap_or_else(|e| e.into_inner());
+        if strips.is_none() {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: SLOT * u64::from(STRIP_ROWS) * STRIPS,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            let made = unsafe {
+                host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+            };
+            let Some(buffer) = made.ok().and(buffer) else { return };
+            crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+            *strips = Some(Strips { buffer, next: 0, read: Vec::new(), full: 0 });
+        }
+        let Some(strips) = strips.as_mut() else { return };
+        if strips.next >= STRIPS {
+            strips.full += 1;
+            return;
+        }
+        strips.next += 1;
+        let window = crate::queue::presented() + 1;
+        let frame = recorded(window).unwrap_or(window);
+        let slot = strips.next - 1;
+        strips.read.push((frame, op, kind, resource, d.Width as u32, d.Height, one.Footprint.Format.0, bpp, slot));
+        (strips.buffer.clone(), slot)
+    };
+    const RENDER_TARGET: u32 = 0x4;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let Some([read, back]) =
+        crate::barriers::read_first(texture, if kind == 'd' { RENDER_TARGET } else { UNORDERED_ACCESS }, false)
+    else {
+        return;
+    };
+    let (w, h) = (d.Width as u32, d.Height);
+    let left = (w / 4).saturating_sub(STRIP_W / 2).min(w - STRIP_W);
+    // SAFETY: an open list; locations naming live resources.
+    unsafe {
+        crate::barriers::record_textures(list, &[read]);
+        for i in 0..STRIP_ROWS {
+            let y = ((2 * i + 1) * h / (2 * STRIP_ROWS)).min(h - 1);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: SLOT * (slot * u64::from(STRIP_ROWS) + u64::from(i)),
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: one.Footprint.Format,
+                            Width: STRIP_W,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let pixels = D3D12_BOX { left, top: y, front: 0, right: left + STRIP_W, bottom: y + 1, back: 1 };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixels));
+        }
+        crate::barriers::record_textures(list, &[back]);
+    }
+}
+
+/// `CLANCY_CAPTURE_AFTER`: program hashes (comma separated) after whose
+/// dispatches, in a dumped frame, each texture their tables name for
+/// unordered access is copied whole ([`snapshot`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn snapshot_wanted(name: &str) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("CLANCY_CAPTURE_AFTER")
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    });
+    !list.is_empty() && list.iter().any(|h| name.contains(h.as_str()))
+}
+
+/// Snapshots read in the dumped frames: frame, line in the operations, the
+/// title resource, the readback buffer, its footprint, the bytes of a row.
+#[cfg(feature = "diagnostics")]
+static SNAPSHOTS: std::sync::Mutex<Vec<(u64, u64, usize, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// After a dispatch (line `op`) of a program [`snapshot_wanted`] names,
+/// in a dumped frame: records a copy of level 0 of `texture` (title
+/// resource `resource`, in the unordered access layout) into a readback
+/// buffer of its own, written at the present as
+/// `frame-<n>-after-<op>-<resource>-<w>x<h>-f<format>-b<bytes a texel>.raw`
+/// (rows packed, no padding). At most 96 a frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn snapshot(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, resource: usize, op: u64) {
+    if !dumping() {
+        return;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if d.SampleDesc.Count != 1
+        || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+    {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let mut one = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
+    // SAFETY: a plain query into our locals.
+    unsafe {
+        host.device.GetCopyableFootprints(&d, 0, 1, 0, Some(&mut one), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
+    }
+    if rows != d.Height || total == 0 {
+        return;
+    }
+    {
+        let snaps = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if snaps.len() >= 96 {
+            return;
+        }
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: total,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation.
+    let made = unsafe {
+        host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+    };
+    let Some(buffer) = made.ok().and(buffer) else { return };
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let Some([read, back]) = crate::barriers::read_first(texture, UNORDERED_ACCESS, false) else { return };
+    // SAFETY: an open list; locations naming live resources.
+    unsafe {
+        crate::barriers::record_textures(list, &[read]);
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: one },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        crate::barriers::record_textures(list, &[back]);
+    }
+    let window = crate::queue::presented() + 1;
+    let frame = recorded(window).unwrap_or(window);
+    SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).push((frame, op, resource, buffer, one, row_bytes));
+}
+
+/// At the present of frame `frame`: writes the [`snapshot`]s of the frame.
+#[cfg(feature = "diagnostics")]
+fn dump_snapshots(frame: u64) {
+    let Some(folder) = folder() else { return };
+    let mine: Vec<_> = {
+        let mut snaps = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (mine, later): (Vec<_>, Vec<_>) = snaps.drain(..).partition(|s| s.0 <= frame);
+        *snaps = later;
+        mine
+    };
+    for (_, op, resource, buffer, one, row_bytes) in mine {
+        let f = one.Footprint;
+        let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+        let bpp = row_bytes as usize / w.max(1);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy finished; the mapping spans the footprint's rows.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                continue;
+            }
+            let all = std::slice::from_raw_parts(data.cast::<u8>(), pitch * (h - 1) + row_bytes as usize);
+            let mut out = Vec::with_capacity(row_bytes as usize * h);
+            for y in 0..h {
+                out.extend_from_slice(&all[y * pitch..y * pitch + row_bytes as usize]);
+            }
+            buffer.Unmap(0, None);
+            let name = format!("frame-{frame}-after-{op}-{resource:#x}-{w}x{h}-f{}-b{bpp}.raw", f.Format.0);
+            let _ = std::fs::write(folder.join(name), out);
+        }
+    }
+}
+
+/// At the present of frame `frame`: writes `frame-<n>-strips.txt`, one
+/// line per strip [`probe_strip`] read: the line in `frame-<n>-ops.txt`,
+/// `d`/`u`, the title resource, its size and footprint format, bytes a
+/// pixel, the left pixel of the strips, then each row's bytes in hex.
+#[cfg(feature = "diagnostics")]
+fn dump_strips(frame: u64) {
+    use std::io::Write;
+    let mut guard = STRIP_READS.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(strips), Some(folder)) = (guard.as_mut(), folder()) else { return };
+    let (mine, later): (Vec<_>, Vec<_>) = strips.read.drain(..).partition(|r| r.0 <= frame);
+    strips.read = later;
+    let full = std::mem::take(&mut strips.full);
+    let used = strips.next;
+    if strips.read.is_empty() {
+        strips.next = 0;
+    }
+    if mine.is_empty() {
+        return;
+    }
+    let Ok(file) = std::fs::File::create(folder.join(format!("frame-{frame}-strips.txt"))) else { return };
+    let mut file = std::io::BufWriter::new(file);
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copies finished; the mapping spans the strips handed out.
+    unsafe {
+        if strips.buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), (SLOT * u64::from(STRIP_ROWS) * used) as usize);
+        let _ = writeln!(
+            file,
+            "strips of {STRIP_ROWS} rows x {STRIP_W} pixels around a quarter of the width, rows at (2i+1)/{} height; {} read, {full} not for want of room",
+            2 * STRIP_ROWS,
+            mine.len()
+        );
+        let _ = writeln!(file, "op kind resource width height format bytes_per_pixel left rows...");
+        for &(_, op, kind, resource, w, h, format, bpp, slot) in &mine {
+            let left = (w / 4).saturating_sub(STRIP_W / 2).min(w - STRIP_W);
+            let mut line = format!("{op} {kind} {resource:#x} {w} {h} {format} {bpp} {left}");
+            for i in 0..u64::from(STRIP_ROWS) {
+                let o = (SLOT * (slot * u64::from(STRIP_ROWS) + i)) as usize;
+                line.push(' ');
+                for b in &bytes[o..o + (bpp * STRIP_W) as usize] {
+                    line.push_str(&format!("{b:02x}"));
+                }
+            }
+            let _ = writeln!(file, "{line}");
+        }
+        strips.buffer.Unmap(0, None);
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 fn dump_one(
     host: &crate::host::Host,
@@ -1278,6 +1614,16 @@ fn stencil_values(
             return;
         }
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * (h - 1) + w);
+        // The plane itself, one byte a texel, as a binary PGM beside the
+        // frame's other dumps (`frame-<n>-<resource>-stencil.pgm`).
+        if let Some(folder) = folder() {
+            let mut pgm = format!("P5\n{w} {h}\n255\n").into_bytes();
+            pgm.reserve(w * h);
+            for y in 0..h {
+                pgm.extend_from_slice(&rows[y * pitch..y * pitch + w]);
+            }
+            let _ = std::fs::write(folder.join(format!("frame-{frame}-{resource:?}-stencil.pgm")), pgm);
+        }
         let mut values = [0u32; 256];
         let mut bits = [0u32; 8];
         // Left, top, right, bottom of the texels with bit 3.

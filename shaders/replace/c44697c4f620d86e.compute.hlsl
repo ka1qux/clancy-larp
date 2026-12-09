@@ -599,7 +599,7 @@ void comp_main()
                                     }
                                     if (_q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                     {
-                                        float2 _bary1 = _q1.CommittedTriangleBarycentrics();
+                                        float2 _bary1 = (float2)0; if (_q1.CommittedStatus() != 0u) { _bary1 = _q1.CommittedTriangleBarycentrics(); }
                                         _1150 = asuint(_q1.CommittedRayT());
                                         _1152 = _q1.CommittedTriangleFrontFace() ? 254u : 255u;
                                         _1154 = asuint(_bary1.x);

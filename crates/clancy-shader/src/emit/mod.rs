@@ -128,9 +128,14 @@ pub fn host_is_amd_now() -> bool {
     lower::host_is_amd()
 }
 
+/// Whether the host GPU is Intel, as the device was told when it was made.
+pub fn host_is_intel_now() -> bool {
+    lower::host_is_intel()
+}
+
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane, heap_first_lane_enabled, heap_nonuniform_programs,
-    host_float_bits, host_nvidia, host_uses_wave32, quad_live_on, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2,
+    host_float_bits, host_nvidia, host_uses_wave32, quad_live_on, set_host_amd, set_host_intel, set_host_max_wave, set_host_nvidia, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

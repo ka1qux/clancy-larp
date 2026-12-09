@@ -2412,6 +2412,31 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`), enabling
+/// Intel-only workarounds (see [`Lower::quad_live`]) without affecting other hosts.
+pub fn set_host_intel(on: bool) {
+    HOST_IS_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_intel`] said the host GPU is Intel.
+pub(super) fn host_is_intel() -> bool {
+    HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// An Intel workaround's switch: on unless the variable `name` is `0` (for telling a
+/// workaround's effect on the picture apart).
+fn intel_switch(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}
+
+/// Intel: a ray query's committed-hit getters are read only on a hit (`rayquery`;
+/// `CLANCY_INTEL_COMMITTED_GUARD=0` turns it off).
+pub(super) fn intel_committed_guard() -> bool {
+    host_is_intel() && intel_switch("CLANCY_INTEL_COMMITTED_GUARD")
+}
+
 /// `CLANCY_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, off. On (it
 /// was the default for AMD hosts upstream: a WGP's two CUs have separate
 /// vector caches) it fixes NPC mouths tearing on RDNA, but AMD's shader
@@ -7447,7 +7472,19 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let own = self.boolean(live, c)?;
         self.s.flags |= flags::WAVE_OPS;
-        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        // On an Intel host no lane is asked whether it is a helper here: Intel's shader
+        // compiler (IGC, Arc B580 / Xe2, driver 32.0.101.9175) crashes making a mesh pipeline
+        // whose pixel program reads `IsHelperLane` at this point (a null read in
+        // igc-default64.dll, the device then removed: GTA VI's alpha-prepass programs such as
+        // e81f634f4832432c, with any mesh shader; the same program with the call taken as false
+        // is made every time). Without it a helper lane whose own value is live keeps its quad
+        // going past the kill, as a quad with a live lane does: its killed lanes go on to the
+        // export, which discards them, as where a quad's lanes are apart at the kill (below).
+        let helper = if host_is_intel() {
+            self.s.m.bool(false)
+        } else {
+            self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[])
+        };
         let not_helper = self.s.m.bin(c, Bin::Xor, helper, t);
         let own = self.s.m.bin(c, Bin::And, own, not_helper);
         let own = self.s.m.cast(c, Cast::ZExt, own, self.s.t.i32);
