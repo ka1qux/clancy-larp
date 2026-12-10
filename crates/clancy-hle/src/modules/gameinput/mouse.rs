@@ -2544,17 +2544,17 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
 /// message goes to the map (`crate::mapmouse`) instead of the play handling.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MapRoute {
-    let_go: bool,
-    to_map: bool,
+pub(crate) struct MapRoute {
+    pub(crate) let_go: bool,
+    pub(crate) to_map: bool,
 }
 
 /// [`MapRoute`] of `message` while the map is open. With
 /// `CLANCY_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
 /// map gets the wheel alone: moves, raw input and the buttons stay on the
-/// captured path, as in play.
+/// captured path, as in play. Also `super::mnk`'s (`crate::modules::lifecycle`).
 #[cfg(windows)]
-fn map_route(wheel_only: bool, message: u32) -> MapRoute {
+pub(crate) fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     if wheel_only {
         return MapRoute {

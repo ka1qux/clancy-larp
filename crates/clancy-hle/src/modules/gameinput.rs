@@ -250,6 +250,41 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
+
+    /// This pad with the world map's clicks (`crate::mapmouse::pad`) pressed on it too:
+    /// A, B, X and the shoulders as buttons, the triggers all the way down.
+    fn with_map(mut self, map: crate::mapmouse::MapPad) -> Self {
+        for (pressed, bit) in [
+            (map.a, A),
+            (map.b, B),
+            (map.x, X),
+            (map.left_shoulder, LEFT_SHOULDER),
+            (map.right_shoulder, RIGHT_SHOULDER),
+        ] {
+            if pressed {
+                self.buttons |= bit;
+            }
+        }
+        if map.left_trigger {
+            self.left_trigger = 1.0;
+        }
+        if map.right_trigger {
+            self.right_trigger = 1.0;
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_maps_clicks_press_on_the_pad_without_letting_go_of_what_it_holds() {
+    use crate::mapmouse::MapPad;
+    let held = PadState { buttons: Y, left_trigger: 0.3, left_x: 0.5, ..Default::default() };
+    assert_eq!(held.with_map(MapPad::default()), held);
+    let map = MapPad { a: true, b: true, x: true, left_shoulder: true, right_shoulder: true, left_trigger: false, right_trigger: true };
+    let got = held.with_map(map);
+    assert_eq!(got.buttons, Y | A | B | X | LEFT_SHOULDER | RIGHT_SHOULDER);
+    assert_eq!((got.left_trigger, got.right_trigger, got.left_x), (0.3, 1.0, 0.5));
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed

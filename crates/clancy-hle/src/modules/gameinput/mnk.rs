@@ -27,9 +27,13 @@
 //! - the weapon wheel: while it is open the mouse pushes the right stick
 //!   toward where it moves (`CLANCY_WHEEL_SENS`, default 0.008).
 //!
-//! Left out from Darner: the world map's mouse cursor and drag, mouse hover
-//! and clicks in the title's menus, mouse wheel bindings, the vehicle camera
-//! auto-center bypass and the F1 settings rows. The keyboard keeps pressing
+//! - the world map (`crate::mapmouse`): the window's mouse messages go to it
+//!   while it is open, the mouse is let go for its cursor (kept captured with
+//!   `CLANCY_MAP_MOUSE=wheel`), and its clicks press A, B, X, LB, RB and the
+//!   triggers on this pad; a click on the map does not take the mouse back.
+//!
+//! Left out from Darner: mouse hover and clicks in the title's menus, mouse
+//! wheel bindings, the vehicle camera auto-center bypass and the F1 settings rows. The keyboard keeps pressing
 //! the pad when a host pad is in use as well.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
@@ -820,8 +824,10 @@ fn focused() -> bool {
 }
 
 /// The window's mouse button messages (the title's thread). Returns true
-/// for a click the title is not to see: the one that takes the mouse back.
-pub(crate) fn on_button(message: u32) -> bool {
+/// for a click the title is not to see: the one that takes the mouse back,
+/// which only a click with `may_take_back` is (not one on the world map,
+/// where the map's cursor has it).
+pub(crate) fn on_button(message: u32, may_take_back: bool) -> bool {
     let (bit, down) = match message {
         wm::WM_LBUTTONDOWN => (1 << 1, true),
         wm::WM_LBUTTONUP => (1 << 1, false),
@@ -838,7 +844,7 @@ pub(crate) fn on_button(message: u32) -> bool {
         SWALLOWED.fetch_and(!bit, Ordering::Relaxed);
     }
     // A left click in the window while the player let the mouse go takes it back.
-    if message == wm::WM_LBUTTONDOWN && !mouse_captured() && !USER_WANTS.load(Ordering::Relaxed) {
+    if may_take_back && message == wm::WM_LBUTTONDOWN && !mouse_captured() && !USER_WANTS.load(Ordering::Relaxed) {
         USER_WANTS.store(true, Ordering::Relaxed);
         return true;
     }
@@ -913,11 +919,20 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
-    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
+    // The world map lets the mouse go for its cursor, unless it takes only the wheel
+    // (`CLANCY_MAP_MOUSE=wheel`), where the mouse stays captured as in play.
+    let on_map = crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only();
+    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open() || on_map;
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
     let seat = mousehook::vehicle_seat();
-    // The keys: the F10 menu's layout, unless Darner's bindings.ini is there.
-    let k = if darner_keys() { stand_in_pad(keys, seat) } else { super::mouse::mnk_pad(keys) };
+    // The keys: the F10 menu's layout, unless Darner's bindings.ini is there. The
+    // map's clicks (short presses of A, B, X, LB, RB and the triggers) are already in
+    // `mnk_pad`'s; Darner's table gets them here.
+    let k = if darner_keys() {
+        stand_in_pad(keys, seat).with_map(crate::mapmouse::pad())
+    } else {
+        super::mouse::mnk_pad(keys)
+    };
     let m = mouse_pad(seat);
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
     PadState {

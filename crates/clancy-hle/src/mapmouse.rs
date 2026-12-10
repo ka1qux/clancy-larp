@@ -7,8 +7,9 @@
 //! release v2026.12.04.01): the map hooks and the map's share of its UI mouse
 //! state.
 //!
-//! While the map is open the mouse is let go (`gameinput::mouse` releases
-//! its capture and takes it back when the map closes) and:
+//! While the map is open the mouse is let go (by the mouse and keyboard in
+//! use: `gameinput::mnk` with `CLANCY_MNK=1`, else `gameinput::mouse`; each
+//! takes it back when the map closes) and:
 //! - the map's own cursor follows the Windows cursor;
 //! - a left click (no drag) presses A: a waypoint where the cursor is, or
 //!   the blip under it;

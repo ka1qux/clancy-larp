@@ -5,8 +5,9 @@
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
 //! TrustNo1, git.gtahub.st/trustno1/Darner, release v2026.12.04.01): the look
 //! hook, the pause/menu checks, the radial wheel check and the vehicle seat.
-//! Left out: the world map cursor and drag, the menu hover, and the vehicle
-//! camera auto-center bypass (the title's own behaviour stays).
+//! Left out: the menu hover and the vehicle camera auto-center bypass (the
+//! title's own behaviour stays). The world map's cursor, drag and wheel are
+//! `crate::mapmouse`'s.
 //!
 //! Hooks `look_pull` (`0x140e4e3d0`), the one consumer that fills the
 //! `LookInputBlock` `(dHeading, dPitch)` radian deltas for both of the

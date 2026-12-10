@@ -266,6 +266,16 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     if !mnk::enabled() {
         return None;
     }
+    // The world map's mouse (`crate::mapmouse`): the map gets its cursor's moves, clicks and
+    // wheel (only the wheel with `CLANCY_MAP_MOUSE=wheel`); the title still sees them.
+    // Only the messages the map takes ask whether it is open: raw input comes too often.
+    let route = super::gameinput::mouse::map_route(crate::mapmouse::wheel_only(), message);
+    let to_map = route.to_map && crate::mapmouse::is_map_active();
+    if to_map {
+        crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+    }
+    // A click on the map with the mouse let go is the map's, not the one that takes it back.
+    let on_map = to_map && route.let_go;
     match message {
         wm::WM_INPUT if mnk::mouse_captured() => {
             mnk::on_raw_input(lparam);
@@ -284,11 +294,14 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_RBUTTONDOWN | wm::WM_RBUTTONUP | wm::WM_MBUTTONDOWN
         | wm::WM_MBUTTONUP => {
-            if mnk::on_button(message) {
+            if mnk::on_button(message, !on_map) {
                 return Some(0);
             }
         }
-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => mnk::on_focus_lost(),
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => {
+            mnk::on_focus_lost();
+            crate::mapmouse::on_focus_lost();
+        }
         wm::WM_MOVE | wm::WM_SIZE => mnk::refresh_cursor_clip(hwnd),
         wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
             mnk::VK_TOGGLE => {
