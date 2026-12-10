@@ -2726,6 +2726,24 @@ pub fn host_float_bits() -> u32 {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_CLAMP_HDR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `CLANCY_CLAMP_HDR=1`: replaces arithmetic `NaN` with `0.0` on float
+/// `image_store`s and pixel colour exports, and clamps pixel colour exports and
+/// `d16` float `image_store`s to `[-60000.0, 60000.0]` so they never overflow
+/// `R11G11B10_FLOAT`. Off by default so stock translations stay unchanged.
+pub fn clamp_hdr_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CLAMP_HDR.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CLANCY_CLAMP_HDR").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -5959,6 +5977,47 @@ impl<'a> Lower<'a> {
         let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
         self.s.m.cmp(c, pred::IUGT, abs, inf)
+    }
+
+    /// Whether an f32 value is an arithmetic `NaN` rather than an all-ones
+    /// integer sentinel (`0xFFFF_FFFF` `-1` or `0x7FFF_FFFF` `i32::MAX`).
+    fn is_arith_nan_f32(&mut self, f: V) -> V {
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
+        let not_sentinel = self.s.m.cmp(c, pred::NE, abs, mask);
+        self.s.m.bin(c, Bin::And, is_nan, not_sentinel)
+    }
+
+    /// `CLANCY_CLAMP_HDR=1`: replaces arithmetic `NaN` with `0.0` on float
+    /// `image_store`s and pixel colour exports (preserving `0xFFFF_FFFF` /
+    /// `0x7FFF_FFFF` integer sentinels and `+Inf` on uncompressed float
+    /// stores) and clamps pixel colour exports and `d16` float `image_store`s
+    /// to `[-60000.0, 60000.0]` (`R11G11B10_FLOAT` max is `65024` / `64512`).
+    fn sanitize_hdr_f32(&mut self, x: V, clamp_fp16: bool) -> V {
+        if !clamp_hdr_enabled() {
+            return x;
+        }
+        let c = self.cur;
+        let nan = if clamp_fp16 {
+            self.is_nan_f32(x)
+        } else {
+            self.is_arith_nan_f32(x)
+        };
+        let zero = self.s.m.f32(0);
+        let mut x = self.s.m.select(c, nan, zero, x);
+        if clamp_fp16 {
+            let lo = self.s.m.f32((-60000.0f32).to_bits());
+            let hi = self.s.m.f32(60000.0f32.to_bits());
+            let under = self.s.m.cmp(c, pred::OLT, x, lo);
+            x = self.s.m.select(c, under, lo, x);
+            let over = self.s.m.cmp(c, pred::OGT, x, hi);
+            x = self.s.m.select(c, over, hi, x);
+        }
+        x
     }
 
     /// The median of three. With a NaN among them the hardware gives the
@@ -14002,8 +14061,16 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    self.sanitize_hdr_f32(f, true)
+                } else if self.floats.contains_key(&v) {
+                    // Uncompressed float `image_store`s feed HDR/RT/post-FX UAVs:
+                    // scrub arithmetic `NaN`s while keeping `0xFFFF_FFFF` /
+                    // `0x7FFF_FFFF` sentinels and `+Inf`.
+                    let f = self.float_of(v)?;
+                    self.sanitize_hdr_f32(f, false)
                 } else {
                     self.float_of(v)?
                 });
@@ -15428,6 +15495,7 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let color_export = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -15446,12 +15514,14 @@ impl<'a> Lower<'a> {
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
-                    let f = match self.floats.get(&value) {
-                        Some(&f) => f,
-                        None => self.as_float(x),
+                    let mut f = match self.floats.get(&value) {
+                        Some(&f) if half.is_none() => f,
+                        _ => self.as_float(x),
                     };
+                    if color_export {
+                        f = self.sanitize_hdr_f32(f, true);
+                    }
                     (".f32", f)
                 }
                 _ => (".i32", x),
@@ -17185,6 +17255,134 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    fn dxil_float_constants(dxil: &[u8]) -> Vec<u32> {
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops| {
+            // CONSTANTS_BLOCK (11), CST_CODE_FLOAT (6): float bits stored directly.
+            if blk == Some(11) && code == 6 && !ops.is_empty() {
+                out.push(ops[0] as u32);
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn clamp_hdr_clamps_pixel_exports_only_when_on() {
+        let was = super::TEST_CLAMP_HDR.replace(Some(false));
+        let off = emit_interp_f16_ps(0, false, 0);
+        super::TEST_CLAMP_HDR.set(Some(true));
+        let on = emit_interp_f16_ps(0, false, 0);
+        super::TEST_CLAMP_HDR.set(was);
+        assert!(on.len() > off.len(), "off={}, on={}", off.len(), on.len());
+        assert!(dxil_int_constants(&on).contains(&0x7F80_0000), "missing NaN threshold constant");
+        let fkonst = dxil_float_constants(&on);
+        assert!(fkonst.contains(&60000.0f32.to_bits()), "missing +60000 clamp: {fkonst:x?}");
+        assert!(fkonst.contains(&(-60000.0f32).to_bits()), "missing -60000 clamp: {fkonst:x?}");
+    }
+
+    #[test]
+    fn clamp_hdr_sanitizes_image_store_when_on() {
+        // s0..s3: root constants -> v1..v4; s4: UAV buffer -> s[8:11]; s6: UAV 2D image -> s[16:23]
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        words.extend_from_slice(&image_load_2d(0, 1, 16, 0xF));
+        words.push(vop2(0x03, 0, 1, 256 + 0)); // v_add_f32 v0, v0, v1 -> marks v0..v3 float
+        // image_store v[0:3], v[1:2], s[16:23] dmask:0xf 2D
+        words.extend_from_slice(&[
+            0x3C << 26 | 8 << 18 | 0xF << 8 | 1 << 3,
+            (16 >> 2) << 16 | 0 << 8 | 1,
+            S_ENDPGM,
+        ]);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let lower_one = || {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+            .dxil
+        };
+        let was = super::TEST_CLAMP_HDR.replace(Some(false));
+        let off = lower_one();
+        super::TEST_CLAMP_HDR.set(Some(true));
+        let on = lower_one();
+        super::TEST_CLAMP_HDR.set(was);
+        assert!(on.len() > off.len(), "off={}, on={}", off.len(), on.len());
+        assert!(dxil_int_constants(&on).contains(&0x7F80_0000));
     }
 }
 

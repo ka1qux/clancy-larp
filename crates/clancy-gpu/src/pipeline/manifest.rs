@@ -491,6 +491,9 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             }
         }
     }
+    if clancy_shader::emit::clamp_hdr_enabled() {
+        hash.update(b"CLANCY_CLAMP_HDR=1\0");
+    }
     *hash.finalize().as_bytes()
 }
 
