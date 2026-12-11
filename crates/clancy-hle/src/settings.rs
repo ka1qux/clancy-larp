@@ -299,7 +299,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
-        Target::AntiLag2 => match text.trim() {
+        Target::AntiLag2 | Target::ReflexWarp => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -391,6 +391,7 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::ReflexWarp => clancy_gpu::latewarp::set(value == Some(1.0)),
         Target::AntiLag2 => clancy_gpu::antilag::set(value == Some(1.0)),
         Target::FrameGeneration => {
             clancy_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
@@ -463,6 +464,7 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => clancy_gpu::reflex::status(),
+        Target::ReflexWarp => clancy_gpu::latewarp::status(),
         Target::AntiLag2 => clancy_gpu::antilag::status(),
         Target::FrameGeneration => clancy_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => clancy_gpu::dlss::status(),
@@ -979,6 +981,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::ReflexWarp
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
@@ -1039,6 +1042,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::ReflexWarp
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
@@ -1384,6 +1388,16 @@ mod tests {
     #[test]
     fn antilag2_takes_its_two_values_by_text_or_number() {
         let s = SETTINGS.iter().find(|s| s.key == "antilag2").expect("the anti-lag option");
+        assert_eq!(parse(s, "off"), Some(Some(0)));
+        assert_eq!(parse(s, "on"), Some(Some(1)));
+        assert_eq!(parse(s, "0"), Some(Some(0)));
+        assert_eq!(parse(s, "1"), Some(Some(1)));
+        assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn reflex_warp_takes_its_two_values_by_text_or_number() {
+        let s = SETTINGS.iter().find(|s| s.key == "reflex_warp").expect("the reflex warp option");
         assert_eq!(parse(s, "off"), Some(Some(0)));
         assert_eq!(parse(s, "on"), Some(Some(1)));
         assert_eq!(parse(s, "0"), Some(Some(0)));

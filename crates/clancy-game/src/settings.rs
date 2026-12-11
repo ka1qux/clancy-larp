@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`clancy_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// NVIDIA Reflex 2 Frame Warp (`clancy_gpu::latewarp`): 0 off, 1 on.
+    ReflexWarp,
     /// AMD Radeon Anti-Lag 2 (`clancy_gpu::antilag`): 0 off, 1 on.
     AntiLag2,
     /// What answers the title's upscaler (`clancy_gpu::dlss`): 0 the
@@ -115,6 +117,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
+            Target::ReflexWarp => Some("off"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -136,6 +139,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::ReflexWarp
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
@@ -575,6 +579,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("CLANCY_REFLEX"),
+    },
+    Setting {
+        key: "reflex_warp",
+        page: Page::Picture,
+        label: "Reflex 2 Frame Warp",
+        about: "Reprojects the finished frame to your newest look angle right before scanout via local nvngx_latewarp.dll (in bin\\dlss or bin\\streamline), with sub-frame mouse and stick prediction. Runs while frame generation is off. NVIDIA cards.",
+        target: Target::ReflexWarp,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("CLANCY_REFLEX_WARP"),
     },
     Setting {
         key: "antilag2",

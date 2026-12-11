@@ -375,6 +375,8 @@
         "setting.reflection_quality.label": "Qualità dei riflessi",
         "setting.reflex.about": "Il driver avvia il tick di gioco di ogni frame il più tardi possibile, quando la scheda può accettare il frame, così ciò che fa il pad si vede prima. Boost mantiene inoltre la scheda al clock massimo. Schede NVIDIA.",
         "setting.reflex.label": "NVIDIA Reflex",
+        "setting.reflex_warp.about": "Riproietta il fotogramma completato sul tuo angolo di visuale più recente appena prima della visualizzazione tramite nvngx_latewarp.dll locale (in bin\\dlss o bin\\streamline), con predizione sub-frame di mouse e stick. Attivo quando la generazione di fotogrammi è disattivata. Schede NVIDIA.",
+        "setting.reflex_warp.label": "Reflex 2 Frame Warp",
         "setting.resolution.about": "Dimensione di uscita a cui il gioco renderizza: la sua finestra, i suoi back buffer e i target dimensionati dall'uscita (la dimensione di rendering ne fa parte).",
         "setting.resolution.label": "Risoluzione",
         "setting.rt_directional_shadows.about": "Ombre del sole con ray tracing.",

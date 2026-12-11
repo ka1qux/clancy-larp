@@ -378,6 +378,8 @@
         "setting.reflection_quality.label": "Reflexionsqualität",
         "setting.reflex.about": "Startet jeden Frame-Tick so spät wie möglich für geringere Eingabelatenz. Boost hält den höchsten Takt (NVIDIA).",
         "setting.reflex.label": "NVIDIA Reflex",
+        "setting.reflex_warp.about": "Reprojiziert das fertige Bild kurz vor der Ausgabe über die lokale nvngx_latewarp.dll (in bin\\dlss oder bin\\streamline) auf den neuesten Blickwinkel, mit Sub-Frame-Maus- und Stick-Vorhersage. Läuft bei ausgeschalteter Frame-Generierung. NVIDIA-Karten.",
+        "setting.reflex_warp.label": "Reflex 2 Frame Warp",
         "setting.resolution.about": "Ausgabegröße des Titels: Fenster, Backbuffer und davon skalierte Ziele.",
         "setting.resolution.label": "Auflösung",
         "setting.rt_directional_shadows.about": "Raytracing-Schatten der Sonne.",

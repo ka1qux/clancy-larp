@@ -51,6 +51,7 @@ pub use clancy_gpu::cardmem;
 pub use clancy_gpu::cardzones;
 pub use clancy_gpu::dlss;
 pub use clancy_gpu::dlssfg;
+pub use clancy_gpu::latewarp;
 pub use clancy_gpu::mfg;
 pub use clancy_gpu::ffx;
 pub use clancy_gpu::fsr;

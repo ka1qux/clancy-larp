@@ -378,6 +378,8 @@
         "setting.reflection_quality.label": "反射品质",
         "setting.reflex.about": "驱动尽量延迟每帧游戏逻辑以降低手柄延迟；增强模式还会锁定显卡高频。仅限 NVIDIA 显卡。",
         "setting.reflex.label": "NVIDIA Reflex",
+        "setting.reflex_warp.about": "在画面输出前通过本地 nvngx_latewarp.dll（位于 bin\\dlss 或 bin\\streamline）将已渲染帧重投影到最新视角，并结合亚帧鼠标与摇杆预测。帧生成关闭时运行。适用于 NVIDIA 显卡。",
+        "setting.reflex_warp.label": "Reflex 2 Frame Warp",
         "setting.resolution.about": "游戏渲染输出尺寸：包含窗口、后台缓冲区及按输出缩放的渲染目标。",
         "setting.resolution.label": "分辨率",
         "setting.rt_directional_shadows.about": "太阳光线追踪阴影。",

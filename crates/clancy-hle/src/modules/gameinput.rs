@@ -307,6 +307,20 @@ fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Latest physical host gamepad right thumbstick `(rx, ry)` (`f32::to_bits`),
+/// refreshed on every async host poll (~4–8 ms) so Reflex 2 Frame Warp
+/// sub-frame look prediction can gate controller extrapolation against live
+/// stick deflection (zeroing immediately on stick release or reversal).
+static LIVE_STICK_RX: AtomicU32 = AtomicU32::new(0);
+static LIVE_STICK_RY: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn live_right_stick() -> (f32, f32) {
+    (
+        f32::from_bits(LIVE_STICK_RX.load(Ordering::Relaxed)),
+        f32::from_bits(LIVE_STICK_RY.load(Ordering::Relaxed)),
+    )
+}
+
 struct PadActivity([AtomicU64; PADS]);
 
 impl PadActivity {
@@ -1061,6 +1075,17 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
+        // Snapshot the strongest physical pad right-stick deflection for
+        // Reflex 2 Frame Warp sub-frame look prediction (before keyboard merge).
+        let (mut stick_rx, mut stick_ry, mut stick_mag2) = (0.0f32, 0.0f32, 0.0f32);
+        for p in pads.iter().flatten() {
+            let m2 = p.right_x * p.right_x + p.right_y * p.right_y;
+            if m2 > stick_mag2 {
+                (stick_rx, stick_ry, stick_mag2) = (p.right_x, p.right_y, m2);
+            }
+        }
+        LIVE_STICK_RX.store(stick_rx.to_bits(), Ordering::Relaxed);
+        LIVE_STICK_RY.store(stick_ry.to_bits(), Ordering::Relaxed);
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
         }

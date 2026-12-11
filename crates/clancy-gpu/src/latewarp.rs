@@ -12,8 +12,8 @@
 //! races with the render thread (`v.index[1]`).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -40,12 +40,66 @@ pub const NGX_FEATURE_LATEWARP: i32 = 15;
 /// rather than dropped, preventing both border over-warp and snap-back.
 const DEFAULT_MAX_WARP_DEG: f32 = 6.0;
 
-/// Whether `CLANCY_REFLEX_WARP=1` was requested and NGX Latewarp initialized cleanly.
+/// User preference states for `WANTED`.
+const WANT_UNSET: u8 = 0;
+const WANT_OFF: u8 = 1;
+const WANT_ON: u8 = 2;
+
+/// Capability probe states for `CAPABLE`.
+const CAP_UNCHECKED: u8 = 0;
+const CAP_READY: u8 = 1;
+const CAP_UNAVAILABLE: u8 = 2;
+
+/// User preference (`WANT_UNSET` falls back to `CLANCY_REFLEX_WARP` env var).
+static WANTED: AtomicU8 = AtomicU8::new(WANT_UNSET);
+/// Cached NGX Latewarp probe status.
+static CAPABLE: AtomicU8 = AtomicU8::new(CAP_UNCHECKED);
+static UNAVAILABLE_REASON: Mutex<Option<String>> = Mutex::new(None);
+/// True when Reflex 2 Frame Warp is wanted AND NGX Latewarp probed ready.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static FRAME_ID: AtomicU32 = AtomicU32::new(1);
 
+/// Optional sub-frame input look-delta source (`(dHeading_rad, dPitch_rad, kind)`),
+/// registered by `clancy` (`clancy_hle::mousehook::subframe_look_delta`).
+static SUBFRAME_INPUT_SOURCE: OnceLock<fn() -> Option<(f32, f32, u8)>> = OnceLock::new();
+
+/// Registers the sub-frame mouse/stick look-delta source used to predict the
+/// final look angle between the last simulation tick (`v.index[0]`) and GPU
+/// scanout.
+pub fn set_subframe_input_source(source: fn() -> Option<(f32, f32, u8)>) {
+    let _ = SUBFRAME_INPUT_SOURCE.set(source);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubframeKind {
+    None = 0,
+    Mouse = 1,
+    Stick = 2,
+}
+
+impl SubframeKind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Mouse,
+            2 => Self::Stick,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Live snapshot for the F9 performance overlay (`overlay::perf`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PanelStatus {
+    pub active: bool,
+    pub paused_fg: bool,
+    pub angle_deg: f32,
+    pub subframe_deg: f32,
+    pub subframe_kind: SubframeKind,
+}
+
 // Periodic telemetry counters (logged every 10s when active).
 static STAT_WARPED: AtomicU64 = AtomicU64::new(0);
+static STAT_SUBFRAME: AtomicU64 = AtomicU64::new(0);
 static STAT_LATCHED: AtomicU64 = AtomicU64::new(0);
 static STAT_STALE_REJECTED: AtomicU64 = AtomicU64::new(0);
 static STAT_SAME_CAM: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +109,13 @@ static STAT_WITH_HUDLESS: AtomicU64 = AtomicU64::new(0);
 static STAT_FAILED: AtomicU64 = AtomicU64::new(0);
 static STAT_MAX_ANGLE_MDEG: AtomicU32 = AtomicU32::new(0);
 static LAST_REPORT: Mutex<Option<Instant>> = Mutex::new(None);
+
+// Live F9 overlay telemetry (decays to 0° when stationary for >400 ms).
+static CLOCK_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+static LIVE_ANGLE_MDEG: AtomicU32 = AtomicU32::new(0);
+static LIVE_SUBFRAME_MDEG: AtomicU32 = AtomicU32::new(0);
+static LIVE_SUBFRAME_KIND: AtomicU8 = AtomicU8::new(0);
+static LIVE_AT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Orthonormal left-handed camera basis (`[right, up, fwd]`).
 type Basis = [[f64; 3]; 3];
@@ -69,10 +130,34 @@ struct CameraHistory {
 
 static CAM_HISTORY: Mutex<Option<CameraHistory>> = Mutex::new(None);
 
-/// Whether the user opted in via `CLANCY_REFLEX_WARP=1`.
-pub(crate) fn requested() -> bool {
+/// Whether `CLANCY_REFLEX_WARP=1` was set in the process environment.
+fn env_requested() -> bool {
     static REQ: OnceLock<bool> = OnceLock::new();
     *REQ.get_or_init(|| parse_bool_env(std::env::var("CLANCY_REFLEX_WARP").ok().as_deref()))
+}
+
+/// Whether the user currently wants Reflex 2 Frame Warp enabled (F10 menu or env).
+pub(crate) fn requested() -> bool {
+    match WANTED.load(Ordering::Acquire) {
+        WANT_ON => true,
+        WANT_OFF => false,
+        _ => env_requested(),
+    }
+}
+
+/// Whether sub-frame mouse/stick look prediction is enabled
+/// (`CLANCY_REFLEX_WARP_SUBFRAME`, default `true`).
+fn subframe_enabled() -> bool {
+    static SUB: OnceLock<bool> = OnceLock::new();
+    *SUB.get_or_init(|| parse_subframe_env(std::env::var("CLANCY_REFLEX_WARP_SUBFRAME").ok().as_deref()))
+}
+
+fn parse_subframe_env(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(v) if v.is_empty() => true,
+        Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no"),
+    }
 }
 
 /// Optional diagnostic yaw delta in degrees (`CLANCY_REFLEX_WARP_TEST_YAW=<deg>`),
@@ -122,23 +207,132 @@ pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Probes NGX Latewarp capability when `CLANCY_REFLEX_WARP=1` is set.
+/// Live toggle from the F10 settings menu (or settings file / `CLANCY_REFLEX_WARP`).
+/// Probes NGX Latewarp lazily on the first live enable if NGX is already ready.
+pub fn set(on: bool) {
+    WANTED.store(if on { WANT_ON } else { WANT_OFF }, Ordering::Release);
+    if !on {
+        ACTIVE.store(false, Ordering::Release);
+        if let Ok(mut hist) = CAM_HISTORY.lock() {
+            *hist = None;
+        }
+        LIVE_ANGLE_MDEG.store(0, Ordering::Relaxed);
+        LIVE_SUBFRAME_MDEG.store(0, Ordering::Relaxed);
+        LIVE_SUBFRAME_KIND.store(0, Ordering::Relaxed);
+        return;
+    }
+    match CAPABLE.load(Ordering::Acquire) {
+        CAP_READY => {
+            ACTIVE.store(true, Ordering::Release);
+        }
+        CAP_UNAVAILABLE => {
+            ACTIVE.store(false, Ordering::Release);
+        }
+        _ => {
+            // If NGX is already initialized (live toggle in-game), probe right now.
+            if crate::dlss::ngx().is_some() {
+                let _ = ensure_probed();
+            }
+        }
+    }
+}
+
+/// Human-readable live status for the F10 settings menu.
+pub fn status() -> String {
+    if !requested() {
+        return String::new();
+    }
+    match CAPABLE.load(Ordering::Acquire) {
+        CAP_READY => {
+            if crate::dlssfg::generated_each() != 0 {
+                "paused (frame generation is on)".to_owned()
+            } else if subframe_enabled() && SUBFRAME_INPUT_SOURCE.get().is_some() {
+                "on (direct NGX + sub-frame input)".to_owned()
+            } else {
+                "on (direct NGX)".to_owned()
+            }
+        }
+        CAP_UNAVAILABLE => {
+            let why = UNAVAILABLE_REASON
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "needs local nvngx_latewarp.dll".to_owned());
+            format!("unavailable: {why}")
+        }
+        _ => "pending NGX init".to_owned(),
+    }
+}
+
+/// Live snapshot for the F9 performance overlay.
+/// Returns `None` when Latewarp is off and was never probed ready (keeps AMD /
+/// non-Latewarp panels uncluttered).
+pub(crate) fn panel_status() -> Option<PanelStatus> {
+    let want = requested();
+    let cap = CAPABLE.load(Ordering::Acquire);
+    if !want && cap != CAP_READY {
+        return None;
+    }
+    let active = ACTIVE.load(Ordering::Relaxed);
+    let paused_fg = active && crate::dlssfg::generated_each() != 0;
+    let now_ms = CLOCK_START.elapsed().as_millis() as u64;
+    let fresh = now_ms.saturating_sub(LIVE_AT_MS.load(Ordering::Relaxed)) <= 450;
+    let angle_deg = if active && !paused_fg && fresh {
+        LIVE_ANGLE_MDEG.load(Ordering::Relaxed) as f32 / 1000.0
+    } else {
+        0.0
+    };
+    let subframe_deg = if active && !paused_fg && fresh {
+        LIVE_SUBFRAME_MDEG.load(Ordering::Relaxed) as f32 / 1000.0
+    } else {
+        0.0
+    };
+    let subframe_kind = if subframe_deg > 0.01 {
+        SubframeKind::from_u8(LIVE_SUBFRAME_KIND.load(Ordering::Relaxed))
+    } else {
+        SubframeKind::None
+    };
+    Some(PanelStatus {
+        active,
+        paused_fg,
+        angle_deg,
+        subframe_deg,
+        subframe_kind,
+    })
+}
+
+fn ensure_probed() -> Result<String, String> {
+    match probe_and_enable() {
+        Ok(msg) => {
+            CAPABLE.store(CAP_READY, Ordering::Release);
+            if let Ok(mut reason) = UNAVAILABLE_REASON.lock() {
+                *reason = None;
+            }
+            ACTIVE.store(requested(), Ordering::Release);
+            tracing::info!("reflex 2 frame warp: {msg}");
+            Ok(msg)
+        }
+        Err(why) => {
+            CAPABLE.store(CAP_UNAVAILABLE, Ordering::Release);
+            if let Ok(mut reason) = UNAVAILABLE_REASON.lock() {
+                *reason = Some(why.clone());
+            }
+            ACTIVE.store(false, Ordering::Release);
+            tracing::warn!("reflex 2 frame warp unavailable: {why}");
+            Err(why)
+        }
+    }
+}
+
+/// Probes NGX Latewarp capability when `CLANCY_REFLEX_WARP=1` (or settings) is on.
 /// Returns `None` when the user did not opt in (zero overhead / no log noise).
 pub(crate) fn prepare() -> Option<String> {
     if !requested() {
         return None;
     }
-    match probe_and_enable() {
-        Ok(msg) => {
-            ACTIVE.store(true, Ordering::Release);
-            tracing::info!("reflex 2 frame warp: {msg}");
-            Some(format!("reflex 2 frame warp (latewarp): {msg}"))
-        }
-        Err(why) => {
-            ACTIVE.store(false, Ordering::Release);
-            tracing::warn!("reflex 2 frame warp unavailable: {why}");
-            Some(format!("reflex 2 frame warp (latewarp) off: {why}"))
-        }
+    match ensure_probed() {
+        Ok(msg) => Some(format!("reflex 2 frame warp (latewarp): {msg}")),
+        Err(why) => Some(format!("reflex 2 frame warp (latewarp) off: {why}")),
     }
 }
 
@@ -179,8 +373,9 @@ fn probe_and_enable() -> Result<String, String> {
     let yaw = test_yaw_deg();
     let yaw_note = if yaw != 0.0 { format!(", test_yaw={yaw:.2}deg") } else { String::new() };
     let mode = if include_translation() { "pose+rot" } else { "rotation-only" };
+    let sub_note = if subframe_enabled() { "+subframe" } else { "" };
     Ok(format!(
-        "ready via direct NGX ({mode}, max {:.1}deg, min driver {}.{}, runs when FG is off{yaw_note})",
+        "ready via direct NGX ({mode}{sub_note}, max {:.1}deg, min driver {}.{}, runs when FG is off{yaw_note})",
         max_warp_deg(),
         min_maj.unwrap_or(0),
         min_min.unwrap_or(0)
@@ -275,8 +470,9 @@ fn resolve_target_basis(
     rendered_pos: [f64; 3],
     rendered_fov: f64,
     raw_latest: Option<(Basis, [f64; 3], f64)>,
+    subframe: Option<(f64, f64)>,
     max_warp_rad: f64,
-) -> (Basis, TargetSource, bool) {
+) -> (Basis, TargetSource, bool, bool) {
     // Reset history across camera cuts in the rendered stream itself.
     if let Some(h) = *history
         && is_camera_cut(h.last_rendered_pos, rendered_pos, h.last_rendered_basis[2], rendered_basis[2], h.last_rendered_fov, rendered_fov)
@@ -285,25 +481,43 @@ fn resolve_target_basis(
     }
 
     let mut stale_rejected = false;
+    let mut latest_was_cut = false;
     let mut fresh_candidate: Option<Basis> = None;
 
-    if let Some((latest_basis, latest_pos, latest_fov)) = raw_latest
-        && !is_camera_cut(rendered_pos, latest_pos, rendered_basis[2], latest_basis[2], rendered_fov, latest_fov)
-    {
-        let diff_from_rendered = basis_angle(rendered_basis, latest_basis);
-        if diff_from_rendered > 1e-4 {
-            // Check if `v.index[0]` is actually holding frame N-1's stale camera!
-            let is_stale_prev = history.is_some_and(|h| {
-                let render_step = basis_angle(h.last_rendered_basis, rendered_basis);
-                let dist_to_prev_render = basis_angle(h.last_rendered_basis, latest_basis);
-                render_step > 1e-3 && dist_to_prev_render < 0.2 * render_step
-            });
-            if is_stale_prev {
-                stale_rejected = true;
-            } else {
-                fresh_candidate = Some(latest_basis);
+    if let Some((latest_basis, latest_pos, latest_fov)) = raw_latest {
+        if is_camera_cut(rendered_pos, latest_pos, rendered_basis[2], latest_basis[2], rendered_fov, latest_fov) {
+            latest_was_cut = true;
+        } else {
+            let diff_from_rendered = basis_angle(rendered_basis, latest_basis);
+            if diff_from_rendered > 1e-4 {
+                // Check if `v.index[0]` is actually holding frame N-1's stale camera!
+                let is_stale_prev = history.is_some_and(|h| {
+                    let render_step = basis_angle(h.last_rendered_basis, rendered_basis);
+                    let dist_to_prev_render = basis_angle(h.last_rendered_basis, latest_basis);
+                    render_step > 1e-3 && dist_to_prev_render < 0.2 * render_step
+                });
+                if is_stale_prev {
+                    stale_rejected = true;
+                } else {
+                    fresh_candidate = Some(latest_basis);
+                }
             }
         }
+    }
+
+    // Apply sub-frame async mouse/stick look delta on top of the latest valid
+    // orientation (or onto `rendered_basis` when `v.index[0]` equals it, e.g.
+    // GPU-bound 1-frame queue with Reflex 1 ON). Never apply onto a stale N-1
+    // slot or across a camera cut.
+    let mut subframe_applied = false;
+    if let Some((dh, dp)) = subframe
+        && (dh.abs() > 1e-5 || dp.abs() > 1e-5)
+        && !stale_rejected
+        && !latest_was_cut
+    {
+        let base = fresh_candidate.unwrap_or(rendered_basis);
+        fresh_candidate = Some(apply_heading_pitch(base, dh, dp));
+        subframe_applied = true;
     }
 
     let (mut target, source) = if let Some(fresh) = fresh_candidate {
@@ -348,7 +562,7 @@ fn resolve_target_basis(
         last_rendered_pos: rendered_pos,
         last_rendered_fov: rendered_fov,
     });
-    (target, final_source, stale_rejected)
+    (target, final_source, stale_rejected, subframe_applied)
 }
 
 /// Consumes the frame's upscaler inputs and computes a smooth, monotonic,
@@ -390,8 +604,17 @@ pub(crate) fn prepare_frame(
         .and_then(|c| parse_camera(&c, None, inputs.depth_inverted));
     let raw_latest_tuple = raw_latest.as_ref().map(|c| (c.basis, c.pos, c.fov));
 
+    let subframe_raw = if subframe_enabled() {
+        SUBFRAME_INPUT_SOURCE.get().and_then(|f| f())
+    } else {
+        None
+    };
+    let subframe_rad = subframe_raw.map(|(dh, dp, _)| (f64::from(dh), f64::from(dp)));
+    let subframe_kind = subframe_raw.map_or(0u8, |(_, _, k)| k);
+    let subframe_deg = subframe_rad.map_or(0.0f32, |(dh, dp)| dh.hypot(dp).to_degrees() as f32);
+
     let max_rad = max_warp_deg().to_radians();
-    let (target_basis, source, stale_rejected) = {
+    let (target_basis, source, stale_rejected, subframe_applied) = {
         let mut hist = CAM_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
         resolve_target_basis(
             &mut hist,
@@ -399,6 +622,7 @@ pub(crate) fn prepare_frame(
             rendered.pos,
             rendered.fov,
             raw_latest_tuple,
+            subframe_rad,
             max_rad,
         )
     };
@@ -429,11 +653,21 @@ pub(crate) fn prepare_frame(
     if matches!(source, TargetSource::Latched) {
         STAT_LATCHED.fetch_add(1, Ordering::Relaxed);
     }
+    if subframe_applied {
+        STAT_SUBFRAME.fetch_add(1, Ordering::Relaxed);
+    }
 
-    // Track peak angular delta (in millidegrees) for telemetry.
+    // Track peak & live angular delta (in millidegrees) for telemetry and F9 overlay.
     let angle_deg = basis_angle(rendered.basis, target_basis).to_degrees() as f32 + yaw.abs();
     let mdeg = (angle_deg * 1000.0).min(u32::MAX as f32) as u32;
     STAT_MAX_ANGLE_MDEG.fetch_max(mdeg, Ordering::Relaxed);
+    LIVE_ANGLE_MDEG.store(mdeg, Ordering::Relaxed);
+    LIVE_SUBFRAME_MDEG.store(
+        if subframe_applied { (subframe_deg * 1000.0).min(u32::MAX as f32) as u32 } else { 0 },
+        Ordering::Relaxed,
+    );
+    LIVE_SUBFRAME_KIND.store(if subframe_applied { subframe_kind } else { 0 }, Ordering::Relaxed);
+    LIVE_AT_MS.store(CLOCK_START.elapsed().as_millis() as u64, Ordering::Relaxed);
 
     // Ensure hudless matches `own_size` and `format` before passing it alongside `Backbuffer`.
     let hudless = hudless.filter(|h| {
@@ -742,6 +976,7 @@ fn maybe_report_stats() {
         return;
     }
     let warped = STAT_WARPED.swap(0, Ordering::Relaxed);
+    let subframe = STAT_SUBFRAME.swap(0, Ordering::Relaxed);
     let latched = STAT_LATCHED.swap(0, Ordering::Relaxed);
     let stale_rejected = STAT_STALE_REJECTED.swap(0, Ordering::Relaxed);
     let same_cam = STAT_SAME_CAM.swap(0, Ordering::Relaxed);
@@ -752,6 +987,7 @@ fn maybe_report_stats() {
     let max_angle_deg = STAT_MAX_ANGLE_MDEG.swap(0, Ordering::Relaxed) as f32 / 1000.0;
     tracing::info!(
         warped,
+        subframe,
         latched,
         stale_rejected,
         same_cam,
@@ -769,6 +1005,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+#[cfg(test)]
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
@@ -865,8 +1102,9 @@ fn basis_angle(a: Basis, b: Basis) -> f64 {
     cos_theta.acos()
 }
 
-/// Linearly blends and re-orthonormalizes two close orthonormal bases (`t` in `0..=1`),
-/// accurately approximating SLERP for small-to-moderate camera rotation angles (< 45°).
+/// Linearly blends and Gram-Schmidt orthonormalizes two close orthonormal bases
+/// (`t` in `0..=1`), preserving exact handedness for both RAGE's Z-up (`det = -1`)
+/// and standard LH (`det = +1`) bases.
 fn slerp_basis(a: Basis, b: Basis, t: f64) -> Basis {
     let lerp = |u: [f64; 3], v: [f64; 3]| [
         u[0] + (v[0] - u[0]) * t,
@@ -874,10 +1112,78 @@ fn slerp_basis(a: Basis, b: Basis, t: f64) -> Basis {
         u[2] + (v[2] - u[2]) * t,
     ];
     let fwd = normalize3(lerp(a[2], b[2]));
-    let up_raw = lerp(a[1], b[1]);
-    // Left-handed: right = normalize(up x fwd), up = fwd x right
-    let right = normalize3(cross3(up_raw, fwd));
-    let up = normalize3(cross3(fwd, right));
+    let r_raw = lerp(a[0], b[0]);
+    let rf = dot3(r_raw, fwd);
+    let right = normalize3([r_raw[0] - fwd[0] * rf, r_raw[1] - fwd[1] * rf, r_raw[2] - fwd[2] * rf]);
+    let u_raw = lerp(a[1], b[1]);
+    let uf = dot3(u_raw, fwd);
+    let ur = dot3(u_raw, right);
+    let up = normalize3([
+        u_raw[0] - fwd[0] * uf - right[0] * ur,
+        u_raw[1] - fwd[1] * uf - right[1] * ur,
+        u_raw[2] - fwd[2] * uf - right[2] * ur,
+    ]);
+    [right, up, fwd]
+}
+
+/// Applies RAGE's `(dHeading, dPitch)` look delta (radians) to a camera basis
+/// `[right, up, fwd]`:
+/// - `d_heading`: right-handed rotation around world `+Z` when upright (`up[2] > 0.5`),
+///   matching RAGE's Z-up spherical look camera (`d_heading < 0` turns right, zero horizon roll).
+///   Falls back to local `up` yaw when inverted/steeply rolled.
+/// - `d_pitch`: local pitch around `right` (`d_pitch > 0` tilts `fwd` toward `up`),
+///   clamped to keep `|fwd[2]| <= 0.985` (~80°) so zenith/nadir never flips.
+fn apply_heading_pitch(basis: Basis, d_heading: f64, d_pitch: f64) -> Basis {
+    let [mut right, mut up, mut fwd] = basis;
+
+    // 1. Heading (yaw)
+    if d_heading.abs() > 1e-9 {
+        if up[2] > 0.5 {
+            // World +Z rotation (zero horizon roll).
+            let (s, c) = d_heading.sin_cos();
+            let rot_z = |v: [f64; 3]| [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]];
+            right = rot_z(right);
+            up = rot_z(up);
+            fwd = rot_z(fwd);
+        } else {
+            // Local up yaw: negative d_heading turns fwd toward +right.
+            let yaw_right = -d_heading;
+            let (s, c) = yaw_right.sin_cos();
+            let new_fwd = [
+                fwd[0] * c + right[0] * s,
+                fwd[1] * c + right[1] * s,
+                fwd[2] * c + right[2] * s,
+            ];
+            let new_right = [
+                right[0] * c - fwd[0] * s,
+                right[1] * c - fwd[1] * s,
+                right[2] * c - fwd[2] * s,
+            ];
+            fwd = normalize3(new_fwd);
+            right = normalize3(new_right);
+        }
+    }
+
+    // 2. Pitch around local `right` (`d_pitch > 0` tilts `fwd` toward `+up`).
+    if d_pitch.abs() > 1e-9 {
+        let (s, c) = d_pitch.sin_cos();
+        let cand_fwd = [
+            fwd[0] * c + up[0] * s,
+            fwd[1] * c + up[1] * s,
+            fwd[2] * c + up[2] * s,
+        ];
+        // Avoid flipping over the vertical pole when upright.
+        if up[2] <= 0.5 || cand_fwd[2].abs() <= 0.985 || cand_fwd[2].abs() < fwd[2].abs() {
+            let cand_up = [
+                up[0] * c - fwd[0] * s,
+                up[1] * c - fwd[1] * s,
+                up[2] * c - fwd[2] * s,
+            ];
+            fwd = normalize3(cand_fwd);
+            up = normalize3(cand_up);
+        }
+    }
+
     [right, up, fwd]
 }
 
@@ -1048,6 +1354,12 @@ mod tests {
         assert_eq!(parse_max_warp_deg(Some("10")), 10.0);
         assert_eq!(parse_max_warp_deg(Some("0.1")), 0.5);
         assert_eq!(parse_max_warp_deg(Some("90")), 30.0);
+
+        assert!(parse_subframe_env(None));
+        assert!(parse_subframe_env(Some("")));
+        assert!(parse_subframe_env(Some("1")));
+        assert!(!parse_subframe_env(Some("0")));
+        assert!(!parse_subframe_env(Some("off")));
     }
 
     #[test]
@@ -1098,26 +1410,29 @@ mod tests {
         let max_rad = 6.0_f64.to_radians();
 
         // Frame 1: rendered=0°, latest=3° -> warps to 3°.
-        let (t1, s1, stale1) = resolve_target_basis(
+        let (t1, s1, stale1, sub1) = resolve_target_basis(
             &mut hist,
             yaw_basis_lh(0.0),
             [0.0; 3],
             1.0,
             Some((yaw_basis_lh(3.0), [0.0; 3], 1.0)),
+            None,
             max_rad,
         );
         assert_eq!(s1, TargetSource::Fresh);
         assert!(!stale1);
+        assert!(!sub1);
         assert!((basis_angle(yaw_basis_lh(0.0), t1).to_degrees() - 3.0).abs() < 1e-3);
 
         // Frame 2: rendered=2°, latest=2° (update thread hasn't ticked yet!)
         // Must latch at 3° instead of snapping backwards to 2°!
-        let (t2, s2, stale2) = resolve_target_basis(
+        let (t2, s2, stale2, _) = resolve_target_basis(
             &mut hist,
             yaw_basis_lh(2.0),
             [0.0; 3],
             1.0,
             Some((yaw_basis_lh(2.0), [0.0; 3], 1.0)),
+            None,
             max_rad,
         );
         assert_eq!(s2, TargetSource::Latched);
@@ -1126,12 +1441,13 @@ mod tests {
 
         // Frame 3: rendered=3°, latest=2° (stale swapped slot holding frame 2's rendered cam!)
         // Must reject stale slot and NOT warp backwards to 2°!
-        let (t3, s3, stale3) = resolve_target_basis(
+        let (t3, s3, stale3, _) = resolve_target_basis(
             &mut hist,
             yaw_basis_lh(3.0),
             [0.0; 3],
             1.0,
             Some((yaw_basis_lh(2.0), [0.0; 3], 1.0)),
+            None,
             max_rad,
         );
         assert!(stale3);
@@ -1139,12 +1455,13 @@ mod tests {
         assert!(basis_angle(yaw_basis_lh(3.0), t3).to_degrees() < 1e-3);
 
         // Frame 4: user actually reverses direction (rendered=3°, latest=1°) -> immediately tracks!
-        let (t4, s4, stale4) = resolve_target_basis(
+        let (t4, s4, stale4, _) = resolve_target_basis(
             &mut hist,
             yaw_basis_lh(3.0),
             [0.0; 3],
             1.0,
             Some((yaw_basis_lh(1.0), [0.0; 3], 1.0)),
+            None,
             max_rad,
         );
         assert!(!stale4);
@@ -1152,16 +1469,62 @@ mod tests {
         assert!(basis_angle(yaw_basis_lh(1.0), t4).to_degrees() < 1e-3);
 
         // Frame 5: huge 15° jump -> smoothly slerp-clamped to 6°!
-        let (t5, s5, _) = resolve_target_basis(
+        let (t5, s5, _, _) = resolve_target_basis(
             &mut hist,
             yaw_basis_lh(1.0),
             [0.0; 3],
             1.0,
             Some((yaw_basis_lh(16.0), [0.0; 3], 1.0)),
+            None,
             max_rad,
         );
         assert_eq!(s5, TargetSource::Fresh);
         assert!((basis_angle(yaw_basis_lh(1.0), t5).to_degrees() - 6.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn heading_pitch_and_slerp_preserve_rage_z_up_handedness() {
+        // RAGE Z-up camera facing North (+Y): right=+X, up=+Z, fwd=+Y (det = -1).
+        let north: Basis = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]];
+        let det = |b: Basis| dot3(b[0], cross3(b[1], b[2]));
+        assert!((det(north) - (-1.0)).abs() < 1e-9);
+
+        // Mouse right (+dx) -> negative dHeading -> fwd turns toward East (+X), zero roll (up stays +Z).
+        let right_5 = apply_heading_pitch(north, (-5.0_f64).to_radians(), 0.0);
+        assert!(right_5[2][0] > 0.08 && right_5[2][1] > 0.99 && right_5[2][2].abs() < 1e-9);
+        assert!((right_5[1][2] - 1.0).abs() < 1e-9);
+        assert!((det(right_5) - (-1.0)).abs() < 1e-6);
+        assert!((basis_angle(north, right_5).to_degrees() - 5.0).abs() < 1e-4);
+
+        // Mouse up (-dy) -> positive dPitch -> fwd tilts toward +Z (up), right stays East.
+        let up_4 = apply_heading_pitch(north, 0.0, 4.0_f64.to_radians());
+        assert!(up_4[2][2] > 0.06 && up_4[2][1] > 0.99);
+        assert!((up_4[0][0] - 1.0).abs() < 1e-9);
+        assert!((det(up_4) - (-1.0)).abs() < 1e-6);
+
+        // Slerp-clamp on RAGE Z-up basis (det = -1) must preserve det = -1 and right direction!
+        let right_12 = apply_heading_pitch(north, (-12.0_f64).to_radians(), 0.0);
+        let half = slerp_basis(north, right_12, 0.5);
+        assert!((det(half) - (-1.0)).abs() < 1e-6, "slerp flipped Z-up handedness: det={}", det(half));
+        assert!(half[0][0] > 0.9, "slerp flipped right axis: {:?}", half[0]);
+        assert!((basis_angle(north, half).to_degrees() - 6.0).abs() < 0.05);
+
+        // Sub-frame input still warps when `v.index[0]` matches `rendered` (Reflex 1 GPU-bound).
+        let mut hist = None;
+        let (target, src, stale, sub) = resolve_target_basis(
+            &mut hist,
+            north,
+            [0.0; 3],
+            1.0,
+            Some((north, [0.0; 3], 1.0)),
+            Some(((-1.5_f64).to_radians(), 0.0)),
+            6.0_f64.to_radians(),
+        );
+        assert_eq!(src, TargetSource::Fresh);
+        assert!(!stale);
+        assert!(sub);
+        assert!(target[2][0] > 0.02);
+        assert!((basis_angle(north, target).to_degrees() - 1.5).abs() < 1e-3);
     }
 
     #[test]

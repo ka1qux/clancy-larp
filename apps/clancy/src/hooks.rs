@@ -2073,6 +2073,7 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     clancy_hle::dlssfg::set_camera_source(camera);
     clancy_hle::dlssfg::set_latest_camera_source(latest_camera);
+    clancy_hle::latewarp::set_subframe_input_source(clancy_hle::mousehook::subframe_look_delta);
     true
 }
 
