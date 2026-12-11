@@ -202,10 +202,15 @@ pub fn add_motion(dx: i32, dy: i32) {
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    let mut bridge = SUBFRAME_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
-    *bridge = (0, 0);
+    if clancy_gpu::latewarp::active() {
+        let mut bridge = SUBFRAME_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+        CAM_DX.store(0, Ordering::Relaxed);
+        CAM_DY.store(0, Ordering::Relaxed);
+        *bridge = (0, 0);
+    } else {
+        CAM_DX.store(0, Ordering::Relaxed);
+        CAM_DY.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Clears the bridged in-tick mouse counts once `ingame_ticking` has published
@@ -237,7 +242,7 @@ fn take_motion(block: usize) -> (i32, i32) {
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
-    let (dx, dy) = {
+    let (dx, dy) = if clancy_gpu::latewarp::active() {
         let mut bridge = SUBFRAME_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
         let dx = CAM_DX.swap(0, Ordering::AcqRel);
         let dy = CAM_DY.swap(0, Ordering::AcqRel);
@@ -245,6 +250,10 @@ fn take_motion(block: usize) -> (i32, i32) {
         bridge.0 = bridge.0.saturating_add(dx);
         bridge.1 = bridge.1.saturating_add(dy);
         (dx, dy)
+    } else {
+        let dx = CAM_DX.swap(0, Ordering::AcqRel);
+        let dy = CAM_DY.swap(0, Ordering::AcqRel);
+        if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) }
     };
     *latch = (block, now, dx, dy);
     (dx, dy)
@@ -414,7 +423,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !cached_radial_wheel_active() {
+    if clancy_gpu::latewarp::active() && !cached_radial_wheel_active() {
         observe_look_block(block);
     }
 

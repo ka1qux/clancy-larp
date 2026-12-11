@@ -15864,7 +15864,7 @@ impl Host {
             crate::cardzones::layer(list, false, "layer: the present's copy");
             // Reflex 2 Frame Warp (`CLANCY_REFLEX_WARP=1` or F10 toggle): runs via direct NGX
             // whenever frame generation is off (even if Streamline is loaded in standby).
-            let prepared_warp = if !crate::latewarp::fg_active() && !read_now {
+            let prepared_warp = if crate::latewarp::active() && !crate::latewarp::fg_active() && !read_now {
                 crate::latewarp::prepare_frame(hudless, [own.0, own.1], format)
             } else {
                 None

@@ -210,7 +210,7 @@ fn parse_max_warp_deg(value: Option<&str>) -> f64 {
 
 /// True when Reflex 2 Frame Warp is opted in and initialized.
 #[inline]
-pub(crate) fn active() -> bool {
+pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 

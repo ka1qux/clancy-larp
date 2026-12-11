@@ -1418,10 +1418,13 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(windows)]
     clancy_hle::antilag::tick_start();
     clancy_hle::reflex::tick_begin();
-    let pre = capture_sim_viewport_pre();
+    let warp_active = clancy_hle::latewarp::active();
+    let pre = if warp_active { capture_sim_viewport_pre() } else { None };
     let result = original(state);
     clancy_hle::reflex::tick_end();
-    publish_sim_viewport_post(pre);
+    if warp_active || clancy_hle::latewarp::active() {
+        publish_sim_viewport_post(pre);
+    }
     result
 }
 
