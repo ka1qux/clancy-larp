@@ -292,6 +292,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Cienie słońca (ekranowe)",
         "setting.directional_shadow_quality.about": "Jakość cieni słońca.",
         "setting.directional_shadow_quality.label": "Cienie słońca",
+        "setting.dlss_rr.about": "Zastępuje DLSS Super Resolution technologią NVIDIA DLSS Ray Reconstruction przez lokalny plik nvngx_dlssd.dll (w bin\\dlss), korzystając z rozpakowanego G-buffera gry (albedo, odbicia, normalne, chropowatość). Wymaga skalowania DLSS. Karty NVIDIA.",
+        "setting.dlss_rr.label": "DLSS Ray Reconstruction (Eksperymentalne)",
         "setting.exposure.about": "Korekta jasności gotowego obrazu w EV na żywo (od -2,0 do +2,0 EV). Działa od razu, bez restartu.",
         "setting.exposure.label": "Ekspozycja (EV)",
         "setting.film_grain.about": "Eksperymentalne: szum, który gra nakłada na obraz. Wyłączenie go usuwa. Jeszcze niepotwierdzone w grze. Tylko wersja gry 1.0.2.1.",

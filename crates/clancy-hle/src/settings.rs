@@ -334,7 +334,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::VSync => {
+        Target::DlssRr | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::VSync => {
             switch_value(&text)
         }
         // Nits, any number of the variable's range (`clancy_gpu::hdr`).
@@ -397,6 +397,7 @@ fn ours(target: Target, value: Option<f64>) {
             clancy_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => clancy_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
+        Target::DlssRr => clancy_gpu::dlssd::set(value == Some(1.0)),
         Target::UpscalerScale => clancy_gpu::dlss::ask_scale(series_s_scale(
             value.unwrap_or(0.5),
             crate::console::current() == crate::console::Console::SeriesS,
@@ -468,6 +469,7 @@ fn ours_status(target: Target) -> String {
         Target::AntiLag2 => clancy_gpu::antilag::status(),
         Target::FrameGeneration => clancy_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => clancy_gpu::dlss::status(),
+        Target::DlssRr => clancy_gpu::dlssd::status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
         Target::Borderless => clancy_gpu::borderless_status(),
@@ -984,6 +986,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ReflexWarp
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::DlssRr
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1045,6 +1048,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ReflexWarp
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::DlssRr
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1403,6 +1407,26 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn dlss_rr_takes_its_two_values_by_text_or_number() {
+        let s = SETTINGS.iter().find(|s| s.key == "dlss_rr").expect("the dlss_rr option");
+        assert_eq!(parse(s, "off"), Some(Some(0)));
+        assert_eq!(parse(s, "on"), Some(Some(1)));
+        assert_eq!(parse(s, "0"), Some(Some(0)));
+        assert_eq!(parse(s, "1"), Some(Some(1)));
+        assert_eq!(parse(s, "boost"), None);
+        const VAR: &str = "CLANCY_TEST_DLSS_RR_SWITCH";
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(from_env("dlss_rr", VAR, off), Some(0.0), "{off:?}");
+        }
+        for on in ["1", "on", "True", " yes\t"] {
+            assert_eq!(from_env("dlss_rr", VAR, on), Some(1.0), "{on:?}");
+        }
+        for junk in ["", "2", "boost"] {
+            assert_eq!(from_env("dlss_rr", VAR, junk), None, "{junk:?}");
+        }
     }
 
     /// `upscaler_mode` read from a variable of its own, so no other test

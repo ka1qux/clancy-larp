@@ -295,6 +295,8 @@
     "setting.directional_screen_space_shadow_quality.label": "Экранные тени солнца",
     "setting.directional_shadow_quality.about": "Качество основных теней от солнца.",
     "setting.directional_shadow_quality.label": "Качество теней солнца",
+    "setting.dlss_rr.about": "Заменяет DLSS Super Resolution на NVIDIA DLSS Ray Reconstruction через локальную nvngx_dlssd.dll (в bin\\dlss), используя распакованный G-буфер игры (альбедо, спекуляр, нормали, шероховатость). Требуется масштабирование DLSS. Карты NVIDIA.",
+    "setting.dlss_rr.label": "DLSS Ray Reconstruction (Экспериментально)",
     "setting.exposure.about": "Сдвиг яркости готового кадра в EV (от -2.0 до +2.0 EV). Работает сразу без перезапуска.",
     "setting.exposure.label": "Экспозиция (EV)",
     "setting.film_grain.about": "Экспериментально: шум, который игра накладывает на изображение. «Выкл» убирает его. В игре пока не проверено. Только версия игры 1.0.2.1.",

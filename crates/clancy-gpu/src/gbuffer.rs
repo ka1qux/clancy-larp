@@ -9,7 +9,7 @@
 //!    records every multi-render-target pass (`targets.len() >= 2`) bound in
 //!    the current frame: RTV/DSV title pointers, DXGI formats, dimensions, and
 //!    bind counts.
-//! 2. [`on_upscale_dispatch`] (called from `crate::dlss::dispatch` right
+//! 2. [`finish_frame`] (called from `crate::dlss::dispatch` right
 //!    before NGX evaluation) waits until the world is live
 //!    (`dispatch >= 120` and a render-resolution MRT pass with at least 3 RTVs
 //!    was seen in the frame), logs every distinct render-resolution MRT pass,
@@ -22,20 +22,17 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
-};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use crate::barriers::{
+    ACCESS_COMMON, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON,
+    LAYOUT_UNORDERED_ACCESS, SYNC_ALL,
+};
 use crate::host::HostList;
 use crate::object::This;
 use crate::resource::HostTexture;
@@ -108,6 +105,47 @@ pub(crate) fn enabled() -> bool {
     dump_dir().is_some()
 }
 
+/// Whether `crate::draw::targets_viewed` should record MRT passes for either
+/// one-shot dumping (`CLANCY_GBUFFER_DUMP`) or live DLSS Ray Reconstruction.
+#[inline]
+pub(crate) fn should_track() -> bool {
+    enabled() || crate::dlssd::active() || crate::dlssd::requested()
+}
+
+/// Title resource pointers for the 3 primary GTA VI RAGE G-buffer MRTs
+/// needed by DLSS Ray Reconstruction (Pass 3 `rtv0..2`):
+/// - `diffuse`: `t160` (`R8G8B8A8_TYPELESS`/UNORM/SRGB, sRGB diffuse albedo + alpha)
+/// - `normal_roughness`: `t140` (`R8G8B8A8_UNORM`, `.x`=smoothness, `.yzw`=12:12 oct normal)
+/// - `specular`: `te0` (`R8G8B8A8_UNORM`, double-sqrt perceptual specular F0)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameTargets {
+    pub diffuse: This,
+    pub normal_roughness: This,
+    pub specular: This,
+}
+
+/// Camera world-space basis and projection focal scales for reconstructing
+/// per-pixel view rays during `EnvBRDFApprox2` specular albedo integration.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CameraBasis {
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub back: [f32; 3],
+    pub scale_x: f32,
+    pub scale_y: f32,
+}
+
+/// Unpacked linear float G-buffer textures produced by [`unpack_frame`] for
+/// direct consumption by `crate::dlssd::Feature::evaluate`.
+#[derive(Clone)]
+pub(crate) struct UnpackedBuffers {
+    pub diffuse_albedo: ID3D12Resource,
+    pub specular_albedo: ID3D12Resource,
+    pub normals: ID3D12Resource,
+    pub roughness: ID3D12Resource,
+    pub reactive_mask: Option<ID3D12Resource>,
+}
+
 /// Metadata captured for a bound render target or depth-stencil texture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TargetInfo {
@@ -147,15 +185,44 @@ impl MrtPass {
     }
 }
 
+/// Maximum consecutive frames a cached G-buffer target set may bridge before
+/// expiring (covers 1-2 frames of worker-thread Pass-3 / dispatch ordering
+/// jitter while preventing stale alias-pool reads during menus/loading).
+const MAX_CACHE_MISS_STREAK: u32 = 2;
+
 #[derive(Default)]
 struct FrameState {
     passes: Vec<MrtPass>,
     next_order: u32,
+    /// Last validated `(render, [rtv0, rtv1, rtv2])` G-buffer target set.
+    last_targets: Option<([u32; 2], [usize; 3])>,
+    /// Consecutive `finish_frame` misses since the last strict G-buffer hit.
+    cache_miss_streak: u32,
+}
+
+impl FrameState {
+    fn record_hit(&mut self, render: [u32; 2], ptrs: [usize; 3]) {
+        self.last_targets = Some((render, ptrs));
+        self.cache_miss_streak = 0;
+    }
+
+    fn take_cached_on_miss(&mut self, render: [u32; 2]) -> Option<[usize; 3]> {
+        self.cache_miss_streak = self.cache_miss_streak.saturating_add(1);
+        if self.cache_miss_streak > MAX_CACHE_MISS_STREAK {
+            self.last_targets = None;
+            return None;
+        }
+        self.last_targets
+            .filter(|(cached_render, _)| *cached_render == render)
+            .map(|(_, ptrs)| ptrs)
+    }
 }
 
 static FRAME: Mutex<FrameState> = Mutex::new(FrameState {
     passes: Vec::new(),
     next_order: 0,
+    last_targets: None,
+    cache_miss_streak: 0,
 });
 static DISPATCH_COUNT: AtomicU64 = AtomicU64::new(0);
 static DUMPED: AtomicBool = AtomicBool::new(false);
@@ -188,11 +255,16 @@ fn describe_title_target(ptr: usize) -> TargetInfo {
 
 /// Records an `OMSetRenderTargets` binding from `crate::draw::targets_viewed`.
 ///
-/// Must only be called when [`enabled`] is true. Ignores single-target passes
-/// (`targets.len() < 2`) and becomes a relaxed atomic no-op once the one-shot
-/// dump has been triggered.
+/// Must only be called when [`should_track`] is true. Ignores single-target
+/// passes (`targets.len() < 2`) and becomes a relaxed atomic no-op once the
+/// one-shot dump has completed unless DLSS-RR is active or requested.
 pub(crate) fn note_targets(targets: &[usize], depth: usize) {
-    if targets.len() < 2 || DUMPED.load(Ordering::Relaxed) {
+    if targets.len() < 2 {
+        return;
+    }
+    let rr_needed = crate::dlssd::active() || crate::dlssd::requested();
+    let dump_needed = enabled() && !DUMPED.load(Ordering::Relaxed);
+    if !dump_needed && !rr_needed {
         return;
     }
     // Fast path: if this exact (targets, depth) set was already recorded in
@@ -270,36 +342,165 @@ fn should_trigger_dump(dispatch_count: u64, passes: &[MrtPass], render: [u32; 2]
     select_primary_pass(passes, render)
 }
 
-/// Called from `crate::dlss::dispatch` right before NGX evaluate when
-/// [`enabled`] is true.
-pub(crate) fn on_upscale_dispatch(
+/// True for the RGBA8 formats RAGE uses on G-buffer targets `rtv0..2`
+/// (`R8G8B8A8_TYPELESS`, `R8G8B8A8_UNORM`, `R8G8B8A8_UNORM_SRGB`).
+fn is_gbuffer_rgba8(fmt: u32) -> bool {
+    matches!(fmt, 27 | 28 | 29)
+}
+
+/// Selects the GTA VI RAGE G-buffer MRT pass from `passes` for live DLSS-RR
+/// unpacking, matching Pass 3's empirically verified fingerprint:
+/// - `matches_render(render)` and `rtvs.len() >= 3`
+/// - `rtvs[0..3]` formats in `[27, 28, 29]` (`R8G8B8A8_TYPELESS/UNORM/SRGB`)
+/// - `rtvs[4] == vectors` (Pass 3 velocity slot) OR `depth == dsv` (Pass 3 / Pass 5)
+///
+/// Never falls back to non-RGBA8 passes (such as Pass 4 or Pass 6), which would
+/// feed invalid data into the octahedral normal / F0 / sRGB unpack shader.
+pub(crate) fn select_gbuffer_pass(
+    passes: &[MrtPass],
+    render: [u32; 2],
+    depth: This,
+    vectors: This,
+) -> Option<usize> {
+    if render[0] == 0 || render[1] == 0 {
+        return None;
+    }
+    let depth_ptr = depth as usize;
+    let vectors_ptr = vectors as usize;
+
+    passes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            if p.rtvs.len() < MIN_GBUFFER_RTVS || !p.matches_render(render) {
+                return false;
+            }
+            if !p.rtvs[..3].iter().all(|t| is_gbuffer_rgba8(t.format)) {
+                return false;
+            }
+            let has_vectors = vectors_ptr != 0
+                && p.rtvs.get(4).is_some_and(|t| t.title_ptr == vectors_ptr);
+            let has_depth = depth_ptr != 0
+                && p.depth.as_ref().is_some_and(|d| d.title_ptr == depth_ptr);
+            has_vectors || has_depth
+        })
+        .max_by(|(_, a), (_, b)| {
+            let a_vec = vectors_ptr != 0
+                && a.rtvs.get(4).is_some_and(|t| t.title_ptr == vectors_ptr);
+            let b_vec = vectors_ptr != 0
+                && b.rtvs.get(4).is_some_and(|t| t.title_ptr == vectors_ptr);
+            let a_dep = depth_ptr != 0
+                && a.depth.as_ref().is_some_and(|d| d.title_ptr == depth_ptr);
+            let b_dep = depth_ptr != 0
+                && b.depth.as_ref().is_some_and(|d| d.title_ptr == depth_ptr);
+            a_vec
+                .cmp(&b_vec)
+                .then_with(|| a_dep.cmp(&b_dep))
+                .then_with(|| a.rtvs.len().cmp(&b.rtvs.len()))
+                .then_with(|| a.bind_count.cmp(&b.bind_count))
+                .then_with(|| b.first_seen.cmp(&a.first_seen))
+        })
+        .map(|(idx, _)| idx)
+}
+
+/// Validates that a cached `[rtv0, rtv1, rtv2]` set still resolves to live
+/// single-sampled RGBA8 textures of exact `render` dimensions.
+fn validate_cached_targets(ptrs: [usize; 3], render: [u32; 2]) -> Option<FrameTargets> {
+    if ptrs.contains(&0) {
+        return None;
+    }
+    for ptr in ptrs {
+        let tex = crate::resource::host_resource(ptr as This)?;
+        // SAFETY: live host resource owned by the title resource table.
+        let desc = unsafe { tex.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.Width as u32 != render[0]
+            || desc.Height != render[1]
+            || desc.SampleDesc.Count != 1
+            || !is_gbuffer_rgba8(desc.Format.0 as u32)
+        {
+            return None;
+        }
+    }
+    Some(FrameTargets {
+        diffuse: ptrs[0] as This,
+        normal_roughness: ptrs[1] as This,
+        specular: ptrs[2] as This,
+    })
+}
+
+/// Drains this frame's recorded MRT passes at `dlss::dispatch`, triggers the
+/// one-shot `CLANCY_GBUFFER_DUMP` readback if armed, and returns the 3 primary
+/// G-buffer target pointers for DLSS-RR unpacking (falling back to the last
+/// validated render-resolution targets for at most [`MAX_CACHE_MISS_STREAK`]
+/// consecutive misses to bridge worker-thread Pass-3 / dispatch jitter).
+pub(crate) fn finish_frame(
     list: &HostList,
     render: [u32; 2],
     color: This,
     depth: This,
     vectors: This,
-) {
-    let Some(out_dir) = dump_dir() else { return };
-    if DUMPED.load(Ordering::Relaxed) {
-        return;
-    }
-    let dispatch = DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-
+) -> Option<FrameTargets> {
     let passes = {
         let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
         frame.next_order = 0;
         std::mem::take(&mut frame.passes)
     };
 
-    let Some(primary_idx) = should_trigger_dump(dispatch, &passes, render) else {
-        return;
-    };
-
-    // One-shot atomic claim so only a single dispatch dumps per session.
-    if DUMPED.swap(true, Ordering::AcqRel) {
-        return;
+    if let Some(out_dir) = dump_dir()
+        && !DUMPED.load(Ordering::Relaxed)
+    {
+        let dispatch = DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if let Some(primary_idx) = should_trigger_dump(dispatch, &passes, render)
+            && !DUMPED.swap(true, Ordering::AcqRel)
+        {
+            run_one_shot_dump(list, render, color, depth, vectors, dispatch, &passes, primary_idx, out_dir);
+        }
     }
 
+    if let Some(idx) = select_gbuffer_pass(&passes, render, depth, vectors) {
+        let pass = &passes[idx];
+        let rtv0 = pass.rtvs.first()?.title_ptr;
+        let rtv1 = pass.rtvs.get(1)?.title_ptr;
+        let rtv2 = pass.rtvs.get(2)?.title_ptr;
+        if rtv0 != 0 && rtv1 != 0 && rtv2 != 0 {
+            let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+            frame.record_hit(render, [rtv0, rtv1, rtv2]);
+            return Some(FrameTargets {
+                diffuse: rtv0 as This,
+                normal_roughness: rtv1 as This,
+                specular: rtv2 as This,
+            });
+        }
+    }
+
+    let cached_ptrs = {
+        let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+        frame.take_cached_on_miss(render)
+    }?;
+    if let Some(targets) = validate_cached_targets(cached_ptrs, render) {
+        return Some(targets);
+    }
+    // Cached pointers are no longer valid (freed/resized): clear the cache.
+    let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    if frame.last_targets == Some((render, cached_ptrs)) {
+        frame.last_targets = None;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_shot_dump(
+    list: &HostList,
+    render: [u32; 2],
+    color: This,
+    depth: This,
+    vectors: This,
+    dispatch: u64,
+    passes: &[MrtPass],
+    primary_idx: usize,
+    out_dir: &PathBuf,
+) {
     let render_passes: Vec<(usize, &MrtPass)> = passes
         .iter()
         .enumerate()
@@ -1052,6 +1253,769 @@ pub(crate) fn dxgi_format_name(fmt: u32) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live G-buffer unpack compute pass (Phase 2 DLSS Ray Reconstruction)
+// ---------------------------------------------------------------------------
+
+/// `D3D12_BARRIER_SYNC_COMPUTE_SHADING` (`barriers.rs`).
+const SYNC_COMPUTE_SHADING: u32 = 0x80;
+/// `D3D12_BARRIER_LAYOUT_SHADER_RESOURCE` (`barriers.rs`).
+const LAYOUT_SHADER_RESOURCE: u32 = 6;
+/// Subresource 0 range for single-mip 2D textures.
+const FIRST_SUBRESOURCE: [u32; 6] = [0; 6];
+
+/// Ring slots in the shader-visible descriptor heap (9 descriptors per dispatch:
+/// 4 SRVs `t0..t3` + 5 UAVs `u0..u4`).
+const UNPACK_SLOTS: u32 = 32;
+const UNPACK_DESCRIPTORS_PER_SLOT: u32 = 9;
+const UNPACK_HEAP_SIZE: u32 = UNPACK_SLOTS * UNPACK_DESCRIPTORS_PER_SLOT;
+const UNPACK_GROUP_SIZE: u32 = 8;
+
+/// Root constants pushed at `b0` (16 × 32-bit values, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UnpackConstants {
+    width: u32,
+    height: u32,
+    diffuse_is_srgb: u32,
+    /// Bit 0: `has_camera`, Bit 1: `has_reactive`.
+    flags: u32,
+    right: [f32; 3],
+    scale_x: f32,
+    up: [f32; 3],
+    scale_y: f32,
+    back: [f32; 3],
+    _pad: f32,
+}
+
+const UNPACK_CONSTANTS_DWORDS: u32 = (size_of::<UnpackConstants>() / 4) as u32;
+const _: () = assert!(UNPACK_CONSTANTS_DWORDS == 16);
+
+/// Empirically verified GTA VI RAGE G-buffer unpack shader (`cs_5_1`):
+/// - `t0` (`rtv0` / `t160`): sRGB diffuse albedo -> IEC `srgb_to_linear` (unless HW sRGB SRV)
+/// - `t1` (`rtv1` / `t140`): `.x` smoothness (`roughness = 1 - x`), `.yzw` 24-bit 12:12 octahedral Z-up world normal
+/// - `t2` (`rtv2` / `te0`): double-sqrt perceptual specular F0 -> `y^2 * (2 - y^2)` -> NVIDIA `EnvBRDFApprox2`
+/// - `t3` (optional HDR `color`): HDR luma reactive mask -> `u4` (`R8_UNORM`) when title FFX reactive mask is null
+const UNPACK_HLSL: &str = r#"
+cbuffer UnpackConfig : register(b0)
+{
+    uint Width;
+    uint Height;
+    uint DiffuseIsSrgb;
+    uint Flags;
+    float3 CamRight;
+    float CamScaleX;
+    float3 CamUp;
+    float CamScaleY;
+    float3 CamBack;
+    float _Pad;
+};
+
+Texture2D<float4> gDiffuse : register(t0);
+Texture2D<float4> gNormalRough : register(t1);
+Texture2D<float4> gSpecular : register(t2);
+Texture2D<float4> tColor : register(t3);
+
+RWTexture2D<float4> uDiffuse : register(u0);
+RWTexture2D<float4> uSpec : register(u1);
+RWTexture2D<float4> uNormals : register(u2);
+RWTexture2D<float> uRough : register(u3);
+RWTexture2D<unorm float> uReactive : register(u4);
+
+float3 srgb_to_linear(float3 c)
+{
+    float3 x = saturate(c);
+    float3 lo = x / 12.92;
+    float3 hi = pow(abs((x + 0.055) / 1.055), 2.4);
+    return (x <= 0.04045) ? lo : hi;
+}
+
+float3 decode_octahedral_12_12(float3 yzw)
+{
+    uint3 b = (uint3)round(saturate(yzw) * 255.0);
+    uint u24 = (b.z << 16) | (b.y << 8) | b.x;
+    float2 q = float2(
+        (2.0 / 4095.0) * (float)(u24 & 0xFFFu) - 1.0,
+        (2.0 / 4095.0) * (float)((u24 >> 12) & 0xFFFu) - 1.0
+    );
+    float qz = 1.0 - abs(q.x) - abs(q.y);
+    float t = saturate(-qz);
+    q.x += (q.x >= 0.0) ? -t : t;
+    q.y += (q.y >= 0.0) ? -t : t;
+    float3 n = float3(q.x, q.y, qz);
+    float len2 = dot(n, n);
+    return (len2 > 1e-8) ? (n * rsqrt(len2)) : float3(0.0, 0.0, 1.0);
+}
+
+float3 env_brdf_approx2(float3 f0, float alpha, float NoV)
+{
+    NoV = saturate(abs(NoV));
+    float4 X = float4(1.0, NoV, NoV * NoV, NoV * NoV * NoV);
+    float4 Y = float4(1.0, alpha, alpha * alpha, alpha * alpha * alpha);
+    float2x2 M1 = float2x2(0.99044, -1.28514, 1.29678, -0.755907);
+    float3x3 M2 = float3x3(1.0, 2.92338, 59.4188, 20.3225, -27.0302, 222.592, 121.563, 626.13, 316.627);
+    float2x2 M3 = float2x2(0.0365463, 3.32707, 9.0632, -9.04756);
+    float3x3 M4 = float3x3(1.0, 3.59685, -1.36772, 9.04401, -16.3174, 9.22949, 5.56589, 19.7886, -20.2123);
+    float bias = dot(mul(M1, X.xy), Y.xy) / dot(mul(M2, X.xyw), Y.xyw);
+    float scale = dot(mul(M3, X.xy), Y.xy) / dot(mul(M4, X.xzw), Y.xyw);
+    bias *= saturate(f0.g * 50.0);
+    return saturate(f0 * max(0.0, scale) + max(0.0, bias));
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= Width || dtid.y >= Height)
+    {
+        return;
+    }
+    int3 coord = int3(dtid.xy, 0);
+
+    // Optional HDR luma reactive mask runs for both sky and geometry pixels.
+    if ((Flags & 2u) != 0u)
+    {
+        float3 c = tColor.Load(coord).rgb;
+        float luma = (any(isnan(c)) || any(isinf(c)))
+            ? 0.0
+            : dot(max(c, 0.0), float3(0.2126, 0.7152, 0.0722));
+        uReactive[dtid.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+    }
+
+    float4 g0 = gDiffuse.Load(coord);
+    float4 g1 = gNormalRough.Load(coord);
+    float4 g2 = gSpecular.Load(coord);
+
+    // Unwritten / sky pixel guard.
+    if (!any(g1.rgb) && !any(g0.rgb) && !any(g2.rgb))
+    {
+        uDiffuse[dtid.xy] = float4(0.5, 0.5, 0.5, 1.0);
+        uSpec[dtid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        uNormals[dtid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        uRough[dtid.xy] = 1.0;
+        return;
+    }
+
+    float3 diffuse = (DiffuseIsSrgb != 0u) ? saturate(g0.rgb) : srgb_to_linear(g0.rgb);
+    float3 y = saturate(g2.rgb);
+    float3 y2 = y * y;
+    float3 spec_f0 = y2 * (2.0 - y2);
+    float3 nrm = decode_octahedral_12_12(g1.yzw);
+    float rough = saturate(1.0 - g1.x);
+
+    float NoV = 0.5;
+    if ((Flags & 1u) != 0u)
+    {
+        float2 uv = (float2(dtid.xy) + 0.5) / float2((float)Width, (float)Height);
+        float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        float3 ray = normalize(CamRight * (ndc.x / CamScaleX) + CamUp * (ndc.y / CamScaleY) - CamBack);
+        NoV = saturate(abs(dot(nrm, -ray)));
+    }
+    float3 spec = env_brdf_approx2(spec_f0, rough * rough, NoV);
+
+    uDiffuse[dtid.xy] = float4(diffuse, 1.0);
+    uSpec[dtid.xy] = float4(spec, 1.0);
+    uNormals[dtid.xy] = float4(nrm, rough);
+    uRough[dtid.xy] = rough;
+}
+"#;
+
+/// Maps typeless RGBA8/BGRA8 resource formats to concrete UNORM SRV formats
+/// so `CreateShaderResourceView` succeeds on `R8G8B8A8_TYPELESS` (`rtv0`).
+fn srv_format_for(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        other => other,
+    }
+}
+
+/// Builds an enhanced `crate::barriers::Texture` barrier on subresource 0 of
+/// `texture` with explicit `(sync, access, layout)` pairs.
+fn tex_barrier(
+    texture: &ID3D12Resource,
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+) -> crate::barriers::Texture {
+    let [mut barrier, _] = crate::barriers::around(
+        texture,
+        FIRST_SUBRESOURCE,
+        layout[0],
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    barrier.sync = sync;
+    barrier.access = access;
+    barrier.layout = layout;
+    barrier
+}
+
+/// Cached output texture set allocated at `size`.
+struct UnpackOutputs {
+    size: [u32; 2],
+    buffers: UnpackedBuffers,
+}
+
+/// Persistent D3D12 resources for the G-buffer unpack compute pass.
+struct UnpackPass {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    outputs: Mutex<Option<UnpackOutputs>>,
+}
+
+// SAFETY: D3D12 device-owned objects are free-threaded.
+unsafe impl Send for UnpackPass {}
+// SAFETY: as above.
+unsafe impl Sync for UnpackPass {}
+
+static UNPACK_FAILED: OnceLock<String> = OnceLock::new();
+
+fn unpack_give_up(why: String) {
+    if UNPACK_FAILED.set(why.clone()).is_ok() {
+        tracing::warn!("gbuffer: unpack compute pass disabled for session: {why}");
+    }
+}
+
+fn unpack_pass(device: &ID3D12Device) -> Option<&'static UnpackPass> {
+    if UNPACK_FAILED.get().is_some() {
+        return None;
+    }
+    static PASS: OnceLock<Option<UnpackPass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        UnpackPass::new(device)
+            .map_err(|e| unpack_give_up(format!("init failed ({e})")))
+            .ok()
+    })
+    .as_ref()
+}
+
+impl UnpackPass {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        use windows::core::s;
+
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let ranges = [
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 4,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 0,
+            },
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 5,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 4,
+            },
+        ];
+        let params = [
+            crate::host::root_param_constants(0, UNPACK_CONSTANTS_DWORDS),
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let code = crate::host::compile(UNPACK_HLSL, s!("main"), s!("cs_5_1"))?;
+
+        // SAFETY: descriptions point to live stack slices; serialized blob bytes
+        // are read before drop; root signature lives in `Self`.
+        unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+            let blob = blob.ok_or_else(windows::core::Error::empty)?;
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let pipeline: ID3D12PipelineState =
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })?;
+            let views: ID3D12DescriptorHeap =
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: UNPACK_HEAP_SIZE,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?;
+            Ok(Self {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+                root,
+                pipeline,
+                outputs: Mutex::new(None),
+            })
+        }
+    }
+
+    fn make_output_tex(
+        device: &ID3D12Device,
+        render: [u32; 2],
+        format: DXGI_FORMAT,
+    ) -> Option<ID3D12Resource> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: u64::from(render[0]),
+            Height: render[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: valid 2D UAV-enabled texture in default heap, initial COMMON layout.
+        let res = unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut resource,
+            )
+        };
+        let tex = match (res, resource) {
+            (Ok(()), Some(t)) => t,
+            (err, _) => {
+                tracing::warn!(
+                    width = render[0],
+                    height = render[1],
+                    format = format.0,
+                    error = ?err,
+                    "gbuffer: failed to allocate unpacked DLSS-RR texture"
+                );
+                return None;
+            }
+        };
+        crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, &tex);
+        crate::residency::set_resource(device, &tex, crate::residency::Priority::Critical);
+        Some(tex)
+    }
+
+    fn outputs(
+        &self,
+        device: &ID3D12Device,
+        render: [u32; 2],
+        need_reactive: bool,
+    ) -> Option<UnpackedBuffers> {
+        let mut slot = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_mut()
+            && existing.size == render
+        {
+            if need_reactive && existing.buffers.reactive_mask.is_none() {
+                existing.buffers.reactive_mask =
+                    Self::make_output_tex(device, render, DXGI_FORMAT_R8_UNORM);
+            }
+            let mut out = existing.buffers.clone();
+            if !need_reactive {
+                out.reactive_mask = None;
+            }
+            return Some(out);
+        }
+
+        let reactive_mask = if need_reactive {
+            Self::make_output_tex(device, render, DXGI_FORMAT_R8_UNORM)
+        } else {
+            None
+        };
+        let buffers = UnpackedBuffers {
+            diffuse_albedo: Self::make_output_tex(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
+            specular_albedo: Self::make_output_tex(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
+            normals: Self::make_output_tex(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
+            roughness: Self::make_output_tex(device, render, DXGI_FORMAT_R16_FLOAT)?,
+            reactive_mask,
+        };
+        tracing::info!(
+            size = format_args!("{}x{}", render[0], render[1]),
+            reactive = buffers.reactive_mask.is_some(),
+            "gbuffer: allocated unpacked DLSS-RR G-buffer textures"
+        );
+        *slot = Some(UnpackOutputs {
+            size: render,
+            buffers: buffers.clone(),
+        });
+        Some(buffers)
+    }
+}
+
+fn valid_camera_basis(cam: CameraBasis) -> Option<CameraBasis> {
+    let finite_vec = |v: [f32; 3]| v.iter().all(|x| x.is_finite());
+    (finite_vec(cam.right)
+        && finite_vec(cam.up)
+        && finite_vec(cam.back)
+        && cam.scale_x.is_finite()
+        && cam.scale_x.abs() > 1e-6
+        && cam.scale_y.is_finite()
+        && cam.scale_y.abs() > 1e-6)
+        .then_some(cam)
+}
+
+/// Runs the G-buffer unpack compute pass on `list`, converting RAGE's packed
+/// `rtv0..2` into linear `diffuse_albedo`, `specular_albedo` (`EnvBRDFApprox2`),
+/// `normals`, `roughness`, and optional HDR luma `reactive_mask` ready in
+/// `LAYOUT_SHADER_RESOURCE` for DLSS-RR.
+///
+/// Caller MUST invoke [`finish_unpack_barriers`] on the same `list` after
+/// DLSS-RR evaluation (or on fallback) to return all outputs to `LAYOUT_COMMON`.
+pub(crate) fn unpack_frame(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    render: [u32; 2],
+    targets: FrameTargets,
+    camera: Option<CameraBasis>,
+    reactive_color_src: Option<&ID3D12Resource>,
+) -> Option<UnpackedBuffers> {
+    if render[0] == 0 || render[1] == 0 {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let pass = unpack_pass(&host.device)?;
+
+    // Resolve through `dlss::input_resource` to honor alias-pool copies and
+    // record `NON_PIXEL_SHADER_RESOURCE` usage on `list`.
+    let diffuse_tex = crate::dlss::input_resource(list, targets.diffuse)?;
+    let normal_rough_tex = crate::dlss::input_resource(list, targets.normal_roughness)?;
+    let specular_tex = crate::dlss::input_resource(list, targets.specular)?;
+
+    let diffuse_copy = crate::resource::host_copy(targets.diffuse)?;
+    let normal_rough_copy = crate::resource::host_copy(targets.normal_roughness)?;
+    let specular_copy = crate::resource::host_copy(targets.specular)?;
+
+    // Ensure any title-managed input not currently in a shader-resource layout
+    // is bracketed symmetrically around the compute dispatch.
+    let mut input_to = Vec::with_capacity(3);
+    let mut input_back = Vec::with_capacity(3);
+    for copy in [&diffuse_copy, &normal_rough_copy, &specular_copy] {
+        if copy.rest().is_none() {
+            let layout = list.layout_of_now(copy, 0)?;
+            if layout == crate::barriers::LAYOUT_UNDEFINED {
+                return None;
+            }
+            if !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE) {
+                let [to, back] = crate::barriers::around(
+                    &copy.texture,
+                    FIRST_SUBRESOURCE,
+                    layout,
+                    ACCESS_SHADER_RESOURCE,
+                );
+                input_to.push(to);
+                input_back.push(back);
+            }
+        }
+    }
+
+    // SAFETY: live host resources.
+    let (d0, d1, d2) = unsafe {
+        (
+            diffuse_tex.GetDesc(),
+            normal_rough_tex.GetDesc(),
+            specular_tex.GetDesc(),
+        )
+    };
+    if d0.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d1.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d2.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d0.SampleDesc.Count != 1
+        || d1.SampleDesc.Count != 1
+        || d2.SampleDesc.Count != 1
+    {
+        return None;
+    }
+
+    let reactive_src = reactive_color_src.and_then(|tex| {
+        // SAFETY: live host resource passed from `dlss::dispatch`.
+        let d = unsafe { tex.GetDesc() };
+        (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1)
+            .then_some((tex, d.Format))
+    });
+
+    let unpacked = pass.outputs(&host.device, render, reactive_src.is_some())?;
+    let reactive_active = reactive_src.is_some() && unpacked.reactive_mask.is_some();
+
+    let slot_index = pass.next.fetch_add(1, Ordering::Relaxed) % UNPACK_SLOTS;
+    let base = slot_index * UNPACK_DESCRIPTORS_PER_SLOT;
+    let cpu = |offset: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: pass.cpu + ((base + offset) * pass.step) as usize,
+    };
+
+    let srv_desc = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: srv_format_for(format),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+    };
+    let uav_desc = |format: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV {
+                MipSlice: 0,
+                PlaneSlice: 0,
+            },
+        },
+    };
+
+    let srv0 = srv_desc(d0.Format);
+    let srv1 = srv_desc(d1.Format);
+    let srv2 = srv_desc(d2.Format);
+    let srv3 = srv_desc(
+        reactive_src
+            .map(|(_, fmt)| fmt)
+            .unwrap_or(DXGI_FORMAT_R16G16B16A16_FLOAT),
+    );
+    let uav_rgba16f = uav_desc(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    let uav_r16f = uav_desc(DXGI_FORMAT_R16_FLOAT);
+    let uav_r8unorm = uav_desc(DXGI_FORMAT_R8_UNORM);
+
+    let mut out_to_uav = Vec::with_capacity(5);
+    let mut out_to_srv = Vec::with_capacity(5);
+    for tex in [
+        &unpacked.diffuse_albedo,
+        &unpacked.specular_albedo,
+        &unpacked.normals,
+        &unpacked.roughness,
+    ] {
+        out_to_uav.push(tex_barrier(
+            tex,
+            [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+            [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+        ));
+        out_to_srv.push(tex_barrier(
+            tex,
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+        ));
+    }
+    if let Some(reactive) = &unpacked.reactive_mask {
+        out_to_uav.push(tex_barrier(
+            reactive,
+            [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+            [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+        ));
+        out_to_srv.push(tex_barrier(
+            reactive,
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+        ));
+    }
+
+    let cam = camera.and_then(valid_camera_basis);
+    let flags = u32::from(cam.is_some()) | (u32::from(reactive_active) << 1);
+    let (right, up, back, scale_x, scale_y) = match cam {
+        Some(c) => (c.right, c.up, c.back, c.scale_x, c.scale_y),
+        None => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 1.0, 1.0),
+    };
+    let constants = UnpackConstants {
+        width: render[0],
+        height: render[1],
+        diffuse_is_srgb: u32::from(srv0.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+        flags,
+        right,
+        scale_x,
+        up,
+        scale_y,
+        back,
+        _pad: 0.0,
+    };
+
+    crate::cardzones::own(list, "layer: G-buffer unpack for DLSS-RR");
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "G-buffer unpack (ours): RAGE MRT rtv0..2 -> linear DLSS-RR inputs".to_owned());
+
+    let cmd = &list.list;
+    // SAFETY: open host command list; ring-buffered descriptor slots in our
+    // process-lifetime shader-visible heap; inputs & outputs kept alive on
+    // `list`; barriers match layouts before and after dispatch.
+    unsafe {
+        host.device.CreateShaderResourceView(diffuse_tex, Some(&srv0), cpu(0));
+        crate::shows::wrote(cpu(0), Some(diffuse_tex), "gbuffer unpack SRV t0 (diffuse)");
+        host.device.CreateShaderResourceView(normal_rough_tex, Some(&srv1), cpu(1));
+        crate::shows::wrote(cpu(1), Some(normal_rough_tex), "gbuffer unpack SRV t1 (normal+roughness)");
+        host.device.CreateShaderResourceView(specular_tex, Some(&srv2), cpu(2));
+        crate::shows::wrote(cpu(2), Some(specular_tex), "gbuffer unpack SRV t2 (specular F0)");
+        match (reactive_active, reactive_src) {
+            (true, Some((color_tex, _))) => {
+                host.device.CreateShaderResourceView(color_tex, Some(&srv3), cpu(3));
+                crate::shows::wrote(cpu(3), Some(color_tex), "gbuffer unpack SRV t3 (HDR color)");
+            }
+            _ => {
+                host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv3), cpu(3));
+                crate::shows::wrote(cpu(3), None, "gbuffer unpack SRV t3 (null)");
+            }
+        }
+
+        host.device.CreateUnorderedAccessView(
+            &unpacked.diffuse_albedo,
+            None::<&ID3D12Resource>,
+            Some(&uav_rgba16f),
+            cpu(4),
+        );
+        crate::shows::wrote(cpu(4), Some(&unpacked.diffuse_albedo), "gbuffer unpack UAV u0 (diffuse)");
+        host.device.CreateUnorderedAccessView(
+            &unpacked.specular_albedo,
+            None::<&ID3D12Resource>,
+            Some(&uav_rgba16f),
+            cpu(5),
+        );
+        crate::shows::wrote(cpu(5), Some(&unpacked.specular_albedo), "gbuffer unpack UAV u1 (specular)");
+        host.device.CreateUnorderedAccessView(
+            &unpacked.normals,
+            None::<&ID3D12Resource>,
+            Some(&uav_rgba16f),
+            cpu(6),
+        );
+        crate::shows::wrote(cpu(6), Some(&unpacked.normals), "gbuffer unpack UAV u2 (normals)");
+        host.device.CreateUnorderedAccessView(
+            &unpacked.roughness,
+            None::<&ID3D12Resource>,
+            Some(&uav_r16f),
+            cpu(7),
+        );
+        crate::shows::wrote(cpu(7), Some(&unpacked.roughness), "gbuffer unpack UAV u3 (roughness)");
+        if let Some(reactive) = &unpacked.reactive_mask
+            && reactive_active
+        {
+            host.device.CreateUnorderedAccessView(
+                reactive,
+                None::<&ID3D12Resource>,
+                Some(&uav_r8unorm),
+                cpu(8),
+            );
+            crate::shows::wrote(cpu(8), Some(reactive), "gbuffer unpack UAV u4 (reactive mask)");
+        } else {
+            host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&uav_r8unorm),
+                cpu(8),
+            );
+            crate::shows::wrote(cpu(8), None, "gbuffer unpack UAV u4 (null)");
+        }
+
+        if !input_to.is_empty() {
+            crate::barriers::record_textures(cmd, &input_to);
+        }
+        crate::barriers::record_textures(cmd, &out_to_uav);
+
+        cmd.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        cmd.SetComputeRootSignature(&pass.root);
+        cmd.SetPipelineState(&pass.pipeline);
+        cmd.SetComputeRoot32BitConstants(
+            0,
+            UNPACK_CONSTANTS_DWORDS,
+            (&raw const constants).cast(),
+            0,
+        );
+        cmd.SetComputeRootDescriptorTable(
+            1,
+            D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: pass.gpu + u64::from(base * pass.step),
+            },
+        );
+        cmd.Dispatch(
+            render[0].div_ceil(UNPACK_GROUP_SIZE),
+            render[1].div_ceil(UNPACK_GROUP_SIZE),
+            1,
+        );
+
+        crate::barriers::record_textures(cmd, &out_to_srv);
+        if !input_back.is_empty() {
+            crate::barriers::record_textures(cmd, &input_back);
+        }
+    }
+
+    list.hold(Box::new((diffuse_copy, normal_rough_copy, specular_copy)));
+    list.keep(&unpacked.diffuse_albedo);
+    list.keep(&unpacked.specular_albedo);
+    list.keep(&unpacked.normals);
+    list.keep(&unpacked.roughness);
+    if let Some(reactive) = &unpacked.reactive_mask {
+        list.keep(reactive);
+    }
+    if let Some((color_tex, _)) = reactive_src
+        && reactive_active
+    {
+        list.keep(color_tex);
+    }
+    state.after_foreign(list);
+
+    Some(unpacked)
+}
+
+/// Transitions all unpacked DLSS-RR textures (including optional `reactive_mask`)
+/// from `LAYOUT_SHADER_RESOURCE` back to `LAYOUT_COMMON` once DLSS-RR evaluation
+/// has been recorded on `list`.
+pub(crate) fn finish_unpack_barriers(list: &HostList, unpacked: &UnpackedBuffers) {
+    let mut barriers = Vec::with_capacity(5);
+    for tex in [
+        &unpacked.diffuse_albedo,
+        &unpacked.specular_albedo,
+        &unpacked.normals,
+        &unpacked.roughness,
+    ] {
+        barriers.push(tex_barrier(
+            tex,
+            [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            [ACCESS_SHADER_RESOURCE, ACCESS_COMMON],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON],
+        ));
+    }
+    if let Some(reactive) = &unpacked.reactive_mask {
+        barriers.push(tex_barrier(
+            reactive,
+            [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            [ACCESS_SHADER_RESOURCE, ACCESS_COMMON],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON],
+        ));
+    }
+    crate::barriers::record_textures(&list.list, &barriers);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1317,5 +2281,154 @@ mod tests {
         assert_eq!(out.len(), 512);
         assert_eq!(&out[..268], &src[..]);
         assert!(out[268..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn select_gbuffer_pass_prefers_pass3_over_pass5_and_pass2() {
+        // Fixtures matching the live 2000x832 GTA VI Phase 0 manifest.
+        let render = [2000, 832];
+        let depth_ptr: usize = 0x15f96212410;
+        let vectors_ptr: usize = 0x162b956ca20;
+
+        let pass2 = MrtPass {
+            rtvs: vec![
+                target(0x15f962118b0, 10, 2000, 832),
+                target(0x162c51cb080, 42, 2000, 832),
+            ],
+            depth: Some(target(0x1630833f3d0, 44, 2000, 832)),
+            bind_count: 1,
+            first_seen: 0,
+        };
+        let pass5 = MrtPass {
+            rtvs: vec![
+                target(0x16309aeeb30, 27, 2000, 832),
+                target(0x16309aeea50, 28, 2000, 832),
+                target(0x16309aee7b0, 28, 2000, 832),
+                target(0x16309aeedd0, 28, 2000, 832),
+                target(0x16309aee5f0, 28, 2000, 832),
+                target(0x16309aef850, 28, 2000, 832),
+            ],
+            depth: Some(target(depth_ptr, 19, 2000, 832)),
+            bind_count: 20, // even with higher bind_count, Pass 3 wins via rtv4 == vectors
+            first_seen: 1,
+        };
+        let pass3 = MrtPass {
+            rtvs: vec![
+                target(0x16309aeeb30, 27, 2000, 832),
+                target(0x16309aeea50, 28, 2000, 832),
+                target(0x16309aee7b0, 28, 2000, 832),
+                target(0x16309aeedd0, 28, 2000, 832),
+                target(vectors_ptr, 34, 2000, 832),
+                target(0x16309aee6d0, 28, 2000, 832),
+            ],
+            depth: Some(target(depth_ptr, 19, 2000, 832)),
+            bind_count: 8,
+            first_seen: 2,
+        };
+        let pass6 = MrtPass {
+            rtvs: vec![
+                target(0x162fd0b4c00, 41, 2000, 832),
+                target(0x162fd0b54c0, 61, 2000, 832),
+                target(0x162fd0b4ea0, 61, 2000, 832),
+            ],
+            depth: Some(target(depth_ptr, 19, 2000, 832)),
+            bind_count: 50,
+            first_seen: 3,
+        };
+
+        let passes = vec![pass2.clone(), pass5.clone(), pass3, pass6.clone()];
+        assert_eq!(
+            select_gbuffer_pass(&passes, render, depth_ptr as This, vectors_ptr as This),
+            Some(2)
+        );
+
+        // When only Pass 5 is present (without Pass 3), Pass 5 still matches
+        // via rtv0..2 RGBA8 + depth == dsv (beating Pass 6's non-RGBA8 formats).
+        let passes_no_3 = vec![pass2.clone(), pass5, pass6.clone()];
+        assert_eq!(
+            select_gbuffer_pass(&passes_no_3, render, depth_ptr as This, vectors_ptr as This),
+            Some(1)
+        );
+
+        // Non-RGBA8 passes (e.g. Pass 4 with R16G16F in slot 2, or Pass 6 with
+        // R32F/R8/R8) MUST be rejected rather than falling back to invalid data.
+        let pass4 = MrtPass {
+            rtvs: vec![
+                target(0x16309aeeb30, 27, 2000, 832),
+                target(0x16309aeea50, 28, 2000, 832),
+                target(vectors_ptr, 34, 2000, 832),
+            ],
+            depth: Some(target(depth_ptr, 19, 2000, 832)),
+            bind_count: 2,
+            first_seen: 4,
+        };
+        let non_gbuffer = vec![pass2, pass4, pass6];
+        assert_eq!(
+            select_gbuffer_pass(&non_gbuffer, render, depth_ptr as This, vectors_ptr as This),
+            None
+        );
+    }
+
+    #[test]
+    fn srv_format_mapping_and_hlsl_compile_cs_5_1() {
+        use windows::core::s;
+
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_R8G8B8A8_TYPELESS),
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_R8G8B8A8_UNORM),
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        );
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_B8G8R8A8_TYPELESS),
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+
+        let bytecode = crate::host::compile(UNPACK_HLSL, s!("main"), s!("cs_5_1"))
+            .expect("G-buffer unpack HLSL must compile as cs_5_1");
+        assert!(bytecode.len() > 64, "compiled DXBC bytecode unexpectedly small");
+        assert_eq!(&bytecode[..4], b"DXBC");
+    }
+
+    #[test]
+    fn valid_camera_basis_rejects_zero_or_non_finite_scales() {
+        let good = CameraBasis {
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            back: [0.0, -1.0, 0.0],
+            scale_x: 0.75,
+            scale_y: 1.8,
+        };
+        assert!(valid_camera_basis(good).is_some());
+        assert!(valid_camera_basis(CameraBasis { scale_x: 0.0, ..good }).is_none());
+        assert!(valid_camera_basis(CameraBasis { scale_y: f32::NAN, ..good }).is_none());
+        assert!(valid_camera_basis(CameraBasis { right: [f32::INFINITY, 0.0, 0.0], ..good }).is_none());
+    }
+
+    #[test]
+    fn cached_targets_expire_after_max_miss_streak() {
+        let render = [2000, 832];
+        let ptrs = [0x1000, 0x2000, 0x3000];
+        let mut state = FrameState::default();
+        state.record_hit(render, ptrs);
+
+        // Miss 1 and 2 bridge ordering jitter; miss 3 expires the cache.
+        assert_eq!(state.take_cached_on_miss(render), Some(ptrs));
+        assert_eq!(state.take_cached_on_miss(render), Some(ptrs));
+        assert_eq!(state.take_cached_on_miss(render), None);
+        assert!(state.last_targets.is_none());
+
+        // A strict hit resets the streak cleanly.
+        state.record_hit(render, ptrs);
+        assert_eq!(state.cache_miss_streak, 0);
+        assert_eq!(state.take_cached_on_miss(render), Some(ptrs));
+        // Resolution mismatch returns None.
+        assert_eq!(state.take_cached_on_miss([1920, 1080]), None);
     }
 }

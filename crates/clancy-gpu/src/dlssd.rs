@@ -7,7 +7,7 @@
 //! third-party DLL is ever bundled or tracked in this repository.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
@@ -82,6 +82,52 @@ static CAPABLE: AtomicU8 = AtomicU8::new(CAP_UNCHECKED);
 static UNAVAILABLE_REASON: Mutex<Option<String>> = Mutex::new(None);
 /// True when DLSS Ray Reconstruction is opted in AND NGX probed ready.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Frames evaluated by DLSS Ray Reconstruction in this session (since last toggle).
+static EVALUATED: AtomicU64 = AtomicU64::new(0);
+/// Frames where DLSS-RR fell back to standard DLSS-SR (missing G-buffer / unpack / NGX error).
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+/// Most recent fallback reason (for F10 status); logged once per distinct reason.
+static LAST_FALLBACK: Mutex<Option<String>> = Mutex::new(None);
+/// True while the most recent dispatch ran on DLSS-RR rather than falling back to SR.
+static LAST_EVAL_OK: AtomicBool = AtomicBool::new(false);
+
+/// Records a successful DLSS Ray Reconstruction frame evaluation.
+#[inline]
+pub(crate) fn note_evaluated() {
+    let prev = EVALUATED.fetch_add(1, Ordering::Relaxed);
+    LAST_EVAL_OK.store(true, Ordering::Relaxed);
+    if prev == 0 {
+        tracing::info!(
+            preset = preset_name(preset()),
+            "DLSS Ray Reconstruction: first frame evaluated via direct NGX"
+        );
+    }
+}
+
+/// Records a fallback from DLSS Ray Reconstruction to standard DLSS-SR for the
+/// current frame. Logs a warning once per distinct reason (no per-frame spam).
+pub(crate) fn note_fallback(reason: &str) {
+    FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    LAST_EVAL_OK.store(false, Ordering::Relaxed);
+    if let Ok(mut guard) = LAST_FALLBACK.lock()
+        && guard.as_deref() != Some(reason)
+    {
+        tracing::warn!(reason, "DLSS Ray Reconstruction: falling back to DLSS-SR (said once per reason)");
+        *guard = Some(reason.to_owned());
+    }
+}
+
+/// Number of frames evaluated by DLSS Ray Reconstruction since enabled.
+#[inline]
+pub fn evaluated_count() -> u64 {
+    EVALUATED.load(Ordering::Relaxed)
+}
+
+/// Number of frames that fell back from DLSS-RR to DLSS-SR since enabled.
+#[inline]
+pub fn fallback_count() -> u64 {
+    FALLBACKS.load(Ordering::Relaxed)
+}
 
 /// Whether `CLANCY_DLSS_RR=1` was set in the process environment.
 fn env_requested() -> bool {
@@ -118,6 +164,12 @@ pub fn set(on: bool) {
     WANTED.store(if on { WANT_ON } else { WANT_OFF }, Ordering::Release);
     if !on {
         ACTIVE.store(false, Ordering::Release);
+        EVALUATED.store(0, Ordering::Relaxed);
+        FALLBACKS.store(0, Ordering::Relaxed);
+        LAST_EVAL_OK.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = LAST_FALLBACK.lock() {
+            *guard = None;
+        }
         return;
     }
     match CAPABLE.load(Ordering::Acquire) {
@@ -137,7 +189,20 @@ pub fn status() -> String {
         return String::new();
     }
     match CAPABLE.load(Ordering::Acquire) {
-        CAP_READY => format!("on (direct NGX, preset {})", preset_name(preset())),
+        CAP_READY => {
+            if LAST_EVAL_OK.load(Ordering::Relaxed) {
+                format!("on (direct NGX, preset {})", preset_name(preset()))
+            } else if FALLBACKS.load(Ordering::Relaxed) > 0 {
+                let why = LAST_FALLBACK
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "missing G-buffer".to_owned());
+                format!("fallback to DLSS-SR ({why})")
+            } else {
+                format!("on (direct NGX, preset {})", preset_name(preset()))
+            }
+        }
         CAP_UNAVAILABLE => {
             let why = UNAVAILABLE_REASON
                 .lock()
@@ -375,6 +440,8 @@ pub struct EvalInputs<'a> {
     pub diffuse_hit_distance: Option<&'a ID3D12Resource>,
     /// Optional specular motion vectors (`GBuffer.SpecularMvec`).
     pub specular_mvec: Option<&'a ID3D12Resource>,
+    /// Optional reactive / bias-current-color mask (`DLSS.Input.Bias.Current.Color.Mask`).
+    pub reactive_mask: Option<&'a ID3D12Resource>,
     /// Optional row-major 4x4 world-to-view matrix (`WorldToViewMatrix`).
     pub world_to_view: Option<[[f32; 4]; 4]>,
     /// Optional row-major 4x4 view-to-clip projection matrix (`ViewToClipMatrix`).
@@ -550,6 +617,10 @@ impl Feature {
             c"GBuffer.SpecularMvec",
             inputs.specular_mvec.map_or(std::ptr::null_mut(), Interface::as_raw),
         );
+        map.set_resource(
+            c"DLSS.Input.Bias.Current.Color.Mask",
+            inputs.reactive_mask.map_or(std::ptr::null_mut(), Interface::as_raw),
+        );
 
         // Matrices are copied synchronously during `EvaluateFeature`; keep local
         // stack bindings alive through the call.
@@ -571,11 +642,18 @@ impl Feature {
         map.set_i32(c"Reset", i32::from(inputs.reset));
         map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", inputs.render[0]);
         map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", inputs.render[1]);
-        map.set_f32(c"DLSS.Pre.Exposure", if inputs.pre_exposure == 0.0 { 1.0 } else { inputs.pre_exposure });
-        map.set_f32(
-            c"DLSS.Exposure.Scale",
-            if inputs.exposure_scale == 0.0 { 1.0 } else { inputs.exposure_scale },
-        );
+        let pre_exp = if inputs.pre_exposure.is_finite() && inputs.pre_exposure > 0.0 {
+            inputs.pre_exposure
+        } else {
+            1.0
+        };
+        let exp_scale = if inputs.exposure_scale.is_finite() && inputs.exposure_scale > 0.0 {
+            inputs.exposure_scale
+        } else {
+            1.0
+        };
+        map.set_f32(c"DLSS.Pre.Exposure", pre_exp);
+        map.set_f32(c"DLSS.Exposure.Scale", exp_scale);
         map.set_f32(c"FrameTimeDeltaInMsec", inputs.frame_time_ms);
 
         // SAFETY: open host command list, live NGX Ray Reconstruction feature and parameter map.
@@ -1204,6 +1282,7 @@ mod tests {
                     specular_hit_distance: None,
                     diffuse_hit_distance: None,
                     specular_mvec: None,
+                    reactive_mask: None,
                     world_to_view: Some(view),
                     view_to_clip: Some(proj),
                     render: [rw, rh],

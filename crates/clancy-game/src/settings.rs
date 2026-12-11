@@ -40,6 +40,8 @@ pub enum Target {
     /// What answers the title's upscaler (`clancy_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    /// NVIDIA DLSS Ray Reconstruction (`clancy_gpu::dlssd`): 0 off, 1 on.
+    DlssRr,
     /// The upscaled picture's sharpening (`clancy_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -107,6 +109,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::DlssRr => Some("off"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -142,6 +145,7 @@ impl Target {
             | Target::ReflexWarp
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::DlssRr
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -425,6 +429,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("CLANCY_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "dlss_rr",
+        page: Page::Picture,
+        label: "DLSS Ray Reconstruction (Experimental)",
+        about: "Replaces DLSS Super Resolution with NVIDIA DLSS Ray Reconstruction via local nvngx_dlssd.dll (in bin\\dlss), using the title's unpacked G-buffer (albedo, specular, normals, roughness). Needs DLSS upscaling. NVIDIA cards.",
+        target: Target::DlssRr,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("CLANCY_DLSS_RR"),
     },
     Setting {
         key: "upscaler_sharpening",

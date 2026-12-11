@@ -296,6 +296,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Sonnen-SS-Schatten",
         "setting.directional_shadow_quality.about": "Qualität der Sonnenschatten.",
         "setting.directional_shadow_quality.label": "Sonnenschatten",
+        "setting.dlss_rr.about": "Ersetzt DLSS Super Resolution durch NVIDIA DLSS Ray Reconstruction über eine lokale nvngx_dlssd.dll (in bin\\dlss) mithilfe des entpackten G-Buffers (Albedo, Specular, Normalen, Rauheit). Erfordert DLSS-Upscaling. NVIDIA-Karten.",
+        "setting.dlss_rr.label": "DLSS Ray Reconstruction (Experimentell)",
         "setting.exposure.about": "Live-Helligkeitskorrektur in EV für das fertige Bild (-2,0 bis +2,0 EV). Wirkt sofort.",
         "setting.exposure.label": "Belichtung (EV)",
         "setting.film_grain.about": "Experimentell: das Rauschen, das das Spiel über das Bild legt. Aus entfernt es. Im Spiel noch nicht bestätigt. Nur Spielversion 1.0.2.1.",

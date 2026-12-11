@@ -293,6 +293,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Güneş ekran gölgeleri",
         "setting.directional_shadow_quality.about": "Güneş gölgelerinin kalitesi.",
         "setting.directional_shadow_quality.label": "Güneş gölge kalitesi",
+        "setting.dlss_rr.about": "Yerel nvngx_dlssd.dll (bin\\dlss içinde) ve oyunun açılmış G-buffer verileriyle (albedo, speküler, normaller, pürüzlülük) DLSS Super Resolution yerine NVIDIA DLSS Ray Reconstruction kullanır. DLSS ölçekleme gerekir. NVIDIA kartlar.",
+        "setting.dlss_rr.label": "DLSS Ray Reconstruction (Deneysel)",
         "setting.exposure.about": "Son görüntü için canlı parlaklık EV sapması (-2,0 ile +2,0 EV). Yeniden başlatmadan çalışır.",
         "setting.exposure.label": "Pozlama (EV)",
         "setting.film_grain.about": "Deneysel: oyunun görüntünün üzerine bindirdiği gren. Kapalı, onu kaldırır. Oyunda henüz doğrulanmadı. Yalnızca oyun sürümü 1.0.2.1.",

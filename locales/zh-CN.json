@@ -296,6 +296,8 @@
         "setting.directional_screen_space_shadow_quality.label": "太阳屏幕阴影",
         "setting.directional_shadow_quality.about": "太阳阴影品质。",
         "setting.directional_shadow_quality.label": "太阳阴影品质",
+        "setting.dlss_rr.about": "通过本地 nvngx_dlssd.dll（位于 bin\\dlss）并利用游戏解包后的 G-buffer（漫反射反照率、镜面反射、法线、粗糙度），以 NVIDIA DLSS 光线重建替代 DLSS 超分辨率。需要启用 DLSS 缩放。NVIDIA 显卡。",
+        "setting.dlss_rr.label": "DLSS Ray Reconstruction（实验性）",
         "setting.exposure.about": "成品画面的实时亮度 EV 偏移（-2.0 到 +2.0 EV），无需重启立即生效。",
         "setting.exposure.label": "曝光 (EV)",
         "setting.film_grain.about": "实验性：游戏叠加在画面上的噪点。关闭即可去除。尚未在游戏中确认。仅限游戏版本 1.0.2.1。",

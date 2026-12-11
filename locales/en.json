@@ -293,6 +293,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Sun screen-space shadows",
         "setting.directional_shadow_quality.about": "Quality of the sun's shadows.",
         "setting.directional_shadow_quality.label": "Sun shadow quality",
+        "setting.dlss_rr.about": "Replaces DLSS Super Resolution with NVIDIA DLSS Ray Reconstruction via local nvngx_dlssd.dll (in bin\\dlss), using the title's unpacked G-buffer (albedo, specular, normals, roughness). Needs DLSS upscaling. NVIDIA cards.",
+        "setting.dlss_rr.label": "DLSS Ray Reconstruction (Experimental)",
         "setting.exposure.about": "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
         "setting.exposure.label": "Exposure (EV)",
         "setting.film_grain.about": "Experimental: the noise the title lays over the picture. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",

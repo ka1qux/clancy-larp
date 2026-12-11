@@ -296,6 +296,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Ombres solaires écran",
         "setting.directional_shadow_quality.about": "Qualité des ombres du soleil.",
         "setting.directional_shadow_quality.label": "Ombres du soleil",
+        "setting.dlss_rr.about": "Remplace DLSS Super Resolution par NVIDIA DLSS Ray Reconstruction via une nvngx_dlssd.dll locale (dans bin\\dlss), en utilisant le G-buffer décompressé du jeu (albédo, spéculaire, normales, rugosité). Nécessite l'upscaling DLSS. Cartes NVIDIA.",
+        "setting.dlss_rr.label": "DLSS Ray Reconstruction (Expérimental)",
         "setting.exposure.about": "Décalage de luminosité en direct en EV pour l'image finale (-2,0 à +2,0 EV). Sans redémarrage.",
         "setting.exposure.label": "Exposition (EV)",
         "setting.film_grain.about": "Expérimental : le bruit que le jeu superpose à l'image. Désactivé le retire. Pas encore confirmé en jeu. Version 1.0.2.1 du jeu uniquement.",
