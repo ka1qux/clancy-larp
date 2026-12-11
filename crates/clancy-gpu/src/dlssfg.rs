@@ -409,11 +409,26 @@ pub struct Camera {
 }
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
+static LATEST_CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// Sets what reads the title's latest simulation camera from any thread
+/// (`v.index[0]`), used by Reflex 2 Frame Warp (`crate::latewarp`) at present.
+pub fn set_latest_camera_source(source: fn() -> Option<Camera>) {
+    let _ = LATEST_CAMERA_SOURCE.set(source);
+}
+
+pub(crate) fn has_camera_source() -> bool {
+    CAMERA_SOURCE.get().is_some()
+}
+
+pub(crate) fn latest_camera() -> Option<Camera> {
+    LATEST_CAMERA_SOURCE.get().and_then(|read| read())
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -453,6 +468,9 @@ pub fn prepare() -> Vec<String> {
             n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
         },
     ));
+    if let Some(line) = crate::latewarp::prepare() {
+        lines.push(line);
+    }
     lines
 }
 
@@ -935,8 +953,9 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) and Intel's (`crate::xefg`) take the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::on() {
+    // Streamline's frame generation (`crate::slfg`), Intel's (`crate::xefg`),
+    // and Reflex 2 Frame Warp (`crate::latewarp`) take the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::on() && !crate::latewarp::active() {
         return;
     }
     let _zone = clancy_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1073,6 +1092,45 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
 
 /// The state our input copies rest in between lists.
 pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
+
+/// Inputs captured from the title's upscaler dispatch for Reflex 2 Frame Warp
+/// (`crate::latewarp`). Copies rest in [`INPUT_REST`] (`NON_PIXEL_SHADER_RESOURCE`).
+pub(crate) struct LatewarpInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) render: [u32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) planes: [f32; 2],
+    pub(crate) fov: f32,
+    pub(crate) depth_inverted: bool,
+    pub(crate) camera: Option<Camera>,
+    pub(crate) keep: Box<dyn std::any::Any + Send>,
+}
+
+/// Takes the last submitted upscaler inputs for Reflex 2 Frame Warp.
+pub(crate) fn take_for_latewarp() -> Option<LatewarpInputs> {
+    let i = held(&SUBMITTED).take()?;
+    for (size, (width, height, _)) in [i.render, i.vectors_size].into_iter().zip(i.copies.made_for) {
+        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+            return None;
+        }
+    }
+    Some(LatewarpInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        render: i.render,
+        vectors_size: i.vectors_size,
+        jitter: i.jitter,
+        reset: i.reset,
+        planes: i.planes,
+        fov: i.fov,
+        depth_inverted: i.depth_inverted,
+        camera: i.camera,
+        keep: Box::new(i.copies),
+    })
+}
 
 type M4 = [[f64; 4]; 4];
 
@@ -2164,18 +2222,13 @@ pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
+    hudless: &mut Option<ID3D12Resource>,
     over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
-    // The frame's colour without the interface: this present's texture joins the
-    // ring of textures the title presents, and the first copy submitted for it
-    // since its last present, if any, is it (`crate::hudless`). Consumed
-    // here whether or not this frame is generated: a copy of an earlier
-    // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
@@ -2191,6 +2244,7 @@ pub(crate) fn present(
     if each == 0 {
         return false;
     }
+    let hudless = hudless.take();
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {

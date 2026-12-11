@@ -786,6 +786,55 @@ pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+pub(crate) fn init_ngx_for_test(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    search_dir: &str,
+) -> Result<Ngx, String> {
+    let (module, core) = load_core()?;
+    let init: InitProjectId = unsafe { std::mem::transmute(export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?) };
+    let capability: GetParams = unsafe { std::mem::transmute(export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?) };
+    let allocate: GetParams = unsafe { std::mem::transmute(export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?) };
+    let destroy: DestroyParams = unsafe { std::mem::transmute(export(module, c"NVSDK_NGX_D3D12_DestroyParameters")?) };
+    let create: CreateFeature = unsafe { std::mem::transmute(export(module, c"NVSDK_NGX_D3D12_CreateFeature")?) };
+    let evaluate: EvaluateFeature = unsafe { std::mem::transmute(export(module, c"NVSDK_NGX_D3D12_EvaluateFeature")?) };
+    let release: ReleaseFeature = unsafe { std::mem::transmute(export(module, c"NVSDK_NGX_D3D12_ReleaseFeature")?) };
+    let wdir: &'static [u16] = Box::leak(wide(search_dir).into_boxed_slice());
+    let paths: &'static [*const u16] = Box::leak(Box::new([wdir.as_ptr()]));
+    unsafe extern "C" fn test_log(message: *const u8, _level: u32, _feature: i32) {
+        if !message.is_null() {
+            let s = unsafe { std::ffi::CStr::from_ptr(message.cast()) }.to_string_lossy();
+            eprintln!("[NGX] {}", s.trim_end());
+        }
+    }
+    let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
+        paths: paths.as_ptr(),
+        path_count: 1,
+        internal: std::ptr::null_mut(),
+        log: Some(test_log),
+        log_level: 1,
+        other_sinks_off: false,
+    }));
+    let data = wide(&std::env::temp_dir().to_string_lossy());
+    const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
+    let rc = unsafe {
+        init(
+            PROJECT.as_ptr().cast(),
+            NGX_ENGINE_CUSTOM,
+            c"1.0".as_ptr().cast(),
+            data.as_ptr(),
+            device.as_raw(),
+            NGX_VERSION_API,
+            info,
+        )
+    };
+    if !succeeded(rc) {
+        return Err(format!("NGX init failed ({}; core {core})", result_text(rc)));
+    }
+    let layout = probe(allocate, destroy).ok_or("NGX parameter layout probe failed")?;
+    Ok(Ngx { capability, allocate, destroy, create, evaluate, release, layout, preset: PRESET_M, negate_jitter: false })
+}
+
 /// A UTF-16 string, terminated.
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -998,11 +1047,29 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own (or `dlss\` beside `clancy.exe`).
+    // The model's folder, searched after the program's own (or `dlss\` beside `clancy.exe`),
+    // plus `streamline\` beside `clancy.exe` if present so locally staged NGX modules such as
+    // `nvngx_latewarp.dll` are discovered from either folder.
     let model = model_folder();
-    // Kept for the run: NGX may look in the folder after init returns.
+    let mut search_dirs: Vec<String> = Vec::new();
+    if let Some(m) = &model {
+        search_dirs.push(m.clone());
+    }
+    if let Some(sl_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("streamline")))
+        .filter(|d| d.is_dir())
+        .map(|d| d.display().to_string())
+        && !search_dirs.iter().any(|existing| existing.eq_ignore_ascii_case(&sl_dir))
+    {
+        search_dirs.push(sl_dir);
+    }
+    // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        search_dirs
+            .iter()
+            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+            .collect(),
     );
     let log = std::env::var_os("CLANCY_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
