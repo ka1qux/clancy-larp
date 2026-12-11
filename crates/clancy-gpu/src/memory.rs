@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use clancy_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
+use clancy_shader::emit::{MEMORY_FAULTS, memory_pages};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::askwhy::{Ask, Who};
@@ -233,7 +233,7 @@ impl Memory {
             Some((buffer, data.cast::<u32>(), gpu))
         };
         tracing::debug!("title memory by address: a shader reads or writes through raw addresses");
-        let dwords = u64::from(MEMORY_PAGES) * 2;
+        let dwords = u64::from(memory_pages()) * 2;
         // The directory is in the card's memory where the host can map it
         // there: every access of a shader that walks a structure reads it
         // first, and the next node's address waits for the read. In the
@@ -268,7 +268,7 @@ impl Memory {
         let faults = make(fault_dwords, "faults")?;
         Some(Memory {
             directory,
-            copy_numbers: vec![0; MEMORY_PAGES as usize],
+            copy_numbers: vec![0; memory_pages() as usize],
             faults,
             copies: Vec::new(),
             by_shadow: HashMap::new(),
@@ -287,7 +287,7 @@ impl Memory {
     fn map(&mut self, address: u64) -> Result<(), &'static str> {
         let page = address / PAGE;
         // The last entry stays empty: addresses past the directory read it.
-        if page >= u64::from(MEMORY_PAGES) - 1 {
+        if page >= u64::from(memory_pages()) - 1 {
             return Err("past the directory");
         }
         let n = self.copy_number(page);
@@ -359,7 +359,7 @@ impl Memory {
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
                 let mut at = first.next_multiple_of(PAGE);
-                while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+                while at + PAGE <= first + len && at / PAGE < u64::from(memory_pages()) - 1 {
                     if self.copy_number(at / PAGE) == 0 {
                         self.fill(
                             at / PAGE,

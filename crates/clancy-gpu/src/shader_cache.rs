@@ -120,6 +120,9 @@ fn build() -> &'static [u8; 32] {
         if clancy_shader::emit::rt_omm() {
             hash.update(b"CLANCY_RT_OMM=1\0");
         }
+        if clancy_shader::emit::memory_pages() != clancy_shader::emit::MEMORY_PAGES {
+            hash.update(b"CLANCY_MEMORY_40BIT=1\0");
+        }
         // And which clean-up passes ran over the translated code.
         hash.update(&clancy_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
