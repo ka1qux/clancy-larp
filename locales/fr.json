@@ -461,6 +461,8 @@
         "setting.texture_upgrades_a_frame.label": "Hausses texture/image",
         "setting.timecycle_quality.about": "Qualité des effets du cycle jour/nuit.",
         "setting.timecycle_quality.label": "Qualité cycle jour/nuit",
+        "setting.title_denoisers.about": "Expérimental : désactive au démarrage les débruiteurs ray tracing natifs du jeu pour DLSS Ray Reconstruction : on (par défaut), reflections (désactive les filtres spatiaux de reflets) ou off (réinitialise aussi l'historique temporel des reflets et de la GI). Build 1.0.2.1 uniquement ; effet au prochain démarrage.",
+        "setting.title_denoisers.label": "Débruiteurs RT du jeu",
         "setting.transfer_queues_enabled.about": "Autorise le titre à utiliser ses files de transfert.",
         "setting.transfer_queues_enabled.label": "Files de transfert",
         "setting.tree_quality.about": "Qualité des arbres.",

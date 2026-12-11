@@ -1743,8 +1743,11 @@ fn try_eval_rr(
     }
 
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
-    let camera = crate::dlssfg::current_camera_for_rr(planes, fov, depth_inverted);
+    let aspect = render[0] as f32 / render[1].max(1) as f32;
+    let camera = crate::dlssfg::current_camera_for_rr(planes, fov, depth_inverted)
+        .or_else(|| crate::gbuffer::fallback_camera_for_rr(planes, fov, aspect, depth_inverted));
     let reactive_color_src = title_reactive.is_none().then_some(color);
+    let hit_held = crate::gbuffer::take_hit_distance();
     let Some(unpacked) = crate::gbuffer::unpack_frame(
         list,
         state,
@@ -1752,6 +1755,7 @@ fn try_eval_rr(
         targets,
         camera.map(|(_, _, basis)| basis),
         reactive_color_src,
+        hit_held,
     ) else {
         ctx.rr_streak.store(0, Relaxed);
         crate::dlssd::note_fallback("G-buffer unpack pass failed");
@@ -1766,7 +1770,7 @@ fn try_eval_rr(
         let mut slot = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner());
         let fits = slot
             .as_ref()
-            .is_some_and(|f| f.fits(render, upscale, auto_exposure, crate::dlssd::RoughnessMode::Unpacked));
+            .is_some_and(|f| f.fits(render, upscale, auto_exposure, crate::dlssd::RoughnessMode::PackedInNormalsW));
         let mut refused = ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner());
         if fits {
             (slot.clone(), None)
@@ -1823,8 +1827,8 @@ fn try_eval_rr(
         diffuse_albedo: &unpacked.diffuse_albedo,
         specular_albedo: &unpacked.specular_albedo,
         normals: &unpacked.normals,
-        roughness: Some(&unpacked.roughness),
-        specular_hit_distance: None,
+        roughness: None,
+        specular_hit_distance: unpacked.specular_hit_distance.as_ref(),
         diffuse_hit_distance: None,
         specular_mvec: None,
         reactive_mask: title_reactive.or(unpacked.reactive_mask.as_ref()),
@@ -1856,7 +1860,18 @@ fn try_eval_rr(
                 let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(idle_sr);
             }
-            crate::dlssd::note_evaluated();
+            let reactive_src = if title_reactive.is_some() {
+                "title"
+            } else if unpacked.reactive_mask.is_some() {
+                "hdr-luma"
+            } else {
+                "none"
+            };
+            crate::dlssd::note_evaluated(
+                camera.is_some(),
+                unpacked.specular_hit_distance.is_some(),
+                reactive_src,
+            );
             crate::overlay::perf::note_upscale([render[0], render[1]], [0, 0]);
             Some(rr_reset)
         }

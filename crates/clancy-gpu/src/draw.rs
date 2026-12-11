@@ -4429,6 +4429,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -5305,6 +5306,81 @@ impl State {
             &self.compute
         } else {
             &self.graphics
+        }
+    }
+
+    /// Resolves a texture resource pointer bound in descriptor table `slot` at
+    /// `offset_dwords` (4-byte descriptor slots).
+    fn resolve_table_resource(&self, compute: bool, slot: u8, offset_dwords: u32) -> Option<usize> {
+        let &Root::Table(table) = self.roots_ref(compute).get(usize::from(slot))? else {
+            return None;
+        };
+        let view = crate::descriptor::view(table.wrapping_add(u64::from(offset_dwords) * 4))?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        match view {
+            crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..) => {
+                Some(r)
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads `count` little-endian `u32` words starting at `byte_offset` from a
+    /// constant/buffer view bound in descriptor table `slot` at `offset_dwords`.
+    fn probe_view_words(
+        &self,
+        compute: bool,
+        slot: u8,
+        offset_dwords: u32,
+        byte_offset: u64,
+        count: usize,
+    ) -> Vec<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table.wrapping_add(u64::from(offset_dwords) * 4))
+        else {
+            return Vec::new();
+        };
+        let Some((addr, size)) = (match &view {
+            crate::descriptor::View::Constant(addr, size) => Some((*addr, u64::from(*size))),
+            _ => crate::descriptor::host::buffer_range(&view),
+        }) else {
+            return Vec::new();
+        };
+        let bytes_len = count.saturating_mul(4);
+        let Some(end) = byte_offset.checked_add(bytes_len as u64) else {
+            return Vec::new();
+        };
+        if addr == 0 || end > size {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; bytes_len];
+        if !crate::host::read_into(addr.wrapping_add(byte_offset) as *const u8, &mut buf) {
+            return Vec::new();
+        }
+        buf.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// Observes known GTA VI compute dispatches to capture the RT reflection
+    /// specular hit-distance texture and fallback camera view constants for
+    /// DLSS Ray Reconstruction. Zero-cost fast return when tracking is off.
+    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+        if !crate::gbuffer::should_track() {
+            return;
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+            && let Some(resource) = self.resolve_table_resource(true, 1, 56)
+        {
+            crate::gbuffer::note_hit_distance(resource);
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+            let words = self.probe_view_words(true, 1, 152, 0, 120);
+            if !words.is_empty() {
+                crate::gbuffer::note_view(&words);
+            }
         }
     }
 
@@ -7165,6 +7241,9 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH {
+            self.observe_rr_dispatch(p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

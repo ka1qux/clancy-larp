@@ -136,13 +136,14 @@ pub(crate) struct CameraBasis {
 }
 
 /// Unpacked linear float G-buffer textures produced by [`unpack_frame`] for
-/// direct consumption by `crate::dlssd::Feature::evaluate`.
+/// direct consumption by `crate::dlssd::Feature::evaluate`
+/// (`RoughnessMode::PackedInNormalsW`, roughness packed in `normals.w`).
 #[derive(Clone)]
 pub(crate) struct UnpackedBuffers {
     pub diffuse_albedo: ID3D12Resource,
     pub specular_albedo: ID3D12Resource,
     pub normals: ID3D12Resource,
-    pub roughness: ID3D12Resource,
+    pub specular_hit_distance: Option<ID3D12Resource>,
     pub reactive_mask: Option<ID3D12Resource>,
 }
 
@@ -1257,6 +1258,223 @@ pub(crate) fn dxgi_format_name(fmt: u32) -> &'static str {
 // Live G-buffer unpack compute pass (Phase 2 DLSS Ray Reconstruction)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Phase 3: Specular hit-distance & fallback camera view capture
+// ---------------------------------------------------------------------------
+
+/// Latest RT reflection specular hit-distance texture `(resource_addr, stamped_frame)`
+/// observed from compute shader `63381c3250b287fa` (table 1, dword offset 56).
+static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+
+/// Records the RT reflection specular hit-distance texture observed on a
+/// compute dispatch of `63381c3250b287fa`.
+pub(crate) fn note_hit_distance(resource: usize) {
+    if resource == 0 {
+        return;
+    }
+    let frame = crate::queue::presented().saturating_add(1);
+    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, frame));
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            resource = format_args!("{resource:#x}"),
+            "gbuffer: captured RT reflection specular hit-distance texture (first time)"
+        );
+    }
+}
+
+/// Returns a strong [`crate::resource::Held`] reference to the latest specular
+/// hit-distance texture if it is fresh (within 2 frames of present) and alive.
+pub(crate) fn take_hit_distance() -> Option<crate::resource::Held> {
+    let presented = crate::queue::presented();
+    let res = {
+        let mut guard = HIT.lock().unwrap_or_else(|e| e.into_inner());
+        let (res, stamped) = (*guard)?;
+        if presented > stamped.saturating_add(2) {
+            *guard = None;
+            return None;
+        }
+        res
+    };
+    crate::resource::held_texture(res)
+}
+
+/// Camera view state extracted from compute shader `71883e40620a567a`
+/// constant buffer (table 1, dword offset 152) as a fallback when
+/// `dlssfg::current_camera_for_rr` is unavailable.
+#[derive(Clone, Copy, Debug)]
+struct FallbackView {
+    world_to_view: [[f32; 4]; 4],
+    /// Rows 0..3 of `view_to_world` = `[right, up, back]` in world space.
+    view_to_world_axes: [[f32; 3]; 3],
+    /// Projection focal scales `[sx, sy]` from words 16 and 21 (fallback if
+    /// dispatch `fov`/`aspect` are invalid).
+    scale: [f32; 2],
+    stamped: u64,
+}
+
+impl FallbackView {
+    fn of_constants(words: &[u32]) -> Option<Self> {
+        if words.len() < 51 {
+            return None;
+        }
+        let f = |i: usize| f32::from_bits(words[i]);
+        let mut rot = [[0.0f32; 4]; 4];
+        let mut inv = [[0.0f32; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                rot[r][c] = f(r * 4 + c);
+                inv[r][c] = f(32 + r * 4 + c);
+                if !rot[r][c].is_finite() || !inv[r][c].is_finite() {
+                    return None;
+                }
+            }
+        }
+        // Validate affine bottom rows `[0, 0, 0, 1]` and zero translation col.
+        for r in 0..3 {
+            if rot[r][3].abs() > 1e-4 || inv[r][3].abs() > 1e-4 {
+                return None;
+            }
+        }
+        for c in 0..4 {
+            let expected = if c == 3 { 1.0 } else { 0.0 };
+            if (rot[3][c] - expected).abs() > 1e-4 || (inv[3][c] - expected).abs() > 1e-4 {
+                return None;
+            }
+        }
+        // Validate orthonormal 3x3 rows on `rot` (dot tolerance 1e-3) and
+        // transpose relationship `inv == rot^T` (tolerance 1e-4).
+        let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        for r0 in 0..3 {
+            let a = [rot[r0][0], rot[r0][1], rot[r0][2]];
+            for r1 in 0..3 {
+                let b = [rot[r1][0], rot[r1][1], rot[r1][2]];
+                let expected = if r0 == r1 { 1.0 } else { 0.0 };
+                if (dot3(a, b) - expected).abs() > 1e-3 {
+                    return None;
+                }
+                if (rot[r0][r1] - inv[r1][r0]).abs() > 1e-4 {
+                    return None;
+                }
+            }
+        }
+        let scale = [f(16), f(21)];
+        let pos = [f(48), f(49), f(50)];
+        if !scale.iter().all(|v| v.is_finite()) || !pos.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut world_to_view = [
+            [rot[0][0], rot[0][1], rot[0][2], 0.0],
+            [rot[1][0], rot[1][1], rot[1][2], 0.0],
+            [rot[2][0], rot[2][1], rot[2][2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for j in 0..3 {
+            let col = [rot[0][j], rot[1][j], rot[2][j]];
+            world_to_view[3][j] = -dot3(pos, col);
+        }
+        let view_to_world_axes = [
+            [inv[0][0], inv[0][1], inv[0][2]],
+            [inv[1][0], inv[1][1], inv[1][2]],
+            [inv[2][0], inv[2][1], inv[2][2]],
+        ];
+        Some(Self {
+            world_to_view,
+            view_to_world_axes,
+            scale,
+            stamped: 0,
+        })
+    }
+
+    fn to_rr_camera(
+        &self,
+        planes: [f32; 2],
+        fov: f32,
+        aspect: f32,
+        depth_inverted: bool,
+    ) -> Option<([[f32; 4]; 4], [[f32; 4]; 4], CameraBasis)> {
+        let near = f64::from(planes[0].min(planes[1]));
+        let far = f64::from(planes[0].max(planes[1]));
+        if !(near > 0.0 && far > near && far.is_finite()) {
+            return None;
+        }
+        let (sx, sy) = if fov.is_finite()
+            && fov > 0.01
+            && fov < 3.1
+            && aspect.is_finite()
+            && aspect > 0.1
+            && aspect < 10.0
+        {
+            let sy = 1.0 / (f64::from(fov) * 0.5).tan();
+            (sy / f64::from(aspect), sy)
+        } else if self.scale[0] > 0.0 && self.scale[1] > 0.0 {
+            (f64::from(self.scale[0]), f64::from(self.scale[1]))
+        } else {
+            return None;
+        };
+        let (a, b) = if depth_inverted {
+            (near / (far - near), near * far / (far - near))
+        } else {
+            (far / (near - far), near * far / (near - far))
+        };
+        let view_to_clip = [
+            [sx as f32, 0.0, 0.0, 0.0],
+            [0.0, sy as f32, 0.0, 0.0],
+            [0.0, 0.0, a as f32, -1.0],
+            [0.0, 0.0, b as f32, 0.0],
+        ];
+        let basis = CameraBasis {
+            right: self.view_to_world_axes[0],
+            up: self.view_to_world_axes[1],
+            back: self.view_to_world_axes[2],
+            scale_x: sx as f32,
+            scale_y: sy as f32,
+        };
+        Some((self.world_to_view, view_to_clip, basis))
+    }
+}
+
+static FALLBACK_VIEW: Mutex<Option<FallbackView>> = Mutex::new(None);
+
+/// Parses and stores fallback camera view constants probed from compute shader
+/// `71883e40620a567a`.
+pub(crate) fn note_view(words: &[u32]) {
+    let Some(mut parsed) = FallbackView::of_constants(words) else {
+        return;
+    };
+    parsed.stamped = crate::queue::presented().saturating_add(1);
+    *FALLBACK_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            scale_x = parsed.scale[0],
+            scale_y = parsed.scale[1],
+            "gbuffer: captured fallback camera view constants from 71883e40620a567a (first time)"
+        );
+    }
+}
+
+/// Returns `(WorldToViewMatrix, ViewToClipMatrix, CameraBasis)` from the
+/// shader-probed fallback view if fresh (within 4 frames of present).
+pub(crate) fn fallback_camera_for_rr(
+    planes: [f32; 2],
+    fov: f32,
+    aspect: f32,
+    depth_inverted: bool,
+) -> Option<([[f32; 4]; 4], [[f32; 4]; 4], CameraBasis)> {
+    let presented = crate::queue::presented();
+    let view = {
+        let mut guard = FALLBACK_VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        let v = (*guard)?;
+        if presented > v.stamped.saturating_add(4) {
+            *guard = None;
+            return None;
+        }
+        v
+    };
+    view.to_rr_camera(planes, fov, aspect, depth_inverted)
+}
+
 /// `D3D12_BARRIER_SYNC_COMPUTE_SHADING` (`barriers.rs`).
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 /// `D3D12_BARRIER_LAYOUT_SHADER_RESOURCE` (`barriers.rs`).
@@ -1264,10 +1482,10 @@ const LAYOUT_SHADER_RESOURCE: u32 = 6;
 /// Subresource 0 range for single-mip 2D textures.
 const FIRST_SUBRESOURCE: [u32; 6] = [0; 6];
 
-/// Ring slots in the shader-visible descriptor heap (9 descriptors per dispatch:
-/// 4 SRVs `t0..t3` + 5 UAVs `u0..u4`).
+/// Ring slots in the shader-visible descriptor heap (10 descriptors per
+/// dispatch: 5 SRVs `t0..t4` + 5 UAVs `u0..u4`).
 const UNPACK_SLOTS: u32 = 32;
-const UNPACK_DESCRIPTORS_PER_SLOT: u32 = 9;
+const UNPACK_DESCRIPTORS_PER_SLOT: u32 = 10;
 const UNPACK_HEAP_SIZE: u32 = UNPACK_SLOTS * UNPACK_DESCRIPTORS_PER_SLOT;
 const UNPACK_GROUP_SIZE: u32 = 8;
 
@@ -1278,7 +1496,7 @@ struct UnpackConstants {
     width: u32,
     height: u32,
     diffuse_is_srgb: u32,
-    /// Bit 0: `has_camera`, Bit 1: `has_reactive`.
+    /// Bit 0: `has_camera`, Bit 1: `has_reactive`, Bit 2: `has_hit_distance`.
     flags: u32,
     right: [f32; 3],
     scale_x: f32,
@@ -1291,11 +1509,19 @@ struct UnpackConstants {
 const UNPACK_CONSTANTS_DWORDS: u32 = (size_of::<UnpackConstants>() / 4) as u32;
 const _: () = assert!(UNPACK_CONSTANTS_DWORDS == 16);
 
+#[inline]
+fn unpack_flags(has_camera: bool, has_reactive: bool, has_hit_distance: bool) -> u32 {
+    u32::from(has_camera)
+        | (u32::from(has_reactive) << 1)
+        | (u32::from(has_hit_distance) << 2)
+}
+
 /// Empirically verified GTA VI RAGE G-buffer unpack shader (`cs_5_1`):
 /// - `t0` (`rtv0` / `t160`): sRGB diffuse albedo -> IEC `srgb_to_linear` (unless HW sRGB SRV)
-/// - `t1` (`rtv1` / `t140`): `.x` smoothness (`roughness = 1 - x`), `.yzw` 24-bit 12:12 octahedral Z-up world normal
+/// - `t1` (`rtv1` / `t140`): `.x` smoothness (`roughness = 1 - x` packed into `uNormals.w`), `.yzw` 24-bit 12:12 octahedral Z-up world normal
 /// - `t2` (`rtv2` / `te0`): double-sqrt perceptual specular F0 -> `y^2 * (2 - y^2)` -> NVIDIA `EnvBRDFApprox2`
 /// - `t3` (optional HDR `color`): HDR luma reactive mask -> `u4` (`R8_UNORM`) when title FFX reactive mask is null
+/// - `t4` (optional RT reflection hit distance): point-resampled to render-res `u3` (`R16_FLOAT`)
 const UNPACK_HLSL: &str = r#"
 cbuffer UnpackConfig : register(b0)
 {
@@ -1315,11 +1541,12 @@ Texture2D<float4> gDiffuse : register(t0);
 Texture2D<float4> gNormalRough : register(t1);
 Texture2D<float4> gSpecular : register(t2);
 Texture2D<float4> tColor : register(t3);
+Texture2D<float> tHitDist : register(t4);
 
 RWTexture2D<float4> uDiffuse : register(u0);
 RWTexture2D<float4> uSpec : register(u1);
 RWTexture2D<float4> uNormals : register(u2);
-RWTexture2D<float> uRough : register(u3);
+RWTexture2D<float> uHitDist : register(u3);
 RWTexture2D<unorm float> uReactive : register(u4);
 
 float3 srgb_to_linear(float3 c)
@@ -1381,6 +1608,21 @@ void main(uint3 dtid : SV_DispatchThreadID)
         uReactive[dtid.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
     }
 
+    // Optional specular hit-distance point-resample runs for both sky and geometry.
+    // RAGE writes -1.0 on reflection miss; map negative / NaN / Inf to fp16 max
+    // (65504.0 = far/sky miss per DLSS-RR convention) and clamp valid hits to fp16.
+    if ((Flags & 4u) != 0u)
+    {
+        uint hit_w, hit_h;
+        tHitDist.GetDimensions(hit_w, hit_h);
+        if (hit_w > 0u && hit_h > 0u)
+        {
+            uint2 hc = min((dtid.xy * uint2(hit_w, hit_h)) / uint2(Width, Height), uint2(hit_w - 1u, hit_h - 1u));
+            float t = tHitDist.Load(int3(hc, 0));
+            uHitDist[dtid.xy] = (t < 0.0 || isnan(t) || isinf(t)) ? 65504.0 : min(t, 65504.0);
+        }
+    }
+
     float4 g0 = gDiffuse.Load(coord);
     float4 g1 = gNormalRough.Load(coord);
     float4 g2 = gSpecular.Load(coord);
@@ -1391,7 +1633,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
         uDiffuse[dtid.xy] = float4(0.5, 0.5, 0.5, 1.0);
         uSpec[dtid.xy] = float4(0.0, 0.0, 0.0, 1.0);
         uNormals[dtid.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        uRough[dtid.xy] = 1.0;
         return;
     }
 
@@ -1415,18 +1656,30 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uDiffuse[dtid.xy] = float4(diffuse, 1.0);
     uSpec[dtid.xy] = float4(spec, 1.0);
     uNormals[dtid.xy] = float4(nrm, rough);
-    uRough[dtid.xy] = rough;
 }
 "#;
 
-/// Maps typeless RGBA8/BGRA8 resource formats to concrete UNORM SRV formats
-/// so `CreateShaderResourceView` succeeds on `R8G8B8A8_TYPELESS` (`rtv0`).
+/// Maps typeless resource formats to concrete SRV formats so
+/// `CreateShaderResourceView` succeeds on `R8G8B8A8_TYPELESS` (`rtv0`) and
+/// typeless scalar hit-distance textures (`R32_TYPELESS` / `R16_TYPELESS`).
 fn srv_format_for(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
         DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_FLOAT,
         other => other,
     }
+}
+
+fn is_hit_distance_format(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_R32_TYPELESS
+            | DXGI_FORMAT_R16_TYPELESS
+    )
 }
 
 /// Builds an enhanced `crate::barriers::Texture` barrier on subresource 0 of
@@ -1501,7 +1754,7 @@ impl UnpackPass {
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 4,
+                NumDescriptors: 5,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
@@ -1511,7 +1764,7 @@ impl UnpackPass {
                 NumDescriptors: 5,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
-                OffsetInDescriptorsFromTableStart: 4,
+                OffsetInDescriptorsFromTableStart: 5,
             },
         ];
         let params = [
@@ -1632,6 +1885,7 @@ impl UnpackPass {
         device: &ID3D12Device,
         render: [u32; 2],
         need_reactive: bool,
+        need_hit_distance: bool,
     ) -> Option<UnpackedBuffers> {
         let mut slot = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = slot.as_mut()
@@ -1641,9 +1895,16 @@ impl UnpackPass {
                 existing.buffers.reactive_mask =
                     Self::make_output_tex(device, render, DXGI_FORMAT_R8_UNORM);
             }
+            if need_hit_distance && existing.buffers.specular_hit_distance.is_none() {
+                existing.buffers.specular_hit_distance =
+                    Self::make_output_tex(device, render, DXGI_FORMAT_R16_FLOAT);
+            }
             let mut out = existing.buffers.clone();
             if !need_reactive {
                 out.reactive_mask = None;
+            }
+            if !need_hit_distance {
+                out.specular_hit_distance = None;
             }
             return Some(out);
         }
@@ -1653,16 +1914,22 @@ impl UnpackPass {
         } else {
             None
         };
+        let specular_hit_distance = if need_hit_distance {
+            Self::make_output_tex(device, render, DXGI_FORMAT_R16_FLOAT)
+        } else {
+            None
+        };
         let buffers = UnpackedBuffers {
             diffuse_albedo: Self::make_output_tex(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
             specular_albedo: Self::make_output_tex(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
             normals: Self::make_output_tex(device, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
-            roughness: Self::make_output_tex(device, render, DXGI_FORMAT_R16_FLOAT)?,
+            specular_hit_distance,
             reactive_mask,
         };
         tracing::info!(
             size = format_args!("{}x{}", render[0], render[1]),
             reactive = buffers.reactive_mask.is_some(),
+            hit_distance = buffers.specular_hit_distance.is_some(),
             "gbuffer: allocated unpacked DLSS-RR G-buffer textures"
         );
         *slot = Some(UnpackOutputs {
@@ -1694,8 +1961,9 @@ fn warn_unpack_none_once(bit: u32, reason: &str) {
 
 /// Runs the G-buffer unpack compute pass on `list`, converting RAGE's packed
 /// `rtv0..2` into linear `diffuse_albedo`, `specular_albedo` (`EnvBRDFApprox2`),
-/// `normals`, `roughness`, and optional HDR luma `reactive_mask` ready in
-/// `LAYOUT_SHADER_RESOURCE` for DLSS-RR.
+/// `normals` (with roughness packed in `.w` for `PackedInNormalsW`), optional
+/// resampled `specular_hit_distance`, and optional HDR luma `reactive_mask`
+/// ready in `LAYOUT_SHADER_RESOURCE` for DLSS-RR.
 ///
 /// Caller MUST invoke [`finish_unpack_barriers`] on the same `list` after
 /// DLSS-RR evaluation (or on fallback) to return all outputs to `LAYOUT_COMMON`.
@@ -1706,6 +1974,7 @@ pub(crate) fn unpack_frame(
     targets: FrameTargets,
     camera: Option<CameraBasis>,
     reactive_color_src: Option<&ID3D12Resource>,
+    hit_src: Option<crate::resource::Held>,
 ) -> Option<UnpackedBuffers> {
     if render[0] == 0 || render[1] == 0 {
         warn_unpack_none_once(1 << 0, "zero render dimensions");
@@ -1737,14 +2006,32 @@ pub(crate) fn unpack_frame(
         return None;
     };
 
+    // Resolve optional specular hit-distance input (never aborts unpack on miss).
+    let hit_resolved = hit_src.and_then(|held| {
+        let tex = crate::dlss::input_resource(list, held.get())?;
+        // SAFETY: live host resource owned by `held`.
+        let d = unsafe { tex.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || d.SampleDesc.Count != 1
+            || !is_hit_distance_format(d.Format)
+        {
+            return None;
+        }
+        let copy = crate::resource::host_copy(held.get())?;
+        Some((held, copy, tex, d.Format))
+    });
+
     // Bracket any title-managed input whose known current layout does not hold
     // `ACCESS_SHADER_RESOURCE`. When `layout_of_now` is `None` or
     // `LAYOUT_UNDEFINED` (e.g. `xmem_aliaspool` textures transitioned on an
     // unsubmitted parallel worker list), skip the extra barrier and let
     // `dlss::input_resource`'s `list::uses` govern it rather than aborting.
-    let mut input_to = Vec::with_capacity(3);
-    let mut input_back = Vec::with_capacity(3);
-    for (slot, copy) in [&diffuse_copy, &normal_rough_copy, &specular_copy].into_iter().enumerate() {
+    let mut input_to = Vec::with_capacity(4);
+    let mut input_back = Vec::with_capacity(4);
+    for (slot, copy) in [&diffuse_copy, &normal_rough_copy, &specular_copy]
+        .into_iter()
+        .enumerate()
+    {
         if copy.rest().is_none()
             && let Some(layout) = list.layout_of_now(copy, 0)
             && layout != crate::barriers::LAYOUT_UNDEFINED
@@ -1767,6 +2054,21 @@ pub(crate) fn unpack_frame(
             input_to.push(to);
             input_back.push(back);
         }
+    }
+    if let Some((_, ref hit_copy, _, _)) = hit_resolved
+        && hit_copy.rest().is_none()
+        && let Some(layout) = list.layout_of_now(hit_copy, 0)
+        && layout != crate::barriers::LAYOUT_UNDEFINED
+        && !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE)
+    {
+        let [to, back] = crate::barriers::around(
+            &hit_copy.texture,
+            FIRST_SUBRESOURCE,
+            layout,
+            ACCESS_SHADER_RESOURCE,
+        );
+        input_to.push(to);
+        input_back.push(back);
     }
 
     // SAFETY: live host resources.
@@ -1795,11 +2097,17 @@ pub(crate) fn unpack_frame(
             .then_some((tex, d.Format))
     });
 
-    let Some(unpacked) = pass.outputs(&host.device, render, reactive_src.is_some()) else {
+    let Some(unpacked) = pass.outputs(
+        &host.device,
+        render,
+        reactive_src.is_some(),
+        hit_resolved.is_some(),
+    ) else {
         warn_unpack_none_once(1 << 5, "failed to allocate unpacked output textures");
         return None;
     };
     let reactive_active = reactive_src.is_some() && unpacked.reactive_mask.is_some();
+    let hit_active = hit_resolved.is_some() && unpacked.specular_hit_distance.is_some();
 
     let slot_index = pass.next.fetch_add(1, Ordering::Relaxed) % UNPACK_SLOTS;
     let base = slot_index * UNPACK_DESCRIPTORS_PER_SLOT;
@@ -1838,6 +2146,12 @@ pub(crate) fn unpack_frame(
             .map(|(_, fmt)| fmt)
             .unwrap_or(DXGI_FORMAT_R16G16B16A16_FLOAT),
     );
+    let srv4 = srv_desc(
+        hit_resolved
+            .as_ref()
+            .map(|(_, _, _, fmt)| *fmt)
+            .unwrap_or(DXGI_FORMAT_R32_FLOAT),
+    );
     let uav_rgba16f = uav_desc(DXGI_FORMAT_R16G16B16A16_FLOAT);
     let uav_r16f = uav_desc(DXGI_FORMAT_R16_FLOAT);
     let uav_r8unorm = uav_desc(DXGI_FORMAT_R8_UNORM);
@@ -1848,7 +2162,6 @@ pub(crate) fn unpack_frame(
         &unpacked.diffuse_albedo,
         &unpacked.specular_albedo,
         &unpacked.normals,
-        &unpacked.roughness,
     ] {
         out_to_uav.push(tex_barrier(
             tex,
@@ -1858,6 +2171,20 @@ pub(crate) fn unpack_frame(
         ));
         out_to_srv.push(tex_barrier(
             tex,
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+        ));
+    }
+    if let Some(hit) = &unpacked.specular_hit_distance {
+        out_to_uav.push(tex_barrier(
+            hit,
+            [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+            [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+        ));
+        out_to_srv.push(tex_barrier(
+            hit,
             [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
             [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
             [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
@@ -1879,7 +2206,7 @@ pub(crate) fn unpack_frame(
     }
 
     let cam = camera.and_then(valid_camera_basis);
-    let flags = u32::from(cam.is_some()) | (u32::from(reactive_active) << 1);
+    let flags = unpack_flags(cam.is_some(), reactive_active, hit_active);
     let (right, up, back, scale_x, scale_y) = match cam {
         Some(c) => (c.right, c.up, c.back, c.scale_x, c.scale_y),
         None => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 1.0, 1.0),
@@ -1922,35 +2249,57 @@ pub(crate) fn unpack_frame(
                 crate::shows::wrote(cpu(3), None, "gbuffer unpack SRV t3 (null)");
             }
         }
+        match (hit_active, &hit_resolved) {
+            (true, Some((_, _, hit_tex, _))) => {
+                host.device.CreateShaderResourceView(*hit_tex, Some(&srv4), cpu(4));
+                crate::shows::wrote(cpu(4), Some(*hit_tex), "gbuffer unpack SRV t4 (specular hit distance)");
+            }
+            _ => {
+                host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv4), cpu(4));
+                crate::shows::wrote(cpu(4), None, "gbuffer unpack SRV t4 (null)");
+            }
+        }
 
         host.device.CreateUnorderedAccessView(
             &unpacked.diffuse_albedo,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(4),
+            cpu(5),
         );
-        crate::shows::wrote(cpu(4), Some(&unpacked.diffuse_albedo), "gbuffer unpack UAV u0 (diffuse)");
+        crate::shows::wrote(cpu(5), Some(&unpacked.diffuse_albedo), "gbuffer unpack UAV u0 (diffuse)");
         host.device.CreateUnorderedAccessView(
             &unpacked.specular_albedo,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(5),
+            cpu(6),
         );
-        crate::shows::wrote(cpu(5), Some(&unpacked.specular_albedo), "gbuffer unpack UAV u1 (specular)");
+        crate::shows::wrote(cpu(6), Some(&unpacked.specular_albedo), "gbuffer unpack UAV u1 (specular)");
         host.device.CreateUnorderedAccessView(
             &unpacked.normals,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(6),
-        );
-        crate::shows::wrote(cpu(6), Some(&unpacked.normals), "gbuffer unpack UAV u2 (normals)");
-        host.device.CreateUnorderedAccessView(
-            &unpacked.roughness,
-            None::<&ID3D12Resource>,
-            Some(&uav_r16f),
             cpu(7),
         );
-        crate::shows::wrote(cpu(7), Some(&unpacked.roughness), "gbuffer unpack UAV u3 (roughness)");
+        crate::shows::wrote(cpu(7), Some(&unpacked.normals), "gbuffer unpack UAV u2 (normals+roughness)");
+        if let Some(hit) = &unpacked.specular_hit_distance
+            && hit_active
+        {
+            host.device.CreateUnorderedAccessView(
+                hit,
+                None::<&ID3D12Resource>,
+                Some(&uav_r16f),
+                cpu(8),
+            );
+            crate::shows::wrote(cpu(8), Some(hit), "gbuffer unpack UAV u3 (specular hit distance)");
+        } else {
+            host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&uav_r16f),
+                cpu(8),
+            );
+            crate::shows::wrote(cpu(8), None, "gbuffer unpack UAV u3 (null)");
+        }
         if let Some(reactive) = &unpacked.reactive_mask
             && reactive_active
         {
@@ -1958,17 +2307,17 @@ pub(crate) fn unpack_frame(
                 reactive,
                 None::<&ID3D12Resource>,
                 Some(&uav_r8unorm),
-                cpu(8),
+                cpu(9),
             );
-            crate::shows::wrote(cpu(8), Some(reactive), "gbuffer unpack UAV u4 (reactive mask)");
+            crate::shows::wrote(cpu(9), Some(reactive), "gbuffer unpack UAV u4 (reactive mask)");
         } else {
             host.device.CreateUnorderedAccessView(
                 None::<&ID3D12Resource>,
                 None::<&ID3D12Resource>,
                 Some(&uav_r8unorm),
-                cpu(8),
+                cpu(9),
             );
-            crate::shows::wrote(cpu(8), None, "gbuffer unpack UAV u4 (null)");
+            crate::shows::wrote(cpu(9), None, "gbuffer unpack UAV u4 (null)");
         }
 
         if !input_to.is_empty() {
@@ -2004,10 +2353,15 @@ pub(crate) fn unpack_frame(
     }
 
     list.hold(Box::new((diffuse_copy, normal_rough_copy, specular_copy)));
+    if let Some((held, hit_copy, _, _)) = hit_resolved {
+        list.hold(Box::new((held, hit_copy)));
+    }
     list.keep(&unpacked.diffuse_albedo);
     list.keep(&unpacked.specular_albedo);
     list.keep(&unpacked.normals);
-    list.keep(&unpacked.roughness);
+    if let Some(hit) = &unpacked.specular_hit_distance {
+        list.keep(hit);
+    }
     if let Some(reactive) = &unpacked.reactive_mask {
         list.keep(reactive);
     }
@@ -2021,19 +2375,26 @@ pub(crate) fn unpack_frame(
     Some(unpacked)
 }
 
-/// Transitions all unpacked DLSS-RR textures (including optional `reactive_mask`)
-/// from `LAYOUT_SHADER_RESOURCE` back to `LAYOUT_COMMON` once DLSS-RR evaluation
-/// has been recorded on `list`.
+/// Transitions all unpacked DLSS-RR textures (including optional
+/// `specular_hit_distance` and `reactive_mask`) from `LAYOUT_SHADER_RESOURCE`
+/// back to `LAYOUT_COMMON` once DLSS-RR evaluation has been recorded on `list`.
 pub(crate) fn finish_unpack_barriers(list: &HostList, unpacked: &UnpackedBuffers) {
     let mut barriers = Vec::with_capacity(5);
     for tex in [
         &unpacked.diffuse_albedo,
         &unpacked.specular_albedo,
         &unpacked.normals,
-        &unpacked.roughness,
     ] {
         barriers.push(tex_barrier(
             tex,
+            [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            [ACCESS_SHADER_RESOURCE, ACCESS_COMMON],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON],
+        ));
+    }
+    if let Some(hit) = &unpacked.specular_hit_distance {
+        barriers.push(tex_barrier(
+            hit,
             [SYNC_COMPUTE_SHADING, SYNC_ALL],
             [ACCESS_SHADER_RESOURCE, ACCESS_COMMON],
             [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON],
@@ -2423,11 +2784,104 @@ mod tests {
             srv_format_for(DXGI_FORMAT_B8G8R8A8_TYPELESS),
             DXGI_FORMAT_B8G8R8A8_UNORM
         );
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_R32_TYPELESS),
+            DXGI_FORMAT_R32_FLOAT
+        );
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_R16_TYPELESS),
+            DXGI_FORMAT_R16_FLOAT
+        );
+        assert!(is_hit_distance_format(DXGI_FORMAT_R32_FLOAT));
+        assert!(is_hit_distance_format(DXGI_FORMAT_R16_FLOAT));
+        assert!(is_hit_distance_format(DXGI_FORMAT_R32_TYPELESS));
+        assert!(is_hit_distance_format(DXGI_FORMAT_R16_TYPELESS));
+        assert!(!is_hit_distance_format(DXGI_FORMAT_R8G8B8A8_UNORM));
 
         let bytecode = crate::host::compile(UNPACK_HLSL, s!("main"), s!("cs_5_1"))
             .expect("G-buffer unpack HLSL must compile as cs_5_1");
         assert!(bytecode.len() > 64, "compiled DXBC bytecode unexpectedly small");
         assert_eq!(&bytecode[..4], b"DXBC");
+    }
+
+    #[test]
+    fn unpack_flags_gates_camera_reactive_and_hit_distance() {
+        assert_eq!(unpack_flags(false, false, false), 0);
+        assert_eq!(unpack_flags(true, false, false), 1);
+        assert_eq!(unpack_flags(false, true, false), 2);
+        assert_eq!(unpack_flags(false, false, true), 4);
+        assert_eq!(unpack_flags(true, true, true), 7);
+        assert_ne!(unpack_flags(false, false, true) & 4u32, 0);
+        assert_eq!(unpack_flags(true, true, false) & 4u32, 0);
+    }
+
+    #[test]
+    fn fallback_view_of_constants_validates_and_builds_rh_matrices() {
+        // Orthonormal Z-up camera: right=(1,0,0), up=(0,0,1), back=(0,-1,0)
+        // world_to_view upper 3x3 has columns [right, up, back]:
+        //   row0 = [1, 0,  0, 0]
+        //   row1 = [0, 0, -1, 0]
+        //   row2 = [0, 1,  0, 0]
+        //   row3 = [0, 0,  0, 1]
+        // view_to_world = rot^T:
+        //   row0 = [1,  0, 0, 0]  (right)
+        //   row1 = [0,  0, 1, 0]  (up)
+        //   row2 = [0, -1, 0, 0]  (back)
+        //   row3 = [0,  0, 0, 1]
+        let rot: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, -1.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let inv: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, -1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let mut words = vec![0u32; 51];
+        for i in 0..16 {
+            words[i] = rot[i].to_bits();
+            words[32 + i] = inv[i].to_bits();
+        }
+        words[16] = 0.75f32.to_bits(); // scale_x
+        words[21] = 1.80f32.to_bits(); // scale_y
+        words[48] = 10.0f32.to_bits(); // pos.x
+        words[49] = 20.0f32.to_bits(); // pos.y
+        words[50] = 30.0f32.to_bits(); // pos.z
+
+        let fv = FallbackView::of_constants(&words).expect("valid orthonormal constants");
+        // row3 = [-dot(pos, right), -dot(pos, up), -dot(pos, back), 1]
+        //      = [-10, -30, +20, 1]
+        assert!((fv.world_to_view[3][0] - (-10.0)).abs() < 1e-5);
+        assert!((fv.world_to_view[3][1] - (-30.0)).abs() < 1e-5);
+        assert!((fv.world_to_view[3][2] - 20.0).abs() < 1e-5);
+        assert_eq!(fv.world_to_view[3][3], 1.0);
+
+        let (w2v, v2c, basis) = fv
+            .to_rr_camera([10000.0, 0.15], 1.0, 16.0 / 9.0, true)
+            .expect("valid RH reversed-Z projection");
+        assert_eq!(w2v, fv.world_to_view);
+        assert_eq!(v2c[2][3], -1.0); // RH
+        assert!(v2c[2][2] > 0.0 && v2c[3][2] > 0.0); // reversed-Z
+        assert_eq!(basis.right, [1.0, 0.0, 0.0]);
+        assert_eq!(basis.up, [0.0, 0.0, 1.0]);
+        assert_eq!(basis.back, [0.0, -1.0, 0.0]);
+        assert!((basis.scale_x - v2c[0][0]).abs() < 1e-6);
+        assert!((basis.scale_y - v2c[1][1]).abs() < 1e-6);
+
+        // Short slice rejected.
+        assert!(FallbackView::of_constants(&words[..50]).is_none());
+        // Non-transposed inverse rejected.
+        let mut bad_inv = words.clone();
+        bad_inv[32 + 1] = 0.5f32.to_bits();
+        assert!(FallbackView::of_constants(&bad_inv).is_none());
+        // Non-orthonormal rotation rejected.
+        let mut bad_rot = words.clone();
+        bad_rot[0] = 2.0f32.to_bits();
+        bad_rot[32] = 2.0f32.to_bits();
+        assert!(FallbackView::of_constants(&bad_rot).is_none());
     }
 
     #[test]

@@ -31,9 +31,9 @@ pub const PRESET_D: u32 = 4;
 pub const PRESET_E: u32 = 5;
 pub const PRESET_F: u32 = 6;
 /// Default Ray Reconstruction preset requested when `CLANCY_DLSS_RR_PRESET` is unset.
-/// `0` (`NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default`) resolves to `Preset_F`
-/// on `nvngx_dlssd.dll` v310.9.16.0 while remaining compatible with older DLL versions.
-pub const DEFAULT_PRESET: u32 = PRESET_DEFAULT;
+/// `PRESET_F` (6) explicitly selects NVIDIA's Transformer RR model (`CLANCY_DLSS_RR_PRESET=0`
+/// still delegates to NGX's built-in default).
+pub const DEFAULT_PRESET: u32 = PRESET_F;
 
 /// `NVSDK_NGX_DLSS_Denoise_Mode` (`DLSS.Denoise.Mode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,12 +93,15 @@ static LAST_EVAL_OK: AtomicBool = AtomicBool::new(false);
 
 /// Records a successful DLSS Ray Reconstruction frame evaluation.
 #[inline]
-pub(crate) fn note_evaluated() {
+pub(crate) fn note_evaluated(has_camera: bool, has_hit_distance: bool, reactive_source: &'static str) {
     let prev = EVALUATED.fetch_add(1, Ordering::Relaxed);
     LAST_EVAL_OK.store(true, Ordering::Relaxed);
     if prev == 0 {
         tracing::info!(
             preset = preset_name(preset()),
+            camera = has_camera,
+            hit_distance = has_hit_distance,
+            reactive = reactive_source,
             "DLSS Ray Reconstruction: first frame evaluated via direct NGX"
         );
     }
@@ -391,15 +394,15 @@ pub struct CreateDesc {
 }
 
 impl CreateDesc {
-    /// Builds a standard Ray Reconstruction descriptor (`DLUnified`, unpacked
-    /// roughness, hardware depth, and the configured preset).
+    /// Builds a standard Ray Reconstruction descriptor (`DLUnified`, roughness
+    /// packed in `GBuffer.Normals.w`, hardware depth, and the configured preset).
     pub fn new(render: [u32; 2], output: [u32; 2], flags: i32) -> Self {
         Self {
             render,
             output,
             flags,
             denoise_mode: DenoiseMode::DlUnified,
-            roughness_mode: RoughnessMode::Unpacked,
+            roughness_mode: RoughnessMode::PackedInNormalsW,
             depth_type: DepthType::Hardware,
             preset: preset(),
             perf_quality: None,
@@ -792,8 +795,9 @@ mod tests {
 
     #[test]
     fn parse_preset_handles_letters_numbers_and_rejects_invalid() {
+        assert_eq!(DEFAULT_PRESET, PRESET_F);
         for empty in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(empty), Ok(DEFAULT_PRESET), "{empty:?}");
+            assert_eq!(parse_preset(empty), Ok(PRESET_F), "{empty:?}");
         }
         assert_eq!(parse_preset(Some("0")), Ok(PRESET_DEFAULT));
         assert_eq!(parse_preset(Some("D")), Ok(PRESET_D));
@@ -827,7 +831,7 @@ mod tests {
         let flags = DLSS_IS_HDR | DLSS_MV_LOW_RES | DLSS_DEPTH_INVERTED | DLSS_AUTO_EXPOSURE;
         let desc = CreateDesc::new([1280, 720], [1920, 1080], flags);
         assert_eq!(desc.denoise_mode, DenoiseMode::DlUnified);
-        assert_eq!(desc.roughness_mode, RoughnessMode::Unpacked);
+        assert_eq!(desc.roughness_mode, RoughnessMode::PackedInNormalsW);
         assert_eq!(desc.depth_type, DepthType::Hardware);
         assert_eq!(desc.resolved_perf_quality(), 2); // 1280/1920 = 0.667 -> Quality
 
@@ -840,11 +844,11 @@ mod tests {
             roughness_mode: desc.roughness_mode,
             preset: desc.preset,
         };
-        assert!(dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::Unpacked));
-        assert!(dummy.fits([960, 540], [1920, 1080], false, RoughnessMode::Unpacked));
-        assert!(!dummy.fits([1440, 810], [1920, 1080], true, RoughnessMode::Unpacked));
-        assert!(!dummy.fits([1280, 720], [2560, 1440], true, RoughnessMode::Unpacked));
-        assert!(!dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::PackedInNormalsW));
+        assert!(dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::PackedInNormalsW));
+        assert!(dummy.fits([960, 540], [1920, 1080], false, RoughnessMode::PackedInNormalsW));
+        assert!(!dummy.fits([1440, 810], [1920, 1080], true, RoughnessMode::PackedInNormalsW));
+        assert!(!dummy.fits([1280, 720], [2560, 1440], true, RoughnessMode::PackedInNormalsW));
+        assert!(!dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::Unpacked));
     }
 
     #[test]

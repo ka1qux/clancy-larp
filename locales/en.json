@@ -458,6 +458,8 @@
         "setting.texture_upgrades_a_frame.label": "Texture upgrades a frame",
         "setting.timecycle_quality.about": "Quality of the time-of-day effects.",
         "setting.timecycle_quality.label": "Time-of-day quality",
+        "setting.title_denoisers.about": "Experimental: disables the title's own ray-tracing denoisers at startup for DLSS Ray Reconstruction: on (default), reflections (disables spatial reflection filters), or off (also resets reflection and GI temporal history). Game build 1.0.2.1 only; takes effect on next start.",
+        "setting.title_denoisers.label": "Title RT denoisers",
         "setting.transfer_queues_enabled.about": "Lets the title use its transfer queues.",
         "setting.transfer_queues_enabled.label": "Transfer queues",
         "setting.tree_quality.about": "Quality of trees.",

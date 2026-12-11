@@ -42,6 +42,9 @@ pub enum Target {
     Upscaler,
     /// NVIDIA DLSS Ray Reconstruction (`clancy_gpu::dlssd`): 0 off, 1 on.
     DlssRr,
+    /// Title RT denoiser patch mode (`clancy_hle::settings::title_denoisers`):
+    /// 0 on (default), 1 reflections (spatial filters off), 2 off (filters + temporal history off).
+    TitleDenoisers,
     /// The upscaled picture's sharpening (`clancy_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -110,6 +113,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::DlssRr => Some("off"),
+            Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -146,6 +150,7 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -439,6 +444,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("CLANCY_DLSS_RR"),
+    },
+    Setting {
+        key: "title_denoisers",
+        page: Page::Picture,
+        label: "Title RT denoisers",
+        about: "Experimental: disables the title's own ray-tracing denoisers at startup for DLSS Ray Reconstruction: on (default), reflections (disables spatial reflection filters), or off (also resets reflection and GI temporal history). Game build 1.0.2.1 only; takes effect on next start.",
+        target: Target::TitleDenoisers,
+        choices: &[c("on", 0.0), c("reflections", 1.0), c("off", 2.0)],
+        when: When::Start("title denoiser patches are applied once at startup before the title runs"),
+        env: Some("CLANCY_TITLE_DENOISERS"),
     },
     Setting {
         key: "upscaler_sharpening",
