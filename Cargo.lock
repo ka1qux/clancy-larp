@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "clancy"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -289,11 +289,12 @@ dependencies = [
  "tracing",
  "walkdir",
  "windows-sys 0.61.2",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "clancy-core"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "anyhow",
  "thiserror 2.0.21",
@@ -303,11 +304,11 @@ dependencies = [
 
 [[package]]
 name = "clancy-formats"
-version = "1.7.5"
+version = "1.7.6"
 
 [[package]]
 name = "clancy-game"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "clancy-core",
  "clancy-formats",
@@ -321,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-gpu"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -339,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-hle"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "blake3",
  "clancy-core",
@@ -358,17 +359,18 @@ dependencies = [
 
 [[package]]
 name = "clancy-launcher"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "anyhow",
  "clancy-net",
  "eframe",
+ "sevenz-rust2",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "clancy-loader"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -383,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-net"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "anyhow",
  "windows-sys 0.61.2",
@@ -391,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-pe"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -399,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-pipeline"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "anyhow",
  "blake3",
@@ -410,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-shader"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "blake3",
  "clancy-tracy",
@@ -422,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-tracy"
-version = "1.7.5"
+version = "1.7.6"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -1300,6 +1302,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.16.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca93e534d1142d1d0dcca6d25fe302508a5dfb40b302802904577725ea0b695b"
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2052,6 +2060,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "sevenz-rust2"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29225600349ef74beda5a9fffb36ac660a24613c0bde9315d0c49be1d51e9c24"
+dependencies = [
+ "crc32fast",
+ "js-sys",
+ "lzma-rust2",
+ "wasm-bindgen",
 ]
 
 [[package]]

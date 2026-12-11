@@ -29,6 +29,12 @@ use super::{
     UP, VIEW, X, Y, KeyState,
 };
 
+#[cfg(windows)]
+mod pad_cursor;
+
+#[cfg(windows)]
+pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {
     Auto,
@@ -618,7 +624,7 @@ fn parse_vk(name: &str) -> Option<u8> {
         "SHIFT" => Some(0x10),
         "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
         "RSHIFT" | "RIGHT_SHIFT" | "RIGHTSHIFT" => Some(0xA1),
-        "CTRL" | "CONTROL" => Some(0x11),
+        "CTRL" | "CNTRL" | "CONTROL" => Some(0x11),
         "LCTRL" | "LCONTROL" | "LEFT_CTRL" | "LEFTCTRL" => Some(0xA2),
         "RCTRL" | "RCONTROL" | "RIGHT_CTRL" | "RIGHTCTRL" => Some(0xA3),
         "ALT" | "MENU" => Some(0x12),
@@ -954,7 +960,13 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["menu", "start"], 0x1B, MENU);
     push_bind(&["pause"], b'P', MENU);
     push_bind(&["view", "back", "select"], b'V', VIEW);
-    push_bind(&["map"], b'M', MENU);
+    // Keep Modern's built-in M -> Menu default. Only an explicitly bound
+    // `map` key is routed to View; `none` / `unbound` emit no key.
+    let map_has_explicit_keys = custom
+        .get("map")
+        .is_some_and(|raw| raw.split(',').any(|part| parse_vk(part.trim()).is_some()));
+    let map_bit = if map_has_explicit_keys { VIEW } else { MENU };
+    push_bind(&["map"], b'M', map_bit);
     push_bind(&["a", "sprint"], 0x10, A);
     push_bind(&["confirm"], 0x0D, A);
     push_bind(&["x", "jump"], 0x20, X);
@@ -1114,13 +1126,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut wheel_inv = std::env::var("CLANCY_WHEEL_SCROLL_INVERT")
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
             .is_ok_and(|v| v.trim() == "1");
-        let mut auto_center = std::env::var("CLANCY_VEHICLE_AUTO_CENTER")
-            .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
-            .ok()
-            .and_then(|v| AutoCenterMode::parse(&v))
-            // Clancy's default since 1.7.0: the camera waits 1.5 s after the mouse moves it
-            // (upstream: On).
-            .unwrap_or(AutoCenterMode::Auto);
+        let mut auto_center = default_vehicle_auto_center();
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
@@ -1668,6 +1674,18 @@ impl Profile {
     }
 }
 
+/// The key text a `Default:` hint names for `key` under `profile`: the
+/// profile's own value where it sets one, else the built-in (Modern PC) one.
+pub(crate) fn default_hint_text(profile: Profile, key: &str) -> Option<String> {
+    let meta = CONTROLS.iter().find(|m| m.key == key)?;
+    let preset = profile
+        .preset()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|&(_, v)| clean_binding(v));
+    Some(preset.unwrap_or_else(|| meta.default_text.to_owned()))
+}
+
 /// The Classic PC layout, mapped onto the title's Default pad scheme.
 ///
 /// `controls.ini` names follow the pad buttons (`sprint` is Xbox A, ...).
@@ -1714,7 +1732,7 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     // Q in a vehicle -> D-pad Left (radio on foot; indicator / vehicle menu at the wheel).
     ("radio_wheel", "Q"),
     ("headlights", "H"),
-    // Added after the profile shipped (see `PRESET_ADDITIONS`): puzzle drag
+    // Added after the profile shipped (see `PRESET_ADDITIONS`): vehicle radio/headlights, puzzle drag
     // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
     ("left_stick_drag", "MOUSE4"),
     ("right_stick_drag", "R, MOUSE5"),
@@ -1737,6 +1755,8 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
 /// the missing keys take the preset's value (filled in at load, so the
 /// Classic PC profile picks up new bindings without turning Custom).
 const PRESET_ADDITIONS: &[&str] = &[
+    "radio_wheel",
+    "headlights",
     "left_stick_drag",
     "right_stick_drag",
     "flight_throttle_up",
@@ -1886,7 +1906,7 @@ fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) ->
     let profile = infer_profile(entries);
     if profile == Profile::Classic {
         if matches_preset(entries, profile) {
-            // Older Classic files may omit the puzzle and flight keys.
+            // Older Classic files may omit vehicle, puzzle and flight keys.
             for &(key, value) in profile.preset() {
                 if PRESET_ADDITIONS.contains(&key) && !has_binding(entries, key) {
                     entries.insert(key.to_owned(), value.to_owned());
@@ -1941,6 +1961,16 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
     })
 }
 
+fn default_vehicle_auto_center() -> AutoCenterMode {
+    std::env::var("CLANCY_VEHICLE_AUTO_CENTER")
+        .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
+        .ok()
+        .and_then(|v| AutoCenterMode::parse(&v))
+        // Clancy's default since 1.7.0: the camera waits 1.5 s after the mouse moves it
+        // (upstream: On).
+        .unwrap_or(AutoCenterMode::Auto)
+}
+
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
         "# Mouse & Keyboard controls for clancy (editable live via F10 -> Controls)".to_owned(),
@@ -1948,7 +1978,6 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
-        "vehicle_auto_center = 1".to_owned(),
         format!(
             "keyboard_driving = {}",
             if keyboard_driving { "1" } else { "0" }
@@ -1969,7 +1998,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
-        s.vehicle_auto_center = AutoCenterMode::On;
+        s.vehicle_auto_center = default_vehicle_auto_center();
         s.enabled = controls_mode() != ControlsMode::Pad;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
@@ -2269,6 +2298,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    RestoreSettingsCursor(usize),
 }
 
 #[cfg(all(windows, test))]
@@ -2506,27 +2536,87 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
 /// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
 #[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, SetCursorPos};
+    let Some(clip) = centre_clip(hwnd) else {
+        return;
+    };
+    // SAFETY: plain calls with a local rectangle.
+    unsafe {
+        let _ = SetCursorPos(clip.left, clip.top);
+        ClipCursor(&clip);
+    }
+}
+
+/// The centre of a client rectangle (client coordinates); `None` for an
+/// empty one (a minimized window).
+fn client_centre(left: i32, top: i32, right: i32, bottom: i32) -> Option<(i32, i32)> {
+    (right > left && bottom > top).then_some(((left + right) / 2, (top + bottom) / 2))
+}
+
+/// The 1×1 clip at the window's client centre on screen, where a captured
+/// cursor is kept ([`clip_cursor_to_client_center`]).
+#[cfg(windows)]
+fn centre_clip(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT::default();
+    // SAFETY: plain calls on the title's window with local out values.
     unsafe {
-        let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        let (x, y) = client_centre(rc.left, rc.top, rc.right, rc.bottom)?;
+        let mut c = POINT { x, y };
+        ClientToScreen(hwnd, &mut c);
+        Some(RECT { left: c.x, top: c.y, right: c.x + 1, bottom: c.y + 1 })
+    }
+}
+
+/// When the captured cursor's clip was last checked (µs, `super::now`).
+static CLIP_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+/// How often [`keep_clipped`] checks the clip at most, unless forced.
+const CLIP_CHECK_US: u64 = 50_000;
+
+/// Whether a check of the clip is due at `now`, the last at `last` (µs).
+fn clip_check_due(now: u64, last: u64, force: bool) -> bool {
+    force || now.saturating_sub(last) >= CLIP_CHECK_US
+}
+
+/// Puts the captured cursor's clip back if it is not the window's any more,
+/// at most every [`CLIP_CHECK_US`] unless `force`, and only while the
+/// window is in front. `set_capture` clips the cursor once, and Windows
+/// drops or replaces a clip whenever another window takes the front even
+/// for a moment (a notification, an overlay, a launcher) or the window
+/// moves, resizes or changes display. The hidden cursor then went where
+/// the mouse took it, and clicks landed on the windows behind the game
+/// (whose button-up messages the game then never saw).
+#[cfg(windows)]
+fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetForegroundWindow};
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = super::now();
+    if !clip_check_due(now, CLIP_CHECKED_AT.load(Ordering::Relaxed), force) {
+        return;
+    }
+    CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+    // SAFETY: plain calls with local out values.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
             return;
         }
-        let mut center = POINT {
-            x: (rc.left + rc.right) / 2,
-            y: (rc.top + rc.bottom) / 2,
+        let Some(want) = centre_clip(hwnd) else {
+            return;
         };
-        ClientToScreen(hwnd, &mut center);
-        let _ = SetCursorPos(center.x, center.y);
-        let clip = RECT {
-            left: center.x,
-            top: center.y,
-            right: center.x + 1,
-            bottom: center.y + 1,
-        };
-        ClipCursor(&clip);
+        let mut clip = RECT::default();
+        let same = GetClipCursor(&mut clip) != 0
+            && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
+        if !same {
+            clip_cursor_to_client_center(hwnd);
+        }
     }
 }
 
@@ -2647,6 +2737,16 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
+/// Whether the open map keeps the mouse captured, no cursor showing: with
+/// `CLANCY_MAP_MOUSE=wheel`, or while a pad is what the player used last (one
+/// playing on the pad has no use for the Windows cursor on the map). A
+/// deliberate mouse move, a click or the wheel makes the mouse the last device,
+/// and the map lets it go from the next message on.
+#[cfg(any(windows, test))]
+fn map_keeps_mouse(wheel_only: bool, last: Option<super::LastInput>) -> bool {
+    wheel_only || matches!(last, Some(super::LastInput::Pad | super::LastInput::PlayStationPad))
+}
+
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -2670,18 +2770,17 @@ pub fn handle_window_message(
     } else {
         false
     };
+    if pad_cursor::handle(hwnd, message, wparam, lparam) {
+        return true;
+    }
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
-        let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
-        if should_hide_pad_cursor(message, lparam, foreground) {
-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
-            return true;
-        }
-        return false;
+        return message == pad_cursor::SETTINGS_OPENED
+            || pad_cursor::hide_client_cursor(hwnd, message, lparam);
     }
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
@@ -2717,8 +2816,16 @@ pub fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
     }
+
+    if message == pad_cursor::SETTINGS_OPENED {
+        if menu_open && controls_mode() == ControlsMode::Auto {
+            pad_cursor::restore_for_settings(hwnd);
+        }
+        return true;
+    }
+
     if on_map {
-        let route = map_route(crate::mapmouse::wheel_only(), message);
+        let route = map_route(map_keeps_mouse(crate::mapmouse::wheel_only(), super::last_input()), message);
         if route.let_go && owns_capture(target) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
@@ -2726,6 +2833,16 @@ pub fn handle_window_message(
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
+        }
+        // One pointer on the map: its ring, not the Windows arrow with it.
+        if message == wm::WM_SETCURSOR
+            && (lparam as u16) == wm::HTCLIENT as u16
+            && !crate::mapmouse::wheel_only()
+            && crate::mapmouse::pointer_on_map(hwnd)
+        {
+            // SAFETY: no cursor, on the window's own thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
@@ -2752,9 +2869,9 @@ pub fn handle_window_message(
     }
 
     match message {
-        wm::WM_SIZE | wm::WM_MOVE => {
+        wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => {
             if owns_capture(target) {
-                os_clip_center(hwnd);
+                keep_clipped(hwnd, true);
             }
             false
         }
@@ -2962,6 +3079,7 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 return false;
             }
+            keep_clipped(hwnd, false);
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
@@ -3221,14 +3339,16 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
-/// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
+/// Where the puzzle drag has put each stick (raw, before the dead-zone clear),
+/// and whether the right drag is the one pressed last.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DragSticks {
     left: Option<(f32, f32)>,
     right: Option<(f32, f32)>,
+    right_newest: bool,
 }
 
-static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
+static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None, right_newest: false });
 
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
@@ -3259,6 +3379,27 @@ fn advance_drag(slot: &mut Option<(f32, f32)>, held: bool, dx: f32, dy: f32, ran
     let pos = drag_step(slot.unwrap_or((0.0, 0.0)), dx, dy, range, invert_y);
     *slot = Some(pos);
     Some(drag_output(pos))
+}
+
+/// Advances both drags. With both held, the mouse moves only the one pressed
+/// last and the other stays where it was left, so a two-stick puzzle
+/// (hotwiring: each stick held at its own spot) can be set one stick at a time.
+fn advance_drags(d: &mut DragSticks, left_held: bool, right_held: bool, dx: f32, dy: f32, range: f32, invert_y: bool) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    if right_held && d.right.is_none() {
+        d.right_newest = true;
+    }
+    if left_held && d.left.is_none() {
+        d.right_newest = false;
+    }
+    let both = left_held && right_held;
+    let (left_moves, right_moves) = (!both || !d.right_newest, !both || d.right_newest);
+    let delta = |moves: bool| if moves { (dx, dy) } else { (0.0, 0.0) };
+    let (ldx, ldy) = delta(left_moves);
+    let (rdx, rdy) = delta(right_moves);
+    (
+        advance_drag(&mut d.left, left_held, ldx, ldy, range, invert_y),
+        advance_drag(&mut d.right, right_held, rdx, rdy, range, invert_y),
+    )
 }
 
 fn drag_range() -> f32 {
@@ -3522,11 +3663,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
-        let range = drag_range();
-        (
-            advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
-            advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
-        )
+        advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y)
     };
     // With the direct camera (CLANCY_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
@@ -3542,8 +3679,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (0.0, 0.0)
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
-    } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
-        // On the map with `CLANCY_MAP_MOUSE=wheel` the mouse moves nothing.
+    } else if map_keeps_mouse(crate::mapmouse::wheel_only(), super::last_input()) && MAP_OPEN_HINT.load(Ordering::Relaxed) {
+        // On the map with `CLANCY_MAP_MOUSE=wheel`, or with the pad used last (the mouse
+        // still captured), the mouse moves nothing.
         (0.0, 0.0)
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)
@@ -3599,11 +3737,76 @@ mod tests {
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
     }
 
+    #[test]
+    fn the_clip_is_checked_at_most_every_50_ms_unless_forced() {
+        assert!(clip_check_due(1_000_000, 0, false));
+        assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
+        assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
+        assert!(clip_check_due(1_000_001, 1_000_000, true));
+    }
+
+    #[test]
+    fn a_minimized_window_has_no_centre_to_clip_to() {
+        assert_eq!(client_centre(0, 0, 3440, 1440), Some((1720, 720)));
+        assert_eq!(client_centre(0, 0, 0, 0), None);
+        assert_eq!(client_centre(10, 10, 10, 500), None);
+    }
+
     fn ks(vk: u8) -> KeyState {
         KeyState {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn modern_map_default_keeps_menu_without_an_explicit_map_entry() {
+        let cfg = build_bindings(&HashMap::new());
+        let pressed_m = eval_buttons(&cfg, &[ks(b'M')], 0, false, false, false);
+
+        assert_ne!(
+            pressed_m & MENU,
+            0,
+            "default M should press menu: {pressed_m:#x}"
+        );
+        assert_eq!(
+            pressed_m & VIEW,
+            0,
+            "default M should not press view: {pressed_m:#x}"
+        );
+    }
+
+    #[test]
+    fn reported_keyboard_bindings_do_not_cross_wire() {
+        assert_eq!(parse_vk("cntrl"), Some(0x11));
+        let custom = HashMap::from([
+            ("map".to_owned(), "m".to_owned()),
+            ("sprint".to_owned(), "shift".to_owned()),
+            ("jump".to_owned(), "space".to_owned()),
+            ("crouch".to_owned(), "cntrl".to_owned()),
+        ]);
+        let cfg = build_bindings(&custom);
+        let pressed = |vk| eval_buttons(&cfg, &[ks(vk)], 0, false, false, false);
+
+        let map = pressed(b'M');
+        assert_ne!(map & VIEW, 0, "map key should open the map, not menu: {map:#x}");
+        assert_eq!(map & MENU, 0, "map key must not press menu: {map:#x}");
+
+        let sprint = pressed(0xA0); // left Shift; right Shift uses 0xA1
+        assert_ne!(sprint & A, 0, "sprint key should press A: {sprint:#x}");
+        assert_eq!(sprint & X, 0, "sprint key must not press X: {sprint:#x}");
+
+        let jump = pressed(0x20);
+        assert_ne!(jump & X, 0, "jump key should press X: {jump:#x}");
+        assert_eq!(jump & A, 0, "jump key must not press A: {jump:#x}");
+
+        let crouch = pressed(0xA2); // left Ctrl; right Ctrl uses 0xA3
+        assert_ne!(crouch & LEFT_STICK, 0, "crouch key should press L3: {crouch:#x}");
+        assert_eq!(crouch & A, 0, "crouch key must not press A: {crouch:#x}");
+
+        let menu = pressed(0x1B);
+        assert_ne!(menu & MENU, 0, "menu key should press menu: {menu:#x}");
+        assert_eq!(menu & VIEW, 0, "menu key must not press view: {menu:#x}");
     }
 
     #[test]
@@ -3663,6 +3866,47 @@ mod tests {
 
         let unbound = build_bindings(&parse_ini_text("move_up = none\n"));
         assert!(unbound.move_up.is_empty());
+    }
+
+    #[test]
+    fn reset_leaves_vehicle_auto_center_to_the_launcher() {
+        // The settings store and launcher environment are process-wide. Give each
+        // case its own test process and a real controls.ini with an old override.
+        const CASE: &str = "CLANCY_TEST_RESET_CAMERA_EXPECTED";
+        if let Ok(expected) = std::env::var(CASE) {
+            let ini = PathBuf::from(std::env::var_os("CLANCY_CONTROLS_INI").unwrap());
+            assert!(ini.starts_with(std::env::temp_dir()));
+            assert_eq!(controls_path(), ini);
+            assert_eq!(vehicle_auto_center_mode(), AutoCenterMode::Auto);
+            let saved = reset_defaults().unwrap();
+            assert_eq!(saved, ini);
+            assert_eq!(vehicle_auto_center_mode().as_str(), expected);
+            let text = std::fs::read_to_string(saved).unwrap();
+            assert!(!parse_ini_text(&text).contains_key("vehicle_auto_center"));
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("clancy-reset-camera-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("controls.ini");
+        let thread = std::thread::current();
+        for (value, expected) in [("0", "off"), ("1", "on")] {
+            std::fs::write(&ini, "vehicle_auto_center = auto\n").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture"])
+                .env("CLANCY_VEHICLE_AUTO_CENTER", value)
+                .env("CLANCY_CONTROLS_INI", &ini)
+                .env(CASE, expected)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3850,6 +4094,37 @@ mod tests {
     }
 
     #[test]
+    fn the_default_hint_names_the_active_profiles_keys() {
+        // #4199: the hint named the built-in (Modern PC) keys under Classic PC.
+        let classic = |key: &str| default_hint_text(Profile::Classic, key).unwrap();
+        assert_eq!(classic("sprint"), "Space");
+        assert_eq!(classic("jump"), "B");
+        assert_eq!(classic("crouch"), "Shift");
+        assert_eq!(classic("walk"), "G");
+        assert_eq!(classic("headlights"), "H");
+        assert_eq!(classic("interact"), "none");
+        assert_eq!(classic("enter_vehicle"), "F, E");
+        // Modern PC and Custom set no keys of their own: the built-in text stays.
+        assert_eq!(default_hint_text(Profile::Modern, "sprint"), Some("Shift".to_owned()));
+        assert_eq!(default_hint_text(Profile::Modern, "jump"), Some("Space".to_owned()));
+        assert_eq!(default_hint_text(Profile::Custom, "walk"), Some("none".to_owned()));
+        assert_eq!(default_hint_text(Profile::Classic, "no_such_key"), None);
+        // Every row the preset sets is named by it, rendered as the rows render.
+        for meta in CONTROLS {
+            let listed = CLASSIC_PRESET
+                .iter()
+                .find(|(k, _)| *k == meta.key)
+                .and_then(|&(_, v)| clean_binding(v));
+            assert_eq!(
+                default_hint_text(Profile::Classic, meta.key),
+                Some(listed.unwrap_or_else(|| meta.default_text.to_owned())),
+                "{}",
+                meta.key
+            );
+        }
+    }
+
+    #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
         let b = build_bindings(&preset_entries(Profile::Classic));
         let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
@@ -3938,6 +4213,19 @@ mod tests {
             assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+    }
+
+    #[test]
+    fn the_map_keeps_the_mouse_while_the_pad_was_used_last() {
+        use super::super::LastInput;
+        // The full map mouse once the mouse or keyboard was used, or nothing yet.
+        assert!(!map_keeps_mouse(false, Some(LastInput::KeyboardMouse)));
+        assert!(!map_keeps_mouse(false, None));
+        // A pad used last: no cursor on the map.
+        assert!(map_keeps_mouse(false, Some(LastInput::Pad)));
+        assert!(map_keeps_mouse(false, Some(LastInput::PlayStationPad)));
+        // `CLANCY_MAP_MOUSE=wheel` keeps it whatever was used.
+        assert!(map_keeps_mouse(true, Some(LastInput::KeyboardMouse)));
     }
 
     #[test]
@@ -4437,7 +4725,7 @@ mod tests {
     }
 
     #[test]
-    fn a_classic_file_from_before_the_flight_keys_stays_classic_and_takes_them() {
+    fn a_classic_file_from_before_preset_additions_stays_classic_and_takes_them() {
         // The user's file: profile = classic with the layout as it shipped.
         let mut old = preset_entries(Profile::Classic);
         for k in PRESET_ADDITIONS {
@@ -4448,6 +4736,11 @@ mod tests {
         let filled = with_preset_additions(&old, Profile::Classic);
         assert_eq!(filled.get("flight_pitch_down").map(String::as_str), Some("NUM8, I"));
         assert_eq!(filled.get("left_stick_drag").map(String::as_str), Some("MOUSE4"));
+        assert_eq!(filled.get("radio_wheel").map(String::as_str), Some("Q"));
+        assert_eq!(filled.get("headlights").map(String::as_str), Some("H"));
+        let bindings = build_bindings(&filled);
+        assert_eq!(bindings.radio_vks, vec![b'Q']);
+        assert_eq!(bindings.headlights_vks, vec![b'H']);
         // Without the profile line, the old exact layout is Classic PC too.
         old.remove("profile");
         assert_eq!(infer_profile(&old), Profile::Classic);
@@ -4463,8 +4756,10 @@ mod tests {
     }
 
     #[test]
-    fn stock_classic_flight_bindings_upgrade_and_custom_bindings_stay() {
+    fn stock_classic_preset_additions_upgrade_and_custom_bindings_stay() {
         let mut stock = preset_entries(Profile::Classic);
+        stock.remove("radio_wheel");
+        stock.remove("headlights");
         for &(key, value) in PREVIOUS_CLASSIC_FLIGHT {
             stock.insert(key.into(), value.into());
         }
@@ -4478,6 +4773,8 @@ mod tests {
         custom.insert("flight_pitch_up".into(), "T".into());
         assert_eq!(load(&mut custom), Profile::Custom);
         assert_eq!(build_bindings(&custom).flight.pitch_up, vec![b'T']);
+        assert!(!custom.contains_key("radio_wheel"));
+        assert!(!custom.contains_key("headlights"));
 
         let mut compact = stock.clone();
         compact.remove("flight_pitch_up");
@@ -4491,6 +4788,8 @@ mod tests {
         assert_eq!(build_bindings(&older), build_bindings(&preset_entries(Profile::Classic)));
 
         assert_eq!(load(&mut stock), Profile::Classic);
+        assert_eq!(stock.get("radio_wheel").map(String::as_str), Some("Q"));
+        assert_eq!(stock.get("headlights").map(String::as_str), Some("H"));
         assert_eq!(build_bindings(&stock), build_bindings(&preset_entries(Profile::Classic)));
     }
 
@@ -4639,6 +4938,22 @@ mod tests {
         assert_eq!(slot, None);
         let again = advance_drag(&mut slot, true, 0.0, 0.0, 400.0, false);
         assert_eq!(again, Some((0.0, 0.0)), "a new hold starts centered");
+    }
+
+    #[test]
+    fn with_both_drags_held_the_mouse_moves_only_the_one_pressed_last() {
+        let mut d = DragSticks::default();
+        let (left, right) = advance_drags(&mut d, true, false, 400.0, 0.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5) && right.is_none());
+        let (left, right) = advance_drags(&mut d, true, true, -400.0, 0.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5), "the left stick stays right");
+        assert!(right.is_some_and(|r| (r.0 + 1.0).abs() < 1e-5), "the right stick goes left");
+        let (left, right) = advance_drags(&mut d, true, true, 0.0, -400.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5));
+        assert!(right.is_some_and(|r| r.1 > 0.5), "the newest drag keeps the mouse");
+        let (left, right) = advance_drags(&mut d, true, false, 0.0, 400.0, 400.0, false);
+        assert!(right.is_none());
+        assert!(left.is_some_and(|l| l.1 < -0.5), "alone again, the left drag takes the mouse back");
     }
 
     #[test]
@@ -4926,6 +5241,36 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opening_settings_restores_the_stationary_pointer_after_releasing_capture() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let target = 0x1001;
+        let hwnd = target as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        MockOsGuard::take_ops();
+
+        crate::settings::set_menu_open_for_test(true);
+        assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
+        assert!(!mouse_captured());
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![
+                MockOsOp::Unclip,
+                MockOsOp::ShowCursor,
+                MockOsOp::RestoreSettingsCursor(target),
+            ],
+        );
+
+        crate::settings::set_menu_open_for_test(false);
+        assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
+        assert!(MockOsGuard::take_ops().is_empty());
     }
 
     #[cfg(windows)]
