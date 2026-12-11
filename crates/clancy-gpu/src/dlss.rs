@@ -1764,7 +1764,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_depth, title_vectors) = (depth, vectors);
+    let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
@@ -1834,6 +1834,9 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             return;
         };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
+        if crate::gbuffer::enabled() {
+            crate::gbuffer::on_upscale_dispatch(list, render, title_color, title_depth, title_vectors);
+        }
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {

@@ -2949,6 +2949,9 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        if crate::gbuffer::enabled() {
+            crate::gbuffer::note_targets(&self.targets, self.depth);
+        }
         self.scratch.rtvs = rtvs;
     }
 
