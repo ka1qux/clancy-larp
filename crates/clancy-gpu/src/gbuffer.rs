@@ -609,6 +609,120 @@ fn run_one_shot_dump(
         }
     }
 
+    // 4. Copy RT reflection specular hit-distance texture (if captured).
+    if let Some(held) = take_hit_distance() {
+        let title_ptr = held.get() as usize;
+        match (
+            crate::dlss::input_resource(list, held.get()),
+            crate::resource::host_copy(held.get()),
+        ) {
+            (Some(hit_tex), Some(copy)) => {
+                // SAFETY: live host resource owned by `held`.
+                let desc = unsafe { hit_tex.GetDesc() };
+                if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    || desc.SampleDesc.Count != 1
+                {
+                    tracing::warn!(
+                        title_ptr = format_args!("{title_ptr:#x}"),
+                        dim = desc.Dimension.0,
+                        samples = desc.SampleDesc.Count,
+                        "gbuffer: hit-distance texture is non-2D or multisampled; skipped"
+                    );
+                } else {
+                    // Only bracket if `hit_tex` is `copy.texture` and its known
+                    // layout is non-UNDEFINED and lacks `ACCESS_COPY_SOURCE`.
+                    // Otherwise (e.g. `None` / `LAYOUT_UNDEFINED` because
+                    // `6d7fe7745ab9c6d8` ran on another list, or an alias copy),
+                    // order with `Wait::CopyBefore` / `Wait::CopyAfter` without
+                    // discarding contents.
+                    let same_resource = std::ptr::eq(hit_tex.as_raw(), copy.texture.as_raw());
+                    let bracket = if same_resource && copy.rest().is_none() {
+                        list.layout_of_now(&copy, 0)
+                            .filter(|&l| {
+                                l != crate::barriers::LAYOUT_UNDEFINED
+                                    && !crate::barriers::holds(
+                                        l,
+                                        crate::barriers::ACCESS_COPY_SOURCE,
+                                    )
+                            })
+                            .map(|l| {
+                                crate::barriers::around(
+                                    &copy.texture,
+                                    FIRST_SUBRESOURCE,
+                                    l,
+                                    crate::barriers::ACCESS_COPY_SOURCE,
+                                )
+                            })
+                    } else {
+                        None
+                    };
+
+                    if let Some([to, _]) = bracket {
+                        crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+                    } else {
+                        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+                    }
+
+                    let copied = record_readback_copy(&host.device, &list.list, hit_tex, 0);
+
+                    if let Some([_, back]) = bracket {
+                        crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+                    } else {
+                        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+                    }
+
+                    if let Some((buffer, footprint, num_rows, row_size_bytes, total_bytes)) = copied
+                    {
+                        tracing::info!(
+                            width = footprint.Footprint.Width,
+                            height = footprint.Footprint.Height,
+                            format = desc.Format.0,
+                            format_name = dxgi_format_name(desc.Format.0 as u32),
+                            title_ptr = format_args!("{title_ptr:#x}"),
+                            "gbuffer: scheduled one-shot readback of RT reflection specular hit-distance"
+                        );
+                        list.hold(Box::new((held, copy)));
+                        list.keep(hit_tex);
+                        list.keep(&buffer);
+                        entries.push(ReadbackEntry {
+                            name: "gbuffer_hit_distance".to_owned(),
+                            role: "gbuffer_hit_distance",
+                            title_ptr,
+                            host_ptr: hit_tex.as_raw() as usize,
+                            subresource: 0,
+                            resource_format: desc.Format.0 as u32,
+                            footprint_format: footprint.Footprint.Format.0 as u32,
+                            width: footprint.Footprint.Width,
+                            height: footprint.Footprint.Height,
+                            row_pitch: footprint.Footprint.RowPitch,
+                            num_rows,
+                            row_size_bytes,
+                            total_bytes,
+                            buffer,
+                        });
+                    } else {
+                        tracing::warn!(
+                            title_ptr = format_args!("{title_ptr:#x}"),
+                            "gbuffer: record_readback_copy failed for gbuffer_hit_distance"
+                        );
+                    }
+                }
+            }
+            (hit_tex, copy) => {
+                tracing::warn!(
+                    title_ptr = format_args!("{title_ptr:#x}"),
+                    has_input_resource = hit_tex.is_some(),
+                    has_host_copy = copy.is_some(),
+                    "gbuffer: hit-distance texture missing host copy or input_resource; skipped"
+                );
+            }
+        }
+    } else {
+        tracing::warn!(
+            "gbuffer: take_hit_distance() returned None at dump time; gbuffer_hit_distance skipped"
+        );
+    }
+
     if entries.is_empty() {
         tracing::warn!("gbuffer: no textures could be copied for readback; nothing scheduled");
         return;
