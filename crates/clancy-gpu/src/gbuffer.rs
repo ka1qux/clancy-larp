@@ -1685,6 +1685,13 @@ fn valid_camera_basis(cam: CameraBasis) -> Option<CameraBasis> {
         .then_some(cam)
 }
 
+fn warn_unpack_none_once(bit: u32, reason: &str) {
+    static WARNED: AtomicU32 = AtomicU32::new(0);
+    if WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::warn!(reason, "gbuffer: unpack_frame returned None (said once per reason)");
+    }
+}
+
 /// Runs the G-buffer unpack compute pass on `list`, converting RAGE's packed
 /// `rtv0..2` into linear `diffuse_albedo`, `specular_albedo` (`EnvBRDFApprox2`),
 /// `normals`, `roughness`, and optional HDR luma `reactive_mask` ready in
@@ -1701,41 +1708,64 @@ pub(crate) fn unpack_frame(
     reactive_color_src: Option<&ID3D12Resource>,
 ) -> Option<UnpackedBuffers> {
     if render[0] == 0 || render[1] == 0 {
+        warn_unpack_none_once(1 << 0, "zero render dimensions");
         return None;
     }
-    let host = crate::host::host()?;
+    let Some(host) = crate::host::host() else {
+        warn_unpack_none_once(1 << 1, "host device unavailable");
+        return None;
+    };
     let pass = unpack_pass(&host.device)?;
 
     // Resolve through `dlss::input_resource` to honor alias-pool copies and
     // record `NON_PIXEL_SHADER_RESOURCE` usage on `list`.
-    let diffuse_tex = crate::dlss::input_resource(list, targets.diffuse)?;
-    let normal_rough_tex = crate::dlss::input_resource(list, targets.normal_roughness)?;
-    let specular_tex = crate::dlss::input_resource(list, targets.specular)?;
+    let (Some(diffuse_tex), Some(normal_rough_tex), Some(specular_tex)) = (
+        crate::dlss::input_resource(list, targets.diffuse),
+        crate::dlss::input_resource(list, targets.normal_roughness),
+        crate::dlss::input_resource(list, targets.specular),
+    ) else {
+        warn_unpack_none_once(1 << 2, "dlss::input_resource missing for G-buffer target");
+        return None;
+    };
 
-    let diffuse_copy = crate::resource::host_copy(targets.diffuse)?;
-    let normal_rough_copy = crate::resource::host_copy(targets.normal_roughness)?;
-    let specular_copy = crate::resource::host_copy(targets.specular)?;
+    let (Some(diffuse_copy), Some(normal_rough_copy), Some(specular_copy)) = (
+        crate::resource::host_copy(targets.diffuse),
+        crate::resource::host_copy(targets.normal_roughness),
+        crate::resource::host_copy(targets.specular),
+    ) else {
+        warn_unpack_none_once(1 << 3, "resource::host_copy missing for G-buffer target");
+        return None;
+    };
 
-    // Ensure any title-managed input not currently in a shader-resource layout
-    // is bracketed symmetrically around the compute dispatch.
+    // Bracket any title-managed input whose known current layout does not hold
+    // `ACCESS_SHADER_RESOURCE`. When `layout_of_now` is `None` or
+    // `LAYOUT_UNDEFINED` (e.g. `xmem_aliaspool` textures transitioned on an
+    // unsubmitted parallel worker list), skip the extra barrier and let
+    // `dlss::input_resource`'s `list::uses` govern it rather than aborting.
     let mut input_to = Vec::with_capacity(3);
     let mut input_back = Vec::with_capacity(3);
-    for copy in [&diffuse_copy, &normal_rough_copy, &specular_copy] {
-        if copy.rest().is_none() {
-            let layout = list.layout_of_now(copy, 0)?;
-            if layout == crate::barriers::LAYOUT_UNDEFINED {
-                return None;
-            }
-            if !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE) {
-                let [to, back] = crate::barriers::around(
-                    &copy.texture,
-                    FIRST_SUBRESOURCE,
+    for (slot, copy) in [&diffuse_copy, &normal_rough_copy, &specular_copy].into_iter().enumerate() {
+        if copy.rest().is_none()
+            && let Some(layout) = list.layout_of_now(copy, 0)
+            && layout != crate::barriers::LAYOUT_UNDEFINED
+            && !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE)
+        {
+            static BRACKET_LOGGED: AtomicBool = AtomicBool::new(false);
+            if !BRACKET_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    slot,
                     layout,
-                    ACCESS_SHADER_RESOURCE,
+                    "gbuffer: unpack_frame bracketed title G-buffer input from non-shader-resource layout (said once)"
                 );
-                input_to.push(to);
-                input_back.push(back);
             }
+            let [to, back] = crate::barriers::around(
+                &copy.texture,
+                FIRST_SUBRESOURCE,
+                layout,
+                ACCESS_SHADER_RESOURCE,
+            );
+            input_to.push(to);
+            input_back.push(back);
         }
     }
 
@@ -1754,6 +1784,7 @@ pub(crate) fn unpack_frame(
         || d1.SampleDesc.Count != 1
         || d2.SampleDesc.Count != 1
     {
+        warn_unpack_none_once(1 << 4, "non-2D or multisampled G-buffer input descriptor");
         return None;
     }
 
@@ -1764,7 +1795,10 @@ pub(crate) fn unpack_frame(
             .then_some((tex, d.Format))
     });
 
-    let unpacked = pass.outputs(&host.device, render, reactive_src.is_some())?;
+    let Some(unpacked) = pass.outputs(&host.device, render, reactive_src.is_some()) else {
+        warn_unpack_none_once(1 << 5, "failed to allocate unpacked output textures");
+        return None;
+    };
     let reactive_active = reactive_src.is_some() && unpacked.reactive_mask.is_some();
 
     let slot_index = pass.next.fetch_add(1, Ordering::Relaxed) % UNPACK_SLOTS;
