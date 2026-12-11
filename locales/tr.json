@@ -458,7 +458,7 @@
         "setting.texture_upgrades_a_frame.label": "Kare başı doku yüks.",
         "setting.timecycle_quality.about": "Günün saati efektlerinin kalitesi.",
         "setting.timecycle_quality.label": "Günün saati kalitesi",
-        "setting.title_denoisers.about": "Deneysel: DLSS Ray Reconstruction için başlangıçta oyunun kendi ışın izleme gürültü gidericilerini devre dışı bırakır: on (varsayılan), reflections (uzamsal yansıma filtreleri kapalı) veya off (yansıma ve GI zamansal geçmişini de sıfırlar). Yalnızca 1.0.2.1 sürümü; sonraki başlatmada geçerli olur.",
+        "setting.title_denoisers.about": "Deneysel: DLSS Ray Reconstruction için başlangıçta oyunun kendi ışın izleme gürültü gidericilerini devre dışı bırakır: on (varsayılan), reflections (uzamsal yansıma filtreleri kapalı), reflections raw (GI/AO geçmişini koruyarak yansıma zamansal geçmişini de kapatır) veya off (GI zamansal geçmişini de sıfırlar). Yalnızca 1.0.2.1 sürümü; sonraki başlatmada geçerli olur.",
         "setting.title_denoisers.label": "Oyun RT gürültü gidericileri",
         "setting.transfer_queues_enabled.about": "Oyunun aktarım kuyruklarını kullanmasına izin verir.",
         "setting.transfer_queues_enabled.label": "Aktarım kuyrukları",

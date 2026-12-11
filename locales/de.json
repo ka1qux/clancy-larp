@@ -461,7 +461,7 @@
         "setting.texture_upgrades_a_frame.label": "Textur-Upgrades/Frame",
         "setting.timecycle_quality.about": "Qualität der Tageszeit-Effekte.",
         "setting.timecycle_quality.label": "Tageszeit-Qualität",
-        "setting.title_denoisers.about": "Experimentell: Deaktiviert beim Start die eigenen Raytracing-Denoiser des Spiels für DLSS Ray Reconstruction: on (Standard), reflections (räumliche Reflexionsfilter aus) oder off (setzt zusätzlich zeitlichen Verlauf von Reflexionen und GI zurück). Nur Build 1.0.2.1; wirksam ab dem nächsten Start.",
+        "setting.title_denoisers.about": "Experimentell: Deaktiviert beim Start die eigenen Raytracing-Denoiser des Spiels für DLSS Ray Reconstruction: on (Standard), reflections (räumliche Reflexionsfilter aus), reflections raw (auch Reflexionsverlauf aus, GI/AO bleibt) oder off (setzt zusätzlich GI-Verlauf zurück). Nur Build 1.0.2.1; wirksam ab dem nächsten Start.",
         "setting.title_denoisers.label": "Spiel-RT-Denoiser",
         "setting.transfer_queues_enabled.about": "Erlaubt dem Titel seine Transfer-Queues zu nutzen.",
         "setting.transfer_queues_enabled.label": "Transfer-Queues",

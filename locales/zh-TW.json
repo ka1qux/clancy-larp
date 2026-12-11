@@ -460,7 +460,7 @@
         "setting.texture_upgrades_a_frame.label": "每幀紋理升級數",
         "setting.timecycle_quality.about": "晝夜時間循環效果品質。",
         "setting.timecycle_quality.label": "晝夜效果品質",
-        "setting.title_denoisers.about": "實驗性：為 DLSS Ray Reconstruction 在啟動時停用遊戲內建的光線追蹤降噪器：on（預設）、reflections（關閉反射空間濾波）或 off（同時重設反射與全域光照時間歷史）。僅限 1.0.2.1 版本；下次啟動生效。",
+        "setting.title_denoisers.about": "實驗性：為 DLSS Ray Reconstruction 在啟動時停用遊戲內建的光線追蹤降噪器：on（預設）、reflections（關閉反射空間濾波）、reflections raw（同時關閉反射時間歷史但保留 GI/AO 歷史）或 off（同時重設 GI 時間歷史）。僅限 1.0.2.1 版本；下次啟動生效。",
         "setting.title_denoisers.label": "遊戲內建光追降噪",
         "setting.transfer_queues_enabled.about": "允許遊戲使用傳輸佇列。",
         "setting.transfer_queues_enabled.label": "傳輸佇列",

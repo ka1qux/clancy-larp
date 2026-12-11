@@ -510,6 +510,7 @@ fn apply_denoiser_patches(hash: &str, base: usize) {
     };
     let label = match mode {
         1 => "reflections (spatial filters off)",
+        2 => "reflections raw (spatial filters + reflection history off, GI preserved)",
         _ => "off (spatial filters + reflection/GI temporal history off)",
     };
     let mut applied = 0usize;
@@ -536,7 +537,10 @@ fn apply_denoiser_patches(hash: &str, base: usize) {
     };
     apply_slice(build.denoiser_filters, &mut applied, &mut total);
     if mode >= 2 {
-        apply_slice(build.denoiser_histories, &mut applied, &mut total);
+        apply_slice(build.denoiser_reflection_histories, &mut applied, &mut total);
+    }
+    if mode >= 3 {
+        apply_slice(build.denoiser_gi_histories, &mut applied, &mut total);
     }
     println!("dlss           title RT denoisers: {label} ({applied}/{total} patches applied)");
     tracing::info!(mode, label, applied, total, "dlss: applied title RT denoiser patches");

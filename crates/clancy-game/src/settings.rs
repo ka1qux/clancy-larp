@@ -43,7 +43,9 @@ pub enum Target {
     /// NVIDIA DLSS Ray Reconstruction (`clancy_gpu::dlssd`): 0 off, 1 on.
     DlssRr,
     /// Title RT denoiser patch mode (`clancy_hle::settings::title_denoisers`):
-    /// 0 on (default), 1 reflections (spatial filters off), 2 off (filters + temporal history off).
+    /// 0 on (default), 1 reflections (spatial filters off), 2 reflections raw
+    /// (reflection filters + reflection temporal history off, GI preserved),
+    /// 3 off (all reflection + GI filters and temporal history off).
     TitleDenoisers,
     /// The upscaled picture's sharpening (`clancy_gpu::sharpen`): 0 off
     /// to 1.
@@ -449,9 +451,14 @@ pub const SETTINGS: &[Setting] = &[
         key: "title_denoisers",
         page: Page::Picture,
         label: "Title RT denoisers",
-        about: "Experimental: disables the title's own ray-tracing denoisers at startup for DLSS Ray Reconstruction: on (default), reflections (disables spatial reflection filters), or off (also resets reflection and GI temporal history). Game build 1.0.2.1 only; takes effect on next start.",
+        about: "Experimental: disables the title's own ray-tracing denoisers at startup for DLSS Ray Reconstruction: on (default), reflections (disables spatial reflection filters), reflections raw (also disables reflection temporal history while keeping GI/AO history), or off (also resets GI temporal history). Game build 1.0.2.1 only; takes effect on next start.",
         target: Target::TitleDenoisers,
-        choices: &[c("on", 0.0), c("reflections", 1.0), c("off", 2.0)],
+        choices: &[
+            c("on", 0.0),
+            c("reflections", 1.0),
+            c("reflections raw", 2.0),
+            c("off", 3.0),
+        ],
         when: When::Start("title denoiser patches are applied once at startup before the title runs"),
         env: Some("CLANCY_TITLE_DENOISERS"),
     },

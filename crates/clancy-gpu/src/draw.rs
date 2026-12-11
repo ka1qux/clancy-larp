@@ -5376,6 +5376,13 @@ impl State {
         {
             crate::gbuffer::note_hit_distance(resource);
         }
+        if p.stages
+            .iter()
+            .any(|s| matches!(s.shader.hash.as_str(), "6d7fe7745ab9c6d8" | "41d9434155880e8a"))
+            && let Some(resource) = self.resolve_table_resource(true, 1, 144)
+        {
+            crate::gbuffer::note_hit_distance(resource);
+        }
         if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {

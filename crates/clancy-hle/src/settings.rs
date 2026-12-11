@@ -161,11 +161,13 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
-/// Configured title RT denoiser patch mode (`0` on, `1` reflections filters off, `2` all off).
+/// Configured title RT denoiser patch mode (`0` on, `1` reflections filters off,
+/// `2` reflections filters + reflection history off, `3` all reflection + GI off).
 static TITLE_DENOISERS: AtomicU32 = AtomicU32::new(0);
 
 /// Configured title RT denoiser patch mode: `0` = on (default), `1` = reflections
-/// spatial filters off, `2` = filters + reflection/GI temporal history off.
+/// spatial filters off, `2` = reflections raw (filters + reflection history off, GI
+/// history kept), `3` = off (reflection + GI filters and temporal history off).
 pub fn title_denoisers() -> u32 {
     TITLE_DENOISERS.load(Ordering::Relaxed)
 }
@@ -219,6 +221,10 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     }
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
         output_size_alias(value)
+    } else if s.target == Target::TitleDenoisers
+        && (value.eq_ignore_ascii_case("reflections_raw") || value.eq_ignore_ascii_case("reflections-raw"))
+    {
+        "reflections raw"
     } else {
         value
     };
@@ -348,7 +354,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::TitleDenoisers => match text.trim().to_ascii_lowercase().as_str() {
             "on" | "1" | "true" | "yes" => Some(0.0),
             "reflections" => Some(1.0),
-            "off" | "0" | "false" | "no" => Some(2.0),
+            "reflections_raw" | "reflections raw" | "reflections-raw" => Some(2.0),
+            "off" | "0" | "false" | "no" => Some(3.0),
             _ => None,
         },
         // Nits, any number of the variable's range (`clancy_gpu::hdr`).
@@ -413,7 +420,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => clancy_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::DlssRr => clancy_gpu::dlssd::set(value == Some(1.0)),
         Target::TitleDenoisers => {
-            TITLE_DENOISERS.store(value.map_or(0, |v| (v as u32).min(2)), Ordering::Relaxed);
+            TITLE_DENOISERS.store(value.map_or(0, |v| (v as u32).min(3)), Ordering::Relaxed);
         }
         Target::UpscalerScale => clancy_gpu::dlss::ask_scale(series_s_scale(
             value.unwrap_or(0.5),
@@ -1450,11 +1457,14 @@ mod tests {
     }
 
     #[test]
-    fn title_denoisers_takes_its_three_values_and_env() {
+    fn title_denoisers_takes_its_four_values_and_env() {
         let s = SETTINGS.iter().find(|s| s.key == "title_denoisers").expect("the title_denoisers option");
         assert_eq!(parse(s, "on"), Some(Some(0)));
         assert_eq!(parse(s, "reflections"), Some(Some(1)));
-        assert_eq!(parse(s, "off"), Some(Some(2)));
+        assert_eq!(parse(s, "reflections raw"), Some(Some(2)));
+        assert_eq!(parse(s, "reflections_raw"), Some(Some(2)));
+        assert_eq!(parse(s, "reflections-raw"), Some(Some(2)));
+        assert_eq!(parse(s, "off"), Some(Some(3)));
         assert_eq!(parse(s, "default"), Some(None));
         assert_eq!(parse(s, "boost"), None);
         const VAR: &str = "CLANCY_TEST_TITLE_DENOISERS";
@@ -1462,10 +1472,13 @@ mod tests {
             assert_eq!(from_env("title_denoisers", VAR, on), Some(0.0), "{on:?}");
         }
         assert_eq!(from_env("title_denoisers", VAR, " reflections "), Some(1.0));
-        for off in ["off", " OFF ", "0", "false", "no"] {
-            assert_eq!(from_env("title_denoisers", VAR, off), Some(2.0), "{off:?}");
+        for raw in ["reflections_raw", "reflections raw", " REFLECTIONS-RAW "] {
+            assert_eq!(from_env("title_denoisers", VAR, raw), Some(2.0), "{raw:?}");
         }
-        for junk in ["", "2", "boost"] {
+        for off in ["off", " OFF ", "0", "false", "no"] {
+            assert_eq!(from_env("title_denoisers", VAR, off), Some(3.0), "{off:?}");
+        }
+        for junk in ["", "2", "3", "boost"] {
             assert_eq!(from_env("title_denoisers", VAR, junk), None, "{junk:?}");
         }
     }

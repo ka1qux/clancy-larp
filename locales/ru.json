@@ -460,7 +460,7 @@
     "setting.texture_upgrades_a_frame.label": "Апгрейдов текстур/кадр",
     "setting.timecycle_quality.about": "Качество эффектов смены времени суток и погоды.",
     "setting.timecycle_quality.label": "Качество погоды/суток",
-    "setting.title_denoisers.about": "Экспериментально: отключает встроенные RT-шумоподавители игры при запуске для DLSS Ray Reconstruction: on (по умолчанию), reflections (отключает пространственные фильтры отражений) или off (также сбрасывает временную историю отражений и GI). Только сборка 1.0.2.1; действует со следующего запуска.",
+    "setting.title_denoisers.about": "Экспериментально: отключает встроенные RT-шумоподавители игры при запуске для DLSS Ray Reconstruction: on (по умолчанию), reflections (пространственные фильтры отражений выкл.), reflections raw (также выкл. временная история отражений с сохранением GI/AO) или off (также сбрасывает временную историю GI). Только сборка 1.0.2.1; действует со следующего запуска.",
     "setting.title_denoisers.label": "RT-шумоподавители игры",
     "setting.transfer_queues_enabled.about": "Разрешает игре использовать очереди копирования (transfer queues).",
     "setting.transfer_queues_enabled.label": "Очереди передачи",

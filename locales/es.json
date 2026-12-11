@@ -459,7 +459,7 @@
         "setting.texture_upgrades_a_frame.label": "Mejoras de textura por fotograma",
         "setting.timecycle_quality.about": "Calidad de los efectos de la hora del día.",
         "setting.timecycle_quality.label": "Calidad de la hora del día",
-        "setting.title_denoisers.about": "Experimental: desactiva al iniciar los reductores de ruido de trazado de rayos propios del juego para DLSS Ray Reconstruction: on (predeterminado), reflections (desactiva filtros espaciales de reflejos) u off (también reinicia el historial temporal de reflejos y GI). Solo versión 1.0.2.1; se aplica en el próximo inicio.",
+        "setting.title_denoisers.about": "Experimental: desactiva al iniciar los reductores de ruido de trazado de rayos propios del juego para DLSS Ray Reconstruction: on (predeterminado), reflections (filtros espaciales de reflejos desactivados), reflections raw (también historial temporal de reflejos desactivado manteniendo GI/AO) u off (también reinicia el historial temporal de GI). Solo versión 1.0.2.1; se aplica en el próximo inicio.",
         "setting.title_denoisers.label": "Denoisers RT del juego",
         "setting.transfer_queues_enabled.about": "Deja al juego usar sus colas de transferencia.",
         "setting.transfer_queues_enabled.label": "Colas de transferencia",

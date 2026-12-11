@@ -457,7 +457,7 @@
         "setting.texture_upgrades_a_frame.label": "Ulepszenia tekstur na klatkę",
         "setting.timecycle_quality.about": "Jakość efektów pory dnia.",
         "setting.timecycle_quality.label": "Jakość pory dnia",
-        "setting.title_denoisers.about": "Eksperymentalne: wyłącza przy starcie wbudowane odszumiacze ray tracingu gry dla DLSS Ray Reconstruction: on (domyślnie), reflections (wyłącza przestrzenne filtry odbić) lub off (resetuje także historię czasową odbić i GI). Tylko wersja 1.0.2.1; działa od następnego uruchomienia.",
+        "setting.title_denoisers.about": "Eksperymentalne: wyłącza przy starcie wbudowane odszumiacze ray tracingu gry dla DLSS Ray Reconstruction: on (domyślnie), reflections (przestrzenne filtry odbić wyłączone), reflections raw (wyłącza też historię czasową odbić z zachowaniem GI/AO) lub off (resetuje także historię czasową GI). Tylko wersja 1.0.2.1; działa od następnego uruchomienia.",
         "setting.title_denoisers.label": "Odszumiacze RT gry",
         "setting.transfer_queues_enabled.about": "Pozwala grze używać kolejek transferu.",
         "setting.transfer_queues_enabled.label": "Kolejki transferu",

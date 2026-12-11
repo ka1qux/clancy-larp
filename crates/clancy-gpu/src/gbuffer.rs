@@ -1541,7 +1541,7 @@ Texture2D<float4> gDiffuse : register(t0);
 Texture2D<float4> gNormalRough : register(t1);
 Texture2D<float4> gSpecular : register(t2);
 Texture2D<float4> tColor : register(t3);
-Texture2D<float> tHitDist : register(t4);
+Texture2D<float4> tHitDist : register(t4);
 
 RWTexture2D<float4> uDiffuse : register(u0);
 RWTexture2D<float4> uSpec : register(u1);
@@ -1618,7 +1618,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         if (hit_w > 0u && hit_h > 0u)
         {
             uint2 hc = min((dtid.xy * uint2(hit_w, hit_h)) / uint2(Width, Height), uint2(hit_w - 1u, hit_h - 1u));
-            float t = tHitDist.Load(int3(hc, 0));
+            float t = tHitDist.Load(int3(hc, 0)).x;
             uHitDist[dtid.xy] = (t < 0.0 || isnan(t) || isinf(t)) ? 65504.0 : min(t, 65504.0);
         }
     }
@@ -1661,13 +1661,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
 /// Maps typeless resource formats to concrete SRV formats so
 /// `CreateShaderResourceView` succeeds on `R8G8B8A8_TYPELESS` (`rtv0`) and
-/// typeless scalar hit-distance textures (`R32_TYPELESS` / `R16_TYPELESS`).
+/// typeless 1/2/4-channel float hit-distance textures.
 fn srv_format_for(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
         DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
         DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
         DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_FLOAT,
+        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
         other => other,
     }
 }
@@ -1679,6 +1683,14 @@ fn is_hit_distance_format(format: DXGI_FORMAT) -> bool {
             | DXGI_FORMAT_R16_FLOAT
             | DXGI_FORMAT_R32_TYPELESS
             | DXGI_FORMAT_R16_TYPELESS
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R32G32_TYPELESS
+            | DXGI_FORMAT_R16G16_TYPELESS
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R32G32B32A32_TYPELESS
+            | DXGI_FORMAT_R16G16B16A16_TYPELESS
     )
 }
 
@@ -2015,9 +2027,31 @@ pub(crate) fn unpack_frame(
             || d.SampleDesc.Count != 1
             || !is_hit_distance_format(d.Format)
         {
+            static REJECTED: AtomicBool = AtomicBool::new(false);
+            if !REJECTED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    width = d.Width,
+                    height = d.Height,
+                    dim = d.Dimension.0,
+                    samples = d.SampleDesc.Count,
+                    format = d.Format.0,
+                    format_name = dxgi_format_name(d.Format.0 as u32),
+                    "gbuffer: captured hit-distance texture rejected by validation (said once)"
+                );
+            }
             return None;
         }
         let copy = crate::resource::host_copy(held.get())?;
+        static ACCEPTED: AtomicBool = AtomicBool::new(false);
+        if !ACCEPTED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                width = d.Width,
+                height = d.Height,
+                format = d.Format.0,
+                format_name = dxgi_format_name(d.Format.0 as u32),
+                "gbuffer: accepted RT reflection specular hit-distance texture (first time)"
+            );
+        }
         Some((held, copy, tex, d.Format))
     });
 
@@ -2792,11 +2826,40 @@ mod tests {
             srv_format_for(DXGI_FORMAT_R16_TYPELESS),
             DXGI_FORMAT_R16_FLOAT
         );
-        assert!(is_hit_distance_format(DXGI_FORMAT_R32_FLOAT));
-        assert!(is_hit_distance_format(DXGI_FORMAT_R16_FLOAT));
-        assert!(is_hit_distance_format(DXGI_FORMAT_R32_TYPELESS));
-        assert!(is_hit_distance_format(DXGI_FORMAT_R16_TYPELESS));
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_R32G32_TYPELESS),
+            DXGI_FORMAT_R32G32_FLOAT
+        );
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_R16G16_TYPELESS),
+            DXGI_FORMAT_R16G16_FLOAT
+        );
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_R32G32B32A32_TYPELESS),
+            DXGI_FORMAT_R32G32B32A32_FLOAT
+        );
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_R16G16B16A16_TYPELESS),
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        );
+        for fmt in [
+            DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R32_TYPELESS,
+            DXGI_FORMAT_R16_TYPELESS,
+            DXGI_FORMAT_R32G32_FLOAT,
+            DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R32G32_TYPELESS,
+            DXGI_FORMAT_R16G16_TYPELESS,
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_TYPELESS,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS,
+        ] {
+            assert!(is_hit_distance_format(fmt), "expected hit-distance format {fmt:?}");
+        }
         assert!(!is_hit_distance_format(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_hit_distance_format(DXGI_FORMAT_R32_UINT));
 
         let bytecode = crate::host::compile(UNPACK_HLSL, s!("main"), s!("cs_5_1"))
             .expect("G-buffer unpack HLSL must compile as cs_5_1");

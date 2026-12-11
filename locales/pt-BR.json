@@ -457,7 +457,7 @@
         "setting.texture_upgrades_a_frame.label": "Atualiz. de textura/quadro",
         "setting.timecycle_quality.about": "Qualidade dos efeitos de hora do dia.",
         "setting.timecycle_quality.label": "Qualidade do ciclo de horário",
-        "setting.title_denoisers.about": "Experimental: desativa na inicialização os redutores de ruído de ray tracing nativos do jogo para o DLSS Ray Reconstruction: on (padrão), reflections (desativa filtros espaciais de reflexos) ou off (também reinicia o histórico temporal de reflexos e GI). Apenas build 1.0.2.1; entra em vigor na próxima inicialização.",
+        "setting.title_denoisers.about": "Experimental: desativa na inicialização os redutores de ruído de ray tracing nativos do jogo para o DLSS Ray Reconstruction: on (padrão), reflections (filtros espaciais de reflexos desativados), reflections raw (também desativa o histórico temporal de reflexos mantendo GI/AO) ou off (também reinicia o histórico temporal de GI). Apenas build 1.0.2.1; entra em vigor na próxima inicialização.",
         "setting.title_denoisers.label": "Denoisers RT do jogo",
         "setting.transfer_queues_enabled.about": "Permite que o jogo use suas filas de transferência.",
         "setting.transfer_queues_enabled.label": "Filas de transferência",

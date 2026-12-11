@@ -33,8 +33,10 @@ pub struct KnownBuild {
     pub key_prompts: prompts::HookOffsets,
     /// Tier 2 opt-in patches disabling the title's spatial reflection denoiser filters.
     pub denoiser_filters: &'static [CodePatch],
-    /// Tier 2 opt-in patches disabling the title's reflection & GI temporal denoiser history.
-    pub denoiser_histories: &'static [CodePatch],
+    /// Tier 2 opt-in patches disabling the title's reflection temporal denoiser history.
+    pub denoiser_reflection_histories: &'static [CodePatch],
+    /// Tier 2 opt-in patches disabling the title's GI temporal denoiser history.
+    pub denoiser_gi_histories: &'static [CodePatch],
 }
 
 /// Builds we support.
@@ -63,7 +65,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: &[0xb9, 0x00, 0x00, 0x00, 0x00, 0x90],
         },
     ],
-    denoiser_histories: &[
+    denoiser_reflection_histories: &[
         CodePatch {
             name: "reflections: history length 1",
             rva: 0x358_e470,
@@ -82,13 +84,13 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],
             write: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
         },
-        CodePatch {
-            name: "GI: camera cut each frame",
-            rva: 0x22_a3e9,
-            expect: &[0x0f, 0x44, 0xd1],
-            write: &[0x0f, 0x1f, 0x00],
-        },
     ],
+    denoiser_gi_histories: &[CodePatch {
+        name: "GI: camera cut each frame",
+        rva: 0x22_a3e9,
+        expect: &[0x0f, 0x44, 0xd1],
+        write: &[0x0f, 0x1f, 0x00],
+    }],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
@@ -106,7 +108,12 @@ mod tests {
     fn denoiser_patches_match_lengths() {
         assert!(!KNOWN_BUILDS.is_empty());
         for build in KNOWN_BUILDS {
-            for patch in build.denoiser_filters.iter().chain(build.denoiser_histories) {
+            for patch in build
+                .denoiser_filters
+                .iter()
+                .chain(build.denoiser_reflection_histories)
+                .chain(build.denoiser_gi_histories)
+            {
                 assert!(!patch.write.is_empty(), "{}: empty patch", patch.name);
                 assert_eq!(
                     patch.expect.len(),
