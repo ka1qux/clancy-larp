@@ -237,6 +237,15 @@ pub fn set(on: bool) {
     }
 }
 
+/// True when any frame-generation backend is actively generating frames.
+/// `slfg::live()` remains true whenever `CLANCY_FG_BACKEND=streamline` is
+/// loaded even with frame generation off, so check `asked_count() != 0`.
+pub(crate) fn fg_active() -> bool {
+    crate::dlssfg::generated_each() != 0
+        || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+        || crate::xefg::presents()
+}
+
 /// Human-readable live status for the F10 settings menu.
 pub fn status() -> String {
     if !requested() {
@@ -244,7 +253,7 @@ pub fn status() -> String {
     }
     match CAPABLE.load(Ordering::Acquire) {
         CAP_READY => {
-            if crate::dlssfg::generated_each() != 0 {
+            if fg_active() {
                 "paused (frame generation is on)".to_owned()
             } else if subframe_enabled() && SUBFRAME_INPUT_SOURCE.get().is_some() {
                 "on (direct NGX + sub-frame input)".to_owned()
@@ -274,7 +283,7 @@ pub(crate) fn panel_status() -> Option<PanelStatus> {
         return None;
     }
     let active = ACTIVE.load(Ordering::Relaxed);
-    let paused_fg = active && crate::dlssfg::generated_each() != 0;
+    let paused_fg = active && fg_active();
     let now_ms = CLOCK_START.elapsed().as_millis() as u64;
     let fresh = now_ms.saturating_sub(LIVE_AT_MS.load(Ordering::Relaxed)) <= 450;
     let angle_deg = if active && !paused_fg && fresh {
