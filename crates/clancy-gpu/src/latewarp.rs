@@ -4,6 +4,12 @@
 //! session (`crate::dlss::ngx`) and a user-supplied local `nvngx_latewarp.dll`
 //! placed in `<exe>\dlss` or `<exe>\streamline` — no third-party DLL is ever
 //! bundled or tracked in this repository.
+//!
+//! Uses rotation-only reprojection (`cur_pos == prev_pos`, matching NVIDIA's
+//! Reflex 2 look-rotation warp without 3rd-person foreground parallax tearing)
+//! and a monotonic forward-orientation latch to eliminate frame-to-frame
+//! snap-back when the title's double-buffered viewport slot (`v.index[0]`)
+//! races with the render thread (`v.index[1]`).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -29,12 +35,19 @@ use crate::host::{Host, HostList};
 /// `GetFeatureRequirementsCommon`: `cmp dword ptr [r9 + 4], 0xf`).
 pub const NGX_FEATURE_LATEWARP: i32 = 15;
 
+/// Default maximum single-frame rotational warp angle (degrees). Deltas larger
+/// than this (up to the 45° camera-cut threshold) are smoothly slerp-clamped
+/// rather than dropped, preventing both border over-warp and snap-back.
+const DEFAULT_MAX_WARP_DEG: f32 = 6.0;
+
 /// Whether `CLANCY_REFLEX_WARP=1` was requested and NGX Latewarp initialized cleanly.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static FRAME_ID: AtomicU32 = AtomicU32::new(1);
 
 // Periodic telemetry counters (logged every 10s when active).
 static STAT_WARPED: AtomicU64 = AtomicU64::new(0);
+static STAT_LATCHED: AtomicU64 = AtomicU64::new(0);
+static STAT_STALE_REJECTED: AtomicU64 = AtomicU64::new(0);
 static STAT_SAME_CAM: AtomicU64 = AtomicU64::new(0);
 static STAT_NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static STAT_SKIPPED_CUT: AtomicU64 = AtomicU64::new(0);
@@ -42,6 +55,19 @@ static STAT_WITH_HUDLESS: AtomicU64 = AtomicU64::new(0);
 static STAT_FAILED: AtomicU64 = AtomicU64::new(0);
 static STAT_MAX_ANGLE_MDEG: AtomicU32 = AtomicU32::new(0);
 static LAST_REPORT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Orthonormal left-handed camera basis (`[right, up, fwd]`).
+type Basis = [[f64; 3]; 3];
+
+#[derive(Clone, Copy)]
+struct CameraHistory {
+    last_rendered_basis: Basis,
+    last_displayed_basis: Basis,
+    last_rendered_pos: [f64; 3],
+    last_rendered_fov: f64,
+}
+
+static CAM_HISTORY: Mutex<Option<CameraHistory>> = Mutex::new(None);
 
 /// Whether the user opted in via `CLANCY_REFLEX_WARP=1`.
 pub(crate) fn requested() -> bool {
@@ -57,6 +83,19 @@ fn test_yaw_deg() -> f32 {
     *YAW.get_or_init(|| parse_test_yaw(std::env::var("CLANCY_REFLEX_WARP_TEST_YAW").ok().as_deref()))
 }
 
+/// Maximum single-frame warp angle in degrees (`CLANCY_REFLEX_WARP_MAX_DEG`, default `6.0`).
+fn max_warp_deg() -> f64 {
+    static MAX: OnceLock<f64> = OnceLock::new();
+    *MAX.get_or_init(|| parse_max_warp_deg(std::env::var("CLANCY_REFLEX_WARP_MAX_DEG").ok().as_deref()))
+}
+
+/// Opt-in experimental camera translation reprojection (`CLANCY_REFLEX_WARP_TRANSLATION=1`).
+/// Off by default: rotation-only warp avoids foreground character parallax tearing in 3rd-person.
+fn include_translation() -> bool {
+    static TRANS: OnceLock<bool> = OnceLock::new();
+    *TRANS.get_or_init(|| parse_bool_env(std::env::var("CLANCY_REFLEX_WARP_TRANSLATION").ok().as_deref()))
+}
+
 fn parse_bool_env(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
@@ -68,6 +107,13 @@ fn parse_test_yaw(value: Option<&str>) -> f32 {
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite())
         .map_or(0.0, |v| v.clamp(-30.0, 30.0))
+}
+
+fn parse_max_warp_deg(value: Option<&str>) -> f64 {
+    value
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(f64::from(DEFAULT_MAX_WARP_DEG), |v| v.clamp(0.5, 30.0))
 }
 
 /// True when Reflex 2 Frame Warp is opted in and initialized.
@@ -119,7 +165,7 @@ fn probe_and_enable() -> Result<String, String> {
 
     if old_driver.is_some_and(|v| v != 0) {
         return Err(format!(
-            "NVIDIA driver update required (minimum {}.{:?})",
+            "NVIDIA driver update required (minimum {}.{})",
             min_maj.unwrap_or(0),
             min_min.unwrap_or(0)
         ));
@@ -132,8 +178,10 @@ fn probe_and_enable() -> Result<String, String> {
     }
     let yaw = test_yaw_deg();
     let yaw_note = if yaw != 0.0 { format!(", test_yaw={yaw:.2}deg") } else { String::new() };
+    let mode = if include_translation() { "pose+rot" } else { "rotation-only" };
     Ok(format!(
-        "ready via direct NGX (min driver {}.{}, runs when frame generation is off{yaw_note})",
+        "ready via direct NGX ({mode}, max {:.1}deg, min driver {}.{}, runs when FG is off{yaw_note})",
+        max_warp_deg(),
         min_maj.unwrap_or(0),
         min_min.unwrap_or(0)
     ))
@@ -177,6 +225,9 @@ pub(crate) fn before_resize() {
     if let Ok(mut guard) = STATE.lock() {
         *guard = None;
     }
+    if let Ok(mut hist) = CAM_HISTORY.lock() {
+        *hist = None;
+    }
 }
 
 /// Validated per-frame data ready to record on the present command list.
@@ -192,10 +243,116 @@ pub(crate) struct PreparedWarp {
     frame_id: u32,
 }
 
-/// Consumes the frame's upscaler inputs and compares the rendered camera
-/// (`v.index[1]`) against the latest simulation camera (`v.index[0]`).
-/// Returns `Some(PreparedWarp)` when there is a valid non-zero camera delta
-/// (or a diagnostic `CLANCY_REFLEX_WARP_TEST_YAW` override).
+struct ParsedCamera {
+    basis: Basis,
+    pos: [f64; 3],
+    fov: f64,
+    proj: [[f32; 4]; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetSource {
+    Fresh,
+    Latched,
+    Rendered,
+}
+
+/// Resolves the monotonic target orientation for the current frame from:
+/// - `history`: previous frame's rendered & displayed orientations
+/// - `rendered`: current frame's rendered camera (`v.index[1]`)
+/// - `raw_latest`: current `v.index[0]` live camera (if valid & not a cut)
+/// - `max_warp_rad`: smooth clamp ceiling for single-frame warp angle
+///
+/// Prevents two artifacts observed in double-buffered RAGE viewports:
+/// 1. **Stale-slot warp:** When `v.index[0]` just swapped and still holds frame
+///    `N-1`'s camera, rejects it instead of warping backwards into the past.
+/// 2. **Drop-out snap-back:** When `v.index[0]` has not yet advanced past
+///    `rendered`, holds `last_displayed_basis` if `rendered` is still behind it
+///    along the active pan direction, avoiding a sudden backwards jump.
+fn resolve_target_basis(
+    history: &mut Option<CameraHistory>,
+    rendered_basis: Basis,
+    rendered_pos: [f64; 3],
+    rendered_fov: f64,
+    raw_latest: Option<(Basis, [f64; 3], f64)>,
+    max_warp_rad: f64,
+) -> (Basis, TargetSource, bool) {
+    // Reset history across camera cuts in the rendered stream itself.
+    if let Some(h) = *history
+        && is_camera_cut(h.last_rendered_pos, rendered_pos, h.last_rendered_basis[2], rendered_basis[2], h.last_rendered_fov, rendered_fov)
+    {
+        *history = None;
+    }
+
+    let mut stale_rejected = false;
+    let mut fresh_candidate: Option<Basis> = None;
+
+    if let Some((latest_basis, latest_pos, latest_fov)) = raw_latest
+        && !is_camera_cut(rendered_pos, latest_pos, rendered_basis[2], latest_basis[2], rendered_fov, latest_fov)
+    {
+        let diff_from_rendered = basis_angle(rendered_basis, latest_basis);
+        if diff_from_rendered > 1e-4 {
+            // Check if `v.index[0]` is actually holding frame N-1's stale camera!
+            let is_stale_prev = history.is_some_and(|h| {
+                let render_step = basis_angle(h.last_rendered_basis, rendered_basis);
+                let dist_to_prev_render = basis_angle(h.last_rendered_basis, latest_basis);
+                render_step > 1e-3 && dist_to_prev_render < 0.2 * render_step
+            });
+            if is_stale_prev {
+                stale_rejected = true;
+            } else {
+                fresh_candidate = Some(latest_basis);
+            }
+        }
+    }
+
+    let (mut target, source) = if let Some(fresh) = fresh_candidate {
+        (fresh, TargetSource::Fresh)
+    } else if let Some(h) = *history {
+        // `v.index[0]` gave no fresh advance this frame. If the previous frame was
+        // already warped ahead to `h.last_displayed_basis` and `rendered_basis` is
+        // still trailing behind it along the same pan direction, hold
+        // `h.last_displayed_basis` instead of snapping backwards to `rendered_basis`.
+        let prev_lead = basis_angle(rendered_basis, h.last_displayed_basis);
+        if prev_lead > 1e-4 && prev_lead <= max_warp_rad * 1.5 && is_between_or_behind(h.last_rendered_basis[2], rendered_basis[2], h.last_displayed_basis[2]) {
+            (h.last_displayed_basis, TargetSource::Latched)
+        } else {
+            (rendered_basis, TargetSource::Rendered)
+        }
+    } else {
+        (rendered_basis, TargetSource::Rendered)
+    };
+
+    // Smoothly slerp-clamp the single-frame warp angle so fast pans never over-warp
+    // or suddenly drop to 0° (which would also cause a snap-back).
+    let warp_angle = basis_angle(rendered_basis, target);
+    if warp_angle > max_warp_rad {
+        target = slerp_basis(rendered_basis, target, max_warp_rad / warp_angle);
+    }
+
+    // Even when `fresh` arrived, prevent regressing backwards behind `last_displayed_basis`
+    // along the active pan direction if `v.index[0]` jittered slightly behind the previous lead.
+    let mut final_source = source;
+    if let Some(h) = *history
+        && matches!(source, TargetSource::Fresh)
+        && is_strictly_behind_on_pan(h.last_rendered_basis[2], rendered_basis[2], target[2], h.last_displayed_basis[2])
+        && basis_angle(rendered_basis, h.last_displayed_basis) <= max_warp_rad
+    {
+        target = h.last_displayed_basis;
+        final_source = TargetSource::Latched;
+    }
+
+    *history = Some(CameraHistory {
+        last_rendered_basis: rendered_basis,
+        last_displayed_basis: target,
+        last_rendered_pos: rendered_pos,
+        last_rendered_fov: rendered_fov,
+    });
+    (target, final_source, stale_rejected)
+}
+
+/// Consumes the frame's upscaler inputs and computes a smooth, monotonic,
+/// rotation-only Latewarp camera transform.
 pub(crate) fn prepare_frame(
     hudless: Option<ID3D12Resource>,
     own_size: [u32; 2],
@@ -214,6 +371,9 @@ pub(crate) fn prepare_frame(
         }
     };
     if inputs.reset || own_size.contains(&0) {
+        if let Ok(mut hist) = CAM_HISTORY.lock() {
+            *hist = None;
+        }
         STAT_SKIPPED_CUT.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -221,42 +381,57 @@ pub(crate) fn prepare_frame(
         STAT_SKIPPED_CUT.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    let Some((prev_view, prev_proj, prev_fwd, prev_pos, prev_fov)) =
-        build_lh_camera(&rendered_cam, Some((inputs.planes, inputs.fov)), inputs.depth_inverted)
-    else {
+    let Some(rendered) = parse_camera(&rendered_cam, Some((inputs.planes, inputs.fov)), inputs.depth_inverted) else {
         STAT_SKIPPED_CUT.fetch_add(1, Ordering::Relaxed);
         return None;
     };
 
-    // Read the freshest simulation camera from v.index[0]; fall back to rendered_cam
-    // if unavailable (e.g. only when diagnostic test_yaw is set).
-    let latest_cam = crate::dlssfg::latest_camera().unwrap_or(rendered_cam);
-    let Some((mut cur_view, cur_proj, cur_fwd, cur_pos, cur_fov)) =
-        build_lh_camera(&latest_cam, None, inputs.depth_inverted)
-    else {
-        STAT_SKIPPED_CUT.fetch_add(1, Ordering::Relaxed);
-        return None;
-    };
+    let raw_latest = crate::dlssfg::latest_camera()
+        .and_then(|c| parse_camera(&c, None, inputs.depth_inverted));
+    let raw_latest_tuple = raw_latest.as_ref().map(|c| (c.basis, c.pos, c.fov));
 
-    // Guard against scene cuts / teleports / menu switches between render and sim ticks.
-    if is_camera_cut(prev_pos, cur_pos, prev_fwd, cur_fwd, prev_fov, cur_fov) {
-        STAT_SKIPPED_CUT.fetch_add(1, Ordering::Relaxed);
-        return None;
+    let max_rad = max_warp_deg().to_radians();
+    let (target_basis, source, stale_rejected) = {
+        let mut hist = CAM_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_target_basis(
+            &mut hist,
+            rendered.basis,
+            rendered.pos,
+            rendered.fov,
+            raw_latest_tuple,
+            max_rad,
+        )
+    };
+    if stale_rejected {
+        STAT_STALE_REJECTED.fetch_add(1, Ordering::Relaxed);
     }
+
+    let prev_view = build_lh_view(rendered.basis, rendered.pos);
+    let target_pos = if include_translation() && matches!(source, TargetSource::Fresh) {
+        raw_latest.as_ref().map_or(rendered.pos, |c| c.pos)
+    } else {
+        // Rotation-only warp: zero camera translation so close foreground characters
+        // (Lucia/Jason, vehicles) rotate rigidly with the background with zero parallax tear.
+        rendered.pos
+    };
+    let mut cur_view = build_lh_view(target_basis, target_pos);
 
     let yaw = test_yaw_deg();
     if yaw != 0.0 {
         cur_view = apply_yaw_lh(&cur_view, yaw.to_radians());
     }
 
-    if matrices_close(&prev_view, &cur_view) && matrices_close(&prev_proj, &cur_proj) {
+    if matrices_close(&prev_view, &cur_view) {
         STAT_SAME_CAM.fetch_add(1, Ordering::Relaxed);
         return None;
     }
 
+    if matches!(source, TargetSource::Latched) {
+        STAT_LATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
     // Track peak angular delta (in millidegrees) for telemetry.
-    let cos_a = (prev_fwd[0] * cur_fwd[0] + prev_fwd[1] * cur_fwd[1] + prev_fwd[2] * cur_fwd[2]).clamp(-1.0, 1.0);
-    let angle_deg = cos_a.acos().to_degrees() as f32 + yaw.abs();
+    let angle_deg = basis_angle(rendered.basis, target_basis).to_degrees() as f32 + yaw.abs();
     let mdeg = (angle_deg * 1000.0).min(u32::MAX as f32) as u32;
     STAT_MAX_ANGLE_MDEG.fetch_max(mdeg, Ordering::Relaxed);
 
@@ -274,9 +449,9 @@ pub(crate) fn prepare_frame(
         size: own_size,
         format,
         prev_view,
-        prev_proj,
+        prev_proj: rendered.proj,
         cur_view,
-        cur_proj,
+        cur_proj: rendered.proj,
         frame_id,
     })
 }
@@ -284,8 +459,7 @@ pub(crate) fn prepare_frame(
 /// Records Direct NGX Latewarp evaluation on `list`.
 ///
 /// Expects `shown` to already be in `SHADER_RESOURCE` (`NON_PIXEL_SHADER_RESOURCE`),
-/// `inputs.depth` and `inputs.vectors` in `NON_PIXEL_SHADER_RESOURCE`, and
-/// `hudless` (if present) in `COPY_DEST`.
+/// `inputs.depth` in `NON_PIXEL_SHADER_RESOURCE`, and `hudless` (if present) in `COPY_DEST`.
 ///
 /// On success, returns `(warped_output, target_state)` where `warped_output` is
 /// transitioned to `COPY_SOURCE` (when `whole`) or `PIXEL_SHADER_RESOURCE` (when
@@ -344,7 +518,9 @@ pub(crate) fn record(
             if has_hudless { shown.as_raw() } else { std::ptr::null_mut() },
         );
         map.set_resource(c"Depth", prepared.inputs.depth.as_raw());
-        map.set_resource(c"MotionVectors", prepared.inputs.vectors.as_raw());
+        // Omit GTA VI's pixel-space MotionVectors (nvngx_latewarp has no MvecScale parameter
+        // and treats MotionVectors as optional), avoiding dynamic-object scale distortion.
+        map.set_resource(c"MotionVectors", std::ptr::null_mut());
 
         map.set_u32(c"Latewarp.Output.Subrect.Base.X", 0);
         map.set_u32(c"Latewarp.Output.Subrect.Base.Y", 0);
@@ -365,11 +541,6 @@ pub(crate) fn record(
         map.set_u32(c"Latewarp.Depth.Subrect.Base.Y", 0);
         map.set_u32(c"Latewarp.Depth.Subrect.Width", prepared.inputs.render[0]);
         map.set_u32(c"Latewarp.Depth.Subrect.Height", prepared.inputs.render[1]);
-
-        map.set_u32(c"Latewarp.MV.Subrect.Base.X", 0);
-        map.set_u32(c"Latewarp.MV.Subrect.Base.Y", 0);
-        map.set_u32(c"Latewarp.MV.Subrect.Width", prepared.inputs.vectors_size[0]);
-        map.set_u32(c"Latewarp.MV.Subrect.Height", prepared.inputs.vectors_size[1]);
 
         map.set_i32(c"Latewarp.DepthInverted", i32::from(prepared.inputs.depth_inverted));
         map.set_i32(c"Latewarp.IsRenderedFrame", 0);
@@ -446,8 +617,8 @@ pub(crate) fn record(
             height = h,
             format = format.0,
             depth_size = ?prepared.inputs.render,
-            mv_size = ?prepared.inputs.vectors_size,
             has_hudless,
+            rotation_only = !include_translation(),
             "reflex 2 frame warp: first frame warped via direct NGX Latewarp"
         );
     }
@@ -571,6 +742,8 @@ fn maybe_report_stats() {
         return;
     }
     let warped = STAT_WARPED.swap(0, Ordering::Relaxed);
+    let latched = STAT_LATCHED.swap(0, Ordering::Relaxed);
+    let stale_rejected = STAT_STALE_REJECTED.swap(0, Ordering::Relaxed);
     let same_cam = STAT_SAME_CAM.swap(0, Ordering::Relaxed);
     let no_inputs = STAT_NO_INPUTS.swap(0, Ordering::Relaxed);
     let skipped_cut = STAT_SKIPPED_CUT.swap(0, Ordering::Relaxed);
@@ -579,6 +752,8 @@ fn maybe_report_stats() {
     let max_angle_deg = STAT_MAX_ANGLE_MDEG.swap(0, Ordering::Relaxed) as f32 / 1000.0;
     tracing::info!(
         warped,
+        latched,
+        stale_rejected,
         same_cam,
         no_inputs,
         skipped_cut,
@@ -589,24 +764,46 @@ fn maybe_report_stats() {
     );
 }
 
-/// Converts a Clancy right-handed title `Camera` (`[right, up, back, at]`,
-/// looking down `-Z`) into left-handed row-vector `(worldToView, viewToClip)`
-/// expected by `nvngx_latewarp.dll`, along with forward axis, world position,
-/// and vertical FOV in radians.
-fn build_lh_camera(
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let len = dot3(v, v).sqrt();
+    if len > 1e-12 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// Validates and parses a Clancy right-handed title `Camera` (`[right, up, back, at]`,
+/// looking down `-Z`) into a left-handed orthonormal basis `[right, up, fwd]`,
+/// position, vertical FOV (radians), and LH `viewToClip` matrix.
+fn parse_camera(
     cam: &Camera,
     dispatch_check: Option<([f32; 2], f32)>,
     depth_inverted: bool,
-) -> Option<([[f32; 4]; 4], [[f32; 4]; 4], [f64; 3], [f64; 3], f64)> {
+) -> Option<ParsedCamera> {
     let m = cam.matrix;
     let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
     let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
-    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     if ![right, up, back, at].iter().flatten().all(|v| v.is_finite()) {
         return None;
     }
-    let unit = |a: [f64; 3]| (dot(a, a) - 1.0).abs() < 0.02;
-    let ortho = |a: [f64; 3], b: [f64; 3]| dot(a, b).abs() < 0.02;
+    let unit = |a: [f64; 3]| (dot3(a, a) - 1.0).abs() < 0.02;
+    let ortho = |a: [f64; 3], b: [f64; 3]| dot3(a, b).abs() < 0.02;
     if !(unit(right) && unit(up) && unit(back) && ortho(right, up) && ortho(up, back) && ortho(back, right)) {
         return None;
     }
@@ -628,16 +825,7 @@ fn build_lh_camera(
         }
     }
 
-    // Left-handed worldToView (+X right, +Y up, +Z forward = -back), row-vector layout.
     let fwd = [-back[0], -back[1], -back[2]];
-    let view = [
-        [right[0] as f32, up[0] as f32, fwd[0] as f32, 0.0],
-        [right[1] as f32, up[1] as f32, fwd[1] as f32, 0.0],
-        [right[2] as f32, up[2] as f32, fwd[2] as f32, 0.0],
-        [-dot(at, right) as f32, -dot(at, up) as f32, -dot(at, fwd) as f32, 1.0],
-    ];
-
-    // Left-handed viewToClip (+Z forward -> clip.w = +view.z), matching StreamlineProjection.
     let sy = 1.0 / (fov * 0.5).tan();
     let sx = sy / aspect;
     let (a, b) = match (far >= FAR_LIMIT || !far.is_finite(), depth_inverted) {
@@ -652,10 +840,106 @@ fn build_lh_camera(
         [0.0, 0.0, a as f32, 1.0],
         [0.0, 0.0, b as f32, 0.0],
     ];
-    if !view.iter().chain(&proj).flatten().all(|v| v.is_finite()) {
+    if !proj.iter().flatten().all(|v| v.is_finite()) {
         return None;
     }
-    Some((view, proj, fwd, at, fov))
+    Some(ParsedCamera { basis: [right, up, fwd], pos: at, fov, proj })
+}
+
+/// Builds a left-handed row-vector `worldToView` matrix (`+X` right, `+Y` up, `+Z` forward).
+fn build_lh_view(basis: Basis, pos: [f64; 3]) -> [[f32; 4]; 4] {
+    let [right, up, fwd] = basis;
+    [
+        [right[0] as f32, up[0] as f32, fwd[0] as f32, 0.0],
+        [right[1] as f32, up[1] as f32, fwd[1] as f32, 0.0],
+        [right[2] as f32, up[2] as f32, fwd[2] as f32, 0.0],
+        [-dot3(pos, right) as f32, -dot3(pos, up) as f32, -dot3(pos, fwd) as f32, 1.0],
+    ]
+}
+
+/// Geodesic rotation angle (radians) between two orthonormal 3x3 bases `A` and `B`.
+fn basis_angle(a: Basis, b: Basis) -> f64 {
+    // trace(A * B^T) = sum_i dot(a[i], b[i]) = 1 + 2 cos(theta)
+    let trace = dot3(a[0], b[0]) + dot3(a[1], b[1]) + dot3(a[2], b[2]);
+    let cos_theta = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0);
+    cos_theta.acos()
+}
+
+/// Linearly blends and re-orthonormalizes two close orthonormal bases (`t` in `0..=1`),
+/// accurately approximating SLERP for small-to-moderate camera rotation angles (< 45°).
+fn slerp_basis(a: Basis, b: Basis, t: f64) -> Basis {
+    let lerp = |u: [f64; 3], v: [f64; 3]| [
+        u[0] + (v[0] - u[0]) * t,
+        u[1] + (v[1] - u[1]) * t,
+        u[2] + (v[2] - u[2]) * t,
+    ];
+    let fwd = normalize3(lerp(a[2], b[2]));
+    let up_raw = lerp(a[1], b[1]);
+    // Left-handed: right = normalize(up x fwd), up = fwd x right
+    let right = normalize3(cross3(up_raw, fwd));
+    let up = normalize3(cross3(fwd, right));
+    [right, up, fwd]
+}
+
+/// True if `cur` lies along or slightly behind `prev_disp` relative to `prev_render`,
+/// meaning displaying `cur` would regress backwards compared to `prev_disp`.
+fn is_between_or_behind(prev_render_fwd: [f64; 3], cur_fwd: [f64; 3], prev_disp_fwd: [f64; 3]) -> bool {
+    let pan = [
+        prev_disp_fwd[0] - prev_render_fwd[0],
+        prev_disp_fwd[1] - prev_render_fwd[1],
+        prev_disp_fwd[2] - prev_render_fwd[2],
+    ];
+    let pan_sq = dot3(pan, pan);
+    if pan_sq < 1e-10 {
+        return false;
+    }
+    let cur_delta = [
+        cur_fwd[0] - prev_render_fwd[0],
+        cur_fwd[1] - prev_render_fwd[1],
+        cur_fwd[2] - prev_render_fwd[2],
+    ];
+    let progress = dot3(cur_delta, pan) / pan_sq;
+    // `progress < 0.99` means `cur` has not yet reached `prev_disp`; `progress > -0.25`
+    // ensures we don't latch if the camera actually reversed far past `prev_render`.
+    (-0.25..0.99).contains(&progress)
+}
+
+/// True if `target` moved forward from `prev_render` along the active pan direction
+/// yet still sits strictly behind `prev_disp` (e.g. due to minor viewport timing jitter).
+fn is_strictly_behind_on_pan(
+    prev_render_fwd: [f64; 3],
+    cur_render_fwd: [f64; 3],
+    target_fwd: [f64; 3],
+    prev_disp_fwd: [f64; 3],
+) -> bool {
+    let pan = [
+        prev_disp_fwd[0] - prev_render_fwd[0],
+        prev_disp_fwd[1] - prev_render_fwd[1],
+        prev_disp_fwd[2] - prev_render_fwd[2],
+    ];
+    let pan_sq = dot3(pan, pan);
+    if pan_sq < 1e-10 {
+        return false;
+    }
+    let render_prog = dot3(
+        [
+            cur_render_fwd[0] - prev_render_fwd[0],
+            cur_render_fwd[1] - prev_render_fwd[1],
+            cur_render_fwd[2] - prev_render_fwd[2],
+        ],
+        pan,
+    ) / pan_sq;
+    let target_prog = dot3(
+        [
+            target_fwd[0] - prev_render_fwd[0],
+            target_fwd[1] - prev_render_fwd[1],
+            target_fwd[2] - prev_render_fwd[2],
+        ],
+        pan,
+    ) / pan_sq;
+    // Only clamp if the rendered stream itself is still advancing in the same direction
+    // (`render_prog > 0.05`) and `target` falls strictly between `cur_render` and `prev_disp`.
+    render_prog > 0.05 && target_prog >= render_prog - 0.05 && target_prog < 0.98
 }
 
 /// Detects discontinuous camera cuts (teleports, huge rotation jumps, or abrupt FOV changes).
@@ -673,7 +957,7 @@ fn is_camera_cut(
     if dx * dx + dy * dy + dz * dz > 25.0 * 25.0 {
         return true;
     }
-    let cos_angle = prev_fwd[0] * cur_fwd[0] + prev_fwd[1] * cur_fwd[1] + prev_fwd[2] * cur_fwd[2];
+    let cos_angle = dot3(prev_fwd, cur_fwd);
     if cos_angle < 0.707 {
         return true;
     }
@@ -733,14 +1017,19 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
-        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT,
-        DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
+    fn yaw_basis_lh(deg: f64) -> Basis {
+        let (s, c) = deg.to_radians().sin_cos();
+        // Yaw right by `deg` around +Y in LH (+Z forward): right=(c,0,-s), up=(0,1,0), fwd=(s,0,c)
+        [[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]]
+    }
+
     #[test]
-    fn env_parsing_defaults_off_and_clamps_yaw() {
+    fn env_parsing_defaults_off_and_clamps_yaw_and_max_deg() {
         assert!(!parse_bool_env(None));
         assert!(!parse_bool_env(Some("")));
         assert!(!parse_bool_env(Some("0")));
@@ -754,6 +1043,11 @@ mod tests {
         assert_eq!(parse_test_yaw(Some("5.5")), 5.5);
         assert_eq!(parse_test_yaw(Some("99.0")), 30.0);
         assert_eq!(parse_test_yaw(Some("-99.0")), -30.0);
+
+        assert_eq!(parse_max_warp_deg(None), f64::from(DEFAULT_MAX_WARP_DEG));
+        assert_eq!(parse_max_warp_deg(Some("10")), 10.0);
+        assert_eq!(parse_max_warp_deg(Some("0.1")), 0.5);
+        assert_eq!(parse_max_warp_deg(Some("90")), 30.0);
     }
 
     #[test]
@@ -771,10 +1065,10 @@ mod tests {
             fov_degrees: 60.0,
             aspect: 16.0 / 9.0,
         };
-        let (view, proj, fwd, pos, _fov) =
-            build_lh_camera(&cam, Some(([1000.0, 0.2], 60.0_f32.to_radians())), true).unwrap();
-        assert_eq!(fwd, [0.0, 0.0, -1.0]);
-        assert_eq!(pos, [10.0, 2.0, 5.0]);
+        let parsed = parse_camera(&cam, Some(([1000.0, 0.2], 60.0_f32.to_radians())), true).unwrap();
+        let view = build_lh_view(parsed.basis, parsed.pos);
+        assert_eq!(parsed.basis[2], [0.0, 0.0, -1.0]);
+        assert_eq!(parsed.pos, [10.0, 2.0, 5.0]);
         // World point 10 units in front of camera is (10, 2, -5) -> LH view space (0, 0, +10).
         let p = [10.0f32, 2.0, -5.0, 1.0];
         let mut v = [0.0f32; 4];
@@ -783,11 +1077,11 @@ mod tests {
         }
         assert!(v[0].abs() < 1e-5 && v[1].abs() < 1e-5 && (v[2] - 10.0).abs() < 1e-5);
         // Inverted depth at near=0.2 -> 1.0, at far=1000.0 -> 0.0.
-        let z_near = proj[2][2] + proj[3][2] / 0.2;
-        let z_far = proj[2][2] + proj[3][2] / 1000.0;
+        let z_near = parsed.proj[2][2] + parsed.proj[3][2] / 0.2;
+        let z_far = parsed.proj[2][2] + parsed.proj[3][2] / 1000.0;
         assert!((z_near - 1.0).abs() < 1e-5);
         assert!(z_far.abs() < 1e-5);
-        assert_eq!(proj[2][3], 1.0);
+        assert_eq!(parsed.proj[2][3], 1.0);
     }
 
     #[test]
@@ -796,6 +1090,78 @@ mod tests {
         assert!(is_camera_cut([0.0; 3], [50.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], 1.0, 1.0));
         assert!(is_camera_cut([0.0; 3], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], 1.0, 1.0));
         assert!(is_camera_cut([0.0; 3], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], 1.0, 1.5));
+    }
+
+    #[test]
+    fn monotonic_latch_prevents_snap_back_and_rejects_stale_slot() {
+        let mut hist = None;
+        let max_rad = 6.0_f64.to_radians();
+
+        // Frame 1: rendered=0°, latest=3° -> warps to 3°.
+        let (t1, s1, stale1) = resolve_target_basis(
+            &mut hist,
+            yaw_basis_lh(0.0),
+            [0.0; 3],
+            1.0,
+            Some((yaw_basis_lh(3.0), [0.0; 3], 1.0)),
+            max_rad,
+        );
+        assert_eq!(s1, TargetSource::Fresh);
+        assert!(!stale1);
+        assert!((basis_angle(yaw_basis_lh(0.0), t1).to_degrees() - 3.0).abs() < 1e-3);
+
+        // Frame 2: rendered=2°, latest=2° (update thread hasn't ticked yet!)
+        // Must latch at 3° instead of snapping backwards to 2°!
+        let (t2, s2, stale2) = resolve_target_basis(
+            &mut hist,
+            yaw_basis_lh(2.0),
+            [0.0; 3],
+            1.0,
+            Some((yaw_basis_lh(2.0), [0.0; 3], 1.0)),
+            max_rad,
+        );
+        assert_eq!(s2, TargetSource::Latched);
+        assert!(!stale2);
+        assert!(basis_angle(yaw_basis_lh(3.0), t2).to_degrees() < 1e-3);
+
+        // Frame 3: rendered=3°, latest=2° (stale swapped slot holding frame 2's rendered cam!)
+        // Must reject stale slot and NOT warp backwards to 2°!
+        let (t3, s3, stale3) = resolve_target_basis(
+            &mut hist,
+            yaw_basis_lh(3.0),
+            [0.0; 3],
+            1.0,
+            Some((yaw_basis_lh(2.0), [0.0; 3], 1.0)),
+            max_rad,
+        );
+        assert!(stale3);
+        assert_eq!(s3, TargetSource::Rendered);
+        assert!(basis_angle(yaw_basis_lh(3.0), t3).to_degrees() < 1e-3);
+
+        // Frame 4: user actually reverses direction (rendered=3°, latest=1°) -> immediately tracks!
+        let (t4, s4, stale4) = resolve_target_basis(
+            &mut hist,
+            yaw_basis_lh(3.0),
+            [0.0; 3],
+            1.0,
+            Some((yaw_basis_lh(1.0), [0.0; 3], 1.0)),
+            max_rad,
+        );
+        assert!(!stale4);
+        assert_eq!(s4, TargetSource::Fresh);
+        assert!(basis_angle(yaw_basis_lh(1.0), t4).to_degrees() < 1e-3);
+
+        // Frame 5: huge 15° jump -> smoothly slerp-clamped to 6°!
+        let (t5, s5, _) = resolve_target_basis(
+            &mut hist,
+            yaw_basis_lh(1.0),
+            [0.0; 3],
+            1.0,
+            Some((yaw_basis_lh(16.0), [0.0; 3], 1.0)),
+            max_rad,
+        );
+        assert_eq!(s5, TargetSource::Fresh);
+        assert!((basis_angle(yaw_basis_lh(1.0), t5).to_degrees() - 6.0).abs() < 0.05);
     }
 
     #[test]
@@ -830,10 +1196,10 @@ mod tests {
         assert_eq!(old_drv, Some(0), "Driver update required!");
         assert_eq!(avail, Some(1), "Latewarp.Available != 1");
 
-        // Test all three Clancy swap-chain formats (SDR RGBA8, 10-bit R10G10B10A2, HDR RGBA16F)
-        // AND render-resolution Depth/MV (340x170 -> 512x256, matching GTA VI's DLSS ratio)
-        // AND Backbuffer baked-UI preservation (red UI box at x=64 stays unwarped while white
-        // scene stripe at x=256 shifts left under 5-degree yaw).
+        // Test all three Clancy swap-chain formats (SDR RGBA8, 10-bit R10G10B10A2, HDR RGBA16F),
+        // with MotionVectors = null (rotation-only!), render-resolution Depth (340x170 -> 512x256),
+        // TWO depths (near foreground stripe at d=0.5 like Lucia AND far background stripe at d=0.05)
+        // confirming both shift identically with zero foreground tearing, plus baked UI preservation.
         let (w, h) = (512u32, 256u32);
         let (rw, rh) = (340u32, 170u32);
         let qdesc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
@@ -892,7 +1258,6 @@ mod tests {
             let hudless = make_tex(w, h, fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
             let backbuf = make_tex(w, h, fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
             let depth = make_tex(rw, rh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
-            let mvec = make_tex(rw, rh, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
             let color_pitch = ((w as usize * bpp + 255) & !255) as usize;
             let depth_pitch = ((rw as usize * 4 + 255) & !255) as usize;
@@ -908,7 +1273,6 @@ mod tests {
                     let v: u32 = if white { 0xFFFF_FFFF } else { 0xC000_03FF };
                     buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
                 } else {
-                    // f16 1.0 = 0x3C00
                     let px: [u16; 4] = if white { [0x3C00, 0x3C00, 0x3C00, 0x3C00] } else { [0x3C00, 0, 0, 0x3C00] };
                     for (k, c) in px.iter().enumerate() {
                         buf[o + k * 2..o + k * 2 + 2].copy_from_slice(&c.to_le_bytes());
@@ -920,6 +1284,7 @@ mod tests {
                 up_hud.Map(0, None, Some(&mut p)).unwrap();
                 let s_hud = std::slice::from_raw_parts_mut(p as *mut u8, color_pitch * h as usize);
                 s_hud.fill(0);
+                // White vertical stripe across both top half (far depth 0.05) and bottom half (near depth 0.5)
                 for y in 0..h as usize {
                     for x in (w as usize / 2 - 4)..(w as usize / 2 + 4) {
                         write_pixel(s_hud, y * color_pitch + x * bpp, true);
@@ -929,7 +1294,6 @@ mod tests {
                 up_bb.Map(0, None, Some(&mut p2)).unwrap();
                 let s_bb = std::slice::from_raw_parts_mut(p2 as *mut u8, color_pitch * h as usize);
                 s_bb.copy_from_slice(s_hud);
-                // Baked UI red box at x = 60..76, y = 120..136 (present only in Backbuffer, NOT in HudlessColor).
                 for y in 120..136usize {
                     for x in 60..76usize {
                         write_pixel(s_bb, y * color_pitch + x * bpp, false);
@@ -941,8 +1305,10 @@ mod tests {
                 let mut dp = std::ptr::null_mut();
                 up_depth.Map(0, None, Some(&mut dp)).unwrap();
                 let dslice = std::slice::from_raw_parts_mut(dp as *mut u8, depth_pitch * rh as usize);
-                let dval = 0.05_f32.to_le_bytes();
+                let d_far = 0.05_f32.to_le_bytes();
+                let d_near = 0.5_f32.to_le_bytes();
                 for y in 0..rh as usize {
+                    let dval = if y < rh as usize / 2 { d_far } else { d_near };
                     for x in 0..rw as usize {
                         dslice[y * depth_pitch + x * 4..y * depth_pitch + x * 4 + 4].copy_from_slice(&dval);
                     }
@@ -1003,7 +1369,7 @@ mod tests {
             map.set_resource(c"Latewarp.HudlessColor", hudless.as_raw());
             map.set_resource(c"Latewarp.Backbuffer", backbuf.as_raw());
             map.set_resource(c"Depth", depth.as_raw());
-            map.set_resource(c"MotionVectors", mvec.as_raw());
+            map.set_resource(c"MotionVectors", std::ptr::null_mut());
             map.set_u32(c"Latewarp.Output.Subrect.Width", w);
             map.set_u32(c"Latewarp.Output.Subrect.Height", h);
             map.set_u32(c"Latewarp.HudlessColor.Subrect.Width", w);
@@ -1012,8 +1378,6 @@ mod tests {
             map.set_u32(c"Latewarp.Backbuffer.Subrect.Height", h);
             map.set_u32(c"Latewarp.Depth.Subrect.Width", rw);
             map.set_u32(c"Latewarp.Depth.Subrect.Height", rh);
-            map.set_u32(c"Latewarp.MV.Subrect.Width", rw);
-            map.set_u32(c"Latewarp.MV.Subrect.Height", rh);
             map.set_i32(c"Latewarp.DepthInverted", 1);
             map.set_i32(c"Latewarp.IsRenderedFrame", 0);
             map.set_u32(c"Latewarp.FrameID", 1);
@@ -1074,38 +1438,43 @@ mod tests {
                     (if r >= 0x3800 { 1.0 } else { 0.0 }, if g >= 0x3800 { 1.0 } else { 0.0 })
                 }
             };
-            let mut white_xs = Vec::new();
+            let mut far_xs = Vec::new();
+            let mut near_xs = Vec::new();
             let mut ui_red_xs = Vec::new();
             unsafe {
                 let mut p = std::ptr::null_mut();
                 readback.Map(0, None, Some(&mut p)).unwrap();
                 let slice = std::slice::from_raw_parts(p as *const u8, color_pitch * h as usize);
-                let y = h as usize / 2;
                 for x in 0..w as usize {
-                    let (r, g) = read_rg(slice, y * color_pitch + x * bpp);
-                    if r > 0.5 && g > 0.5 {
-                        white_xs.push(x);
-                    } else if r > 0.5 && g < 0.2 {
+                    let (r_far, g_far) = read_rg(slice, 64 * color_pitch + x * bpp);
+                    if r_far > 0.5 && g_far > 0.5 {
+                        far_xs.push(x);
+                    }
+                    let (r_near, g_near) = read_rg(slice, 192 * color_pitch + x * bpp);
+                    if r_near > 0.5 && g_near > 0.5 {
+                        near_xs.push(x);
+                    }
+                    let (r_ui, g_ui) = read_rg(slice, 128 * color_pitch + x * bpp);
+                    if r_ui > 0.5 && g_ui < 0.2 {
                         ui_red_xs.push(x);
                     }
                 }
                 readback.Unmap(0, None);
             }
-            let white_center = white_xs.iter().sum::<usize>() / white_xs.len().max(1);
+            let far_center = far_xs.iter().sum::<usize>() / far_xs.len().max(1);
+            let near_center = near_xs.iter().sum::<usize>() / near_xs.len().max(1);
             let ui_center = ui_red_xs.iter().sum::<usize>() / ui_red_xs.len().max(1);
             eprintln!(
-                "[{label}] scene stripe 256 -> {white_center} (count {}), baked UI box 68 -> {ui_center} (count {})",
-                white_xs.len(),
-                ui_red_xs.len()
+                "[{label}] far(d=0.05) 256 -> {far_center}, near(d=0.5) 256 -> {near_center}, baked UI 68 -> {ui_center}"
             );
-            assert!(!white_xs.is_empty(), "{label}: no warped scene pixels");
-            assert_ne!(white_center, w as usize / 2, "{label}: scene stripe did not warp");
-            assert!(!ui_red_xs.is_empty(), "{label}: baked UI disappeared");
-            assert!((ui_center as isize - 68).abs() <= 2, "{label}: baked UI warped instead of staying fixed (got {ui_center})");
+            assert!(!far_xs.is_empty() && !near_xs.is_empty());
+            assert_eq!(far_center, near_center, "{label}: near and far depths tore apart!");
+            assert_ne!(far_center, w as usize / 2);
+            assert!((ui_center as isize - 68).abs() <= 2);
 
             unsafe { (ngx.release)(handle) };
             unsafe { (ngx.destroy)(params) };
         }
-        eprintln!("=== ALL 3 FORMATS (RGBA8 / R10G10B10A2 / RGBA16F HDR) + RENDER-RES DEPTH + BAKED-UI PRESERVATION PASSED ===");
+        eprintln!("=== ROTATION-ONLY + NULL MV + MULTI-DEPTH RIGIDITY + BAKED UI PASSED ===");
     }
 }

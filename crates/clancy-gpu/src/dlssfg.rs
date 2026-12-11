@@ -1097,9 +1097,7 @@ pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 /// (`crate::latewarp`). Copies rest in [`INPUT_REST`] (`NON_PIXEL_SHADER_RESOURCE`).
 pub(crate) struct LatewarpInputs {
     pub(crate) depth: ID3D12Resource,
-    pub(crate) vectors: ID3D12Resource,
     pub(crate) render: [u32; 2],
-    pub(crate) vectors_size: [u32; 2],
     pub(crate) jitter: [f32; 2],
     pub(crate) reset: bool,
     pub(crate) planes: [f32; 2],
@@ -1112,16 +1110,13 @@ pub(crate) struct LatewarpInputs {
 /// Takes the last submitted upscaler inputs for Reflex 2 Frame Warp.
 pub(crate) fn take_for_latewarp() -> Option<LatewarpInputs> {
     let i = held(&SUBMITTED).take()?;
-    for (size, (width, height, _)) in [i.render, i.vectors_size].into_iter().zip(i.copies.made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            return None;
-        }
+    let (width, height, _) = i.copies.made_for[0];
+    if i.render.contains(&0) || u64::from(i.render[0]) > width || i.render[1] > height {
+        return None;
     }
     Some(LatewarpInputs {
         depth: i.copies.depth.clone(),
-        vectors: i.copies.vectors.clone(),
         render: i.render,
-        vectors_size: i.vectors_size,
         jitter: i.jitter,
         reset: i.reset,
         planes: i.planes,
