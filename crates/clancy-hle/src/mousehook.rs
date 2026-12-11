@@ -99,10 +99,19 @@ static PAD_LOOK: Mutex<PadLookSample> = Mutex::new(PadLookSample {
     tick_ry: 0.0,
 });
 
+/// Raw mouse counts consumed by `look_pull` during the current simulation tick,
+/// bridged until `note_tick_camera_published()` runs at `tick_end` so
+/// `SIM_LATEST_CAMERA + SUBFRAME_BRIDGE + CAM_DX` stays mathematically continuous
+/// with zero 1-frame drop/jump across the `look_pull` -> `tick_end` boundary.
+static SUBFRAME_BRIDGE: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
 /// Max single sub-frame mouse prediction (radians, ~5°).
 const MAX_SUBFRAME_MOUSE_RAD: f32 = 0.08726646;
-/// Max single sub-frame gamepad extrapolation (radians, ~3°).
-const MAX_SUBFRAME_STICK_RAD: f32 = 0.05235988;
+/// Max single sub-frame gamepad extrapolation (radians, ~2°).
+const MAX_SUBFRAME_STICK_RAD: f32 = 0.034906585;
+/// Conservative damping on gamepad velocity extrapolation so stick acceleration
+/// curves never overshoot.
+const STICK_EXTRAP_DAMPING: f32 = 0.65;
 /// Max age of a gamepad look sample for sub-frame extrapolation (µs).
 const MAX_STICK_EXTRAP_US: u64 = 30_000;
 /// Minimum live/tick stick deflection to extrapolate (clears drift/release).
@@ -193,8 +202,17 @@ pub fn add_motion(dx: i32, dy: i32) {
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
+    let mut bridge = SUBFRAME_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
     CAM_DX.store(0, Ordering::Relaxed);
     CAM_DY.store(0, Ordering::Relaxed);
+    *bridge = (0, 0);
+}
+
+/// Clears the bridged in-tick mouse counts once `ingame_ticking` has published
+/// the updated simulation camera snapshot at `tick_end`.
+pub fn note_tick_camera_published() {
+    let mut bridge = SUBFRAME_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    *bridge = (0, 0);
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -219,9 +237,15 @@ fn take_motion(block: usize) -> (i32, i32) {
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    let (dx, dy) = {
+        let mut bridge = SUBFRAME_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+        let dx = CAM_DX.swap(0, Ordering::AcqRel);
+        let dy = CAM_DY.swap(0, Ordering::AcqRel);
+        let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+        bridge.0 = bridge.0.saturating_add(dx);
+        bridge.1 = bridge.1.saturating_add(dy);
+        (dx, dy)
+    };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -263,7 +287,7 @@ fn compute_stick_subframe(
             return 0.0;
         }
         let scale = (live_axis / tick_axis).clamp(0.0, 1.25);
-        (omega * dt * scale).clamp(-MAX_SUBFRAME_STICK_RAD, MAX_SUBFRAME_STICK_RAD)
+        (omega * dt * scale * STICK_EXTRAP_DAMPING).clamp(-MAX_SUBFRAME_STICK_RAD, MAX_SUBFRAME_STICK_RAD)
     };
     let dh = axis_delta(sample.omega_h, sample.tick_rx, live_rx);
     let dp = axis_delta(sample.omega_p, sample.tick_ry, live_ry);
@@ -293,10 +317,16 @@ pub fn subframe_look_delta() -> Option<(f32, f32, u8)> {
         return None;
     }
 
-    // 1. Direct 1:1 mouse counts arrived since last `look_pull` (exact).
+    // 1. Direct 1:1 mouse counts arrived since last published sim camera (exact,
+    //    bridged continuously across the `look_pull` -> `tick_end` window).
     if mouse::mouse_captured() && !mouse::right_stick_mouse_active() {
-        let dx = CAM_DX.load(Ordering::Relaxed);
-        let dy = CAM_DY.load(Ordering::Relaxed);
+        let (dx, dy) = {
+            let bridge = SUBFRAME_BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                bridge.0.saturating_add(CAM_DX.load(Ordering::Acquire)),
+                bridge.1.saturating_add(CAM_DY.load(Ordering::Acquire)),
+            )
+        };
         if dx != 0 || dy != 0 {
             let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
             let sx = f32::from_bits(LAST_ZOOM_X.load(Ordering::Relaxed));
@@ -583,15 +613,15 @@ mod tests {
             tick_rx: 0.8,
             tick_ry: 0.5,
         };
-        // 10 ms later with identical stick deflection -> exact omega * 0.01s
+        // 10 ms later with identical stick deflection -> damped omega * 0.01s * 0.65
         let (dh, dp) = compute_stick_subframe(sample, 1_010_000, 0.8, 0.5).expect("active stick");
-        assert!((dh - (-0.02)).abs() < 1e-5, "dh={dh}");
-        assert!((dp - 0.01).abs() < 1e-5, "dp={dp}");
+        assert!((dh - (-0.013)).abs() < 1e-5, "dh={dh}");
+        assert!((dp - 0.0065).abs() < 1e-5, "dp={dp}");
 
         // Half stick deflection -> tapers smoothly to half rate
         let (dh_half, dp_half) = compute_stick_subframe(sample, 1_010_000, 0.4, 0.25).expect("tapered");
-        assert!((dh_half - (-0.01)).abs() < 1e-5, "dh_half={dh_half}");
-        assert!((dp_half - 0.005).abs() < 1e-5, "dp_half={dp_half}");
+        assert!((dh_half - (-0.0065)).abs() < 1e-5, "dh_half={dh_half}");
+        assert!((dp_half - 0.00325).abs() < 1e-5, "dp_half={dp_half}");
 
         // Released stick -> instant None (zero overshoot)
         assert_eq!(compute_stick_subframe(sample, 1_010_000, 0.05, 0.0), None);

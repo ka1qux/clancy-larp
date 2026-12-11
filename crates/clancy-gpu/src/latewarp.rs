@@ -39,6 +39,13 @@ pub const NGX_FEATURE_LATEWARP: i32 = 15;
 /// than this (up to the 45° camera-cut threshold) are smoothly slerp-clamped
 /// rather than dropped, preventing both border over-warp and snap-back.
 const DEFAULT_MAX_WARP_DEG: f32 = 6.0;
+/// Stationary deadband (degrees): below this angle (~1.2 px at 3440x1440), keep
+/// the native unwarped framebuffer so idle breathing/micro-sway never shimmers.
+const MIN_WARP_ENTER_DEG: f32 = 0.08;
+/// Hysteresis floor (degrees) while actively warping so pans stay continuous.
+const MIN_WARP_KEEP_DEG: f32 = 0.03;
+
+static WAS_WARPING: AtomicBool = AtomicBool::new(false);
 
 /// User preference states for `WANTED`.
 const WANT_UNSET: u8 = 0;
@@ -213,6 +220,7 @@ pub fn set(on: bool) {
     WANTED.store(if on { WANT_ON } else { WANT_OFF }, Ordering::Release);
     if !on {
         ACTIVE.store(false, Ordering::Release);
+        WAS_WARPING.store(false, Ordering::Relaxed);
         if let Ok(mut hist) = CAM_HISTORY.lock() {
             *hist = None;
         }
@@ -426,6 +434,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Releases cached Latewarp GPU resources before swap chain resize/destruction
 /// (called after the host queue has drained via `settle_now`).
 pub(crate) fn before_resize() {
+    WAS_WARPING.store(false, Ordering::Relaxed);
     if let Ok(mut guard) = STATE.lock() {
         *guard = None;
     }
@@ -655,9 +664,20 @@ pub(crate) fn prepare_frame(
     }
 
     if matrices_close(&prev_view, &cur_view) {
+        WAS_WARPING.store(false, Ordering::Relaxed);
         STAT_SAME_CAM.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+
+    // Track peak & live angular delta (in millidegrees) for telemetry and F9 overlay.
+    let angle_deg = basis_angle(rendered.basis, target_basis).to_degrees() as f32 + yaw.abs();
+    let min_deg = if WAS_WARPING.load(Ordering::Relaxed) { MIN_WARP_KEEP_DEG } else { MIN_WARP_ENTER_DEG };
+    if yaw == 0.0 && angle_deg < min_deg {
+        WAS_WARPING.store(false, Ordering::Relaxed);
+        STAT_SAME_CAM.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    WAS_WARPING.store(true, Ordering::Relaxed);
 
     if matches!(source, TargetSource::Latched) {
         STAT_LATCHED.fetch_add(1, Ordering::Relaxed);
@@ -665,9 +685,6 @@ pub(crate) fn prepare_frame(
     if subframe_applied {
         STAT_SUBFRAME.fetch_add(1, Ordering::Relaxed);
     }
-
-    // Track peak & live angular delta (in millidegrees) for telemetry and F9 overlay.
-    let angle_deg = basis_angle(rendered.basis, target_basis).to_degrees() as f32 + yaw.abs();
     let mdeg = (angle_deg * 1000.0).min(u32::MAX as f32) as u32;
     STAT_MAX_ANGLE_MDEG.fetch_max(mdeg, Ordering::Relaxed);
     LIVE_ANGLE_MDEG.store(mdeg, Ordering::Relaxed);
