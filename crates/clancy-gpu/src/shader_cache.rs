@@ -126,6 +126,12 @@ fn build() -> &'static [u8; 32] {
         if clancy_shader::emit::clamp_hdr_enabled() {
             hash.update(b"CLANCY_CLAMP_HDR=1\0");
         }
+        let rt_tmin = clancy_shader::emit::rt_tmin();
+        if rt_tmin != 0.0 {
+            hash.update(b"CLANCY_RT_TMIN=");
+            hash.update(&rt_tmin.to_bits().to_le_bytes());
+            hash.update(&[0]);
+        }
         // And which clean-up passes ran over the translated code.
         hash.update(&clancy_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()

@@ -121,6 +121,7 @@ pub mod validator;
 mod wave;
 
 pub use omm::{rt_omm, rt_omm_bake_enabled, rt_omm_refused};
+pub use lower::rayquery::rt_tmin;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
