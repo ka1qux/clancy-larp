@@ -126,7 +126,11 @@ fn classify(product: Option<&str>, original: Option<&str>) -> Option<Tool> {
     };
     if is(product, "MFG Unlocker") || is(original, "MFGUnlocker.dll") {
         Some(Tool::MfgUnlocker)
-    } else if is(product, "OptiScaler") || is(original, "OptiScaler.dll") {
+    } else if is(product, "OptiScaler")
+        || is(original, "OptiScaler.dll")
+        // AMDNR's build of it (OptiScaler for AMD Radeon, docs/frame-generation.md).
+        || is(product, "AMDNR")
+    {
         Some(Tool::OptiScaler)
     } else {
         None
@@ -590,6 +594,9 @@ mod tests {
         assert_eq!(identify_rsrc(&string_table(&[("ProductName", "")])), None);
         // A product that only mentions the name is not it.
         assert_eq!(classify(Some("OptiScaler Helper"), None), None);
+        assert_eq!(classify(Some("AMDNR"), None), Some(Tool::OptiScaler));
+        assert_eq!(classify(Some("AMDNR OptiScaler"), None), None);
+        assert_eq!(classify(Some("AMDNR-Launcher"), None), None);
         assert_eq!(classify(Some(" optiscaler "), None), Some(Tool::OptiScaler));
         assert_eq!(
             classify(None, Some("mfgunlocker.dll")),

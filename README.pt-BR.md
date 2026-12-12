@@ -132,6 +132,14 @@ a ajuda de linha de comando e fecha.
   o upscaler ativo e a RAM do jogo e do PC; o painel completo mostra também o
   uso e o clock da CPU e da placa de vídeo, a temperatura, a ventoinha e o
   consumo da placa (o que o driver informar) e a memória de vídeo.
+- **Placas AMD Radeon: AMDNR.** Na página **Mods** do launcher, a opção
+  *Renderização neural: AMDNR (OptiScaler para AMD)* baixa a versão mais nova
+  do [AMDNR](https://github.com/3zwr1/AMD-NR---OptiScaler) (renderização
+  neural Mochi, FSR 4, geração de múltiplos quadros XeFG), confere o SHA-256 e
+  instala em `bin\`; desligar a opção remove o que foi instalado. Deixe o
+  upscaler em FSR; no jogo, **Insert** abre o menu do AMDNR. São versões alfa,
+  ainda não testadas com o Clancy. Detalhes em
+  [docs/frame-generation.md](docs/frame-generation.md#5-amd-radeon-amdnr-optiscaler-for-amd).
 - Os seus saves ficam na pasta do Clancy (`data\`). **Atualizações:** o
   launcher procura uma versão nova ao abrir; em *Ferramentas > Atualizações*
   ele baixa, confere o SHA-256 e instala por cima da pasta (saves,

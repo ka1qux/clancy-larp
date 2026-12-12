@@ -9,6 +9,7 @@
 
 mod deps;
 mod mods;
+mod amdnr;
 mod optiscaler;
 mod paths;
 mod play;

@@ -142,6 +142,15 @@ pub fn has_nvidia() -> bool {
         || adapters().iter().any(|(n, p, _)| n.to_ascii_uppercase().contains("NVIDIA") || p.to_ascii_uppercase().contains("NVIDIA"))
 }
 
+/// An AMD Radeon card in this PC (`CLANCY_LAUNCHER_AMD=1` says yes, for testing): AMDNR's.
+pub fn has_amd() -> bool {
+    std::env::var("CLANCY_LAUNCHER_AMD").is_ok_and(|v| v.trim() == "1")
+        || adapters().iter().any(|(n, p, _)| {
+            let (n, p) = (n.to_ascii_uppercase(), p.to_ascii_uppercase());
+            n.contains("RADEON") || p.starts_with("ADVANCED MICRO DEVICES") || p == "AMD"
+        })
+}
+
 /// Whether Intel's multi-frame generation (XeSS 3x and 4x) can run here: Intel offers it on its
 /// own cards only (an AMD or NVIDIA card gets 2x from the same library). An Intel Arc card, or
 /// only Intel graphics (a Core Ultra's); an Intel chip's graphics beside another maker's card do

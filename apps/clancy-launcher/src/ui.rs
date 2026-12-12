@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{deps, mods, optiscaler, play, services};
+use crate::{amdnr, deps, mods, optiscaler, play, services};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -205,6 +205,8 @@ enum Work {
     MoveCache(PathBuf, PathBuf),
     /// OptiScaler (or MFG Unlocker) installed in `bin`; NVIDIA Streamline fetched first (`true`).
     OptiScaler(optiscaler::Part, bool),
+    /// AMDNR (OptiScaler for AMD Radeon) installed in `bin` from its newest release.
+    Amdnr,
 }
 
 struct Task {
@@ -242,6 +244,8 @@ enum Then {
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
     OptiScaler(optiscaler::Part),
+    /// AMDNR downloaded and installed (the Mods page).
+    Amdnr,
 }
 
 /// A question or a note, shown in the launcher's own window. Not Windows' message box:
@@ -261,6 +265,7 @@ pub struct App {
     s: Settings,
     saved: Settings,
     has_nvidia: bool,
+    has_amd: bool,
     has_intel_mfg: bool,
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
@@ -289,6 +294,8 @@ struct ModsView {
     failures: Vec<mods::Failure>,
     /// OptiScaler in `bin`, as the launcher installed it.
     opti: optiscaler::State,
+    /// AMDNR in `bin`, as the launcher installed it.
+    amdnr: amdnr::State,
 }
 
 impl App {
@@ -308,6 +315,7 @@ impl App {
             s,
             lang,
             has_nvidia: system::has_nvidia(),
+            has_amd: system::has_amd(),
             has_intel_mfg: system::has_intel_mfg(),
             hw: None,
             hw_rx: Some(rx),
@@ -479,6 +487,13 @@ impl App {
                     // OptiScaler takes DLSS frame generation's inputs through Streamline: fetched with it.
                     let streamline = part == optiscaler::Part::OptiScaler && !play::has_streamline(self.root.layer.as_ref());
                     self.start_task(Work::OptiScaler(part, streamline));
+                }
+            }
+            Then::Amdnr => {
+                if paths::game_running() {
+                    self.say(self.t("m_close_game"), Kind::Warning);
+                } else {
+                    self.start_task(Work::Amdnr);
                 }
             }
             Then::Relaunch => {
@@ -1006,6 +1021,11 @@ impl App {
                     let _ = tx.send(result.map_err(told));
                 });
             }
+            Work::Amdnr => {
+                std::thread::spawn(move || {
+                    let _ = tx.send(amdnr::install(&layer.bin, &p).map_err(told));
+                });
+            }
         }
         self.task = Some(Task { work, progress, done: rx });
     }
@@ -1063,6 +1083,13 @@ impl App {
                         (optiscaler::Part::OptiScaler, Ok(_)) => self.say(fmt(self.t("m_os_done"), &[optiscaler::VERSION]), Kind::Info),
                         (optiscaler::Part::Unlocker, Ok(_)) => self.say(fmt(self.t("m_mfg_done"), &[optiscaler::UNLOCKER_VERSION]), Kind::Info),
                         (_, Err(e)) => self.say(fmt(self.t("m_os_failed"), &[&e]), Kind::Warning),
+                    }
+                }
+                (Some(Work::Amdnr), result) => {
+                    self.mods_view = None;
+                    match result {
+                        Ok(lines) => self.say(fmt(self.t("m_nr_done"), &[lines.first().map_or("", String::as_str)]), Kind::Info),
+                        Err(e) => self.say(fmt(self.t("m_os_failed"), &[&e]), Kind::Warning),
                     }
                 }
                 (Some(Work::Deps(_)), Ok(lines)) => {
@@ -1911,12 +1938,13 @@ impl App {
                 let dirs = mods::dirs(&layer);
                 let list = mods::list(&dirs);
                 let log = std::fs::read(layer.home.join("logs").join("play.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin) };
+                let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin), amdnr: amdnr::state(&layer.bin) };
                 self.mods_view = Some(v.clone());
                 v
             }
         };
         self.optiscaler_cards(ui, &layer, &view.opti);
+        self.amdnr_card(ui, &layer, &view.amdnr);
         head(ui, self.t("grp_mods"), false);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
         let keys = ["b_open", "b_refresh"];
@@ -2043,6 +2071,59 @@ impl App {
             self.ask(ask, Kind::Question, Then::OptiScaler(part));
         } else {
             match optiscaler::remove(&layer.bin, part) {
+                Ok(r) => {
+                    let removed = if r.removed.is_empty() { "-".to_owned() } else { r.removed.join(", ") };
+                    let mut text = fmt(self.t("m_os_removed"), &[&bin, &removed]);
+                    if !r.kept.is_empty() {
+                        text = format!("{text}\n\n{}", fmt(self.t("m_os_kept"), &[&r.kept.join(", ")]));
+                    }
+                    self.say(text, Kind::Info);
+                }
+                Err(e) => self.say(fmt(self.t("m_os_failed"), &[&format!("{e:#}")]), Kind::Warning),
+            }
+            self.mods_view = None;
+        }
+    }
+
+    /// AMDNR (OptiScaler for AMD Radeon: neural rendering, FSR 4, XeFG): a switch that downloads
+    /// its newest release and installs it into `bin` (asked first), or removes what the launcher
+    /// installed. Off on a card that is not AMD's, unless installed: it can always be turned off.
+    fn amdnr_card(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &amdnr::State) {
+        let busy = self.task.is_some();
+        let (on_word, off_word) = (self.t("on"), self.t("off"));
+        let installed = st.manifest.version.is_some();
+        let state = match &st.manifest.version {
+            Some(v) if st.changed.is_empty() => fmt(self.t("nr_state_on"), &[v]),
+            Some(v) => fmt(self.t("nr_state_changed"), &[v, &st.changed.join(", ")]),
+            None if !st.foreign.is_empty() => fmt(self.t("os_state_foreign"), &[&st.foreign.join(", ")]),
+            None => self.t("os_state_none").to_owned(),
+        };
+        let note = format!("{}\n{state}", self.t(if self.has_amd { "nr_note" } else { "nr_note_other" }));
+        let mut on = installed;
+        let mut click = None;
+        card(ui, self.t("nr_title"), &note, (self.has_amd || installed) && !busy, |ui| {
+            if toggle(ui, &mut on, on_word, off_word) {
+                click = Some(on);
+            }
+        });
+        if let Some(task) = &self.task
+            && let Work::Amdnr = task.work
+        {
+            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            banner(ui, &format!("… {p}"), false);
+        }
+        let Some(on) = click else { return };
+        if paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        let bin = layer.bin.display().to_string();
+        if on && !st.foreign.is_empty() {
+            self.say(fmt(self.t("m_os_foreign"), &[&st.foreign.join(", "), &bin]), Kind::Warning);
+        } else if on {
+            self.ask(fmt(self.t("m_nr_get"), &[amdnr::PAGE, &bin]), Kind::Question, Then::Amdnr);
+        } else {
+            match amdnr::remove(&layer.bin) {
                 Ok(r) => {
                     let removed = if r.removed.is_empty() { "-".to_owned() } else { r.removed.join(", ") };
                     let mut text = fmt(self.t("m_os_removed"), &[&bin, &removed]);

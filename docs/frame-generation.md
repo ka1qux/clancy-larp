@@ -1,4 +1,4 @@
-# Frame generation: what clancy does itself, and the OptiScaler + MFG Unlocker setup
+# Frame generation: what clancy does itself, the OptiScaler + MFG Unlocker setup, and AMDNR
 
 clancy generates frames itself (F10 → **Frame generation** and **Frame generator**). This page says what works on which card, and how to add **OptiScaler** and **MFG Unlocker** for 2x–6x on RTX 20/30 cards: from the launcher's Mods page, or yourself.
 
@@ -107,4 +107,41 @@ Installed from the launcher: turn the switch off on the Mods page. Installed by 
 
 ## 4. AMD and Intel
 
-FSR frame generation (2x) and MVFG (up to 6x) are built in and need nothing added. FSR's multi-frame mode is not in the FidelityFX runtime clancy loads. The OptiScaler route above starts from DLSS frame generation's inputs, which clancy offers on NVIDIA cards only; it is untested on AMD and Intel.
+FSR frame generation (2x) and MVFG (up to 6x) are built in and need nothing added. FSR's multi-frame mode is not in the FidelityFX runtime clancy loads. The OptiScaler route above starts from DLSS frame generation's inputs, which clancy offers on NVIDIA cards only; it is untested on AMD and Intel. On AMD cards, AMDNR (section 5) is the OptiScaler to use.
+
+## 5. AMD Radeon: AMDNR (OptiScaler for AMD)
+
+[AMDNR](https://github.com/3zwr1/AMD-NR---OptiScaler) is OptiScaler built for AMD Radeon cards by 3zwr1, GIGI756, Emion and Joo: neural rendering (the Mochi runtime, among others), FSR 4 (and its Fast modes), XeFG multi-frame generation and ray regeneration, set from its own menu (Insert; Home turns neural rendering on and off). Where clancy gives OptiScaler DLSS's inputs on NVIDIA cards, AMDNR answers the FidelityFX calls clancy makes for FSR on AMD cards.
+
+**Status: untested with clancy.** AMDNR's releases are alpha builds, published every few days. The launcher installs and removes it cleanly; whether a given build hooks clancy's FidelityFX loader (`bin\fsr\amd_fidelityfx_loader_dx12.dll`) and what it does there has not been tried here. If the picture breaks or the game does not start, turn it off on the Mods page.
+
+### From the launcher (after 1.7.8)
+
+**Mods** page → **Neural rendering: AMDNR (OptiScaler for AMD)** → on (offered on AMD Radeon cards; `CLANCY_LAUNCHER_AMD=1` offers it anywhere, for testing). It asks first, then:
+
+- asks GitHub's API for AMDNR's releases and takes the newest one (prereleases too: AMDNR's are tagged `Alpha…`) that has the core package `AMDNR-v<version>.zip`, and, from the same release, the Mochi runtime `AMDNR-Mochi-<version>.zip` where it has one;
+- downloads each and checks it against its size and the SHA-256 the release lists (GitHub's `digest` of the asset, or a `<name>.sha256` asset beside it). A package without a listed SHA-256 is not installed. The release is not pinned in the launcher, because AMDNR keeps no fixed address for older builds;
+- puts the packages' files into `Clancy\bin\` as they are in the package (one folder around everything is dropped), with `OptiScaler.dll` as `dxgi.dll`. Programs and scripts (`.exe`, `.bat`, `.cmd`, `.ps1`, ...: AMDNR's own launcher's) are left out. Clancy's own files and folders (`clancy.exe`, `D3D12\`, `fsr\`, `dlss\`, `streamline\`, `mods\`, ...) are never written: a package naming one is not installed;
+- sets these lines of `OptiScaler.ini`, the rest as shipped:
+
+  | Section | Key | Value | Why |
+  |---|---|---|---|
+  | `[Inputs]` | `UseFfxInputs` | `true` | clancy's FSR is AMD's FidelityFX API |
+  | `[Spoofing]` | `Dxgi` | `false` | a card spoofed as NVIDIA's would send clancy down its DLSS and Streamline paths |
+  | `[Spoofing]` | `Vulkan` | `false` | the same |
+
+- writes `bin\AMDNR-Clancy.txt`: which release, from where, and that Clancy does not ship it.
+
+What it installed is listed with each file's SHA-256 in `bin\amdnr-installed.txt`. Turning the switch off removes those files where they are unchanged (and folders left empty); a file changed since (an `OptiScaler.ini` saved from AMDNR's menu) is left and named. A `dxgi.dll`, `OptiScaler.dll` or `OptiScaler.ini` already in `bin\` that this switch did not put there (the NVIDIA OptiScaler of section 2, one copied by hand, another mod) blocks the install: one OptiScaler at a time.
+
+clancy itself knows AMDNR's DLL by its version resource as it knows OptiScaler's (`ProductName` `OptiScaler` or `AMDNR`, or `OriginalFilename` `OptiScaler.dll`), and says in `play.log` what its `OptiScaler.ini` does with frame generation.
+
+### In the game
+
+1. Quality page (or F10): the upscaler on **FSR**. Frame generation: either clancy's own (FSR 2x or MVFG), or AMDNR's from its menu, not both.
+2. Insert opens AMDNR's menu: neural rendering, its runtime and style, FSR 4, frame generation. F9 and F10 stay clancy's.
+3. Neural rendering costs GPU time (AMDNR's own figures: 2 to 2.5 ms a frame on an RX 9070 XT) and video memory. On an 8 GB card lower the stream budget, and use AMDNR's Foveated NR or one pass.
+
+### By hand
+
+Download `AMDNR-v<version>.zip` and a runtime (`AMDNR-Mochi-*.zip`) from [AMDNR's releases](https://github.com/3zwr1/AMD-NR---OptiScaler/releases/latest), extract both into `Clancy\bin\` (beside `clancy.exe`), rename `OptiScaler.dll` to `dxgi.dll`, and set the `OptiScaler.ini` lines above. To remove it, delete what you copied.
