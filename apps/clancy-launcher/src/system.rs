@@ -121,6 +121,47 @@ fn reg_u64(key: &str, name: &str) -> Option<u64> {
     })
 }
 
+/// Why Windows holds this PC below its full speed now, if it does: a key of the launcher's
+/// texts (`power_r_*`). Battery saver on, a laptop on its battery, the Power saver plan, Windows
+/// 11's power mode at Best power efficiency, or a laptop's Balanced (Windows 11's Balanced mode
+/// lowers a laptop's processor and card limits; a desktop's hardly).
+pub fn power_limit() -> Option<&'static str> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    const KEY: &str = r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
+    let mut st = SYSTEM_POWER_STATUS::default();
+    // SAFETY: a sized structure.
+    let ok = unsafe { GetSystemPowerStatus(&mut st) } != 0;
+    // ACLineStatus: 0 on battery, 1 plugged in, 255 unknown; BatteryFlag 128: no battery, 255: unknown.
+    let on_ac = !ok || st.ACLineStatus != 0;
+    let battery = ok && st.BatteryFlag != 128 && st.BatteryFlag != 255;
+    let plan = reg_text(KEY, "ActivePowerScheme").unwrap_or_default();
+    let overlay = reg_text(KEY, if on_ac { "ActiveOverlayAcPowerScheme" } else { "ActiveOverlayDcPowerScheme" }).unwrap_or_default();
+    power_reason(ok && st.SystemStatusFlag == 1, battery, on_ac, &plan, &overlay)
+}
+
+/// [`power_limit`]'s choice, from what it read: battery saver, a battery, an on-AC power, the
+/// plan's GUID and the power mode's (Windows 11's overlay; none or zeros: Balanced).
+fn power_reason(saver: bool, battery: bool, on_ac: bool, plan: &str, overlay: &str) -> Option<&'static str> {
+    const SAVER_PLAN: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+    const BALANCED_PLAN: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+    const EFFICIENCY: &str = "961cc777-2547-4f9d-8174-7d86181b8a7a";
+    const BEST: &str = "ded574b5-45a0-4f42-8737-46345c09c238";
+    let is = |v: &str, guid: &str| v.trim().trim_matches(['{', '}']).eq_ignore_ascii_case(guid);
+    if saver {
+        Some("power_r_saver")
+    } else if battery && !on_ac {
+        Some("power_r_battery")
+    } else if is(plan, SAVER_PLAN) {
+        Some("power_r_plan")
+    } else if is(overlay, EFFICIENCY) {
+        Some("power_r_efficiency")
+    } else if battery && is(plan, BALANCED_PLAN) && !is(overlay, BEST) {
+        Some("power_r_balanced")
+    } else {
+        None
+    }
+}
+
 const DISPLAY_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
 /// The display adapters the registry lists: (name, provider, memory bytes).
@@ -508,6 +549,23 @@ pub fn memory_check(lang: Lang) -> Option<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_limits_are_said_from_saver_battery_plan_and_mode() {
+        const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+        const BEST: &str = "{ded574b5-45a0-4f42-8737-46345c09c238}";
+        // A desktop on Balanced: nothing to say.
+        assert_eq!(power_reason(false, false, true, BALANCED, ""), None);
+        assert_eq!(power_reason(true, true, true, BALANCED, BEST), Some("power_r_saver"));
+        assert_eq!(power_reason(false, true, false, BALANCED, BEST), Some("power_r_battery"));
+        assert_eq!(power_reason(false, false, true, "a1841308-3541-4fab-bc81-f71556f20b4a", ""), Some("power_r_plan"));
+        assert_eq!(power_reason(false, false, true, BALANCED, "961CC777-2547-4F9D-8174-7D86181B8A7A"), Some("power_r_efficiency"));
+        // A laptop plugged in: Balanced said, Best performance not.
+        assert_eq!(power_reason(false, true, true, BALANCED, "00000000-0000-0000-0000-000000000000"), Some("power_r_balanced"));
+        assert_eq!(power_reason(false, true, true, BALANCED, BEST), None);
+        // The High performance plan on a laptop: nothing.
+        assert_eq!(power_reason(false, true, true, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", ""), None);
+    }
 
     fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
         Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, driver: None, rebar: None, bar: None, bar_none: false }

@@ -280,6 +280,8 @@ pub struct App {
     /// The folder picker's answer, while it is open (on a thread of its own).
     /// A folder dialog's answer, and the setting it is for (`game_dir`, `cache_dir`).
     folder_rx: Option<(Receiver<Option<PathBuf>>, &'static str)>,
+    /// When the power state was last read, and why Windows holds the PC back (`power_r_*`).
+    power: (Option<std::time::Instant>, Option<&'static str>),
     /// The Mods page's list, read when the page is shown (again after a change or Refresh).
     mods_view: Option<ModsView>,
     /// The Game options page: what it shows, and the catalogue being asked for.
@@ -340,6 +342,7 @@ impl App {
             lang_arg,
             dialogs: VecDeque::new(),
             folder_rx: None,
+            power: (None, None),
             mods_view: None,
             opts: OptionsView::default(),
             root,
@@ -1570,6 +1573,14 @@ impl App {
                 self.s.set("driver_dismissed", d.version.as_str());
             }
         }
+        // Windows holding the PC below its speed (battery saver, the battery, a saving plan or
+        // power mode): said while it lasts, read again every few seconds.
+        if self.power.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {
+            self.power = (Some(std::time::Instant::now()), system::power_limit());
+        }
+        if let Some(why) = self.power.1 {
+            banner(ui, &fmt(self.t("power_note"), &[self.t(why)]), true);
+        }
         head(ui, self.t("grp_game"), true);
         // The game folder: a field and Browse.
         let mut dir = self.s.get("game_dir").to_owned();
@@ -2043,6 +2054,9 @@ impl App {
         head(ui, self.t("grp_pipelines"), false);
         self.toggle_card(ui, "pipelines_all", "all_pipes", "all_pipes_note", true);
         self.picker_card(ui, "pipeline_wait", "wait", "wait_note", true);
+        head(ui, self.t("grp_cpu"), false);
+        self.toggle_card(ui, "priority", "prio", "prio_note", true);
+        self.toggle_card(ui, "mmcss", "mmcss", "mmcss_note", true);
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
         egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {

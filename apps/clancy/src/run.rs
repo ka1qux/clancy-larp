@@ -269,6 +269,9 @@ pub fn run(
     clancy_loader::log_crashes_to(crashes);
     clancy_hle::modules::kernel::report_host_aborts();
     clancy_hle::runtime::use_console_timers();
+    if let Some(class) = clancy_hle::runtime::use_game_priority() {
+        println!("priority      the process's priority class: {class} (CLANCY_PRIORITY)");
+    }
     // Every thread's stack when the title stops for good (the stall observer).
     clancy_hle::modules::d3d12x::stacks_at_stall(clancy_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]

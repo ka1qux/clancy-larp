@@ -681,6 +681,14 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("pipelines_all") {
         set(&mut e, "CLANCY_PIPELINES_ALL", "1".into());
     }
+    // The process above the desktop's other programs, and its presenting thread in Windows'
+    // Games task (Advanced; off until measured).
+    if s.on("priority") {
+        set(&mut e, "CLANCY_PRIORITY", "above_normal".into());
+    }
+    if s.on("mmcss") {
+        set(&mut e, "CLANCY_MMCSS", "1".into());
+    }
     if s.get("pipeline_wait") != "off" {
         set(&mut e, "CLANCY_PIPELINE_WAIT_MS", s.get("pipeline_wait").into());
     }
@@ -1091,6 +1099,20 @@ mod tests {
         s.set("weather_fix", "on");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         assert!(e.iter().any(|(n, v)| n == "CLANCY_WEATHER_FIX" && v == "1"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn priority_and_the_games_task_are_asked_for_only_when_turned_on() {
+        let d = scratch("priority");
+        let mut s = Settings::default();
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        assert!(!e.iter().any(|(n, _)| n == "CLANCY_PRIORITY" || n == "CLANCY_MMCSS"));
+        s.set("priority", "on");
+        s.set("mmcss", "on");
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        assert!(e.iter().any(|(n, v)| n == "CLANCY_PRIORITY" && v == "above_normal"));
+        assert!(e.iter().any(|(n, v)| n == "CLANCY_MMCSS" && v == "1"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
