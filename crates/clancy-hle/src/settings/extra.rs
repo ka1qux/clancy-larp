@@ -595,6 +595,7 @@ pub(super) fn restart() -> bool {
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
+            crate::playtime::checkpoint();
             crate::modules::gameinput::shutdown();
             std::process::exit(0);
         }
