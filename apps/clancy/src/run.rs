@@ -153,8 +153,9 @@ pub fn run(
     //   CLANCY_PROMPTS=auto (default):
     //     CLANCY_CONTROLS=auto: follow the last device used, prompts already on
     //       screen included (key caps after a key or the mouse; PlayStation
-    //       symbols after a DualSense/DS4; stock Xbox prompts after another
-    //       pad). Until anything is used, as below.
+    //       symbols after a DualSense/DS4; Nintendo labels after a Switch Pro
+    //       or paired Joy-Con; stock Xbox prompts after another pad). Until
+    //       anything is used, as below.
     //     otherwise, chosen once at start:
     //       CLANCY_CONTROLS=mnk                      -> keyboard key caps
     //       a DualSense/DS4 pad is connected       -> PlayStation prompts
@@ -162,6 +163,7 @@ pub fn run(
     //       no controller at all                   -> keyboard key caps
     //   CLANCY_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   CLANCY_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //   CLANCY_PROMPTS=nintendo|switch|switch-pro: force Nintendo labels
     //   CLANCY_PROMPTS=xbox: keep stock Xbox prompts
     {
         use clancy_game::prompts::Style;
@@ -176,7 +178,7 @@ pub fn run(
                 == clancy_hle::modules::gameinput::mouse::ControlsMode::Auto;
         let plan: Option<(Vec<Style>, clancy_game::prompts::hook::Pick, &str)> = if live {
             Some((
-                vec![Style::KeyCaps, Style::PlayStation],
+                vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
                 Box::new(move || {
                     follow_last_input(clancy_hle::modules::gameinput::last_input(), at_start)
                 }),
@@ -186,6 +188,7 @@ pub fn run(
             at_start.map(|style| {
                 let label = match style {
                     Style::PlayStation => "PlayStation symbols",
+                    Style::Nintendo => "Nintendo labels",
                     Style::KeyCaps => "Keyboard key caps",
                 };
                 let pick: clancy_game::prompts::hook::Pick = Box::new(move || Some(style));
@@ -871,6 +874,9 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         "playstation",
         "ps",
         "dualsense",
+        "nintendo",
+        "switch",
+        "switch-pro",
         "keys",
         "keycaps",
         "keyboard",
@@ -880,6 +886,7 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     match clancy_core::switch::word_in("CLANCY_PROMPTS", value, &words) {
         Some("xbox") => PromptsAsked::Xbox,
         Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
+        Some("nintendo" | "switch" | "switch-pro") => PromptsAsked::Forced(Style::Nintendo),
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
         _ => PromptsAsked::Auto,
     }
@@ -906,6 +913,7 @@ fn auto_prompt_style() -> Option<clancy_game::prompts::Style> {
         style = match style {
             Some(clancy_game::prompts::Style::KeyCaps) => "key caps",
             Some(clancy_game::prompts::Style::PlayStation) => "PlayStation",
+            Some(clancy_game::prompts::Style::Nintendo) => "Nintendo",
             None => "Xbox",
         },
         "prompts: CLANCY_PROMPTS=auto picked the button style"
@@ -913,12 +921,10 @@ fn auto_prompt_style() -> Option<clancy_game::prompts::Style> {
     style
 }
 
-/// What `CLANCY_PROMPTS=auto` shows under `CLANCY_CONTROLS=auto` for the last
-/// device used: key caps for the keyboard and mouse, PlayStation symbols for
-/// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
-/// say what it is) PlayStation symbols when a PlayStation pad was there at
-/// start, else the stock Xbox prompts (`None`). `at_start` until anything is
-/// used.
+/// What `CLANCY_PROMPTS=auto` shows for the last device used. SDL Switch
+/// Pro and paired Joy-Con input selects Nintendo labels. Generic pads
+/// retain the existing PlayStation startup fallback; until any input,
+/// `at_start` is used.
 fn follow_last_input(
     last: Option<clancy_hle::modules::gameinput::LastInput>,
     at_start: Option<clancy_game::prompts::Style>,
@@ -929,6 +935,7 @@ fn follow_last_input(
         None => at_start,
         Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
         Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+        Some(LastInput::NintendoPad) => Some(Style::Nintendo),
         Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
     }
 }
@@ -970,6 +977,9 @@ mod prompt_style_tests {
         for v in ["playstation", "ps", "dualsense", " PS "] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
         }
+        for v in ["nintendo", "switch", "switch-pro", " Nintendo "] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::Nintendo), "{v:?}");
+        }
         for v in ["keys", "keycaps", "keyboard", "kb", "Keys\r"] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::KeyCaps), "{v:?}");
         }
@@ -1002,7 +1012,7 @@ mod prompt_style_tests {
 
     #[test]
     fn auto_prompts_follow_the_last_device_used() {
-        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
+        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Nintendo)] {
             assert_eq!(follow_last_input(None, at_start), at_start, "nothing used yet");
             assert_eq!(
                 follow_last_input(Some(LastInput::KeyboardMouse), at_start),
@@ -1015,13 +1025,14 @@ mod prompt_style_tests {
                 "{at_start:?}"
             );
         }
-        // Started on key caps with no pad, then picked up an Xbox pad.
-        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
-        assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
-        assert_eq!(
-            follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)),
-            Some(Style::PlayStation)
-        );
+        for previous in [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Nintendo)] {
+            assert_eq!(follow_last_input(Some(LastInput::NintendoPad), previous), Some(Style::Nintendo));
+            assert_eq!(
+                follow_last_input(Some(LastInput::Pad), previous),
+                (previous == Some(Style::PlayStation)).then_some(Style::PlayStation),
+            );
+        }
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::Nintendo)), None);
     }
 
     #[test]
@@ -1063,6 +1074,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "xbox" => Some("xbox"),
             "auto" => Some("auto"),
             "playstation" => Some("playstation"),
+            "nintendo" => Some("nintendo"),
             "keys" => Some("keys"),
             _ => None,
         }),
