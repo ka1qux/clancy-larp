@@ -652,6 +652,12 @@ impl App {
                 want = "mvfg 2x".to_owned();
             }
             let now = self.s.get(key).to_owned();
+            // A cap the player typed (20, 45...: none of the menu's steps) is theirs: a steadier
+            // rate was chosen on purpose, and the suggestion would raise it (the user, after 1.7.8:
+            // 20 became 60 once the new suggestion was taken).
+            if key == "frame_rate" && !["30", "40", "60", "120", "240"].contains(&now.as_str()) {
+                continue;
+            }
             if now != want {
                 let name = match key {
                     "resolution" => self.t("resolution"),
@@ -2048,7 +2054,8 @@ impl App {
                 v
             }
         };
-        self.optiscaler_cards(ui, &layer, &view.opti);
+        let amdnr_here = view.amdnr.manifest.version.is_some() || view.amdnr.other;
+        self.optiscaler_cards(ui, &layer, &view.opti, amdnr_here);
         self.amdnr_card(ui, &layer, &view.amdnr);
         self.dlss_amd_card(ui, &layer, &view.amdnr);
         head(ui, self.t("grp_mods"), false);
@@ -2115,7 +2122,9 @@ impl App {
     /// switch that downloads and installs it into `bin` (asked first), or removes what the
     /// launcher installed. Off on a card that is not NVIDIA's (Streamline is NVIDIA's), unless
     /// installed: it can always be turned off.
-    fn optiscaler_cards(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &optiscaler::State) {
+    /// `amdnr`: AMDNR is in `bin`, whose `dxgi.dll` and `OptiScaler.ini` these cards would
+    /// otherwise call another mod's.
+    fn optiscaler_cards(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &optiscaler::State, amdnr: bool) {
         use optiscaler::Part;
         head(ui, self.t("grp_fg_tools"), true);
         let busy = self.task.is_some();
@@ -2124,6 +2133,7 @@ impl App {
         let mut state = match &st.manifest.optiscaler {
             Some(v) if st.changed.is_empty() => fmt(self.t("os_state_on"), &[v]),
             Some(v) => fmt(self.t("os_state_changed"), &[v, &st.changed.join(", ")]),
+            None if amdnr => self.t("os_state_amdnr").to_owned(),
             None if !st.foreign.is_empty() => fmt(self.t("os_state_foreign"), &[&st.foreign.join(", ")]),
             None => self.t("os_state_none").to_owned(),
         };

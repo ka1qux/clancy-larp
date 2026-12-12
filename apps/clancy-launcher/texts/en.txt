@@ -198,6 +198,7 @@ on = On
 os_no_streamline = NVIDIA Streamline is missing: Game page, Status, Get it
 os_note = For NVIDIA RTX 20 and 30 cards, which DLSS frame generation does not run on: OptiScaler takes its inputs through NVIDIA Streamline (fetched with it) and makes the frames with Intel's XeFG. Use it with the upscaler on DLSS and frame generation on DLSS (Quality page or F10). On RTX 40 and 50 cards DLSS's own frame generation is better. From OptiScaler's own release (GPL-3.0), not part of Clancy
 os_note_other = Needs an NVIDIA card: on AMD and Intel cards it does nothing (NVIDIA Streamline, which feeds it, runs on NVIDIA cards only)
+os_state_amdnr = The game folder has AMDNR (below), the OptiScaler for AMD: one OptiScaler at a time
 os_state_changed = Installed: OptiScaler {0}; changed since: {1}
 os_state_foreign = Not installed by the launcher: {0} already in bin (another OptiScaler or a mod)
 os_state_none = Not installed

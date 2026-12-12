@@ -198,6 +198,7 @@ on = Ligado
 os_no_streamline = Falta o NVIDIA Streamline: página Jogo, Status, Baixar
 os_note = Para placas NVIDIA RTX 20 e 30, em que a geração de quadros DLSS não roda: o OptiScaler recebe as entradas dela pelo NVIDIA Streamline (baixado junto) e gera os quadros com o XeFG da Intel. Use com o upscaler em DLSS e a geração de quadros em DLSS (página Qualidade ou F10). Nas RTX 40 e 50 a geração de quadros do próprio DLSS é melhor. Vem da versão oficial do OptiScaler (GPL-3.0), não faz parte do Clancy
 os_note_other = Precisa de uma placa NVIDIA: em placas AMD e Intel não faz nada (o NVIDIA Streamline, que o alimenta, só roda em placas NVIDIA)
+os_state_amdnr = A pasta do jogo tem o AMDNR (abaixo), o OptiScaler para AMD: um OptiScaler de cada vez
 os_state_changed = Instalado: OptiScaler {0}; alterado desde então: {1}
 os_state_foreign = Não instalado pelo launcher: {0} já está em bin (outro OptiScaler ou um mod)
 os_state_none = Não instalado
