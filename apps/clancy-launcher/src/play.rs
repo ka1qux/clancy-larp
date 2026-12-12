@@ -424,7 +424,17 @@ const SAVE_BACKUPS: usize = 5;
 /// `backups\saves-<stamp>` before a start; the oldest beyond [`SAVE_BACKUPS`] removed.
 /// Nothing when there are no saves yet. The saves are small (a few MB).
 pub fn backup_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
-    let parts: Vec<&str> = ["saves", "storage"].into_iter().filter(|p| data.join(p).is_dir()).collect();
+    let to = copy_saves(data, backups, stamp)?;
+    if to.is_some() {
+        prune_backups(backups)?;
+    }
+    Ok(to)
+}
+
+/// The title's saves (`saves` and `storage` of `data`) copied into `backups\saves-<stamp>`;
+/// nothing when there are none.
+fn copy_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    let parts: Vec<&str> = SAVE_PARTS.into_iter().filter(|p| data.join(p).is_dir()).collect();
     if parts.is_empty() {
         return Ok(None);
     }
@@ -432,6 +442,11 @@ pub fn backup_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result
     for p in &parts {
         copy_tree(&data.join(p), &to.join(p))?;
     }
+    Ok(Some(to))
+}
+
+/// The backups of the saves beyond [`SAVE_BACKUPS`], the oldest, removed.
+fn prune_backups(backups: &Path) -> std::io::Result<()> {
     let mut kept: Vec<PathBuf> = std::fs::read_dir(backups)?
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -441,7 +456,52 @@ pub fn backup_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result
     while kept.len() > SAVE_BACKUPS {
         let _ = std::fs::remove_dir_all(kept.remove(0));
     }
-    Ok(Some(to))
+    Ok(())
+}
+
+/// What of a title's data folder is its saves: the saves themselves and its persistent local
+/// storage.
+const SAVE_PARTS: [&str; 2] = ["saves", "storage"];
+
+/// The folder holding the title's saves (its `saves` folder in it) that a folder picked to
+/// import from stands for: a backup (`backups\saves-<stamp>`), a title's data folder, another
+/// install (Clancy or a fork: `data\<title>`), its `data` folder, or the `saves` folder itself.
+pub fn saves_source(picked: &Path, title: &str) -> Option<PathBuf> {
+    let base = match picked.file_name() {
+        Some(n) if n.eq_ignore_ascii_case("saves") => picked.parent()?,
+        _ => picked,
+    };
+    [base.to_path_buf(), base.join(title), base.join("data").join(title)].into_iter().find(|c| c.join("saves").is_dir())
+}
+
+/// The saves of `from` (a [`saves_source`]) put in place of the title's in `data`, after those
+/// are copied into `backups\saves-<stamp>`. Each part goes in whole, copied beside and then
+/// renamed over: a merge could keep a container's newer version (the highest wins,
+/// `xgamesave`) over the one imported. A part `from` lacks stays as it is. The backups beyond
+/// [`SAVE_BACKUPS`] are pruned after the import, since `from` may be one of them. The backup
+/// made, if there were saves to keep.
+pub fn replace_saves(from: &Path, data: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    let kept = copy_saves(data, backups, stamp)?;
+    for p in SAVE_PARTS {
+        let source = from.join(p);
+        if !source.is_dir() {
+            continue;
+        }
+        let new = data.join(format!("{p}.import"));
+        if new.exists() {
+            std::fs::remove_dir_all(&new)?;
+        }
+        copy_tree(&source, &new)?;
+        let to = data.join(p);
+        if to.exists() {
+            std::fs::remove_dir_all(&to)?;
+        }
+        std::fs::rename(&new, &to)?;
+    }
+    if kept.is_some() {
+        prune_backups(backups)?;
+    }
+    Ok(kept)
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -874,6 +934,45 @@ mod tests {
         let now = "[untested]\r\ntree_quality = ultra\r\nwater_quality = high\r\nmirror_quality = default\r\n";
         assert_eq!(ultra_values(false, now), vec![("tree_quality", "default".to_owned())]);
         assert!(ultra_values(false, "").is_empty());
+    }
+
+    #[test]
+    fn saves_are_imported_whole_after_the_ones_here_are_backed_up() {
+        let d = std::env::temp_dir().join(format!("clancy-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let write = |p: PathBuf, text: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        // Another install, and the saves here (a container's newer version than the import's).
+        let other = d.join("other");
+        write(other.join("data").join("7952987A").join("saves").join("c").join("v1").join("0"), "theirs");
+        write(other.join("data").join("7952987A").join("storage").join("s"), "their storage");
+        let data = d.join("home").join("data").join("7952987A");
+        write(data.join("saves").join("c").join("v2").join("0"), "ours");
+        write(data.join("storage").join("s"), "our storage");
+        write(data.join("settings.ini"), "kept");
+        // Found from the install, its data folder, the title's folder and its saves folder.
+        let from = other.join("data").join("7952987A");
+        for picked in [other.clone(), other.join("data"), from.clone(), from.join("saves")] {
+            assert_eq!(saves_source(&picked, "7952987A").as_deref(), Some(from.as_path()), "{picked:?}");
+        }
+        assert_eq!(saves_source(&d, "7952987A"), None);
+        let backups = d.join("home").join("backups");
+        let kept = replace_saves(&from, &data, &backups, "1").unwrap().unwrap();
+        // The import whole: our newer version gone, theirs alone; the settings untouched.
+        assert!(!data.join("saves").join("c").join("v2").exists());
+        assert_eq!(std::fs::read_to_string(data.join("saves").join("c").join("v1").join("0")).unwrap(), "theirs");
+        assert_eq!(std::fs::read_to_string(data.join("storage").join("s")).unwrap(), "their storage");
+        assert_eq!(std::fs::read_to_string(data.join("settings.ini")).unwrap(), "kept");
+        assert!(!data.join("saves.import").exists());
+        // Ours backed up, and found again there to go back to.
+        assert_eq!(std::fs::read_to_string(kept.join("saves").join("c").join("v2").join("0")).unwrap(), "ours");
+        assert_eq!(saves_source(&kept, "7952987A").as_deref(), Some(kept.as_path()));
+        replace_saves(&kept, &data, &backups, "2").unwrap();
+        assert_eq!(std::fs::read_to_string(data.join("saves").join("c").join("v2").join("0")).unwrap(), "ours");
+        assert!(!data.join("saves").join("c").join("v1").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

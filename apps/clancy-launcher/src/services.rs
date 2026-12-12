@@ -93,29 +93,37 @@ pub fn log_zip(layer: &Layer) -> Option<PathBuf> {
     Some(zip)
 }
 
-/// The save files under `data\<title>\saves`, and the newest one's time.
-fn saves_in(data: &Path) -> (usize, Option<std::time::SystemTime>) {
-    fn walk(d: &Path, n: &mut usize, newest: &mut Option<std::time::SystemTime>) {
-        let Ok(entries) = std::fs::read_dir(d) else { return };
-        for e in entries.flatten() {
-            match e.file_type() {
-                Ok(t) if t.is_dir() => walk(&e.path(), n, newest),
-                Ok(_) => {
-                    *n += 1;
-                    if let Ok(m) = e.metadata().and_then(|m| m.modified())
-                        && newest.is_none_or(|x| m > x)
-                    {
-                        *newest = Some(m);
-                    }
+fn walk_files(d: &Path, n: &mut usize, newest: &mut Option<std::time::SystemTime>) {
+    let Ok(entries) = std::fs::read_dir(d) else { return };
+    for e in entries.flatten() {
+        match e.file_type() {
+            Ok(t) if t.is_dir() => walk_files(&e.path(), n, newest),
+            Ok(_) => {
+                *n += 1;
+                if let Ok(m) = e.metadata().and_then(|m| m.modified())
+                    && newest.is_none_or(|x| m > x)
+                {
+                    *newest = Some(m);
                 }
-                Err(_) => {}
             }
+            Err(_) => {}
         }
     }
+}
+
+/// The files under `dir`, at any depth, and the newest one's time.
+pub fn files_in(dir: &Path) -> (usize, Option<std::time::SystemTime>) {
+    let (mut n, mut newest) = (0, None);
+    walk_files(dir, &mut n, &mut newest);
+    (n, newest)
+}
+
+/// The save files under `data\<title>\saves`, and the newest one's time.
+fn saves_in(data: &Path) -> (usize, Option<std::time::SystemTime>) {
     let (mut n, mut newest) = (0, None);
     let Ok(titles) = std::fs::read_dir(data) else { return (0, None) };
     for t in titles.flatten() {
-        walk(&t.path().join("saves"), &mut n, &mut newest);
+        walk_files(&t.path().join("saves"), &mut n, &mut newest);
     }
     (n, newest)
 }

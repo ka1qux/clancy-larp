@@ -221,6 +221,9 @@ enum Then {
     Deps(Vec<deps::Set>),
     /// The saves of a folder beside, copied in (`Some`) or declined.
     Saves(Option<PathBuf>),
+    /// The saves of a folder chosen on the Tools page (a [`play::saves_source`]) put in place
+    /// of these, which are backed up first.
+    ImportSaves(PathBuf),
     /// The last crash, reported (its crash and its time as shown).
     Report(services::Crash, String),
     /// The suggestion's changes, applied.
@@ -453,6 +456,7 @@ impl App {
             Then::Deps(sets) => self.start_task(Work::Deps(sets)),
             Then::Saves(None) => self.s.set("saves_import", "declined"),
             Then::Saves(Some(folder)) => self.import_saves(&folder),
+            Then::ImportSaves(from) => self.replace_saves(&from),
             Then::Report(crash, when) => self.report(&crash, &when),
             Then::Reco(changes) => {
                 for (k, v) in changes {
@@ -609,6 +613,63 @@ impl App {
         }
         self.s.set("saves_import", "done");
         self.say(self.t("m_saves_copied"), Kind::Info);
+    }
+
+    /// The title's data folder of this install (`data\<title>`), from the game folder chosen.
+    fn title_data(&mut self) -> Option<(paths::Layer, PathBuf)> {
+        let layer = self.root.layer.clone()?;
+        let Some(id) = paths::title_id(self.s.get("game_dir")) else {
+            self.say(self.t("opt_no_game"), Kind::Warning);
+            return None;
+        };
+        let data = layer.home.join("data").join(id);
+        Some((layer, data))
+    }
+
+    /// A folder chosen to import saves from: where its saves are, and the question.
+    fn import_picked(&mut self, picked: &std::path::Path) {
+        let Some((_, data)) = self.title_data() else { return };
+        let id = data.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let found = play::saves_source(picked, &id).map(|from| {
+            let (n, newest) = services::files_in(&from.join("saves"));
+            (from, n, newest)
+        });
+        let Some((from, n, newest)) = found.filter(|f| f.1 > 0) else {
+            self.say(fmt(self.t("m_import_none"), &[&picked.display().to_string()]), Kind::Warning);
+            return;
+        };
+        if paths::nested(&from, &data) {
+            self.say(self.t("m_import_same"), Kind::Warning);
+            return;
+        }
+        let when = newest.map_or_else(String::new, |t| {
+            paths::local_time(t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64))
+        });
+        let ask = fmt(self.t("m_import_ask"), &[&from.display().to_string(), &n.to_string(), &when]);
+        self.ask(ask, Kind::Question, Then::ImportSaves(from));
+    }
+
+    /// The saves of `from` in place of these, which go to the backups first.
+    fn replace_saves(&mut self, from: &std::path::Path) {
+        if paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        let Some((layer, data)) = self.title_data() else { return };
+        let backups = layer.home.join("backups");
+        match play::replace_saves(from, &data, &backups, &paths::stamp_now()) {
+            Ok(kept) => {
+                let mut text = self.t("m_import_done").to_owned();
+                if let Some(kept) = kept {
+                    text = format!("{text}\n\n{}", fmt(self.t("m_import_kept"), &[&kept.display().to_string()]));
+                }
+                self.say(text, Kind::Info);
+            }
+            Err(e) => {
+                let text = fmt(self.t("m_import_failed"), &[&e.to_string(), &backups.display().to_string()]);
+                self.say(text, Kind::Warning);
+            }
+        }
     }
 
     fn offer_crash(&mut self) {
@@ -1113,6 +1174,7 @@ impl App {
             self.folder_rx = None;
             match (picked, key) {
                 (Some(p), "cache_dir") => self.cache_folder_chosen(p),
+                (Some(p), "import") => self.import_picked(&p),
                 (Some(p), _) => self.s.set("game_dir", p.display().to_string().trim_end_matches('\\')),
                 (None, _) => {}
             }
@@ -2217,7 +2279,7 @@ impl App {
     }
 
     fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check"];
+        let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check", "b_import"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
         head(ui, self.t("grp_files"), true);
@@ -2237,6 +2299,9 @@ impl App {
         card(ui, self.t("t_saves"), self.t("t_saves_note"), true, |ui| {
             if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
                 act = "saves";
+            }
+            if button(ui, self.t("b_import"), false, bw, 32.0).clicked() {
+                act = "import";
             }
         });
         card(ui, self.t("t_cache"), self.t("t_cache_note"), true, |ui| {
@@ -2298,7 +2363,7 @@ impl App {
             let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
             banner(ui, &format!("… {p}"), false);
         }
-        if matches!(act, "logs" | "saves" | "zip" | "cache") && layer.is_none() {
+        if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
         }
@@ -2326,6 +2391,23 @@ impl App {
                         let ask = fmt(self.t("m_clear"), &[&paths::folder_mb(&dir).to_string()]);
                         self.ask(ask, Kind::Question, Then::ClearCache(dir));
                     }
+                }
+            }
+            "import" => {
+                // A backup is the likeliest pick: the dialog opens on the backups folder.
+                if paths::game_running() {
+                    self.say(self.t("m_close_game"), Kind::Warning);
+                } else if let Some((layer, _)) = self.title_data()
+                    && self.folder_rx.is_none()
+                {
+                    let backups = layer.home.join("backups");
+                    let start = if backups.is_dir() { backups } else { self.root.dir.clone() };
+                    let (tx, rx) = channel();
+                    let (title, start) = (self.t("import_pick").to_owned(), start.display().to_string());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(paths::pick_folder(&title, &start, false));
+                    });
+                    self.folder_rx = Some((rx, "import"));
                 }
             }
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
