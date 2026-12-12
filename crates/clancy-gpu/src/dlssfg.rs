@@ -409,11 +409,26 @@ pub struct Camera {
 }
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
+static LATEST_CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// Sets what reads the title's latest simulation camera from any thread
+/// (`v.index[0]`), used by Reflex 2 Frame Warp (`crate::latewarp`) at present.
+pub fn set_latest_camera_source(source: fn() -> Option<Camera>) {
+    let _ = LATEST_CAMERA_SOURCE.set(source);
+}
+
+pub(crate) fn has_camera_source() -> bool {
+    CAMERA_SOURCE.get().is_some()
+}
+
+pub(crate) fn latest_camera() -> Option<Camera> {
+    LATEST_CAMERA_SOURCE.get().and_then(|read| read())
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -453,6 +468,9 @@ pub fn prepare() -> Vec<String> {
             n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
         },
     ));
+    if let Some(line) = crate::latewarp::prepare() {
+        lines.push(line);
+    }
     lines
 }
 
@@ -935,8 +953,9 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) and Intel's (`crate::xefg`) take the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::on() {
+    // Streamline's frame generation (`crate::slfg`), Intel's (`crate::xefg`),
+    // and Reflex 2 Frame Warp (`crate::latewarp`) take the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::on() && !crate::latewarp::active() {
         return;
     }
     let _zone = clancy_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1053,6 +1072,20 @@ pub(crate) struct XefgInputs {
     pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
 }
 
+/// The current rendered camera as `(WorldToViewMatrix, ViewToClipMatrix, CameraBasis)`
+/// in row-vector, row-major form (right-handed Z-up, matching [`View::of`]) when
+/// the title's camera hook is live and agrees with the dispatch's projection.
+pub(crate) fn current_camera_for_rr(
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<([[f32; 4]; 4], [[f32; 4]; 4], crate::gbuffer::CameraBasis)> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::from_camera(&camera, planes, fov, depth_inverted)?;
+    let basis = view.camera_basis();
+    Some((single(&view.from_world), single(&view.to_clip), basis))
+}
+
 /// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
 pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     let i = held(&SUBMITTED).take()?;
@@ -1073,6 +1106,40 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
 
 /// The state our input copies rest in between lists.
 pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
+
+/// Inputs captured from the title's upscaler dispatch for Reflex 2 Frame Warp
+/// (`crate::latewarp`). Copies rest in [`INPUT_REST`] (`NON_PIXEL_SHADER_RESOURCE`).
+pub(crate) struct LatewarpInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) render: [u32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) planes: [f32; 2],
+    pub(crate) fov: f32,
+    pub(crate) depth_inverted: bool,
+    pub(crate) camera: Option<Camera>,
+    pub(crate) keep: Box<dyn std::any::Any + Send>,
+}
+
+/// Takes the last submitted upscaler inputs for Reflex 2 Frame Warp.
+pub(crate) fn take_for_latewarp() -> Option<LatewarpInputs> {
+    let i = held(&SUBMITTED).take()?;
+    let (width, height, _) = i.copies.made_for[0];
+    if i.render.contains(&0) || u64::from(i.render[0]) > width || i.render[1] > height {
+        return None;
+    }
+    Some(LatewarpInputs {
+        depth: i.copies.depth.clone(),
+        render: i.render,
+        jitter: i.jitter,
+        reset: i.reset,
+        planes: i.planes,
+        fov: i.fov,
+        depth_inverted: i.depth_inverted,
+        camera: i.camera,
+        keep: Box::new(i.copies),
+    })
+}
 
 type M4 = [[f64; 4]; 4];
 
@@ -1112,6 +1179,10 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::from_camera(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    fn from_camera(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1134,9 +1205,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -1155,7 +1226,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1175,6 +1246,19 @@ impl View {
     fn axes(&self) -> [[f32; 3]; 4] {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
+    }
+
+    /// World-space orthonormal basis `(right, up, back)` and projection scales
+    /// `(scale_x, scale_y)` for per-pixel view-ray reconstruction in G-buffer unpack.
+    fn camera_basis(&self) -> crate::gbuffer::CameraBasis {
+        let row = |i: usize| [0, 1, 2].map(|j| self.to_world[i][j] as f32);
+        crate::gbuffer::CameraBasis {
+            right: row(0),
+            up: row(1),
+            back: row(2),
+            scale_x: self.to_clip[0][0] as f32,
+            scale_y: self.to_clip[1][1] as f32,
+        }
     }
 }
 
@@ -2165,18 +2249,13 @@ pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
+    hudless: &mut Option<ID3D12Resource>,
     over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
-    // The frame's colour without the interface: this present's texture joins the
-    // ring of textures the title presents, and the first copy submitted for it
-    // since its last present, if any, is it (`crate::hudless`). Consumed
-    // here whether or not this frame is generated: a copy of an earlier
-    // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
@@ -2192,6 +2271,7 @@ pub(crate) fn present(
     if each == 0 {
         return false;
     }
+    let hudless = hudless.take();
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
@@ -3082,5 +3162,50 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+
+    #[test]
+    fn view_from_camera_builds_rh_z_up_matrices_with_reversed_z() {
+        use super::{Camera, View, single};
+
+        // Z-up RH camera at (10, 20, 5) looking along +Y (back = -Y, right = +X, up = +Z).
+        let cam = Camera {
+            matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [10.0, 20.0, 5.0, 1.0],
+            ],
+            fov_degrees: 60.0,
+            aspect: 16.0 / 9.0,
+            near: 0.15,
+            far: 10000.0,
+        };
+        // Swapped planes as title passes in reversed-Z ffxDispatch.
+        let view = View::from_camera(&cam, [10000.0, 0.15], 60.0_f32.to_radians(), true)
+            .expect("valid RH Z-up camera");
+        let w2v = single(&view.from_world);
+        let v2c = single(&view.to_clip);
+        // Camera position transforms to view origin (0, 0, 0, 1).
+        let p = [10.0_f32, 20.0, 5.0, 1.0];
+        let mut v = [0.0_f32; 4];
+        for j in 0..4 {
+            v[j] = (0..4).map(|k| p[k] * w2v[k][j]).sum();
+        }
+        assert!(v[0].abs() < 1e-4 && v[1].abs() < 1e-4 && v[2].abs() < 1e-4 && (v[3] - 1.0).abs() < 1e-4);
+        // Right-handed projection: w_clip = -z_view (`v2c[2][3] == -1.0`), reversed-Z near -> 1, far -> 0.
+        assert_eq!(v2c[2][3], -1.0);
+        let z_near_ndc = (-0.15 * v2c[2][2] + v2c[3][2]) / 0.15;
+        let z_far_ndc = (-10000.0 * v2c[2][2] + v2c[3][2]) / 10000.0;
+        assert!((z_near_ndc - 1.0).abs() < 1e-4, "near ndc={z_near_ndc}");
+        assert!(z_far_ndc.abs() < 1e-4, "far ndc={z_far_ndc}");
+        let basis = view.camera_basis();
+        assert_eq!(basis.right, [1.0, 0.0, 0.0]);
+        assert_eq!(basis.up, [0.0, 0.0, 1.0]);
+        assert_eq!(basis.back, [0.0, -1.0, 0.0]);
+        assert!((basis.scale_x - v2c[0][0]).abs() < 1e-6 && basis.scale_x > 0.0);
+        assert!((basis.scale_y - v2c[1][1]).abs() < 1e-6 && basis.scale_y > 0.0);
+        // Mismatched FOV is rejected.
+        assert!(View::from_camera(&cam, [10000.0, 0.15], 90.0_f32.to_radians(), true).is_none());
     }
 }

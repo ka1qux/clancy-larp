@@ -1419,8 +1419,13 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(windows)]
     clancy_hle::antilag::tick_start();
     clancy_hle::reflex::tick_begin();
+    let warp_active = clancy_hle::latewarp::active();
+    let pre = if warp_active { capture_sim_viewport_pre() } else { None };
     let result = original(state);
     clancy_hle::reflex::tick_end();
+    if warp_active || clancy_hle::latewarp::active() {
+        publish_sim_viewport_post(pre);
+    }
     result
 }
 
@@ -2042,6 +2047,101 @@ fn camera() -> Option<clancy_hle::dlssfg::Camera> {
     }
 }
 
+/// Clean simulation-tick camera snapshot captured at `tick_end` inside
+/// `ingame_ticking`, immune to the double-buffered `v.index[0]` slot reverting
+/// to stale frame `N-1` during Reflex sleep.
+static SIM_LATEST_CAMERA: std::sync::Mutex<Option<clancy_hle::dlssfg::Camera>> = std::sync::Mutex::new(None);
+
+fn read_viewport_slot(v: &clancy_game::hooks::Viewports, base: usize, index: i32) -> Option<clancy_hle::dlssfg::Camera> {
+    if !(0..16).contains(&index) {
+        return None;
+    }
+    // SAFETY: `base` is the mapped title image; `index` is bounds-checked to the 16-entry table.
+    unsafe {
+        let record = base + v.table + index as usize * v.record;
+        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
+        let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        Some(clancy_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
+    }
+}
+
+fn camera_matrix_changed(a: &clancy_hle::dlssfg::Camera, b: &clancy_hle::dlssfg::Camera) -> bool {
+    a.matrix
+        .iter()
+        .flatten()
+        .zip(b.matrix.iter().flatten())
+        .any(|(x, y)| (x - y).abs() > 1e-6)
+}
+
+fn capture_sim_viewport_pre() -> Option<(i32, clancy_hle::dlssfg::Camera)> {
+    let (v, base, _) = VIEWPORTS.get()?;
+    // SAFETY: reads the title's global viewport index in its mapped image.
+    let idx0 = unsafe { ((base + v.index[0]) as *const i32).read_volatile() };
+    let cam0 = read_viewport_slot(v, *base, idx0)?;
+    Some((idx0, cam0))
+}
+
+fn publish_sim_viewport_post(pre: Option<(i32, clancy_hle::dlssfg::Camera)>) {
+    let Some((v, base, _)) = VIEWPORTS.get() else {
+        clancy_hle::mousehook::note_tick_camera_published();
+        return;
+    };
+    // SAFETY: reads the title's global viewport indices in its mapped image.
+    let (after_idx0, after_idx1) = unsafe {
+        (
+            ((base + v.index[0]) as *const i32).read_volatile(),
+            ((base + v.index[1]) as *const i32).read_volatile(),
+        )
+    };
+    // Self-detect whether RAGE swapped `v.index[0] <-> v.index[1]` at the end
+    // of `ingame_ticking` (meaning `pre.0` holds the freshly written camera and
+    // `after_idx0` now points to stale `N-1`) or wrote into `after_idx0`.
+    let chosen = if let Some((before_idx0, before_cam0)) = pre {
+        let cam_before_slot = read_viewport_slot(v, *base, before_idx0);
+        let cam_after_slot = read_viewport_slot(v, *base, after_idx0);
+        if before_idx0 != after_idx0
+            && cam_before_slot.as_ref().is_some_and(|c| camera_matrix_changed(c, &before_cam0))
+        {
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    before_idx0,
+                    after_idx0,
+                    after_idx1,
+                    "reflex 2 frame warp: detected post-tick viewport swap; snapshotting freshly written slot"
+                );
+            }
+            cam_before_slot
+        } else {
+            cam_after_slot.or(cam_before_slot)
+        }
+    } else {
+        read_viewport_slot(v, *base, after_idx0)
+    };
+
+    if let Some(cam) = chosen {
+        if let Ok(mut guard) = SIM_LATEST_CAMERA.lock() {
+            *guard = Some(cam);
+        }
+    }
+    clancy_hle::mousehook::note_tick_camera_published();
+}
+
+/// The latest completed simulation-thread camera, captured cleanly at
+/// `tick_end` inside `ingame_ticking` (immune to stale double-buffer swaps).
+/// Falls back to reading `v.index[0]` directly before the first in-game tick.
+fn latest_camera() -> Option<clancy_hle::dlssfg::Camera> {
+    if let Ok(guard) = SIM_LATEST_CAMERA.lock()
+        && let Some(cam) = *guard
+    {
+        return Some(cam);
+    }
+    let (v, base, _tls_index) = VIEWPORTS.get()?;
+    // SAFETY: reads the title's global viewport index and table in its mapped image.
+    let index = unsafe { ((base + v.index[0]) as *const i32).read_volatile() };
+    read_viewport_slot(v, *base, index)
+}
+
 /// Gives frame generation the title's camera, if this build's viewport
 /// records are known; false if not. Call before the title runs.
 pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
@@ -2053,6 +2153,8 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     clancy_hle::dlssfg::set_camera_source(camera);
+    clancy_hle::dlssfg::set_latest_camera_source(latest_camera);
+    clancy_hle::latewarp::set_subframe_input_source(clancy_hle::mousehook::subframe_look_delta);
     true
 }
 

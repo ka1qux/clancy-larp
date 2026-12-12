@@ -122,6 +122,7 @@ pub mod validator;
 mod wave;
 
 pub use omm::{rt_omm, rt_omm_bake_enabled, rt_omm_refused};
+pub use lower::rayquery::rt_tmin;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -134,12 +135,13 @@ pub fn host_is_amd_now() -> bool {
 }
 
 pub use lower::{
-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane, heap_first_lane_enabled, heap_nonuniform_programs,
-    host_float_bits, host_nvidia, host_uses_wave32, quad_live_on, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2,
+    bvh_fences_enabled, clamp_hdr_enabled, coherent_views_enabled, heap_first_lane, heap_first_lane_enabled,
+    heap_nonuniform_programs, host_float_bits, host_nvidia, host_uses_wave32, quad_live_on, set_host_amd,
+    set_host_max_wave, set_host_nvidia, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, memory_pages, memory_pages_for, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };

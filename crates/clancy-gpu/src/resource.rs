@@ -1480,6 +1480,45 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// An owned reference to a live title texture `Resource`, preventing its
+/// deallocation until dropped (e.g., while held across GPU command list
+/// execution via `HostList::hold`).
+pub(crate) struct Held(This);
+
+// SAFETY: `Resource` is thread-safe and reference-counted atomically; the
+// pointer stays valid until `Drop` invokes `resource_release`.
+unsafe impl Send for Held {}
+
+impl Held {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// Acquires a strong reference to the title texture at `address` if it is
+/// still registered in `TEXTURES` and its reference count is `> 0`.
+pub(crate) fn held_texture(address: usize) -> Option<Held> {
+    if address == 0 {
+        return None;
+    }
+    let all = textures();
+    if all.contains(&address) {
+        let this = address as This;
+        // SAFETY: `all` holds `TEXTURES`, which `Resource::drop` must acquire
+        // before freeing `this`; `add_ref_alive` succeeds only if `refs > 0`.
+        if unsafe { object::add_ref_alive(this) } {
+            return Some(Held(this));
+        }
+    }
+    None
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A

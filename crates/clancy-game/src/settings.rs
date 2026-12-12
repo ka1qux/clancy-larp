@@ -33,11 +33,20 @@ pub enum Target {
     /// The driver's low latency mode (`clancy_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// NVIDIA Reflex 2 Frame Warp (`clancy_gpu::latewarp`): 0 off, 1 on.
+    ReflexWarp,
     /// AMD Radeon Anti-Lag 2 (`clancy_gpu::antilag`): 0 off, 1 on.
     AntiLag2,
     /// What answers the title's upscaler (`clancy_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    /// NVIDIA DLSS Ray Reconstruction (`clancy_gpu::dlssd`): 0 off, 1 on.
+    DlssRr,
+    /// Title RT denoiser patch mode (`clancy_hle::settings::title_denoisers`):
+    /// 0 on (default), 1 reflections (spatial filters off), 2 reflections raw
+    /// (reflection filters + reflection temporal history off, GI preserved),
+    /// 3 off (all reflection + GI filters and temporal history off).
+    TitleDenoisers,
     /// The upscaled picture's sharpening (`clancy_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -105,6 +114,8 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::DlssRr => Some("off"),
+            Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -115,6 +126,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
+            Target::ReflexWarp => Some("off"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -136,8 +148,11 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::ReflexWarp
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::DlssRr
+            | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -423,6 +438,31 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("CLANCY_UPSCALER_SCALE"),
     },
     Setting {
+        key: "dlss_rr",
+        page: Page::Picture,
+        label: "DLSS Ray Reconstruction (Experimental)",
+        about: "Replaces DLSS Super Resolution with NVIDIA DLSS Ray Reconstruction via local nvngx_dlssd.dll (in bin\\dlss), using the title's unpacked G-buffer (albedo, specular, normals, roughness). Needs DLSS upscaling. NVIDIA cards.",
+        target: Target::DlssRr,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("CLANCY_DLSS_RR"),
+    },
+    Setting {
+        key: "title_denoisers",
+        page: Page::Picture,
+        label: "Title RT denoisers",
+        about: "Experimental: disables the title's own ray-tracing denoisers at startup for DLSS Ray Reconstruction: on (default), reflections (disables spatial reflection filters), reflections raw (also disables reflection temporal history while keeping GI/AO history), or off (also resets GI temporal history). Game build 1.0.2.1 only; takes effect on next start.",
+        target: Target::TitleDenoisers,
+        choices: &[
+            c("on", 0.0),
+            c("reflections", 1.0),
+            c("reflections raw", 2.0),
+            c("off", 3.0),
+        ],
+        when: When::Start("title denoiser patches are applied once at startup before the title runs"),
+        env: Some("CLANCY_TITLE_DENOISERS"),
+    },
+    Setting {
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
@@ -575,6 +615,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("CLANCY_REFLEX"),
+    },
+    Setting {
+        key: "reflex_warp",
+        page: Page::Picture,
+        label: "Reflex 2 Frame Warp",
+        about: "Reprojects the finished frame to your newest look angle right before scanout via local nvngx_latewarp.dll (in bin\\dlss or bin\\streamline), with sub-frame mouse and stick prediction. Runs while frame generation is off. NVIDIA cards.",
+        target: Target::ReflexWarp,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("CLANCY_REFLEX_WARP"),
     },
     Setting {
         key: "antilag2",

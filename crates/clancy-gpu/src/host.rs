@@ -16084,6 +16084,7 @@ impl Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::latewarp::before_resize();
             crate::slfg::resizing();
             // Also retire windows whose destruction we did not observe.
             window_destroyed(p.hwnd.0);
@@ -16109,6 +16110,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::latewarp::before_resize();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -16139,11 +16141,25 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // The frame's colour without the interface (`crate::hudless`), taken once
+        // per present so a copy is never left for a later frame. Shared between
+        // frame generation (`dlssfg`) and Reflex 2 Frame Warp (`latewarp`).
+        let mut hudless = crate::hudless::presented(&shown.texture);
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; clancy's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &mut hudless,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now,
+            )
         {
             p.meter.frame(p.hwnd);
             return Some(false);
@@ -16179,7 +16195,19 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+            // Reflex 2 Frame Warp (`CLANCY_REFLEX_WARP=1` or F10 toggle): runs via direct NGX
+            // whenever frame generation is off (even if Streamline is loaded in standby).
+            let prepared_warp = if crate::latewarp::active() && !crate::latewarp::fg_active() && !read_now {
+                crate::latewarp::prepare_frame(hudless, [own.0, own.1], format)
+            } else {
+                None
+            };
+            let warp_tried = prepared_warp.is_some();
+            let reads = if whole && !warp_tried {
+                crate::barriers::ACCESS_COPY_SOURCE
+            } else {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -16187,6 +16215,7 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            let warped = prepared_warp.and_then(|w| crate::latewarp::record(self, list, copy, texture, w, whole));
             // Intel's swap chain is told the HUD-less picture's state as a legacy one (COPY_SOURCE) and moves it with
             // legacy barriers from that state and back, so the picture must be in exactly the COPY_SOURCE layout:
             // `read` leaves subresources whose layout merely allows a copy (COMMON, GENERIC_READ, the direct queue's)
@@ -16220,20 +16249,31 @@ impl Host {
             }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
+            let copy_whole = whole && (!warp_tried || warped.is_some());
+            let drawn = !copy_whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
-            if whole {
+            if copy_whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                if let Some((ref warped_tex, warped_state)) = warped {
+                    list.CopyResource(&back, warped_tex);
+                    crate::latewarp::finish_output(list, warped_tex, warped_state);
+                } else {
+                    list.CopyResource(&back, texture);
+                }
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                if !copy_whole {
+                    if let Some((ref warped_tex, warped_state)) = warped {
+                        crate::planes::record(self, list, &back, [width, height], format, warped_tex, format, false);
+                        crate::latewarp::finish_output(list, warped_tex, warped_state);
+                    } else {
+                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    }
                     // Taken now (valid only now), before the interface planes go over it; left as a render target.
                     if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
                         copy.hold(Box::new(inputs));

@@ -295,6 +295,7 @@ pub fn run(
     // After the other hooks, whose checks read the title's own bytes.
     zero_loops(&image);
     dlss(&hash, &image)?;
+    apply_denoiser_patches(&hash, image.base());
     if clancy_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = clancy_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = clancy_core::NATIVE_OUTPUT.get()
@@ -494,6 +495,55 @@ fn bvh_builder(image: &clancy_loader::LoadedImage, hash: &str) -> Result<()> {
     }
     bvh::now_hooked(console_prebuild);
     Ok(())
+}
+
+/// Tier 2 opt-in title RT denoiser patches (`title_denoisers` / `CLANCY_TITLE_DENOISERS`),
+/// applied once at startup before any title thread runs.
+fn apply_denoiser_patches(hash: &str, base: usize) {
+    let mode = clancy_hle::settings::title_denoisers();
+    if mode == 0 {
+        return;
+    }
+    let Some(build) = clancy_game::identify(hash) else {
+        tracing::warn!(mode, "dlss: title_denoisers requested, but this build has no denoiser patches");
+        return;
+    };
+    let label = match mode {
+        1 => "reflections (spatial filters off)",
+        2 => "reflections raw (spatial filters + reflection history off, GI preserved)",
+        _ => "off (spatial filters + reflection/GI temporal history off)",
+    };
+    let mut applied = 0usize;
+    let mut total = 0usize;
+    let apply_slice = |patches: &[clancy_game::CodePatch], applied: &mut usize, total: &mut usize| {
+        for p in patches {
+            *total += 1;
+            // SAFETY: mapped title image; no title thread runs yet; bytes checked against `p.expect`.
+            match unsafe { clancy_loader::patch(base + p.rva, p.expect, p.write) } {
+                Ok(()) => {
+                    *applied += 1;
+                    tracing::debug!(patch = p.name, rva = format_args!("{:#x}", p.rva), "dlss: applied title denoiser patch");
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        patch = p.name,
+                        rva = format_args!("{:#x}", p.rva),
+                        error = %err,
+                        "dlss: title denoiser patch mismatch, skipped"
+                    );
+                }
+            }
+        }
+    };
+    apply_slice(build.denoiser_filters, &mut applied, &mut total);
+    if mode >= 2 {
+        apply_slice(build.denoiser_reflection_histories, &mut applied, &mut total);
+    }
+    if mode >= 3 {
+        apply_slice(build.denoiser_gi_histories, &mut applied, &mut total);
+    }
+    println!("dlss           title RT denoisers: {label} ({applied}/{total} patches applied)");
+    tracing::info!(mode, label, applied, total, "dlss: applied title RT denoiser patches");
 }
 
 /// Unless `CLANCY_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered

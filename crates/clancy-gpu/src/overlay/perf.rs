@@ -699,6 +699,22 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
+            // NVIDIA Reflex 2 Frame Warp (Latewarp): live warp angle + sub-frame input boost.
+            if let Some(lw) = crate::latewarp::panel_status() {
+                let (val, tone) = if lw.paused_fg {
+                    ("paused (frame gen)".to_owned(), Tone::Dim)
+                } else if lw.active {
+                    let sub = match lw.subframe_kind {
+                        crate::latewarp::SubframeKind::Mouse => format!(" (+{:.2} deg m)", lw.subframe_deg),
+                        crate::latewarp::SubframeKind::Stick => format!(" (+{:.2} deg pad)", lw.subframe_deg),
+                        crate::latewarp::SubframeKind::None => String::new(),
+                    };
+                    (format!("{}  {:.2} deg{sub}", clancy_core::i18n::text("menu.choice.on"), lw.angle_deg), Tone::Value)
+                } else {
+                    (clancy_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim)
+                };
+                rows.push(line("REFLEX WARP", val, tone));
+            }
             // AMD Anti-Lag 2: on with the frames it paced, paused while frame generation runs.
             match crate::antilag::panel_status() {
                 Some((true, paced)) => {
