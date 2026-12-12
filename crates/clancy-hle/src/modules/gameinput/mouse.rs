@@ -3742,6 +3742,66 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
+pub(crate) struct StoreTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_path: PathBuf,
+    prev_raw_text: String,
+    prev_entries: HashMap<String, String>,
+    prev_sens: f32,
+    prev_invert_y: bool,
+    prev_wheel_invert: bool,
+    prev_auto_center: AutoCenterMode,
+    prev_keyboard_driving: bool,
+    prev_enabled: bool,
+    prev_profile: Profile,
+    temp_dir: PathBuf,
+}
+
+#[cfg(test)]
+impl Drop for StoreTestGuard {
+    fn drop(&mut self) {
+        let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+        s.path = std::mem::take(&mut self.prev_path);
+        s.raw_text = std::mem::take(&mut self.prev_raw_text);
+        s.entries = std::mem::take(&mut self.prev_entries);
+        s.sens = self.prev_sens;
+        s.invert_y = self.prev_invert_y;
+        s.wheel_invert = self.prev_wheel_invert;
+        s.vehicle_auto_center = self.prev_auto_center;
+        s.keyboard_driving = self.prev_keyboard_driving;
+        s.enabled = self.prev_enabled;
+        s.profile = self.prev_profile;
+        s.bindings = Arc::new(build_bindings(&s.entries));
+        sync_atomics(&s);
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn isolate_store_for_test(tag: &str) -> StoreTestGuard {
+    let lock = tests::MOUSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = std::env::temp_dir().join(format!("clancy-store-{tag}-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+    StoreTestGuard {
+        _lock: lock,
+        prev_path: std::mem::replace(&mut s.path, temp_dir.join("controls.ini")),
+        prev_raw_text: s.raw_text.clone(),
+        prev_entries: s.entries.clone(),
+        prev_sens: s.sens,
+        prev_invert_y: s.invert_y,
+        prev_wheel_invert: s.wheel_invert,
+        prev_auto_center: s.vehicle_auto_center,
+        prev_keyboard_driving: s.keyboard_driving,
+        prev_enabled: s.enabled,
+        prev_profile: s.profile,
+        temp_dir,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
