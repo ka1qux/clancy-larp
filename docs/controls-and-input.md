@@ -11,6 +11,8 @@ Stock `clancy` only supported keyboard-as-gamepad buttons with no mouse input. O
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `CLANCY_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **Toggle capture without a menu:** **`F6`** releases the mouse, or captures it again.
+- **Look sensitivity:** while the mouse is captured, each press of **`]`** multiplies it by 1.15 and each press of **`[`** divides it by 1.15, so one undoes the other (0.05 to 10). The new value is saved to `controls.ini` as `sensitivity`.
 
 ### Default PC Keyboard & Mouse Bindings
 
@@ -18,9 +20,11 @@ Stock `clancy` only supported keyboard-as-gamepad buttons with no mouse input. O
 |---|---|---|
 | **Move / Steer** | `W` `A` `S` `D` | Left Stick |
 | **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L` by default; rebindable in F10 → Controls)* | Right Stick |
+| **Mouse as Right Stick (minigames)** | Hold `Alt` | Right Stick |
 | **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
 | **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
 | **Sprint** | `Shift` | `L3` |
+| **Walk** | Hold `G` | Left Stick pushed part-way (`walk_scale`, 0.4) |
 | **Confirm / Accept** | `Enter` | `A` |
 | **Jump / Handbrake** | `Space` | `A` |
 | **Crouch / Back** | `Ctrl` / `Backspace` | `B` |
@@ -51,6 +55,7 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 ### Vehicle Controls
 - **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
 - **Vehicle camera auto-center** (`vehicle_auto_center`, or `CLANCY_VEHICLE_AUTO_CENTER`; F8 cycles it): `auto` (the default) re-centres the camera 1.5 s after the mouse stops moving it; `0` leaves it where you left it; `1` is the game's own behaviour.
+- **`F5`** switches on-foot keys on and off. While it's on, keyboard driving and the flight keys are off, so in a vehicle your keys do what they do on foot. It isn't saved, so it is always off when the game starts.
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights. For NOS in a boost-equipped vehicle, try the horn key (`G` by default in Classic PC). It sends left-stick click (`LS`) at the wheel; rebind `horn` in `controls.ini` to change it.
 
@@ -61,7 +66,7 @@ These need build 1.0.2.1 (checked at start) and change nothing when left off.
 ### Puzzle drag (swipe / drag / turn minigames)
 When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the mouse in the indicated direction. You can keep the mouse still to hold the angle, or trace a circle to turn the stick. Release the button to center it.
 
-Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
+Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. With both held, the mouse moves only the stick whose key was pressed last and the other stays where it was left, so two-stick puzzles such as hotwiring are set one stick at a time. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
@@ -87,6 +92,7 @@ Enhanced `clancy.exe` includes **native HID support** over **both USB and Blueto
 3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `CLANCY_PROMPTS=auto` detects a PlayStation controller.
 4. **Full PS5 DualSense Features** activate **automatically** whenever a PlayStation pad is connected — including pads woken from sleep or plugged in **after** `clancy` starts (build `1.0.2.1`; Xbox controllers keep stock Xbox rumble and trigger behavior while no PlayStation pad is connected, and with `CLANCY_CONTROLS=auto`, `CLANCY_PROMPTS=auto` switches to PlayStation prompts once the pad is used):
    - **Adaptive Triggers** (`CLANCY_DS_TRIGGERS=1`, default auto): byte-accurate PS5 trigger effects (`Weapon`, `Feedback`, `MultiFeedback`, `Slope`, `Vibration`, `MultiVibration`) on L2 & R2 over USB and Bluetooth. Active triggers are automatically released (`0x05`) and rumble motors stopped when the game exits so triggers do not stay stiff.
+   - **Full press at 95%**: 95% of a DualSense trigger's travel reads as fully pressed, with or without adaptive triggers. The Xbox build expects a full pull in places, and DualSense triggers often stop a few percent short of their end (wear, unit variation, or an adaptive-trigger effect's resistance).
    - **R2 Vehicle Throttle Notch** & **PS5 Rumble Curve**: authentic PS5 70% R2 car throttle bump and PS5 dual-motor rumble split.
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `CLANCY_DS_LIGHTBAR`.
    - **USB Audio Haptics (`PadHaptics`)** (`CLANCY_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
@@ -121,6 +127,12 @@ Notes:
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
 
+### Steam Controller (2026 / Gen 2) on Windows
+
+If Steam's desktop layout sends keyboard or mouse input, you can use the controller directly through SDL for the sticks, d-pad and face buttons. Exit Steam, install the Windows x64 SDL3 DLL as described above, connect the controller and start your usual Series S or Series X launcher. SDL 3.4.22 was tested with the wireless puck.
+
+In `Clancy\logs\play.log`, `host pads: from SDL` identifies the SDL version and DLL path, and `host pads: connected: <pad name>` confirms CLANCY opened the controller. The messages can appear in either order.
+
 ### Nintendo Layout: Buttons by Printed Letter Instead of Position
 
 SDL reports face buttons **by position**: the bottom button is Xbox **A**, which on a Nintendo pad is printed **B**. So when the game shows "A", you press the button labelled B (and X/Y are swapped the same way). The shoulders, triggers, `+`/`−` and stick clicks already line up (L/R = LB/RB, ZL/ZR = LT/RT, `+` = Menu, `−` = View).
@@ -146,3 +158,5 @@ Enhanced `clancy.exe` loads `.dll` and `.asi` mods natively at startup — no `x
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Clancy\mods\`.
 3. **Z-ROX Controller Hold (`CLANCY_TRAINER=1`):** When `CLANCY_TRAINER=1` is set, `clancy.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:CLANCY_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+
+The launcher's **Mods** page (1.7.6 and later) lists the mods of `Clancy\mods\`, `Clancy\bin\mods\` and `%LOCALAPPDATA%\clancy\mods\`, turns each on or off (a mod turned off is renamed to `<name>.off`, which the loader skips), turns all of them off (**Load mods**, the same as `CLANCY_NO_MODS=1`), and shows a mod the last game could not load with its Windows error.

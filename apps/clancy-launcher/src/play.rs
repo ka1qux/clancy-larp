@@ -205,9 +205,70 @@ fn ultra_values(on: bool, current: &str) -> Values {
         .collect()
 }
 
-/// The version whose translated shaders differ from the one before (every shader is
-/// translated again at its first start): the launcher says so once before that start.
-pub const SHADERS: &str = "1.7.3";
+/// The translator's version the shader cache keys on, as `clancy.exe shader-key` says it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShaderKey {
+    /// `manifest <baseline>.<epoch>` (the release check's manifest), or `sources <digest>`
+    /// (every program keyed on the translator's sources): what the launcher keeps of the last
+    /// start (`shaders_seen`).
+    pub version: String,
+    /// The programs of the release check's corpus.
+    pub programs: usize,
+    /// The programs whose output changed at each epoch.
+    pub changed: Vec<(u32, usize)>,
+}
+
+/// What `layer`'s `clancy.exe shader-key` says; `None` where it cannot be asked (an older
+/// executable).
+pub fn shader_key(layer: &Layer) -> Option<ShaderKey> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(&layer.exe).arg("shader-key").creation_flags(0x0800_0000).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_shader_key(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `clancy.exe shader-key`'s lines (other lines, the D3D12 runtime's among them, passed over).
+fn parse_shader_key(text: &str) -> Option<ShaderKey> {
+    let mut key = ShaderKey::default();
+    for line in text.lines().map(str::trim) {
+        if let Some(version) = line.strip_prefix("key ") {
+            key.version = version.to_owned();
+        } else if let Some(n) = line.strip_prefix("programs ") {
+            key.programs = n.parse().ok()?;
+        } else if let Some(list) = line.strip_prefix("changed") {
+            for pair in list.split_whitespace() {
+                let (epoch, n) = pair.split_once(':')?;
+                key.changed.push((epoch.parse().ok()?, n.parse().ok()?));
+            }
+        }
+    }
+    (!key.version.is_empty()).then_some(key)
+}
+
+/// Whether the start after `seen` (the version of the last start, `shaders_seen`; empty before
+/// the first) translates enough shaders again to say so: every one where the cache keys on the
+/// sources or the manifest's series is another, else those whose output changed at an epoch
+/// after the one seen, said where they are at least a twentieth of the corpus (some of the
+/// game's ~26,000 programs translated again take seconds, not minutes). A host the release
+/// check did not translate for (`clancy shader-manifest`'s profiles) translates everything
+/// again whenever the sources change, which this cannot tell.
+pub fn shaders_notice(seen: &str, now: &ShaderKey) -> bool {
+    if seen == now.version {
+        return false;
+    }
+    let manifest = |v: &str| v.strip_prefix("manifest ")?.split_once('.').map(|(b, e)| (b.to_owned(), e.to_owned()));
+    let (Some((base, _)), Some((seen_base, seen_epoch))) = (manifest(&now.version), manifest(seen)) else {
+        return true;
+    };
+    let Ok(seen_epoch) = seen_epoch.parse::<u32>() else { return true };
+    if base != seen_base {
+        return true;
+    }
+    let changed: usize = now.changed.iter().filter(|(e, _)| *e > seen_epoch).map(|(_, n)| n).sum();
+    changed * 20 >= now.programs.max(1)
+}
 
 /// Backups of the saves kept, the newest.
 const SAVE_BACKUPS: usize = 5;
@@ -294,7 +355,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     let bin = &layer.bin;
     set(&mut e, "CLANCY_GAME_DIR", s.get("game_dir").trim().to_owned());
     set(&mut e, "CLANCY_DATA_DIR", layer.home.join("data").display().to_string());
-    set(&mut e, "CLANCY_CACHE_DIR", layer.home.join("cache").display().to_string());
+    set(&mut e, "CLANCY_CACHE_DIR", crate::paths::cache_dir(&layer.home, s.get("cache_dir")).display().to_string());
     if let Some(r) = &layer.replace {
         set(&mut e, "CLANCY_SHADER_REPLACE", r.display().to_string());
     }
@@ -415,6 +476,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.get("pipeline_wait") != "off" {
         set(&mut e, "CLANCY_PIPELINE_WAIT_MS", s.get("pipeline_wait").into());
     }
+    // The Mods page's switch: no mod of the mods folders loaded (`clancy.exe`'s `load_mods`).
+    if !s.on("mods") {
+        set(&mut e, "CLANCY_NO_MODS", "1".into());
+    }
     for piece in s.get("extra").split(';') {
         let Some((name, value)) = piece.split_once('=') else { continue };
         let name = name.trim();
@@ -499,6 +564,32 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shader_notice_follows_the_programs_translated_again() {
+        let out = "D3D12 runtime: asking Windows for SDK version 616\nkey manifest 0123abcd.3\nprograms 1000\nchanged 1:400 2:10 3:60\n";
+        let now = parse_shader_key(out).expect("read");
+        assert_eq!(now.version, "manifest 0123abcd.3");
+        assert_eq!((now.programs, now.changed.clone()), (1000, vec![(1, 400), (2, 10), (3, 60)]));
+        // The first start, and the first after a launcher of the constant (1.7.5 and before).
+        assert!(shaders_notice("", &now));
+        assert!(shaders_notice("1.7.3", &now));
+        // Seen already.
+        assert!(!shaders_notice("manifest 0123abcd.3", &now));
+        // From epoch 2: 60 of 1,000 changed (a twentieth is 50).
+        assert!(shaders_notice("manifest 0123abcd.2", &now));
+        // From epoch 2 with only 10 at epoch 3: too few to say.
+        let few = ShaderKey { changed: vec![(1, 400), (3, 10)], ..now.clone() };
+        assert!(!shaders_notice("manifest 0123abcd.2", &few));
+        // Another series: everything again.
+        assert!(shaders_notice("manifest ffffffff.3", &few));
+        // Keyed on the sources: each other build translates everything again.
+        let sources = parse_shader_key("key sources 290cb6fb8c87a80d\n").expect("read");
+        assert!(shaders_notice("manifest 0123abcd.3", &sources));
+        assert!(!shaders_notice("sources 290cb6fb8c87a80d", &sources));
+        // No key line: nothing known.
+        assert_eq!(parse_shader_key("D3D12 runtime\n"), None);
+    }
 
     #[test]
     fn a_stream_budget_is_any_number_from_2000_to_16000() {
@@ -675,6 +766,18 @@ mod tests {
         s.set("weather_fix", "on");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         assert!(e.iter().any(|(n, v)| n == "CLANCY_WEATHER_FIX" && v == "1"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mods_are_kept_out_only_when_the_switch_is_off() {
+        let d = scratch("mods");
+        let mut s = Settings::default();
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        assert!(!e.iter().any(|(n, _)| n == "CLANCY_NO_MODS"));
+        s.set("mods", "off");
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        assert!(e.iter().any(|(n, v)| n == "CLANCY_NO_MODS" && v == "1"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

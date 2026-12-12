@@ -4,7 +4,7 @@
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use clancy_loader::{call_site, detour, replace};
+use clancy_loader::{DetourError, call_site, detour, patch, replace};
 
 const ACTION_VIEW_CYCLE_NEXT: u32 = 0xbd4a_4d8d;
 const ACTION_VIEW_CYCLE_ALT: u32 = 0xb363_75c2;
@@ -259,7 +259,12 @@ unsafe extern "system" fn fp_cycle_view_mode(mgr: *mut u8) {
         if clancy_hle::firstperson::on() && set_mode_addr != 0 {
             let new_ac = mgr.add(0xac).cast::<i32>().read();
             let new_d9 = mgr.add(0xd9).read();
-            let enter_fp = new_d9 != 0 || prev_d9 != 0 || new_ac <= prev_ac;
+            if prev_ac < 2 && (new_ac != prev_ac + 1 || new_d9 != 0) {
+                mgr.add(0xac).cast::<i32>().write((prev_ac + 1).max(0));
+                mgr.add(0xd9).write(0);
+                return;
+            }
+            let enter_fp = prev_ac >= 2 && (new_d9 != 0 || prev_d9 != 0 || new_ac <= prev_ac);
             if enter_fp {
                 let d3 = mgr.add(0xd3).read();
                 let de = mgr.add(0xde).read();
@@ -512,12 +517,35 @@ unsafe extern "system" fn fp_veh_attach_pos(
     }
 }
 
-pub fn install(blake3_hex: &str, base: usize) {
-    let Some(fp) = clancy_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
-        tracing::warn!("hook: none for this build (first-person): the first-person option does nothing");
-        return;
-    };
+struct AppliedPatch {
+    target: usize,
+    patched: Vec<u8>,
+    original: Vec<u8>,
+}
 
+fn reset_runtime_state() {
+    ADDR_COND_ATTR_ID.store(0, Ordering::Release);
+    ADDR_TEXT_LOOKUP_ORIG.store(0, Ordering::Release);
+    ADDR_VIS_CHECK_ORIG.store(0, Ordering::Release);
+    ADDR_HAS_INPUT_ACTION.store(0, Ordering::Release);
+    ADDR_CYCLE_VIEW_MODE.store(0, Ordering::Release);
+    ADDR_ENFORCE_FP.store(0, Ordering::Release);
+    ADDR_SET_VIEW_MODE.store(0, Ordering::Release);
+    ADDR_GAMEPLAY_DIRECTOR_PTR.store(0, Ordering::Release);
+    ADDR_FOLLOW_VEHICLE_PTR.store(0, Ordering::Release);
+    ADDR_FP_ATTACH_ORIG.store(0, Ordering::Release);
+    ADDR_FP_HEAD_POS.store(0, Ordering::Release);
+    ADDR_FP_PITCH_OFFSET.store(0, Ordering::Release);
+
+    LAST_TOGGLE_STATE.store(false, Ordering::Release);
+    LAST_VIEW_MODE_MGR.store(0, Ordering::Release);
+    FP_JUST_EXITED.store(false, Ordering::Release);
+    FP_WAS_ACTIVE.store(false, Ordering::Release);
+    FP_LAST_DIAG.store(0, Ordering::Release);
+    FP_LOGGED_MODES.store(0, Ordering::Release);
+}
+
+fn publish_addrs(fp: &clancy_game::hooks::FirstPerson, base: usize) {
     ADDR_COND_ATTR_ID.store(base + fp.cond_attr_id_at, Ordering::Release);
     ADDR_HAS_INPUT_ACTION.store(base + fp.has_input_action, Ordering::Release);
     ADDR_CYCLE_VIEW_MODE.store(base + fp.cycle_view_mode, Ordering::Release);
@@ -534,66 +562,178 @@ pub fn install(blake3_hex: &str, base: usize) {
     FP_WAS_ACTIVE.store(false, Ordering::Release);
     FP_LAST_DIAG.store(0, Ordering::Release);
     FP_LOGGED_MODES.store(0, Ordering::Release);
+}
 
-    // SAFETY: The table is for this exact image (its hash), mapped at `base`, and no title
-    // code runs yet; each helper checks the target bytes before patching.
+/// # Safety
+/// `target` must be mapped and readable for `expected.len()` bytes.
+unsafe fn verify_target_bytes(target: usize, expected: &[u8], rip_relative: &[usize]) -> Result<(), DetourError> {
+    let len = expected.len();
+    if !(5..=19).contains(&len) {
+        return Err(DetourError::Length(len));
+    }
+    if let Some(&at) = rip_relative.iter().find(|&&at| at + 4 > len) {
+        return Err(DetourError::Displacement(at));
+    }
+    // SAFETY: Caller guarantees `target` is mapped for `len` bytes.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != expected {
+        return Err(DetourError::OtherCode(target));
+    }
+    Ok(())
+}
+
+/// # Safety
+/// Every target described by `fp` relative to `base` must point to mapped title code
+/// while no title thread is executing it.
+unsafe fn install_with(fp: &clancy_game::hooks::FirstPerson, base: usize) -> Result<(), DetourError> {
+    if fp.input_call.bytes[0] != 0xE8 {
+        return Err(DetourError::OtherCode(base + fp.input_call.rva));
+    }
+    if fp.cycle_call.bytes[0] != 0xE8 {
+        return Err(DetourError::OtherCode(base + fp.cycle_call.rva));
+    }
+    if fp.enforce_call.bytes[0] != 0xE8 {
+        return Err(DetourError::OtherCode(base + fp.enforce_call.rva));
+    }
+
+    // Pre-flight check all 7 target byte signatures before mutating any code or globals.
+    // SAFETY: Caller guarantees all hook targets are mapped.
+    unsafe {
+        verify_target_bytes(base + fp.text_lookup.rva, fp.text_lookup.entry, fp.text_lookup.rip_relative)?;
+        verify_target_bytes(base + fp.vis_check.rva, fp.vis_check.entry, fp.vis_check.rip_relative)?;
+        verify_target_bytes(base + fp.input_call.rva, &fp.input_call.bytes, &[])?;
+        verify_target_bytes(base + fp.cycle_call.rva, &fp.cycle_call.bytes, &[])?;
+        verify_target_bytes(base + fp.enforce_call.rva, &fp.enforce_call.bytes, &[])?;
+        verify_target_bytes(base + fp.is_hood_cam.rva, fp.is_hood_cam.entry, fp.is_hood_cam.rip_relative)?;
+        verify_target_bytes(base + fp.attach_pos.rva, fp.attach_pos.entry, fp.attach_pos.rip_relative)?;
+    }
+
+    let mut applied: Vec<AppliedPatch> = Vec::with_capacity(7);
+    let record_step = |applied: &mut Vec<AppliedPatch>,
+                       target: usize,
+                       orig_bytes: &[u8],
+                       step: Result<(), DetourError>|
+     -> Result<(), DetourError> {
+        step?;
+        // SAFETY: `step` just wrote `orig_bytes.len()` bytes at `target`.
+        let patched = unsafe { std::slice::from_raw_parts(target as *const u8, orig_bytes.len()).to_vec() };
+        applied.push(AppliedPatch { target, patched, original: orig_bytes.to_vec() });
+        Ok(())
+    };
+
+    // SAFETY: Targets were verified above and no title code is executing.
     let result = unsafe {
-        detour(
-            base + fp.text_lookup.rva,
+        let t_text = base + fp.text_lookup.rva;
+        record_step(
+            &mut applied,
+            t_text,
             fp.text_lookup.entry,
-            fp.text_lookup.rip_relative,
-            text_lookup_hook as *const () as usize,
-            &ADDR_TEXT_LOOKUP_ORIG,
+            detour(
+                t_text,
+                fp.text_lookup.entry,
+                fp.text_lookup.rip_relative,
+                text_lookup_hook as *const () as usize,
+                &ADDR_TEXT_LOOKUP_ORIG,
+            ),
         )
         .and_then(|()| {
-            detour(
-                base + fp.vis_check.rva,
+            let t_vis = base + fp.vis_check.rva;
+            record_step(
+                &mut applied,
+                t_vis,
                 fp.vis_check.entry,
-                fp.vis_check.rip_relative,
-                vis_check_hook as *const () as usize,
-                &ADDR_VIS_CHECK_ORIG,
+                detour(
+                    t_vis,
+                    fp.vis_check.entry,
+                    fp.vis_check.rip_relative,
+                    vis_check_hook as *const () as usize,
+                    &ADDR_VIS_CHECK_ORIG,
+                ),
             )
         })
         .and_then(|()| {
-            call_site(
-                base + fp.input_call.rva,
+            let t_in = base + fp.input_call.rva;
+            record_step(
+                &mut applied,
+                t_in,
                 &fp.input_call.bytes,
-                fp_toggle_input_check as *const () as usize,
+                call_site(t_in, &fp.input_call.bytes, fp_toggle_input_check as *const () as usize),
             )
         })
         .and_then(|()| {
-            call_site(
-                base + fp.cycle_call.rva,
+            let t_cyc = base + fp.cycle_call.rva;
+            record_step(
+                &mut applied,
+                t_cyc,
                 &fp.cycle_call.bytes,
-                fp_cycle_view_mode as *const () as usize,
+                call_site(t_cyc, &fp.cycle_call.bytes, fp_cycle_view_mode as *const () as usize),
             )
         })
         .and_then(|()| {
-            call_site(
-                base + fp.enforce_call.rva,
+            let t_enf = base + fp.enforce_call.rva;
+            record_step(
+                &mut applied,
+                t_enf,
                 &fp.enforce_call.bytes,
-                fp_enforce_restrictions as *const () as usize,
+                call_site(t_enf, &fp.enforce_call.bytes, fp_enforce_restrictions as *const () as usize),
             )
         })
         .and_then(|()| {
-            replace(
-                base + fp.is_hood_cam.rva,
+            let t_hood = base + fp.is_hood_cam.rva;
+            record_step(
+                &mut applied,
+                t_hood,
                 fp.is_hood_cam.entry,
-                fp_is_hood_cam as *const () as usize,
+                replace(t_hood, fp.is_hood_cam.entry, fp_is_hood_cam as *const () as usize),
             )
         })
         .and_then(|()| {
-            detour(
-                base + fp.attach_pos.rva,
+            let t_att = base + fp.attach_pos.rva;
+            record_step(
+                &mut applied,
+                t_att,
                 fp.attach_pos.entry,
-                fp.attach_pos.rip_relative,
-                fp_veh_attach_pos as *const () as usize,
-                &ADDR_FP_ATTACH_ORIG,
+                detour(
+                    t_att,
+                    fp.attach_pos.entry,
+                    fp.attach_pos.rip_relative,
+                    fp_veh_attach_pos as *const () as usize,
+                    &ADDR_FP_ATTACH_ORIG,
+                ),
             )
         })
     };
 
     match result {
+        Ok(()) => {
+            publish_addrs(fp, base);
+            Ok(())
+        }
+        Err(err) => {
+            for entry in applied.iter().rev() {
+                // SAFETY: Reverts our just-written patch back to its exact original bytes.
+                if let Err(rb_err) = unsafe { patch(entry.target, &entry.patched, &entry.original) } {
+                    tracing::error!(
+                        target = format_args!("{:#x}", entry.target),
+                        error = %rb_err,
+                        "hook: failed to roll back partial first-person patch"
+                    );
+                }
+            }
+            reset_runtime_state();
+            Err(err)
+        }
+    }
+}
+
+pub fn install(blake3_hex: &str, base: usize) {
+    let Some(fp) = clancy_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
+        tracing::warn!("hook: none for this build (first-person): the first-person option does nothing");
+        return;
+    };
+
+    // SAFETY: The table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; `install_with` validates all sites and rolls back on any error.
+    match unsafe { install_with(fp, base) } {
         Ok(()) => tracing::debug!(
             "hook: native first-person view cycle, driver head-bone vehicle camera, and camera menu settings active"
         ),
@@ -694,6 +834,194 @@ mod veh_attach_tests {
                 assert_eq!(off, expected_offset);
             }
             drop(transient_meta);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod install_tests {
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+
+    use clancy_game::hooks::{FirstPerson, FirstPersonCall, Function};
+    use clancy_loader::DetourError;
+
+    use super::{
+        ADDR_COND_ATTR_ID, ADDR_CYCLE_VIEW_MODE, ADDR_ENFORCE_FP, ADDR_FOLLOW_VEHICLE_PTR, ADDR_FP_ATTACH_ORIG,
+        ADDR_FP_HEAD_POS, ADDR_FP_PITCH_OFFSET, ADDR_GAMEPLAY_DIRECTOR_PTR, ADDR_HAS_INPUT_ACTION,
+        ADDR_SET_VIEW_MODE, ADDR_TEXT_LOOKUP_ORIG, ADDR_VIS_CHECK_ORIG, install_with, reset_runtime_state,
+    };
+
+    const PAGE_SIZE: usize = 0x1000;
+    const ALLOC_GRANULARITY: usize = 0x10000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const FILE_MAP_WRITE: u32 = 0x0002;
+    const FILE_MAP_READ: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+        fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+        fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+        fn CreateFileMappingW(
+            file: isize,
+            attrs: *const c_void,
+            protect: u32,
+            max_size_high: u32,
+            max_size_low: u32,
+            name: *const u16,
+        ) -> isize;
+        fn MapViewOfFile(
+            mapping: isize,
+            desired_access: u32,
+            offset_high: u32,
+            offset_low: u32,
+            num_bytes: usize,
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(base_addr: *const c_void) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    fn assert_all_addrs_zero() {
+        assert_eq!(ADDR_COND_ATTR_ID.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_TEXT_LOOKUP_ORIG.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_VIS_CHECK_ORIG.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_HAS_INPUT_ACTION.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_CYCLE_VIEW_MODE.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_ENFORCE_FP.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_SET_VIEW_MODE.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_GAMEPLAY_DIRECTOR_PTR.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_FOLLOW_VEHICLE_PTR.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_FP_ATTACH_ORIG.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_FP_HEAD_POS.load(Ordering::Acquire), 0);
+        assert_eq!(ADDR_FP_PITCH_OFFSET.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn install_rolls_back_earlier_patches_and_clears_addrs_on_late_failure() {
+        const TEXT_ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+        const VIS_ENTRY: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
+        const INPUT_BYTES: [u8; 5] = [0xE8, 0x10, 0x00, 0x00, 0x00];
+        const CYCLE_BYTES: [u8; 5] = [0xE8, 0x20, 0x00, 0x00, 0x00];
+        const ENFORCE_BYTES: [u8; 5] = [0xE8, 0x30, 0x00, 0x00, 0x00];
+        const HOOD_ENTRY: &[u8] = &[0x80, 0xB9, 0xDC, 0x00, 0x00, 0x00, 0x01];
+        const ATTACH_ENTRY: &[u8] = &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0xC5, 0xF8, 0x57, 0xC0];
+
+        // SAFETY: Maps a read-only section view for hook 7 (`attach_pos`) so `VirtualProtect`
+        // fails deterministically after hooks 1..=6 succeed on an RX page below it.
+        unsafe {
+            reset_runtime_state();
+
+            let mapping = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                PAGE_SIZE as u32,
+                std::ptr::null(),
+            );
+            assert_ne!(mapping, 0);
+
+            let rw = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, PAGE_SIZE);
+            assert!(!rw.is_null());
+            std::ptr::copy_nonoverlapping(ATTACH_ENTRY.as_ptr(), rw.cast::<u8>(), ATTACH_ENTRY.len());
+            assert_ne!(UnmapViewOfFile(rw), 0);
+
+            let ro = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, PAGE_SIZE);
+            assert!(!ro.is_null());
+            let ro_addr = ro as usize;
+
+            // Allocate the RX page for hooks 1..=6 at a lower virtual address so `ro_addr - base`
+            // is a valid positive RVA without wrapping.
+            let mut region = std::ptr::null_mut();
+            let mut candidate = (ro_addr & !(ALLOC_GRANULARITY - 1)).saturating_sub(ALLOC_GRANULARITY);
+            while candidate >= ALLOC_GRANULARITY {
+                let ptr = VirtualAlloc(
+                    candidate as *mut c_void,
+                    PAGE_SIZE,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                );
+                if !ptr.is_null() {
+                    region = ptr;
+                    break;
+                }
+                candidate = candidate.saturating_sub(ALLOC_GRANULARITY);
+            }
+            assert!(!region.is_null());
+            let base = region as usize;
+            assert!(ro_addr > base);
+
+            let rva_text = 0x000usize;
+            let rva_vis = 0x040usize;
+            let rva_input = 0x080usize;
+            let rva_cycle = 0x0C0usize;
+            let rva_enforce = 0x100usize;
+            let rva_hood = 0x140usize;
+            let rva_attach = ro_addr - base;
+
+            std::ptr::copy_nonoverlapping(TEXT_ENTRY.as_ptr(), (base + rva_text) as *mut u8, TEXT_ENTRY.len());
+            std::ptr::copy_nonoverlapping(VIS_ENTRY.as_ptr(), (base + rva_vis) as *mut u8, VIS_ENTRY.len());
+            std::ptr::copy_nonoverlapping(INPUT_BYTES.as_ptr(), (base + rva_input) as *mut u8, INPUT_BYTES.len());
+            std::ptr::copy_nonoverlapping(CYCLE_BYTES.as_ptr(), (base + rva_cycle) as *mut u8, CYCLE_BYTES.len());
+            std::ptr::copy_nonoverlapping(
+                ENFORCE_BYTES.as_ptr(),
+                (base + rva_enforce) as *mut u8,
+                ENFORCE_BYTES.len(),
+            );
+            std::ptr::copy_nonoverlapping(HOOD_ENTRY.as_ptr(), (base + rva_hood) as *mut u8, HOOD_ENTRY.len());
+
+            let mut old_prot = 0u32;
+            assert_ne!(VirtualProtect(region, PAGE_SIZE, PAGE_EXECUTE_READ, &mut old_prot), 0);
+
+            let fp = FirstPerson {
+                text_lookup: Function { rva: rva_text, entry: TEXT_ENTRY, rip_relative: &[] },
+                vis_check: Function { rva: rva_vis, entry: VIS_ENTRY, rip_relative: &[] },
+                cond_attr_id_at: 0x200,
+                input_call: FirstPersonCall { rva: rva_input, bytes: INPUT_BYTES },
+                has_input_action: 0x300,
+                cycle_call: FirstPersonCall { rva: rva_cycle, bytes: CYCLE_BYTES },
+                cycle_view_mode: 0x400,
+                enforce_call: FirstPersonCall { rva: rva_enforce, bytes: ENFORCE_BYTES },
+                enforce_restrictions: 0x500,
+                set_view_mode: 0x600,
+                gameplay_director_ptr_at: 0x700,
+                follow_vehicle_ptr_at: 0x800,
+                is_hood_cam: Function { rva: rva_hood, entry: HOOD_ENTRY, rip_relative: &[] },
+                attach_pos: Function { rva: rva_attach, entry: ATTACH_ENTRY, rip_relative: &[] },
+                head_pos: 0x900,
+                pitch_offset: 0xA00,
+            };
+
+            let err = install_with(&fp, base)
+                .expect_err("attach_pos in FILE_MAP_READ view must fail VirtualProtect");
+            assert!(
+                matches!(err, DetourError::Protect(addr) if addr == ro_addr),
+                "unexpected error: {err:?}"
+            );
+
+            // All 6 preceding patches must have been rolled back to their exact original bytes.
+            assert_eq!(std::slice::from_raw_parts((base + rva_text) as *const u8, TEXT_ENTRY.len()), TEXT_ENTRY);
+            assert_eq!(std::slice::from_raw_parts((base + rva_vis) as *const u8, VIS_ENTRY.len()), VIS_ENTRY);
+            assert_eq!(std::slice::from_raw_parts((base + rva_input) as *const u8, INPUT_BYTES.len()), INPUT_BYTES);
+            assert_eq!(std::slice::from_raw_parts((base + rva_cycle) as *const u8, CYCLE_BYTES.len()), CYCLE_BYTES);
+            assert_eq!(
+                std::slice::from_raw_parts((base + rva_enforce) as *const u8, ENFORCE_BYTES.len()),
+                ENFORCE_BYTES
+            );
+            assert_eq!(std::slice::from_raw_parts((base + rva_hood) as *const u8, HOOD_ENTRY.len()), HOOD_ENTRY);
+            assert_eq!(std::slice::from_raw_parts(ro.cast::<u8>(), ATTACH_ENTRY.len()), ATTACH_ENTRY);
+
+            assert_all_addrs_zero();
+            reset_runtime_state();
+            assert_ne!(VirtualFree(region, 0, MEM_RELEASE), 0);
+            assert_ne!(UnmapViewOfFile(ro), 0);
+            assert_ne!(CloseHandle(mapping), 0);
         }
     }
 }

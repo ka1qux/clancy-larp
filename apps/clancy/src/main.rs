@@ -23,6 +23,7 @@ mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
+mod shader_manifest;
 mod subrender;
 mod translate;
 mod ultrawide;
@@ -282,6 +283,35 @@ enum Command {
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
+    /// The release check of the shader cache's key (docs/shader-cache.md): translate every
+    /// shader container found (default: the game directory, `CLANCY_GAME_DIR`) for each host
+    /// profile, compare each program's output with the last run's and write the manifest the
+    /// cache keys on and the profiles' digests.
+    ShaderManifest {
+        paths: Vec<PathBuf>,
+        /// The folder of the manifest and the digests: the repository's
+        /// `crates/clancy-shader/translation`.
+        #[arg(long, default_value = "crates/clancy-shader/translation")]
+        dir: PathBuf,
+        /// Only this profile (repeatable; default: every one). A profile left out is not in
+        /// the manifest: its hosts key on the translator's sources.
+        #[arg(long = "profile", value_name = "NAME")]
+        profiles: Vec<String>,
+        /// Translate each profile twice and stop if any program comes out otherwise.
+        #[arg(long)]
+        check: bool,
+        /// Only the first N containers by hash (to try the tool: the manifest then covers
+        /// only those).
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+    },
+    /// Print the translator's version the shader cache keys on (`key manifest
+    /// <baseline>.<epoch>` with the programs changed at each epoch, or `key sources
+    /// <digest>`). For the launcher.
+    ShaderKey,
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -463,6 +493,18 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
+        Command::ShaderManifest {
+            paths,
+            dir,
+            profiles,
+            check,
+            limit,
+            jobs,
+        } => shader_manifest::run(paths, dir, profiles, check, limit, jobs.map(std::num::NonZeroUsize::get)),
+        Command::ShaderKey => {
+            shader_manifest::print_key();
+            Ok(())
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -514,10 +556,12 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Unzip { archive, dir, members } => fetch::unzip(&archive, &dir, &members),
         Command::Adapter => match clancy_hle::host_adapter() {
-            Some((name, bytes, vendor, maps, bar)) => {
+            Some((name, bytes, vendor, maps, bar, lacks)) => {
                 // rebar: the layer maps the card's memory (Resizable BAR in use); bar: the card's
-                // own BAR is large (on in the BIOS), known or not.
+                // own BAR is large (on in the BIOS), known or not; none: the card has no
+                // Resizable BAR at all (no BIOS setting gives it one).
                 let bar = match bar {
+                    _ if lacks => "none",
                     Some(true) => "on",
                     Some(false) => "off",
                     None => "unknown",
@@ -669,12 +713,62 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
+    // The pipeline folder as `clancy run` picks it (`run::pipelines_dir`),
+    // shown without making it. Its settings file is the title's, named by
+    // the game folder's manifest.
+    let settings = cfg.game_dir.as_deref().and_then(|game| {
+        let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
+        let title = clancy_hle::runtime::Title::from_manifest(&manifest);
+        Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
+    });
+    let setting = settings.as_deref().and_then(|s| clancy_hle::settings::layer_value(s, "pipeline_cache_dir"));
+    let env = std::env::var_os("CLANCY_PIPELINE_CACHE_DIR");
+    let (pipelines, from) = pipelines_shown(&cfg.cache_dir, env.as_deref(), setting.as_deref(), settings.as_deref());
+    println!("pipelines   : {}  ({from})", pipelines.display());
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir, &pipelines]) {
         if let Err(e) = clancy_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
     }
     Ok(())
+}
+
+/// The pipeline folder `clancy run` uses and what chose it
+/// (`clancy_core::config::pipelines_override`: the environment's, then the
+/// title's settings file `settings`, else the cache's `pipelines`). A
+/// folder `clancy run` cannot make or finds inside the source tree is said
+/// there, and the cache's is used.
+fn pipelines_shown(
+    cache_dir: &std::path::Path,
+    env: Option<&std::ffi::OsStr>,
+    setting: Option<&str>,
+    settings: Option<&std::path::Path>,
+) -> (std::path::PathBuf, String) {
+    use clancy_core::config::{PipelinesFrom, pipelines_override};
+    match pipelines_override(env, setting) {
+        Some((dir, PipelinesFrom::Env)) => (dir, "from CLANCY_PIPELINE_CACHE_DIR".to_owned()),
+        Some((dir, PipelinesFrom::Settings)) => (
+            dir,
+            format!("from pipeline_cache_dir in {}", settings.map_or("settings.ini".into(), |s| s.display().to_string())),
+        ),
+        None => (cache_dir.join("pipelines"), "the cache's pipelines folder, the default".to_owned()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn config_shows_the_pipeline_folder_run_uses() {
+    use std::ffi::OsStr;
+    use std::path::Path;
+    let cache = Path::new(r"D:\cache");
+    let ini = Path::new(r"D:\data\7952987A\settings.ini");
+    let (dir, from) = pipelines_shown(cache, Some(OsStr::new(r"E:\pc")), Some(r"F:\pc"), Some(ini));
+    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"E:\pc"), "from CLANCY_PIPELINE_CACHE_DIR"));
+    let (dir, from) = pipelines_shown(cache, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
+    assert_eq!(dir, Path::new(r"F:\pc"));
+    assert_eq!(from, r"from pipeline_cache_dir in D:\data\7952987A\settings.ini");
+    let (dir, from) = pipelines_shown(cache, None, None, Some(ini));
+    assert_eq!((dir, from.as_str()), (cache.join("pipelines"), "the cache's pipelines folder, the default"));
 }
 
 #[cfg(test)]
