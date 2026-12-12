@@ -170,6 +170,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("CLANCY_PANEL_COLOR"),
     },
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("CLANCY_PANEL_SMALL_DETAIL") },
+    Start { key: "panel_vram_detail", store: Store::Menu, values: ON_OFF, first: Some("CLANCY_PANEL_VRAM_DETAIL") },
     Start {
         key: "display_mode",
         store: Store::Menu,

@@ -1071,6 +1071,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("panel_small_detail", "CLANCY_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+        ("panel_vram_detail", "CLANCY_PANEL_VRAM_DETAIL", |v| (v == "0").then_some("0")),
         ("panel_scale", "CLANCY_PANEL_SCALE", |v| match v {
             "50" => Some("50"),
             "60" => Some("60"),

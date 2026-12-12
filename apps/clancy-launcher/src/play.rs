@@ -316,6 +316,12 @@ const RATE_STEPS: [u32; 5] = [30, 40, 60, 120, 240];
 /// The frame-rate caps the launcher offers: any whole number between.
 pub const RATE_RANGE: std::ops::RangeInclusive<u32> = 15..=240;
 
+/// How many frames reach the screen for each of the game's under a frame generation choice
+/// (`xess 2x`, `mvfg 4x`, `dlss 3x`...): 1 with it off or unknown.
+pub fn fg_times(choice: &str) -> u32 {
+    choice.trim().rsplit(' ').next().and_then(|t| t.strip_suffix('x')).and_then(|n| n.parse().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(1)
+}
+
 /// The frame-rate cap a settings value asks for, within [`RATE_RANGE`]; 60 for anything else.
 pub fn frame_rate(value: &str) -> u32 {
     value.trim().parse::<u32>().ok().filter(|r| RATE_RANGE.contains(r)).unwrap_or(60)
@@ -563,6 +569,19 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::fg_times;
+
+    #[test]
+    fn frame_generation_multiplies_what_reaches_the_screen() {
+        assert_eq!(fg_times("off"), 1);
+        assert_eq!(fg_times("xess 2x"), 2);
+        assert_eq!(fg_times("mvfg 4x"), 4);
+        assert_eq!(fg_times("dlss 3x"), 3);
+        assert_eq!(fg_times("fsr 2x "), 2);
+        assert_eq!(fg_times("x"), 1);
+        assert_eq!(fg_times("mvfg 99x"), 1);
+    }
+
     use super::*;
 
     #[test]
