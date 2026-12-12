@@ -132,7 +132,6 @@ pub fn aux_sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "CLANCY_AMD_WIDEN",
     "CLANCY_BVH_FENCES",
-    "CLANCY_CLAMP_HDR",
     "CLANCY_COHERENT_VIEWS",
     "CLANCY_DEFER_DISCARDS",
     "CLANCY_HEAP_FIRST_LANE",
@@ -141,12 +140,15 @@ pub const SWITCHES: &[&str] = &[
     "CLANCY_JOIN_EDGES",
     "CLANCY_LOOP_EXIT",
     "CLANCY_LOOP_REPORT",
-    "CLANCY_MEMORY_40BIT",
     "CLANCY_MESH_COUNTS",
     "CLANCY_MESH_EDGE_FLAGS",
     "CLANCY_QUAD_LIVE",
-    "CLANCY_RT_TMIN",
     "CLANCY_SHADER_LOOP_LIMIT",
     "CLANCY_SHADER_OPT",
     "CLANCY_WAVE32_PROGRAMS",
 ];
+
+/// Switches of the translation added since the 1.7.6 manifest: part of what a kept translation
+/// was made with only when set, so that, unset (their default), the host's settings and with them
+/// every player's kept translations stay as they were.
+pub const LATER_SWITCHES: &[&str] = &["CLANCY_CLAMP_HDR", "CLANCY_MEMORY_40BIT", "CLANCY_RT_TMIN"];

@@ -544,6 +544,16 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             }
         }
     }
+    // The later switches only when set, as the shader cache keys on them.
+    for name in clancy_shader::LATER_SWITCHES {
+        if let Some(value) = std::env::var_os(name) {
+            let value = value.as_encoded_bytes();
+            hash.update(&(name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update(&(value.len() as u64).to_le_bytes());
+            hash.update(value);
+        }
+    }
     if clancy_shader::emit::rt_omm() {
         hash.update(b"CLANCY_RT_OMM=1\0");
     }
@@ -767,7 +777,11 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = clancy_shader::SWITCHES.iter().copied().chain(["CLANCY_SHADER_REPLACE", "CLANCY_PIPELINE_BLOBS"]);
+        let inputs = clancy_shader::SWITCHES
+            .iter()
+            .chain(clancy_shader::LATER_SWITCHES)
+            .copied()
+            .chain(["CLANCY_SHADER_REPLACE", "CLANCY_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
