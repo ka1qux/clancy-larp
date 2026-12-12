@@ -50,7 +50,7 @@ card. Where the code came from is in [NOTICE](NOTICE).
 | **Native code** | The title's executable is mapped and run in-process; there is no CPU emulation. |
 | **Graphics** | Xbox D3D12.X command streams and GFX10 shaders become host D3D12 and DXIL, with a persistent shader and pipeline cache. Hardware ray tracing included. |
 | **Any modern GPU** | Uses the capabilities the card reports at run time (wave size, tiers, heaps), not a vendor list. |
-| **Upscaling** | FSR 3.1 / FSR 4 (as anti-aliasing at native resolution, or upscaling), DLSS where available, and frame generation. |
+| **Upscaling** | FSR 3.1 / FSR 4 (as anti-aliasing at native resolution, or upscaling), DLSS where available, and frame generation. On AMD Radeon cards the launcher's Mods page can add [AMDNR](https://github.com/3zwr1/AMD-NR---OptiScaler) (OptiScaler for AMD: neural rendering, FSR 4, XeFG); see [docs/frame-generation.md](docs/frame-generation.md#5-amd-radeon-amdnr-optiscaler-for-amd). |
 | **Picture at your screen's size** | The picture is made at the monitor's resolution instead of the console's 4K, so 1440p and 1080p screens get a sharp image. |
 | **Input** | Mouse and keyboard with a 1:1 mouse camera, Xbox pads, DualSense / DualShock 4 with adaptive triggers and lightbar. |
 | **Display** | HDR10 (Rec.2100 PQ) or SDR, borderless or windowed, a 30/40/60 fps cap, the Series X or Series S console profile. |

@@ -480,6 +480,10 @@ mod sampler {
         };
         let stacked = parts.iter().map(|&(_, bytes, c)| (share(bytes), c)).chain([(share(unnamed), UNNAMED)]).collect();
         rows.push(meter(stacked, Some(share(budget)), 4));
+        // The rows by pool, unless the menu hides them (`panel_vram_detail`).
+        if !super::super::panels::shows(super::super::panels::Part::VramDetail) {
+            return;
+        }
         if unnamed > 0 {
             let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
             parts.insert(at, (clancy_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));

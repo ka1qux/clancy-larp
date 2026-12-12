@@ -10,10 +10,13 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 pub enum Part {
     /// The frame time and the 1 % low after the rate (small).
     SmallDetail = 0,
+    /// The rows of the card's memory by the layer's pools under the `VRAM` row (medium): off,
+    /// the `VRAM` row and its stacked bar stay, and the panel is that much shorter.
+    VramDetail = 1,
 }
 
 /// Each part's start variable and key in the menu's file.
-pub const PARTS: [(Part, &str); 1] = [(Part::SmallDetail, "panel_small_detail")];
+pub const PARTS: [(Part, &str); 2] = [(Part::SmallDetail, "panel_small_detail"), (Part::VramDetail, "panel_vram_detail")];
 
 const UNREAD: u32 = u32::MAX;
 /// The hidden parts, a bit each ([`UNREAD`] until the start was read).
