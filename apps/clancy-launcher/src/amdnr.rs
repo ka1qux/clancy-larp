@@ -409,13 +409,28 @@ fn sha_of(path: &Path) -> Option<String> {
 /// an install (two OptiScalers in one process do not work).
 pub const PROXIES: [&str; 3] = ["dxgi.dll", "OptiScaler.ini", "OptiScaler.dll"];
 
-/// Whether AMDNR is in `bin`, whoever installed it (this launcher, or AMDNR's own launcher on
-/// `clancy.exe`): a `dxgi.dll` beside an `OptiScaler.ini` with AMDNR's neural rendering section
-/// (`[DlssNr]`, which upstream OptiScaler's file has not).
+/// Whether AMDNR is in `bin`, whoever put it there (this launcher, AMDNR's own launcher, by
+/// hand): a `dxgi.dll` that is AMDNR's. Any one sign will do, since AMDNR's files and its
+/// `OptiScaler.ini` change between alpha builds: AMDNR's name in the DLL's version resource
+/// (UTF-16, as Windows keeps it; `ProductName` `AMDNR`), one of its runtimes beside it
+/// (Mochi's `MochizukiNrRuntime.dll`, Daniel's `neuralhub_host.dll`), or an `OptiScaler.ini`
+/// with AMDNR's neural rendering section `[DlssNr]`, which upstream OptiScaler's has not.
 pub fn neural_in(bin: &Path) -> bool {
-    bin.join("dxgi.dll").is_file()
-        && std::fs::read(bin.join("OptiScaler.ini")).is_ok_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l.trim().eq_ignore_ascii_case("[dlssnr]")))
+    let dxgi = bin.join("dxgi.dll");
+    if !dxgi.is_file() {
+        return false;
+    }
+    let ini = || std::fs::read(bin.join("OptiScaler.ini")).is_ok_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l.trim().eq_ignore_ascii_case("[dlssnr]")));
+    let runtime = || RUNTIMES.iter().any(|name| bin.join(name).is_file());
+    let named = || std::fs::read(&dxgi).is_ok_and(|b| {
+        let wide: Vec<u8> = "AMDNR".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        b.windows(wide.len()).any(|w| w == wide.as_slice())
+    });
+    ini() || runtime() || named()
 }
+
+/// AMDNR's neural rendering runtimes' own DLLs, as they sit beside `dxgi.dll`.
+const RUNTIMES: [&str; 2] = ["MochizukiNrRuntime.dll", "neuralhub_host.dll"];
 
 /// What is in `bin` now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -426,13 +441,17 @@ pub struct State {
     pub changed: Vec<String>,
     /// An OptiScaler there that the launcher's AMDNR did not install.
     pub foreign: Vec<String>,
+    /// AMDNR is there, put by another program (AMDNR's own launcher): [`neural_in`] without
+    /// the launcher's manifest.
+    pub other: bool,
 }
 
 pub fn state(bin: &Path) -> State {
     let manifest = Manifest::load(bin);
     let changed = manifest.files.iter().filter(|e| sha_of(&bin.join(&e.name)).as_deref() != Some(e.sha.as_str())).map(|e| e.name.clone()).collect();
     let foreign = PROXIES.iter().filter(|n| bin.join(n).exists() && !manifest.has(n)).map(|n| (*n).to_owned()).collect();
-    State { manifest, changed, foreign }
+    let other = manifest.version.is_none() && neural_in(bin);
+    State { manifest, changed, foreign, other }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -811,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn amdnr_is_known_by_its_neural_section_whoever_installed_it() {
+    fn amdnr_is_known_whoever_installed_it() {
         let bin = scratch("neural");
         assert!(!neural_in(&bin));
         std::fs::write(bin.join("dxgi.dll"), b"x").unwrap();
@@ -821,6 +840,14 @@ mod tests {
         assert!(neural_in(&bin));
         std::fs::remove_file(bin.join("dxgi.dll")).unwrap();
         assert!(!neural_in(&bin), "an ini left alone");
+        std::fs::write(bin.join("OptiScaler.ini"), "[Upscalers]\r\n").unwrap();
+        let wide: Vec<u8> = "ProductName\0AMDNR\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(bin.join("dxgi.dll"), [b"MZ".as_slice(), &wide].concat()).unwrap();
+        assert!(neural_in(&bin), "AMDNR's name in the DLL");
+        std::fs::write(bin.join("dxgi.dll"), b"MZ AMDNR").unwrap();
+        assert!(!neural_in(&bin), "only UTF-16, as the version resource keeps it");
+        std::fs::write(bin.join("MochizukiNrRuntime.dll"), b"x").unwrap();
+        assert!(neural_in(&bin), "Mochi's runtime beside it");
         let _ = std::fs::remove_dir_all(&bin);
     }
 

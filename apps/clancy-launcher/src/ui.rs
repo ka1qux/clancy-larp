@@ -2141,7 +2141,7 @@ impl App {
             Some(v) if st.changed.is_empty() => fmt(self.t("nr_state_on"), &[v]),
             Some(v) => fmt(self.t("nr_state_changed"), &[v, &st.changed.join(", ")]),
             // AMDNR put there by its own launcher: it runs, and is that launcher's to change.
-            None if amdnr::neural_in(&layer.bin) => self.t("nr_state_other").to_owned(),
+            None if st.other => self.t("nr_state_other").to_owned(),
             None if !st.foreign.is_empty() => fmt(self.t("os_state_foreign"), &[&st.foreign.join(", ")]),
             None => self.t("os_state_none").to_owned(),
         };
@@ -2166,7 +2166,7 @@ impl App {
         }
         let bin = layer.bin.display().to_string();
         if on && !st.foreign.is_empty() {
-            let key = if amdnr::neural_in(&layer.bin) { "m_nr_other" } else { "m_os_foreign" };
+            let key = if st.other { "m_nr_other" } else { "m_os_foreign" };
             self.say(fmt(self.t(key), &[&st.foreign.join(", "), &bin]), Kind::Warning);
         } else if on {
             self.ask(fmt(self.t("m_nr_get"), &[amdnr::PAGE, &bin]), Kind::Question, Then::Amdnr);
