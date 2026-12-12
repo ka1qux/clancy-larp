@@ -328,6 +328,45 @@ pub const RECO_VERSION: &str = "3";
 /// same on every card. On cards of 12 GB and more the budget is not what holds textures
 /// back: the title upgrades at most 5 a frame, and more fill a new scene sooner.
 pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
+    recommendation_for(hw, false)
+}
+
+/// The upscaler modes from the sharpest to the lightest, as the settings name them after
+/// `fsr ` or `dlss `.
+const MODES: [&str; 6] = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"];
+
+/// [`recommendation`], with AMDNR's neural rendering in the game folder (`neural`) taken into
+/// account. Neural rendering runs on the card after the game's frame and keeps its own targets
+/// and network in the card's memory, which the layer's streaming budget does not count: on an
+/// RX 9070 XT (16 GB, 2560x1440, FSR at 76 %) the game ran at 24-28 fps with neural rendering
+/// on, the card's memory over its budget (12.5 of 12.9 GB) and AMDNR warning that a gigabyte
+/// was in the PC's memory, with 1 % lows of 11-13 fps (the user, 1.7.8). So with it: the
+/// upscaler one mode lighter (neural rendering's cost grows with the pixels it works on, which
+/// "before upscaling", AMDNR's recommended placement, are the render size), and on cards of 9
+/// GB and more the streaming budget pinned to the Series S's own (3977 MB, about 2 GB under the
+/// Series X's) to leave the card room for it. Frame generation is left as it is.
+pub fn recommendation_for(hw: &Hardware, neural: bool) -> Vec<(&'static str, String)> {
+    let mut out = recommendation_plain(hw);
+    if !neural {
+        return out;
+    }
+    for (key, value) in &mut out {
+        match *key {
+            "upscaler" => {
+                if let Some((maker, mode)) = value.split_once(' ')
+                    && let Some(i) = MODES.iter().position(|m| *m == mode)
+                {
+                    *value = format!("{maker} {}", MODES[(i + 1).min(MODES.len() - 1)]);
+                }
+            }
+            "stream_budget" if hw.vram_gb >= 9.0 => *value = "3977".to_owned(),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn recommendation_plain(hw: &Hardware) -> Vec<(&'static str, String)> {
     let screen = format!("{}x{}", hw.screen_w, hw.screen_h);
     let sizes: Vec<(&str, u32, u32)> = RES_SIZES
         .iter()
@@ -592,6 +631,14 @@ mod tests {
         let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50));
         assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr quality", "40", "2 levels down", "series-s", "default", "default", "off"]);
         // 2560x1600 (16:10): in no list, the monitor's own size (1.7.2), a 1600-line output.
+        // AMDNR's neural rendering: one mode lighter, the budget pinned on large cards.
+        let n = recommendation_for(&hw("AMD Radeon RX 9070 XT", 16.0, 2560, 1440, 165), true);
+        let get = |r: &[(&str, String)], k: &str| r.iter().find(|p| p.0 == k).map(|p| p.1.clone()).unwrap();
+        assert_eq!((get(&n, "upscaler"), get(&n, "stream_budget")), ("fsr balanced".to_owned(), "3977".to_owned()));
+        let n = recommendation_for(&hw("AMD Radeon RX 7600", 8.0, 1920, 1080, 60), true);
+        assert_eq!((get(&n, "upscaler"), get(&n, "stream_budget")), ("fsr quality".to_owned(), "default".to_owned()));
+        let n = recommendation_for(&hw("AMD", 4.0, 3840, 2160, 60), true);
+        assert_eq!(get(&n, "upscaler"), "fsr ultra performance");
         let r = recommendation(&hw("AMD", 12.0, 2560, 1600, 60));
         assert_eq!(r[0].1, "monitor");
         assert_eq!(r[1].1, "fsr balanced");

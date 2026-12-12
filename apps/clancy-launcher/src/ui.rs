@@ -630,7 +630,9 @@ impl App {
         let Some(hw) = self.hw.clone() else { return };
         let mut lines = Vec::new();
         let mut changes = Vec::new();
-        for (key, want) in system::recommendation(&hw) {
+        // AMDNR's neural rendering in the folder, whoever installed it: its cost counted.
+        let neural = self.root.layer.as_ref().is_some_and(|l| amdnr::neural_in(&l.bin));
+        for (key, want) in system::recommendation_for(&hw, neural) {
             let now = self.s.get(key).to_owned();
             if now != want {
                 let name = match key {
@@ -649,6 +651,9 @@ impl App {
         }
         if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
             lines.push(self.t("reco_ram").to_owned());
+        }
+        if neural && !changes.is_empty() {
+            lines.push(self.t("reco_neural").to_owned());
         }
         let pc = format!("{}, {:.0} GB", hw.gpu, hw.vram_gb);
         if changes.is_empty() {
@@ -1088,7 +1093,12 @@ impl App {
                 (Some(Work::Amdnr), result) => {
                     self.mods_view = None;
                     match result {
-                        Ok(lines) => self.say(fmt(self.t("m_nr_done"), &[lines.first().map_or("", String::as_str)]), Kind::Info),
+                        Ok(lines) => {
+                            self.say(fmt(self.t("m_nr_done"), &[lines.first().map_or("", String::as_str)]), Kind::Info);
+                            // Neural rendering takes the card's time and memory: the suggestion for
+                            // this PC with it, asked (nothing changes unless accepted).
+                            self.recommend(false, false);
+                        }
                         Err(e) => self.say(fmt(self.t("m_os_failed"), &[&e]), Kind::Warning),
                     }
                 }
@@ -1726,6 +1736,7 @@ impl App {
         });
         let rate = rate.clamp(*play::RATE_RANGE.start(), *play::RATE_RANGE.end());
         self.s.set("frame_rate", rate.to_string());
+        self.steady_card(ui, rate);
         self.toggle_card(ui, "vsync", "vsync", "vsync_note", true);
         self.toggle_card(ui, "even_pacing", "pacing", "pacing_note", true);
         self.toggle_card(ui, "hdr", "hdr", "hdr_note", true);
@@ -1746,6 +1757,40 @@ impl App {
         let v = f64::from(tenths) / 10.0;
         self.s.set("exposure", if tenths == 0 { "0".to_owned() } else { format!("{v:.1}") });
         banner(ui, self.t("live_note"), false);
+    }
+
+    /// A steady frame rate: the cap holds the game's own frames (the title's frame interval) and
+    /// frame generation multiplies what reaches the screen, so a cap the game always makes, with
+    /// even pacing, gives the same rate every second: 20 with frame generation off, 40 with it at
+    /// 2x. Each button sets the cap, frame generation at 2x (Intel XeSS where it is here, else FSR,
+    /// else the layer's MVFG) and even pacing on; the note says what the screen gets now.
+    fn steady_card(&mut self, ui: &mut egui::Ui, rate: u32) {
+        let fg = self.s.get("frame_generation").to_owned();
+        let times = play::fg_times(&fg);
+        let shown = if times > 1 { fmt(self.t("steady_now_fg"), &[&rate.to_string(), &(rate * times).to_string()]) } else { fmt(self.t("steady_now"), &[&rate.to_string()]) };
+        let note = format!("{}\n{shown}", self.t("steady_note"));
+        let mut pick = None;
+        card(ui, self.t("steady"), &note, true, |ui| {
+            for (base, label) in [(30, "30 / 60"), (20, "20 / 40")] {
+                let on = rate == base && times == 2 && self.s.get("even_pacing") == "on";
+                if button(ui, label, on, 72.0, 32.0).clicked() {
+                    pick = Some(base);
+                }
+            }
+        });
+        if let Some(base) = pick {
+            let layer = self.root.layer.as_ref();
+            let fg = if play::has_xess(layer) {
+                "xess 2x"
+            } else if play::has_fsr(layer) {
+                "fsr 2x"
+            } else {
+                "mvfg 2x"
+            };
+            self.s.set("frame_rate", base.to_string());
+            self.s.set("frame_generation", fg);
+            self.s.set("even_pacing", "on");
+        }
     }
 
     fn page_quality(&mut self, ui: &mut egui::Ui) {
@@ -2095,6 +2140,8 @@ impl App {
         let state = match &st.manifest.version {
             Some(v) if st.changed.is_empty() => fmt(self.t("nr_state_on"), &[v]),
             Some(v) => fmt(self.t("nr_state_changed"), &[v, &st.changed.join(", ")]),
+            // AMDNR put there by its own launcher: it runs, and is that launcher's to change.
+            None if amdnr::neural_in(&layer.bin) => self.t("nr_state_other").to_owned(),
             None if !st.foreign.is_empty() => fmt(self.t("os_state_foreign"), &[&st.foreign.join(", ")]),
             None => self.t("os_state_none").to_owned(),
         };
@@ -2119,7 +2166,8 @@ impl App {
         }
         let bin = layer.bin.display().to_string();
         if on && !st.foreign.is_empty() {
-            self.say(fmt(self.t("m_os_foreign"), &[&st.foreign.join(", "), &bin]), Kind::Warning);
+            let key = if amdnr::neural_in(&layer.bin) { "m_nr_other" } else { "m_os_foreign" };
+            self.say(fmt(self.t(key), &[&st.foreign.join(", "), &bin]), Kind::Warning);
         } else if on {
             self.ask(fmt(self.t("m_nr_get"), &[amdnr::PAGE, &bin]), Kind::Question, Then::Amdnr);
         } else {

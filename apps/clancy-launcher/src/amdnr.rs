@@ -409,6 +409,14 @@ fn sha_of(path: &Path) -> Option<String> {
 /// an install (two OptiScalers in one process do not work).
 pub const PROXIES: [&str; 3] = ["dxgi.dll", "OptiScaler.ini", "OptiScaler.dll"];
 
+/// Whether AMDNR is in `bin`, whoever installed it (this launcher, or AMDNR's own launcher on
+/// `clancy.exe`): a `dxgi.dll` beside an `OptiScaler.ini` with AMDNR's neural rendering section
+/// (`[DlssNr]`, which upstream OptiScaler's file has not).
+pub fn neural_in(bin: &Path) -> bool {
+    bin.join("dxgi.dll").is_file()
+        && std::fs::read(bin.join("OptiScaler.ini")).is_ok_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l.trim().eq_ignore_ascii_case("[dlssnr]")))
+}
+
 /// What is in `bin` now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
@@ -799,6 +807,20 @@ mod tests {
         assert_eq!(r.removed, ["dxgi.dll", r"Licenses\x.txt"]);
         assert_eq!(r.kept, ["OptiScaler.ini"]);
         assert!(!bin.join(MANIFEST).exists() && !bin.join("Licenses").exists() && bin.join("OptiScaler.ini").is_file());
+        let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn amdnr_is_known_by_its_neural_section_whoever_installed_it() {
+        let bin = scratch("neural");
+        assert!(!neural_in(&bin));
+        std::fs::write(bin.join("dxgi.dll"), b"x").unwrap();
+        std::fs::write(bin.join("OptiScaler.ini"), "[Upscalers]\r\nDx12Upscaler=auto\r\n").unwrap();
+        assert!(!neural_in(&bin), "upstream OptiScaler");
+        std::fs::write(bin.join("OptiScaler.ini"), "[Upscalers]\r\n [DlssNr] \r\nAmdPlacement=0\r\n").unwrap();
+        assert!(neural_in(&bin));
+        std::fs::remove_file(bin.join("dxgi.dll")).unwrap();
+        assert!(!neural_in(&bin), "an ini left alone");
         let _ = std::fs::remove_dir_all(&bin);
     }
 

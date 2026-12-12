@@ -134,12 +134,19 @@ a ajuda de linha de comando e fecha.
   consumo da placa (o que o driver informar) e a memória de vídeo.
 - **Placas AMD Radeon: AMDNR.** Na página **Mods** do launcher, a opção
   *Renderização neural: AMDNR (OptiScaler para AMD)* baixa a versão mais nova
-  do [AMDNR](https://github.com/3zwr1/AMD-NR---OptiScaler) (renderização
-  neural Mochi, FSR 4, geração de múltiplos quadros XeFG), confere o SHA-256 e
-  instala em `bin\`; desligar a opção remove o que foi instalado. Deixe o
-  upscaler em FSR; no jogo, **Insert** abre o menu do AMDNR. São versões alfa,
-  ainda não testadas com o Clancy. Detalhes em
+  do [AMDNR](https://github.com/3zwr1/AMD-NR---OptiScaler) com o runtime de
+  renderização neural **Mochi** (leve, sem nenhum arquivo da NVIDIA), confere
+  o SHA-256 e instala em `bin\`; desligar a opção remove o que foi instalado.
+  Deixe o upscaler em FSR; no jogo, **Insert** abre o menu do AMDNR (escolha
+  **Mochi** na lista de runtimes uma vez e salve) e **Home** liga e desliga.
+  O runtime do Daniel (NeuralHub 0.9) precisa do seu próprio
+  `nvngx_dlssnr.dll` assinado pela NVIDIA e do launcher do próprio AMDNR.
+  Se a memória de vídeo faltar, baixe o orçamento de streaming. São versões
+  alfa. Detalhes em
   [docs/frame-generation.md](docs/frame-generation.md#5-amd-radeon-amdnr-optiscaler-for-amd).
+- **FPS estável.** Na página **Tela**, *FPS estável* com **20 / 40** trava o
+  jogo em 20 quadros e liga a geração de quadros em 2×: 40 na tela. Escolha um
+  valor que o jogo sempre alcança.
 - Os seus saves ficam na pasta do Clancy (`data\`). **Atualizações:** o
   launcher procura uma versão nova ao abrir; em *Ferramentas > Atualizações*
   ele baixa, confere o SHA-256 e instala por cima da pasta (saves,
