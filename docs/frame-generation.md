@@ -133,7 +133,7 @@ After a Mods-page install AMDNR's menu may show **Daniel 0.6.0** selected and *N
 
 **Mods** page → **Neural rendering: AMDNR (OptiScaler for AMD)** → on (offered on AMD Radeon cards; `CLANCY_LAUNCHER_AMD=1` offers it anywhere, for testing). It asks first, then:
 
-- asks GitHub's API for AMDNR's releases and takes the newest one (prereleases too: AMDNR's are tagged `Alpha…`) that has the core package `AMDNR-v<version>.zip`, and, from the same release, the Mochi runtime `AMDNR-Mochi-<version>.zip` where it has one;
+- asks GitHub's API for AMDNR's releases and takes the newest one (prereleases too: AMDNR's are tagged `Alpha…`) that has the core package `AMDNR-v<version>.zip`, and the newest Mochi runtime package (a zip with Mochi in its name, `AMDNR-Mochi-<version>.zip` in AMDNR's README) of AMDNR's last 50 releases, which need not be the same release: Alpha0.3.5.8.31 has none. With no Mochi package anywhere, AMDNR is installed alone and the launcher says so;
 - downloads each and checks it against its size and the SHA-256 the release lists (GitHub's `digest` of the asset, or a `<name>.sha256` asset beside it). A package without a listed SHA-256 is not installed. The release is not pinned in the launcher, because AMDNR keeps no fixed address for older builds;
 - puts the packages' files into `Clancy\bin\` as they are in the package (one folder around everything is dropped), with `OptiScaler.dll` as `dxgi.dll`. Programs and scripts (`.exe`, `.bat`, `.cmd`, `.ps1`, ...: AMDNR's own launcher's) are left out. Clancy's own files and folders (`clancy.exe`, `D3D12\`, `fsr\`, `dlss\`, `streamline\`, `mods\`, ...) are never written: a package naming one is not installed;
 - sets these lines of `OptiScaler.ini`, the rest as shipped:
@@ -146,7 +146,7 @@ After a Mods-page install AMDNR's menu may show **Daniel 0.6.0** selected and *N
 
 - writes `bin\AMDNR-Clancy.txt`: which release, from where, and that Clancy does not ship it.
 
-What it installed is listed with each file's SHA-256 in `bin\amdnr-installed.txt`. Turning the switch off removes those files where they are unchanged (and folders left empty); a file changed since (an `OptiScaler.ini` saved from AMDNR's menu) is left and named. A `dxgi.dll`, `OptiScaler.dll` or `OptiScaler.ini` already in `bin\` that this switch did not put there (the NVIDIA OptiScaler of section 2, one copied by hand, another mod) blocks the install: one OptiScaler at a time.
+What it installed is listed with each file's SHA-256 in `bin\amdnr-installed.txt`. Turning the switch off removes those files where they are unchanged (and folders left empty); a file changed since (an `OptiScaler.ini` saved from AMDNR's menu) is left, named, and stays listed as the launcher's: turning the switch on again keeps that `OptiScaler.ini`, with AMDNR's menu settings in it, and sets clancy's lines again. A `dxgi.dll`, `OptiScaler.dll` or `OptiScaler.ini` already in `bin\` that this switch did not put there (the NVIDIA OptiScaler of section 2, one copied by hand, another mod) blocks the install: one OptiScaler at a time.
 
 clancy itself knows AMDNR's DLL by its version resource as it knows OptiScaler's (`ProductName` `OptiScaler` or `AMDNR`, or `OriginalFilename` `OptiScaler.dll`), and says in `play.log` what its `OptiScaler.ini` does with frame generation.
 

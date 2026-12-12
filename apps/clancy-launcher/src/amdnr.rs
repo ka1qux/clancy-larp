@@ -30,7 +30,7 @@ use crate::update::Progress;
 pub const REPO: &str = "https://github.com/3zwr1/AMD-NR---OptiScaler";
 pub const PAGE: &str = "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/latest";
 /// The newest releases, prereleases with them (AMDNR's builds are tagged `Alpha…`).
-const RELEASES_API: &str = "https://api.github.com/repos/3zwr1/AMD-NR---OptiScaler/releases?per_page=20";
+const RELEASES_API: &str = "https://api.github.com/repos/3zwr1/AMD-NR---OptiScaler/releases?per_page=50";
 const MANIFEST: &str = "amdnr-installed.txt";
 /// What is said of AMDNR beside its files.
 const NOTICE_NAME: &str = "AMDNR-Clancy.txt";
@@ -256,10 +256,11 @@ fn is_core(name: &str) -> bool {
     rest.starts_with(|c: char| c.is_ascii_digit()) && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
 }
 
-/// The Mochi neural rendering runtime's package: `AMDNR-Mochi-<version>.zip`.
+/// The Mochi neural rendering runtime's package: `AMDNR-Mochi-<version>.zip` in AMDNR's README,
+/// so any zip with Mochi in its name (`Mochi-0.1.1.zip`, `MochizukiNrRuntime-….zip`).
 fn is_mochi(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.starts_with("amdnr-mochi-") && n.ends_with(".zip")
+    n.contains("mochi") && n.ends_with(".zip")
 }
 
 fn package_of(asset: &Json, all: &[Json]) -> Option<Package> {
@@ -287,26 +288,24 @@ fn package_of(asset: &Json, all: &[Json]) -> Option<Package> {
     Some(Package { name, url, size, sha, sha_url })
 }
 
-/// The newest release of the list GitHub gave (`text`, newest first) with a core package; drafts
-/// skipped.
+/// The newest release of the list GitHub gave (`text`, newest first) with a core package, and the
+/// newest Mochi package of the list, which need not be in the same release: AMDNR publishes Mochi
+/// on its own cadence, and Alpha0.3.5.8.31 came without one (the user, December 2026: the core
+/// was installed, no Mochi). Drafts skipped.
 fn release_in(text: &str) -> Option<Release> {
     let json = parse_json(text)?;
-    for rel in json.arr() {
-        if rel.get("draft").is_some_and(Json::truth) {
-            continue;
-        }
-        let assets = rel.get("assets").map_or(&[][..], Json::arr);
-        let Some(core) = assets.iter().filter(|a| a.get("name").and_then(Json::str).is_some_and(is_core)).find_map(|a| package_of(a, assets)) else {
-            continue;
-        };
-        let mut packages = vec![core];
-        if let Some(mochi) = assets.iter().filter(|a| a.get("name").and_then(Json::str).is_some_and(is_mochi)).find_map(|a| package_of(a, assets)) {
-            packages.push(mochi);
-        }
-        let tag = rel.get("tag_name").and_then(Json::str).unwrap_or_default().to_owned();
-        return Some(Release { tag, packages });
-    }
-    None
+    let releases: Vec<&Json> = json.arr().iter().filter(|rel| !rel.get("draft").is_some_and(Json::truth)).collect();
+    let first = |pick: fn(&str) -> bool| {
+        releases.iter().find_map(|rel| {
+            let assets = rel.get("assets").map_or(&[][..], Json::arr);
+            let pkg = assets.iter().filter(|a| a.get("name").and_then(Json::str).is_some_and(pick)).find_map(|a| package_of(a, assets))?;
+            Some((rel.get("tag_name").and_then(Json::str).unwrap_or_default().to_owned(), pkg))
+        })
+    };
+    let (tag, core) = first(is_core)?;
+    let mut packages = vec![core];
+    packages.extend(first(is_mochi).map(|(_, mochi)| mochi));
+    Some(Release { tag, packages })
 }
 
 /// The newest AMDNR release with a core package, as GitHub's API lists it.
@@ -641,9 +640,14 @@ fn install_release(release: &Release, temp: &Path, placing: &mut Placing, say: &
     if !clash.is_empty() {
         bail!("{} in {} were not put there by the launcher: nothing was installed", clash.join(", "), placing.bin.display());
     }
-    // `OptiScaler.ini` with the lines clancy needs (the package's own, else one of just those).
-    let ini_text = match files.iter().position(|(n, _)| n.eq_ignore_ascii_case("OptiScaler.ini")) {
-        Some(i) => String::from_utf8_lossy(&std::fs::read(&files.remove(i).1)?).into_owned(),
+    // `OptiScaler.ini` with the lines clancy needs: the one already there that the launcher put
+    // and AMDNR's menu saved since (its settings kept across turning the switch off and on), else
+    // the package's own, else one of just those lines.
+    let shipped = files.iter().position(|(n, _)| n.eq_ignore_ascii_case("OptiScaler.ini")).map(|i| files.remove(i).1);
+    let kept = placing.bin.join("OptiScaler.ini");
+    let ini_text = match shipped {
+        _ if placing.now.has("OptiScaler.ini") && kept.is_file() => String::from_utf8_lossy(&std::fs::read(&kept)?).into_owned(),
+        Some(path) => String::from_utf8_lossy(&std::fs::read(path)?).into_owned(),
         None => String::new(),
     };
     let ini = temp.join("OptiScaler.ini");
@@ -704,7 +708,12 @@ pub fn remove(bin: &Path) -> Result<Removed> {
                 remove_empty_parents(bin, &path);
                 done.removed.push(e.name);
             }
-            _ => done.kept.push(e.name),
+            // Changed since (an `OptiScaler.ini` saved from AMDNR's menu): left, and still the
+            // launcher's, so that turning the switch on again does not take it for another mod's.
+            _ => {
+                done.kept.push(e.name.clone());
+                m.files.push(e);
+            }
         }
     }
     m.version = None;
@@ -745,6 +754,15 @@ mod tests {
         assert_eq!(core.sha_url.as_deref(), Some("https://github.com/x/y/releases/download/t/AMDNR-v0.3.5.8.31.zip.sha256"));
         assert_eq!(mochi.sha.as_deref(), Some("AB".repeat(32).as_str()));
         assert_eq!(release_in("[]"), None);
+        // Mochi from an older release when the newest has none; the newest of them when several do.
+        let split = r#"[
+          {"tag_name":"Alpha0.3.5.8.32","assets":[{"name":"AMDNR-v0.3.5.8.32.zip","size":5,"digest":"sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","browser_download_url":"https://github.com/x/y/releases/download/n/AMDNR-v0.3.5.8.32.zip"}]},
+          {"tag_name":"Mochi-0.1.2","assets":[{"name":"Mochi-0.1.2.zip","size":6,"browser_download_url":"https://github.com/x/y/releases/download/m/Mochi-0.1.2.zip"}]},
+          {"tag_name":"Alpha0.3.5.8.31","assets":[{"name":"AMDNR-Mochi-0.1.1.zip","size":7,"browser_download_url":"https://github.com/x/y/releases/download/o/AMDNR-Mochi-0.1.1.zip"}]}
+        ]"#;
+        let r = release_in(split).unwrap();
+        assert_eq!(r.tag, "Alpha0.3.5.8.32");
+        assert_eq!(r.packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["AMDNR-v0.3.5.8.32.zip", "Mochi-0.1.2.zip"]);
         assert_eq!(release_in("{not json"), None);
     }
 
@@ -756,7 +774,7 @@ mod tests {
         for bad in ["AMDNR-Mochi-0.1.1.zip", "AMDNR-lmxxf-0.4.6.2.zip", "AMDNR-Launcher.zip", "AMDNR-v0.3.zip.sha256", "OptiScaler.zip"] {
             assert!(!is_core(bad), "{bad}");
         }
-        assert!(is_mochi("AMDNR-Mochi-0.1.1.zip") && !is_mochi("AMDNR-v0.3.5.8.31.zip"));
+        assert!(is_mochi("AMDNR-Mochi-0.1.1.zip") && is_mochi("MochizukiNrRuntime-0.1.1.zip") && !is_mochi("AMDNR-v0.3.5.8.31.zip") && !is_mochi("AMDNR-Mochi-0.1.1.zip.sha256"));
     }
 
     #[test]
@@ -825,7 +843,13 @@ mod tests {
         let r = remove(&bin).unwrap();
         assert_eq!(r.removed, ["dxgi.dll", r"Licenses\x.txt"]);
         assert_eq!(r.kept, ["OptiScaler.ini"]);
-        assert!(!bin.join(MANIFEST).exists() && !bin.join("Licenses").exists() && bin.join("OptiScaler.ini").is_file());
+        assert!(!bin.join("Licenses").exists() && bin.join("OptiScaler.ini").is_file());
+        // The saved ini stays the launcher's: turning the switch on again is not refused over it.
+        let st = state(&bin);
+        assert!(st.manifest.version.is_none() && st.foreign.is_empty() && st.manifest.has("OptiScaler.ini"), "{st:?}");
+        std::fs::remove_file(bin.join("OptiScaler.ini")).unwrap();
+        assert!(remove(&bin).unwrap().kept.is_empty());
+        assert!(!bin.join(MANIFEST).exists());
         let _ = std::fs::remove_dir_all(&bin);
     }
 

@@ -1094,7 +1094,12 @@ impl App {
                     self.mods_view = None;
                     match result {
                         Ok(lines) => {
-                            self.say(fmt(self.t("m_nr_done"), &[lines.first().map_or("", String::as_str)]), Kind::Info);
+                            let mut text = fmt(self.t("m_nr_done"), &[lines.first().map_or("", String::as_str)]);
+                            // No Mochi package was found on AMDNR's releases page: said, with where to get it.
+                            if self.root.layer.as_ref().is_some_and(|l| !l.bin.join("MochizukiNrRuntime.dll").is_file()) {
+                                text = format!("{text}\n\n{}", fmt(self.t("m_nr_no_mochi"), &[amdnr::PAGE]));
+                            }
+                            self.say(text, Kind::Info);
                             // Neural rendering takes the card's time and memory: the suggestion for
                             // this PC with it, asked (nothing changes unless accepted).
                             self.recommend(false, false);
