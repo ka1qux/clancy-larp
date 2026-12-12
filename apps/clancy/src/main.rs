@@ -312,6 +312,10 @@ enum Command {
     /// <baseline>.<epoch>` with the programs changed at each epoch, or `key sources
     /// <digest>`). For the launcher.
     ShaderKey,
+    /// Print the options of the menu over the game (F10), by tab and section, with the file
+    /// that keeps each one, its values and its name in the display language (`--lang`). For
+    /// the launcher.
+    SettingsCatalog,
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -503,6 +507,10 @@ fn main() -> Result<()> {
         } => shader_manifest::run(paths, dir, profiles, check, limit, jobs.map(std::num::NonZeroUsize::get)),
         Command::ShaderKey => {
             shader_manifest::print_key();
+            Ok(())
+        }
+        Command::SettingsCatalog => {
+            print!("{}", clancy_hle::settings::catalogue());
             Ok(())
         }
         Command::Run {

@@ -18,6 +18,7 @@
 //! boundary before it makes the renderer's resources again
 //! (`clancy_game::settings::When::Reset`).
 
+mod catalogue;
 mod extra;
 mod file;
 mod look;
@@ -31,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clancy_game::hooks::SettingsManager;
 use clancy_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
+pub use catalogue::text as catalogue;
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open,

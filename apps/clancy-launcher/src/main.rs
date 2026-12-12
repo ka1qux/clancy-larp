@@ -10,6 +10,7 @@
 mod deps;
 mod mods;
 mod optiscaler;
+mod options;
 mod paths;
 mod play;
 mod services;
@@ -36,7 +37,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([940.0, 720.0])
-            .with_min_inner_size([760.0, 500.0])
+            .with_min_inner_size([760.0, 540.0])
             .with_title("Clancy")
             .with_icon(std::sync::Arc::new(ui::window_icon())),
         centered: true,

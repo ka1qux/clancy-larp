@@ -176,7 +176,7 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
 
 /// The title's quality options that have an `ultra` level (settings.ini's [untested] page), as
 /// the launcher's experimental ultra quality sets them.
-const ULTRA_KEYS: &[&str] = &[
+pub const ULTRA_KEYS: &[&str] = &[
     "directional_shadow_quality", "global_illumination_quality", "lighting_quality", "local_shadow_quality",
     "mirror_quality", "particle_quality", "reflection_quality", "subsurface_scatter_quality", "tessellation",
     "volumetrics_quality", "water_quality", "alpha_transmission", "bvh_quality", "decal_quality",
@@ -203,6 +203,153 @@ fn ultra_values(on: bool, current: &str) -> Values {
         .filter(|k| on || at_ultra(k))
         .map(|&k| (k, if on { "ultra" } else { "default" }.to_owned()))
         .collect()
+}
+
+/// The launcher's record, in the title's data folder, of the values it last wrote to
+/// `settings.ini` and `menu_style.ini` at a Play ([`to_write`]).
+const WRITTEN: &str = "launcher_written.ini";
+
+/// Of `values` (for the file `name`, `settings` or `menu`), those to write at a Play: each that
+/// differs from what the launcher wrote at the last one (`before`, [`WRITTEN`]'s text), or that
+/// the file (`now`, its text) has no line for. A value the launcher's pages did not change is
+/// left as the file has it, so that a change made in F10 since stays.
+fn to_write(name: &str, values: &Values, before: &str, now: &str) -> Values {
+    values
+        .iter()
+        .filter(|(k, v)| {
+            crate::options::value_in(before, &format!("{name}.{k}")).as_deref() != Some(v.as_str())
+                || crate::options::value_in(now, k).is_none()
+        })
+        .cloned()
+        .collect()
+}
+
+/// What `controls.ini` takes of the launcher's choices: the mouse's sensitivity and its Y axis,
+/// as F10's values have them (`1`, not `1.0`).
+pub fn controls_choices(s: &Settings) -> Values {
+    let sens = match s.get("mouse_sens") {
+        "1.0" => "1",
+        "2.0" => "2",
+        v => v,
+    };
+    vec![("sensitivity", sens.to_owned()), ("invert_y", if s.on("invert_y") { "1" } else { "0" }.to_owned())]
+}
+
+/// [`WRITTEN`]'s text for the values of a Play.
+fn written_text(file: &Values, menu: &Values, controls: &Values) -> String {
+    let mut out = String::from("; What the Clancy launcher last wrote to settings.ini, menu_style.ini and controls.ini (it writes a\r\n; value again only when its pages change it, so that a change made in F10 stays).\r\n");
+    for (name, values) in [("settings", file), ("menu", menu), ("controls", controls)] {
+        for (k, v) in values {
+            out.push_str(&format!("{name}.{k} = {v}\r\n"));
+        }
+    }
+    out
+}
+
+/// `key`'s value in the file (`now`) where F10 changed it since the launcher wrote it at the last
+/// Play (as [`WRITTEN`]'s text, `before`, has it).
+fn changed_in_f10(name: &str, key: &str, before: &str, now: &str) -> Option<String> {
+    let was = crate::options::value_in(before, &format!("{name}.{key}"))?;
+    let is = crate::options::value_in(now, key)?;
+    (!is.eq_ignore_ascii_case(&was)).then_some(is)
+}
+
+/// The launcher's choices F10 changed since the last Play, as the launcher keeps them: from
+/// [`WRITTEN`]'s text (`before`), `settings.ini`'s and `menu_style.ini`'s (`settings`, `menu`);
+/// `dlss`, whether a DLSS choice can be kept. Nothing before a Play of a launcher that keeps the
+/// record (who changed what is not known then).
+pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dlss: bool) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    match changed_in_f10("controls", "sensitivity", before, controls).as_deref() {
+        Some("1") => out.push(("mouse_sens", "1.0".into())),
+        Some("2") => out.push(("mouse_sens", "2.0".into())),
+        Some(v) => out.push(("mouse_sens", v.to_owned())),
+        None => {}
+    }
+    match changed_in_f10("controls", "invert_y", before, controls).as_deref() {
+        Some("1") => out.push(("invert_y", "on".into())),
+        Some("0") => out.push(("invert_y", "off".into())),
+        _ => {}
+    }
+    let st = |k: &str| changed_in_f10("settings", k, before, settings);
+    let mn = |k: &str| changed_in_f10("menu", k, before, menu);
+    let now = |k: &str| crate::options::value_in(settings, k);
+    for (file_key, key) in [
+        ("vsync", "vsync"),
+        ("first_person", "first_person"),
+        ("texture_detail", "texture_detail"),
+        ("texture_upgrades_a_frame", "texture_upgrades"),
+        ("upscaler_sharpening", "sharpening"),
+    ] {
+        if let Some(v) = st(file_key) {
+            out.push((key, v));
+        }
+    }
+    if let Some(v) = st("language") {
+        out.push(("language", if v == "default" { "auto".into() } else { v }));
+    }
+    // Only the launcher's own caps: its picker would make any other its first.
+    if let Some(v) = st("frame_rate").filter(|v| ["30", "40", "60"].contains(&v.as_str())) {
+        out.push(("frame_rate", v));
+    }
+    const MODES: [&str; 6] = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"];
+    if st("upscaler").is_some() || st("upscaler_mode").is_some() {
+        match (now("upscaler").as_deref(), now("upscaler_mode")) {
+            (Some("off"), _) => out.push(("upscaler", "game taa".into())),
+            (Some(by @ ("fsr" | "dlss")), Some(mode)) if (by == "fsr" || dlss) && MODES.contains(&mode.as_str()) => {
+                out.push(("upscaler", format!("{by} {mode}")));
+            }
+            _ => {}
+        }
+    }
+    if st("frame_generation").is_some() || st("frame_generator").is_some() {
+        match (now("frame_generation").as_deref(), now("frame_generator")) {
+            (Some("off"), _) => out.push(("frame_generation", "off".into())),
+            (Some(factor), Some(by)) => {
+                let choice = format!("{by} {factor}");
+                if ["dlss 2x", "dlss 3x", "dlss 4x", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x"].contains(&choice.as_str()) && (by != "dlss" || dlss) {
+                    out.push(("frame_generation", choice));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (file_key, key) in [("prompts", "prompts"), ("controls", "input"), ("fg_backend", "fg_backend")] {
+        if let Some(v) = mn(file_key) {
+            out.push((key, v));
+        }
+    }
+    for (file_key, key) in [("ds_triggers", "ds_triggers"), ("perf_overlay", "perf_panel"), ("output", "hdr")] {
+        match mn(file_key).as_deref() {
+            Some("1") => out.push((key, "on".into())),
+            Some("0") => out.push((key, "off".into())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// [`f10_changes`] for `game_dir`'s title in `layer`'s data folder.
+pub fn f10_changes_of(layer: &Layer, game_dir: &str, dlss: bool) -> Vec<(&'static str, String)> {
+    let Some(id) = crate::paths::title_id(game_dir) else { return Vec::new() };
+    let data = layer.home.join("data").join(id);
+    let read = |name: &str| std::fs::read_to_string(data.join(name)).unwrap_or_default();
+    let controls = crate::options::read_text(&crate::options::controls_path(layer));
+    f10_changes(&read(WRITTEN), &read("settings.ini"), &read("menu_style.ini"), &controls, dlss)
+}
+
+/// The ultra quality switch turned off: the options it put at `ultra` back to the title's own,
+/// in the `settings.ini` of `game_dir`'s title (nothing where its id is not known).
+pub fn ultra_off(layer: &Layer, game_dir: &str) -> std::io::Result<()> {
+    let Some(id) = crate::paths::title_id(game_dir) else { return Ok(()) };
+    let ini = layer.home.join("data").join(id).join("settings.ini");
+    let now = match std::fs::read_to_string(&ini) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let back = ultra_values(false, &now);
+    if back.is_empty() { Ok(()) } else { set_ini_values(&ini, &back) }
 }
 
 /// The translator's version the shader cache keys on, as `clancy.exe shader-key` says it.
@@ -434,10 +581,11 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             }
         }
     }
-    if s.get("mouse_sens") != "1.0" {
+    // With the game's files written, the mouse is in controls.ini ([`controls_choices`]).
+    if !files_written && s.get("mouse_sens") != "1.0" {
         set(&mut e, "CLANCY_MOUSE_SENS", s.get("mouse_sens").into());
     }
-    if s.on("invert_y") {
+    if !files_written && s.on("invert_y") {
         set(&mut e, "CLANCY_MOUSE_INVERT_Y", "1".into());
     }
     match s.get("audio_lock") {
@@ -538,9 +686,24 @@ pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<()> {
         }
         let ini = data.join("settings.ini");
         let mut file = file;
-        file.extend(ultra_values(s.on("quality_ultra"), &std::fs::read_to_string(&ini).unwrap_or_default()));
-        set_ini_values(&ini, &file)?;
-        set_ini_values(&data.join("menu_style.ini"), &menu)?;
+        // Ultra only while the switch is on: turned off, [`ultra_off`] put the options back once,
+        // so that a level chosen on the Game options page (or in F10) stays.
+        if s.on("quality_ultra") {
+            file.extend(ultra_values(true, ""));
+        }
+        // Only what the launcher's pages changed since the last Play (or what the file lacks):
+        // a change made in F10 since then stays.
+        let menu_ini = data.join("menu_style.ini");
+        let kept = data.join(WRITTEN);
+        let before = std::fs::read_to_string(&kept).unwrap_or_default();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        set_ini_values(&ini, &to_write("settings", &file, &before, &read(&ini)))?;
+        set_ini_values(&menu_ini, &to_write("menu", &menu, &before, &read(&menu_ini)))?;
+        // The mouse as F10 keeps it, in controls.ini (a variable would fix F10's rows).
+        let controls_ini = crate::options::controls_path(layer);
+        let controls = controls_choices(s);
+        crate::options::set_values(&controls_ini, &to_write("controls", &controls, &before, &crate::options::read_text(&controls_ini)))?;
+        std::fs::write(&kept, written_text(&file, &menu, &controls))?;
     }
     let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
     let logs = layer.home.join("logs");
@@ -589,6 +752,69 @@ mod tests {
         assert!(!shaders_notice("sources 290cb6fb8c87a80d", &sources));
         // No key line: nothing known.
         assert_eq!(parse_shader_key("D3D12 runtime\n"), None);
+    }
+
+    #[test]
+    fn a_play_writes_only_what_the_launcher_changed_or_the_file_lacks() {
+        let file: Values = vec![("upscaler", "fsr".into()), ("vsync", "off".into()), ("exposure", "default".into())];
+        let menu: Values = vec![("prompts", "auto".into())];
+        // The first Play: everything.
+        assert_eq!(to_write("settings", &file, "", ""), file);
+        let before = written_text(&file, &menu, &Vec::new());
+        // F10 changed vsync since: kept; the launcher changed the upscaler: written.
+        let now = "[picture]\r\nupscaler = fsr\r\nvsync = on\r\nexposure = default\r\n";
+        let mut next = file.clone();
+        next[0].1 = "dlss".into();
+        assert_eq!(to_write("settings", &next, &before, now), vec![("upscaler", "dlss".to_owned())]);
+        // A line gone from the file: written again.
+        assert_eq!(to_write("settings", &file, &before, "vsync = on\r\n"), vec![("upscaler", "fsr".to_owned()), ("exposure", "default".to_owned())]);
+        // The menu's file apart from the settings file.
+        assert!(to_write("menu", &menu, &before, "prompts = xbox\r\n").is_empty());
+        assert_eq!(to_write("menu", &menu, "", "prompts = xbox\r\n"), menu);
+    }
+
+    #[test]
+    fn what_f10_changed_since_the_last_play_comes_back_to_the_launcher() {
+        let file: Values = vec![
+            ("upscaler", "fsr".into()),
+            ("upscaler_mode", "native".into()),
+            ("frame_generation", "off".into()),
+            ("vsync", "off".into()),
+            ("language", "default".into()),
+        ];
+        let menu: Values = vec![("prompts", "auto".into()), ("output", "0".into())];
+        let before = written_text(&file, &menu, &Vec::new());
+        let same = "upscaler = fsr\nupscaler_mode = native\nframe_generation = off\nvsync = off\nlanguage = default\n";
+        // Nothing changed; and no record: nothing known.
+        assert!(f10_changes(&before, same, "prompts = auto\noutput = 0\n", "", true).is_empty());
+        assert!(f10_changes("", "vsync = on\n", "", "", true).is_empty());
+        // F10 changed these since.
+        let settings = "upscaler = dlss\nupscaler_mode = quality\nframe_generation = 2x\nframe_generator = dlss\nvsync = on\nlanguage = pt-BR\n";
+        let got = f10_changes(&before, settings, "prompts = playstation\noutput = 1\n", "", true);
+        for want in [
+            ("vsync", "on"),
+            ("language", "pt-BR"),
+            ("upscaler", "dlss quality"),
+            ("frame_generation", "dlss 2x"),
+            ("prompts", "playstation"),
+            ("hdr", "on"),
+        ] {
+            assert!(got.contains(&(want.0, want.1.to_owned())), "{want:?} in {got:?}");
+        }
+        // No DLSS here: a DLSS choice is not taken.
+        let got = f10_changes(&before, settings, "", "", false);
+        assert!(!got.iter().any(|(k, _)| *k == "upscaler" || *k == "frame_generation"), "{got:?}");
+        // The upscaler off: the game's TAA.
+        let got = f10_changes(&before, &same.replace("upscaler = fsr", "upscaler = off"), "", "", true);
+        assert_eq!(got, vec![("upscaler", "game taa".to_owned())]);
+        // The mouse, from controls.ini.
+        let mut s = Settings::default();
+        s.set("mouse_sens", "2.0");
+        let controls = controls_choices(&s);
+        assert_eq!(controls, vec![("sensitivity", "2".to_owned()), ("invert_y", "0".to_owned())]);
+        let before = written_text(&file, &menu, &controls);
+        let got = f10_changes(&before, "", "", "; keys\r\nsensitivity = 0.75\r\ninvert_y = 1\r\n", true);
+        assert_eq!(got, vec![("mouse_sens", "0.75".to_owned()), ("invert_y", "on".to_owned())]);
     }
 
     #[test]
