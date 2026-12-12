@@ -17,6 +17,10 @@ pub struct Hardware {
     pub screen_h: u32,
     pub hz: u32,
     pub ram_gb: f64,
+    /// The processor's name, as Windows has it ("AMD Ryzen 5 5600X 6-Core Processor"; empty
+    /// where it did not say), and its threads (0: unknown).
+    pub cpu: String,
+    pub threads: u32,
     /// The card's driver as the registry has it: its version and its date (year, month, day).
     pub driver: Option<Driver>,
     /// Resizable BAR as `clancy.exe adapter` finds it (the card's memory the processor maps),
@@ -303,7 +307,49 @@ pub fn hardware(layer: Option<&Layer>) -> Hardware {
     let (w, h, hz) = screen();
     let (ram, _) = memory();
     let driver = driver_of(&gpu);
-    Hardware { gpu, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30), driver, rebar, bar, bar_none }
+    let cpu = reg_text(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString").map(|n| n.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let threads = std::thread::available_parallelism().map_or(0, |n| n.get() as u32);
+    Hardware { gpu, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30), cpu, threads, driver, rebar, bar, bar_none }
+}
+
+/// How strong a card is for the suggestion, by its name: 4 the top (RTX 4080 and up, RX 7900
+/// XT), 3 strong (RTX 3080, 4070 Ti, 5070, RX 6800, 7800 XT, 9070), 2 mid (RTX 3070, 4060 Ti, RX
+/// 6700 XT, 7700 XT, 9060 XT, Arc B580), 1 entry (RTX 2060, 3060, 4060, RX 6600, 7600), 0 weak
+/// (GTX 1650 and older, RX 580, 6500 XT, the processor's own graphics). A laptop's card is one
+/// step down. `None`: a card not in the list, left to its memory alone. The more specific names
+/// come first ("4070 TI" before "4070", Intel's "B580" before AMD's "580").
+pub fn gpu_tier(name: &str) -> Option<u8> {
+    const TIERS: &[(&str, u8)] = &[
+        // Intel first: its "B580", "A580" end like AMD's "580".
+        ("ARC B580", 2), ("ARC A770", 2), ("ARC B570", 1), ("ARC A750", 1), ("ARC A580", 1), ("ARC A380", 0), ("ARC A310", 0),
+        ("UHD GRAPHICS", 0), ("IRIS", 0), ("INTEL GRAPHICS", 0), ("ARC GRAPHICS", 0),
+        ("RTX 5090", 4), ("RTX 5080", 4), ("RTX 4090", 4), ("RTX 4080", 4),
+        ("RTX 5070", 3), ("RTX 4070 TI", 3), ("RTX 4070 SUPER", 3), ("RTX 3090", 3), ("RTX 3080", 3),
+        ("RTX 5060 TI", 2), ("RTX 4070", 2), ("RTX 4060 TI", 2), ("RTX 3070", 2), ("RTX 3060 TI", 2), ("RTX 2080", 2),
+        ("RTX 5060", 1), ("RTX 5050", 1), ("RTX 4060", 1), ("RTX 4050", 1), ("RTX 3060", 1), ("RTX 3050", 1), ("RTX 2070", 1), ("RTX 2060", 1), ("GTX 1660", 1), ("GTX 1080", 1),
+        ("GTX 1650", 0), ("GTX 1070", 0), ("GTX 1060", 0), ("GTX 1050", 0), ("GT ", 0), ("MX", 0),
+        ("RX 7900 XT", 4),
+        ("RX 9070", 3), ("RX 7900 GRE", 3), ("RX 7800", 3), ("RX 6950", 3), ("RX 6900", 3), ("RX 6800", 3),
+        ("RX 9060 XT", 2), ("RX 7700", 2), ("RX 6750", 2), ("RX 6700", 2),
+        ("RX 9060", 1), ("RX 7600", 1), ("RX 6650", 1), ("RX 6600", 1), ("RX 5700", 1), ("RX 5600", 1),
+        ("RX 6500", 0), ("RX 6400", 0), ("RX 5500", 0), ("RX 590", 0), ("RX 580", 0), ("RX 570", 0), ("VEGA", 0), ("780M", 0), ("880M", 0), ("890M", 0), ("680M", 0), ("RADEON GRAPHICS", 0),
+    ];
+    // "Intel(R) Arc(TM) B580 Graphics" as "INTEL ARC B580 GRAPHICS".
+    let n = name.to_ascii_uppercase().replace("(TM)", "").replace("(R)", "").split_whitespace().collect::<Vec<_>>().join(" ");
+    let tier = TIERS.iter().find(|(p, _)| n.contains(p)).map(|t| t.1)?;
+    Some(if n.contains("LAPTOP") || n.contains("MOBILE") { tier.saturating_sub(1) } else { tier })
+}
+
+/// How much of the game's own work the processor carries, by its threads: 0 four or fewer, 1 up
+/// to eight, 2 more (or unknown). The layer's game runs its simulation and the Xbox's work on the
+/// processor: on a Ryzen 5 5600X (12 threads) at 2560x1440 the game held 24-28 fps with the
+/// busiest core at 84-91 % while the card had room (the user, December 2026, 1.7.8).
+pub fn cpu_tier(threads: u32) -> u8 {
+    match threads {
+        1..=4 => 0,
+        5..=8 => 1,
+        _ => 2,
+    }
 }
 
 /// The version of [`recommendation`]: a launcher that finds an older one in its settings
@@ -313,8 +359,10 @@ pub fn hardware(layer: Option<&Layer>) -> Hardware {
 /// FSR's anti-aliasing alone) suggested only up to 1080p: it had been on every card of 12 GB
 /// and more up to 1440p, where the card bound the frame (2560x1440 on an RX 7800 XT: 30 fps,
 /// the card 98 % busy), so players took the layer for slow; a part of the output below 1440p
-/// no smaller than ultra quality's, to stay sharp.
-pub const RECO_VERSION: &str = "3";
+/// no smaller than ultra quality's, to stay sharp. 4 (after 1.7.8): the card's strength by its
+/// name ([`gpu_tier`]) and the processor's threads ([`cpu_tier`]) counted, not the card's memory
+/// alone: a 16 GB RX 7600 XT had been given what a 16 GB RX 9070 XT was.
+pub const RECO_VERSION: &str = "4";
 
 /// The suggestion for `hw`: resolution, upscaler, frame rate, texture detail, console,
 /// streaming budget, texture upgrades a frame and, on cards under 9 GB, frame generation.
@@ -410,11 +458,32 @@ fn recommendation_plain(hw: &Hardware) -> Vec<(&'static str, String)> {
         _ => "fsr performance",
     }
     .to_owned();
+    // The card's strength moves it: the top ones a mode sharper (never native above 1080 lines),
+    // entry ones a mode lighter, weak ones two.
+    let shift: i32 = match gpu_tier(&hw.gpu) {
+        Some(4) => -1,
+        Some(1) => 1,
+        Some(0) => 2,
+        _ => 0,
+    };
+    if shift != 0
+        && let Some((maker, mode)) = upscaler.split_once(' ')
+        && let Some(i) = MODES.iter().position(|m| *m == mode)
+    {
+        let sharpest = if h > 1080 { 1 } else { 0 }.min(i as i32);
+        let at = (i as i32 + shift).clamp(sharpest, MODES.len() as i32 - 1) as usize;
+        upscaler = format!("{maker} {}", MODES[at]);
+    }
     let g = hw.gpu.to_ascii_uppercase();
     if g.contains("NVIDIA") && g.contains("RTX") {
         upscaler = upscaler.replacen("fsr ", "dlss ", 1);
     }
-    let rate = if hw.hz >= 59 {
+    let cpu = cpu_tier(hw.threads);
+    let rate = if cpu < 2 {
+        // A processor of eight threads or fewer: 30, which it holds (frame generation below
+        // brings the screen to 60 where the card has room).
+        "30"
+    } else if hw.hz >= 59 {
         "60"
     } else if hw.hz >= 40 {
         "40"
@@ -442,6 +511,11 @@ fn recommendation_plain(hw: &Hardware) -> Vec<(&'static str, String)> {
     ];
     if small {
         out.push(("frame_generation", "off".to_owned()));
+    } else if cpu == 1 && gpu_tier(&hw.gpu).is_none_or(|t| t >= 1) && hw.hz >= 59 {
+        // The processor holds 30 and the card has room: 60 on screen with frame generation at 2x
+        // (FSR's; the launcher takes the layer's own where FSR is not here), evenly paced.
+        out.push(("frame_generation", "fsr 2x".to_owned()));
+        out.push(("even_pacing", "on".to_owned()));
     }
     out
 }
@@ -558,7 +632,50 @@ mod tests {
     use super::*;
 
     fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
-        Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, driver: None, rebar: None, bar: None, bar_none: false }
+        Hardware { gpu: gpu.into(), vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, cpu: String::new(), threads: 12, driver: None, rebar: None, bar: None, bar_none: false }
+    }
+
+    #[test]
+    fn cards_and_processors_are_ranked() {
+        for (name, tier) in [
+            ("AMD Radeon RX 9070 XT", Some(3)),
+            ("AMD Radeon RX 7900 XTX", Some(4)),
+            ("AMD Radeon RX 7900 GRE", Some(3)),
+            ("AMD Radeon RX 7600 XT", Some(1)),
+            ("AMD Radeon RX 9060 XT", Some(2)),
+            ("AMD Radeon RX 580 2048SP", Some(0)),
+            ("AMD Radeon(TM) Graphics", Some(0)),
+            ("NVIDIA GeForce RTX 4070 Ti SUPER", Some(3)),
+            ("NVIDIA GeForce RTX 4070", Some(2)),
+            ("NVIDIA GeForce RTX 4060 Laptop GPU", Some(0)),
+            ("NVIDIA GeForce RTX 3060 Ti", Some(2)),
+            ("NVIDIA GeForce GTX 1650", Some(0)),
+            ("Intel(R) Arc(TM) B580 Graphics", Some(2)),
+            ("Intel(R) UHD Graphics 770", Some(0)),
+            ("Some Future Card", None),
+        ] {
+            assert_eq!(gpu_tier(name), tier, "{name}");
+        }
+        assert_eq!((cpu_tier(4), cpu_tier(8), cpu_tier(12), cpu_tier(0)), (0, 1, 2, 2));
+    }
+
+    #[test]
+    fn the_card_and_the_processor_move_the_suggestion() {
+        let get = |r: &[(&str, String)], k: &str| r.iter().find(|p| p.0 == k).map(|p| p.1.clone());
+        // Same 16 GB, 2560x1440: the RX 7600 XT a mode lighter than the RX 9070 XT.
+        let strong = recommendation(&hw("AMD Radeon RX 9070 XT", 16.0, 2560, 1440, 144));
+        let entry = recommendation(&hw("AMD Radeon RX 7600 XT", 16.0, 2560, 1440, 144));
+        assert_eq!((get(&strong, "upscaler").unwrap(), get(&entry, "upscaler").unwrap()), ("fsr quality".to_owned(), "fsr balanced".to_owned()));
+        // The top cards a mode sharper, never native above 1080 lines.
+        assert_eq!(get(&recommendation(&hw("AMD Radeon RX 7900 XTX", 24.0, 2560, 1440, 144)), "upscaler").unwrap(), "fsr ultra quality");
+        // Eight threads: 30, and 60 on screen with frame generation; four: 30 alone.
+        let mut eight = hw("AMD Radeon RX 6700 XT", 12.0, 1920, 1080, 144);
+        eight.threads = 8;
+        let r = recommendation(&eight);
+        assert_eq!((get(&r, "frame_rate").as_deref(), get(&r, "frame_generation").as_deref(), get(&r, "even_pacing").as_deref()), (Some("30"), Some("fsr 2x"), Some("on")));
+        eight.threads = 4;
+        let r = recommendation(&eight);
+        assert_eq!((get(&r, "frame_rate").as_deref(), get(&r, "frame_generation")), (Some("30"), None));
     }
 
     #[test]
@@ -617,16 +734,17 @@ mod tests {
         let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165));
         assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr quality", "60", "full", "series-x", "default", "20"]);
         let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss ultra quality", "60", "1 level down", "series-s", "default", "default", "off"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss quality", "60", "1 level down", "series-s", "default", "default", "off"]);
         // Native only up to 1080p: DLAA at 1080p on 12 GB, DLSS quality at 1440p, balanced at 4K.
         let up = |g: &str, v: f64, w: u32, h: u32| recommendation(&hw(g, v, w, h, 60))[1].1.clone();
-        assert_eq!(up("NVIDIA GeForce RTX 3060", 12.0, 1920, 1080), "dlss native");
+        assert_eq!(up("NVIDIA GeForce RTX 3060", 12.0, 1920, 1080), "dlss ultra quality");
+        assert_eq!(up("NVIDIA GeForce RTX 3080", 12.0, 1920, 1080), "dlss native");
         assert_eq!(up("NVIDIA GeForce RTX 4070 SUPER", 12.0, 2560, 1440), "dlss quality");
-        assert_eq!(up("NVIDIA GeForce RTX 4090", 24.0, 3840, 2160), "dlss balanced");
-        assert_eq!(up("AMD Radeon RX 6600", 8.0, 1280, 720), "fsr native");
+        assert_eq!(up("NVIDIA GeForce RTX 4090", 24.0, 3840, 2160), "dlss quality");
+        assert_eq!(up("AMD Radeon RX 6600", 8.0, 1280, 720), "fsr ultra quality");
         // A 2560x1600 screen gets its own size, and the upscaler of a 1600-line output.
         let r = recommendation(&hw("NVIDIA GeForce RTX 4080", 16.0, 2560, 1600, 60));
-        assert_eq!((r[0].1.as_str(), r[1].1.as_str()), ("monitor", "dlss balanced"));
+        assert_eq!((r[0].1.as_str(), r[1].1.as_str()), ("monitor", "dlss quality"));
         // 1366x768 is in no list: its own size (1.7.2), a 768-line output.
         let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50));
         assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr quality", "40", "2 levels down", "series-s", "default", "default", "off"]);
@@ -636,7 +754,7 @@ mod tests {
         let get = |r: &[(&str, String)], k: &str| r.iter().find(|p| p.0 == k).map(|p| p.1.clone()).unwrap();
         assert_eq!((get(&n, "upscaler"), get(&n, "stream_budget")), ("fsr balanced".to_owned(), "3977".to_owned()));
         let n = recommendation_for(&hw("AMD Radeon RX 7600", 8.0, 1920, 1080, 60), true);
-        assert_eq!((get(&n, "upscaler"), get(&n, "stream_budget")), ("fsr quality".to_owned(), "default".to_owned()));
+        assert_eq!((get(&n, "upscaler"), get(&n, "stream_budget")), ("fsr balanced".to_owned(), "default".to_owned()));
         let n = recommendation_for(&hw("AMD", 4.0, 3840, 2160, 60), true);
         assert_eq!(get(&n, "upscaler"), "fsr ultra performance");
         let r = recommendation(&hw("AMD", 12.0, 2560, 1600, 60));

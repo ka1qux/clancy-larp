@@ -118,16 +118,19 @@ FSR frame generation (2x) and MVFG (up to 6x) are built in and need nothing adde
 | Runtime | How it got there | Game fps (frame generation 2x) | 1 % low | Video memory |
 |---|---|---|---|---|
 | Daniel 0.9.0 (NeuralHub), preset Ultra, 7.5 ms a frame | AMDNR's own launcher | 24 (49) | 11 | 12.5 of 12.9 GB: over its budget; AMDNR warned a gigabyte was in the PC's memory |
-| Mochi 0.1.1, NR resolution 75 %, Foveated NR on | the Mods page | 25 (50) | 15 | 11.6 of 12.0 GB |
+| Mochi 0.1.1, NR resolution 75 %, Foveated NR on | AMDNR's own launcher | 25 (50) | 15 | 11.6 of 12.0 GB |
 
 The game's own frame rate hardly moved between the two, or with the render size: in that scene the game, not neural rendering, held it (the busiest CPU core at 84-88 %). Mochi kept the card's memory under its budget, and the 1 % lows show it. Daniel's runtime is nearer to DLSS 5's look; Mochi is the lighter one.
 
 ### Which runtime
 
-- **Mochi** (`MochizukiNrRuntime.dll`, MIT, its own network): needs no NVIDIA file. The Mods page installs it with AMDNR.
-- **Daniel** (NeuralHub 0.8/0.9, closed): runs DLSS 5's network on Radeon, with its weights taken from **your own** `nvngx_dlssnr.dll` (310.8.0.0 or 310.9.16.0, from a game of yours that ships DLSS 5). Neither AMDNR nor clancy may ship that file, and AMDNR's launcher fetches Daniel's runtime from its own list, not from AMDNR's GitHub releases, so the Mods page cannot install it. See *Daniel's runtime* below.
+Neural rendering needs a runtime and its network. Neither is in AMDNR's main package, and both networks come from NVIDIA's DLSS 5 file `nvngx_dlssnr.dll`, which must be **your own** copy (310.8.0.0 or 310.9.16.0, from a game of yours that ships DLSS 5): neither AMDNR nor clancy may ship it.
 
-After a Mods-page install AMDNR's menu may show **Daniel 0.6.0** selected and *No neural runtime found*: that entry looks for Daniel's files, which are not there. Pick **Mochi** in the runtime list once, tick *Enable neural rendering* and press *Save settings*.
+- **Daniel** (NeuralHub 0.8/0.9, closed): runs DLSS 5's network on Radeon. Installed on the PC with NeuralHub, which takes your `nvngx_dlssnr.dll`; AMDNR finds it there. With NeuralHub installed, the Mods page's AMDNR lists **Daniel 0.9.0** as available (December 2026: Active, 5.1 ms a frame on the RX 9070 XT). See *Daniel's runtime* below.
+- **Mochi** (`MochizukiNrRuntime.dll`, MIT): its component carries no network. AMDNR's own launcher makes it on the PC from your `nvngx_dlssnr.dll` (its `MOCHI-README.txt`: "extracts and verifies the Mochi networks locally on the player's PC"); the Mods page installs the component where a release has one, but cannot make the network, and an `nvngx_dlssnr.dll` copied into `bin\` by hand did not make one either. After a Mods-page install AMDNR's menu lists Mochi as *not installed*. For Mochi, install AMDNR with its own launcher.
+- **lmxxf** is also listed: AMDNR's own integration of Kien's network.
+
+After a Mods-page install AMDNR's menu shows **Daniel 0.6.0** selected: that entry looks for Daniel's old files. Pick an available runtime in the list once, tick *Enable neural rendering* and press *Save settings*.
 
 ### From the launcher (after 1.7.8)
 
@@ -154,23 +157,27 @@ clancy itself knows AMDNR's DLL by its version resource as it knows OptiScaler's
 
 1. Quality page (or F10): the upscaler on **FSR**. Frame generation: either clancy's own (FSR 2x, XeSS or MVFG), or AMDNR's from its menu, not both.
 2. Insert opens AMDNR's menu: neural rendering, its runtime and style, FSR 4, frame generation. F9 and F10 stay clancy's. AMDNR's menu key can be moved next to them with OptiScaler's own setting, `ShortcutKey=0x7A` (F11) under `[Menu]` in `bin\OptiScaler.ini` (not tried with AMDNR).
-3. Neural rendering costs GPU time (AMDNR's own figure for Mochi: 2 to 2.5 ms a frame on an RX 9070 XT; Daniel's took 7.5 ms at Ultra) and video memory that the layer's stream budget does not count. When AMDNR warns that video memory is short, or F9 shows the card's memory over its budget, in this order:
+3. Neural rendering costs GPU time (AMDNR's own figure for Mochi: 2 to 2.5 ms a frame on an RX 9070 XT; Daniel's took 5.1 to 7.5 ms here) and video memory that the layer's stream budget does not count. When AMDNR warns that video memory is short, or F9 shows the card's memory over its budget, in this order:
    1. Launcher, Quality page: lower the **stream budget** by about 2 GB (the Series S's 3977 MB on a 16 GB card).
    2. AMDNR's menu, Neural tab: **Foveated NR** on, **NR resolution** 75 % or lower, a lighter **quality preset**.
    3. Texture detail one step down.
 4. With AMDNR in `bin\`, the launcher's suggested settings (Game page, and once right after the Mods page installs it) counts it: the upscaler one mode lighter and, on cards of 9 GB and more, the stream budget at 3977 MB. Nothing changes until you accept it.
-5. For a steady rate, the Display page's **Steady frame rate** (30 / 60 or 20 / 40) sets the cap, frame generation 2x and even pacing: 20 game frames a second, 40 on screen. Pick a cap the game always reaches. Controls still answer at the game's own rate. To hold the screen as well, set AMD Adrenalin's Frame Rate Target Control on `clancy.exe` to the second number.
-6. F10 → HUD → *VRAM by pool* off keeps F9's medium panel to the card's memory line, for scenes where the panel covers the game's button prompts; F10 also moves the panel to another corner.
+5. For a steady rate, type the rate in the Display page's frame-rate cap and turn **Frame generation 2x for a steady rate** on below it (frame generation at 2x and even pacing): 20 typed gives 20 game frames a second, 40 on screen. Pick a cap the game always reaches. Controls still answer at the game's own rate. To hold the screen as well, set AMD Adrenalin's Frame Rate Target Control on `clancy.exe` to the second number.
+6. Advanced page, **Performance bar at the top (AMDNR)**: AMDNR's own frame-rate overlay as a slim row along the top of the screen (`[Menu]` `ShowFps=true`, `FpsOverlayHorizontal=true`, `FpsOverlayPos=0` in `OptiScaler.ini`), clancy's panel off at the start. Clancy's own panel is drawn by `clancy.exe` and cannot be made into a bar from the launcher.
+7. F10 → HUD → *VRAM by pool* off (a `clancy.exe` built after 1.7.8) keeps F9's medium panel to the card's memory line, for scenes where the panel covers the game's button prompts; F10 also moves the panel to another corner.
+
+### DLSS on AMD (experimental)
+
+Mods page, below AMDNR, **DLSS on AMD (experimental)**: clancy keeps asking for FSR, and AMDNR answers with NVIDIA's DLSS upscaler run on the Radeon by NeuralHub. It needs NeuralHub on the PC with a DLSS upscaler file (`nvngx_dlss.dll`, your own, from a game of yours) imported into it; the switch is offered once the launcher finds one below `%LOCALAPPDATA%\Danielblnc\NeuralHub`. It sets `[Upscalers] Dx12Upscaler=dlss`, `[DLSS] Enabled=true` and `NeuralHubEnabled=true` in `OptiScaler.ini`; off puts back `auto`, `auto` and `false`. **Not tried with clancy.**
 
 ### Daniel's runtime
 
 1. Install [NeuralHub](https://github.com/danielblnc/DLSS-NR-on-AMD/releases) and import your `nvngx_dlssnr.dll` into it. Check the file first: Properties → Digital Signatures → **NVIDIA Corporation**, *This digital signature is OK*. A copy from a DLL site or another project may be patched: one seen here had a signature that no longer matched its content, and NeuralHub took it anyway (it checks only the version).
-2. Turn AMDNR off on clancy's Mods page if it is on: one program manages the folder.
-3. In AMDNR's own launcher, add `Clancy\bin\clancy.exe` as a game, pick **danielblnc 0.9.0 (NeuralHub)**, proxy `dxgi.dll`, Install. Start the game from clancy's launcher, not with AMDNR's Play button.
-4. In the game, Insert → Neural: Daniel 0.9.0 should read *Active*.
+2. Turn AMDNR on on clancy's Mods page. (AMDNR's own launcher, with **danielblnc 0.9.0 (NeuralHub)** and proxy `dxgi.dll`, works as well; one program manages the folder: turn the Mods switch off first.)
+3. Start the game from clancy's launcher. Insert → Neural: pick **Daniel 0.9.0**, which should read *Active*. Do not leave a copy of `nvngx_dlssnr.dll` in `bin\`: Daniel uses NeuralHub's, and a game folder handed to someone else must not carry NVIDIA's file.
 
 Copying NeuralHub's runtime folder (`ffx\`, `.nh_payload`, `neuralhub_host.dll`) into `bin\` by hand was not enough: AMDNR did not find it. While AMDNR's launcher owns the folder, clancy's Mods page shows it as installed by another program and leaves it alone; uninstall it there before turning the Mods switch on.
 
 ### By hand
 
-Download `AMDNR-v<version>.zip` and a runtime (`AMDNR-Mochi-*.zip`) from [AMDNR's releases](https://github.com/3zwr1/AMD-NR---OptiScaler/releases/latest), extract both into `Clancy\bin\` (beside `clancy.exe`), rename `OptiScaler.dll` to `dxgi.dll`, and set the `OptiScaler.ini` lines above. To remove it, delete what you copied.
+Download `AMDNR-v<version>.zip` from [AMDNR's releases](https://github.com/3zwr1/AMD-NR---OptiScaler/releases/latest), extract it into `Clancy\bin\` (beside `clancy.exe`), rename `OptiScaler.dll` to `dxgi.dll`, and set the `OptiScaler.ini` lines above. To remove it, delete what you copied.

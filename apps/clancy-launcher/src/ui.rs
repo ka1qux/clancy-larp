@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{amdnr, deps, mods, optiscaler, play, services};
+use crate::{amdnr, deps, freeup, mods, optiscaler, play, services};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -283,6 +283,10 @@ pub struct App {
     folder_rx: Option<(Receiver<Option<PathBuf>>, &'static str)>,
     /// The Mods page's list, read when the page is shown (again after a change or Refresh).
     mods_view: Option<ModsView>,
+    /// AMDNR in `bin` and its top bar on, as last read (Advanced page; read again after 2 s).
+    bar: Option<(std::time::Instant, bool, bool)>,
+    /// Tools page, "Free up the PC": the known programs open, as last looked, each ticked or not.
+    freeup: Option<Vec<(freeup::Program, bool)>>,
 }
 
 /// What the Mods page shows of the mods folders.
@@ -329,6 +333,8 @@ impl App {
             dialogs: VecDeque::new(),
             folder_rx: None,
             mods_view: None,
+            bar: None,
+            freeup: None,
             root,
         }
     }
@@ -632,7 +638,19 @@ impl App {
         let mut changes = Vec::new();
         // AMDNR's neural rendering in the folder, whoever installed it: its cost counted.
         let neural = self.root.layer.as_ref().is_some_and(|l| amdnr::neural_in(&l.bin));
-        for (key, want) in system::recommendation_for(&hw, neural) {
+        // What the suggestion went by: the card's class and the processor.
+        let class = match system::gpu_tier(&hw.gpu) {
+            Some(n) => self.t(["reco_tier_0", "reco_tier_1", "reco_tier_2", "reco_tier_3", "reco_tier_4"][usize::from(n.min(4))]),
+            None => self.t("reco_tier_none"),
+        };
+        let threads = if hw.threads > 0 { hw.threads.to_string() } else { "?".to_owned() };
+        lines.push(fmt(self.t("reco_basis"), &[&hw.gpu, class, if hw.cpu.is_empty() { "?" } else { &hw.cpu }, &threads]));
+        let fsr = play::has_fsr(self.root.layer.as_ref());
+        for (key, mut want) in system::recommendation_for(&hw, neural) {
+            // FSR's frame generation where FSR is here, else the layer's own.
+            if key == "frame_generation" && want == "fsr 2x" && !fsr {
+                want = "mvfg 2x".to_owned();
+            }
             let now = self.s.get(key).to_owned();
             if now != want {
                 let name = match key {
@@ -643,6 +661,7 @@ impl App {
                     "stream_budget" => self.t("budget"),
                     "frame_generation" => self.t("framegen"),
                     "texture_upgrades" => self.t("upgrades"),
+                    "even_pacing" => self.t("pacing"),
                     _ => self.t("texture"),
                 };
                 lines.push(format!("{name}: {}  ->  {}", self.label_of(key, &now), self.label_of(key, &want)));
@@ -655,6 +674,7 @@ impl App {
         if neural && !changes.is_empty() {
             lines.push(self.t("reco_neural").to_owned());
         }
+        lines.push(self.t("reco_estimate").to_owned());
         let pc = format!("{}, {:.0} GB", hw.gpu, hw.vram_gb);
         if changes.is_empty() {
             if !first && !again {
@@ -1094,12 +1114,7 @@ impl App {
                     self.mods_view = None;
                     match result {
                         Ok(lines) => {
-                            let mut text = fmt(self.t("m_nr_done"), &[lines.first().map_or("", String::as_str)]);
-                            // No Mochi package was found on AMDNR's releases page: said, with where to get it.
-                            if self.root.layer.as_ref().is_some_and(|l| !l.bin.join("MochizukiNrRuntime.dll").is_file()) {
-                                text = format!("{text}\n\n{}", fmt(self.t("m_nr_no_mochi"), &[amdnr::PAGE]));
-                            }
-                            self.say(text, Kind::Info);
+                            self.say(fmt(self.t("m_nr_done"), &[lines.first().map_or("", String::as_str)]), Kind::Info);
                             // Neural rendering takes the card's time and memory: the suggestion for
                             // this PC with it, asked (nothing changes unless accepted).
                             self.recommend(false, false);
@@ -1764,37 +1779,40 @@ impl App {
         banner(ui, self.t("live_note"), false);
     }
 
-    /// A steady frame rate: the cap holds the game's own frames (the title's frame interval) and
-    /// frame generation multiplies what reaches the screen, so a cap the game always makes, with
-    /// even pacing, gives the same rate every second: 20 with frame generation off, 40 with it at
-    /// 2x. Each button sets the cap, frame generation at 2x (Intel XeSS where it is here, else FSR,
-    /// else the layer's MVFG) and even pacing on; the note says what the screen gets now.
+    /// A steady frame rate: the cap above holds the game's own frames (the title's frame
+    /// interval) and frame generation multiplies what reaches the screen, so a cap the game always
+    /// makes, with even pacing, gives the same rate every second: 20 typed with frame generation
+    /// off, 20 on screen; with this switch on, 40. On sets frame generation at 2x (the kind already
+    /// chosen where it is one, else Intel XeSS where it is here, else FSR, else the layer's MVFG)
+    /// and even pacing; off turns frame generation off. The note says what the screen gets now.
     fn steady_card(&mut self, ui: &mut egui::Ui, rate: u32) {
         let fg = self.s.get("frame_generation").to_owned();
         let times = play::fg_times(&fg);
         let shown = if times > 1 { fmt(self.t("steady_now_fg"), &[&rate.to_string(), &(rate * times).to_string()]) } else { fmt(self.t("steady_now"), &[&rate.to_string()]) };
         let note = format!("{}\n{shown}", self.t("steady_note"));
-        let mut pick = None;
+        let (on_word, off_word) = (self.t("on"), self.t("off"));
+        let mut on = times > 1;
+        let mut click = None;
         card(ui, self.t("steady"), &note, true, |ui| {
-            for (base, label) in [(30, "30 / 60"), (20, "20 / 40")] {
-                let on = rate == base && times == 2 && self.s.get("even_pacing") == "on";
-                if button(ui, label, on, 72.0, 32.0).clicked() {
-                    pick = Some(base);
-                }
+            if toggle(ui, &mut on, on_word, off_word) {
+                click = Some(on);
             }
         });
-        if let Some(base) = pick {
-            let layer = self.root.layer.as_ref();
-            let fg = if play::has_xess(layer) {
-                "xess 2x"
-            } else if play::has_fsr(layer) {
-                "fsr 2x"
-            } else {
-                "mvfg 2x"
-            };
-            self.s.set("frame_rate", base.to_string());
-            self.s.set("frame_generation", fg);
-            self.s.set("even_pacing", "on");
+        match click {
+            Some(true) => {
+                let layer = self.root.layer.as_ref();
+                let kind = fg.split_once(' ').map(|(k, _)| k).filter(|k| *k != "off");
+                let two = match kind {
+                    Some(k) => format!("{k} 2x"),
+                    None if play::has_xess(layer) => "xess 2x".to_owned(),
+                    None if play::has_fsr(layer) => "fsr 2x".to_owned(),
+                    None => "mvfg 2x".to_owned(),
+                };
+                self.s.set("frame_generation", two);
+                self.s.set("even_pacing", "on");
+            }
+            Some(false) => self.s.set("frame_generation", "off"),
+            None => {}
         }
     }
 
@@ -1886,9 +1904,46 @@ impl App {
         banner(ui, self.t("pad_note"), false);
     }
 
+    /// AMDNR's frame-rate overlay as a slim bar along the top of the screen (see
+    /// [`amdnr::BAR_ON`]), offered where AMDNR is in `bin`, whoever put it there. On also turns
+    /// clancy's own panel off at the start, which the bar stands in for.
+    fn bar_card(&mut self, ui: &mut egui::Ui) {
+        let Some(bin) = self.root.layer.as_ref().map(|l| l.bin.clone()) else { return };
+        let stale = self.bar.is_none_or(|(at, ..)| at.elapsed().as_secs() >= 2);
+        if stale {
+            let here = amdnr::neural_in(&bin);
+            self.bar = Some((std::time::Instant::now(), here, here && amdnr::bar_on(&bin)));
+        }
+        let Some((_, here, mut on)) = self.bar else { return };
+        let (on_word, off_word) = (self.t("on"), self.t("off"));
+        let note = format!("{}\n{}", self.t("bar_note"), self.t(if here { "bar_here" } else { "bar_none" }));
+        let mut click = None;
+        card(ui, self.t("bar"), &note, here, |ui| {
+            if toggle(ui, &mut on, on_word, off_word) {
+                click = Some(on);
+            }
+        });
+        let Some(on) = click else { return };
+        if paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        match amdnr::set_ini(&bin, if on { &amdnr::BAR_ON[..] } else { &amdnr::BAR_OFF[..] }) {
+            Ok(()) => {
+                if on {
+                    self.s.set("perf_panel", "off");
+                }
+            }
+            Err(e) => self.say(fmt(self.t("m_os_failed"), &[&format!("{e:#}")]), Kind::Warning),
+        }
+        self.bar = None;
+        self.mods_view = None;
+    }
+
     fn page_advanced(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("grp_debug"), true);
         self.toggle_card(ui, "perf_panel", "perf", "perf_note", true);
+        self.bar_card(ui);
         self.toggle_card(ui, "metrics", "metrics", "metrics_note", true);
         head(ui, self.t("grp_audio"), false);
         self.picker_card(ui, "audio_lock", "audio_lock", "audio_lock_note", true);
@@ -1995,6 +2050,7 @@ impl App {
         };
         self.optiscaler_cards(ui, &layer, &view.opti);
         self.amdnr_card(ui, &layer, &view.amdnr);
+        self.dlss_amd_card(ui, &layer, &view.amdnr);
         head(ui, self.t("grp_mods"), false);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
         let keys = ["b_open", "b_refresh"];
@@ -2138,6 +2194,39 @@ impl App {
     /// AMDNR (OptiScaler for AMD Radeon: neural rendering, FSR 4, XeFG): a switch that downloads
     /// its newest release and installs it into `bin` (asked first), or removes what the launcher
     /// installed. Off on a card that is not AMD's, unless installed: it can always be turned off.
+    /// Experimental DLSS on AMD (see [`amdnr::DLSS_ON`]): offered where AMDNR is in `bin`, and
+    /// turned on only where NeuralHub on this PC holds a DLSS upscaler file.
+    fn dlss_amd_card(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &amdnr::State) {
+        if st.manifest.version.is_none() && !st.other {
+            return;
+        }
+        let busy = self.task.is_some();
+        let (on_word, off_word) = (self.t("on"), self.t("off"));
+        let state = self.t(if st.hub_dlss { "dlss_amd_found" } else { "dlss_amd_missing" });
+        let note = format!("{}\n{state}", self.t("dlss_amd_note"));
+        let mut on = st.dlss;
+        let mut click = None;
+        card(ui, self.t("dlss_amd"), &note, (st.hub_dlss || st.dlss) && !busy, |ui| {
+            if toggle(ui, &mut on, on_word, off_word) {
+                click = Some(on);
+            }
+        });
+        let Some(on) = click else { return };
+        if paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        match amdnr::set_ini(&layer.bin, if on { &amdnr::DLSS_ON[..] } else { &amdnr::DLSS_OFF[..] }) {
+            Ok(()) if on => {
+                self.s.set("upscaler", self.s.get("upscaler").replacen("dlss ", "fsr ", 1));
+                self.say(self.t("m_dlss_amd_on"), Kind::Info);
+            }
+            Ok(()) => {}
+            Err(e) => self.say(fmt(self.t("m_os_failed"), &[&format!("{e:#}")]), Kind::Warning),
+        }
+        self.mods_view = None;
+    }
+
     fn amdnr_card(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &amdnr::State) {
         let busy = self.task.is_some();
         let (on_word, off_word) = (self.t("on"), self.t("off"));
@@ -2191,6 +2280,60 @@ impl App {
         }
     }
 
+    /// "Free up the PC" (see [`freeup`]): Look lists the known programs open with their memory;
+    /// the player ticks the ones to close and closes them, each asked as its window's X would.
+    fn freeup_card(&mut self, ui: &mut egui::Ui, bw: f32) {
+        head(ui, self.t("grp_freeup"), false);
+        let mut look = false;
+        let label = if self.freeup.is_some() { self.t("b_freeup_again") } else { self.t("b_freeup") };
+        card(ui, self.t("freeup"), self.t("freeup_note"), true, |ui| {
+            if button(ui, label, false, bw, 32.0).clicked() {
+                look = true;
+            }
+        });
+        if look {
+            match freeup::scan() {
+                Ok(list) => self.freeup = Some(list.into_iter().map(|p| (p, false)).collect()),
+                Err(e) => self.say(fmt(self.t("m_os_failed"), &[&format!("{e:#}")]), Kind::Warning),
+            }
+        }
+        let none = self.t("freeup_none").to_owned();
+        let close_label = self.t("b_freeup_close").to_owned();
+        let Some(list) = self.freeup.as_mut() else { return };
+        let mut close = false;
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if list.is_empty() {
+                ui.label(RichText::new(none).font(desc()).color(c::SUB));
+                return;
+            }
+            for (p, on) in list.iter_mut() {
+                ui.checkbox(on, RichText::new(format!("{}  ({} MB)", p.name, p.mem_mb)).font(body()));
+            }
+            ui.add_space(6.0);
+            let any = list.iter().any(|(_, on)| *on);
+            ui.add_enabled_ui(any, |ui| {
+                if button(ui, &close_label, true, bw, 32.0).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if !close {
+            return;
+        }
+        let picked: Vec<freeup::Program> = list.iter().filter(|(_, on)| *on).map(|(p, _)| p.clone()).collect();
+        let (mut asked, mut refused) = (Vec::new(), Vec::new());
+        for p in &picked {
+            if freeup::close(p) { asked.push(p.name.clone()) } else { refused.push(p.name.clone()) }
+        }
+        let mut text = fmt(self.t("m_freeup_done"), &[&if asked.is_empty() { "-".to_owned() } else { asked.join(", ") }]);
+        if !refused.is_empty() {
+            text = format!("{text}\n\n{}", fmt(self.t("m_freeup_refused"), &[&refused.join(", ")]));
+        }
+        self.say(text, Kind::Info);
+        self.freeup = None;
+    }
+
     fn page_tools(&mut self, ui: &mut egui::Ui) {
         let keys = ["b_open", "b_zip", "b_clear", "b_reset", "b_check"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
@@ -2220,6 +2363,7 @@ impl App {
             }
         });
         self.cache_folder_card(ui, bw);
+        self.freeup_card(ui, bw);
         head(ui, self.t("grp_launcher"), false);
         card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
             if button(ui, self.t("b_reset"), false, bw, 32.0).clicked() {

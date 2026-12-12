@@ -134,19 +134,30 @@ a ajuda de linha de comando e fecha.
   consumo da placa (o que o driver informar) e a memória de vídeo.
 - **Placas AMD Radeon: AMDNR.** Na página **Mods** do launcher, a opção
   *Renderização neural: AMDNR (OptiScaler para AMD)* baixa a versão mais nova
-  do [AMDNR](https://github.com/3zwr1/AMD-NR---OptiScaler) com o runtime de
-  renderização neural **Mochi** (leve, sem nenhum arquivo da NVIDIA), confere
-  o SHA-256 e instala em `bin\`; desligar a opção remove o que foi instalado.
-  Deixe o upscaler em FSR; no jogo, **Insert** abre o menu do AMDNR (escolha
-  **Mochi** na lista de runtimes uma vez e salve) e **Home** liga e desliga.
-  O runtime do Daniel (NeuralHub 0.9) precisa do seu próprio
-  `nvngx_dlssnr.dll` assinado pela NVIDIA e do launcher do próprio AMDNR.
-  Se a memória de vídeo faltar, baixe o orçamento de streaming. São versões
-  alfa. Detalhes em
+  do [AMDNR](https://github.com/3zwr1/AMD-NR---OptiScaler) (FSR 4, geração de
+  quadros, renderização neural), confere o SHA-256 e instala em `bin\`;
+  desligar a opção remove o que foi instalado. Deixe o upscaler em FSR; no
+  jogo, **Insert** abre o menu do AMDNR e **Home** liga e desliga. A
+  renderização neural precisa de um runtime com a rede dele, que vem do
+  `nvngx_dlssnr.dll` da NVIDIA (uma cópia sua, assinada): com o **NeuralHub**
+  instalado no PC, o **Daniel 0.9** aparece no menu e funciona; o **Mochi** só
+  é preparado pelo launcher do próprio AMDNR. Se a memória de vídeo faltar,
+  baixe o orçamento de streaming. São versões alfa. Detalhes em
   [docs/frame-generation.md](docs/frame-generation.md#5-amd-radeon-amdnr-optiscaler-for-amd).
-- **FPS estável.** Na página **Tela**, *FPS estável* com **20 / 40** trava o
-  jogo em 20 quadros e liga a geração de quadros em 2×: 40 na tela. Escolha um
-  valor que o jogo sempre alcança.
+- **FPS estável.** Na página **Tela**, digite no *Limite de FPS* o valor que
+  quer travar (por exemplo 20) e ligue logo abaixo *Geração de quadros 2× para
+  FPS estável*: 20 quadros do jogo, 40 na tela. Escolha um valor que o jogo
+  sempre alcança.
+- **Configurações recomendadas** (página Jogo): consideram o modelo da placa,
+  a memória dela, as threads do processador e a tela. É uma estimativa, não
+  uma medição.
+- **Liberar o PC** (página Ferramentas): lista navegadores, Discord, outros
+  launchers e programas parecidos que estão abertos, com a memória de cada um;
+  você marca quais fechar. Programas do Windows, drivers e antivírus nunca
+  aparecem.
+- **Com o AMDNR:** *Barra de desempenho no topo* (página Avançado) e *DLSS em
+  AMD (experimental)* (página Mods, precisa do NeuralHub com o seu
+  `nvngx_dlss.dll`).
 - Os seus saves ficam na pasta do Clancy (`data\`). **Atualizações:** o
   launcher procura uma versão nova ao abrir; em *Ferramentas > Atualizações*
   ele baixa, confere o SHA-256 e instala por cima da pasta (saves,

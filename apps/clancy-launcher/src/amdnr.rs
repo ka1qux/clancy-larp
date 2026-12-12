@@ -428,6 +428,72 @@ pub fn neural_in(bin: &Path) -> bool {
     ini() || runtime() || named()
 }
 
+/// A key's value in a section of `OptiScaler.ini` text, as AMDNR's menu writes it (`Key = value`).
+fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut current = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(name) = t.strip_prefix('[').and_then(|l| l.split(']').next()) {
+            current = name.trim().to_owned();
+        } else if current.eq_ignore_ascii_case(section)
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            return Some(v.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// AMDNR's own frame-rate overlay as a bar along the top of the screen (OptiScaler's `[Menu]`
+/// settings: shown, laid out in a row, top left), a slim line clancy's F9 panel cannot be made
+/// into: clancy's own overlay is drawn by `clancy.exe`, which the launcher does not change.
+pub const BAR_ON: [(&str, &str, &str); 3] = [("Menu", "ShowFps", "true"), ("Menu", "FpsOverlayHorizontal", "true"), ("Menu", "FpsOverlayPos", "0")];
+pub const BAR_OFF: [(&str, &str, &str); 1] = [("Menu", "ShowFps", "false")];
+
+/// Whether `bin`'s `OptiScaler.ini` has AMDNR's overlay on as the top bar.
+pub fn bar_on(bin: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(bin.join("OptiScaler.ini")) else { return false };
+    let text = String::from_utf8_lossy(&bytes);
+    let yes = |key| ini_value(&text, "Menu", key).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    yes("ShowFps") && yes("FpsOverlayHorizontal")
+}
+
+/// `keys` set in `bin`'s `OptiScaler.ini`, the rest of it as it is.
+pub fn set_ini(bin: &Path, keys: &[(&str, &str, &str)]) -> Result<()> {
+    let path = bin.join("OptiScaler.ini");
+    let text = String::from_utf8_lossy(&std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?).into_owned();
+    std::fs::write(&path, crate::optiscaler::set_keys(&text, keys)).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Experimental: DLSS on AMD. Clancy keeps asking for FSR; AMDNR takes the FidelityFX call and
+/// runs NVIDIA's DLSS upscaler on the Radeon through Daniel Blanco's NeuralHub, which needs a
+/// DLSS upscaler file (`nvngx_dlss.dll`, the player's own, from a game of theirs) imported into
+/// it. OptiScaler's own settings: the DirectX 12 upscaler DLSS, its DLSS input on, and AMDNR's
+/// NeuralHub bridge on. Not tried with clancy; off puts the three back to AMDNR's choice.
+pub const DLSS_ON: [(&str, &str, &str); 3] = [("Upscalers", "Dx12Upscaler", "dlss"), ("DLSS", "Enabled", "true"), ("DLSS", "NeuralHubEnabled", "true")];
+pub const DLSS_OFF: [(&str, &str, &str); 3] = [("Upscalers", "Dx12Upscaler", "auto"), ("DLSS", "Enabled", "auto"), ("DLSS", "NeuralHubEnabled", "false")];
+
+/// NeuralHub's folder below `%LOCALAPPDATA%` (its runtime is `runtime\v0.9.0` there).
+const NEURALHUB: &str = r"Danielblnc\NeuralHub";
+
+fn dlss_in(text: &str) -> bool {
+    ini_value(text, "Upscalers", "Dx12Upscaler").is_some_and(|v| v.eq_ignore_ascii_case("dlss")) && ini_value(text, "DLSS", "NeuralHubEnabled").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Whether a file named `name` is in `dir` or its folders, `depth` levels down at most.
+fn holds(dir: &Path, name: &str, depth: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        if path.is_dir() {
+            depth > 0 && holds(&path, name, depth - 1)
+        } else {
+            e.file_name().to_string_lossy().eq_ignore_ascii_case(name)
+        }
+    })
+}
+
 /// AMDNR's neural rendering runtimes' own DLLs, as they sit beside `dxgi.dll`.
 const RUNTIMES: [&str; 2] = ["MochizukiNrRuntime.dll", "neuralhub_host.dll"];
 
@@ -443,6 +509,10 @@ pub struct State {
     /// AMDNR is there, put by another program (AMDNR's own launcher): [`neural_in`] without
     /// the launcher's manifest.
     pub other: bool,
+    /// The experimental DLSS on AMD is on in `OptiScaler.ini` ([`DLSS_ON`]).
+    pub dlss: bool,
+    /// NeuralHub on this PC holds a DLSS upscaler file (`nvngx_dlss.dll`) it was given.
+    pub hub_dlss: bool,
 }
 
 pub fn state(bin: &Path) -> State {
@@ -450,7 +520,9 @@ pub fn state(bin: &Path) -> State {
     let changed = manifest.files.iter().filter(|e| sha_of(&bin.join(&e.name)).as_deref() != Some(e.sha.as_str())).map(|e| e.name.clone()).collect();
     let foreign = PROXIES.iter().filter(|n| bin.join(n).exists() && !manifest.has(n)).map(|n| (*n).to_owned()).collect();
     let other = manifest.version.is_none() && neural_in(bin);
-    State { manifest, changed, foreign, other }
+    let dlss = std::fs::read(bin.join("OptiScaler.ini")).is_ok_and(|b| dlss_in(&String::from_utf8_lossy(&b)));
+    let hub_dlss = std::env::var_os("LOCALAPPDATA").is_some_and(|l| holds(&PathBuf::from(l).join(NEURALHUB), "nvngx_dlss.dll", 4));
+    State { manifest, changed, foreign, other, dlss, hub_dlss }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -850,6 +922,37 @@ mod tests {
         std::fs::remove_file(bin.join("OptiScaler.ini")).unwrap();
         assert!(remove(&bin).unwrap().kept.is_empty());
         assert!(!bin.join(MANIFEST).exists());
+        let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn dlss_on_amd_is_three_lines_and_a_file_found_in_neuralhub() {
+        let text = crate::optiscaler::set_keys("[Upscalers]\r\nDx12Upscaler = auto\r\n\r\n[DLSS]\r\nEnabled = auto\r\nNeuralHubEnabled = false\r\n", &DLSS_ON);
+        assert!(dlss_in(&text), "{text}");
+        assert!(!dlss_in(&crate::optiscaler::set_keys(&text, &DLSS_OFF)));
+        let dir = scratch("hub");
+        let sr = dir.join("store").join("sr");
+        std::fs::create_dir_all(&sr).unwrap();
+        assert!(!holds(&dir, "nvngx_dlss.dll", 4));
+        std::fs::write(sr.join("NVNGX_DLSS.dll"), b"x").unwrap();
+        assert!(holds(&dir, "nvngx_dlss.dll", 4) && !holds(&dir, "nvngx_dlss.dll", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_top_bar_is_set_in_the_ini_as_amdnrs_menu_writes_it() {
+        let bin = scratch("bar");
+        assert!(!bar_on(&bin) && set_ini(&bin, &BAR_ON).is_err(), "no ini, nothing written");
+        std::fs::write(bin.join("OptiScaler.ini"), "[Menu]\r\nLanguage = en\r\nShowFps = false\r\nFpsOverlayHorizontal = true\r\nFpsOverlayPos = auto\r\n\r\n[Hooks]\r\nEarlyHooking = auto\r\n").unwrap();
+        assert!(!bar_on(&bin));
+        set_ini(&bin, &BAR_ON).unwrap();
+        assert!(bar_on(&bin));
+        let text = std::fs::read_to_string(bin.join("OptiScaler.ini")).unwrap();
+        assert_eq!(ini_value(&text, "Menu", "FpsOverlayPos").as_deref(), Some("0"));
+        assert_eq!(ini_value(&text, "Hooks", "EarlyHooking").as_deref(), Some("auto"));
+        assert!(text.contains("Language = en\r\n"), "{text}");
+        set_ini(&bin, &BAR_OFF).unwrap();
+        assert!(!bar_on(&bin));
         let _ = std::fs::remove_dir_all(&bin);
     }
 
