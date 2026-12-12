@@ -281,8 +281,8 @@ reflection or post-processing passes.
   TAA in motion, at some cost in frame time. FSR 4 is used where the card
   supports it, FSR 3.1 elsewhere.
 - **One anti-aliasing at a time.** While FSR, DLSS or DittoSR runs, the
-  title's own TAA pass is left out, so the picture is not smoothed twice
-  (`CLANCY_KEEP_GAME_TAA=1` keeps it).
+  title takes its FidelityFX path, where its own TAA pass does not run, so
+  the picture is not smoothed twice.
 - **Upscaling** (FSR quality / balanced / performance) renders below the
   output size for more frames per second.
 - **SDR or HDR10.** The F10 menu's *Output* row picks SDR (gamma 2.4) or HDR10
