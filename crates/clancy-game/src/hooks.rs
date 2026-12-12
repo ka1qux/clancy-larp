@@ -2101,36 +2101,94 @@ const HOOKS: &[Hooks] = &[Hooks {
         force_stereo_rva: 0x9AE_A534,
     }),
     first_person: Some(FirstPerson {
-        // push r15, r14, rsi, rdi, rbx.
-        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
-        view_state: 0x507_3C20,
-        view_mode_at: 0x98,
+        text_lookup: Function {
+            rva: 0x375_80d0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        vis_check: Function {
+            rva: 0x23a_36d0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28],
+            rip_relative: &[],
+        },
+        cond_attr_id_at: 0x98c_bba0,
+        input_call: FirstPersonCall { rva: 0x422_42de, bytes: [0xe8, 0xbd, 0x86, 0xf2, 0xfb] },
+        has_input_action: 0x014_c9a0,
+        cycle_call: FirstPersonCall { rva: 0x422_43d9, bytes: [0xe8, 0xe2, 0x01, 0x00, 0x00] },
+        cycle_view_mode: 0x422_45c0,
+        enforce_call: FirstPersonCall { rva: 0x422_4467, bytes: [0xe8, 0xb4, 0x01, 0x00, 0x00] },
+        enforce_restrictions: 0x422_4620,
+        set_view_mode: 0x571_1080,
+        gameplay_director_ptr_at: 0x99f_ece8,
+        follow_vehicle_ptr_at: 0x98c_16c0,
+        is_hood_cam: Function {
+            rva: 0x510_c6b0,
+            entry: &[0x80, 0xb9, 0xdc, 0x00, 0x00, 0x00, 0x01],
+            rip_relative: &[],
+        },
+        attach_pos: Function {
+            rva: 0x427_e590,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0xc5, 0xf8, 0x57, 0xc0],
+            rip_relative: &[],
+        },
+        head_pos: 0x427_e850,
+        pitch_offset: 0x427_f050,
     }),
 }];
 
-/// The title's first-person view, which no control of its reaches
-/// (`clancy_hle::firstperson`). Seen working in this build on foot and in a
-/// car (2026-12-04, under another layer, from the same hook). What did not
-/// work there: asking for the camera's hash at the camera switch
-/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
-/// +0xBEE) leaves the camera at the hips; the class
-/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
-///
-/// Its field of view is not this hook's (issue #490): `clancy_hle::fov`
-/// widens it, and the third-person one, where the viewport is made from
-/// the camera frame.
+/// A 5-byte relative `call` (`E8 rel32`) replaced in place inside
+/// `camViewModeManager::Update`.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonCall {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+}
+
+impl FirstPersonCall {
+    /// Absolute RVA targeted by this `E8 rel32` call instruction.
+    pub const fn target(&self) -> usize {
+        let disp = i32::from_le_bytes([self.bytes[1], self.bytes[2], self.bytes[3], self.bytes[4]]);
+        (self.rva + 5).wrapping_add_signed(disp as isize)
+    }
+}
+
+/// Native first-person view-mode cycle (`camViewModeManager`), driver
+/// head-bone vehicle attachment (`camFirstPersonPositionBehavior`), and
+/// pause-menu Camera settings unlock (ported from ReVIctory 36463ab + 32ee289).
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
-    /// The camera selector, on the title's camera thread: it picks the
-    /// first-person camera (metadata hash 0xE7F48565, the one the phone
-    /// uses in a car) when the title's own test (title+0xB79480) finds the
-    /// view mode 2. Its arguments are not known: the hook keeps every
-    /// register.
-    pub select: Function,
-    /// Offset in the image of the accessor (no arguments) of the object
-    /// that holds the view mode, a u32 at `view_mode_at` in it.
-    pub view_state: usize,
-    pub view_mode_at: usize,
+    /// `CText::TryGet` (`FUN_1437580d0`): fallback English strings for unlocked FP settings.
+    pub text_lookup: Function,
+    /// Settings widget visibility check (`FUN_1423a36d0`): unlocks `vis_cond == 29` items.
+    pub vis_check: Function,
+    /// Global condition attribute JOAAT ID (`DAT_1498cbba0`).
+    pub cond_attr_id_at: usize,
+    /// View-toggle input check call site inside `camViewModeManager::Update`.
+    pub input_call: FirstPersonCall,
+    /// `HasInputAction` (`FUN_14014c9a0`).
+    pub has_input_action: usize,
+    /// View-mode cycle call site inside `camViewModeManager::Update`.
+    pub cycle_call: FirstPersonCall,
+    /// `CycleViewMode` (`FUN_1442245c0`).
+    pub cycle_view_mode: usize,
+    /// First-person restriction enforcement call site inside `camViewModeManager::Update`.
+    pub enforce_call: FirstPersonCall,
+    /// `EnforceFirstPersonRestrictions` (`FUN_144224620`).
+    pub enforce_restrictions: usize,
+    /// `SetViewMode` (`FUN_145711080`).
+    pub set_view_mode: usize,
+    /// Global `camGameplayDirector*` (`DAT_1499fece8`).
+    pub gameplay_director_ptr_at: usize,
+    /// Global current follow vehicle pointer (`DAT_1498c16c0`).
+    pub follow_vehicle_ptr_at: usize,
+    /// `IsHoodCam` (`FUN_14510c6b0`): suppressed while native first-person view is active.
+    pub is_hood_cam: Function,
+    /// `camFirstPersonPositionBehavior` attach position (`FUN_14427e590`).
+    pub attach_pos: Function,
+    /// Ped head/eye bone transform helper (`FUN_14427e850`).
+    pub head_pos: usize,
+    /// First-person pitch offset curve helper (`FUN_14427f050`).
+    pub pitch_offset: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2199,6 +2257,19 @@ mod tests {
         assert!(phases.names.contains(&(78, "g-buffer, ray-tracing structures")));
         for pair in phases.names.windows(2) {
             assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
+        }
+    }
+
+    #[test]
+    fn first_person_call_sites_reach_their_targets() {
+        for h in HOOKS {
+            let Some(fp) = h.first_person else { continue };
+            assert_eq!(fp.input_call.bytes[0], 0xE8);
+            assert_eq!(fp.input_call.target(), fp.has_input_action);
+            assert_eq!(fp.cycle_call.bytes[0], 0xE8);
+            assert_eq!(fp.cycle_call.target(), fp.cycle_view_mode);
+            assert_eq!(fp.enforce_call.bytes[0], 0xE8);
+            assert_eq!(fp.enforce_call.target(), fp.enforce_restrictions);
         }
     }
 }
