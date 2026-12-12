@@ -166,9 +166,11 @@ clancy itself knows AMDNR's DLL by its version resource as it knows OptiScaler's
 6. Advanced page, **Performance bar at the top (AMDNR)**: AMDNR's own frame-rate overlay as a slim row along the top of the screen (`[Menu]` `ShowFps=true`, `FpsOverlayHorizontal=true`, `FpsOverlayPos=0` in `OptiScaler.ini`), clancy's panel off at the start. Clancy's own panel is drawn by `clancy.exe` and cannot be made into a bar from the launcher.
 7. F10 → HUD → *VRAM by pool* off (a `clancy.exe` built after 1.7.8) keeps F9's medium panel to the card's memory line, for scenes where the panel covers the game's button prompts; F10 also moves the panel to another corner.
 
-### DLSS on AMD (experimental)
+### NeuralHub's own mod loader
 
-Mods page, below AMDNR, **DLSS on AMD (experimental)**: clancy keeps asking for FSR, and AMDNR answers with NVIDIA's DLSS upscaler run on the Radeon by NeuralHub. It needs NeuralHub on the PC with a DLSS upscaler file (`nvngx_dlss.dll`, your own, from a game of yours) imported into it; the switch is offered once the launcher finds one below `%LOCALAPPDATA%\Danielblnc\NeuralHub`. It sets `[Upscalers] Dx12Upscaler=dlss`, `[DLSS] Enabled=true` and `NeuralHubEnabled=true` in `OptiScaler.ini`; off puts back `auto`, `auto` and `false`. **Not tried with clancy.**
+NeuralHub's *Neural Rendering Supermod* page can install its own mod loader into a game's folder: `bin\winmm.dll`, menu on **End**. Doing so deletes AMDNR's `dxgi.dll` ("an old DLSS-NR on AMD install"), so it is AMDNR or NeuralHub's loader, not both. The launcher names it on the Mods page and will not install AMDNR while it is there.
+
+Tried with clancy 1.6.3 on an RX 9070 XT (December 2026): the loader hooks `clancy.exe` and DLSS-NR ran (8.1 ms a frame, against 5.5 ms through AMDNR at Balanced and 75 %). NeuralHub's upscaler (DLSS-SR, or its own FSR) read *Not running: enable FSR, DLSS or XeSS upscaling in the game* while clancy ran FSR 4.1.2: it does not take clancy's FSR, so DLSS upscaling on AMD does not work with clancy this way. On RDNA 4, FSR 4 is the upscaler to keep. Set NeuralHub's upscaling and ray reconstruction to *Passthrough* and its frame generation to *Off* so clancy's own frame generation and frame-rate cap stay in charge. To go back to AMDNR, remove the loader on NeuralHub's page for the game (the … button) and turn AMDNR on again on clancy's Mods page; keep NeuralHub on the PC, since AMDNR takes Daniel 0.9 from it.
 
 ### Daniel's runtime
 

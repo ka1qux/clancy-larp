@@ -155,9 +155,10 @@ a ajuda de linha de comando e fecha.
   launchers e programas parecidos que estão abertos, com a memória de cada um;
   você marca quais fechar. Programas do Windows, drivers e antivírus nunca
   aparecem.
-- **Com o AMDNR:** *Barra de desempenho no topo* (página Avançado) e *DLSS em
-  AMD (experimental)* (página Mods, precisa do NeuralHub com o seu
-  `nvngx_dlss.dll`).
+- **Com o AMDNR:** *Barra de desempenho no topo* (página Avançado). O
+  carregador do próprio NeuralHub (`winmm.dll`, menu no End) ocupa o lugar do
+  AMDNR: é um ou outro. O DLSS de upscaling pelo NeuralHub não pega o FSR do
+  Clancy; em placas RDNA 4, fique com o FSR 4.
 - Os seus saves ficam na pasta do Clancy (`data\`). **Atualizações:** o
   launcher procura uma versão nova ao abrir; em *Ferramentas > Atualizações*
   ele baixa, confere o SHA-256 e instala por cima da pasta (saves,

@@ -2057,7 +2057,6 @@ impl App {
         let amdnr_here = view.amdnr.manifest.version.is_some() || view.amdnr.other;
         self.optiscaler_cards(ui, &layer, &view.opti, amdnr_here);
         self.amdnr_card(ui, &layer, &view.amdnr);
-        self.dlss_amd_card(ui, &layer, &view.amdnr);
         head(ui, self.t("grp_mods"), false);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
         let keys = ["b_open", "b_refresh"];
@@ -2151,6 +2150,7 @@ impl App {
         let unlocker = st.manifest.unlocker.is_some();
         let mfg_state = match &st.manifest.unlocker {
             Some(v) => fmt(self.t("mfg_state_on"), &[v]),
+            None if amdnr::neuralhub_in(&layer.bin) => self.t("mfg_state_neuralhub").to_owned(),
             None if !st.foreign_unlocker.is_empty() => self.t("mfg_state_foreign").to_owned(),
             None => self.t("os_state_none").to_owned(),
         };
@@ -2204,39 +2204,6 @@ impl App {
     /// AMDNR (OptiScaler for AMD Radeon: neural rendering, FSR 4, XeFG): a switch that downloads
     /// its newest release and installs it into `bin` (asked first), or removes what the launcher
     /// installed. Off on a card that is not AMD's, unless installed: it can always be turned off.
-    /// Experimental DLSS on AMD (see [`amdnr::DLSS_ON`]): offered where AMDNR is in `bin`, and
-    /// turned on only where NeuralHub on this PC holds a DLSS upscaler file.
-    fn dlss_amd_card(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &amdnr::State) {
-        if st.manifest.version.is_none() && !st.other {
-            return;
-        }
-        let busy = self.task.is_some();
-        let (on_word, off_word) = (self.t("on"), self.t("off"));
-        let state = self.t(if st.hub_dlss { "dlss_amd_found" } else { "dlss_amd_missing" });
-        let note = format!("{}\n{state}", self.t("dlss_amd_note"));
-        let mut on = st.dlss;
-        let mut click = None;
-        card(ui, self.t("dlss_amd"), &note, (st.hub_dlss || st.dlss) && !busy, |ui| {
-            if toggle(ui, &mut on, on_word, off_word) {
-                click = Some(on);
-            }
-        });
-        let Some(on) = click else { return };
-        if paths::game_running() {
-            self.say(self.t("m_close_game"), Kind::Warning);
-            return;
-        }
-        match amdnr::set_ini(&layer.bin, if on { &amdnr::DLSS_ON[..] } else { &amdnr::DLSS_OFF[..] }) {
-            Ok(()) if on => {
-                self.s.set("upscaler", self.s.get("upscaler").replacen("dlss ", "fsr ", 1));
-                self.say(self.t("m_dlss_amd_on"), Kind::Info);
-            }
-            Ok(()) => {}
-            Err(e) => self.say(fmt(self.t("m_os_failed"), &[&format!("{e:#}")]), Kind::Warning),
-        }
-        self.mods_view = None;
-    }
-
     fn amdnr_card(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &amdnr::State) {
         let busy = self.task.is_some();
         let (on_word, off_word) = (self.t("on"), self.t("off"));
@@ -2244,6 +2211,8 @@ impl App {
         let state = match &st.manifest.version {
             Some(v) if st.changed.is_empty() => fmt(self.t("nr_state_on"), &[v]),
             Some(v) => fmt(self.t("nr_state_changed"), &[v, &st.changed.join(", ")]),
+            // NeuralHub's own loader took AMDNR's place: one or the other.
+            None if st.hub_loader => self.t("nr_state_hub").to_owned(),
             // AMDNR put there by its own launcher: it runs, and is that launcher's to change.
             None if st.other => self.t("nr_state_other").to_owned(),
             None if !st.foreign.is_empty() => fmt(self.t("os_state_foreign"), &[&st.foreign.join(", ")]),
@@ -2269,7 +2238,9 @@ impl App {
             return;
         }
         let bin = layer.bin.display().to_string();
-        if on && !st.foreign.is_empty() {
+        if on && st.hub_loader {
+            self.say(fmt(self.t("m_nr_hub"), &[&bin]), Kind::Warning);
+        } else if on && !st.foreign.is_empty() {
             let key = if st.other { "m_nr_other" } else { "m_os_foreign" };
             self.say(fmt(self.t(key), &[&st.foreign.join(", "), &bin]), Kind::Warning);
         } else if on {

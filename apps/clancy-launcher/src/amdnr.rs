@@ -466,32 +466,16 @@ pub fn set_ini(bin: &Path, keys: &[(&str, &str, &str)]) -> Result<()> {
     std::fs::write(&path, crate::optiscaler::set_keys(&text, keys)).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Experimental: DLSS on AMD. Clancy keeps asking for FSR; AMDNR takes the FidelityFX call and
-/// runs NVIDIA's DLSS upscaler on the Radeon through Daniel Blanco's NeuralHub, which needs a
-/// DLSS upscaler file (`nvngx_dlss.dll`, the player's own, from a game of theirs) imported into
-/// it. OptiScaler's own settings: the DirectX 12 upscaler DLSS, its DLSS input on, and AMDNR's
-/// NeuralHub bridge on. Not tried with clancy; off puts the three back to AMDNR's choice.
-pub const DLSS_ON: [(&str, &str, &str); 3] = [("Upscalers", "Dx12Upscaler", "dlss"), ("DLSS", "Enabled", "true"), ("DLSS", "NeuralHubEnabled", "true")];
-pub const DLSS_OFF: [(&str, &str, &str); 3] = [("Upscalers", "Dx12Upscaler", "auto"), ("DLSS", "Enabled", "auto"), ("DLSS", "NeuralHubEnabled", "false")];
-
-/// NeuralHub's folder below `%LOCALAPPDATA%` (its runtime is `runtime\v0.9.0` there).
-const NEURALHUB: &str = r"Danielblnc\NeuralHub";
-
-fn dlss_in(text: &str) -> bool {
-    ini_value(text, "Upscalers", "Dx12Upscaler").is_some_and(|v| v.eq_ignore_ascii_case("dlss")) && ini_value(text, "DLSS", "NeuralHubEnabled").is_some_and(|v| v.eq_ignore_ascii_case("true"))
-}
-
-/// Whether a file named `name` is in `dir` or its folders, `depth` levels down at most.
-fn holds(dir: &Path, name: &str, depth: u32) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    entries.flatten().any(|e| {
-        let path = e.path();
-        if path.is_dir() {
-            depth > 0 && holds(&path, name, depth - 1)
-        } else {
-            e.file_name().to_string_lossy().eq_ignore_ascii_case(name)
-        }
-    })
+/// Whether Daniel Blanco's NeuralHub has its own mod loader in `bin` (`winmm.dll`, which its
+/// "Neural Rendering Supermod" page installs in a game's folder): it takes the place of AMDNR,
+/// and deletes AMDNR's `dxgi.dll` as "an old DLSS-NR on AMD install" when it is put in (the user,
+/// December 2026). One or the other: AMDNR with its menu on Insert, or NeuralHub's on End. Known
+/// by NeuralHub's name in the DLL (UTF-16 as a version resource keeps it, or plain text).
+pub fn neuralhub_in(bin: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(bin.join("winmm.dll")) else { return false };
+    let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+    let wide: Vec<u8> = "neuralhub".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    lower.windows(9).any(|w| w == b"neuralhub") || lower.windows(wide.len()).any(|w| w == wide.as_slice())
 }
 
 /// AMDNR's neural rendering runtimes' own DLLs, as they sit beside `dxgi.dll`.
@@ -509,10 +493,8 @@ pub struct State {
     /// AMDNR is there, put by another program (AMDNR's own launcher): [`neural_in`] without
     /// the launcher's manifest.
     pub other: bool,
-    /// The experimental DLSS on AMD is on in `OptiScaler.ini` ([`DLSS_ON`]).
-    pub dlss: bool,
-    /// NeuralHub on this PC holds a DLSS upscaler file (`nvngx_dlss.dll`) it was given.
-    pub hub_dlss: bool,
+    /// NeuralHub's own mod loader is in `bin` ([`neuralhub_in`]).
+    pub hub_loader: bool,
 }
 
 pub fn state(bin: &Path) -> State {
@@ -520,9 +502,8 @@ pub fn state(bin: &Path) -> State {
     let changed = manifest.files.iter().filter(|e| sha_of(&bin.join(&e.name)).as_deref() != Some(e.sha.as_str())).map(|e| e.name.clone()).collect();
     let foreign = PROXIES.iter().filter(|n| bin.join(n).exists() && !manifest.has(n)).map(|n| (*n).to_owned()).collect();
     let other = manifest.version.is_none() && neural_in(bin);
-    let dlss = std::fs::read(bin.join("OptiScaler.ini")).is_ok_and(|b| dlss_in(&String::from_utf8_lossy(&b)));
-    let hub_dlss = std::env::var_os("LOCALAPPDATA").is_some_and(|l| holds(&PathBuf::from(l).join(NEURALHUB), "nvngx_dlss.dll", 4));
-    State { manifest, changed, foreign, other, dlss, hub_dlss }
+    let hub_loader = neuralhub_in(bin);
+    State { manifest, changed, foreign, other, hub_loader }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -665,6 +646,9 @@ pub fn install(bin: &Path, progress: &Progress) -> Result<Vec<String>> {
     let st = state(bin);
     if !st.foreign.is_empty() {
         bail!("{} in {} were not put there by the launcher's AMDNR (another OptiScaler, or the NVIDIA one of this page): nothing was installed", st.foreign.join(", "), bin.display());
+    }
+    if st.hub_loader {
+        bail!("NeuralHub's own mod loader (winmm.dll) is in {}: it takes AMDNR's place, and deletes AMDNR's dxgi.dll. Remove it in NeuralHub first (the game's page, the … button): nothing was installed", bin.display());
     }
     if let Some(v) = &st.manifest.version {
         return Ok(vec![format!("AMDNR {v}: already in {}", bin.display())]);
@@ -926,17 +910,18 @@ mod tests {
     }
 
     #[test]
-    fn dlss_on_amd_is_three_lines_and_a_file_found_in_neuralhub() {
-        let text = crate::optiscaler::set_keys("[Upscalers]\r\nDx12Upscaler = auto\r\n\r\n[DLSS]\r\nEnabled = auto\r\nNeuralHubEnabled = false\r\n", &DLSS_ON);
-        assert!(dlss_in(&text), "{text}");
-        assert!(!dlss_in(&crate::optiscaler::set_keys(&text, &DLSS_OFF)));
-        let dir = scratch("hub");
-        let sr = dir.join("store").join("sr");
-        std::fs::create_dir_all(&sr).unwrap();
-        assert!(!holds(&dir, "nvngx_dlss.dll", 4));
-        std::fs::write(sr.join("NVNGX_DLSS.dll"), b"x").unwrap();
-        assert!(holds(&dir, "nvngx_dlss.dll", 4) && !holds(&dir, "nvngx_dlss.dll", 0));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn neuralhubs_loader_is_known_by_its_name() {
+        let bin = scratch("hub");
+        assert!(!neuralhub_in(&bin));
+        std::fs::write(bin.join("winmm.dll"), b"MZ some other mod").unwrap();
+        assert!(!neuralhub_in(&bin), "another winmm.dll");
+        let wide: Vec<u8> = "ProductName\0NeuralHub\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(bin.join("winmm.dll"), [b"MZ".as_slice(), &wide].concat()).unwrap();
+        assert!(neuralhub_in(&bin));
+        std::fs::write(bin.join("winmm.dll"), b"MZ ... NEURALHUB mod loader").unwrap();
+        assert!(neuralhub_in(&bin));
+        assert!(state(&bin).hub_loader);
+        let _ = std::fs::remove_dir_all(&bin);
     }
 
     #[test]
