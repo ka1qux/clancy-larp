@@ -108,6 +108,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
             ),
             ("look.section.panel_small", &["+panel_small_detail"]),
+            ("look.section.panel_medium", &["+panel_vram_detail"]),
         ],
     ),
     (
