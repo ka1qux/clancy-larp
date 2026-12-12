@@ -333,6 +333,7 @@ v_mon_is_primary = principal
 v_mon_n = Écran {0} : {1} × {2}, {3} Hz
 v_mon_primary = L'écran principal (choix de Windows)
 v_newest = La plus récente
+v_nintendo = Nintendo
 v_off = Désactivé
 v_off_f = Désactivée
 v_on = Activé

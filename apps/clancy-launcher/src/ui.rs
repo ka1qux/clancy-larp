@@ -776,7 +776,7 @@ impl App {
             .into_iter()
             .map(|(v, l)| (v.to_owned(), l))
             .collect(),
-            "prompts" => vec![("auto".into(), t("v_prompts_auto")), ("xbox".into(), t("v_xbox")), ("playstation".into(), t("v_playstation")), ("keys".into(), t("v_keys"))],
+            "prompts" => vec![("auto".into(), t("v_prompts_auto")), ("xbox".into(), t("v_xbox")), ("playstation".into(), t("v_playstation")), ("nintendo".into(), t("v_nintendo")), ("keys".into(), t("v_keys"))],
             "window_mode" => vec![("borderless".into(), t("v_borderless")), ("fullscreen".into(), t("v_fullscreen")), ("windowed".into(), t("v_windowed"))],
             // The monitors of the desktop: the primary first (Windows' own choice), then each by
             // its number, size and name.

@@ -333,6 +333,7 @@ v_mon_is_primary = birincil
 v_mon_n = Monitör {0}: {1} × {2}, {3} Hz
 v_mon_primary = Birincil (Windows'un seçimi)
 v_newest = En yeni
+v_nintendo = Nintendo
 v_off = Kapalı
 v_off_f = Kapalı
 v_on = Açık

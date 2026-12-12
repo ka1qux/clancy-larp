@@ -333,6 +333,7 @@ v_mon_is_primary = основной
 v_mon_n = Монитор {0}: {1} × {2}, {3} Hz
 v_mon_primary = Основной (выбор Windows)
 v_newest = Новейшая
+v_nintendo = Nintendo
 v_off = Выкл.
 v_off_f = Выкл.
 v_on = Вкл.

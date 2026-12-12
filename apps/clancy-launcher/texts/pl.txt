@@ -333,6 +333,7 @@ v_mon_is_primary = główny
 v_mon_n = Monitor {0}: {1} × {2}, {3} Hz
 v_mon_primary = Główny (wybór Windows)
 v_newest = Najnowsza
+v_nintendo = Nintendo
 v_off = Wył.
 v_off_f = Wył.
 v_on = Wł.

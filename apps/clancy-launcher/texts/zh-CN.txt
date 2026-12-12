@@ -333,6 +333,7 @@ v_mon_is_primary = 主显示器
 v_mon_n = 显示器 {0}：{1} × {2}，{3} Hz
 v_mon_primary = 主显示器（由 Windows 决定）
 v_newest = 最新
+v_nintendo = Nintendo
 v_off = 关
 v_off_f = 关
 v_on = 开
