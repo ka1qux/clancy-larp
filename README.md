@@ -219,15 +219,18 @@ game without the launcher ([Running without the launcher](#running-without-the-l
 ## The launcher
 
 `Clancy Launcher.exe` (a native Windows program, no script) opens a dark window in eleven
-languages with five pages in the side bar (`Ctrl+1` to `Ctrl+5`) and **PLAY** at the bottom of
-every page. Settings are rows with a line of help; numbers (field of view, scales, distances,
+languages with five sidebar menus (`Ctrl+1` to `Ctrl+5`) and **PLAY** at the bottom of
+every page. The classic layout shows all sections of a page together by default.
+Turn on **Support > Launcher > Sidebar submenus (experimental)** to open one section at a time.
+The change takes effect immediately and is saved. Click the open menu to collapse it or scroll
+within a long submenu to see more sections. Settings are rows with a line of help; numbers (field of view, scales, distances,
 density) are sliders, two or three choices a segmented control. The window scales sharply at
-125-200 % Windows scaling and opens on the page used last; its choices are kept in
+125-200 % Windows scaling and reopens the last page or section; its choices are kept in
 `launcher.ini` beside it. Those the in-game F10 menu also has are written into the game's own
 settings files, so F10 can still change them while playing; the rest are passed as `CLANCY_*`
 variables.
 
-| Page | What is in it |
+| Menu | What is in it |
 |---|---|
 | **Home** | The game folder, the recommended settings for this PC (graphics card, screen, RAM and processor), Series X or S, the language of the layer's menus, button icons, skipping the intro, and a status panel that checks the layer, the Agility SDK, FSR, DLSS, the graphics card and the shader cache, with a *Get it* next to whatever is missing. *Prepare shaders* compiles ahead the shaders earlier games used. |
 | **Graphics** | Profiles (*Light*, *Balanced*, *High*, *For this PC*); window and monitor, render resolution, frame-rate cap, V-Sync, HDR10, exposure; the upscaler (FSR or DLSS, native to performance), the FSR and DLSS versions (DLSS 310.9.16, 310.5.3 or the lighter 3.7.20), sharpening, frame generation; texture detail and streaming budget; render, grass and texture distance; pedestrian and traffic density; and the game's own F10 options in tabs (best left at the game's values). |

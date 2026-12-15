@@ -129,15 +129,23 @@ a ajuda de linha de comando e fecha.
   pergunta uma vez, na primeira abertura. Em **Gráficos > Perfil** dá para
   ajustar a imagem toda de uma vez (*Leve*, *Equilibrado*, *Alto*), vendo
   antes tudo o que muda.
-- **O launcher** tem cinco páginas: **Início** (pasta do jogo, sugestão,
-  status), **Gráficos** (perfis, janela, upscaler, versões do FSR e do DLSS,
-  geração de quadros, texturas, distância de renderização, da grama e das
-  texturas, densidade de pedestres e de tráfego, e as opções gráficas do
-  próprio jogo, que é melhor deixar no padrão), **Controles** (entrada,
-  mouse, controles e o editor de teclas), **Mods** (o OptiScaler, os
-  controles nativos de teclado e mouse, opcionais, e as pastas de mods) e
-  **Suporte** (idioma, último crash com o que tentar, logs, saves, cache de
-  shaders, atualizações, apoiadores e as opções avançadas).
+- **O launcher** abre no layout clássico, com cinco páginas. Use **Ctrl+1**
+  a **Ctrl+5** para trocar de página. Para abrir cada seção separadamente,
+  ative **Suporte > Launcher > Submenus laterais (experimental)**. A mudança
+  é imediata e fica salva. Clique no menu aberto para recolher a lista.
+  Se ela não couber na janela, role sobre o submenu.
+  - **Início** — Jogo (pasta, recomendação e preferências) e Status
+    (hardware e dependências).
+  - **Gráficos** — Perfil, Janela e imagem, Quadros e luz, Antialiasing e
+    upscaling, Memória da placa, Qualidade ultra, Distância, População e
+    Mais opções do jogo (F10).
+  - **Controles** — Entrada, Teclas (com teclado e mouse nativos ativos),
+    Mouse, Controle e Controles do jogo (F10).
+  - **Mods** — Geração de quadros, Teclado e mouse e Mods nativos.
+  - **Suporte** — Launcher (idioma e layout), Último crash, Logs e arquivos (inclui
+    saves), Cache de shaders, Este launcher (atualizações e ajustes) e
+    Top apoiadores. Em **Avançado** ficam Diagnóstico, Áudio, Clima,
+    Ray tracing, Shaders e pipelines, Processador, Loja offline e Mais variáveis.
 - **F10** no jogo abre o menu do Clancy (imagem, controles, limite de FPS,
   SDR/HDR); **F9** mostra o painel de desempenho.
 - **F6** solta e recaptura o mouse; **[** e **]** mudam a sensibilidade;

@@ -25,14 +25,12 @@ impl App {
         }
     }
 
-    pub(super) fn page_quality(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn section_aa(&mut self, ui: &mut egui::Ui) {
         let fsr = play::has_fsr(self.root.layer.as_ref());
         // The shortcuts take DLSS on an NVIDIA card that has it here (as the profiles and the
         // suggestion do), FSR elsewhere.
         let by = if self.has_nvidia && play::has_dlss(self.root.layer.as_ref()) { "dlss" } else { "fsr" };
         ui.horizontal(|ui| {
-            ui.add_space(0.0);
-            ui.label(RichText::new(self.t("grp_aa").to_uppercase()).font(cond(11.5)).color(c::SUB));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (key, mode) in [("pre_fps", "performance"), ("pre_balanced", "quality"), ("pre_best", "native")] {
                     let value = format!("{by} {mode}");
@@ -112,11 +110,15 @@ impl App {
         if self.s.get("frame_generation") != "off" && self.hw.as_ref().is_some_and(|h| h.vram_gb > 0.0 && h.vram_gb < 9.0) {
             banner(ui, self.t("fg_small_card"), true);
         }
-        head(ui, self.t("grp_memory"), false);
+    }
+
+    pub(super) fn section_memory(&mut self, ui: &mut egui::Ui) {
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         self.picker_card(ui, "stream_budget", "budget", "budget_note", true);
         self.picker_card(ui, "texture_upgrades", "upgrades", "upgrades_note", true);
-        head(ui, self.t("grp_ultra"), false);
+    }
+
+    pub(super) fn section_ultra(&mut self, ui: &mut egui::Ui) {
         let was_ultra = self.s.on("quality_ultra");
         self.toggle_card(ui, "quality_ultra", "ultra", "ultra_note", true);
         if was_ultra

@@ -113,8 +113,6 @@ impl App {
         self.picker_card(ui, "language", "game_language", "game_language_note", true);
         self.picker_card(ui, "prompts", "prompts", "prompts_note", true);
         self.toggle_card(ui, "skip_intro", "skip_intro", "skip_intro_note", true);
-        head(ui, self.t("grp_status"), false);
-        self.status(ui);
     }
 
     pub(super) fn status(&mut self, ui: &mut egui::Ui) {

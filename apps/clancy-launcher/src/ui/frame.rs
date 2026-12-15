@@ -35,8 +35,8 @@ impl App {
         changed
     }
 
-    /// The launcher's language, a row of the Support page.
-    pub(super) fn language_row(&mut self, ui: &mut egui::Ui) {
+    /// Preferences shared by both navigation layouts.
+    pub(super) fn launcher_preferences(&mut self, ui: &mut egui::Ui) {
         let mut lang_value = self.lang.code().to_owned();
         let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
         let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
@@ -52,6 +52,111 @@ impl App {
             }
             self.lang_arg = None;
         }
+        let before = self.submenus();
+        self.toggle_card(ui, "experimental_submenus", "submenus", "submenus_note", true);
+        if self.submenus() != before {
+            self.open_section("grp_launcher_lang");
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn nav_menu(&mut self, ui: &mut egui::Ui) {
+        let submenus = self.submenus();
+        ui.spacing_mut().item_spacing.y = if submenus { 2.0 } else { 4.0 };
+        let reveal = submenus && std::mem::take(&mut self.reveal_section);
+        let mut clicked = None;
+        let mut category = None;
+        // Only the children scroll, so the five category buttons always stay reachable.
+        let row_height = ((ui.available_height() - 112.0) / PAGES.len() as f32 - 2.0).clamp(32.0, 40.0);
+        let room = ui.available_height() - (row_height + 2.0) * PAGES.len() as f32 - 8.0;
+        for (n, page) in PAGES.iter().enumerate() {
+            let selected = self.page == n;
+            let expanded = submenus && selected && !self.nav_collapsed;
+            let width = ui.available_width() - 8.0;
+            let (r, response) = ui.allocate_exact_size(vec2(width, if submenus { row_height } else { 42.0 }), Sense::click());
+            let response = response.on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
+            if response.clicked() {
+                category = Some(n);
+            }
+            let p = ui.painter();
+            if selected || response.hovered() {
+                p.rect_filled(r, CornerRadius::same(9), if selected { c::NAV_SEL } else { c::NAV_HOVER });
+            }
+            let y = r.center().y;
+            let color = if selected || response.hovered() { c::TEXT } else { c::NAV_TEXT };
+            paint_text(ui, pos2(r.left() + 22.0, y), Align2::CENTER_CENTER, &page.glyph.to_string(), icon(12.0), if selected { c::ACCENT } else { c::SUB });
+            paint_text(ui, pos2(r.left() + 42.0, y), Align2::LEFT_CENTER, self.t(page.label), head_font(11.0), color);
+            let x = r.right() - 16.0;
+            if !submenus {
+                if selected {
+                    let bar = Rect::from_min_size(pos2(r.left(), r.top() + 11.0), vec2(3.0, 20.0));
+                    p.rect_filled(bar, CornerRadius::same(1), c::ACCENT);
+                }
+                if page.id == "support" && matches!(self.check, Check::New(_)) {
+                    p.circle_filled(pos2(x, y), 3.5, c::ACCENT);
+                }
+                continue;
+            }
+            let points = if expanded {
+                [pos2(x - 4.0, y - 2.0), pos2(x, y + 2.0), pos2(x + 4.0, y - 2.0)]
+            } else {
+                [pos2(x - 2.0, y - 4.0), pos2(x + 2.0, y), pos2(x - 2.0, y + 4.0)]
+            };
+            p.add(egui::Shape::line(points.to_vec(), Stroke::new(1.5, c::SUB)));
+            if page.id == "support" && matches!(self.check, Check::New(_)) {
+                p.circle_filled(pos2(x - 16.0, y), 3.5, c::ACCENT);
+            }
+            if !expanded {
+                continue;
+            }
+            egui::ScrollArea::vertical().id_salt(page.id).max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let width = ui.available_width() - 8.0;
+                for &(key, _) in page.sections {
+                    if key == "grp_keys" && !play::native_keys_active(&self.s) {
+                        continue;
+                    }
+                    if key == "grp_debug" {
+                        let (r, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
+                        paint_text(ui, pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, &self.t("tab_advanced").to_uppercase(), small(), c::SUB);
+                    }
+                    let active = key == self.section;
+                    let font = if active { strong() } else { desc() };
+                    let label = ui.painter().layout(self.t(key).to_owned(), font, if active { c::TEXT } else { c::NAV_TEXT }, width - 52.0);
+                    let (row, resp) = ui.allocate_exact_size(vec2(width, (label.size().y + 6.0).max(25.0)), Sense::click());
+                    if resp.clicked() {
+                        clicked = Some(key);
+                    }
+                    if active && reveal {
+                        resp.scroll_to_me(None);
+                    }
+                    let p = ui.painter();
+                    let x = row.left() + 22.0;
+                    if active || resp.hovered() {
+                        let bg = Rect::from_min_max(pos2(x + 6.0, row.top()), row.right_bottom());
+                        p.rect_filled(bg, CornerRadius::same(7), if active { c::NAV_SEL } else { c::NAV_HOVER });
+                    }
+                    p.vline(x, row.y_range().expand(1.0), Stroke::new(1.0, c::LINE));
+                    if active {
+                        p.rect_filled(Rect::from_center_size(pos2(x, row.center().y), vec2(3.0, 18.0)), CornerRadius::same(1), c::ACCENT);
+                    }
+                    p.galley(pos2(row.left() + 40.0, row.center().y - label.size().y / 2.0), label, c::TEXT);
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(n) = category {
+            if submenus && self.page == n {
+                self.nav_collapsed = !self.nav_collapsed;
+                self.reveal_section = !self.nav_collapsed;
+            } else {
+                self.open_page(n);
+            }
+            ui.ctx().request_repaint();
+        } else if let Some(key) = clicked {
+            self.open_section(key);
+            ui.ctx().request_repaint();
+        }
     }
 
     pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
@@ -61,36 +166,20 @@ impl App {
         super::brand::paint_mark(ui.painter(), mark);
         let name = paint_text(ui, pos2(mark.right() + 12.0, mark.center().y - 3.0), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
         paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
-        let top = mark.bottom() + 30.0;
-        const ROW: f32 = 42.0;
-        for (n, (_, key, glyph)) in PAGES.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(rect.left() + 14.0, top + (ROW + 4.0) * n as f32), vec2(rect.width() - 26.0, ROW));
-            let resp = ui.interact(r, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
-            if resp.clicked() {
-                self.page = n;
-            }
-            let sel = self.page == n;
-            let p = ui.painter();
-            if sel {
-                p.rect_filled(r, CornerRadius::same(9), c::NAV_SEL);
-                p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + 11.0), vec2(3.0, r.height() - 22.0)), CornerRadius::same(1), c::ACCENT);
-            } else if resp.hovered() {
-                p.rect_filled(r, CornerRadius::same(9), c::NAV_HOVER);
-            }
-            // A new version: a red dot on Support, where the update is.
-            if PAGES[n].0 == "support" && matches!(self.check, Check::New(_)) {
-                p.circle_filled(pos2(r.right() - 16.0, r.center().y), 4.0, c::ACCENT);
-            }
-            paint_text(ui, pos2(r.left() + 22.0, r.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), if sel { c::ACCENT } else { c::SUB });
-            let font = FontId::new(pt(11.0), eframe::egui::FontFamily::Name(if sel { "semibold" } else { "medium" }.into()));
-            paint_text(ui, pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, self.t(key), font, if sel || resp.hovered() { c::TEXT } else { c::NAV_TEXT });
-        }
-        let below = top + (ROW + 4.0) * PAGES.len() as f32 + 12.0;
-        // At the bottom: the Discord server, Support Clancy above it (outlined buttons), the
-        // supporters running above them.
-        let discord = Rect::from_min_size(pos2(rect.left() + 14.0, rect.bottom() - 18.0 - 40.0), vec2(rect.width() - 26.0, 40.0));
+        // Reserve the same space on every page. Short windows show fewer rotating names.
+        let discord = Rect::from_min_size(pos2(rect.left() + 14.0, rect.bottom() - 58.0), vec2(rect.width() - 26.0, 40.0));
         let card = discord.translate(vec2(0.0, -48.0));
-        if discord.top() >= below {
+        let slots = if rect.height() >= 640.0 { 3 } else if rect.height() >= 580.0 { 2 } else { 1 };
+        let shown = self.donors.0.len().min(slots);
+        let podium = Rect::from_min_max(pos2(card.left(), card.top() - 38.0 - 24.0 * shown as f32), pos2(card.right(), card.top() - 12.0));
+        let top = mark.bottom() + 20.0;
+        let show_podium = shown > 0;
+        let bottom = if show_podium { podium.top() } else { card.top() };
+        let menu = Rect::from_min_max(pos2(rect.left() + 12.0, top), pos2(rect.right() - 6.0, bottom - 12.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(menu), |ui| {
+            self.nav_menu(ui);
+        });
+        {
             let resp = ui.interact(discord, ui.scope_id().with("discord"), Sense::click());
             let p = ui.painter();
             if resp.hovered() {
@@ -108,11 +197,7 @@ impl App {
                 paths::open(paths::DISCORD_URL);
             }
         }
-        // Above it the top supporters, three rows in sight running upward through all of them
-        // (still under the pointer): a medal, the name, the amount.
-        let shown = self.donors.0.len().min(3);
-        let podium = Rect::from_min_max(pos2(card.left(), card.top() - 12.0 - 26.0 - 24.0 * shown as f32), pos2(card.right(), card.top() - 12.0));
-        if card.top() >= below {
+        {
             let resp = ui.interact(card, ui.scope_id().with("donate"), Sense::click());
             let p = ui.painter();
             if resp.hovered() {
@@ -128,7 +213,9 @@ impl App {
                 paths::open(paths::DONATE_URL);
             }
         }
-        if shown > 0 && podium.top() >= below {
+        // Above it the top supporters, up to three rows running upward through all of them
+        // (still under the pointer): a medal, the name, the amount.
+        if show_podium {
             let resp = ui.interact(podium, ui.scope_id().with("donors"), Sense::click());
             let p = ui.painter();
             p.rect_filled(podium, CornerRadius::same(10), if resp.hovered() { c::NAV_HOVER } else { c::NAV_SEL });
@@ -161,8 +248,7 @@ impl App {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
             }
             if resp.on_hover_text(self.t("donors_tip")).clicked() {
-                self.page = PAGES.iter().position(|p| p.0 == "support").unwrap_or(self.page);
-                self.scroll_to_donors = true;
+                self.open_section("donors_top");
             }
         }
     }
@@ -232,7 +318,7 @@ impl App {
         ui.painter().circle_filled(pos2(rect.left() + 32.0 + 4.0, rect.center().y), 4.5, if ok { c::GOOD } else { c::ACCENT });
         let sresp = ui.interact(sr.expand(6.0), ui.scope_id().with("status"), Sense::click());
         if !ok && sresp.on_hover_text(self.t("missing_tip")).clicked() {
-            self.page = 0;
+            self.open_section(if self.game_state() == GameExe::Ok { "grp_status" } else { "grp_game" });
         }
         // The Enter keycap beside PLAY, where it fits right of the status.
         if key.left() > sr.right() + 24.0 {

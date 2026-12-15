@@ -20,6 +20,7 @@ pub const STAY_VERSION: &str = "1";
 /// Every key with its default, in the order they are written.
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("ui_language", ""),
+    ("experimental_submenus", "off"),
     ("game_dir", ""),
     ("console", "series-x"),
     ("language", "auto"),
@@ -80,6 +81,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("close_on_play", "off"),
     ("stay_version", STAY_VERSION),
     ("last_tab", "game"),
+    ("last_section", ""),
     ("nv_heap", "ask"),
     ("nv_heap_crash", "0"),
     ("update_check", "on"),
@@ -91,7 +93,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller); the language of the launcher and the hidden keys are not touched.
 pub const RESET_KEEPS: &[&str] =
-    &["ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version"];
+    &["ui_language", "game_dir", "last_tab", "last_section", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {

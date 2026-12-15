@@ -1,11 +1,160 @@
-//! The five pages the side bar shows, made of the older pages' parts: Home (the game folder,
-//! the suggestion, updates and the status), Graphics (the window and the picture), Controls,
-//! Mods (since 1.9; F10's own options are at the end of Graphics and Controls) and Support (logs, saves, the cache,
-//! the GPU timeout, the launcher, and the advanced options behind a switch).
+//! Both layouts use the same section renderers, in a long page or one at a time.
 
 use super::*;
 
+type Section = (&'static str, fn(&mut App, &mut egui::Ui));
+
+pub(super) struct Page {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub glyph: char,
+    pub sections: &'static [Section],
+}
+
+impl Page {
+    pub fn resolve(&self, key: &str) -> Section {
+        self.sections.iter().copied().find(|s| s.0 == key).unwrap_or(self.sections[0])
+    }
+}
+
+pub(super) const PAGES: [Page; 5] = [
+    Page {
+        id: "home", label: "tab_home", glyph: '\u{E80F}',
+        sections: &[("grp_game", App::page_home), ("grp_status", App::status)],
+    },
+    Page {
+        id: "graphics", label: "tab_graphics", glyph: '\u{E7F4}',
+        sections: &[
+            ("prof_title", App::profile_card),
+            ("grp_window", App::section_window),
+            ("grp_frame", App::section_frame),
+            ("grp_aa", App::section_aa),
+            ("grp_memory", App::section_memory),
+            ("grp_ultra", App::section_ultra),
+            ("grp_distance", |app, ui| app.distances(ui, false)),
+            ("grp_population", |app, ui| app.distances(ui, true)),
+            ("grp_game_options", |app, ui| app.game_options(ui, false)),
+        ],
+    },
+    Page {
+        id: "controls", label: "tab_controls", glyph: '\u{E962}',
+        sections: &[
+            ("grp_input", App::section_input),
+            ("grp_keys", App::section_keys),
+            ("grp_mouse", App::section_mouse),
+            ("grp_pad", App::section_pad),
+            ("grp_game_controls", |app, ui| app.game_options(ui, true)),
+        ],
+    },
+    Page {
+        id: "game_mods", label: "tab_game_mods", glyph: '\u{E7FC}',
+        sections: &[
+            ("grp_fg_tools", |app, ui| app.page_mods(ui, true)),
+            ("grp_native_keys", App::native_keys_card),
+            ("grp_mods", |app, ui| app.page_mods(ui, false)),
+        ],
+    },
+    Page {
+        id: "support", label: "tab_support", glyph: '\u{E90F}',
+        sections: &[
+            ("grp_launcher_lang", App::launcher_preferences),
+            ("grp_crash", |app, ui| app.page_tools(ui, "grp_crash")),
+            ("grp_files", |app, ui| app.page_tools(ui, "grp_files")),
+            ("grp_cache", |app, ui| app.page_tools(ui, "grp_cache")),
+            ("grp_launcher", |app, ui| app.page_tools(ui, "grp_launcher")),
+            ("donors_top", App::donors_section),
+            ("grp_debug", App::section_debug),
+            ("grp_audio", App::section_audio),
+            ("grp_weather", App::section_weather),
+            ("grp_rt", App::section_rt),
+            ("grp_pipelines", App::section_pipelines),
+            ("grp_cpu", App::section_cpu),
+            ("grp_store", App::section_store),
+            ("grp_extra", App::section_extra),
+        ],
+    },
+];
+
+pub(super) fn initial(s: &Settings, page_arg: Option<usize>) -> (usize, &'static str) {
+    let last = s.get("last_tab");
+    let last = page_of_old(last).unwrap_or(last);
+    let page = page_arg.filter(|&p| p < PAGES.len()).unwrap_or_else(|| PAGES.iter().position(|p| p.id == last).unwrap_or(0));
+    let key = if s.on("experimental_submenus") { s.get("last_section") } else { "" };
+    (page, PAGES[page].resolve(key).0)
+}
+
 impl App {
+    pub(super) fn submenus(&self) -> bool {
+        self.s.on("experimental_submenus")
+    }
+
+    pub(super) fn open_page(&mut self, page: usize) {
+        self.open_section(PAGES[page].sections[0].0);
+    }
+
+    pub(super) fn open_section(&mut self, key: &'static str) {
+        let Some(page) = PAGES.iter().position(|p| p.sections.iter().any(|s| s.0 == key)) else { return };
+        self.page = page;
+        self.section = key;
+        self.nav_collapsed = false;
+        self.reveal_section = true;
+        self.key_wait = None;
+        self.last_crash = None;
+    }
+
+    pub(super) fn show_page(&mut self, ui: &mut egui::Ui) {
+        let page = &PAGES[self.page];
+        if !self.submenus() {
+            return self.classic_page(ui, page);
+        }
+        let (key, draw) = page.resolve(self.section);
+        if key != "grp_game" {
+            head(ui, self.t(page.label), true);
+            page_title(ui, self.t(key), "");
+        }
+        if page.id == "support" && page.sections.iter().skip_while(|s| s.0 != "grp_debug").any(|s| s.0 == key) {
+            banner(ui, self.t("adv_show_note"), false);
+        }
+        draw(self, ui);
+    }
+
+    fn classic_page(&mut self, ui: &mut egui::Ui, page: &Page) {
+        let reveal = std::mem::take(&mut self.reveal_section);
+        if page.id != "home" {
+            page_title(ui, self.t(page.label), self.t(&format!("sub_{}", page.id)));
+        }
+        if page.id == "game_mods" && self.root.layer.is_none() {
+            banner(ui, self.t("m_no_layer"), true);
+            return;
+        }
+        // The long supporters list belongs below the advanced settings in classic mode.
+        let sections = page.sections.iter();
+        for &(key, draw) in sections.clone().filter(|s| s.0 != "donors_top").chain(sections.filter(|s| s.0 == "donors_top")) {
+            if key == "grp_keys" && !play::native_keys_active(&self.s) {
+                self.key_wait = None;
+                continue;
+            }
+            if key == "grp_crash" && self.last_crash.get_or_insert_with(|| services::last_crash(self.root.layer.as_ref())).is_none() {
+                continue;
+            }
+            let top = ui.cursor().min;
+            if key == "grp_debug" {
+                head(ui, self.t("tab_advanced"), false);
+                banner(ui, self.t("adv_show_note"), false);
+            }
+            // Home and Profile bring their own headings. Catalogue sections only
+            // add a heading after checking that the game supplies those options.
+            if !matches!(key, "grp_game" | "prof_title" | "grp_distance" | "grp_population" | "grp_game_options" | "grp_game_controls") {
+                head(ui, self.t(key), key == page.sections[0].0 || key == "grp_window");
+            }
+            ui.push_id(key, |ui| draw(self, ui));
+            if reveal && key == self.section {
+                let anchor = if key == page.sections[0].0 { ui.min_rect().min } else { top };
+                ui.scroll_to_rect(Rect::from_min_size(anchor, vec2(1.0, 1.0)), Some(Align::Min));
+            }
+        }
+    }
+
     pub(super) fn page_home(&mut self, ui: &mut egui::Ui) {
         self.hero(ui);
         ui.add_space(6.0);
@@ -41,7 +190,7 @@ impl App {
                     self.prepare_shaders();
                 }
                 if button(ui, self.t("tab_support"), false, 0.0, 34.0).clicked() {
-                    self.page = PAGES.iter().position(|p| p.0 == "support").unwrap_or(0);
+                    self.open_section("grp_launcher_lang");
                 }
             });
         });
@@ -94,41 +243,10 @@ impl App {
         ui.add_space(10.0);
     }
 
-    pub(super) fn page_graphics(&mut self, ui: &mut egui::Ui) {
-        self.profile_card(ui);
-        self.page_display(ui);
-        ui.add_space(12.0);
-        self.page_quality(ui);
-        self.distances(ui);
-        self.game_options(ui, false);
-    }
-
-    /// Mods (1.9: the game's options moved to Graphics and Controls).
-    pub(super) fn page_game_mods(&mut self, ui: &mut egui::Ui) {
-        self.page_mods(ui);
-    }
-
-    pub(super) fn page_support(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_launcher_lang"), true);
-        self.language_row(ui);
-        ui.add_space(12.0);
-        self.page_tools(ui);
-        // Shown in full (1.9; behind a switch before, which players did not find), and before the
-        // supporters, whose whole list is long.
-        head(ui, self.t("tab_advanced"), false);
-        banner(ui, self.t("adv_show_note"), false);
-        self.page_advanced(ui);
-        ui.add_space(12.0);
-        self.donors_section(ui);
-    }
-}
-
-impl App {
     /// Support's top supporters: rank, name, message and amount, then the way to support the
     /// project.
     fn donors_section(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("donors_top"), false);
-        let resp = ui.vertical(|ui| {
+        ui.vertical(|ui| {
             if self.donors.0.is_empty() {
                 ui.label(RichText::new(self.t("donors_none")).font(desc()).color(c::SUB));
             }
@@ -170,9 +288,6 @@ impl App {
                 ui.label(RichText::new(self.t("donors_note")).font(desc()).color(c::SUB));
             });
         });
-        if std::mem::take(&mut self.scroll_to_donors) {
-            resp.response.scroll_to_me(Some(Align::Min));
-        }
     }
 }
 
@@ -194,10 +309,147 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_restore_only_a_section_of_the_selected_menu() {
+        let mut saved = Settings::parse("last_tab = support\nlast_section = grp_cache");
+        assert!(!saved.on("experimental_submenus"));
+        assert_eq!(initial(&saved, None), (4, "grp_launcher_lang"));
+        saved.set("experimental_submenus", "on");
+        let restored = Settings::parse(&saved.text());
+        assert_eq!(initial(&restored, None), (4, "grp_cache"));
+        assert_eq!(initial(&restored, Some(0)), (0, "grp_game"));
+        assert_eq!(initial(&Settings::parse("last_tab = tools"), None), (4, "grp_launcher_lang"));
+    }
+
+    #[test]
+    fn navigation_has_unique_translated_sections_and_safe_defaults() {
+        let mut keys = std::collections::HashSet::new();
+        for page in &PAGES {
+            assert_eq!(page.resolve("").0, page.sections[0].0);
+            assert_eq!(page.resolve("unknown").0, page.sections[0].0);
+            for &(key, _) in page.sections {
+                assert!(keys.insert(key), "duplicate section {key}");
+                assert_eq!(page.resolve(key).0, key);
+                for lang in Lang::ALL {
+                    assert_ne!(text(lang, key), key);
+                }
+            }
+        }
+        assert_eq!(keys.len(), 33);
+    }
+
+    #[test]
+    fn classic_groups_settings_and_submenus_isolate_them() {
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        let mut app = App::new(Root::at(Path::new("missing-clancy-install")), Some("pt".into()), Some(4));
+        let render = |app: &mut App| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.show_page(ui));
+            });
+            output.textures_delta.clear();
+            output.shapes.iter().filter_map(|item| match &item.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert!(!app.submenus());
+        let classic = render(&mut app);
+        assert!(classic.contains(&app.t("submenus").to_owned()));
+        assert!(classic.contains(&app.t("grp_files").to_uppercase()));
+        app.s.set("experimental_submenus", "on");
+        let experimental = render(&mut app);
+        assert!(experimental.contains(&app.t("submenus").to_owned()));
+        assert!(!experimental.contains(&app.t("grp_files").to_uppercase()));
+        app.s.set("experimental_submenus", "off");
+        for page in 0..PAGES.len() {
+            app.open_page(page);
+            assert!(!render(&mut app).is_empty());
+        }
+    }
+
+    #[test]
+    fn sidebar_and_sections_render_at_minimum_size_without_game_files() {
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        let mut app = App::new(Root::at(Path::new("missing-clancy-install")), Some("pt".into()), None);
+        app.s.set("experimental_submenus", "on");
+        app.donors.0 = vec![donors::Donor { name: "Test".into(), cents: 100, message: String::new() }; 3];
+        for (n, page) in PAGES.iter().enumerate() {
+            for &(key, _) in page.sections {
+                app.open_section(key);
+                assert_eq!(app.page, n);
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 540.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::Panel::left("nav").exact_size(224.0).frame(egui::Frame::new()).show(ui, |ui| app.nav(ui));
+                    egui::CentralPanel::default().show(ui, |ui| app.show_page(ui));
+                });
+                output.textures_delta.clear();
+                assert!(output.shapes.iter().any(|item| {
+                    matches!(&item.shape, egui::Shape::Text(t) if t.galley.text() == "TOP APOIADORES"
+                        && item.clip_rect.contains(t.pos + t.galley.size() * 0.5))
+                }), "supporters hidden on {key}");
+                assert_eq!(app.section, key);
+            }
+        }
+    }
+
+    #[test]
+    fn support_submenu_opens_individual_pages_and_collapses() {
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        let mut app = App::new(Root::at(Path::new("missing-clancy-install")), Some("pt".into()), Some(0));
+        app.s.set("experimental_submenus", "on");
+        let frame = |app: &mut App, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 540.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Panel::left("nav").exact_size(224.0).frame(egui::Frame::new()).show(ui, |ui| app.nav(ui));
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let click = |app: &mut App, label: &str| {
+            let output = frame(app, vec![]);
+            let pos = output.shapes.iter().find_map(|item| {
+                if let egui::Shape::Text(t) = &item.shape && t.galley.text() == label {
+                    let center = t.pos + t.galley.size() * 0.5;
+                    return item.clip_rect.contains(center).then_some(center);
+                }
+                None
+            }).unwrap_or_else(|| panic!("not visible: {label}"));
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        click(&mut app, "Suporte");
+        assert_eq!(app.section, "grp_launcher_lang");
+        click(&mut app, "Último crash");
+        assert_eq!(app.section, "grp_crash");
+        click(&mut app, "Logs e arquivos");
+        assert_eq!(app.section, "grp_files");
+        click(&mut app, "Suporte");
+        assert!(app.nav_collapsed);
+        click(&mut app, "Suporte");
+        assert!(!app.nav_collapsed);
+        assert_eq!(app.section, "grp_files");
+    }
+
+    #[test]
     fn every_old_page_opens_the_page_that_holds_it_now() {
         for old in ["game", "display", "quality", "controls", "options", "advanced", "mods", "tools"] {
             let new = page_of_old(old).expect(old);
-            assert!(PAGES.iter().any(|p| p.0 == new), "{old} -> {new}");
+            assert!(PAGES.iter().any(|p| p.id == new), "{old} -> {new}");
         }
         assert_eq!(page_of_old("graphics"), None);
     }
