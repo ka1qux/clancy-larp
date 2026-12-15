@@ -55,9 +55,15 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--get-deps") {
         std::process::exit(get_deps(&root));
     }
+    // Leave room for the title bar and taskbar on shorter displays. Before winit
+    // enables per-monitor DPI awareness Windows reports the logical screen size.
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CYSCREEN};
+    // SAFETY: GetSystemMetrics takes only a metric identifier.
+    let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let height = if screen_height > 0 { (screen_height as f32 - 104.0).clamp(540.0, 920.0) } else { 720.0 };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([940.0, 720.0])
+            .with_inner_size([940.0, height])
             .with_min_inner_size([760.0, 540.0])
             .with_title("Clancy")
             .with_icon(std::sync::Arc::new(ui::window_icon())),

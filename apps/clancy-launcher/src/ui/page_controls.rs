@@ -3,24 +3,24 @@
 use super::*;
 
 impl App {
-    pub(super) fn page_controls(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_input"), true);
+    pub(super) fn section_input(&mut self, ui: &mut egui::Ui) {
         let native = play::native_keys_active(&self.s);
         self.picker_card(ui, "input", "input", if native { "input_native" } else { "input_note" }, !native);
         self.toggle_card(ui, "first_person", "first_person", "first_person_note", true);
-        // The native controls' keys, while that mod (Mods) is on.
-        if native {
-            head(ui, self.t("grp_keys"), false);
-            ui.add(egui::Label::new(RichText::new(self.t("keys_note")).font(desc()).color(c::SUB)).wrap());
-            ui.add_space(8.0);
-            self.key_editor(ui);
-        } else {
-            self.key_wait = None;
-        }
-        head(ui, self.t("grp_mouse"), false);
+    }
+
+    pub(super) fn section_keys(&mut self, ui: &mut egui::Ui) {
+        ui.add(egui::Label::new(RichText::new(self.t("keys_note")).font(desc()).color(c::SUB)).wrap());
+        ui.add_space(8.0);
+        self.key_editor(ui);
+    }
+
+    pub(super) fn section_mouse(&mut self, ui: &mut egui::Ui) {
         self.picker_card(ui, "mouse_sens", "sens", "", true);
         self.toggle_card(ui, "invert_y", "invert", "invert_note", true);
-        head(ui, self.t("grp_pad"), false);
+    }
+
+    pub(super) fn section_pad(&mut self, ui: &mut egui::Ui) {
         // Under SDL the DualSense's trigger effects and light bar are not sent: the switch is off there.
         let sdl = self.s.on("sdl_pads");
         self.toggle_card(ui, "ds_triggers", "triggers", if sdl { "triggers_sdl" } else { "triggers_note" }, !sdl);
@@ -37,7 +37,6 @@ impl App {
             banner(ui, &format!("… {p}"), false);
         }
         banner(ui, self.t("pad_note"), false);
-        self.game_options(ui, true);
     }
 
 

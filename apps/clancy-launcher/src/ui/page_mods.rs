@@ -5,7 +5,7 @@ use super::*;
 impl App {
     /// The mods `clancy.exe` loads from its mods folders, each with its switch (a mod turned off
     /// is renamed to `.off`), the switch for all of them, and the folder.
-    pub(super) fn page_mods(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn page_mods(&mut self, ui: &mut egui::Ui, show_opti: bool) {
         let Some(layer) = self.root.layer.clone() else {
             banner(ui, self.t("m_no_layer"), true);
             return;
@@ -21,9 +21,9 @@ impl App {
                 v
             }
         };
-        self.optiscaler_cards(ui, &layer, &view.opti);
-        self.native_keys_card(ui);
-        head(ui, self.t("grp_mods"), false);
+        if show_opti {
+            return self.optiscaler_cards(ui, &layer, &view.opti);
+        }
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
         let keys = ["b_open", "b_refresh"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(100.0, f32::max);
@@ -89,7 +89,6 @@ impl App {
     /// installed: it can always be turned off.
     pub(super) fn optiscaler_cards(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &optiscaler::State) {
         use optiscaler::Part;
-        head(ui, self.t("grp_fg_tools"), true);
         let busy = self.task.is_some();
         let (on_word, off_word) = (self.t("on"), self.t("off"));
         let installed = st.manifest.optiscaler.is_some();
@@ -166,8 +165,11 @@ impl App {
 
     /// The native keyboard and mouse controls, an optional mod for keyboard and mouse players
     /// (with them the game does not switch to a controller): set up or taken out by the switch.
-    fn native_keys_card(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_native_keys"), false);
+    pub(super) fn native_keys_card(&mut self, ui: &mut egui::Ui) {
+        if self.root.layer.is_none() {
+            banner(ui, self.t("m_no_layer"), true);
+            return;
+        }
         let was = self.s.on("native_keys");
         self.toggle_card(ui, "native_keys", "native_keys", "native_keys_note", self.task.is_none() && self.ok());
         if was != self.s.on("native_keys") && self.task.is_none() {

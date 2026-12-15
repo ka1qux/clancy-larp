@@ -3,15 +3,16 @@
 use super::*;
 
 impl App {
-    pub(super) fn page_display(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_window"), true);
+    pub(super) fn section_window(&mut self, ui: &mut egui::Ui) {
         self.picker_card(ui, "window_mode", "window", "window_note", true);
         if system::displays().len() > 1 || self.s.get("monitor") != "primary" {
             self.picker_card(ui, "monitor", "monitor", "monitor_note", true);
         }
         self.picker_card(ui, "resolution", "resolution", "resolution_note", true);
         self.toggle_card(ui, "screen_size", "screen", "screen_note", true);
-        head(ui, self.t("grp_frame"), false);
+    }
+
+    pub(super) fn section_frame(&mut self, ui: &mut egui::Ui) {
         // The cap: any whole number of frames a second, typed, dragged or stepped one by one.
         let mut rate = play::frame_rate(self.s.get("frame_rate"));
         card(ui, self.t("rate"), self.t("rate_note"), true, |ui| {

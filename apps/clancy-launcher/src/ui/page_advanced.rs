@@ -3,15 +3,20 @@
 use super::*;
 
 impl App {
-    pub(super) fn page_advanced(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_debug"), false);
+    pub(super) fn section_debug(&mut self, ui: &mut egui::Ui) {
         self.toggle_card(ui, "perf_panel", "perf", "perf_note", true);
         self.toggle_card(ui, "metrics", "metrics", "metrics_note", true);
-        head(ui, self.t("grp_audio"), false);
+    }
+
+    pub(super) fn section_audio(&mut self, ui: &mut egui::Ui) {
         self.picker_card(ui, "audio_lock", "audio_lock", "audio_lock_note", true);
-        head(ui, self.t("grp_weather"), false);
+    }
+
+    pub(super) fn section_weather(&mut self, ui: &mut egui::Ui) {
         self.toggle_card(ui, "weather_fix", "weather", "weather_note", true);
-        head(ui, self.t("grp_rt"), false);
+    }
+
+    pub(super) fn section_rt(&mut self, ui: &mut egui::Ui) {
         // A card the layer uses no micromaps on: the switch grey and off, saying why; what was
         // chosen stays saved. Not told without the Agility SDK, whose runtime reports the tier.
         if self.hw.as_ref().is_some_and(|h| h.omm == Some(false)) && play::has_agility(self.root.layer.as_ref()) {
@@ -22,7 +27,9 @@ impl App {
         } else {
             self.toggle_card(ui, "rt_omm", "rt_omm", "rt_omm_note", true);
         }
-        head(ui, self.t("grp_pipelines"), false);
+    }
+
+    pub(super) fn section_pipelines(&mut self, ui: &mut egui::Ui) {
         // Off and greyed out on a card under 10 GB: over a gigabyte more of its memory.
         let small = self.hw.as_ref().is_some_and(system::holds_few_pipelines);
         if small {
@@ -33,10 +40,14 @@ impl App {
             banner(ui, self.t("all_pipes_small"), false);
         }
         self.picker_card(ui, "pipeline_wait", "wait", "wait_note", true);
-        head(ui, self.t("grp_cpu"), false);
+    }
+
+    pub(super) fn section_cpu(&mut self, ui: &mut egui::Ui) {
         self.toggle_card(ui, "priority", "prio", "prio_note", true);
         self.toggle_card(ui, "mmcss", "mmcss", "mmcss_note", true);
-        head(ui, self.t("grp_store"), false);
+    }
+
+    pub(super) fn section_store(&mut self, ui: &mut egui::Ui) {
         self.toggle_card(ui, "store_ultimate", "store_ultimate", "store_ultimate_note", true);
         self.toggle_card(ui, "store_vice_city", "store_vice_city", "store_vice_city_note", true);
         let mut store_owned = self.s.get("store_owned").to_owned();
@@ -62,7 +73,9 @@ impl App {
             });
         ui.add_space(4.0);
         self.s.set("store_owned", if store_focused { store_owned.as_str() } else { store_owned.trim() });
-        head(ui, self.t("grp_extra"), false);
+    }
+
+    pub(super) fn section_extra(&mut self, ui: &mut egui::Ui) {
         let mut extra = self.s.get("extra").to_owned();
         egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());

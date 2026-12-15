@@ -1,7 +1,4 @@
-//! The window: the header (name, version, status, language), the pages on the left (Game,
-//! Display, Quality, Controls, Advanced, Mods, Tools), the footer (close on play, PLAY), as
-//! `launcher.ps1` drew them, and the work behind them (the update check, the downloads, the
-//! update) on threads of their own so that the window is never held.
+//! Launcher window, asynchronous tasks and dialogs. Navigation lives in pages.rs and frame.rs.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -35,14 +32,7 @@ use theme::*;
 pub use theme::{fonts, style, window_icon};
 use widgets::*;
 
-/// The pages: id, text key, glyph.
-const PAGES: [(&str, &str, char); 5] = [
-    ("home", "tab_home", '\u{E80F}'),
-    ("graphics", "tab_graphics", '\u{E7F4}'),
-    ("controls", "tab_controls", '\u{E962}'),
-    ("game_mods", "tab_game_mods", '\u{E7FC}'),
-    ("support", "tab_support", '\u{E90F}'),
-];
+use pages::PAGES;
 
 enum Check {
     Idle,
@@ -154,6 +144,9 @@ pub struct App {
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
+    section: &'static str,
+    nav_collapsed: bool,
+    reveal_section: bool,
     frames: u32,
     check: Check,
     task: Option<Task>,
@@ -183,8 +176,6 @@ pub struct App {
     /// The supporters' running line of the side bar (empty: none to show), and the list being
     /// fetched (on a thread of its own, once, beside the update check).
     donors: (Vec<donors::Donor>, Option<Receiver<Vec<donors::Donor>>>),
-    /// The side bar's top supporters were clicked: Support scrolls to its supporters' list.
-    scroll_to_donors: bool,
     /// The game started to prepare its shaders (Tools), while it runs, and when it started.
     preparing: Option<(std::process::Child, std::time::Instant)>,
     /// The native keyboard and mouse controls were set up once by themselves this session (or
@@ -233,9 +224,7 @@ impl App {
         let s = Settings::load(&root.ini());
         root.with_data(s.get("data_dir"));
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
-        let last = s.get("last_tab");
-        let last = pages::page_of_old(last).unwrap_or(last);
-        let page = page_arg.filter(|&p| p < PAGES.len()).unwrap_or_else(|| PAGES.iter().position(|p| p.0 == last).unwrap_or(0));
+        let (page, section) = pages::initial(&s, page_arg);
         let layer = root.layer.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -251,6 +240,9 @@ impl App {
             hw: None,
             hw_rx: Some(rx),
             page,
+            section,
+            nav_collapsed: false,
+            reveal_section: true,
             frames: 0,
             check,
             task: None,
@@ -266,7 +258,6 @@ impl App {
             tdr: (None, None),
             last_crash: None,
             donors: (Vec::new(), None),
-            scroll_to_donors: false,
             preparing: None,
             keys_tried: false,
             cache_sizes: None,
@@ -1086,7 +1077,7 @@ impl App {
             match self.game_state() {
                 GameExe::Ok => {}
                 other => {
-                    self.page = 0;
+                    self.open_section("grp_game");
                     let msg = match other {
                         GameExe::Empty(n) => fmt(self.t("m_game_empty"), &[&paths::format_bytes(n)]),
                         GameExe::Cloud => self.t("m_game_cloud").to_owned(),
@@ -1111,7 +1102,7 @@ impl App {
             return;
         }
         if from <= 2 && !play::has_agility(Some(&layer)) {
-            self.page = 0;
+            self.open_section("grp_status");
             self.ask(self.t("m_agility"), Kind::Warning, Then::Play(3));
             return;
         }
@@ -1505,14 +1496,14 @@ impl App {
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
                 for (n, k) in keys.iter().enumerate() {
                     if i.key_pressed(*k) {
-                        self.page = n;
+                        self.open_page(n);
                     }
                 }
                 if i.key_pressed(egui::Key::PageDown) {
-                    self.page = (self.page + 1) % PAGES.len();
+                    self.open_page((self.page + 1) % PAGES.len());
                 }
                 if i.key_pressed(egui::Key::PageUp) {
-                    self.page = (self.page + PAGES.len() - 1) % PAGES.len();
+                    self.open_page((self.page + PAGES.len() - 1) % PAGES.len());
                 }
             } else if i.key_pressed(egui::Key::Enter) && !i.modifiers.any() {
                 play = true;
@@ -1530,9 +1521,12 @@ impl eframe::App for App {
         self.first_frames(&ctx);
         self.poll(&ctx);
         let enter = self.keys(&ctx);
+        if self.section == "grp_keys" && !play::native_keys_active(&self.s) {
+            self.open_section("grp_input");
+        }
         let nav_w = {
-            let widest = PAGES.iter().map(|p| ctx.fonts_mut(|f| f.layout_no_wrap(self.t(p.1).to_owned(), head_font(12.5), c::TEXT).size().x)).fold(0.0, f32::max);
-            (12.0 + 44.0 + widest + 24.0).max(224.0)
+            let widest = PAGES.iter().map(|p| ctx.fonts_mut(|f| f.layout_no_wrap(self.t(p.label).to_owned(), head_font(12.5), c::TEXT).size().x)).fold(0.0, f32::max);
+            (widest + 100.0).max(224.0)
         };
         // The side bar the window's full height (the mark at its top, the pages, the supporters),
         // then the footer (the status and PLAY) under the page.
@@ -1541,28 +1535,20 @@ impl eframe::App for App {
         // The page on a rounded panel of its own, lifted off the window's ground.
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
             egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 22, top: 0, bottom: 20 }).show(ui, |ui| {
-                    ui.set_width((ui.available_width()).max(360.0));
-                    let id = PAGES[self.page].0;
-                    if id != "home" {
-                        page_title(ui, self.t(PAGES[self.page].1), self.t(&format!("sub_{id}")));
-                    }
-                    match self.page {
-                        0 => self.page_home(ui),
-                        1 => self.page_graphics(ui),
-                        2 => self.page_controls(ui),
-                        3 => self.page_game_mods(ui),
-                        _ => self.page_support(ui),
-                    }
+                ui.set_min_size(ui.available_size());
+                let scroll_id = if self.submenus() { self.section } else { PAGES[self.page].id };
+                egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 22, top: 0, bottom: 20 }).show(ui, |ui| {
+                        ui.set_width(ui.available_width().max(360.0));
+                        self.show_page(ui);
+                    });
                 });
             });
-            });
         });
-        self.s.set("last_tab", PAGES[self.page].0);
+        self.s.set("last_tab", PAGES[self.page].id);
+        self.s.set("last_section", self.section);
         // The mods folders read again when the Mods page is next shown.
-        if PAGES[self.page].0 != "game_mods" {
+        if PAGES[self.page].id != "game_mods" {
             self.mods_view = None;
         }
         if enter && self.root.layer.is_some() {

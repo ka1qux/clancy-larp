@@ -37,154 +37,163 @@ impl App {
         }
     }
 
-    pub(super) fn page_tools(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn page_tools(&mut self, ui: &mut egui::Ui, section: &str) {
         let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_report", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_donate", "b_pix_copy"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
-        // The game's last crash, with what to try for its kind and the report.
-        let crash = self.last_crash.get_or_insert_with(|| services::last_crash(layer.as_ref())).clone();
-        if let Some(crash) = crash {
-            head(ui, self.t("grp_crash"), false);
-            let when = paths::local_time(crash.when);
-            let mut what = crash.what.clone();
-            if what.chars().count() > 160 {
-                what = what.chars().take(160).collect::<String>() + "...";
-            }
-            let note = format!("{when}: {what}\n\n{}", self.t(services::crash_hint(&crash.what)));
-            let mut report = false;
-            card(ui, self.t("t_last_crash"), &note, true, |ui| {
-                report = button(ui, self.t("b_report"), false, bw, 32.0).clicked();
-            });
-            if report {
-                self.report(&crash, &when);
-            }
-        }
-        head(ui, self.t("grp_files"), false);
-        self.toggle_card(ui, "save_backup", "save_backup", "save_backup_note", true);
-        self.data_folder_card(ui, bw);
-        self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
         let mut act = "";
-        card(ui, self.t("t_logs"), self.t("t_logs_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "logs";
-            }
-        });
-        card(ui, self.t("t_zip"), self.t("t_zip_note"), true, |ui| {
-            if button(ui, self.t("b_zip"), false, bw, 32.0).clicked() {
-                act = "zip";
-            }
-        });
-        card(ui, self.t("t_saves"), self.t("t_saves_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "saves";
-            }
-            if button(ui, self.t("b_import"), false, bw, 32.0).clicked() {
-                act = "import";
-            }
-        });
-        // The shader caches: Clancy's (this version's and the old ones'), the driver's, and the
-        // preparation of the shaders.
-        head(ui, self.t("grp_cache"), false);
-        let comma = self.comma();
-        let sizes = self.cache_sizes.clone();
-        let note = match &sizes {
-            None => self.t("cache_measuring").to_owned(),
-            Some(z) => fmt(self.t("t_cache_sizes"), &[&cachesize::gb(z.total_mb, comma), &cachesize::gb(z.total_mb.saturating_sub(z.old_mb), comma), &cachesize::gb(z.old_mb, comma)]),
-        };
-        card(ui, self.t("t_cache"), &format!("{note}. {}", self.t("t_cache_note")), true, |ui| {
-            if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
-                act = "cache";
-            }
-            let old = sizes.as_ref().is_some_and(|z| !z.old.is_empty());
-            if ui.add_enabled_ui(old, |ui| button(ui, self.t("b_clear_old"), false, bw, 32.0)).inner.clicked() {
-                act = "cache_old";
-            }
-        });
-        if let Some(z) = &sizes
-            && !z.drivers.is_empty()
-        {
-            // Those under 100 MB are not named (they are emptied with the others).
-            let big: Vec<_> = z.drivers.iter().filter(|(_, _, mb)| *mb >= 100).collect();
-            let shown = if big.is_empty() { z.drivers.iter().collect() } else { big };
-            let list = shown.iter().map(|(name, _, mb)| format!("{name} {} GB", cachesize::gb(*mb, comma))).collect::<Vec<_>>().join(" · ");
-            card(ui, self.t("t_driver_cache"), &format!("{list}. {}", self.t("t_driver_cache_note")), true, |ui| {
-                if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
-                    act = "driver_cache";
+        match section {
+            "grp_crash" => {
+                // The game's last crash, with what to try for its kind and the report.
+                let crash = self.last_crash.get_or_insert_with(|| services::last_crash(layer.as_ref())).clone();
+                if let Some(crash) = crash {
+                    let when = paths::local_time(crash.when);
+                    let mut what = crash.what.clone();
+                    if what.chars().count() > 160 {
+                        what = what.chars().take(160).collect::<String>() + "...";
+                    }
+                    let note = format!("{when}: {what}\n\n{}", self.t(services::crash_hint(&crash.what)));
+                    let mut report = false;
+                    card(ui, self.t("t_last_crash"), &note, true, |ui| {
+                        report = button(ui, self.t("b_report"), false, bw, 32.0).clicked();
+                    });
+                    if report {
+                        self.report(&crash, &when);
+                    }
+                } else {
+                    banner(ui, self.t("crash_none"), false);
                 }
-            });
-        }
-        let preparing = self.preparing.as_ref().map(|(_, began)| clock(began.elapsed()));
-        card(ui, self.t("t_prepare"), self.t("t_prepare_note"), self.preparing.is_none() && self.task.is_none(), |ui| {
-            if button(ui, self.t("b_prepare"), false, bw, 32.0).clicked() {
-                act = "prepare";
             }
-        });
-        if let Some(took) = preparing {
-            banner(ui, &fmt(self.t("m_preparing"), &[&took]), false);
-        }
-        self.cache_folder_card(ui, bw);
-        self.tdr_card(ui, bw);
-        head(ui, self.t("grp_launcher"), false);
-        self.toggle_card(ui, "close_on_play", "close_on_play", "", true);
-        card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
-            if button(ui, self.t("b_reset"), false, bw, 32.0).clicked() {
-                act = "reset";
+            "grp_files" => {
+                self.toggle_card(ui, "save_backup", "save_backup", "save_backup_note", true);
+                self.data_folder_card(ui, bw);
+                self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
+                card(ui, self.t("t_logs"), self.t("t_logs_note"), true, |ui| {
+                    if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
+                        act = "logs";
+                    }
+                });
+                card(ui, self.t("t_zip"), self.t("t_zip_note"), true, |ui| {
+                    if button(ui, self.t("b_zip"), false, bw, 32.0).clicked() {
+                        act = "zip";
+                    }
+                });
+                card(ui, self.t("t_saves"), self.t("t_saves_note"), true, |ui| {
+                    if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
+                        act = "saves";
+                    }
+                    if button(ui, self.t("b_import"), false, bw, 32.0).clicked() {
+                        act = "import";
+                    }
+                });
             }
-        });
-        card(ui, self.t("t_page"), self.t("t_page_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "page";
-            }
-        });
-        card(ui, self.t("t_donate"), self.t("t_donate_note"), true, |ui| {
-            if button(ui, self.t("b_donate"), false, bw, 32.0).clicked() {
-                act = "donate";
-            }
-            if button(ui, self.t("b_pix_copy"), false, bw, 32.0).clicked() {
-                act = "pix";
-            }
-        });
-        let note = format!(
-            "{}{}",
-            fmt(self.t("upd_current"), &[&self.root.version]),
-            match &self.check {
-                Check::Idle => String::new(),
-                Check::Checking(_) => self.t("upd_checking").to_owned(),
-                Check::Latest => self.t("upd_latest").to_owned(),
-                Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
-                Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
-                Check::Dev => self.t("upd_dev").to_owned(),
-            }
-        );
-        let upd_label = match &self.check {
-            Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
-            _ => self.t("b_check").to_owned(),
-        };
-        let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
-        card(ui, self.t("t_update"), &note, true, |ui| {
-            ui.add_enabled_ui(can, |ui| {
-                if button(ui, &upd_label, false, bw, 32.0).clicked() {
-                    act = "update";
+            "grp_cache" => {
+                // The shader caches: Clancy's (this version's and the old ones'), the driver's, and the
+                // preparation of the shaders.
+                let comma = self.comma();
+                let sizes = self.cache_sizes.clone();
+                let note = match &sizes {
+                    None => self.t("cache_measuring").to_owned(),
+                    Some(z) => fmt(self.t("t_cache_sizes"), &[&cachesize::gb(z.total_mb, comma), &cachesize::gb(z.total_mb.saturating_sub(z.old_mb), comma), &cachesize::gb(z.old_mb, comma)]),
+                };
+                card(ui, self.t("t_cache"), &format!("{note}. {}", self.t("t_cache_note")), true, |ui| {
+                    if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
+                        act = "cache";
+                    }
+                    let old = sizes.as_ref().is_some_and(|z| !z.old.is_empty());
+                    if ui.add_enabled_ui(old, |ui| button(ui, self.t("b_clear_old"), false, bw, 32.0)).inner.clicked() {
+                        act = "cache_old";
+                    }
+                });
+                if let Some(z) = &sizes
+                    && !z.drivers.is_empty()
+                {
+                    // Those under 100 MB are not named (they are emptied with the others).
+                    let big: Vec<_> = z.drivers.iter().filter(|(_, _, mb)| *mb >= 100).collect();
+                    let shown = if big.is_empty() { z.drivers.iter().collect() } else { big };
+                    let list = shown.iter().map(|(name, _, mb)| format!("{name} {} GB", cachesize::gb(*mb, comma))).collect::<Vec<_>>().join(" · ");
+                    card(ui, self.t("t_driver_cache"), &format!("{list}. {}", self.t("t_driver_cache_note")), true, |ui| {
+                        if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
+                            act = "driver_cache";
+                        }
+                    });
                 }
-            });
-            if let Check::New(r) = &self.check
-                && button(ui, self.t("b_notes"), false, bw, 32.0).clicked()
-            {
-                paths::open(&r.notes_url());
+                let preparing = self.preparing.as_ref().map(|(_, began)| clock(began.elapsed()));
+                card(ui, self.t("t_prepare"), self.t("t_prepare_note"), self.preparing.is_none() && self.task.is_none(), |ui| {
+                    if button(ui, self.t("b_prepare"), false, bw, 32.0).clicked() {
+                        act = "prepare";
+                    }
+                });
+                if let Some(took) = preparing {
+                    banner(ui, &fmt(self.t("m_preparing"), &[&took]), false);
+                }
+                self.cache_folder_card(ui, bw);
+                self.tdr_card(ui, bw);
             }
-        });
-        // The test channel: test builds (pre-releases) offered as updates too; a check again
-        // when it changes.
-        let tests_were = self.s.on("update_tests");
-        self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
-        if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
-            self.start_check();
-        }
-        if let Some(task) = &self.task
-            && let Work::Update(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
+            "grp_launcher" => {
+                self.toggle_card(ui, "close_on_play", "close_on_play", "", true);
+                card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
+                    if button(ui, self.t("b_reset"), false, bw, 32.0).clicked() {
+                        act = "reset";
+                    }
+                });
+                card(ui, self.t("t_page"), self.t("t_page_note"), true, |ui| {
+                    if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
+                        act = "page";
+                    }
+                });
+                card(ui, self.t("t_donate"), self.t("t_donate_note"), true, |ui| {
+                    if button(ui, self.t("b_donate"), false, bw, 32.0).clicked() {
+                        act = "donate";
+                    }
+                    if button(ui, self.t("b_pix_copy"), false, bw, 32.0).clicked() {
+                        act = "pix";
+                    }
+                });
+                let note = format!(
+                    "{}{}",
+                    fmt(self.t("upd_current"), &[&self.root.version]),
+                    match &self.check {
+                        Check::Idle => String::new(),
+                        Check::Checking(_) => self.t("upd_checking").to_owned(),
+                        Check::Latest => self.t("upd_latest").to_owned(),
+                        Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
+                        Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
+                        Check::Dev => self.t("upd_dev").to_owned(),
+                    }
+                );
+                let upd_label = match &self.check {
+                    Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
+                    _ => self.t("b_check").to_owned(),
+                };
+                let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
+                card(ui, self.t("t_update"), &note, true, |ui| {
+                    ui.add_enabled_ui(can, |ui| {
+                        if button(ui, &upd_label, false, bw, 32.0).clicked() {
+                            act = "update";
+                        }
+                    });
+                    if let Check::New(r) = &self.check
+                        && button(ui, self.t("b_notes"), false, bw, 32.0).clicked()
+                    {
+                        paths::open(&r.notes_url());
+                    }
+                });
+                // The test channel: test builds (pre-releases) offered as updates too; a check again
+                // when it changes.
+                let tests_were = self.s.on("update_tests");
+                self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
+                if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
+                    self.start_check();
+                }
+                if let Some(task) = &self.task
+                    && let Work::Update(_) = task.work
+                {
+                    let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
+                    banner(ui, &format!("… {p}"), false);
+                }
+            }
+            _ => unreachable!(),
         }
         if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);

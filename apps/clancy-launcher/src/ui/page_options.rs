@@ -75,30 +75,38 @@ impl App {
         }
     }
 
-    /// The game's own options (F10's) at the end of a page (1.9: they were a page of their own):
-    /// on Graphics every tab of F10 but its Controls, by F10's tabs; on Controls (`controls`)
-    /// that tab's options alone.
-    pub(super) fn game_options(&mut self, ui: &mut egui::Ui, controls: bool) {
-        let (cat, files) = match self.options_ready(ui) {
-            Ok(ready) => ready,
-            Err(Some(key)) => {
-                if !controls {
-                    head(ui, self.t("grp_game_options"), false);
-                    banner(ui, self.t(key), true);
+    fn catalog_for_page(&mut self, ui: &mut egui::Ui, key: &str) -> Option<(options::Catalog, options::Files)> {
+        match self.options_ready(ui) {
+            Ok(ready) => Some(ready),
+            Err(error) => {
+                if !self.submenus() {
+                    if key != "grp_game_options" || error.is_none() {
+                        return None;
+                    }
+                    head(ui, self.t(key), false);
                 }
-                return;
+                if let Some(key) = error {
+                    banner(ui, self.t(key), true);
+                } else {
+                    ui.spinner();
+                }
+                None
             }
-            Err(None) => return,
-        };
+        }
+    }
+
+    pub(super) fn game_options(&mut self, ui: &mut egui::Ui, controls: bool) {
+        let key = if controls { "grp_game_controls" } else { "grp_game_options" };
+        let Some((cat, files)) = self.catalog_for_page(ui, key) else { return };
         let not_written = self.t("opt_not_written");
         let is_controls = |t: &options::Tab| t.id == "look.tab.controls";
         let mine: Vec<usize> = (0..cat.tabs.len()).filter(|&n| is_controls(&cat.tabs[n]) == controls).collect();
-        let Some(&first_tab) = mine.first() else { return };
         let managed = options::managed(&self.s);
         let shows = |o: &options::Opt| !managed.contains(&o.key.as_str()) && !options::DISTANCES.contains(&o.key.as_str()) && !options::POPULATION.contains(&o.key.as_str());
         // Controls: one tab, no buttons; a tab with nothing left to show is not offered.
         let mine: Vec<usize> = mine.into_iter().filter(|&n| cat.tabs[n].sections.iter().any(|s| s.opts.iter().any(&shows))).collect();
         if mine.is_empty() {
+            if self.submenus() { banner(ui, self.t("opt_all_elsewhere"), false); }
             return;
         }
         let at = if controls {
@@ -106,9 +114,9 @@ impl App {
         } else if mine.contains(&self.opts.tab) {
             self.opts.tab
         } else {
-            mine.first().copied().unwrap_or(first_tab)
+            mine[0]
         };
-        head(ui, self.t(if controls { "grp_game_controls" } else { "grp_game_options" }), false);
+        if !self.submenus() { head(ui, self.t(key), false); }
         banner(ui, self.t("opt_intro"), false);
         if !controls {
             // The game's own graphics options are tuned by it for the console; a change can show
@@ -176,27 +184,28 @@ impl App {
 
 
     /// Graphics' distance sliders: the game's own options, live while it runs.
-    pub(super) fn distances(&mut self, ui: &mut egui::Ui) {
-        let Ok((cat, files)) = self.options_ready(ui) else { return };
+    pub(super) fn distances(&mut self, ui: &mut egui::Ui, population: bool) {
+        let key = if population { "grp_population" } else { "grp_distance" };
+        let Some((cat, files)) = self.catalog_for_page(ui, key) else { return };
         let all: Vec<&options::Opt> = cat.tabs.iter().flat_map(|t| &t.sections).flat_map(|s| &s.opts).collect();
         let found: Vec<&options::Opt> = options::DISTANCES.iter().filter_map(|k| all.iter().find(|o| o.key == *k).copied()).collect();
         let people: Vec<&options::Opt> = options::POPULATION.iter().filter_map(|k| all.iter().find(|o| o.key == *k).copied()).collect();
-        if found.is_empty() && people.is_empty() {
+        if (population && people.is_empty()) || (!population && found.is_empty()) {
+            if self.submenus() { banner(ui, self.t("opt_unavailable"), false); }
             return;
         }
-        head(ui, self.t("grp_distance"), false);
-        for opt in found {
-            let (title, note) = match opt.key.as_str() {
-                "object_detail_distance" => (Some(self.t("dist_render").to_owned()), Some(self.t("dist_render_note").to_owned())),
-                "grass_lod" => (Some(self.t("dist_grass").to_owned()), Some(self.t("dist_grass_note").to_owned())),
-                "texture_distance_all" => (Some(self.t("dist_textures").to_owned()), Some(self.t("dist_textures_note").to_owned())),
-                _ => (None, None),
-            };
-            self.option_row(ui, &files, opt, title.as_deref(), note.as_deref());
-        }
-        // The crowd and traffic (the layer's own options, live while the game runs).
-        if !people.is_empty() {
-            head(ui, self.t("grp_population"), false);
+        if !self.submenus() { head(ui, self.t(key), false); }
+        if !population {
+            for opt in found {
+                let (title, note) = match opt.key.as_str() {
+                    "object_detail_distance" => (Some(self.t("dist_render").to_owned()), Some(self.t("dist_render_note").to_owned())),
+                    "grass_lod" => (Some(self.t("dist_grass").to_owned()), Some(self.t("dist_grass_note").to_owned())),
+                    "texture_distance_all" => (Some(self.t("dist_textures").to_owned()), Some(self.t("dist_textures_note").to_owned())),
+                    _ => (None, None),
+                };
+                self.option_row(ui, &files, opt, title.as_deref(), note.as_deref());
+            }
+        } else {
             for opt in people {
                 let (title, note) = match opt.key.as_str() {
                     "crowd_density" => (self.t("dens_crowd").to_owned(), self.t("dens_crowd_note").to_owned()),
