@@ -17246,6 +17246,7 @@ impl Host {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
                 crate::xefg::before_present();
+                crate::reflex::present_start();
                 presented(p.swap_chain.Present(present_interval(), present_flags()));
                 crate::xefg::after_present();
                 if streamline {
