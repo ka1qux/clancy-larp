@@ -59,7 +59,7 @@ pub(crate) struct Shadow {
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
     data: *mut u8,
-    gpu: u64,
+    pub(crate) gpu_base: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
@@ -1751,11 +1751,15 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    if LOOSE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
+            LOOSE_COUNT.store(0, Ordering::Release);
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
@@ -1787,7 +1791,9 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let removed: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        LOOSE_COUNT.store(map.len(), Ordering::Release);
+        removed
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -1948,7 +1954,7 @@ fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
-        self.gpu + (address - self.start)
+        self.gpu_base + (address - self.start)
     }
 
     /// The title memory the copy is of: its start and length.
@@ -2062,6 +2068,14 @@ impl Shadow {
         list.refresh_asked(self, address as usize, len as usize)
     }
 
+    /// Byte count [`Shadow::refresh`] / [`Shadow::refresh_exact`] passes to
+    /// [`HostList::defer_refresh`] / [`HostList::defer_exact`] for a non-owned
+    /// shadow (`!self.only_held()`): `len` clamped to `[address, self.start + self.len)`.
+    #[inline]
+    pub(crate) fn refresh_len(&self, address: u64, len: u64) -> usize {
+        len.min((self.start + self.len).saturating_sub(address)) as usize
+    }
+
     /// Whether the copy's card buffer is the layer's own (memory the GPU
     /// owns, a buffer of pieces, and unlike [`Shadow::owned`] also a buffer
     /// object's copy and the fed heap): what a list needs of it is only
@@ -2145,7 +2159,7 @@ impl Shadow {
             buffer,
             host_shape: std::sync::OnceLock::new(),
             data,
-            gpu,
+            gpu_base: gpu,
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
@@ -2408,6 +2422,14 @@ impl Shadow {
         );
         made.push((from, buffer.clone()));
         Some((buffer, at, bytes))
+    }
+
+    /// Whether this copy has placed `on_element` alias buffers created over its
+    /// heap (`CLANCY_NARROW_BARRIERS` falls back to global when aliases exist).
+    pub(crate) fn has_element_aliases(&self) -> bool {
+        self.lines
+            .as_ref()
+            .is_some_and(|l| !l.made.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -3668,15 +3690,195 @@ struct Entry<S = Arc<Shadow>> {
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
+/// Upper bound for the small-buffer tier scanned directly in `BufferTable::map`
+/// (`<= 256 KiB`, keeping `range((start - max_small)..end)` to a handful of entries
+/// even when 174+ MiB heap/pool buffers exist in the same table).
+const SMALL_SPAN: u64 = 256 * 1024;
+/// Upper bound for the medium-buffer tier (`256 KiB < len <= 16 MiB`).
+const MEDIUM_SPAN: u64 = 16 * 1024 * 1024;
+
+/// Title-buffer map paired with a 3-tier interval index (`small <= 256 KiB`,
+/// `medium <= 16 MiB`, `huge > 16 MiB`) protected by the same `BUFFERS` lock.
+/// Prevents a single large container buffer (e.g. the 174 MiB fed graphics heap)
+/// from turning every [`for_each_overlapping`] query into an O(N) scan of all
+/// ~6,000+ buffers under `BUFFERS.read()`.
+struct BufferTable<S = Arc<Shadow>> {
+    map: BTreeMap<(u64, usize), Entry<S>>,
+    medium: BTreeMap<(u64, usize), u64>,
+    huge: Vec<((u64, usize), u64)>,
+    max_small: u64,
+    max_medium: u64,
+}
+
+impl<S> BufferTable<S> {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            medium: BTreeMap::new(),
+            huge: Vec::new(),
+            max_small: 0,
+            max_medium: 0,
+        }
+    }
+
+    fn untrack_span(&mut self, key: (u64, usize), end: u64) {
+        let len = end.saturating_sub(key.0);
+        if len > MEDIUM_SPAN {
+            if let Some(pos) = self.huge.iter().position(|(k, _)| *k == key) {
+                self.huge.swap_remove(pos);
+            }
+        } else if len > SMALL_SPAN {
+            self.medium.remove(&key);
+        }
+    }
+
+    fn track_span(&mut self, key: (u64, usize), end: u64) {
+        let len = end.saturating_sub(key.0);
+        if len > MEDIUM_SPAN {
+            self.huge.push((key, end));
+        } else if len > SMALL_SPAN {
+            self.medium.insert(key, end);
+            if len > self.max_medium {
+                self.max_medium = len;
+            }
+        } else if len > self.max_small {
+            self.max_small = len;
+        }
+    }
+
+    fn insert_span(&mut self, key: (u64, usize), entry: Entry<S>) -> Option<Entry<S>> {
+        let new_end = entry.end;
+        let old = self.map.insert(key, entry);
+        if let Some(ref prev) = old {
+            self.untrack_span(key, prev.end);
+        }
+        self.track_span(key, new_end);
+        old
+    }
+
+    fn remove_span(&mut self, key: &(u64, usize)) -> Option<Entry<S>> {
+        let old = self.map.remove(key)?;
+        self.untrack_span(*key, old.end);
+        Some(old)
+    }
+
+    fn get_mut(&mut self, key: &(u64, usize)) -> Option<&mut Entry<S>> {
+        self.map.get_mut(key)
+    }
+
+    fn range_mut<R: std::ops::RangeBounds<(u64, usize)>>(
+        &mut self,
+        range: R,
+    ) -> std::collections::btree_map::RangeMut<'_, (u64, usize), Entry<S>> {
+        self.map.range_mut(range)
+    }
+
+    /// Visits every entry in `self` whose `[key.0, entry.end)` overlaps `[start, end)`.
+    /// Stops early and returns `false` if `visit` returns `false`.
+    fn visit_overlapping(&self, start: u64, end: u64, mut visit: impl FnMut(&(u64, usize), &Entry<S>) -> bool) -> bool {
+        if self.max_small > 0 {
+            let low = start.saturating_sub(self.max_small);
+            for (key, entry) in self.map.range((low, 0)..(end, 0)) {
+                if entry.end.saturating_sub(key.0) <= SMALL_SPAN && key.0 < end && entry.end > start {
+                    if !visit(key, entry) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if self.max_medium > 0 && !self.medium.is_empty() {
+            let low = start.saturating_sub(self.max_medium);
+            for (key, &bend) in self.medium.range((low, 0)..(end, 0)) {
+                if key.0 < end && bend > start
+                    && let Some(entry) = self.map.get(key)
+                    && !visit(key, entry)
+                {
+                    return false;
+                }
+            }
+        }
+        for &(key, bend) in &self.huge {
+            if key.0 < end && bend > start
+                && let Some(entry) = self.map.get(&key)
+                && !visit(&key, entry)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl<S> std::ops::Deref for BufferTable<S> {
+    type Target = BTreeMap<(u64, usize), Entry<S>>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+static BUFFERS: RwLock<BufferTable> = RwLock::new(BufferTable::new());
+/// Monotonic maximum window length inserted into [`LOOSE`].
+static MAX_LOOSE_LEN: AtomicU64 = AtomicU64::new(0);
+/// Current entry count in [`LOOSE`] for lock-free empty fast paths.
+static LOOSE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Calls `f` for every live host `ID3D12Resource` in [`BUFFERS`] and [`LOOSE`]
+/// whose title-memory range overlaps `[start, start + len)`. Read-only; never
+/// allocates or creates missing copies.
+///
+/// Returns `false` if any overlapping registered `BUFFERS` entry has no host
+/// shadow yet (`entry.shadow.is_none()`) or any overlapping shadow has placed
+/// `on_element` alias buffers (caller must fall back to a global barrier).
+pub(crate) fn for_each_overlapping(start: u64, len: u64, mut f: impl FnMut(&ID3D12Resource)) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    {
+        let table = buffers();
+        let ok = table.visit_overlapping(start, end, |_, entry| {
+            let Some(shadow) = &entry.shadow else {
+                return false;
+            };
+            if shadow.has_element_aliases() {
+                return false;
+            }
+            f(&shadow.buffer);
+            true
+        });
+        if !ok {
+            return false;
+        }
+    }
+    if LOOSE_COUNT.load(Ordering::Acquire) > 0 {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let max_loose = MAX_LOOSE_LEN.load(Ordering::Acquire);
+        if max_loose > 0 {
+            let low = start.saturating_sub(max_loose);
+            for (&(wstart, wlen), shadow) in map.range((low, 0)..(end, 0)) {
+                if wstart < end && wstart.saturating_add(wlen) > start {
+                    if shadow.has_element_aliases() {
+                        return false;
+                    }
+                    f(&shadow.buffer);
+                }
+            }
+        }
+    }
+    true
+}
 
 type Buffers = BTreeMap<(u64, usize), Entry>;
 
-fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
+fn buffers() -> std::sync::RwLockReadGuard<'static, BufferTable> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
+fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, BufferTable> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
@@ -3884,7 +4086,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 .map(|(k, _)| *k)
                 .collect();
             for key in over {
-                let gone = map.remove(&key);
+                let gone = map.remove_span(&key);
                 if let Some(entry) = &gone {
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
@@ -3940,7 +4142,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .map(|(k, _)| *k)
             .collect();
         keys.into_iter()
-            .filter_map(|k| map.remove(&k))
+            .filter_map(|k| map.remove_span(&k))
             .filter_map(|e| {
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
@@ -4036,7 +4238,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
         keys.into_iter()
-            .filter_map(|k| map.remove(&k))
+            .filter_map(|k| map.remove_span(&k))
             .map(|e| {
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
@@ -4320,20 +4522,20 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
 }
 
 fn insert_entry<S>(
-    map: &mut BTreeMap<(u64, usize), Entry<S>>,
+    map: &mut BufferTable<S>,
     key: (u64, usize),
     entry: Entry<S>,
     told: &mut u64,
     stale: &mut Vec<S>,
 ) {
-    if let Some(old) = map.insert(key, entry) {
+    if let Some(old) = map.insert_span(key, entry) {
         *told = (*told).max(old.end);
         stale.extend(old.shadow);
     }
 }
 
 fn unregister_from<'a, S: 'a>(
-    lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<S>>>,
+    lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BufferTable<S>>,
     resource: usize,
     start: u64,
     on_change: impl FnOnce(u64, u64),
@@ -4343,7 +4545,7 @@ fn unregister_from<'a, S: 'a>(
         let mut map = lock();
         // Another buffer or a window answers for its range from now on (told
         // under the lock).
-        map.remove(&(start, resource)).and_then(|entry| {
+        map.remove_span(&(start, resource)).and_then(|entry| {
             on_change(start, entry.end);
             entry.shadow
         })
@@ -5159,7 +5361,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
 /// lookup read it, is let go first): no copy in the first 64 KiB, else the
 /// window outside buffers ([`loose`]).
 #[track_caller]
-fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
+fn missed<M: std::ops::Deref<Target = BufferTable>>(map: M, address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
     // The miss count (`crate::bufobj`): an ask in the two heaps that
     // finds no registered object, and whether it begins inside a
     // registered buffer and ends beyond it.
@@ -5317,8 +5519,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // Under the lock, with the handing out: see `let_go_idle`.
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        MAX_LOOSE_LEN.fetch_max(len, Ordering::Release);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_COUNT.store(map.len(), Ordering::Release);
     }
     crate::descriptor::stage::changed(start, start + len);
     Some(shadow)
@@ -5395,14 +5599,14 @@ fn made_window(
 pub(crate) fn near(va: u64) -> String {
     let mut all: Vec<(u64, u64, u64)> = buffers()
         .values()
-        .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
+        .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu_base, s.start, s.len)))
         .collect();
     all.extend(
         LOOSE
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .map(|s| (s.gpu, s.start, s.len)),
+            .map(|s| (s.gpu_base, s.start, s.len)),
     );
     let below = all.iter().filter(|c| c.0 <= va).max();
     let above = all.iter().filter(|c| c.0 > va).min();
@@ -5779,11 +5983,10 @@ mod grid_start_tests {
 
 #[cfg(test)]
 mod retire_tests {
-    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock};
 
-    use super::{Entry, insert_entry, unregister_from};
+    use super::{BufferTable, Entry, insert_entry, unregister_from};
 
     struct TrackDrop(Arc<AtomicBool>);
 
@@ -5800,10 +6003,9 @@ mod retire_tests {
     #[test]
     fn unregister_retires_shadow_after_releasing_buffers_lock() {
         let dropped = Arc::new(AtomicBool::new(false));
-        let table = RwLock::new(BTreeMap::from([(
-            (0x1000, 0x2000),
-            test_entry(0x1400, Some(TrackDrop(Arc::clone(&dropped)))),
-        )]));
+        let mut initial = BufferTable::new();
+        initial.insert_span((0x1000, 0x2000), test_entry(0x1400, Some(TrackDrop(Arc::clone(&dropped)))));
+        let table = RwLock::new(initial);
 
         let mut changed_range = None;
         let mut retired = None;
@@ -5840,10 +6042,8 @@ mod retire_tests {
     #[test]
     fn insert_entry_collects_replaced_shadow_for_retirement() {
         let dropped = Arc::new(AtomicBool::new(false));
-        let mut map = BTreeMap::from([(
-            (0x4000, 0x5000),
-            test_entry(0x4800, Some(TrackDrop(Arc::clone(&dropped)))),
-        )]);
+        let mut map = BufferTable::new();
+        map.insert_span((0x4000, 0x5000), test_entry(0x4800, Some(TrackDrop(Arc::clone(&dropped)))));
         let mut told = 0x4400;
         let mut stale = Vec::new();
 
@@ -5854,5 +6054,55 @@ mod retire_tests {
         assert!(!dropped.load(Ordering::SeqCst), "replaced shadow must not drop inline under BUFFERS.write()");
         drop(stale);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn buffer_table_tiered_overlap_handles_small_medium_huge_and_updates() {
+        let mut table: BufferTable<u32> = BufferTable::new();
+        // Huge 256 MiB heap container covering [0x1_0000_0000, 0x1_1000_0000)
+        let huge_base = 0x1_0000_0000u64;
+        let huge_len = 256 * 1024 * 1024u64;
+        table.insert_span((huge_base, 1), Entry { end: huge_base + huge_len, shadow: Some(1), taken: false, upload: false, object: None });
+        // Medium 2 MiB buffer at +64 MiB
+        let med_base = huge_base + 64 * 1024 * 1024;
+        let med_len = 2 * 1024 * 1024u64;
+        table.insert_span((med_base, 2), Entry { end: med_base + med_len, shadow: Some(2), taken: false, upload: false, object: None });
+        // 500 unrelated small 4 KiB buffers scattered before med_base
+        for i in 0..500u64 {
+            let s = huge_base + 16 * 1024 * 1024 + i * 0x2000;
+            table.insert_span((s, 100 + i as usize), Entry { end: s + 0x1000, shadow: Some(100 + i as u32), taken: false, upload: false, object: None });
+        }
+        // Target small 4 KiB buffer inside med_base
+        let small_base = med_base + 0x4000;
+        table.insert_span((small_base, 3), Entry { end: small_base + 0x1000, shadow: Some(3), taken: false, upload: false, object: None });
+
+        // Huge buffer must NOT inflate max_small or max_medium
+        assert_eq!(table.max_small, 0x1000);
+        assert_eq!(table.max_medium, med_len);
+        assert_eq!(table.huge.len(), 1);
+        assert_eq!(table.medium.len(), 1);
+
+        let mut hits = Vec::new();
+        let ok = table.visit_overlapping(small_base + 0x100, small_base + 0x200, |_, e| {
+            hits.push(e.shadow.unwrap());
+            true
+        });
+        assert!(ok);
+        hits.sort();
+        assert_eq!(hits, vec![1, 2, 3]);
+
+        // Replace huge key with a small entry and verify huge tier is cleaned up
+        table.insert_span((huge_base, 1), Entry { end: huge_base + 0x1000, shadow: Some(11), taken: false, upload: false, object: None });
+        assert!(table.huge.is_empty());
+        // Remove medium entry and verify medium tier is cleaned up
+        assert!(table.remove_span(&(med_base, 2)).is_some());
+        assert!(table.medium.is_empty());
+
+        hits.clear();
+        table.visit_overlapping(small_base + 0x100, small_base + 0x200, |_, e| {
+            hits.push(e.shadow.unwrap());
+            true
+        });
+        assert_eq!(hits, vec![3]);
     }
 }

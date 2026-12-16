@@ -103,6 +103,25 @@ pub fn host_settings() -> String {
     put("no_live_quads", &super::no_live_quads_key().unwrap_or_default());
     put("rt_omm", &flag(super::rt_omm()));
     put("shader_opt", &super::shader_opt());
+    put("lower_opt", &flag(super::lower_opt()));
+    put("native_f16", &flag(super::native_f16()));
+    put("native_bit_ops", &flag(super::native_bit_ops()));
+    put("quad_swizzle", &flag(super::quad_swizzle()));
+    put("lds_batch", &flag(super::lds_batch()));
+    put("uniform_loads", &flag(super::uniform_loads()));
+    if super::wave_folded() {
+        put("wave_folded", &"1");
+        put("wave_folded_max_vgprs", &crate::fold::max_console_vgprs());
+        for name in [
+            "CLANCY_WAVE_FOLDED_ONLY",
+            "CLANCY_WAVE_FOLDED_SKIP",
+            "CLANCY_WAVE_FOLDED_FIRST",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                put(name, &format!("{:?}", value.to_string_lossy()));
+            }
+        }
+    }
     put("loop_limit", &super::loop_limit());
     for name in crate::SWITCHES {
         match std::env::var_os(name) {

@@ -12,6 +12,8 @@
     // - CS_GenerateShadowMasks_HairOnly: the read at 0x7ad8, which the wave-wide branches keep
     //   under EXEC as a guard; CS_GenerateShadowMasks / _Raytraced: the same read at 0x7aa8 /
     //   0x7a18.
+    // - CS_TraceShadowRays_ScreenSpaceOnlyFullRes: the read at 0x6324 after the guarded write at
+    //   0x6304 (`ds_read_b32` under restored EXEC after `ds_write_b32` under `s[0:1]`).
     // - CS_Tiling_Generate_Opaque: in the class loop the read of LDS[0] at 0x49c by the lanes
     //   that are not in it (their address register holds a gathered value's bits), and every
     //   lane but thread 0 at the read at 0x758 behind it.
@@ -23,6 +25,7 @@
     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
     0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
     0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
+    0xeb9a057a81d18c42, // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (0x6324)
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
     // - CS_DensityShadowMapMips: three reductions through LDS, each under an EXEC that a
     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`

@@ -246,10 +246,17 @@ pub(crate) mod flags {
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
+    /// EnableMinimumPrecision / LowPrecisionPresent (`m_bLowPrecisionPresent`, bit 5):
+    /// set alongside `NATIVE_16BIT_OPS` when SM 6.2+ native 16-bit (`half`/`i16`) ops are present.
+    pub const LOW_PRECISION_PRESENT: u64 = 1 << 5;
+    /// Enable11_1ShaderExtensions (`m_bEnable11_1ShaderExtensions`, bit 7):
+    /// required by `dx.op.tertiary.i32(50, ...)` (`Msad`), `SFI0` bit `0x40`.
+    pub const SHADER_EXTENSIONS_11_1: u64 = 1 << 7;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const NATIVE_16BIT_OPS: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -376,6 +383,8 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Constant-index uniform heap handles hoisted into `entry` and reused across blocks.
+    const_handles: std::collections::HashMap<(V, bool, (u32, u32)), V>,
 }
 
 impl Shader {
@@ -463,6 +472,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            const_handles: std::collections::HashMap::new(),
         }
     }
 
@@ -786,25 +796,32 @@ impl Shader {
         // hold different indices without the mark) have every non-constant index marked.
         let nonuniform = nonuniform
             || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
-        let index = if first_lane
+        let hoist = super::lower_opt() && matches!(index, V::Const(_)) && !nonuniform;
+        if hoist && let Some(&cached) = self.const_handles.get(&(index, sampler, props)) {
+            #[cfg(test)]
+            HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
+            return cached;
+        }
+        let emit_block = if hoist { self.entry } else { block };
+        let clamped_input = if first_lane
             && self.pixel
             && !nonuniform
             && !matches!(index, V::Const(_))
             && !super::lower::in_lane_pairs()
         {
             self.flags |= flags::WAVE_OPS;
-            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, self.t.i32, 118, &[index])
+            self.op(emit_block, "waveReadLaneFirst.i32", Attr::NoUnwind, self.t.i32, 118, &[index])
         } else {
             index
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
+        let clamped = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
-            
-            self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null])
+
+            self.op(emit_block, "binary.i32", Attr::ReadNone, i32t, 40, &[clamped_input, null])
         } else if sampler {
             // A sampler heap has at most 2,048 samplers on any host: an
             // index past that (a number read from memory the host has not
@@ -813,10 +830,10 @@ impl Shader {
             // heap smaller than 2,048 would need.
             let last = self.m.i32(2047);
             let i32t = self.t.i32;
-            
-            self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
+
+            self.op(emit_block, "binary.i32", Attr::ReadNone, i32t, 40, &[clamped_input, last])
         } else {
-            index
+            clamped_input
         };
         self.flags |= if sampler {
             flags::SAMPLER_HEAP
@@ -827,12 +844,12 @@ impl Shader {
         HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
-            block,
+            emit_block,
             "createHandleFromHeap",
             Attr::ReadNone,
             self.t.handle,
             218,
-            &[index, s, n],
+            &[clamped, s, n],
         );
         // a UAV (bit 12) of a program of ordered views: rasterizer ordered (bit 13)
         let props0 = if self.ordered_views && props.0 & 0x1000 != 0 {
@@ -843,7 +860,11 @@ impl Shader {
         };
         // (bit 14: globally coherent)
         let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
-        self.annotate(block, h, props0, props.1)
+        let annotated = self.annotate(emit_block, h, props0, props.1);
+        if hoist {
+            self.const_handles.insert((index, sampler, props), annotated);
+        }
+        annotated
     }
 
     /// Stores, in `block`, the loop report's entry of the loop at console
@@ -910,6 +931,8 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::NATIVE_16BIT_OPS | flags::LOW_PRECISION_PRESENT, used.low_precision),
+                (flags::SHADER_EXTENSIONS_11_1, used.shader_ext_11_1),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -1259,6 +1282,9 @@ impl Shader {
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
         }
+        if self.flags & flags::SHADER_EXTENSIONS_11_1 != 0 {
+            features |= 0x40;
+        }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
         }
@@ -1276,6 +1302,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_16BIT_OPS != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

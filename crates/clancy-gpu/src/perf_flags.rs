@@ -164,8 +164,218 @@ fn skip_untouched_asked(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
 }
 
+/// Bitmask constants for `CLANCY_NARROW_BARRIERS` (Wave 3.3).
+pub(crate) const NARROW_PLACE: u8 = 1 << 0;
+pub(crate) const NARROW_GROUPS: u8 = 1 << 1;
+pub(crate) const NARROW_LEGACY: u8 = 1 << 2;
+pub(crate) const NARROW_SYNC: u8 = 1 << 3;
+pub(crate) const NARROW_DEFAULT: u8 = NARROW_PLACE | NARROW_GROUPS | NARROW_LEGACY;
+pub(crate) const NARROW_ALL: u8 = NARROW_PLACE | NARROW_GROUPS | NARROW_LEGACY | NARROW_SYNC;
+
+/// Parses `CLANCY_NARROW_BARRIERS`:
+/// - Unset or empty -> `NARROW_DEFAULT` (`place | groups | legacy`, `0x7`)
+/// - `0` / `off` / `false` / `none` -> `0`
+/// - `1` / `on` / `true` / `all` -> `NARROW_ALL` (`0xF`)
+/// - Hex (`0x..`) or decimal integer -> `val & 0xF`
+/// - Comma/plus-separated tokens (`place`, `groups`, `legacy`, `sync`)
+fn parse_narrow_barriers(value: Option<&std::ffi::OsStr>) -> u8 {
+    let Some(raw) = value.and_then(|v| v.to_str()).map(str::trim) else {
+        return NARROW_DEFAULT;
+    };
+    if raw.is_empty() {
+        return NARROW_DEFAULT;
+    }
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("none")
+    {
+        return 0;
+    }
+    if raw == "1"
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("all")
+    {
+        return NARROW_ALL;
+    }
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+        && let Ok(n) = u8::from_str_radix(hex, 16)
+    {
+        return n & NARROW_ALL;
+    }
+    if let Ok(n) = raw.parse::<u8>() {
+        return n & NARROW_ALL;
+    }
+    let mut mask = 0u8;
+    for tok in raw.split([',', '+', '|', ' ']) {
+        match tok.trim().to_ascii_lowercase().as_str() {
+            "" => {}
+            "place" => mask |= NARROW_PLACE,
+            "groups" => mask |= NARROW_GROUPS,
+            "legacy" => mask |= NARROW_LEGACY,
+            "sync" => mask |= NARROW_SYNC,
+            "all" => mask |= NARROW_ALL,
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// Active `CLANCY_NARROW_BARRIERS` bitmask (`0x7` by default: `place|groups|legacy`).
+#[inline]
+pub(crate) fn narrow_barriers() -> u8 {
+    static MASK: OnceLock<u8> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        let mask = parse_narrow_barriers(std::env::var_os("CLANCY_NARROW_BARRIERS").as_deref());
+        tracing::info!(
+            mask = format_args!("0x{mask:x}"),
+            place = mask & NARROW_PLACE != 0,
+            groups = mask & NARROW_GROUPS != 0,
+            legacy = mask & NARROW_LEGACY != 0,
+            sync = mask & NARROW_SYNC != 0,
+            "perf: narrow per-resource GPU barriers (CLANCY_NARROW_BARRIERS)"
+        );
+        mask
+    })
+}
+
+#[inline]
+pub(crate) fn narrow_place() -> bool {
+    narrow_barriers() & NARROW_PLACE != 0
+}
+
+#[inline]
+pub(crate) fn narrow_groups() -> bool {
+    narrow_barriers() & NARROW_GROUPS != 0
+}
+
+#[inline]
+pub(crate) fn narrow_legacy() -> bool {
+    narrow_barriers() & NARROW_LEGACY != 0
+}
+
+#[inline]
+pub(crate) fn narrow_sync() -> bool {
+    narrow_barriers() & NARROW_SYNC != 0
+}
+
+/// Wave 3.1a: opt-in coalescing of consecutive identical-state unclamped
+/// `ExecuteIndirect` calls into one multi-record `ExecuteIndirect`
+/// (`CLANCY_INDIRECT_MERGE=1`, off by default: GTA 6 gameplay logged 0/7,515
+/// joinable indirects/frame due to per-draw root rebinds and arg switches).
+#[inline]
+pub(crate) fn indirect_merge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = skip_untouched_asked(std::env::var_os("CLANCY_INDIRECT_MERGE").as_deref());
+        tracing::info!(on, "perf: in-place ExecuteIndirect merging (CLANCY_INDIRECT_MERGE)");
+        on
+    })
+}
+
+/// Wave 3.1b: opt-in bypass of `bound_split` for the 11 `OVER` indirect dispatch
+/// shaders on hardware that accepts `>65,535` X thread groups (`CLANCY_INDIRECT_WIDE=1`, off by default).
+#[inline]
+pub(crate) fn indirect_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = skip_untouched_asked(std::env::var_os("CLANCY_INDIRECT_WIDE").as_deref());
+        tracing::info!(on, "perf: wide >65535 X indirect dispatch bypass (CLANCY_INDIRECT_WIDE)");
+        on
+    })
+}
+
+/// Wave 3.5a: `DriverHintX` copy-sync barrier coalescing (`CLANCY_DRIVER_HINTS`, on by default).
+#[inline]
+pub(crate) fn driver_hints() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CLANCY_DRIVER_HINTS", "DriverHintX copy-sync coalescing")
+}
+
+/// Wave 3.5b: `CardWork` ring-buffer reuse of compare-result dwords (`CLANCY_RESULTS_RING`, on by default).
+#[inline]
+pub(crate) fn results_ring() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CLANCY_RESULTS_RING", "CardWork results ring buffer")
+}
+
+/// Wave 3.5c: dual-queue GPU fence forwarding for queued `Held::Wait` (`CLANCY_NATIVE_FENCES`, on by default).
+#[inline]
+pub(crate) fn native_fences() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CLANCY_NATIVE_FENCES", "native dual-queue GPU fence forwarding")
+}
+
+/// Wave 3.5d: 16-shard lock-free-path retirement queues (`CLANCY_RETIRE_SHARDS`, on by default).
+#[inline]
+pub(crate) fn retire_shards() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CLANCY_RETIRE_SHARDS", "sharded GPU retirement queues")
+}
+
+/// Parses `CLANCY_ASYNC_COMPUTE`: off by default; `1`, `on`, `true`, or `yes`
+/// (case-insensitive, trimmed) enables true `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+fn parse_async_compute(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Wave 3.4 Phase A: opt-in true async compute queue
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`, `CLANCY_ASYNC_COMPUTE=1`, off by default).
+#[inline]
+pub(crate) fn async_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_async_compute(std::env::var_os("CLANCY_ASYNC_COMPUTE").as_deref());
+        tracing::info!(on, "perf: true async compute queue (CLANCY_ASYNC_COMPUTE)");
+        on
+    })
+}
+
+/// Wave 3.6: opt-in mesh/bindless `STREAM_HEADER` + `ResourceHeap` OMM join
+/// (`CLANCY_RT_OMM_STREAM_HDR=1`, off by default).
+#[inline]
+pub(crate) fn rt_omm_stream_hdr() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_async_compute(std::env::var_os("CLANCY_RT_OMM_STREAM_HDR").as_deref());
+        tracing::info!(
+            on,
+            "perf: mesh/bindless STREAM_HEADER OMM join (CLANCY_RT_OMM_STREAM_HDR)"
+        );
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rt_omm_stream_hdr_is_off_unless_enabled() {
+        use super::parse_async_compute;
+        use std::ffi::OsStr;
+        assert!(!parse_async_compute(None));
+        assert!(!parse_async_compute(Some(OsStr::new("0"))));
+        assert!(!parse_async_compute(Some(OsStr::new("off"))));
+        assert!(parse_async_compute(Some(OsStr::new("1"))));
+        assert!(parse_async_compute(Some(OsStr::new("on"))));
+    }
+    #[test]
+    fn async_compute_is_off_unless_enabled() {
+        use super::parse_async_compute;
+        use std::ffi::OsStr;
+        assert!(!parse_async_compute(None));
+        for v in ["", "0", "off", "false", "no", "2", " 0 "] {
+            assert!(!parse_async_compute(Some(OsStr::new(v))), "{v:?}");
+        }
+        for v in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", " Yes\r\n"] {
+            assert!(parse_async_compute(Some(OsStr::new(v))), "{v:?}");
+        }
+    }
     #[test]
     fn skipping_untouched_lists_is_off_unless_asked() {
         use super::skip_untouched_asked;
@@ -179,8 +389,22 @@ mod tests {
         }
     }
 
-    use super::flag_on;
+    use super::{NARROW_ALL, NARROW_DEFAULT, NARROW_GROUPS, NARROW_LEGACY, NARROW_PLACE, NARROW_SYNC, flag_on, parse_narrow_barriers};
     use std::ffi::OsStr;
+
+    #[test]
+    fn narrow_barriers_parsing() {
+        assert_eq!(parse_narrow_barriers(None), NARROW_DEFAULT);
+        assert_eq!(parse_narrow_barriers(Some(OsStr::new(""))), NARROW_DEFAULT);
+        assert_eq!(parse_narrow_barriers(Some(OsStr::new("0"))), 0);
+        assert_eq!(parse_narrow_barriers(Some(OsStr::new("off"))), 0);
+        assert_eq!(parse_narrow_barriers(Some(OsStr::new("1"))), NARROW_ALL);
+        assert_eq!(parse_narrow_barriers(Some(OsStr::new("all"))), NARROW_ALL);
+        assert_eq!(parse_narrow_barriers(Some(OsStr::new("place,groups"))), NARROW_PLACE | NARROW_GROUPS);
+        assert_eq!(parse_narrow_barriers(Some(OsStr::new("legacy+sync"))), NARROW_LEGACY | NARROW_SYNC);
+        assert_eq!(parse_narrow_barriers(Some(OsStr::new("0x5"))), NARROW_PLACE | NARROW_LEGACY);
+        assert_eq!(parse_narrow_barriers(Some(OsStr::new("7"))), NARROW_DEFAULT);
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {

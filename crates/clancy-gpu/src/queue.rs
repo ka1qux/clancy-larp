@@ -34,6 +34,42 @@ fn next_pix_owner() -> u64 {
     NEXT_PIX_OWNER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Queue-held items plus any cross-queue GPU fence watermark `[graphics, compute]`
+/// carried forward when a `Held::Wait`/`Held::Value` is satisfied before the
+/// matching `Held::Run` is submitted (`CLANCY_NATIVE_FENCES`).
+#[derive(Default)]
+struct HeldQueue {
+    items: Vec<Held>,
+    pending_after: [u64; 2],
+}
+
+impl HeldQueue {
+    #[inline]
+    fn merge_pending(&mut self, after: [u64; 2]) {
+        for (p, a) in self.pending_after.iter_mut().zip(after) {
+            *p = (*p).max(a);
+        }
+    }
+
+    #[inline]
+    fn take_pending(&mut self) -> [u64; 2] {
+        std::mem::take(&mut self.pending_after)
+    }
+}
+
+impl std::ops::Deref for HeldQueue {
+    type Target = Vec<Held>;
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl std::ops::DerefMut for HeldQueue {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.items
+    }
+}
+
 /// The title reads the list type right after the header.
 #[repr(C)]
 struct Queue {
@@ -42,7 +78,7 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: std::sync::Mutex<HeldQueue>,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
@@ -290,13 +326,22 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
-        lists
-            .iter()
-            .position(|&l| crate::list::cut_list(l))
-            .unwrap_or(lists.len())
-    } else {
-        0
+    let (first, pending_after) = {
+        let mut held = lock(&queue(this).held);
+        if held.is_empty() {
+            let first = lists
+                .iter()
+                .position(|&l| crate::list::cut_list(l))
+                .unwrap_or(lists.len());
+            let after = if first > 0 && crate::host::late() {
+                held.take_pending()
+            } else {
+                [0; 2]
+            };
+            (first, after)
+        } else {
+            (0, [0; 2])
+        }
     };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
@@ -318,7 +363,11 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        if order.is_empty() && pending_after != [0; 2] {
+            lock(&queue(this).held).merge_pending(pending_after);
+        } else {
+            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), pending_after);
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -353,7 +402,8 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                let after = held.take_pending();
+                held.push(Held::Run(taken, order, after));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -410,7 +460,13 @@ fn drain_held_with(forced: Option<usize>, mut on_pix: impl FnMut(&Queue, PixOp))
                     Some(Held::Wait(fence, value))
                         if !force && crate::fence::value(fence.as_this()) < *value =>
                     {
-                        break;
+                        if crate::perf_flags::native_fences()
+                            && let Some(after) = crate::host::late_fence_met(fence.as_this() as usize, *value)
+                        {
+                            Some(after)
+                        } else {
+                            break;
+                        }
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
                         None if !force => {
@@ -422,15 +478,34 @@ fn drain_held_with(forced: Option<usize>, mut on_pix: impl FnMut(&Queue, PixOp))
                     Some(_) => None,
                 };
                 match held.remove(0) {
-                    Held::Wait(..) => {}
+                    Held::Wait(..) => {
+                        // When met by an in-flight `Late::Signal` (`CLANCY_NATIVE_FENCES`),
+                        // order the next `Held::Run` (or future `submit_cut`) behind the
+                        // flights ahead of that signal.
+                        if let Some(after) = met {
+                            if let Some(Held::Run(_, _, behind)) =
+                                held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                            {
+                                for (b, a) in behind.iter_mut().zip(after) {
+                                    *b = (*b).max(a);
+                                }
+                            } else {
+                                held.merge_pending(after);
+                            }
+                        }
+                    }
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
-                        if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
-                        {
-                            for (b, a) in behind.iter_mut().zip(after) {
-                                *b = (*b).max(a);
+                        if let Some(after) = met {
+                            if let Some(Held::Run(_, _, behind)) =
+                                held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                            {
+                                for (b, a) in behind.iter_mut().zip(after) {
+                                    *b = (*b).max(a);
+                                }
+                            } else {
+                                held.merge_pending(after);
                             }
                         }
                         // Passed at a present without being met: what the
@@ -447,7 +522,11 @@ fn drain_held_with(forced: Option<usize>, mut on_pix: impl FnMut(&Queue, PixOp))
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(lists, order, mut after) => {
+                        let pending = held.take_pending();
+                        for (a, p) in after.iter_mut().zip(pending) {
+                            *a = (*a).max(p);
+                        }
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]

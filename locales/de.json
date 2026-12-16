@@ -313,6 +313,8 @@
         "setting.directional_shadow_quality.label": "Sonnenschatten",
         "setting.dlss_rr.about": "Ersetzt DLSS Super Resolution durch NVIDIA DLSS Ray Reconstruction über eine lokale nvngx_dlssd.dll (in bin\\dlss) mithilfe des entpackten G-Buffers (Albedo, Specular, Normalen, Rauheit). Erfordert DLSS-Upscaling. NVIDIA-Karten.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction (Experimentell)",
+        "setting.dlss_rr_preset.about": "Live-Modell-Preset für NVIDIA DLSS Ray Reconstruction: F (DLSS 4.5 Transformer 2.0, schärfste Reflexionen, Standard), E (Transformer 1.x verfeinert), D (Transformer 1.0 Basis) oder auto (NGX-Treiberstandard). Erstellt das RR-Feature sofort neu.",
+        "setting.dlss_rr_preset.label": "DLSS-RR-Preset",
         "setting.exposure.about": "Live-Helligkeitskorrektur in EV für das fertige Bild (-2,0 bis +2,0 EV). Wirkt sofort.",
         "setting.exposure.label": "Belichtung (EV)",
         "setting.film_grain.about": "Experimentell: das Rauschen, das das Spiel über das Bild legt. Aus entfernt es. Im Spiel noch nicht bestätigt. Nur Spielversion 1.0.2.1.",

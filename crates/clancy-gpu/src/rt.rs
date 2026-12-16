@@ -168,7 +168,6 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
 }
@@ -259,7 +258,6 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -742,6 +740,8 @@ const P_DROPPED: usize = 2;
 const P_WALKS_BOUND: usize = 3;
 static P: [[AtomicU64; 4]; clancy_shader::emit::sites::PROGRAMS] =
     [const { [const { AtomicU64::new(0) }; 4] }; clancy_shader::emit::sites::PROGRAMS];
+/// Total `P_BOUND_EMPTY` dispatches across all programs (both `P` and declared replacements).
+static BOUND_EMPTY_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// The same counts (the first three) for each program outside the table whose structure
 /// views its replacement declares (`shader_replace`, `<hash>.<stage>.views`), by hash, since
@@ -755,6 +755,9 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 // The `return` is needed when the diagnostics block below is compiled.
 #[cfg_attr(not(feature = "diagnostics"), allow(clippy::needless_return))]
 fn count(hash: &str, what: usize) {
+    if what == P_BOUND_EMPTY {
+        BOUND_EMPTY_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(clancy_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         return;
@@ -1111,10 +1114,12 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>, 
 /// Maps `s` at `at`.
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     let new = bottom(&s);
+    let new_omms = (!s.top).then(|| s.omm_arrays.clone());
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
-    if new != old.as_ref().and_then(bottom) {
+    let old_omms = old.as_ref().filter(|o| !o.top).map(|o| &o.omm_arrays);
+    if new != old.as_ref().and_then(bottom) || new_omms.as_ref() != old_omms {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -1351,7 +1356,10 @@ fn ended(at: u64, gone: Option<Structure>) {
         let mut retired = Vec::new();
         crate::rt_omm_bake::take_blas_omms(at, &mut retired);
         crate::rt_omm_bake::clear_blas_sources(at);
-        drop(retired);
+        crate::rt_omm_bake::clear_non_opaque_rehyd_blas(at);
+        if !retired.is_empty() {
+            crate::host::retire(retired);
+        }
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1668,6 +1676,7 @@ fn compact_prebuilt(l: &crate::host::HostList) {
     // ([`start_compactions`]).
     unsafe {
         l4.ResourceBarrier(&ahead);
+        l.note_gpu_work();
         for (to, from, _, _) in &copies {
             l4.CopyRaytracingAccelerationStructure(*to, *from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
         }
@@ -2503,8 +2512,8 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
-    /// Bottom level: `(geometry_index, title_vb, is_quantised, title_stride)` for OMM matching.
-    omm_geoms: Vec<(usize, u64, bool, u32)>,
+    /// Bottom level: `(geometry_index, title_vb, is_quantised, title_stride, vertex_format)` for OMM matching.
+    omm_geoms: Vec<(usize, u64, bool, u32, u32)>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: its decoded indices as kept for updates ([`Kept`]): an update's taken from
@@ -2536,6 +2545,8 @@ struct Job {
     /// A build's: the bytes the title gave its destination, read at the call ([`placed`]); 0 for
     /// a rehydrate's (no block).
     range: u64,
+    /// Whether this job is a deferred OMM rebuild queued from a prior rehydrate.
+    deferred: bool,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2573,15 +2584,74 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let posts = post_asks(d);
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
-            size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
-            // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
-            let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
-                .flatten();
+            // it allocated at the compacted size. Resolve standing BEFORE `size_job` so any
+            // safe build-flag swap (`s.build_flags | 0x20`) sizes scratch and `job.info` using
+            // the actual D3D12 update flags. An update with no compatible standing structure is
+            // made a full build ([`record_jobs`]) and needs a full build's size.
+            let standing = if (job.flags & 0x20) != 0 {
+                let base_sig = geom_signature_with_transforms(
+                    job.top,
+                    job.count,
+                    &job.geometries,
+                    &job.transforms,
+                );
+                let resolution = {
+                    let guard = map_read();
+                    let entry = guard.as_ref().and_then(|m| m.get(&dest)).map(|s| {
+                        (
+                            s.top,
+                            s.updatable,
+                            s.size,
+                            s.build_flags,
+                            s.geom_sig,
+                            !s.omm_arrays.is_empty(),
+                        )
+                    });
+                    resolve_standing_update(entry, job.top, job.flags, base_sig)
+                };
+                match resolution {
+                    StandingUpdate::Use { size, swapped_flags } => {
+                        if let Some(swapped) = swapped_flags {
+                            static FLAG_REUSE_LOG: AtomicU64 = AtomicU64::new(0);
+                            if FLAG_REUSE_LOG.load(Ordering::Relaxed) < 8
+                                && FLAG_REUSE_LOG.fetch_add(1, Ordering::Relaxed) < 8
+                            {
+                                tracing::info!(
+                                    dest = format_args!("{dest:#x}"),
+                                    top = job.top,
+                                    existing_flags = format_args!("{:#x}", swapped & !0x20),
+                                    title_flags = format_args!("{:#x}", job.flags & !0x20),
+                                    "host ray tracing: PERFORM_UPDATE reusing standing structure build_flags"
+                                );
+                            }
+                            job.flags = swapped;
+                        }
+                        Some(size)
+                    }
+                    StandingUpdate::Mismatch { reason, existing_flags, title_flags } => {
+                        static UPDATE_MISS_LOG: AtomicU64 = AtomicU64::new(0);
+                        if UPDATE_MISS_LOG.load(Ordering::Relaxed) < 16
+                            && UPDATE_MISS_LOG.fetch_add(1, Ordering::Relaxed) < 16
+                        {
+                            tracing::warn!(
+                                dest = format_args!("{dest:#x}"),
+                                top = job.top,
+                                reason,
+                                existing_flags = format_args!("{existing_flags:#x}"),
+                                title_flags = format_args!("{title_flags:#x}"),
+                                "host ray tracing: PERFORM_UPDATE standing mismatch (falling back to full build)"
+                            );
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            size_job(ready, &mut job);
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
@@ -2593,6 +2663,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             job.span = span.map(|s| (s, need));
             job.range = range;
             job.scratch = Some(scratch);
+            if !job.top {
+                crate::rt_omm_bake::clear_non_opaque_rehyd_blas(job.dest);
+                forget_deferred_omm(job.dest);
+            }
             jobs.push(job);
         }
     }
@@ -2708,13 +2782,15 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
             if !job.top && !job.omm_geoms.is_empty() && clancy_shader::emit::rt_omm_bake_enabled() {
-                let ranges: Vec<(u64, u64)> = COPIES.with(|c| {
+                let rehyd_geoms: Vec<u32> = job.omm_geoms.iter().map(|g| g.0 as u32).collect();
+                crate::rt_omm_bake::mark_non_opaque_rehyd_blas(job.dest, rehyd_geoms);
+                let ranges: Vec<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)> = COPIES.with(|c| {
                     c.borrow()[copy_start..]
                         .iter()
-                        .map(|&(_, at, len)| (at, len))
+                        .map(|(copy, at, len)| (Arc::downgrade(copy), *at, *len))
                         .collect()
                 });
-                remember_deferred_omm(&job, ranges);
+                remember_deferred_omm(&job, ranges, std::iter::empty());
             }
             jobs.push(job);
         }
@@ -2833,6 +2909,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.noted_barrier();
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.
+        l.note_gpu_work();
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
@@ -2848,6 +2925,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                l.note_gpu_work();
                 l.list.Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
@@ -2948,6 +3026,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         block: None,
         span: None,
         range: 0,
+        deferred: false,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -2969,8 +3048,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             return refuse(Refusal::Alignment);
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
-        #[cfg(feature = "diagnostics")]
-        {
+        let want_tlas_obs = clancy_shader::emit::rt_omm_bake_enabled()
+            && crate::rt_omm_bake::has_non_opaque_rehyd_blases();
+        if cfg!(feature = "diagnostics") || want_tlas_obs {
             let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
             // SAFETY: plain data of that many bytes.
             let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
@@ -2978,7 +3058,13 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             // what the build reads, also when the ring member is a buffer the GPU
             // owns (its shader writes come after the build): not a stale read.
             if crate::host::read_title(at as *const u8, bytes) {
-                job.described = d;
+                if want_tlas_obs {
+                    crate::rt_omm_bake::observe_tlas_instances(dest, count, bytes);
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    job.described = d;
+                }
             }
         }
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
@@ -3000,8 +3086,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                 if let Some((at, bytes)) = transform {
                     job.transforms.push((job.geometries.len(), at, bytes));
                 }
-                if omm_enabled {
-                    job.omm_geoms.push((job.geometries.len(), omm_geom.0, omm_geom.1, omm_geom.2));
+                if omm_enabled && (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0 {
+                    job.omm_geoms.push((job.geometries.len(), omm_geom.0, omm_geom.1, omm_geom.2, omm_geom.3));
                 }
                 job.geometries.push(g);
                 #[cfg(feature = "diagnostics")]
@@ -3014,6 +3100,44 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
     Some(job)
+}
+
+fn prebuild_with_omm_headroom(
+    device: &ID3D12Device5,
+    top: bool,
+    flags: u32,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    instances: u64,
+    stand_in: u64,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    let inputs = host_inputs(top, flags, count, geometries, instances);
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    if info.ResultDataMaxSizeInBytes > 0
+        && !top
+        && clancy_shader::emit::rt_omm_bake_enabled()
+        && crate::rt_hw::tier_1_2_supported(device)
+        && geometries
+            .iter()
+            .any(|g| (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0)
+    {
+        let omm_pin = build_synthetic_omm_pin(geometries, stand_in);
+        let omm_inputs = host_inputs(false, flags & !0x20, count, &omm_pin.descs, 0);
+        let mut omm_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: `omm_pin` descriptors live through the call; D3D12 reads no address.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&omm_inputs, &mut omm_info) };
+        if omm_info.ResultDataMaxSizeInBytes > 0 {
+            info.ResultDataMaxSizeInBytes =
+                info.ResultDataMaxSizeInBytes.max(omm_info.ResultDataMaxSizeInBytes);
+            info.ScratchDataSizeInBytes =
+                info.ScratchDataSizeInBytes.max(omm_info.ScratchDataSizeInBytes);
+            info.UpdateScratchDataSizeInBytes =
+                info.UpdateScratchDataSizeInBytes.max(omm_info.UpdateScratchDataSizeInBytes);
+        }
+    }
+    info
 }
 
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
@@ -3032,9 +3156,15 @@ fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    job.info = prebuild_with_omm_headroom(
+        &ready.device,
+        job.top,
+        job.flags & !0x20,
+        job.count,
+        &geometries,
+        instances,
+        stand_in,
+    );
 }
 
 thread_local! {
@@ -3237,10 +3367,15 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = prebuild_with_omm_headroom(
+            &ready.device,
+            h.top,
+            h.flags,
+            h.count,
+            &geometries,
+            instances,
+            stand_in,
+        );
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3280,7 +3415,7 @@ fn geometry(
         Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
-        (u64, bool, u32),
+        (u64, bool, u32, u32),
         Seen,
     ),
     Refusal,
@@ -3385,7 +3520,7 @@ fn geometry(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, (vb, quantised, stride as u32), seen))
+    Ok((desc, decode, positions, transform_bytes, (vb, quantised, stride as u32, vertex_format), seen))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -3496,6 +3631,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
                 crate::rt_omm_bake::note_deferred_rebuild();
                 passes |= record_jobs(ready, l, state, deferred, true);
             }
+            maybe_log_omm_summary();
         }
         if passes {
             // Our passes set the compute root signature and pipeline.
@@ -3507,137 +3643,698 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
 }
 
+/// Maximum pending `DEFERRED_OMM` BLAS entries retained (LRU eviction).
+const MAX_DEFERRED_OMM_BUILDS: usize = 2048;
+/// Maximum consecutive deferred shadow-range validation failures before pruning an entry.
+const MAX_DEFERRED_VALIDATION_FAILURES: u8 = 4;
+/// Maximum event-driven re-arms per geometry after failing to link once tried.
+const MAX_DEFERRED_REARMS_PER_GEOM: u8 = 3;
+
+struct DeferredOmmEntry {
+    job: Job,
+    ranges: Vec<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)>,
+    linked: std::collections::BTreeSet<u32>,
+    tried: std::collections::BTreeSet<u32>,
+    rearms: BTreeMap<u32, u8>,
+    validation_failures: u8,
+}
+
+impl DeferredOmmEntry {
+    fn has_eligible_unlinked_vertex(&self, vb: u64, max_rearms: u8) -> bool {
+        self.job.omm_geoms.iter().any(|&(geom, g_vb, ..)| {
+            let g = geom as u32;
+            g_vb == vb
+                && !self.linked.contains(&g)
+                && (!self.tried.contains(&g) || self.rearms.get(&g).copied().unwrap_or(0) < max_rearms)
+        })
+    }
+
+    fn rearm_all(&mut self, max_rearms: u8) {
+        let rearms = &mut self.rearms;
+        self.tried.retain(|&g| {
+            let count = rearms.entry(g).or_insert(0);
+            if *count >= max_rearms {
+                true
+            } else {
+                *count += 1;
+                false
+            }
+        });
+    }
+
+    fn rearm_for_vb(&mut self, vb: u64, max_rearms: u8) {
+        let rearms = &mut self.rearms;
+        for &(geom, g_vb, ..) in &self.job.omm_geoms {
+            if g_vb != vb {
+                continue;
+            }
+            let g = geom as u32;
+            if self.tried.contains(&g) {
+                let count = rearms.entry(g).or_insert(0);
+                if *count < max_rearms {
+                    *count += 1;
+                    self.tried.remove(&g);
+                }
+            }
+        }
+    }
+
+    fn ready_unlinked_untried_geoms_with(
+        &self,
+        mut has_conflict: impl FnMut(u64, u32) -> bool,
+        mut has_rt_mat: impl FnMut(u64, u32) -> bool,
+        mut has_vertex: impl FnMut(u64, u64, u32) -> bool,
+    ) -> Vec<u32> {
+        let dest = self.job.dest;
+        let mut ready = Vec::new();
+        for &(g, title_vb, quantised, title_stride, _) in &self.job.omm_geoms {
+            let g_u32 = g as u32;
+            if self.linked.contains(&g_u32) || self.tried.contains(&g_u32) {
+                continue;
+            }
+            if deferred_geom_source_ready_with(
+                dest,
+                g,
+                title_vb,
+                quantised,
+                title_stride,
+                &mut has_conflict,
+                &mut has_rt_mat,
+                &mut has_vertex,
+            ) {
+                ready.push(g_u32);
+            }
+        }
+        ready
+    }
+}
+
 #[derive(Default)]
 struct DeferredOmmStore {
-    builds: std::collections::HashMap<u64, (Job, Vec<(u64, u64)>)>,
+    builds: std::collections::HashMap<u64, DeferredOmmEntry>,
     by_vertex: BTreeMap<u64, Vec<u64>>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl DeferredOmmStore {
+    fn unlink_by_vertex(&mut self, dest: u64, job: &Job) {
+        for &(_, vb, _, _, _) in &job.omm_geoms {
+            if let Some(list) = self.by_vertex.get_mut(&vb) {
+                list.retain(|&d| d != dest);
+                if list.is_empty() {
+                    self.by_vertex.remove(&vb);
+                }
+            }
+        }
+    }
+
+    fn remove_dest(&mut self, dest: u64) -> Option<DeferredOmmEntry> {
+        let removed = self.builds.remove(&dest)?;
+        self.unlink_by_vertex(dest, &removed.job);
+        self.order.retain(|&d| d != dest);
+        Some(removed)
+    }
+
+    fn insert_with_cap(
+        &mut self,
+        job: Job,
+        ranges: Vec<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)>,
+        initial_linked: impl IntoIterator<Item = u32>,
+        cap: usize,
+    ) {
+        let dest = job.dest;
+        self.remove_dest(dest);
+        if cap > 0 {
+            while self.builds.len() >= cap {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some(evicted) = self.builds.remove(&oldest) {
+                    self.unlink_by_vertex(oldest, &evicted.job);
+                }
+            }
+        }
+        for &(_, vb, _, _, _) in &job.omm_geoms {
+            if vb == 0 {
+                continue;
+            }
+            let list = self.by_vertex.entry(vb).or_default();
+            if !list.contains(&dest) {
+                list.push(dest);
+            }
+        }
+        self.builds.insert(
+            dest,
+            DeferredOmmEntry {
+                job,
+                ranges,
+                linked: initial_linked.into_iter().collect(),
+                tried: std::collections::BTreeSet::new(),
+                rearms: BTreeMap::new(),
+                validation_failures: 0,
+            },
+        );
+        self.order.push_back(dest);
+    }
+
+    fn record_linked(&mut self, dest: u64, linked: &[u32]) {
+        if let Some(entry) = self.builds.get_mut(&dest) {
+            for &g in linked {
+                entry.linked.insert(g);
+                entry.tried.remove(&g);
+            }
+        }
+    }
+
+    fn record_validation_success(&mut self, dest: u64, tried_geoms: &[u32]) {
+        if let Some(entry) = self.builds.get_mut(&dest) {
+            entry.validation_failures = 0;
+            entry.tried.extend(tried_geoms.iter().copied());
+        }
+    }
+
+    fn record_validation_failure(&mut self, dest: u64) -> bool {
+        let Some(entry) = self.builds.get_mut(&dest) else {
+            return false;
+        };
+        entry.validation_failures = entry.validation_failures.saturating_add(1);
+        if entry.validation_failures >= MAX_DEFERRED_VALIDATION_FAILURES {
+            self.remove_dest(dest);
+            true
+        } else {
+            self.order.retain(|&d| d != dest);
+            self.order.push_back(dest);
+            false
+        }
+    }
+
+    fn select_pending_blas_with(
+        &mut self,
+        dest: u64,
+        mut has_conflict: impl FnMut(u64, u32) -> bool,
+        mut has_rt_mat: impl FnMut(u64, u32) -> bool,
+        mut has_vertex: impl FnMut(u64, u64, u32) -> bool,
+    ) -> Vec<u32> {
+        let Some(entry) = self.builds.get_mut(&dest) else {
+            return Vec::new();
+        };
+        entry.rearm_all(MAX_DEFERRED_REARMS_PER_GEOM);
+        entry.ready_unlinked_untried_geoms_with(&mut has_conflict, &mut has_rt_mat, &mut has_vertex)
+    }
+
+    fn select_pending_vb_with(
+        &mut self,
+        dest: u64,
+        vb: u64,
+        mut has_conflict: impl FnMut(u64, u32) -> bool,
+        mut has_rt_mat: impl FnMut(u64, u32) -> bool,
+        mut has_vertex: impl FnMut(u64, u64, u32) -> bool,
+    ) -> Vec<u32> {
+        let Some(entry) = self.builds.get_mut(&dest) else {
+            return Vec::new();
+        };
+        entry.rearm_for_vb(vb, MAX_DEFERRED_REARMS_PER_GEOM);
+        entry.ready_unlinked_untried_geoms_with(&mut has_conflict, &mut has_rt_mat, &mut has_vertex)
+    }
+
+    fn rotate_probe_ready_with(
+        &mut self,
+        skip_dests: &[u64],
+        budget: usize,
+        dests: &mut Vec<(u64, Vec<u32>)>,
+        mut has_conflict: impl FnMut(u64, u32) -> bool,
+        mut has_rt_mat: impl FnMut(u64, u32) -> bool,
+        mut has_vertex: impl FnMut(u64, u64, u32) -> bool,
+    ) {
+        if dests.len() >= budget || self.order.is_empty() {
+            return;
+        }
+        let probe_limit = budget.min(self.order.len());
+        for _ in 0..probe_limit {
+            if dests.len() >= budget {
+                break;
+            }
+            let Some(d) = self.order.pop_front() else {
+                break;
+            };
+            let Some(entry) = self.builds.get(&d) else {
+                continue;
+            };
+            self.order.push_back(d);
+            if skip_dests.contains(&d) || dests.iter().any(|&(cand, _)| cand == d) {
+                continue;
+            }
+            let ready_geoms = entry.ready_unlinked_untried_geoms_with(
+                &mut has_conflict,
+                &mut has_rt_mat,
+                &mut has_vertex,
+            );
+            if !ready_geoms.is_empty() {
+                dests.push((d, ready_geoms));
+            }
+        }
+    }
+}
+
+fn validate_deferred_ranges_with<T>(
+    ranges: &[(std::sync::Weak<T>, u64, u64)],
+    mut find: impl FnMut(u64, u64) -> Option<(Arc<T>, u64)>,
+) -> Option<Vec<(Arc<T>, u64, u64)>> {
+    let mut upgraded = Vec::with_capacity(ranges.len());
+    for (weak, at, len) in ranges {
+        let stored = weak.upgrade()?;
+        let (found, left) = find(*at, *len)?;
+        if left < *len || !Arc::ptr_eq(&found, &stored) {
+            return None;
+        }
+        upgraded.push((stored, *at, *len));
+    }
+    Some(upgraded)
 }
 
 static DEFERRED_OMM: Mutex<Option<DeferredOmmStore>> = Mutex::new(None);
+static OMM_NON_OPAQUE_REHYD: AtomicU64 = AtomicU64::new(0);
+static OMM_NON_OPAQUE_BUILT: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_STATIC: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_UPDATABLE: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_UPDATE: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_COMPACTABLE: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_UNIQUE_STATIC_DESTS: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_UNIQUE_ALL_DESTS: AtomicU64 = AtomicU64::new(0);
+static OMM_JOIN_HIT: AtomicU64 = AtomicU64::new(0);
+static OMM_JOIN_MISS: AtomicU64 = AtomicU64::new(0);
+static OMM_PREPARE_NONE: AtomicU64 = AtomicU64::new(0);
+static OMM_COMPUTE_ILLEGAL: AtomicU64 = AtomicU64::new(0);
+static OMM_NO_FIT: AtomicU64 = AtomicU64::new(0);
 
-fn remember_deferred_omm(job: &Job, ranges: Vec<(u64, u64)>) {
-    let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
-    let store = guard.get_or_insert_with(DeferredOmmStore::default);
-    store.builds.insert(job.dest, (job.clone(), ranges));
-    for &(_, vb, _, _) in &job.omm_geoms {
-        if vb == 0 {
-            continue;
+const MAX_BUILT_UNIQUE_DESTS: usize = 4096;
+
+#[derive(Default)]
+struct BuiltUniqueDests {
+    all: crate::host::FastMap<u64, ()>,
+    static_only: crate::host::FastMap<u64, ()>,
+}
+
+fn record_built_non_opaque_telemetry(dest: u64, flags: u32) {
+    let allow_update = (flags & 0x1) != 0;
+    let allow_compaction = (flags & ALLOW_COMPACTION) != 0;
+    let perform_update = (flags & 0x20) != 0;
+    let is_static = (flags & (0x1 | 0x20)) == 0;
+    if is_static {
+        OMM_BUILT_STATIC.fetch_add(1, Ordering::Relaxed);
+    } else if allow_update && !perform_update {
+        OMM_BUILT_UPDATABLE.fetch_add(1, Ordering::Relaxed);
+    }
+    if perform_update {
+        OMM_BUILT_UPDATE.fetch_add(1, Ordering::Relaxed);
+    }
+    if allow_compaction {
+        OMM_BUILT_COMPACTABLE.fetch_add(1, Ordering::Relaxed);
+    }
+    static ALL_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static STATIC_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ALL_FULL.load(Ordering::Relaxed) || (is_static && !STATIC_FULL.load(Ordering::Relaxed)) {
+        static UNIQUE: Mutex<Option<BuiltUniqueDests>> = Mutex::new(None);
+        let mut guard = UNIQUE.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(BuiltUniqueDests::default);
+        if !ALL_FULL.load(Ordering::Relaxed) {
+            if set.all.len() < MAX_BUILT_UNIQUE_DESTS {
+                if set.all.insert(dest, ()).is_none() {
+                    OMM_BUILT_UNIQUE_ALL_DESTS.store(set.all.len() as u64, Ordering::Relaxed);
+                    if set.all.len() >= MAX_BUILT_UNIQUE_DESTS {
+                        ALL_FULL.store(true, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                ALL_FULL.store(true, Ordering::Relaxed);
+            }
         }
-        let list = store.by_vertex.entry(vb).or_default();
-        if !list.contains(&job.dest) {
-            list.push(job.dest);
+        if is_static && !STATIC_FULL.load(Ordering::Relaxed) {
+            if set.static_only.len() < MAX_BUILT_UNIQUE_DESTS {
+                if set.static_only.insert(dest, ()).is_none() {
+                    OMM_BUILT_UNIQUE_STATIC_DESTS
+                        .store(set.static_only.len() as u64, Ordering::Relaxed);
+                    if set.static_only.len() >= MAX_BUILT_UNIQUE_DESTS {
+                        STATIC_FULL.store(true, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                STATIC_FULL.store(true, Ordering::Relaxed);
+            }
         }
     }
+}
+
+fn omm_join_counts() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, usize) {
+    let deferred_queued = DEFERRED_OMM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |s| s.builds.len());
+    (
+        OMM_NON_OPAQUE_REHYD.load(Ordering::Relaxed),
+        OMM_NON_OPAQUE_BUILT.load(Ordering::Relaxed),
+        OMM_BUILT_STATIC.load(Ordering::Relaxed),
+        OMM_BUILT_UPDATABLE.load(Ordering::Relaxed),
+        OMM_BUILT_UPDATE.load(Ordering::Relaxed),
+        OMM_BUILT_COMPACTABLE.load(Ordering::Relaxed),
+        OMM_BUILT_UNIQUE_STATIC_DESTS.load(Ordering::Relaxed),
+        OMM_BUILT_UNIQUE_ALL_DESTS.load(Ordering::Relaxed),
+        OMM_JOIN_HIT.load(Ordering::Relaxed),
+        OMM_JOIN_MISS.load(Ordering::Relaxed),
+        OMM_PREPARE_NONE.load(Ordering::Relaxed),
+        OMM_COMPUTE_ILLEGAL.load(Ordering::Relaxed),
+        OMM_NO_FIT.load(Ordering::Relaxed),
+        deferred_queued,
+    )
+}
+
+fn maybe_log_omm_summary() {
+    static LAST_SECS: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let prev = LAST_SECS.load(Ordering::Relaxed);
+    let interval = if crate::rt_omm_bake::omm_diag() { 5 } else { 30 };
+    if elapsed.saturating_sub(prev) < interval {
+        return;
+    }
+    if LAST_SECS
+        .compare_exchange(prev, elapsed, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        let (total, ia, mesh, bindless) = crate::rt_omm_bake::vertex_source_counts();
+        let (
+            non_opaque_rehyd,
+            non_opaque_built,
+            built_static,
+            built_updatable,
+            built_update,
+            built_compactable,
+            unique_static_dests,
+            unique_all_dests,
+            join_hit,
+            join_miss,
+            prep_none,
+            cmp_illegal,
+            no_fit,
+            deferred_queued,
+        ) = omm_join_counts();
+        let rt_inst_misses = made().map_or(0, |r| {
+            const _: () = assert!(clancy_shader::emit::sites::RT_COUNTS < COUNTS_DWORDS);
+            // SAFETY: `counts_data` is the persistent mapping of `Ready::counts` (`OnceLock`,
+            // `D3D12_HEAP_TYPE_CUSTOM` write-back L0 pool, `COUNTS_DWORDS` dwords).
+            unsafe {
+                std::ptr::read_volatile(
+                    (r.counts_data as *const u32).add(clancy_shader::emit::sites::RT_COUNTS as usize),
+                )
+            }
+        });
+        let rt_c_larger = C[C_LARGER].load(Ordering::Relaxed);
+        let rt_x_arrays_refused = POS[X_ARRAYS_REFUSED].load(Ordering::Relaxed);
+        let rt_bound_empty = BOUND_EMPTY_TOTAL.load(Ordering::Relaxed);
+        let rt_h_none_shown = H[H_NONE_SHOWN].load(Ordering::Relaxed);
+        tracing::info!(
+            total,
+            ia,
+            mesh,
+            bindless,
+            non_opaque_rehyd,
+            non_opaque_built,
+            built_static,
+            built_updatable,
+            built_update,
+            built_compactable,
+            unique_static_dests,
+            unique_all_dests,
+            join_hit,
+            join_miss,
+            prep_none,
+            cmp_illegal,
+            no_fit,
+            deferred_queued,
+            rt_inst_misses,
+            rt_c_larger,
+            rt_x_arrays_refused,
+            rt_bound_empty,
+            rt_h_none_shown,
+            "host ray tracing, OMMs: {}",
+            crate::rt_omm_bake::summary()
+        );
+    }
+}
+
+fn remember_deferred_omm(
+    job: &Job,
+    ranges: Vec<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)>,
+    initial_linked: impl IntoIterator<Item = u32>,
+) {
+    let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+    let store = guard.get_or_insert_with(DeferredOmmStore::default);
+    store.insert_with_cap(job.clone(), ranges, initial_linked, MAX_DEFERRED_OMM_BUILDS);
 }
 
 fn forget_deferred_omm(dest: u64) {
     let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = guard.as_mut() else { return };
-    if let Some((job, _)) = store.builds.remove(&dest) {
-        for &(_, vb, _, _) in &job.omm_geoms {
-            if let Some(list) = store.by_vertex.get_mut(&vb) {
-                list.retain(|&d| d != dest);
-                if list.is_empty() {
-                    store.by_vertex.remove(&vb);
-                }
-            }
-        }
+    store.remove_dest(dest);
+}
+
+fn record_deferred_omm_linked(dest: u64, linked: &[u32]) {
+    if linked.is_empty() {
+        return;
+    }
+    let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = guard.as_mut() else { return };
+    store.record_linked(dest, linked);
+}
+
+fn apply_deferred_validation_results(succeeded: &[(u64, Vec<u32>)], failed: &[u64]) {
+    let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = guard.as_mut() else { return };
+    for (dest, tried_geoms) in succeeded {
+        store.record_validation_success(*dest, tried_geoms);
+    }
+    for &dest in failed {
+        store.record_validation_failure(dest);
     }
 }
 
+fn deferred_geom_source_ready_with(
+    dest: u64,
+    g: usize,
+    title_vb: u64,
+    quantised: bool,
+    title_stride: u32,
+    mut has_conflict: impl FnMut(u64, u32) -> bool,
+    mut has_rt_mat: impl FnMut(u64, u32) -> bool,
+    mut has_vertex: impl FnMut(u64, u64, u32) -> bool,
+) -> bool {
+    let g_u32 = g as u32;
+    if has_conflict(dest, g_u32) {
+        return false;
+    }
+    if has_rt_mat(dest, g_u32) {
+        return true;
+    }
+    if title_vb == 0 {
+        return false;
+    }
+    let header = if quantised { HEADER } else { 0 };
+    has_vertex(title_vb, header, title_stride)
+        || (header != HEADER && has_vertex(title_vb, HEADER, title_stride))
+        || (header != 0 && has_vertex(title_vb, 0, title_stride))
+}
+
+fn deferred_keys_for_vertex(
+    by_vertex: &BTreeMap<u64, Vec<u64>>,
+    va: u64,
+    span: Option<(u64, u64)>,
+) -> Vec<u64> {
+    if let Some((span_start, span_end)) = span {
+        return by_vertex.range(span_start..span_end).map(|(&k, _)| k).collect();
+    }
+    let mut keys = Vec::new();
+    if by_vertex.contains_key(&va) {
+        keys.push(va);
+    }
+    if let Some(prefixed) = va.checked_add(HEADER)
+        && by_vertex.contains_key(&prefixed)
+    {
+        keys.push(prefixed);
+    }
+    keys
+}
+
 fn take_deferred_omm_jobs(ready: &Ready, l: &HostList, skip_dests: &[u64]) -> Vec<Job> {
-    let budget = crate::rt_omm_bake::rebuild_budget();
+    const MAX_VERTEX_SCAN_PER_CALL: usize = 2048;
+
+    let deferred_len = {
+        let guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map_or(0, |s| s.builds.len())
+    };
+    if deferred_len == 0 {
+        // No deferred BLASes are waiting; drain stale vertex rebuild hints so
+        // unrelated mesh churn cannot accumulate ahead of future rehydrates.
+        crate::rt_omm_bake::clear_pending_vertex_rebuilds();
+        return Vec::new();
+    }
+    let budget = crate::rt_omm_bake::effective_rebuild_budget(deferred_len);
     if budget == 0 {
         return Vec::new();
     }
-    let pending_vas = crate::rt_omm_bake::take_pending_vertex_rebuilds(budget);
-    if pending_vas.is_empty() {
-        return Vec::new();
-    }
-    let candidate_dests: Vec<u64> = {
+    let pending_blases = crate::rt_omm_bake::take_pending_blas_rebuilds(budget);
+    let mut requeue_blases: Vec<u64> = Vec::new();
+    let mut requeue_vas: Vec<u64> = Vec::new();
+    let candidate_dests: Vec<(u64, Vec<u32>)> = {
         let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
         let Some(store) = guard.as_mut() else {
             return Vec::new();
         };
-        let mut dests = Vec::new();
-        for va in pending_vas {
-            let matching_keys: Vec<u64> = if let Some((span_end, _)) = crate::rt_omm_bake::vertex_span_for(va) {
-                store.by_vertex.range(va..span_end).map(|(&k, _)| k).collect()
-            } else if store.by_vertex.contains_key(&va) {
-                vec![va]
-            } else {
-                Vec::new()
-            };
-            for key in matching_keys {
-                if let Some(list) = store.by_vertex.get(&key) {
-                    for &d in list {
-                        if !skip_dests.contains(&d) && !dests.contains(&d) {
-                            dests.push(d);
-                        }
-                    }
-                }
+        let mut dests: Vec<(u64, Vec<u32>)> = Vec::new();
+        for (idx, &d) in pending_blases.iter().enumerate() {
+            if !store.builds.contains_key(&d)
+                || skip_dests.contains(&d)
+                || dests.iter().any(|&(cand, _)| cand == d)
+            {
+                continue;
             }
             if dests.len() >= budget {
-                dests.truncate(budget);
+                requeue_blases.extend_from_slice(&pending_blases[idx..]);
                 break;
             }
+            let ready_geoms = store.select_pending_blas_with(
+                d,
+                crate::rt_omm_bake::has_rt_material_conflict,
+                |dest, g| crate::rt_omm_bake::rt_material_source(dest, g).is_some(),
+                crate::rt_omm_bake::has_vertex_source_with_header,
+            );
+            if !ready_geoms.is_empty() {
+                dests.push((d, ready_geoms));
+            }
         }
+        if dests.len() < budget {
+            let pending_vas = crate::rt_omm_bake::take_matching_vertex_rebuilds(
+                budget - dests.len(),
+                MAX_VERTEX_SCAN_PER_CALL,
+                |va, span| {
+                    let keys = deferred_keys_for_vertex(&store.by_vertex, va, span);
+                    keys.iter().any(|k| {
+                        store.by_vertex.get(k).is_some_and(|list| {
+                            list.iter().any(|d| {
+                                !skip_dests.contains(d)
+                                    && store.builds.get(d).is_some_and(|entry| {
+                                        entry.has_eligible_unlinked_vertex(*k, MAX_DEFERRED_REARMS_PER_GEOM)
+                                    })
+                            })
+                        })
+                    })
+                },
+            );
+            for (idx, &va) in pending_vas.iter().enumerate() {
+                if dests.len() >= budget {
+                    requeue_vas.extend_from_slice(&pending_vas[idx..]);
+                    break;
+                }
+                let span = crate::rt_omm_bake::vertex_span_for(va);
+                let matching_keys = deferred_keys_for_vertex(&store.by_vertex, va, span);
+                let mut overflowed = false;
+                for key in matching_keys {
+                    let Some(matching_dests) = store.by_vertex.get(&key).cloned() else {
+                        continue;
+                    };
+                    for d in matching_dests {
+                        if skip_dests.contains(&d) || dests.iter().any(|&(cand, _)| cand == d) {
+                            continue;
+                        }
+                        if dests.len() >= budget {
+                            overflowed = true;
+                            break;
+                        }
+                        let ready_geoms = store.select_pending_vb_with(
+                            d,
+                            key,
+                            crate::rt_omm_bake::has_rt_material_conflict,
+                            |dest, g| crate::rt_omm_bake::rt_material_source(dest, g).is_some(),
+                            crate::rt_omm_bake::has_vertex_source_with_header,
+                        );
+                        if !ready_geoms.is_empty() {
+                            dests.push((d, ready_geoms));
+                        }
+                    }
+                    if overflowed {
+                        break;
+                    }
+                }
+                if overflowed {
+                    requeue_vas.extend_from_slice(&pending_vas[idx..]);
+                    break;
+                }
+            }
+        }
+        store.rotate_probe_ready_with(
+            skip_dests,
+            budget,
+            &mut dests,
+            crate::rt_omm_bake::has_rt_material_conflict,
+            |dest, g| crate::rt_omm_bake::rt_material_source(dest, g).is_some(),
+            crate::rt_omm_bake::has_vertex_source_with_header,
+        );
         dests
     };
+    crate::rt_omm_bake::requeue_pending_blas_rebuilds(&requeue_blases);
+    crate::rt_omm_bake::requeue_pending_vertex_rebuilds(&requeue_vas);
     if candidate_dests.is_empty() {
         return Vec::new();
     }
-    let alive: Vec<u64> = {
+    let (alive, dead): (Vec<(u64, Vec<u32>)>, Vec<(u64, Vec<u32>)>) = {
         let guard = map_read();
         let Some(m) = guard.as_ref() else {
             return Vec::new();
         };
         candidate_dests
             .into_iter()
-            .filter(|d| m.get(d).is_some_and(|s| !s.top))
-            .collect()
+            .partition(|(d, _)| m.get(d).is_some_and(|s| !s.top))
     };
-    let taken: Vec<(Job, Vec<(u64, u64)>)> = {
+    #[allow(clippy::type_complexity)]
+    let taken: Vec<(u64, Job, Vec<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)>, Vec<u32>)> = {
         let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
         let Some(store) = guard.as_mut() else {
             return Vec::new();
         };
+        for (d, _) in dead {
+            store.remove_dest(d);
+        }
         alive
             .into_iter()
-            .filter_map(|d| {
-                let entry = store.builds.remove(&d)?;
-                for &(_, vb, _, _) in &entry.0.omm_geoms {
-                    if let Some(list) = store.by_vertex.get_mut(&vb) {
-                        list.retain(|&x| x != d);
-                        if list.is_empty() {
-                            store.by_vertex.remove(&vb);
-                        }
-                    }
-                }
-                Some(entry)
+            .filter_map(|(d, ready_geoms)| {
+                let entry = store.builds.get(&d)?;
+                Some((d, entry.job.clone(), entry.ranges.clone(), ready_geoms))
             })
             .collect()
     };
+    let mut validation_failed: Vec<u64> = Vec::new();
+    let mut validation_succeeded: Vec<(u64, Vec<u32>)> = Vec::new();
     let mut jobs = Vec::with_capacity(taken.len());
-    for (mut job, ranges) in taken {
-        let mut copies = Vec::with_capacity(ranges.len());
-        let mut all_present = true;
-        for (at, len) in ranges {
-            if let Some(c) = crate::shadow::find(at, len).filter(|c| c.left(at) >= len) {
-                copies.push((c, at, len));
-            } else {
-                all_present = false;
-                break;
-            }
-        }
-        if !all_present {
+    for (dest, mut job, ranges, ready_geoms) in taken {
+        let Some(upgraded) = validate_deferred_ranges_with(&ranges, |at, len| {
+            crate::shadow::find(at, len).map(|c| {
+                let left = c.left(at);
+                (c, left)
+            })
+        }) else {
+            validation_failed.push(dest);
             continue;
+        };
+        validation_succeeded.push((dest, ready_geoms));
+        for (stored, at, len) in &upgraded {
+            stored.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        for (copy, at, len) in copies {
-            copy.refresh(l, at, len, Ask::sized(Who::RtRange, len));
-        }
+        job.deferred = true;
         size_job(ready, &mut job);
         jobs.push(job);
+    }
+    if !validation_failed.is_empty() || !validation_succeeded.is_empty() {
+        apply_deferred_validation_results(&validation_succeeded, &validation_failed);
     }
     jobs
 }
@@ -3827,6 +4524,7 @@ fn record_jobs(
                 l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootShaderResourceView(1, source);
                 l.list.SetComputeRootUnorderedAccessView(2, to);
+                l.note_gpu_work();
                 l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = to;
             }
@@ -3850,6 +4548,7 @@ fn record_jobs(
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, *base + *at);
+                    l.note_gpu_work();
                     l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = *base + *at;
                 }
@@ -3916,6 +4615,7 @@ fn record_jobs(
                 l.list.ResourceBarrier(&[uav_barrier()]);
                 after_title_writes = true;
             }
+            l.note_gpu_work();
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3961,6 +4661,9 @@ fn record_jobs(
     let omm_enabled =
         clancy_shader::emit::rt_omm_bake_enabled() && crate::rt_hw::tier_1_2_supported(&ready.device);
     let mut omm_pins: Vec<OmmBuildPin> = Vec::new();
+    let mut pre_omm_uav_barrier = false;
+    let mut resolved_omm_dests: Vec<u64> = Vec::new();
+    let mut partial_omm_dests: Vec<(u64, Vec<u32>)> = Vec::new();
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
@@ -3988,6 +4691,7 @@ fn record_jobs(
                     s.lease.clone(),
                     s.build_flags,
                     s.geom_sig,
+                    !s.omm_arrays.is_empty(),
                     s.compacting.strong_count() > 0,
                     s.compactable,
                 )
@@ -3995,21 +4699,100 @@ fn record_jobs(
             let mut job_prepared_omm: Option<crate::rt_omm_bake::PreparedBake> = None;
             let mut omm_links: Vec<Option<crate::rt_omm_bake::OmmLink>> = Vec::new();
             if !job.top && omm_enabled && !job.omm_geoms.is_empty() {
+                if !rehydrate {
+                    record_built_non_opaque_telemetry(job.dest, job.flags);
+                }
                 let mut bake_inputs: Vec<crate::rt_omm_bake::BakeGeometryInput> = Vec::new();
-                for &(g, title_vb, quantised, title_stride) in &job.omm_geoms {
-                    if title_vb == 0 {
+                let mut hit_geoms = vec![false; job.geometries.len()];
+                for &(g, title_vb, quantised, title_stride, vfmt) in &job.omm_geoms {
+                    let d = &job.geometries[g];
+                    if (d.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) != 0 {
+                        continue;
+                    }
+                    if rehydrate {
+                        OMM_NON_OPAQUE_REHYD.fetch_add(1, Ordering::Relaxed);
+                        if crate::rt_omm_bake::has_rt_material_conflict(job.dest, g as u32) {
+                            continue;
+                        }
+                    } else {
+                        OMM_NON_OPAQUE_BUILT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let rt_src = if rehydrate {
+                        crate::rt_omm_bake::rt_material_source(job.dest, g as u32)
+                    } else {
+                        None
+                    };
+                    if rt_src.is_none() && title_vb == 0 {
                         continue;
                     }
                     let header = if quantised { HEADER } else { 0 };
-                    let Some(src) =
+                    let found_src = rt_src.or_else(|| {
                         crate::rt_omm_bake::source_for_vertex_with_header(title_vb, header, title_stride)
-                    else {
-                        continue;
-                    };
-                    crate::rt_omm_bake::register_alpha_source(job.dest, g as u32, src);
-                    let d = &job.geometries[g];
+                            .or_else(|| {
+                                (header != HEADER)
+                                    .then(|| {
+                                        crate::rt_omm_bake::source_for_vertex_with_header(
+                                            title_vb,
+                                            HEADER,
+                                            title_stride,
+                                        )
+                                    })
+                                    .flatten()
+                            })
+                            .or_else(|| {
+                                (header != 0)
+                                    .then(|| {
+                                        crate::rt_omm_bake::source_for_vertex_with_header(
+                                            title_vb,
+                                            0,
+                                            title_stride,
+                                        )
+                                    })
+                                    .flatten()
+                            })
+                    });
                     // SAFETY: `d` is `TRIANGLES`.
                     let t = unsafe { d.Anonymous.Triangles };
+                    let Some(src) = found_src else {
+                        OMM_JOIN_MISS.fetch_add(1, Ordering::Relaxed);
+                        static MISS_LOG_COUNT: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if MISS_LOG_COUNT.load(Ordering::Relaxed) < 16 {
+                            static MISS_LOG_SEEN: Mutex<Option<std::collections::HashSet<u64>>> =
+                                Mutex::new(None);
+                            let mut guard = MISS_LOG_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                            let seen = guard.get_or_insert_with(std::collections::HashSet::new);
+                            if seen.len() < 16 && seen.insert(title_vb) {
+                                MISS_LOG_COUNT.store(seen.len(), Ordering::Relaxed);
+                                drop(guard);
+                                let observed = crate::rt_omm_bake::observed_draw_buffer_for(title_vb)
+                                    .or_else(|| {
+                                        title_vb
+                                            .checked_sub(HEADER)
+                                            .and_then(crate::rt_omm_bake::observed_draw_buffer_for)
+                                    });
+                                tracing::info!(
+                                    rehydrate,
+                                    dest = format_args!("{:#x}", job.dest),
+                                    geom = g,
+                                    title_vb = format_args!("{title_vb:#x}"),
+                                    vfmt,
+                                    quantised,
+                                    stride = title_stride,
+                                    vcount = t.VertexCount,
+                                    icount = t.IndexCount,
+                                    ifmt = t.IndexFormat.0,
+                                    flags = d.Flags.0,
+                                    observed_draw_buf = ?observed,
+                                    "CLANCY_RT_OMM_HOOK: blas non-opaque miss"
+                                );
+                            }
+                        }
+                        continue;
+                    };
+                    OMM_JOIN_HIT.fetch_add(1, Ordering::Relaxed);
+                    hit_geoms[g] = true;
+                    crate::rt_omm_bake::register_alpha_source(job.dest, g as u32, src);
                     let tri_count = triangles_of(d);
                     let index_width = match t.IndexFormat {
                         DXGI_FORMAT_R16_UINT => 2,
@@ -4026,15 +4809,43 @@ fn record_jobs(
                     });
                 }
                 if !bake_inputs.is_empty() {
-                    job_prepared_omm =
-                        crate::rt_omm_bake::prepare_pending(&ready.device, job.dest, &bake_inputs);
+                    match crate::rt_omm_bake::prepare_pending(&ready.device, job.dest, &bake_inputs) {
+                        crate::rt_omm_bake::PrepareOutcome::Prepared(p) => {
+                            job_prepared_omm = Some(p);
+                        }
+                        crate::rt_omm_bake::PrepareOutcome::AllCached => {}
+                        crate::rt_omm_bake::PrepareOutcome::StagingFailed => {
+                            OMM_PREPARE_NONE.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if let Some(ref p) = job_prepared_omm
+                        && !crate::rt_omm_bake::compute_textures_legal(l, p)
+                    {
+                        OMM_COMPUTE_ILLEGAL.fetch_add(1, Ordering::Relaxed);
+                        p.note_aborted();
+                        job_prepared_omm = None;
+                    }
                 }
                 omm_links = (0..job.geometries.len() as u32)
                     .map(|g| {
+                        if (job.geometries[g as usize].Flags.0
+                            & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0)
+                            != 0
+                        {
+                            return None;
+                        }
+                        let expected_tris = triangles_of(&job.geometries[g as usize]);
                         job_prepared_omm
                             .as_ref()
                             .and_then(|p| p.link_for(g).map(|(link, _)| link))
-                            .or_else(|| crate::rt_omm_bake::omm_of(job.dest, g))
+                            .or_else(|| {
+                                hit_geoms[g as usize]
+                                    .then(|| {
+                                        crate::rt_omm_bake::omm_of(job.dest, g)
+                                            .filter(|l| l.tri_count == expected_tris && l.is_ready())
+                                    })
+                                    .flatten()
+                            })
                     })
                     .collect();
             }
@@ -4056,10 +4867,12 @@ fn record_jobs(
                         .as_ref()
                         .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, job.flags, omm_sig));
                 let full = omm_info.ResultDataMaxSizeInBytes;
-                let fits_span = job.span.as_ref().is_none_or(|(_, spanned)| {
-                    let writes = if omm_updating { mapped.as_ref().map_or(full, |s| s.2) } else { full };
-                    writes <= *spanned
-                });
+                let writes = if omm_updating { mapped.as_ref().map_or(full, |s| s.2) } else { full };
+                let fits_span = writes
+                    <= room_for(
+                        job.span.as_ref().map(|s| s.1),
+                        job.block.as_ref().map(|_| job.range),
+                    );
                 let need_scratch = if omm_updating {
                     omm_info.UpdateScratchDataSizeInBytes
                 } else {
@@ -4068,23 +4881,48 @@ fn record_jobs(
                 let fits_scratch = job.scratch.is_none_or(|(_, range)| need_scratch <= range);
                 if full > 0 && fits_span && fits_scratch {
                     chosen_omm = Some((pin, omm_info, omm_sig, omm_arrays));
-                } else if let Some(ref p) = job_prepared_omm {
-                    p.note_aborted();
+                } else {
+                    OMM_NO_FIT.fetch_add(1, Ordering::Relaxed);
+                    static NO_FIT_LOG: AtomicU64 = AtomicU64::new(0);
+                    if NO_FIT_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::info!(
+                            dest = format_args!("{:#x}", job.dest),
+                            full,
+                            fits_span,
+                            fits_scratch,
+                            omm_updating,
+                            need_scratch,
+                            "CLANCY_RT_OMM_HOOK: blas omm did not fit"
+                        );
+                    }
                     job_prepared_omm = None;
                 }
             }
             let (mut flags, geom_sig, info, omm_arrays) = match &chosen_omm {
                 Some((_, omm_info, omm_sig, arrays)) => (job.flags, *omm_sig, *omm_info, arrays.clone()),
-                None => (job.flags, base_geom_sig, job.info, Vec::new()),
+                None => {
+                    if !job.top && omm_enabled {
+                        let mut retired = Vec::new();
+                        crate::rt_omm_bake::take_blas_omms(job.dest, &mut retired);
+                        if !retired.is_empty() {
+                            crate::host::retire(retired);
+                        }
+                    }
+                    (job.flags, base_geom_sig, job.info, Vec::new())
+                }
             };
             let update = flags & 0x20 != 0;
-            if update
-                && !mapped
+            if update {
+                match mapped
                     .as_ref()
-                    .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
-            {
-                C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
-                flags &= !0x20;
+                    .and_then(|s| resolve_in_place_update_flags((s.0, s.1, s.6, s.7), chosen_omm.is_some() || s.8, job.top, flags, geom_sig))
+                {
+                    Some(effective) => flags = effective,
+                    None => {
+                        C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                        flags &= !0x20;
+                    }
+                }
             }
             let updating = flags & 0x20 != 0;
             if updating && job.top {
@@ -4112,7 +4950,13 @@ fn record_jobs(
             // run on the other queue.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some() && !s.8) {
+                None => match mapped.filter(|s| {
+                    !job.deferred
+                        && s.0 == job.top
+                        && s.2 >= info.ResultDataMaxSizeInBytes
+                        && s.5.is_some()
+                        && !s.9
+                }) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -4169,13 +5013,36 @@ fn record_jobs(
             if let Some(ref prepared) = job_prepared_omm
                 && chosen_omm.is_some()
             {
+                if !pre_omm_uav_barrier {
+                    // SAFETY: an open list; flushes prior shader UAV writes before OMM bake reads them.
+                    unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+                    pre_omm_uav_barrier = true;
+                }
                 if crate::rt_omm_bake::record_prepared_on_host(l, state, prepared) {
                     passes = true;
                     crate::rt_omm_bake::commit_prepared(prepared);
                 } else {
                     prepared.note_aborted();
+                    gone(m, job.dest);
+                    continue;
                 }
             }
+            let all_omm_linked = !job.top
+                && omm_enabled
+                && !job.omm_geoms.is_empty()
+                && chosen_omm.is_some()
+                && job
+                    .omm_geoms
+                    .iter()
+                    .all(|&(g, ..)| omm_links.get(g).is_some_and(Option::is_some));
+            let linked_geoms: Vec<u32> = if chosen_omm.is_some() {
+                job.omm_geoms
+                    .iter()
+                    .filter_map(|&(g, ..)| omm_links.get(g).is_some_and(Option::is_some).then_some(g as u32))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             // (what the structure names from here on, whatever links are made or let go later)
             let omms = chosen_omm.as_ref().and_then(|_| Omms::of(&omm_links));
             let desc_ptr = if let Some((pin, _, _, _)) = chosen_omm {
@@ -4304,6 +5171,11 @@ fn record_jobs(
                 _ => C_BUILDS,
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            if all_omm_linked {
+                resolved_omm_dests.push(job.dest);
+            } else if rehydrate && !linked_geoms.is_empty() {
+                partial_omm_dests.push((job.dest, linked_geoms));
+            }
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));
@@ -4408,6 +5280,7 @@ fn record_jobs(
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
+            l.note_gpu_work();
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         l4.ResourceBarrier(&[uav_barrier()]);
@@ -4421,6 +5294,12 @@ fn record_jobs(
     }
     if let Some(scratch) = &scratch {
         l.keep(scratch);
+    }
+    for dest in resolved_omm_dests {
+        forget_deferred_omm(dest);
+    }
+    for (dest, linked_geoms) in partial_omm_dests {
+        record_deferred_omm_linked(dest, &linked_geoms);
     }
     drop(omm_pins);
     drop(jobs);
@@ -4473,8 +5352,7 @@ fn give_sizes(
         }
         l.keep(&post.resource);
     }
-    // Sizes copied into title copies on the card below.
-    let mut copied = 0usize;
+    let mut written_buffers: Vec<ID3D12Resource> = Vec::new();
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -4513,22 +5391,22 @@ fn give_sizes(
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
+            l.note_gpu_work();
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
-            copied += 1;
+            let raw = copy.buffer.as_raw();
+            if !written_buffers.iter().any(|b| b.as_raw() == raw) {
+                written_buffers.push(copy.buffer.clone());
+            }
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    if sizes_need_barrier(copied) {
-        // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if sizes_need_barrier(written_buffers.len()) {
+        crate::barriers::copy_dests_after_narrow(l, &written_buffers);
     }
 }
 
-/// Whether [`give_sizes`] ends with a global UAV barrier, having recorded `copied` copies of
-/// compacted sizes into title copies. Since the barrier that ends the builds, those copies are
-/// the only writes on the list ([`Shadow::refresh`](crate::shadow::Shadow::refresh) and the
-/// title-memory answers are done on the CPU): with none there is nothing to order, and a
-/// barrier there only stalled the card once more for every call of builds.
+/// Whether [`give_sizes`] emits a barrier after copying compacted sizes into
+/// `copied` title buffers: with none there is nothing to order.
 fn sizes_need_barrier(copied: usize) -> bool {
     copied > 0
 }
@@ -4653,6 +5531,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 l.list.SetComputeRootShaderResourceView(2, ib);
                 l.list.SetComputeRootShaderResourceView(3, tf);
                 l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
+                l.note_gpu_work();
                 l.list.Dispatch(groups, 1, 1);
             }
             first += triangles;
@@ -4755,6 +5634,93 @@ fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, ge
     existing.0 == top && existing.1 && existing.2 == (flags & !0x20) && existing.3 == geom_sig
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StandingUpdate {
+    Use {
+        size: u64,
+        swapped_flags: Option<u32>,
+    },
+    Mismatch {
+        reason: &'static str,
+        existing_flags: u32,
+        title_flags: u32,
+    },
+}
+
+/// Resolves whether a standing `MAP` structure can be updated in place in `built()`.
+///
+/// - OMM-carrying structures (`has_omms == true`) preserve today's short-circuit without swapping flags.
+/// - Plain structures allow a legal D3D12 build-flag reuse (`s.build_flags | 0x20`) when `top`,
+///   `updatable`, and `base_sig` match, avoiding unnecessary full-build fallbacks and `C_LARGER` drops.
+fn resolve_standing_update(
+    existing: Option<(bool, bool, u64, u32, u64, bool)>,
+    job_top: bool,
+    job_flags: u32,
+    base_sig: u64,
+) -> StandingUpdate {
+    let title_flags = job_flags & !0x20;
+    let Some((existing_top, existing_updatable, size, existing_flags, existing_geom_sig, has_omms)) = existing
+    else {
+        return StandingUpdate::Mismatch {
+            reason: "missing",
+            existing_flags: 0,
+            title_flags,
+        };
+    };
+    if existing_top != job_top {
+        return StandingUpdate::Mismatch {
+            reason: "top",
+            existing_flags,
+            title_flags,
+        };
+    }
+    if !existing_updatable {
+        return StandingUpdate::Mismatch {
+            reason: "!updatable",
+            existing_flags,
+            title_flags,
+        };
+    }
+    if has_omms {
+        return StandingUpdate::Use {
+            size,
+            swapped_flags: None,
+        };
+    }
+    if existing_geom_sig != base_sig {
+        return StandingUpdate::Mismatch {
+            reason: "sig",
+            existing_flags,
+            title_flags,
+        };
+    }
+    StandingUpdate::Use {
+        size,
+        swapped_flags: (existing_flags != title_flags).then_some(existing_flags | 0x20),
+    }
+}
+
+/// Resolves the effective update flags for `record_jobs()` when `flags & 0x20 != 0`.
+///
+/// Plain structures reuse `existing.2 | 0x20` when `top`, `updatable`, and `geom_sig` match;
+/// OMM structures (`has_omm_chosen == true`) require exact `update_compatible` parity.
+#[inline]
+fn resolve_in_place_update_flags(
+    existing: (bool, bool, u32, u64),
+    has_omm_chosen: bool,
+    top: bool,
+    flags: u32,
+    geom_sig: u64,
+) -> Option<u32> {
+    if (flags & 0x20) == 0 {
+        return None;
+    }
+    if has_omm_chosen {
+        return update_compatible(existing, top, flags, geom_sig).then_some(flags);
+    }
+    (existing.0 == top && existing.1 && existing.3 == geom_sig).then_some(existing.2 | 0x20)
+}
+
 /// The structure job `index` of `jobs` updates in place, from map `m` as it is before the call
 /// records them: the one at an update's destination that takes it ([`update_compatible`]).
 /// `None` for a full build, and for a destination an earlier job of the call builds (its new
@@ -4783,13 +5749,25 @@ fn takes_size(flags: u32, was_compactable: Option<bool>, asked: bool) -> bool {
 /// Stable signature of an RT structure's geometry/instance layout for validating in-place
 /// `PERFORM_UPDATE` compatibility.
 fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    geom_signature_with_transforms(top, count, geometries, &[])
+}
+
+/// Like [`geom_signature`], also treating geometries queued in `transforms` as having a
+/// `Transform3x4` so `built()` (before [`place_transforms`]) and `record_jobs()` (after
+/// [`place_transforms`]) produce identical signatures.
+fn geom_signature_with_transforms(
+    top: bool,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    transforms: &[(usize, u64, [u32; 12])],
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     top.hash(&mut h);
     count.hash(&mut h);
     if !top {
         geometries.len().hash(&mut h);
-        for d in geometries {
+        for (idx, d) in geometries.iter().enumerate() {
             d.Type.0.hash(&mut h);
             d.Flags.0.hash(&mut h);
             if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
@@ -4799,7 +5777,8 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
                 t.VertexCount.hash(&mut h);
                 t.IndexFormat.0.hash(&mut h);
                 t.IndexCount.hash(&mut h);
-                (t.Transform3x4 != 0).hash(&mut h);
+                let has_xform = t.Transform3x4 != 0 || transforms.iter().any(|&(g, _, _)| g == idx);
+                has_xform.hash(&mut h);
             } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
                 // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS`.
                 let a = unsafe { d.Anonymous.AABBs };
@@ -4850,19 +5829,20 @@ fn link_desc(
     }
 }
 
-fn build_omm_pin(
+fn build_omm_pin_with(
     base: &[D3D12_RAYTRACING_GEOMETRY_DESC],
-    links: &[Option<crate::rt_omm_bake::OmmLink>],
+    mut linkage_for: impl FnMut(usize) -> Option<clancy_shader::emit::omm::d3d12::Linkage>,
 ) -> OmmBuildPin {
-    let linked_count = links.iter().filter(|l| l.is_some()).count();
-    let mut tris_vec = Vec::with_capacity(linked_count);
-    let mut links_vec = Vec::with_capacity(linked_count);
+    let mut tris_vec = Vec::with_capacity(base.len());
+    let mut links_vec = Vec::with_capacity(base.len());
     let mut indices = Vec::with_capacity(base.len());
-    for (g, link) in base.iter().zip(links) {
-        if let Some(link) = link {
+    for (idx, g) in base.iter().enumerate() {
+        if (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0
+            && let Some(linkage) = linkage_for(idx)
+        {
             // SAFETY: base geometries are `TRIANGLES`.
             tris_vec.push(unsafe { g.Anonymous.Triangles });
-            links_vec.push(link.linkage);
+            links_vec.push(linkage);
             indices.push(Some(tris_vec.len() - 1));
         } else {
             indices.push(None);
@@ -4873,9 +5853,7 @@ fn build_omm_pin(
     let mut descs = base.to_vec();
     for (g, slot) in descs.iter_mut().zip(indices) {
         if let Some(i) = slot {
-            let t = std::ptr::from_ref(&tris_box[i]);
-            let l = std::ptr::from_ref(&links_box[i]);
-            link_desc(g, t, l);
+            link_desc(g, std::ptr::from_ref(&tris_box[i]), std::ptr::from_ref(&links_box[i]));
         }
     }
     OmmBuildPin {
@@ -4883,6 +5861,27 @@ fn build_omm_pin(
         _tris: tris_box,
         _links: links_box,
     }
+}
+
+fn build_synthetic_omm_pin(
+    base: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    stand_in: u64,
+) -> OmmBuildPin {
+    let synthetic = clancy_shader::emit::omm::d3d12::Linkage {
+        index_buffer: stand_in,
+        index_stride: 4,
+        index_format: DXGI_FORMAT_R32_UINT.0,
+        base_location: 0,
+        array: stand_in,
+    };
+    build_omm_pin_with(base, |_| Some(synthetic))
+}
+
+fn build_omm_pin(
+    base: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    links: &[Option<crate::rt_omm_bake::OmmLink>],
+) -> OmmBuildPin {
+    build_omm_pin_with(base, |idx| links.get(idx).and_then(|l| l.as_ref().map(|o| o.linkage)))
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -6145,7 +7144,45 @@ pub(crate) fn report(frames: f64) {
         );
     }
     if clancy_shader::emit::rt_omm_bake_enabled() || clancy_shader::emit::omm::linked() > 0 {
-        tracing::debug!("  host ray tracing, OMMs: {}", crate::rt_omm_bake::summary());
+        let (total, ia, mesh, bindless) = crate::rt_omm_bake::vertex_source_counts();
+        let (
+            non_opaque_rehyd,
+            non_opaque_built,
+            built_static,
+            built_updatable,
+            built_update,
+            built_compactable,
+            unique_static_dests,
+            unique_all_dests,
+            join_hit,
+            join_miss,
+            prep_none,
+            cmp_illegal,
+            no_fit,
+            deferred_queued,
+        ) = omm_join_counts();
+        tracing::info!(
+            total,
+            ia,
+            mesh,
+            bindless,
+            non_opaque_rehyd,
+            non_opaque_built,
+            built_static,
+            built_updatable,
+            built_update,
+            built_compactable,
+            unique_static_dests,
+            unique_all_dests,
+            join_hit,
+            join_miss,
+            prep_none,
+            cmp_illegal,
+            no_fit,
+            deferred_queued,
+            "  host ray tracing, OMMs: {}",
+            crate::rt_omm_bake::summary()
+        );
     }
     let [host_slots, empty_slots, retired, run, unready, dispatches, none_shown] = heap_counts();
     tracing::debug!(
@@ -7133,6 +8170,533 @@ mod omm_link_tests {
         assert_ne!(with_omm, base);
         assert!(!update_compatible((false, true, 0x05, base), false, 0x25, with_omm));
         assert!(update_compatible((false, true, 0x05, with_omm), false, 0x25, with_omm));
+    }
+
+    #[test]
+    fn build_omm_pin_skips_opaque_geometries() {
+        let Some(host) = crate::host::host() else { return };
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut array: Option<ID3D12Resource> = None;
+        // SAFETY: standard upload-buffer creation on a live device.
+        let ok = unsafe {
+            host.device.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut array,
+            )
+        };
+        if ok.is_err() {
+            return;
+        }
+        let Some(array) = array else { return };
+        let opaque = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            ..Default::default()
+        };
+        let non_opaque = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+            ..Default::default()
+        };
+        let link = crate::rt_omm_bake::OmmLink::new(
+            array,
+            ommd::Linkage {
+                array: 0x5000,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+        let pin = super::build_omm_pin(&[opaque, non_opaque], &[Some(link.clone()), Some(link)]);
+        assert_eq!(pin.descs[0].Type, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES);
+        assert_eq!(pin.descs[1].Type.0, ommd::GEOMETRY_TYPE_OMM_TRIANGLES);
+    }
+
+    #[test]
+    fn synthetic_omm_prebuild_sizes_non_opaque_blas() {
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else { return };
+        if !crate::rt_hw::tier_1_2_supported(&host.device) {
+            return;
+        }
+        let Ok(device5) = host.device.cast::<ID3D12Device5>() else { return };
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 65536,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut stand_in_res: Option<ID3D12Resource> = None;
+        // SAFETY: standard default-heap buffer creation.
+        if unsafe {
+            host.device.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut stand_in_res,
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let Some(stand_in_res) = stand_in_res else { return };
+        // SAFETY: live buffer GPU VA.
+        let stand_in = unsafe { stand_in_res.GetGPUVirtualAddress() };
+        let opaque = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 300,
+                    VertexCount: 200,
+                    IndexBuffer: stand_in,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: stand_in,
+                        StrideInBytes: 12,
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        let mut non_opaque = opaque;
+        non_opaque.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+
+        let base_inputs = super::host_inputs(false, 0x04, 1, &[non_opaque], 0);
+        let mut base_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: CPU-only prebuild query.
+        unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&base_inputs, &mut base_info) };
+
+        let syn_pin = super::build_synthetic_omm_pin(&[opaque, non_opaque], stand_in);
+        assert_eq!(syn_pin.descs[0].Type, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES);
+        assert_eq!(syn_pin.descs[1].Type.0, ommd::GEOMETRY_TYPE_OMM_TRIANGLES);
+
+        let omm_pin = super::build_synthetic_omm_pin(&[non_opaque], stand_in);
+        let omm_inputs = super::host_inputs(false, 0x04, 1, &omm_pin.descs, 0);
+        let mut omm_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: CPU-only prebuild query.
+        unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&omm_inputs, &mut omm_info) };
+        let headroom = super::prebuild_with_omm_headroom(
+            &device5,
+            false,
+            0x04,
+            1,
+            &[non_opaque],
+            0,
+            stand_in,
+        );
+        assert!(headroom.ResultDataMaxSizeInBytes >= omm_info.ResultDataMaxSizeInBytes);
+        assert!(headroom.ScratchDataSizeInBytes >= omm_info.ScratchDataSizeInBytes);
+    }
+
+    #[test]
+    fn deferred_omm_drops_evicted_or_replaced_shadow_with_cap() {
+        use std::sync::Arc;
+
+        fn dummy_job(dest: u64, vb: u64) -> super::Job {
+            super::Job {
+                dest,
+                top: false,
+                flags: 0,
+                count: 1,
+                geometries: Vec::new(),
+                omm_geoms: vec![(0, vb, false, 16, 0)],
+                decodes: Vec::new(),
+                positions: Vec::new(),
+                transforms: Vec::new(),
+                instances: None,
+                array: None,
+                info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+                block: None,
+                span: None,
+                range: 0,
+                deferred: false,
+                kept: None,
+                scratch: None,
+                posts: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                described: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                sources: Vec::new(),
+            }
+        }
+
+        // 1. LRU cap eviction + touch-on-reinsert keeps newest entries and cleans `by_vertex`.
+        assert_eq!(super::MAX_DEFERRED_OMM_BUILDS, 2048);
+        let mut store = super::DeferredOmmStore::default();
+        store.insert_with_cap(dummy_job(1, 0x1000), Vec::new(), std::iter::empty(), 2);
+        store.insert_with_cap(dummy_job(2, 0x2000), Vec::new(), std::iter::empty(), 2);
+        // Re-inserting dest=1 promotes it as MRU; inserting dest=3 must evict dest=2 (LRU).
+        store.insert_with_cap(dummy_job(1, 0x1000), Vec::new(), std::iter::empty(), 2);
+        store.insert_with_cap(dummy_job(3, 0x3000), Vec::new(), std::iter::empty(), 2);
+        assert!(store.builds.contains_key(&1));
+        assert!(!store.builds.contains_key(&2));
+        assert!(store.builds.contains_key(&3));
+        assert!(!store.by_vertex.contains_key(&0x2000));
+
+        // 2. Weak validation: matching Arc & sufficient length passes.
+        let copy_a = Arc::new(1u8);
+        let ranges = vec![(Arc::downgrade(&copy_a), 0x4000u64, 64u64)];
+        assert!(
+            super::validate_deferred_ranges_with(&ranges, |_, _| Some((copy_a.clone(), 128))).is_some()
+        );
+
+        // 3. Replaced copy (!Arc::ptr_eq) drops the job cleanly.
+        let copy_b = Arc::new(2u8);
+        assert!(
+            super::validate_deferred_ranges_with(&ranges, |_, _| Some((copy_b.clone(), 128))).is_none()
+        );
+
+        // 4. Truncated remaining span (< len) drops the job cleanly.
+        assert!(
+            super::validate_deferred_ranges_with(&ranges, |_, _| Some((copy_a.clone(), 32))).is_none()
+        );
+
+        // 5. Dropped/evicted Weak fails upgrade and drops the job cleanly.
+        drop(copy_a);
+        assert!(
+            super::validate_deferred_ranges_with(&ranges, |_, _| Some((copy_b.clone(), 128))).is_none()
+        );
+    }
+
+    #[test]
+    fn deferred_omm_retains_multigeom_entries_and_backs_off_validation_failures() {
+        let mut multi = super::Job {
+            dest: 0xDEAD_0001,
+            top: false,
+            flags: 0,
+            count: 2,
+            geometries: Vec::new(),
+            omm_geoms: vec![(0, 0xA000, false, 16, 0), (1, 0xB000, false, 16, 0)],
+            decodes: Vec::new(),
+            positions: Vec::new(),
+            transforms: Vec::new(),
+            instances: None,
+            array: None,
+            info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+            block: None,
+            span: None,
+            range: 0,
+            deferred: false,
+            kept: None,
+            scratch: None,
+            posts: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            described: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            sources: Vec::new(),
+        };
+        let mut store = super::DeferredOmmStore::default();
+        store.insert_with_cap(multi.clone(), Vec::new(), [0u32], 16);
+
+        // Initial partial link (`linked={0}`) ignores geom 0 readiness alone.
+        let is_ready = |entry: &super::DeferredOmmEntry, ready_vbs: &[u64]| {
+            !entry
+                .ready_unlinked_untried_geoms_with(
+                    |_, _| false,
+                    |_, _| false,
+                    |vb, _, _| ready_vbs.contains(&vb),
+                )
+                .is_empty()
+        };
+        assert!(!is_ready(&store.builds[&multi.dest], &[0xA000]));
+
+        // Triggers once geom 1 becomes ready; entry remains retained in store until removed.
+        assert!(is_ready(&store.builds[&multi.dest], &[0xA000, 0xB000]));
+        assert!(store.builds.contains_key(&multi.dest));
+
+        // Recording geom 1 as linked skips all geoms and keeps entry only until removed.
+        store.record_linked(multi.dest, &[1]);
+        assert!(!is_ready(&store.builds[&multi.dest], &[0xA000, 0xB000]));
+        assert!(store.builds.contains_key(&multi.dest));
+        assert!(store.remove_dest(multi.dest).is_some());
+        assert!(!store.builds.contains_key(&multi.dest));
+
+        // Validation failure backoff: transient failures do NOT mark `tried`, rotate to back while
+        // `< MAX_DEFERRED_VALIDATION_FAILURES`, reset to 0 + mark `tried` on success, and prune at MAX.
+        multi.dest = 0xDEAD_0002;
+        store.insert_with_cap(multi.clone(), Vec::new(), std::iter::empty(), 16);
+        let mut other = multi.clone();
+        other.dest = 0xDEAD_0003;
+        other.omm_geoms = vec![(0, 0xC000, false, 16, 0)];
+        store.insert_with_cap(other.clone(), Vec::new(), std::iter::empty(), 16);
+
+        assert!(!store.record_validation_failure(multi.dest));
+        assert_eq!(store.builds[&multi.dest].validation_failures, 1);
+        assert!(store.builds[&multi.dest].tried.is_empty());
+        assert_eq!(store.order.back().copied(), Some(multi.dest));
+        let mut retry_picked = Vec::new();
+        store.rotate_probe_ready_with(
+            &[other.dest],
+            4,
+            &mut retry_picked,
+            |_, _| false,
+            |_, _| false,
+            |vb, _, _| vb == 0xA000,
+        );
+        assert_eq!(retry_picked, vec![(multi.dest, vec![0u32])]);
+        assert!(!store.record_validation_failure(multi.dest));
+        assert_eq!(store.builds[&multi.dest].validation_failures, 2);
+        assert!(store.builds[&multi.dest].tried.is_empty());
+
+        store.record_validation_success(multi.dest, &[0]);
+        assert_eq!(store.builds[&multi.dest].validation_failures, 0);
+        assert!(store.builds[&multi.dest].tried.contains(&0));
+
+        for i in 1..super::MAX_DEFERRED_VALIDATION_FAILURES {
+            assert!(!store.record_validation_failure(multi.dest), "failure {i} must retain");
+            assert_eq!(store.builds[&multi.dest].validation_failures, i);
+        }
+        assert!(store.record_validation_failure(multi.dest), "MAX failures must prune");
+        assert!(!store.builds.contains_key(&multi.dest));
+        assert!(!store.by_vertex.contains_key(&0xA000));
+        assert!(store.builds.contains_key(&other.dest));
+    }
+
+    #[test]
+    fn deferred_omm_tried_suppresses_rotation_loops_and_rearms_on_events() {
+        let job = super::Job {
+            dest: 0xBEEF_0001,
+            top: false,
+            flags: 0,
+            count: 2,
+            geometries: Vec::new(),
+            omm_geoms: vec![(0, 0xA000, false, 16, 0), (1, 0xB000, false, 16, 0)],
+            decodes: Vec::new(),
+            positions: Vec::new(),
+            transforms: Vec::new(),
+            instances: None,
+            array: None,
+            info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+            block: None,
+            span: None,
+            range: 0,
+            deferred: false,
+            kept: None,
+            scratch: None,
+            posts: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            described: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            sources: Vec::new(),
+        };
+        let mut store = super::DeferredOmmStore::default();
+        store.insert_with_cap(job.clone(), Vec::new(), std::iter::empty(), 16);
+
+        // 1. Ready geom 0 is selected once by rotation; once validation succeeds, `tried={0}`
+        // suppresses re-selection across subsequent rotations.
+        let mut picked = Vec::new();
+        store.rotate_probe_ready_with(&[], 4, &mut picked, |_, _| false, |_, _| false, |vb, _, _| vb == 0xA000);
+        assert_eq!(picked, vec![(job.dest, vec![0u32])]);
+        store.record_validation_success(job.dest, &picked[0].1);
+        assert!(store.builds[&job.dest].tried.contains(&0));
+
+        let mut picked_again = Vec::new();
+        store.rotate_probe_ready_with(&[], 4, &mut picked_again, |_, _| false, |_, _| false, |vb, _, _| vb == 0xA000);
+        assert!(picked_again.is_empty(), "tried geom must not re-trigger on rotation");
+
+        // 2. Unrelated VB hint does NOT re-arm geom 0; matching VB hint (0xA000) re-arms it up to
+        // `MAX_DEFERRED_REARMS_PER_GEOM` times and stops once the cap is exhausted.
+        assert!(
+            store
+                .select_pending_vb_with(job.dest, 0xB000, |_, _| false, |_, _| false, |vb, _, _| vb == 0xA000)
+                .is_empty()
+        );
+        for rearm in 1..=super::MAX_DEFERRED_REARMS_PER_GEOM {
+            assert!(store.builds[&job.dest].has_eligible_unlinked_vertex(0xA000, super::MAX_DEFERRED_REARMS_PER_GEOM));
+            let ready = store.select_pending_vb_with(job.dest, 0xA000, |_, _| false, |_, _| false, |vb, _, _| vb == 0xA000);
+            assert_eq!(ready, vec![0u32], "VB hint rearm #{rearm} should select geom 0");
+            store.record_validation_success(job.dest, &ready);
+        }
+        assert!(
+            !store.builds[&job.dest].has_eligible_unlinked_vertex(0xA000, super::MAX_DEFERRED_REARMS_PER_GEOM),
+            "geom 0 must stop re-arming once MAX_DEFERRED_REARMS_PER_GEOM is reached"
+        );
+        assert!(
+            store
+                .select_pending_vb_with(job.dest, 0xA000, |_, _| false, |_, _| false, |vb, _, _| vb == 0xA000)
+                .is_empty()
+        );
+
+        // 3. `pending_blases` re-arms `tried` geoms cleanly up to `MAX_DEFERRED_REARMS_PER_GEOM`.
+        let mut blas_job = job;
+        blas_job.dest = 0xBEEF_0002;
+        store.insert_with_cap(blas_job.clone(), Vec::new(), std::iter::empty(), 16);
+        let mut initial = Vec::new();
+        store.rotate_probe_ready_with(&[], 4, &mut initial, |_, _| false, |_, _| false, |vb, _, _| vb == 0xA000);
+        assert_eq!(initial, vec![(blas_job.dest, vec![0u32])]);
+        store.record_validation_success(blas_job.dest, &initial[0].1);
+
+        let mut rotated = Vec::new();
+        store.rotate_probe_ready_with(&[], 4, &mut rotated, |_, _| false, |_, _| false, |vb, _, _| vb == 0xA000);
+        assert!(rotated.is_empty());
+
+        for rearm in 1..=super::MAX_DEFERRED_REARMS_PER_GEOM {
+            let ready = store.select_pending_blas_with(blas_job.dest, |_, _| false, |_, _| false, |vb, _, _| vb == 0xA000);
+            assert_eq!(ready, vec![0u32], "pending_blases rearm #{rearm} should select geom 0");
+            store.record_validation_success(blas_job.dest, &ready);
+        }
+        assert!(
+            store
+                .select_pending_blas_with(blas_job.dest, |_, _| false, |_, _| false, |vb, _, _| vb == 0xA000)
+                .is_empty(),
+            "pending_blases must respect MAX_DEFERRED_REARMS_PER_GEOM"
+        );
+    }
+
+    #[test]
+    fn built_standing_gate_preserves_omm_structures_and_reuses_flags_when_compatible() {
+        use super::StandingUpdate;
+
+        // 1. Matching plain structure keeps existing size without flag swap.
+        assert_eq!(
+            super::resolve_standing_update(Some((false, true, 4096, 0x05, 0x1111, false)), false, 0x25, 0x1111),
+            StandingUpdate::Use { size: 4096, swapped_flags: None }
+        );
+        assert_eq!(
+            super::resolve_in_place_update_flags((false, true, 0x05, 0x1111), false, false, 0x25, 0x1111),
+            Some(0x25)
+        );
+
+        // 2. Flags-only difference with matching top/updatable/sig reuses `s.build_flags | 0x20` in both `built()` and `record_jobs()`.
+        assert_eq!(
+            super::resolve_standing_update(Some((false, true, 4096, 0x15, 0x1111, false)), false, 0x29, 0x1111),
+            StandingUpdate::Use { size: 4096, swapped_flags: Some(0x35) }
+        );
+        assert_eq!(
+            super::resolve_in_place_update_flags((false, true, 0x15, 0x1111), false, false, 0x29, 0x1111),
+            Some(0x35)
+        );
+
+        // 3. `sig`, `top`, `!updatable`, or `missing` mismatches reject with exact reason.
+        assert_eq!(
+            super::resolve_standing_update(None, false, 0x25, 0x1111),
+            StandingUpdate::Mismatch { reason: "missing", existing_flags: 0, title_flags: 0x05 }
+        );
+        assert_eq!(
+            super::resolve_standing_update(Some((false, true, 4096, 0x05, 0x1111, false)), false, 0x25, 0x2222),
+            StandingUpdate::Mismatch { reason: "sig", existing_flags: 0x05, title_flags: 0x05 }
+        );
+        assert_eq!(
+            super::resolve_standing_update(Some((true, true, 4096, 0x05, 0x1111, false)), false, 0x25, 0x1111),
+            StandingUpdate::Mismatch { reason: "top", existing_flags: 0x05, title_flags: 0x05 }
+        );
+        assert_eq!(
+            super::resolve_standing_update(Some((false, false, 4096, 0x05, 0x1111, false)), false, 0x25, 0x1111),
+            StandingUpdate::Mismatch { reason: "!updatable", existing_flags: 0x05, title_flags: 0x05 }
+        );
+        assert_eq!(
+            super::resolve_in_place_update_flags((false, true, 0x05, 0x1111), false, false, 0x25, 0x2222),
+            None
+        );
+
+        // 4. OMM structures (`has_omms = true`) keep standing sizing untouched without swapping flags,
+        //    while `record_jobs()` OMM path still enforces exact `update_compatible` (`omm_sig` & flags).
+        assert_eq!(
+            super::resolve_standing_update(Some((false, true, 8192, 0x05, 0x9999, true)), false, 0x21, 0x1111),
+            StandingUpdate::Use { size: 8192, swapped_flags: None }
+        );
+        assert_eq!(
+            super::resolve_in_place_update_flags((false, true, 0x05, 0x9999), true, false, 0x21, 0x9999),
+            None
+        );
+        assert_eq!(
+            super::resolve_in_place_update_flags((false, true, 0x05, 0x9999), true, false, 0x25, 0x9999),
+            Some(0x25)
+        );
+    }
+
+    #[test]
+    fn bound_empty_total_counts_declared_and_table_programs() {
+        let before = super::BOUND_EMPTY_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+        // Declared / non-table replacement hash.
+        super::count("0123456789abcdef", super::P_BOUND_EMPTY);
+        // Table program hash (`f607780aa8e502d0`).
+        super::count("f607780aa8e502d0", super::P_BOUND_EMPTY);
+        // Unrelated counter does not increment `BOUND_EMPTY_TOTAL`.
+        super::count("f607780aa8e502d0", super::P_BOUND_HOST);
+        let after = super::BOUND_EMPTY_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after >= before + 2);
+    }
+
+    #[test]
+    fn geom_signature_with_transforms_matches_post_place_transforms() {
+        let mut desc = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        desc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        desc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+        desc.Anonymous.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        desc.Anonymous.Triangles.VertexCount = 120;
+        desc.Anonymous.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+        desc.Anonymous.Triangles.IndexCount = 360;
+        desc.Anonymous.Triangles.Transform3x4 = 0;
+        let mut descs = [desc];
+        let transforms = [(0usize, 0x1234_5678u64, [0u32; 12])];
+
+        let old_pre_sig = super::geom_signature(false, 1, &descs);
+        let fixed_pre_sig = super::geom_signature_with_transforms(false, 1, &descs, &transforms);
+
+        // Simulate `place_transforms` patching `Transform3x4` before `record_jobs()` computes `s.geom_sig`.
+        descs[0].Anonymous.Triangles.Transform3x4 = 0xDEAD_BEEF_0000;
+        let post_sig = super::geom_signature(false, 1, &descs);
+
+        assert_ne!(old_pre_sig, post_sig, "unpatched built() signature differed whenever Transform3x4 was queued");
+        assert_eq!(fixed_pre_sig, post_sig);
+        assert_eq!(
+            super::resolve_standing_update(
+                Some((false, true, 1_043_456, 0x0b, post_sig, false)),
+                false,
+                0x2b,
+                fixed_pre_sig,
+            ),
+            super::StandingUpdate::Use {
+                size: 1_043_456,
+                swapped_flags: None,
+            }
+        );
+    }
+
+    #[test]
+    fn deferred_keys_for_vertex_matches_span_exact_and_header_prefixed() {
+        let mut by_vertex = std::collections::BTreeMap::new();
+        by_vertex.insert(0x1000u64, vec![0xA000]);
+        by_vertex.insert(0x1000u64 + super::HEADER, vec![0xA001]);
+        by_vertex.insert(0x1400u64, vec![0xA002]);
+        by_vertex.insert(0x2000u64, vec![0xA003]);
+
+        assert_eq!(super::deferred_keys_for_vertex(&by_vertex, 0x1000, None), vec![0x1000, 0x1000 + super::HEADER]);
+        assert_eq!(
+            super::deferred_keys_for_vertex(&by_vertex, 0x1100, Some((0x1000, 0x1800))),
+            vec![0x1000, 0x1000 + super::HEADER, 0x1400]
+        );
+        assert!(super::deferred_keys_for_vertex(&by_vertex, 0x9000, None).is_empty());
     }
 }
 

@@ -310,6 +310,8 @@
         "setting.directional_shadow_quality.label": "Qualità delle ombre del sole",
         "setting.dlss_rr.about": "Sostituisce DLSS Super Resolution con NVIDIA DLSS Ray Reconstruction tramite una nvngx_dlssd.dll locale (in bin\\dlss), usando il G-buffer decompresso del gioco (albedo, speculare, normali, rugosità). Richiede upscaling DLSS. Schede NVIDIA.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction (Sperimentale)",
+        "setting.dlss_rr_preset.about": "Preset del modello in tempo reale per NVIDIA DLSS Ray Reconstruction: F (DLSS 4.5 Transformer 2.0, riflessi più nitidi, predefinito), E (Transformer 1.x perfezionato), D (Transformer 1.0 base) o auto (predefinito del driver NGX). Ricrea subito la funzione RR.",
+        "setting.dlss_rr_preset.label": "Preset DLSS RR",
         "setting.exposure.about": "Scostamento della luminosità in tempo reale in EV per l'immagine finita (da -2,0 a +2,0 EV). Funziona subito, senza riavviare.",
         "setting.exposure.label": "Esposizione (EV)",
         "setting.film_grain.about": "Sperimentale: il rumore che il gioco sovrappone all'immagine. Disattivato lo rimuove. Non ancora confermato in gioco. Solo versione 1.0.2.1 del gioco.",

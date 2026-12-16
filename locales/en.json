@@ -310,6 +310,8 @@
         "setting.directional_shadow_quality.label": "Sun shadow quality",
         "setting.dlss_rr.about": "Replaces DLSS Super Resolution with NVIDIA DLSS Ray Reconstruction via local nvngx_dlssd.dll (in bin\\dlss), using the title's unpacked G-buffer (albedo, specular, normals, roughness). Needs DLSS upscaling. NVIDIA cards.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction (Experimental)",
+        "setting.dlss_rr_preset.about": "Live NVIDIA DLSS Ray Reconstruction model preset: F (DLSS 4.5 Transformer 2.0, sharpest reflections, default), E (Transformer 1.x refined), D (Transformer 1.0 baseline), or auto (NGX driver default). Recreates the RR feature immediately.",
+        "setting.dlss_rr_preset.label": "DLSS RR preset",
         "setting.exposure.about": "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
         "setting.exposure.label": "Exposure (EV)",
         "setting.film_grain.about": "Experimental: the noise the title lays over the picture. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",

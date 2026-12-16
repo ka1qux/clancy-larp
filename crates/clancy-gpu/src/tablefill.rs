@@ -26,7 +26,8 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -55,10 +56,79 @@ pub(crate) const CLASS_SHIFT: u32 = 16;
 /// The entry's index in the table.
 pub(crate) const INDEX: u32 = 0xFFFF;
 
+const ENTRIES_CACHE_CAP: usize = 512;
+
+struct CachedEntries {
+    count: u32,
+    entries: Box<[u32]>,
+    raw: Box<[u8]>,
+}
+
+#[derive(Default)]
+struct EntriesCache {
+    map: crate::host::FastMap<(u64, bool), CachedEntries>,
+    order: VecDeque<(u64, bool)>,
+}
+
+impl EntriesCache {
+    /// Returns cached `(count, entries)` iff the layout's header (24 bytes) and
+    /// entry slice (`raw.len()`) still match live memory at `layout`. Comparing
+    /// the 24-byte header first guarantees the trailing slice length is bounded
+    /// by the current layout's own run counts.
+    fn get_verified(&self, key: (u64, bool)) -> Option<(u32, &[u32])> {
+        let cached = self.map.get(&key)?;
+        let ptr = key.0 as *const u8;
+        // SAFETY: `key.0` is a live `rage_desc_table_layout` pointer with at least 24 header bytes.
+        let header = unsafe { std::slice::from_raw_parts(ptr, 24) };
+        if header != &cached.raw[..24] {
+            return None;
+        }
+        let tail_len = cached.raw.len() - 24;
+        if tail_len > 0 {
+            // SAFETY: header bytes (including run counts at +10..+16) matched `cached.raw`,
+            // so `tail_len == 4 * total_entries` lies within the live layout's bounds.
+            let tail = unsafe { std::slice::from_raw_parts(ptr.add(24), tail_len) };
+            if tail != &cached.raw[24..] {
+                return None;
+            }
+        }
+        Some((cached.count, cached.entries.as_ref()))
+    }
+
+    fn insert(&mut self, key: (u64, bool), count: u32, entries: Box<[u32]>, raw: Box<[u8]>) {
+        let val = CachedEntries { count, entries, raw };
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = val;
+            return;
+        }
+        while self.map.len() >= ENTRIES_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.map.insert(key, val);
+        self.order.push_back(key);
+    }
+}
+
+/// Global monotonic count of transient `tablefill::filled` calls.
+static FILL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn fill_seq() -> u64 {
+    FILL_SEQ.load(Relaxed)
+}
+
 thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
     /// its layout (0: none).
     static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Memoized parsed descriptor-table layouts per `(layout, persistent)`.
+    /// Title `rage_desc_table_layout` metadata lives as long as the program
+    /// or persistent table object and is immutable after creation.
+    static ENTRIES_CACHE: RefCell<EntriesCache> = RefCell::new(EntriesCache::default());
 }
 
 /// The title has filled the table at `table` (its CPU address, which is the
@@ -74,6 +144,7 @@ thread_local! {
 /// set would be read in the wrong words by the title's own fill: counted,
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
+    FILL_SEQ.fetch_add(1, Relaxed);
     add(N::Fills, 1);
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
@@ -120,8 +191,21 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
         Described::Transient(layout) => (layout, false),
         Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
     };
+    entries_for_layout(layout, persistent, out)
+}
+
+fn entries_for_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
+    }
+    let key = (layout, persistent);
+    if let Some(count) = ENTRIES_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let (count, cached) = cache.get_verified(key)?;
+        out.extend_from_slice(cached);
+        Some(count)
+    }) {
+        return Some(count);
     }
     let byte = |at: u64| -> u32 {
         // SAFETY: a layout the title's fill or table object names, title
@@ -136,8 +220,10 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     } else {
         [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
     };
+    let total_entries: usize = runs.iter().map(|r| r.1 as usize).sum();
+    let start = out.len();
     let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
+    out.reserve(total_entries);
     for (class, n) in runs {
         for _ in 0..n {
             // SAFETY: as above, the layout's words.
@@ -159,6 +245,12 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
+    let parsed = out[start..].to_vec().into_boxed_slice();
+    // SAFETY: `24 + 4 * total_entries` bytes were just read from `layout` above.
+    let raw = unsafe { std::slice::from_raw_parts(layout as *const u8, 24 + total_entries * 4) }
+        .to_vec()
+        .into_boxed_slice();
+    ENTRIES_CACHE.with(|cache| cache.borrow_mut().insert(key, count, parsed, raw));
     Some(count)
 }
 
@@ -254,6 +346,16 @@ fn persistent() -> Option<&'static Persistent> {
     Some(p)
 }
 
+/// Global monotonic count of writes into any persistent descriptor table
+/// (`indirect::merge` uses this so consecutive indirect calls never merge across
+/// a `CopyDescriptorsSimple` persistent-table mutation).
+static PERSISTENT_WRITES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn persistent_writes() -> u64 {
+    PERSISTENT_WRITES.load(Relaxed)
+}
+
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
@@ -271,10 +373,15 @@ pub(crate) fn written(dst: u64, len: u64) {
     }
     // Tables are disjoint: from the last that begins at or before `dst`.
     let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+    let mut hit = false;
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
             p.writes[t.index as usize].fetch_add(1, Relaxed);
+            hit = true;
         }
+    }
+    if hit {
+        PERSISTENT_WRITES.fetch_add(1, Relaxed);
     }
 }
 
@@ -485,4 +592,106 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (CLANCY_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_layout(count: u16, counts: [u8; 6], slots: &[u16]) -> Vec<u8> {
+        let mut buf = vec![0u8; 24 + slots.len() * 4];
+        buf[8..10].copy_from_slice(&count.to_le_bytes());
+        buf[10..16].copy_from_slice(&counts);
+        for (i, &slot) in slots.iter().enumerate() {
+            let word = u32::from(slot) << 16;
+            buf[24 + i * 4..28 + i * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn entries_memoizes_by_layout_and_persistent_flag_and_bounds_cache() {
+        ENTRIES_CACHE.with(|c| *c.borrow_mut() = EntriesCache::default());
+
+        // +10/+12 only counted for persistent layouts, not transient layouts at the same pointer.
+        let mut layout = make_layout(12, [1, 2, 1, 1, 0, 1], &[0, 1, 2, 3, 4, 5]);
+        let ptr = layout.as_ptr() as u64;
+
+        let mut out_transient = vec![0xDEAD_BEEFu32];
+        assert_eq!(entries_for_layout(ptr, false, &mut out_transient), Some(12));
+        assert_eq!(
+            out_transient,
+            vec![
+                0xDEAD_BEEF,
+                0 | (SRV << CLASS_SHIFT),
+                1 | (SRV << CLASS_SHIFT),
+                2 | (UAV << CLASS_SHIFT),
+                3 | (CBV << CLASS_SHIFT),
+            ]
+        );
+
+        let mut out_persistent = Vec::new();
+        assert_eq!(entries_for_layout(ptr, true, &mut out_persistent), Some(12));
+        assert_eq!(
+            out_persistent,
+            vec![
+                0 | (SRV << CLASS_SHIFT),
+                1 | (SRV << CLASS_SHIFT),
+                2 | (SRV << CLASS_SHIFT),
+                3 | (UAV << CLASS_SHIFT),
+                4 | (UAV << CLASS_SHIFT),
+                5 | (CBV << CLASS_SHIFT),
+            ]
+        );
+
+        // Replace underlying bytes at the same pointer (simulating a streamed-in layout at
+        // the same address): `memcmp` must detect the mismatch, re-parse, and update cache.
+        let replacement = make_layout(8, [0, 1, 0, 1, 0, 0], &[6, 7]);
+        layout.resize(replacement.len(), 0);
+        layout.copy_from_slice(&replacement);
+        let mut reloaded_transient = Vec::new();
+        assert_eq!(entries_for_layout(layout.as_ptr() as u64, false, &mut reloaded_transient), Some(8));
+        assert_eq!(
+            reloaded_transient,
+            vec![6 | (SRV << CLASS_SHIFT), 7 | (UAV << CLASS_SHIFT)]
+        );
+        // Same-pointer hit with matching bytes returns the cached entries cleanly;
+        // zeroing the memory causes `memcmp` to detect the change and re-parse.
+        let mut hit_updated = Vec::new();
+        assert_eq!(entries_for_layout(layout.as_ptr() as u64, false, &mut hit_updated), Some(8));
+        assert_eq!(hit_updated, reloaded_transient);
+
+        layout.fill(0);
+        let mut invalidated_by_memcmp = Vec::new();
+        assert_eq!(entries_for_layout(layout.as_ptr() as u64, false, &mut invalidated_by_memcmp), Some(0));
+        assert!(invalidated_by_memcmp.is_empty());
+
+        let persistent_buf = make_layout(12, [1, 2, 1, 1, 0, 1], &[0, 1, 2, 3, 4, 5]);
+        let pptr = persistent_buf.as_ptr() as u64;
+        let mut hit_persistent = Vec::new();
+        assert_eq!(entries_for_layout(pptr, true, &mut hit_persistent), Some(12));
+        assert_eq!(hit_persistent, out_persistent);
+        let mut hit_persistent_again = Vec::new();
+        assert_eq!(entries_for_layout(pptr, true, &mut hit_persistent_again), Some(12));
+        assert_eq!(hit_persistent_again, out_persistent);
+
+        // Verify bounded eviction beyond ENTRIES_CACHE_CAP.
+        let dummy = make_layout(4, [0, 1, 0, 0, 0, 0], &[2]);
+        let total = ENTRIES_CACHE_CAP + 64;
+        let mut layouts = Vec::with_capacity(total);
+        for i in 0..total {
+            let mut copy = dummy.clone();
+            // Unique slice slot so each Vec allocation stays live with a distinct pointer.
+            let word = u32::from((i as u16) % 4) << 16;
+            copy[24..28].copy_from_slice(&word.to_le_bytes());
+            let mut out = Vec::new();
+            assert_eq!(entries_for_layout(copy.as_ptr() as u64, false, &mut out), Some(4));
+            layouts.push(copy);
+        }
+        ENTRIES_CACHE.with(|c| {
+            let c = c.borrow();
+            assert_eq!(c.map.len(), ENTRIES_CACHE_CAP);
+            assert_eq!(c.order.len(), ENTRIES_CACHE_CAP);
+        });
+    }
 }

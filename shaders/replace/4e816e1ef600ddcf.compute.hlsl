@@ -44,11 +44,11 @@
 // The rest is the translation as it came: every name is a number of the decompile; the stores (two of three
 // dwords, four texture stores, four atomics) are the translation's.
 //
-// Not established: the cross-lane code after X is the translation's, and its ballots, minimum and sums are
-// each host wave's over its 32 lanes where the console's are over the wave's 64; whether the tile's results
-// then stand for both halves. The translation's read at 0x1ef0 (_6363) runs in every lane, at the address
-// register's value in the lanes outside the console's exec there, past the group-shared array (in the
-// translation as here); only lane 0's code uses what it reads.
+// 64-lane cross-lane reductions after X (ballot, first-lane read, min, sum) merge across the two
+// 32-lane host waves through dedicated LDS slots (`_65[2..33]`) at group-uniform control flow so the
+// tile's results reflect all 64 pixels; the read at 0x1ef0 (_6363) is `_65[0u]` so non-lane-0 never
+// reads past the declared array (`_65[0]` is only consumed by lane 0 `_190`). `_6852` (`WaveActiveBallot(_6837)`)
+// tests `_190 && _6836`, which can only be true on console lane 0 (`_204 == 0`), so `.y` is identically `0u`.
 
 #include "ray_safe.hlsli"
 #include "view_heap_layout.hlsli"
@@ -75,7 +75,7 @@ Texture2D<float4> heap_Texture2D_float4(uint i) { Texture2D<float4> r = Resource
 
 // The host top level of structure view 0 (table at root parameter 1, dword 24: console slot 1 +0x60; site 1).
 RaytracingAccelerationStructure _scene0 : register(t248, space1);
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _q1;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q1;
 
 // The translator's guard of a substituted site: no NaN among t min, t max, origin and direction, and
 // t min <= t max; a lane whose ray fails it misses.
@@ -91,8 +91,64 @@ struct SPIRV_Cross_Input
 };
 
 // Dword 0: the program's own (console LDS dword 0: 0xc4, 0x1ef0, 0x2238, 0x2334); dword 1: the host waves'
-// counter (two host waves of 32 per console wave take their first console lane from it).
-groupshared uint _65[2];
+// counter (two host waves of 32 per console wave take their first console lane from it); dwords 2..33:
+// per-site exchange pairs for 64-lane reductions across the two 32-lane host waves.
+groupshared uint _65[2 + 32];
+static const uint WAVE64_LDS_BASE = 2u;
+
+bool any64(uint site, uint console_lane, bool cond)
+{
+    uint any32 = WaveActiveAnyTrue(cond) ? 1u : 0u;
+    if (WaveIsFirstLane())
+    {
+        _65[WAVE64_LDS_BASE + site * 2u + (console_lane >> 5u)] = any32;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return (_65[WAVE64_LDS_BASE + site * 2u] | _65[WAVE64_LDS_BASE + site * 2u + 1u]) != 0u;
+}
+
+uint2 ballot64(uint site, uint console_lane, bool cond)
+{
+    uint b = WaveActiveBallot(cond).x;
+    if (WaveIsFirstLane())
+    {
+        _65[WAVE64_LDS_BASE + site * 2u + (console_lane >> 5u)] = b;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return uint2(_65[WAVE64_LDS_BASE + site * 2u], _65[WAVE64_LDS_BASE + site * 2u + 1u]);
+}
+
+uint first64(uint site, uint console_lane, uint v)
+{
+    if (console_lane == 0u)
+    {
+        _65[WAVE64_LDS_BASE + site * 2u] = v;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return _65[WAVE64_LDS_BASE + site * 2u];
+}
+
+float min64f(uint site, uint console_lane, float v)
+{
+    uint m = asuint(WaveActiveMin(v));
+    if (WaveIsFirstLane())
+    {
+        _65[WAVE64_LDS_BASE + site * 2u + (console_lane >> 5u)] = m;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return min(asfloat(_65[WAVE64_LDS_BASE + site * 2u]), asfloat(_65[WAVE64_LDS_BASE + site * 2u + 1u]));
+}
+
+float sum64f(uint site, uint console_lane, float v)
+{
+    uint s = asuint(WaveActiveSum(v));
+    if (WaveIsFirstLane())
+    {
+        _65[WAVE64_LDS_BASE + site * 2u + (console_lane >> 5u)] = s;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return asfloat(_65[WAVE64_LDS_BASE + site * 2u]) + asfloat(_65[WAVE64_LDS_BASE + site * 2u + 1u]);
+}
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -1675,7 +1731,7 @@ void comp_main()
             RayDesc _ray1 = {float3(asfloat(_3107), asfloat(_3103), asfloat(_3099)), 0.0f, float3(asfloat(_2906), asfloat(_2907), asfloat(_2919)), asfloat(_3684)};
             if (_2162 && ray_valid(_ray1))
             {
-                _q1.TraceRayInline(_scene0, 21u, 192u, ray_safe(_ray1));
+                _q1.TraceRayInline(_scene0, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, ray_safe(_ray1));
                 while (_q1.Proceed())
                 {
                 }
@@ -1761,7 +1817,7 @@ void comp_main()
     float _6200 = ((_6127 == 0.0f) || (_6194 == 0.0f)) ? 0.0f : _6196;
     float _6205 = ((asuint(_6200) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _6200);
     precise float _6206 = _6205 * _6195;
-    float _6215 = WaveActiveMin(asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
+    float _6215 = min64f(0u, _204, asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
     uint _6216 = _370 + 84u;
     uint _6217 = _6216 + _6113;
     uint _6268;
@@ -1786,34 +1842,30 @@ void comp_main()
     float _6294 = clamp(_6293, 0.0f, 1.0f);
     uint _6296 = 1u & _6290;
     float _6301 = asfloat((_6296 == 1u) ? 1097859072u : 1132396544u);
-    uint4 _6303 = WaveActiveBallot(true);
-    uint _6304 = _6303.x;
+    uint2 _6303_64 = ballot64(1u, _204, true);
     bool _6305 = _204 >= 32u;
-    uint _6306 = _6305 ? 0u : _6304;
-    uint _6307 = _6305 ? _6304 : 0u;
-    uint _6309 = firstbitlow(_6307);
+    uint _6306 = _6303_64.x;
+    uint _6307 = _6303_64.y;
     uint _6315 = uint(mad(_6294, _6301, 0.5f));
-    uint _6317 = WaveReadLaneAt(_6315, ((_6306 != 0u) ? firstbitlow(_6306) : ((_6307 == 0u) ? _6309 : (_6309 + 32u))) & 31u);
-    uint4 _6320 = WaveActiveBallot(!(_6317 == _6315));
-    uint _6321 = _6320.x;
-    float _6329 = WaveActiveSum(_6294);
+    uint _6317 = first64(2u, _204, _6315);
+    bool _6384 = any64(3u, _204, !(_6317 == _6315));
+    float _6329 = sum64f(4u, _204, _6294);
     precise float _6330 = _6294 * _6294;
     float _6332 = (_6294 == 0.0f) ? 0.0f : _6330;
     uint _6333 = asuint(_6332);
-    float _6334 = WaveActiveSum(_6332);
+    float _6334 = sum64f(5u, _204, _6332);
     uint _6343 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _6344 = min(_6343, NULL_SLOT);
     uint _6353 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6343, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _6355 = (asuint(asfloat(heap_ByteAddressBuffer(_6104).Load<uint>((min(((_6217 < _6113) ? _6216 : _6217), 2147483584u) >> 2u) * 4 + 0))) & 511u) << 3u;
     uint _6360 = min((((_102 + 160u) >> 5u) << 2u), 2147483584u);
     GroupMemoryBarrierWithGroupSync();
-    uint _6363 = _65[(_190 ? 0u : _6333) >> 2u];
+    uint _6363 = _65[0u];
     uint _6365 = _6355 + _6353;
     uint _6373 = asuint(asfloat(heap_ByteAddressBuffer(_6344).Load<uint>((min(((_6365 < _6353) ? _6355 : _6365), 2147483584u) >> 2u) * 4 + 0)));
     uint _6374 = _6355 + 4u;
     uint _6375 = _6374 + _6353;
     uint _6383 = asuint(asfloat(heap_ByteAddressBuffer(_6344).Load<uint>((min(((_6375 < _6353) ? _6374 : _6375), 2147483584u) >> 2u) * 4 + 0)));
-    bool _6384 = (((countbits(_6305 ? 0u : _6321) + countbits(_6305 ? _6321 : 0u)) != 0u) ? 0u : 1u) == 0u;
     uint _6388 = min((((_102 + 192u) >> 5u) << 2u), 2147483584u);
     bool _6389 = 4294967295u == _6268;
     bool _6390 = 255u < (_190 ? _6363 : _6333);
@@ -1986,9 +2038,11 @@ void comp_main()
         {
             _65[_6848 >> 2u] = _6847;
         }
-        uint4 _6852 = WaveActiveBallot(_6837);
-        uint _6853 = _6852.x;
-        uint _6854 = _6852.y;
+        // `_6837 = _190 && _6836` is false on every lane except console lane 0 (`_204 == 0`, in the
+        // `_204 < 32` host wave), and this block sits inside `if (_190 ? _6401 : true)` where lane 0
+        // diverges when `!_6401`, so no barrier is legal here; bits 32..63 are identically `0u`.
+        uint _6853 = WaveActiveBallot(_6837).x;
+        uint _6854 = 0u;
         bool _6858 = _6853 != 0u;
         bool _6860 = _6858 || (_6854 != 0u);
         uint _6865 = _6860 ? WaveReadLaneAt(_6087, _6860 ? (_6858 ? firstbitlow(_6853) : (firstbitlow(_6854) + 32u)) : WaveGetLaneIndex()) : WaveReadLaneFirst(_6087);

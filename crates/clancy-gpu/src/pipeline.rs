@@ -141,6 +141,10 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
     /// Pixel shader uses `discard` (`db_shader_control` kill bit).
     pub(crate) kills: bool,
+    /// Whether any native program declares `RootType::ResourceHeap`.
+    pub(crate) resource_heap: bool,
+    /// Lazily analyzed IR/stream-header metadata for OMM capture.
+    pub(crate) omm_meta: OnceLock<omm_meta::OmmStageMeta>,
 }
 
 impl Shader {
@@ -269,6 +273,18 @@ impl Shader {
                 done.ok()
             },
         )
+    }
+
+    /// Container bytes passed by the title.
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
+    /// Static IR-based OMM capture metadata, computed on demand when an
+    /// alpha-tested pipeline builds its [`host::OmmHookBinding`].
+    pub(crate) fn omm_meta(&self) -> Option<&omm_meta::OmmStageMeta> {
+        self.translated()
+            .map(|t| t.omm_meta.get_or_init(|| omm_meta::analyze_container(&self.container)))
     }
 
     /// For a program whose code is a replacement's, the translator's own
@@ -424,6 +440,8 @@ pub(crate) fn quad_mask_stage(first: &Shader, unreplaced: bool) -> Option<Arc<Sh
         threads: None,
         replaced: false,
         kills: false,
+        resource_heap: false,
+        omm_meta: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -499,6 +517,11 @@ fn native_half(host: clancy_shader::emit::HostShader, programs: Vec<clancy_shade
     let kills = programs.iter().any(|p| {
         matches!(p.io, clancy_shader::native::StageIo::Ps { db_shader_control, .. } if db_shader_control & (1 << 6) != 0)
     });
+    let resource_heap = programs.iter().any(|p| {
+        p.layout
+            .iter()
+            .any(|rp| rp.root == clancy_shader::RootType::ResourceHeap)
+    });
     let threads = programs.iter().find_map(|p| match p.io {
         clancy_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -513,7 +536,18 @@ fn native_half(host: clancy_shader::emit::HostShader, programs: Vec<clancy_shade
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, kills }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        kills,
+        resource_heap,
+        omm_meta: OnceLock::new(),
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1035,6 +1069,7 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+pub(crate) mod omm_meta;
 mod known;
 mod make;
 mod manifest;

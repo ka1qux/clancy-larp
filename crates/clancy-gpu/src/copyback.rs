@@ -210,6 +210,37 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
+/// Texture readbacks from a compute submission whose textures are in a
+/// Direct-only layout and therefore cannot be bracketed/copied on a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list. Executed on `GRAPHICS`
+/// behind the compute flight's fence ([`record_direct_handoff`]).
+pub(crate) struct DirectReadback {
+    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    to: Vec<crate::barriers::Texture>,
+    from: Vec<crate::barriers::Texture>,
+    frame: u64,
+}
+
+impl DirectReadback {
+    /// Records the Direct-only texture readbacks onto `list` (a Direct list on
+    /// `queues[GRAPHICS]` waiting on the compute flight's fence).
+    pub(crate) fn record_on(self, list: &ID3D12GraphicsCommandList, last: Option<&HostList>) {
+        crate::barriers::record_textures(list, &self.to);
+        buffers::record(list, &self.kept);
+        crate::barriers::record_textures(list, &self.from);
+        buffers::sent(&self.kept, self.frame);
+        if let Some(last) = last {
+            last.defer_texture_backs(self.kept.into_iter().map(|(k, _)| Back(k, self.frame)).collect());
+        }
+    }
+
+    /// Marks the deferred Direct readbacks as not recorded if the handoff list
+    /// could not be opened/recorded.
+    pub(crate) fn not_recorded(self) {
+        buffers::not_recorded(&self.kept);
+    }
+}
+
 /// The list behind submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
@@ -219,22 +250,81 @@ pub(crate) fn mapped(
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
+///
+/// On a compute submission (`last.is_compute()`), any texture currently in a
+/// Direct-only layout is partitioned into the returned [`DirectReadback`] so it
+/// executes on `GRAPHICS` behind the compute flight's fence without emitting
+/// illegal Direct-only texture barriers on `COMPUTE`.
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
-    let last = runs.last()?;
+) -> (Option<ID3D12CommandList>, Option<DirectReadback>) {
+    let Some(last) = runs.last() else {
+        return (None, None);
+    };
+    let compute = last.is_compute();
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {
-        return None;
+        return (None, None);
     }
     let frame = crate::frame::current();
-    // Every host texture copied, once.
+    // Partition textures when running on a true COMPUTE list: any texture with
+    // a Direct-only subresource layout goes to the Direct handoff list.
+    let (kept, direct_kept) = if compute {
+        let mut on_compute = Vec::new();
+        let mut on_direct = Vec::new();
+        for item in kept {
+            let needs_direct = item
+                .1
+                .layouts()
+                .into_iter()
+                .any(|(_, layout)| !crate::barriers::is_compute_legal_layout(D3D12_BARRIER_LAYOUT(layout as i32)));
+            if needs_direct {
+                on_direct.push(item);
+            } else {
+                on_compute.push(item);
+            }
+        }
+        (on_compute, on_direct)
+    } else {
+        (kept, Vec::new())
+    };
+    let direct_readback = if !direct_kept.is_empty() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                "copyback::behind: deferring Direct-only texture readbacks from COMPUTE to GRAPHICS handoff (said once)"
+            );
+        });
+        let mut direct_sources: Vec<&Arc<HostTexture>> = Vec::new();
+        for (_, copy) in &direct_kept {
+            if !direct_sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
+                direct_sources.push(copy);
+            }
+        }
+        let mut d_to = Vec::new();
+        let mut d_from = Vec::new();
+        for copy in &direct_sources {
+            let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+            if !there.is_empty() {
+                moved.push(Arc::as_ptr(copy) as usize);
+            }
+            d_to.extend(there);
+            d_from.extend(back);
+        }
+        Some(DirectReadback { kept: direct_kept, to: d_to, from: d_from, frame })
+    } else {
+        None
+    };
+    if kept.is_empty() && buffer_copies.is_empty() {
+        return (None, direct_readback);
+    }
+    // Every host texture copied on this queue, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
     for (_, copy) in &kept {
         if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
@@ -247,7 +337,7 @@ pub(crate) fn behind(
     let mut to = Vec::new();
     let mut from = Vec::new();
     for copy in &sources {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        let (there, back) = crate::barriers::bracket_for(copy, crate::barriers::ACCESS_COPY_SOURCE, compute);
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }
@@ -264,14 +354,14 @@ pub(crate) fn behind(
     let Some(list) = list else {
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
-        return None;
+        return (None, direct_readback);
     };
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
-    Some(list)
+    (Some(list), direct_readback)
 }
 
 /// The copies into textures' readback buffers of a submission that has

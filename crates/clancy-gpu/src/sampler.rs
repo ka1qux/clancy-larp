@@ -3,9 +3,75 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use windows::Win32::Graphics::Direct3D12::*;
+
+/// `CLANCY_ANISOTROPY` (default `16`; `0`/`off` disables override; `1..=16` sets target
+/// MaxAnisotropy): upgrades world/anisotropic samplers so ground and oblique surfaces
+/// stay sharp instead of inheriting the console's `1x..8x` caps.
+fn parse_anisotropy(val: Option<&str>) -> u32 {
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 16;
+    };
+    if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return 0;
+    }
+    if let Ok(n) = raw.parse::<u32>()
+        && n >= 1
+    {
+        return n.min(16);
+    }
+    static WARNED: OnceLock<()> = OnceLock::new();
+    WARNED.get_or_init(|| {
+        tracing::warn!(value = raw, "samplers: invalid CLANCY_ANISOTROPY value, defaulting to 16");
+    });
+    16
+}
+
+fn target_anisotropy() -> u32 {
+    static TARGET: OnceLock<u32> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        let target = parse_anisotropy(std::env::var("CLANCY_ANISOTROPY").ok().as_deref());
+        tracing::info!(
+            anisotropy = target,
+            "samplers: anisotropic filtering override (CLANCY_ANISOTROPY)"
+        );
+        target
+    })
+}
+
+/// Applies the `CLANCY_ANISOTROPY` override with an explicit target (`0`/`1` disables).
+/// Leaves comparison/reduction filters (`(filter & 0x180) != 0`), point filters, and
+/// non-mipmapped or clamped UI/effect trilinear samplers untouched.
+pub(crate) fn apply_anisotropy_override_with(desc: &mut D3D12_SAMPLER_DESC, target: u32) {
+    if target <= 1 {
+        return;
+    }
+    let f = desc.Filter.0 as u32;
+    if (f & 0x180) != 0 {
+        return;
+    }
+    let aniso_filter = D3D12_FILTER_ANISOTROPIC.0 as u32;
+    let trilinear_filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32;
+    if f == aniso_filter {
+        desc.MaxAnisotropy = desc.MaxAnisotropy.max(target).clamp(1, 16);
+    } else if f == trilinear_filter
+        && desc.MaxLOD > desc.MinLOD
+        && (matches!(desc.AddressU.0, 1 | 2) || matches!(desc.AddressV.0, 1 | 2))
+    {
+        desc.Filter = D3D12_FILTER_ANISOTROPIC;
+        desc.MaxAnisotropy = desc.MaxAnisotropy.max(target).clamp(1, 16);
+    }
+}
+
+/// Upgrades anisotropic and wrapped/mirrored mipmapped trilinear samplers to `CLANCY_ANISOTROPY`.
+pub(crate) fn apply_anisotropy_override(desc: &mut D3D12_SAMPLER_DESC) {
+    apply_anisotropy_override_with(desc, target_anisotropy());
+}
 
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,7 +127,7 @@ impl Fields {
         // Without a mip filter the console samples the level at the least
         // LOD only; else the most is never below the least.
         let max_lod = if self.mip == 0 { min_lod } else { lod(self.max_lod, min_lod).max(min_lod) };
-        D3D12_SAMPLER_DESC {
+        let mut desc = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address(self.address[0]),
             AddressV: address(self.address[1]),
@@ -92,7 +158,9 @@ impl Fields {
             }),
             MinLOD: min_lod,
             MaxLOD: max_lod,
-        }
+        };
+        apply_anisotropy_override(&mut desc);
+        desc
     }
 }
 
@@ -133,13 +201,54 @@ pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
     })
 }
 
-/// The console's sampler description (27 words): flags, magnification,
-/// minification, mip and depth filters, filter mode, three address modes,
-/// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
-/// and threshold, comparison, border color, then tuning words.
-/// `aniso_point_mip`: as [`aniso_point_mip`] answers for the host.
-pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+static SECONDARY_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether any console sampler with a non-zero finite secondary LOD bias
+/// (`words[12]`) has been observed in this run.
+pub fn secondary_seen() -> bool {
+    SECONDARY_SEEN.load(Ordering::Acquire)
+}
+
+fn parse_secondary_bias_enabled(val: Option<&str>) -> bool {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `CLANCY_SECONDARY_BIAS` (default OFF; `1`/`on`/`true`/`yes` enables): adds the console
+/// sampler's secondary LOD bias (`words[12]`).
+pub fn secondary_bias_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_secondary_bias_enabled(std::env::var("CLANCY_SECONDARY_BIAS").ok().as_deref()))
+}
+
+fn console_with_secondary(words: &[u32; 27], aniso_point_mip: bool, secondary_enabled: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    let secondary = if secondary_enabled {
+        let s = f(12);
+        if s.is_finite() { s.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX) } else { 0.0 }
+    } else {
+        0.0
+    };
+    let primary = f(11);
+    let bias = (if primary.is_finite() { primary } else { 0.0 } + secondary)
+        .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+    if secondary.abs() > 0.0 {
+        if !SECONDARY_SEEN.load(Ordering::Acquire) {
+            SECONDARY_SEEN.store(true, Ordering::Release);
+        }
+        static LOGGED_SECONDARY: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_SECONDARY.load(Ordering::Relaxed)
+            && !LOGGED_SECONDARY.swap(true, Ordering::Relaxed)
+        {
+            tracing::info!(
+                primary,
+                secondary,
+                bias,
+                "samplers: first non-zero console secondary mip LOD bias (words[12]) observed"
+            );
+        }
+    }
     Fields {
         mag: words[1],
         min: words[2],
@@ -148,12 +257,21 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias,
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
     .host(aniso_point_mip)
+}
+
+/// The console's sampler description (27 words): flags, magnification,
+/// minification, mip and depth filters, filter mode, three address modes,
+/// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
+/// and threshold, comparison, border color, then tuning words.
+/// `aniso_point_mip`: as [`aniso_point_mip`] answers for the host.
+pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    console_with_secondary(words, aniso_point_mip, secondary_bias_enabled())
 }
 
 #[cfg(test)]
@@ -243,5 +361,145 @@ mod tests {
         // A legal mode is kept.
         w[6] = 5;
         assert_eq!(console(&w, false).AddressU, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE);
+    }
+
+    fn sampler(filter: i32, u: i32, v: i32, aniso: u32, max_lod: f32) -> D3D12_SAMPLER_DESC {
+        D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(filter),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(u),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(v),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: aniso,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: max_lod,
+        }
+    }
+
+    #[test]
+    fn parse_anisotropy_defaults_and_bounds() {
+        assert_eq!(parse_anisotropy(None), 16);
+        assert_eq!(parse_anisotropy(Some("")), 16);
+        assert_eq!(parse_anisotropy(Some("off")), 0);
+        assert_eq!(parse_anisotropy(Some("0")), 0);
+        assert_eq!(parse_anisotropy(Some("NO")), 0);
+        assert_eq!(parse_anisotropy(Some("8")), 8);
+        assert_eq!(parse_anisotropy(Some("32")), 16);
+        assert_eq!(parse_anisotropy(Some("invalid")), 16);
+    }
+
+    #[test]
+    fn aniso_override_upgrades_anisotropic_and_wrapped_trilinear_only() {
+        // Existing anisotropic 4x sampler (even CLAMP) -> upgraded to 16x.
+        let mut aniso_clamp = sampler(D3D12_FILTER_ANISOTROPIC.0, 3, 3, 4, 12.0);
+        apply_anisotropy_override_with(&mut aniso_clamp, 16);
+        assert_eq!(aniso_clamp.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(aniso_clamp.MaxAnisotropy, 16);
+
+        // Wrapped mipmapped trilinear -> upgraded to anisotropic 16x.
+        let mut tri_wrap = sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0, 1, 1, 1, 12.0);
+        apply_anisotropy_override_with(&mut tri_wrap, 16);
+        assert_eq!(tri_wrap.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(tri_wrap.MaxAnisotropy, 16);
+
+        // Mirrored V mipmapped trilinear -> upgraded to anisotropic 16x.
+        let mut tri_mirror = sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0, 3, 2, 1, 12.0);
+        apply_anisotropy_override_with(&mut tri_mirror, 16);
+        assert_eq!(tri_mirror.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(tri_mirror.MaxAnisotropy, 16);
+
+        // Clamped / border trilinear -> untouched.
+        let mut tri_clamp = sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0, 3, 3, 1, 12.0);
+        apply_anisotropy_override_with(&mut tri_clamp, 16);
+        assert_eq!(tri_clamp.Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+        assert_eq!(tri_clamp.MaxAnisotropy, 1);
+
+        // Non-mipmapped wrapped trilinear (MaxLOD == MinLOD) -> untouched.
+        let mut tri_nomip = sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0, 1, 1, 1, 0.0);
+        apply_anisotropy_override_with(&mut tri_nomip, 16);
+        assert_eq!(tri_nomip.Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+        assert_eq!(tri_nomip.MaxAnisotropy, 1);
+
+        // Point, comparison, and min/max reduction samplers -> untouched.
+        for f in [0x00, 0x95, 0x115, 0x195] {
+            let mut special = sampler(f, 1, 1, 4, 12.0);
+            apply_anisotropy_override_with(&mut special, 16);
+            assert_eq!(special.Filter.0, f);
+            assert_eq!(special.MaxAnisotropy, 4);
+        }
+
+        // Disabled target (0) -> leaves everything verbatim.
+        let mut off = sampler(D3D12_FILTER_ANISOTROPIC.0, 1, 1, 4, 12.0);
+        apply_anisotropy_override_with(&mut off, 0);
+        assert_eq!(off.MaxAnisotropy, 4);
+    }
+
+    fn console_words(primary_bias: f32, secondary_bias: f32) -> [u32; 27] {
+        let mut words = [0u32; 27];
+        words[1] = 1; // bilinear mag
+        words[2] = 1; // bilinear min
+        words[3] = 2; // linear mip
+        words[6] = 3; // clamp U
+        words[7] = 3; // clamp V
+        words[8] = 3; // clamp W
+        words[9] = 0.0f32.to_bits();
+        words[10] = 12.0f32.to_bits();
+        words[11] = primary_bias.to_bits();
+        words[12] = secondary_bias.to_bits();
+        words[13] = 1;
+        words[16] = 1; // never
+        words
+    }
+
+    #[test]
+    fn secondary_bias_flag_defaults_off_and_opts_in_cleanly() {
+        assert!(!parse_secondary_bias_enabled(None));
+        assert!(!parse_secondary_bias_enabled(Some("")));
+        assert!(!parse_secondary_bias_enabled(Some("0")));
+        assert!(!parse_secondary_bias_enabled(Some("off")));
+        assert!(!parse_secondary_bias_enabled(Some("FALSE")));
+        assert!(!parse_secondary_bias_enabled(Some(" no ")));
+        assert!(!parse_secondary_bias_enabled(Some("auto")));
+        assert!(parse_secondary_bias_enabled(Some("1")));
+        assert!(parse_secondary_bias_enabled(Some("on")));
+        assert!(parse_secondary_bias_enabled(Some("true")));
+        assert!(parse_secondary_bias_enabled(Some(" YES ")));
+    }
+
+    #[test]
+    fn console_combines_secondary_bias_ignores_non_finite_and_clamps() {
+        // Default OFF ignores words[12] and leaves secondary_seen false.
+        let disabled = console_with_secondary(&console_words(-0.5, -1.588), true, false);
+        assert!((disabled.MipLODBias - (-0.5)).abs() < 1e-6);
+        assert!(!secondary_seen());
+
+        // Zero and -0.0 secondary bias do not mark secondary_seen; non-zero finite does.
+        let _ = console_with_secondary(&console_words(-0.5, -0.0), true, true);
+        assert!(!secondary_seen());
+
+        // words[12] added to words[11] when opt-in enabled.
+        let combined = console_with_secondary(&console_words(-0.25, -0.75), true, true);
+        assert!((combined.MipLODBias - (-1.0)).abs() < 1e-6);
+        assert!(secondary_seen());
+
+        // Non-finite words[12] (NaN, +inf, -inf) ignored; primary bias preserved.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let desc = console_with_secondary(&console_words(-0.5, bad), true, true);
+            assert!((desc.MipLODBias - (-0.5)).abs() < 1e-6);
+        }
+
+        // Non-finite words[11] ignored; secondary bias preserved.
+        let non_finite_primary = console_with_secondary(&console_words(f32::NAN, -0.75), true, true);
+        assert!((non_finite_primary.MipLODBias - (-0.75)).abs() < 1e-6);
+
+        // Clamped to D3D12 bounds [-16.0, 15.99].
+        let low = console_with_secondary(&console_words(-10.0, -10.0), true, true);
+        assert_eq!(low.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
+        let high = console_with_secondary(&console_words(12.0, 8.0), true, true);
+        assert_eq!(high.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
+        let clamped_sec = console_with_secondary(&console_words(0.0, -25.0), true, true);
+        assert_eq!(clamped_sec.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
     }
 }

@@ -64,6 +64,17 @@ pub fn wanted() -> bool {
 
 /// [`wanted`] for the variable's value: every value but `off` or `0`, the
 /// settings' off by its text or its number (`clancy_hle::settings`).
+fn parse_sr_reactive(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether the title's FidelityFX reactive mask (`0xD8`) is forwarded to DLSS-SR
+/// (`CLANCY_DLSS_REACTIVE=0` disables).
+fn sr_reactive_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_sr_reactive(std::env::var("CLANCY_DLSS_REACTIVE").ok().as_deref()))
+}
+
 fn wanted_for(value: Option<&str>) -> bool {
     value.is_none_or(|v| {
         let v = v.trim();
@@ -315,10 +326,29 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Active PC upscaler render scale (`Some(scale)` when DLSS, FSR, or DittoSR is
+/// answering; `None` when the title's own upscaler is active or upscaling is disabled).
+pub fn active_scale() -> Option<f32> {
+    if !wanted() || NOT_USED.get().is_some() {
+        return None;
+    }
+    let packed = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    if upscaler_of(packed) == OWN {
+        None
+    } else {
+        Some(f32::from_bits(packed as u32))
+    }
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::gbuffer::on_frame_reset();
+    crate::dlssd::note_frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -1283,6 +1313,10 @@ impl History {
     fn evaluated(&self, dispatch: u64, result: u32) {
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
     }
+
+    fn reset(&self) {
+        self.next_dispatch.store(0, Relaxed);
+    }
 }
 
 impl Drop for Feature {
@@ -1302,6 +1336,19 @@ impl Drop for Feature {
     }
 }
 
+/// Key identifying a DLSS-RR feature creation request for refusal caching.
+/// Including `state_gen` means a repeated failure in the same generation hits
+/// the fast-path refusal cache (avoiding per-frame unpack + `CreateFeature`),
+/// while any toggle / preset change / frame reset automatically retries once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RrCreateKey {
+    render: [u32; 2],
+    output: [u32; 2],
+    auto_exposure: bool,
+    preset: u32,
+    state_gen: u64,
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
@@ -1318,12 +1365,19 @@ struct Context {
     fsr: Option<crate::fsr::Context>,
     /// Optional DLSS Ray Reconstruction feature (`CLANCY_DLSS_RR=1`).
     rr_feature: Mutex<Option<Arc<crate::dlssd::Feature>>>,
-    /// Last refused RR create request `(render, output, auto_exposure)`.
-    rr_refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// Last refused RR create request (keyed with `state_gen` so same-generation
+    /// retries short-circuit while toggle/preset/reset bumps automatically retry).
+    rr_refused: Mutex<Option<RrCreateKey>>,
     /// Temporal history tracker for DLSS Ray Reconstruction evaluations.
     rr_history: History,
     /// True if the previous successful dispatch ran DLSS-RR (forces reset on SR<->RR switch).
     last_was_rr: AtomicBool,
+    /// Whether the previous successful RR evaluation bound a `SpecularHitDistance` texture.
+    last_rr_hit_dist: AtomicBool,
+    /// Render preset used by the previous successful RR evaluation (`u32::MAX` = none yet).
+    last_rr_preset: AtomicU32,
+    /// `dlssd::state_generation()` observed by the previous RR evaluation (`u64::MAX` = none yet).
+    last_rr_gen: AtomicU64,
     /// True if `rr_feature` or `rr_refused` holds state to release when RR is disabled.
     rr_has_state: AtomicBool,
     /// True if `feature` (SR) holds a cached NGX feature to release while RR is active.
@@ -1467,6 +1521,9 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
         rr_refused: Mutex::new(None),
         rr_history: History::default(),
         last_was_rr: AtomicBool::new(false),
+        last_rr_hit_dist: AtomicBool::new(false),
+        last_rr_preset: AtomicU32::new(u32::MAX),
+        last_rr_gen: AtomicU64::new(u64::MAX),
         rr_has_state: AtomicBool::new(false),
         sr_has_feature: AtomicBool::new(false),
         rr_streak: AtomicU32::new(0),
@@ -1770,6 +1827,30 @@ fn clear_rr_feature(ctx: &Context) {
     drop(old);
 }
 
+/// Decides whether the current DLSS-RR evaluation must pulse `Reset = 1` to
+/// discard stale temporal history (camera cut, missed dispatch, SR->RR switch,
+/// newly created feature, hit-distance availability flip, preset change, or
+/// live toggle/frame-reset state generation bump).
+#[allow(clippy::too_many_arguments)]
+fn rr_needs_reset(
+    history_reset: bool,
+    was_rr: bool,
+    made_here: bool,
+    has_hit_dist: bool,
+    prev_hit_dist: bool,
+    preset: u32,
+    prev_preset: u32,
+    state_gen: u64,
+    prev_gen: u64,
+) -> bool {
+    history_reset
+        || !was_rr
+        || made_here
+        || has_hit_dist != prev_hit_dist
+        || preset != prev_preset
+        || state_gen != prev_gen
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_eval_rr(
     ctx: &Context,
@@ -1800,10 +1881,19 @@ fn try_eval_rr(
         return None;
     };
 
+    let wanted_preset = crate::dlssd::preset();
+    let cur_gen = crate::dlssd::state_generation();
+    let prev_gen = ctx.last_rr_gen.load(Relaxed);
     let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
-    let asked = (wanted_render, upscale, auto_exposure);
+    let asked = RrCreateKey {
+        render: wanted_render,
+        output: upscale,
+        auto_exposure,
+        preset: wanted_preset,
+        state_gen: cur_gen,
+    };
     // Avoid running the G-buffer unpack compute pass when creation was already refused
-    // for these exact parameters.
+    // for these exact parameters within the current state generation.
     if ctx.rr_has_state.load(Relaxed)
         && *ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner()) == Some(asked)
     {
@@ -1815,9 +1905,27 @@ fn try_eval_rr(
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
     let aspect = render[0] as f32 / render[1].max(1) as f32;
     let camera = crate::dlssfg::current_camera_for_rr(planes, fov, depth_inverted)
-        .or_else(|| crate::gbuffer::fallback_camera_for_rr(planes, fov, aspect, depth_inverted));
-    let reactive_color_src = title_reactive.is_none().then_some(color);
-    let hit_held = crate::gbuffer::take_hit_distance();
+        .or_else(|| crate::gbuffer::fallback_camera_for_rr(planes, fov, aspect, depth_inverted))
+        .filter(|(v, p, _)| {
+            let ok = crate::dlssd::validate_w2v_rh(v) && crate::dlssd::validate_v2c_rh(p, depth_inverted);
+            if !ok {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!("DLSS-RR: rejected invalid or non-RH camera matrices (said once)");
+                }
+            }
+            ok
+        });
+    // Synthetic HDR-luma reactive mask is OFF by default (`CLANCY_DLSS_RR_REACTIVE=hdr`
+    // opts in) because un-exposed physical HDR radiance exceeds fixed luma thresholds
+    // across ~70% of the frame, causing `Bias.Current.Color.Mask` to kill temporal denoising.
+    let reactive_color_src =
+        (title_reactive.is_none() && crate::dlssd::synthetic_reactive_enabled()).then_some(color);
+    let hit_held = if crate::dlssd::hit_distance_enabled() {
+        crate::gbuffer::take_hit_distance()
+    } else {
+        None
+    };
     let Some(unpacked) = crate::gbuffer::unpack_frame(
         list,
         state,
@@ -1838,9 +1946,15 @@ fn try_eval_rr(
     // Never hold `crate::dlss::lock()` across `dlssd::Feature::create`: it locks internally.
     let (rr_feature, old) = {
         let mut slot = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner());
-        let fits = slot
-            .as_ref()
-            .is_some_and(|f| f.fits(render, upscale, auto_exposure, crate::dlssd::RoughnessMode::PackedInNormalsW));
+        let fits = slot.as_ref().is_some_and(|f| {
+            f.fits(
+                render,
+                upscale,
+                auto_exposure,
+                crate::dlssd::RoughnessMode::PackedInNormalsW,
+                wanted_preset,
+            )
+        });
         let mut refused = ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner());
         if fits {
             (slot.clone(), None)
@@ -1849,10 +1963,11 @@ fn try_eval_rr(
         } else {
             made_here = true;
             crate::cardzones::own(list, CARD_UPSCALING);
-            let cdesc = crate::dlssd::CreateDesc::new(
+            let cdesc = crate::dlssd::CreateDesc::with_preset(
                 wanted_render,
                 upscale,
                 dlss_create_flags(ctx.flags, auto_exposure),
+                wanted_preset,
             );
             ctx.rr_has_state.store(true, Relaxed);
             match crate::dlssd::Feature::create(&list.list, &cdesc) {
@@ -1884,7 +1999,20 @@ fn try_eval_rr(
     };
 
     let was_rr = ctx.last_was_rr.load(Relaxed);
-    let rr_reset = ctx.rr_history.needs_reset(dispatch, reset) || !was_rr;
+    let has_hit = unpacked.specular_hit_distance.is_some();
+    let prev_hit = ctx.last_rr_hit_dist.load(Relaxed);
+    let prev_preset = ctx.last_rr_preset.load(Relaxed);
+    let rr_reset = rr_needs_reset(
+        ctx.rr_history.needs_reset(dispatch, reset),
+        was_rr,
+        made_here,
+        has_hit,
+        prev_hit,
+        wanted_preset,
+        prev_preset,
+        cur_gen,
+        prev_gen,
+    );
 
     crate::cardzones::own(list, "layer: upscaler (DLSS-RR)");
     crate::cardzones::own(list, CARD_UPSCALING);
@@ -1922,6 +2050,9 @@ fn try_eval_rr(
         Ok(()) => {
             ctx.rr_history.evaluated(dispatch, NGX_SUCCESS);
             ctx.last_was_rr.store(true, Relaxed);
+            ctx.last_rr_hit_dist.store(has_hit, Relaxed);
+            ctx.last_rr_preset.store(wanted_preset, Relaxed);
+            ctx.last_rr_gen.store(cur_gen, Relaxed);
             // VRAM hygiene with hysteresis: release any idle DLSS-SR feature only after
             // `SR_RELEASE_HYSTERESIS` consecutive RR successes so transient G-buffer misses
             // never thrash SR/RR creation.
@@ -1937,17 +2068,14 @@ fn try_eval_rr(
             } else {
                 "none"
             };
-            crate::dlssd::note_evaluated(
-                camera.is_some(),
-                unpacked.specular_hit_distance.is_some(),
-                reactive_src,
-            );
+            crate::dlssd::note_evaluated(camera.is_some(), has_hit, reactive_src);
             crate::overlay::perf::note_upscale([render[0], render[1]], [0, 0]);
             Some(rr_reset)
         }
         Err(rc) => {
             ctx.rr_history.evaluated(dispatch, rc);
             ctx.rr_streak.store(0, Relaxed);
+            ctx.last_rr_hit_dist.store(false, Relaxed);
             clear_rr_feature(ctx);
             crate::dlssd::note_fallback(&format!("EvaluateFeature failed ({})", result_text(rc)));
             None
@@ -1985,12 +2113,13 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, reactive, out) = (
+    let (color, depth, vectors, exposure, reactive, transparency, out) = (
         resource(0x18),
         resource(0x48),
         resource(0x78),
         resource(0xA8),
         resource(0xD8),
+        resource(0x108),
         resource(0x138),
     );
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
@@ -2145,17 +2274,39 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             }
         } else if ctx.rr_has_state.swap(false, Relaxed) {
             ctx.rr_streak.store(0, Relaxed);
+            ctx.rr_history.reset();
+            ctx.last_rr_hit_dist.store(false, Relaxed);
+            ctx.last_rr_preset.store(u32::MAX, Relaxed);
+            ctx.last_rr_gen.store(u64::MAX, Relaxed);
             clear_rr_feature(ctx);
             *ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
 
         ctx.rr_streak.store(0, Relaxed);
         let switched_from_rr = ctx.last_was_rr.swap(false, Relaxed);
+        let reactive_res = if sr_reactive_enabled() {
+            input_resource(list, reactive)
+        } else {
+            None
+        };
+        {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    reactive_given = reactive_res.is_some(),
+                    reactive_ptr = !reactive.is_null(),
+                    transparency_ptr = !transparency.is_null(),
+                    "DLSS: SR mask inputs (first evaluation)"
+                );
+            }
+        }
         let color = color_res.as_raw();
         let depth = depth_res.as_raw();
         let vectors = vectors_res.as_raw();
         let out = out_res.as_raw();
         let exposure = exposure_res.map(ID3D12Resource::as_raw);
+        let reactive_ptr = reactive_res.map_or(std::ptr::null_mut(), ID3D12Resource::as_raw);
+        list.note_gpu_work();
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // The feature for these sizes, made on this list if it is not yet.
@@ -2201,7 +2352,6 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             }
             return;
         };
-        crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
@@ -2222,6 +2372,8 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive_ptr);
+            map.set_i32(c"DLSS.Input.Bias.Current.Color.Active", i32::from(reactive_res.is_some()));
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -2294,7 +2446,10 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
 
 #[cfg(test)]
 mod tests {
-    use super::{GRID, History, MAX_TILES, default_preset, held_scale, parse_negate_jitter, parse_preset, size_at};
+    use super::{
+        GRID, History, MAX_TILES, RrCreateKey, default_preset, held_scale, parse_negate_jitter,
+        parse_preset, rr_needs_reset, size_at,
+    };
     use crate::mfg::Arch;
 
     const NGX_SUCCESS: u32 = 1;
@@ -2441,6 +2596,61 @@ mod tests {
         assert_eq!(parse_preset(Some("M"), k), Ok(13));
         assert_eq!(parse_preset(Some("0"), k), Ok(0));
         assert_eq!(parse_preset(Some("K"), default_preset(Arch::Ada)), Ok(11));
+    }
+
+    #[test]
+    fn rr_needs_reset_pulses_on_every_state_transition() {
+        // Steady-state consecutive RR frame: no reset.
+        assert!(!rr_needs_reset(false, true, false, true, true, 6, 6, 1, 1));
+        // History reset / camera cut.
+        assert!(rr_needs_reset(true, true, false, true, true, 6, 6, 1, 1));
+        // SR -> RR switch.
+        assert!(rr_needs_reset(false, false, false, true, true, 6, 6, 1, 1));
+        // Newly created / recreated RR feature handle.
+        assert!(rr_needs_reset(false, true, true, true, true, 6, 6, 1, 1));
+        // SpecularHitDistance flips false -> true or true -> false.
+        assert!(rr_needs_reset(false, true, false, true, false, 6, 6, 1, 1));
+        assert!(rr_needs_reset(false, true, false, false, true, 6, 6, 1, 1));
+        // Live preset switch (F -> E).
+        assert!(rr_needs_reset(false, true, false, true, true, 5, 6, 1, 1));
+        // Live toggle or frame reset generation bump.
+        assert!(rr_needs_reset(false, true, false, true, true, 6, 6, 2, 1));
+    }
+
+    #[test]
+    fn rr_refused_key_caches_within_generation_and_retries_on_bump() {
+        let refused = Some(RrCreateKey {
+            render: [1920, 800],
+            output: [3440, 1440],
+            auto_exposure: true,
+            preset: 6,
+            state_gen: 1,
+        });
+        // Same parameters & same generation: hits refusal cache (no per-frame retry).
+        let same = RrCreateKey {
+            render: [1920, 800],
+            output: [3440, 1440],
+            auto_exposure: true,
+            preset: 6,
+            state_gen: 1,
+        };
+        assert_eq!(refused, Some(same));
+        // Preset change or generation bump misses refusal cache and retries once.
+        let bumped_gen = RrCreateKey { state_gen: 2, ..same };
+        assert_ne!(refused, Some(bumped_gen));
+        let other_preset = RrCreateKey { preset: 5, ..same };
+        assert_ne!(refused, Some(other_preset));
+    }
+
+    #[test]
+    fn parse_sr_reactive_defaults_on_and_allows_disable() {
+        assert!(super::parse_sr_reactive(None));
+        assert!(super::parse_sr_reactive(Some("")));
+        assert!(super::parse_sr_reactive(Some("1")));
+        assert!(super::parse_sr_reactive(Some("on")));
+        for off in ["0", "off", "OFF", "false", "no"] {
+            assert!(!super::parse_sr_reactive(Some(off)), "{off:?}");
+        }
     }
 }
 

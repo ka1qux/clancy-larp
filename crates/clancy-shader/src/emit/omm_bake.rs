@@ -44,6 +44,13 @@ pub enum UvFormat {
     I16Snorm2 = 3,
 }
 
+/// Flag bit 0: invert alpha test (`alpha < cutoff` is opaque).
+pub const BAKE_FLAG_INVERT: u32 = 1 << 0;
+/// Flag bit 1: UV quantization scale or per-material UV transform is uncertain;
+/// never emit `STATE_TRANSPARENT` (`0`) or `SPECIAL_FULLY_TRANSPARENT` (`-1`),
+/// emitting `STATE_UNKNOWN_TRANSPARENT` (`2`) in 4-state mode instead.
+pub const BAKE_FLAG_NO_TRANSPARENT_CULL: u32 = 1 << 1;
+
 /// Root-constant payload bound at `b0` (`register(b0, space0)`) for the bake
 /// compute dispatch. Every field is 32-bit so it binds directly via
 /// `SetComputeRoot32BitConstants`.
@@ -73,13 +80,17 @@ pub struct BakeConstants {
     pub cutoff: f32,
     /// Alpha channel selector (`0=r, 1=g, 2=b, 3=a`; default `3`).
     pub alpha_channel: u32,
-    /// Bit 0: invert test (`alpha < cutoff` is opaque).
+    /// Bit 0: invert test (`alpha < cutoff` is opaque); bit 1: [`BAKE_FLAG_NO_TRANSPARENT_CULL`].
     pub flags: u32,
     /// [`UvFormat`] encoding selector (`0=F32x2`, `1=F16x2`, `2=U16Unorm2`, `3=I16Snorm2`).
     pub uv_format: u32,
     /// Valid byte extent of `UvBuf` (`t1`) starting from its bound base; used by
     /// `load_uv` alongside the bounded SRV descriptor to prevent OOB UV reads.
     pub uv_buf_bytes: u32,
+    /// Stream-header quantization scale for `I16Snorm2` (`uv_header + 124`).
+    pub uv_quant_scale: f32,
+    /// Per-material affine UV transform `(scale_u, scale_v, offset_u, offset_v)`.
+    pub uv_xform: [f32; 4],
 }
 
 impl BakeConstants {
@@ -117,12 +128,14 @@ impl BakeConstants {
             flags: 0,
             uv_format: UvFormat::F32x2 as u32,
             uv_buf_bytes: 0,
+            uv_quant_scale: 1.0,
+            uv_xform: [1.0, 1.0, 0.0, 0.0],
         }
     }
 
     /// Reinterprets the constants as a slice of `u32` for
     /// `SetComputeRoot32BitConstants`.
-    pub fn as_u32_slice(&self) -> [u32; 14] {
+    pub fn as_u32_slice(&self) -> [u32; 19] {
         [
             self.tri_count,
             self.vertex_count,
@@ -138,15 +151,20 @@ impl BakeConstants {
             self.flags,
             self.uv_format,
             self.uv_buf_bytes,
+            self.uv_quant_scale.to_bits(),
+            self.uv_xform[0].to_bits(),
+            self.uv_xform[1].to_bits(),
+            self.uv_xform[2].to_bits(),
+            self.uv_xform[3].to_bits(),
         ]
     }
 }
 
-/// Default `eval_opaque` HLSL body: samples `AlphaTex` at `uv` (mip 0) using
+/// Default `eval_opaque` HLSL body: samples `AlphaTex` at `uv` using
 /// `AlphaSamp`, selects the configured channel, and compares against `Cutoff`.
 pub const DEFAULT_ALPHA_EVAL_HLSL: &str = r#"
-bool eval_opaque(float2 uv) {
-    float4 texel = AlphaTex.SampleLevel(AlphaSamp, uv, 0.0f);
+bool eval_opaque_mip(float2 uv, float lod) {
+    float4 texel = AlphaTex.SampleLevel(AlphaSamp, uv, lod);
     float a = (AlphaChannel == 0u) ? texel.r
             : (AlphaChannel == 1u) ? texel.g
             : (AlphaChannel == 2u) ? texel.b
@@ -154,12 +172,20 @@ bool eval_opaque(float2 uv) {
     bool pass = (a >= Cutoff);
     return ((Flags & 1u) != 0u) ? !pass : pass;
 }
+bool eval_opaque(float2 uv) {
+    return eval_opaque_mip(uv, 0.0f);
+}
 "#;
 
 /// Emits the complete SM 6.6 HLSL compute shader for the OMM alpha-slice bake
 /// pass.
 pub fn emit_bake_hlsl(alpha_eval_hlsl: Option<&str>) -> String {
     let eval_fn = alpha_eval_hlsl.unwrap_or(DEFAULT_ALPHA_EVAL_HLSL);
+    let eval_at_fn = if alpha_eval_hlsl.is_none() {
+        "bool eval_opaque_at(float2 uv, float lod) {\n    return eval_opaque_mip(uv, lod);\n}"
+    } else {
+        "bool eval_opaque_at(float2 uv, float lod) {\n    return eval_opaque(uv);\n}"
+    };
     format!(
         r#"// Auto-generated OMM alpha-slice bake compute shader (SM 6.6).
 // Matches `clancy_shader::emit::omm::micro_triangle` and `omm::bake`.
@@ -179,6 +205,11 @@ cbuffer BakeConstants : register(b0, space0) {{
     uint  Flags;
     uint  UvFormat;         // 0 = F32x2, 1 = F16x2, 2 = U16Unorm2, 3 = I16Snorm2
     uint  UvBufBytes;       // Valid byte length of UvBuf from its bound base
+    float UvQuantScale;     // I16Snorm2 quantization multiplier (vb[124])
+    float UvScaleU;         // Per-material UV transform scale U
+    float UvScaleV;         // Per-material UV transform scale V
+    float UvOffsetU;        // Per-material UV transform offset U
+    float UvOffsetV;        // Per-material UV transform offset V
 }};
 
 ByteAddressBuffer              IndexBuf   : register(t0, space0);
@@ -189,6 +220,7 @@ SamplerState                   AlphaSamp  : register(s0, space0);
 RWByteAddressBuffer            OutData    : register(u0, space0);
 RWStructuredBuffer<uint2>      OutDescs   : register(u1, space0);
 RWStructuredBuffer<int>        OutIndices : register(u2, space0);
+RWByteAddressBuffer            OutStats   : register(u3, space0);
 
 static const uint STATE_TRANSPARENT         = 0u;
 static const uint STATE_OPAQUE              = 1u;
@@ -297,10 +329,14 @@ float2 load_uv(uint vertex_idx) {{
     }}
     int s0 = ((int)(u0 << 16)) >> 16;
     int s1 = ((int)(u1 << 16)) >> 16;
-    return clamp(float2(s0, s1) * (1.0f / 32767.0f), -1.0f, 1.0f);
+    float2 snorm_uv = max(float2(s0, s1) * (1.0f / 32767.0f), -1.0f);
+    float q_scale = (UvQuantScale > 0.0f && !isnan(UvQuantScale) && !isinf(UvQuantScale)) ? UvQuantScale : 1.0f;
+    return snorm_uv * q_scale;
 }}
 
 {eval_fn}
+
+{eval_at_fn}
 
 [numthreads({threads}, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {{
@@ -313,11 +349,19 @@ void main(uint3 dtid : SV_DispatchThreadID) {{
     uint i1 = load_vertex_index(tri * 3u + 1u);
     uint i2 = load_vertex_index(tri * 3u + 2u);
 
-    float2 uv0 = load_uv(i0);
-    float2 uv1 = load_uv(i1);
-    float2 uv2 = load_uv(i2);
+    float2 uv_scale = float2(UvScaleU, UvScaleV);
+    float2 uv_bias  = float2(UvOffsetU, UvOffsetV);
+    float2 uv0 = load_uv(i0) * uv_scale + uv_bias;
+    float2 uv1 = load_uv(i1) * uv_scale + uv_bias;
+    float2 uv2 = load_uv(i2) * uv_scale + uv_bias;
     float2 e1 = uv1 - uv0;
     float2 e2 = uv2 - uv0;
+
+    bool uv_uncertain = ((Flags & 2u) != 0u)
+        || (UvFormat == 3u && (!(UvQuantScale > 0.0f) || isnan(UvQuantScale) || isinf(UvQuantScale)))
+        || isnan(UvScaleU) || isnan(UvScaleV) || isnan(UvOffsetU) || isnan(UvOffsetV)
+        || isinf(UvScaleU) || isinf(UvScaleV) || isinf(UvOffsetU) || isinf(UvOffsetV)
+        || (UvScaleU == 0.0f) || (UvScaleV == 0.0f);
 
     uint  count          = 1u << (2u * Level);
     uint  mask           = (1u << Level) - 1u;
@@ -325,6 +369,13 @@ void main(uint3 dtid : SV_DispatchThreadID) {{
     bool  four_state     = (Format == 2u);
     uint  bits_per_state = four_state ? 2u : 1u;
     uint  base_byte      = tri * OmmStrideBytes;
+
+    uint  tex_w = 1u, tex_h = 1u, tex_mips = 1u;
+    AlphaTex.GetDimensions(0, tex_w, tex_h, tex_mips);
+    float texel_span = max(length(e1), length(e2)) * (float)max(tex_w, tex_h) * scale;
+    float max_mip    = (float)max(tex_mips, 1u) - 1.0f;
+    float coarse_mip = min(max_mip, max(3.0f, log2(max(texel_span, 1.0f))));
+    uint  local_mip_disagree = 0u;
 
     bool all_opaque = true;
     bool all_clear  = true;
@@ -337,17 +388,41 @@ void main(uint3 dtid : SV_DispatchThreadID) {{
         micro_triangle(m, mask, scale, b0, b1, b2);
         float2 bc = (b0 + b1 + b2) * (1.0f / 3.0f);
 
-        bool oc = eval_opaque(uv0 + e1 * bc.x + e2 * bc.y);
-        bool o0 = eval_opaque(uv0 + e1 * b0.x + e2 * b0.y);
-        bool o1 = eval_opaque(uv0 + e1 * b1.x + e2 * b1.y);
-        bool o2 = eval_opaque(uv0 + e1 * b2.x + e2 * b2.y);
+        float2 p_c = uv0 + e1 * bc.x + e2 * bc.y;
+        float2 p_0 = uv0 + e1 * b0.x + e2 * b0.y;
+        float2 p_1 = uv0 + e1 * b1.x + e2 * b1.y;
+        float2 p_2 = uv0 + e1 * b2.x + e2 * b2.y;
+
+        bool oc = eval_opaque_at(p_c, 0.0f);
+        bool o0 = eval_opaque_at(p_0, 0.0f);
+        bool o1 = eval_opaque_at(p_1, 0.0f);
+        bool o2 = eval_opaque_at(p_2, 0.0f);
+
+        bool m0_opaque = oc && o0 && o1 && o2;
+        bool m0_clear  = !oc && !o0 && !o1 && !o2;
+
+        bool cc = four_state ? eval_opaque_at(p_c, coarse_mip) : oc;
+        bool c0 = four_state ? eval_opaque_at(p_0, coarse_mip) : o0;
+        bool c1 = four_state ? eval_opaque_at(p_1, coarse_mip) : o1;
+        bool c2 = four_state ? eval_opaque_at(p_2, coarse_mip) : o2;
+
+        bool mc_opaque = cc && c0 && c1 && c2;
+        bool mc_clear  = !cc && !c0 && !c1 && !c2;
+
+        bool both_opaque = m0_opaque && mc_opaque;
+        bool both_clear  = m0_clear && mc_clear;
 
         uint s;
-        if (oc && o0 && o1 && o2) {{
+        if (uv_uncertain && four_state) {{
+            s = oc ? STATE_UNKNOWN_OPAQUE : STATE_UNKNOWN_TRANSPARENT;
+        }} else if (both_opaque) {{
             s = STATE_OPAQUE;
-        }} else if (!oc && !o0 && !o1 && !o2) {{
+        }} else if (both_clear) {{
             s = STATE_TRANSPARENT;
         }} else if (four_state) {{
+            if ((m0_opaque && !mc_opaque) || (m0_clear && !mc_clear)) {{
+                ++local_mip_disagree;
+            }}
             s = oc ? STATE_UNKNOWN_OPAQUE : STATE_UNKNOWN_TRANSPARENT;
         }} else {{
             s = oc ? STATE_OPAQUE : STATE_TRANSPARENT;
@@ -372,16 +447,22 @@ void main(uint3 dtid : SV_DispatchThreadID) {{
     uint level_and_format = (Level & 0xffffu) | ((Format & 0xffffu) << 16);
     OutDescs[tri] = uint2(base_byte, level_and_format);
 
-    if (all_opaque) {{
+    if (all_opaque && !uv_uncertain) {{
         OutIndices[tri] = SPECIAL_FULLY_OPAQUE;
-    }} else if (all_clear) {{
+    }} else if (all_clear && !uv_uncertain) {{
         OutIndices[tri] = SPECIAL_FULLY_TRANSPARENT;
     }} else {{
         OutIndices[tri] = (int)tri;
     }}
+
+    uint wave_disagree = WaveActiveSum(local_mip_disagree);
+    if (WaveIsFirstLane() && wave_disagree != 0u) {{
+        OutStats.InterlockedAdd(0u, wave_disagree);
+    }}
 }}
 "#,
         eval_fn = eval_fn,
+        eval_at_fn = eval_at_fn,
         threads = OMM_BAKE_THREADS,
     )
 }
@@ -422,14 +503,21 @@ mod tests {
     #[test]
     fn bake_constants_match_root_constant_count() {
         assert_eq!(DEFAULT_OMM_LEVEL, 2);
-        assert_eq!(std::mem::size_of::<BakeConstants>(), 56);
-        assert_eq!(BakeConstants::NUM_32BIT_VALUES, 14);
+        assert_eq!(std::mem::size_of::<BakeConstants>(), 76);
+        assert_eq!(BakeConstants::NUM_32BIT_VALUES, 19);
         let mut c = BakeConstants::new(100, 300, 2, 0, 32, 12, DEFAULT_OMM_LEVEL, Format::TwoState, 0.5);
         c.uv_buf_bytes = 9600;
+        c.uv_quant_scale = 8.0;
+        c.uv_xform = [2.0, 3.0, 0.25, -0.5];
         assert_eq!(c.omm_stride_bytes, 4);
         assert_eq!(c.as_u32_slice()[9], 0.5f32.to_bits());
         assert_eq!(c.as_u32_slice()[12], UvFormat::F32x2 as u32);
         assert_eq!(c.as_u32_slice()[13], 9600);
+        assert_eq!(c.as_u32_slice()[14], 8.0f32.to_bits());
+        assert_eq!(c.as_u32_slice()[15], 2.0f32.to_bits());
+        assert_eq!(c.as_u32_slice()[16], 3.0f32.to_bits());
+        assert_eq!(c.as_u32_slice()[17], 0.25f32.to_bits());
+        assert_eq!(c.as_u32_slice()[18], (-0.5f32).to_bits());
     }
 
     #[test]
@@ -437,8 +525,47 @@ mod tests {
         let src = emit_bake_hlsl(None);
         assert!(src.contains("uint  UvFormat;"));
         assert!(src.contains("uint  UvBufBytes;"));
+        assert!(src.contains("float UvQuantScale;"));
+        assert!(src.contains("float UvScaleU;"));
+        assert!(src.contains("float UvScaleV;"));
+        assert!(src.contains("float UvOffsetU;"));
+        assert!(src.contains("float UvOffsetV;"));
         assert!(src.contains("read_end > UvBufBytes"));
         assert!(src.contains("f16tof32"));
+        assert!(src.contains("oc ? STATE_UNKNOWN_OPAQUE : STATE_UNKNOWN_TRANSPARENT"));
+        assert!(src.contains("all_opaque && !uv_uncertain"));
+        assert!(src.contains("all_clear && !uv_uncertain"));
+    }
+
+    #[test]
+    fn cbuffer_uses_only_32bit_scalars_matching_rust_constants() {
+        let src = emit_bake_hlsl(None);
+        let start = src.find("cbuffer BakeConstants").expect("cbuffer start");
+        let open = src[start..].find('{').expect("cbuffer open") + start + 1;
+        let close = src[open..].find("};").expect("cbuffer close") + open;
+        let body = &src[open..close];
+        let mut fields = 0u32;
+        for raw_line in body.lines() {
+            let line = raw_line.split("//").next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            assert!(
+                line.starts_with("uint ") || line.starts_with("float "),
+                "non-32-bit scalar cbuffer member risks HLSL 16-byte padding: {line}"
+            );
+            assert!(
+                !line.contains("float2")
+                    && !line.contains("float3")
+                    && !line.contains("float4")
+                    && !line.contains("uint2")
+                    && !line.contains("uint3")
+                    && !line.contains("uint4"),
+                "vector cbuffer member breaks tight dword packing: {line}"
+            );
+            fields += 1;
+        }
+        assert_eq!(fields, BakeConstants::NUM_32BIT_VALUES);
     }
 
     #[test]
@@ -468,5 +595,16 @@ mod tests {
         let src = emit_bake_hlsl(Some(custom));
         assert!(src.contains("return uv.x < Cutoff;"));
         assert!(!src.contains("AlphaTex.SampleLevel"));
+    }
+
+    #[test]
+    fn dual_mip_check_emits_coarse_lod_and_mip_disagree_stats() {
+        let src = emit_bake_hlsl(None);
+        assert!(src.contains("AlphaTex.GetDimensions(0, tex_w, tex_h, tex_mips);"));
+        assert!(src.contains("float coarse_mip = min(max_mip, max(3.0f, log2(max(texel_span, 1.0f))));"));
+        assert!(src.contains("eval_opaque_at(p_c, 0.0f)"));
+        assert!(src.contains("eval_opaque_at(p_c, coarse_mip)"));
+        assert!(src.contains("OutStats.InterlockedAdd(0u, wave_disagree);"));
+        assert_eq!(BakeConstants::NUM_32BIT_VALUES, 19);
     }
 }

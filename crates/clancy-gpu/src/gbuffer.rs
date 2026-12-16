@@ -105,11 +105,16 @@ pub(crate) fn enabled() -> bool {
     dump_dir().is_some()
 }
 
-/// Whether `crate::draw::targets_viewed` should record MRT passes for either
+/// Whether `crate::draw::targets_viewed` and `crate::draw::State::observe_rr_dispatch`
+/// should record MRT passes, specular hit-distance, and `outSpecNR` for either
 /// one-shot dumping (`CLANCY_GBUFFER_DUMP`) or live DLSS Ray Reconstruction.
+///
+/// Includes `dlssd::capable()` once RR has been probed ready in the session so
+/// toggling RR OFF -> ON in F10 keeps `HIT` and `SPEC_NR` warm on frame 1 (zero
+/// overhead when RR was never enabled because `CAPABLE` stays `CAP_UNCHECKED`).
 #[inline]
 pub(crate) fn should_track() -> bool {
-    enabled() || crate::dlssd::active() || crate::dlssd::requested()
+    enabled() || crate::dlssd::active() || crate::dlssd::requested() || crate::dlssd::capable()
 }
 
 /// Title resource pointers for the 3 primary GTA VI RAGE G-buffer MRTs
@@ -263,7 +268,8 @@ pub(crate) fn note_targets(targets: &[usize], depth: usize) {
     if targets.len() < 2 {
         return;
     }
-    let rr_needed = crate::dlssd::active() || crate::dlssd::requested();
+    let rr_needed =
+        crate::dlssd::active() || crate::dlssd::requested() || crate::dlssd::capable();
     let dump_needed = enabled() && !DUMPED.load(Ordering::Relaxed);
     if !dump_needed && !rr_needed {
         return;
@@ -635,9 +641,25 @@ fn run_one_shot_dump(
                     // `6d7fe7745ab9c6d8` ran on another list, or an alias copy),
                     // order with `Wait::CopyBefore` / `Wait::CopyAfter` without
                     // discarding contents.
+                    let compute = list.is_compute();
                     let same_resource = std::ptr::eq(hit_tex.as_raw(), copy.texture.as_raw());
-                    let bracket = if same_resource && copy.rest().is_none() {
+                    let layout_now = if same_resource && copy.rest().is_none() {
                         list.layout_of_now(&copy, 0)
+                    } else {
+                        None
+                    };
+                    if compute
+                        && layout_now.is_some_and(|l| {
+                            !crate::barriers::is_compute_legal_layout(D3D12_BARRIER_LAYOUT(l as i32))
+                        })
+                    {
+                        tracing::warn!(
+                            title_ptr = format_args!("{title_ptr:#x}"),
+                            layout = ?layout_now,
+                            "gbuffer: skipping hit-distance readback in Direct-only layout on compute list"
+                        );
+                    } else {
+                        let bracket = layout_now
                             .filter(|&l| {
                                 l != crate::barriers::LAYOUT_UNDEFINED
                                     && !crate::barriers::holds(
@@ -646,65 +668,64 @@ fn run_one_shot_dump(
                                     )
                             })
                             .map(|l| {
-                                crate::barriers::around(
+                                crate::barriers::around_for(
                                     &copy.texture,
                                     FIRST_SUBRESOURCE,
                                     l,
                                     crate::barriers::ACCESS_COPY_SOURCE,
+                                    compute,
                                 )
-                            })
-                    } else {
-                        None
-                    };
+                            });
 
-                    if let Some([to, _]) = bracket {
-                        crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-                    } else {
-                        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
-                    }
+                        if let Some([to, _]) = bracket {
+                            crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+                        } else {
+                            crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+                        }
 
-                    let copied = record_readback_copy(&host.device, &list.list, hit_tex, 0);
+                        let copied = record_readback_copy(&host.device, &list.list, hit_tex, 0);
 
-                    if let Some([_, back]) = bracket {
-                        crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-                    } else {
-                        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
-                    }
+                        if let Some([_, back]) = bracket {
+                            crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+                        } else {
+                            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+                        }
 
-                    if let Some((buffer, footprint, num_rows, row_size_bytes, total_bytes)) = copied
-                    {
-                        tracing::info!(
-                            width = footprint.Footprint.Width,
-                            height = footprint.Footprint.Height,
-                            format = desc.Format.0,
-                            format_name = dxgi_format_name(desc.Format.0 as u32),
-                            title_ptr = format_args!("{title_ptr:#x}"),
-                            "gbuffer: scheduled one-shot readback of RT reflection specular hit-distance"
-                        );
-                        list.hold(Box::new((held, copy)));
-                        list.keep(hit_tex);
-                        list.keep(&buffer);
-                        entries.push(ReadbackEntry {
-                            name: "gbuffer_hit_distance".to_owned(),
-                            role: "gbuffer_hit_distance",
-                            title_ptr,
-                            host_ptr: hit_tex.as_raw() as usize,
-                            subresource: 0,
-                            resource_format: desc.Format.0 as u32,
-                            footprint_format: footprint.Footprint.Format.0 as u32,
-                            width: footprint.Footprint.Width,
-                            height: footprint.Footprint.Height,
-                            row_pitch: footprint.Footprint.RowPitch,
-                            num_rows,
-                            row_size_bytes,
-                            total_bytes,
-                            buffer,
-                        });
-                    } else {
-                        tracing::warn!(
-                            title_ptr = format_args!("{title_ptr:#x}"),
-                            "gbuffer: record_readback_copy failed for gbuffer_hit_distance"
-                        );
+                        if let Some((buffer, footprint, num_rows, row_size_bytes, total_bytes)) = copied
+                        {
+                            tracing::info!(
+                                width = footprint.Footprint.Width,
+                                height = footprint.Footprint.Height,
+                                format = desc.Format.0,
+                                format_name = dxgi_format_name(desc.Format.0 as u32),
+                                title_ptr = format_args!("{title_ptr:#x}"),
+                                "gbuffer: scheduled one-shot readback of RT reflection specular hit-distance"
+                            );
+                            list.hold(Box::new((held, copy)));
+                            list.keep(hit_tex);
+                            list.keep(&buffer);
+                            entries.push(ReadbackEntry {
+                                name: "gbuffer_hit_distance".to_owned(),
+                                role: "gbuffer_hit_distance",
+                                title_ptr,
+                                host_ptr: hit_tex.as_raw() as usize,
+                                subresource: 0,
+                                resource_format: desc.Format.0 as u32,
+                                footprint_format: footprint.Footprint.Format.0 as u32,
+                                width: footprint.Footprint.Width,
+                                height: footprint.Footprint.Height,
+                                row_pitch: footprint.Footprint.RowPitch,
+                                num_rows,
+                                row_size_bytes,
+                                total_bytes,
+                                buffer,
+                            });
+                        } else {
+                            tracing::warn!(
+                                title_ptr = format_args!("{title_ptr:#x}"),
+                                "gbuffer: record_readback_copy failed for gbuffer_hit_distance"
+                            );
+                        }
                     }
                 }
             }
@@ -868,13 +889,24 @@ fn copy_host_texture(
         tracing::warn!(name, subresource, "gbuffer: texture is in UNDEFINED layout; skipped");
         return None;
     }
+    let compute = list.is_compute();
+    if compute && !crate::barriers::is_compute_legal_layout(D3D12_BARRIER_LAYOUT(layout as i32)) {
+        tracing::warn!(
+            name,
+            subresource,
+            layout,
+            "gbuffer: skipping Direct-only layout readback on compute list"
+        );
+        return None;
+    }
 
     let bracket = (!crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)).then(|| {
-        crate::barriers::around(
+        crate::barriers::around_for(
             texture,
             [subresource, 0, 0, 0, 0, 0],
             layout,
             crate::barriers::ACCESS_COPY_SOURCE,
+            compute,
         )
     });
 
@@ -1376,12 +1408,32 @@ pub(crate) fn dxgi_format_name(fmt: u32) -> &'static str {
 // Phase 3: Specular hit-distance & fallback camera view capture
 // ---------------------------------------------------------------------------
 
+/// Maximum frame age (in `queue::presented()` ticks) before a captured RR
+/// auxiliary texture (`HIT`, `SPEC_NR`) is considered stale and discarded.
+const CAPTURE_MAX_STALE_FRAMES: u64 = 4;
+
 /// Latest RT reflection specular hit-distance texture `(resource_addr, stamped_frame)`
-/// observed from compute shader `63381c3250b287fa` (table 1, dword offset 56).
+/// observed from `RaytraceVBuffer` (`6d7fe774`/`41d94341`/`08e50a38`/`8e5d070d`,
+/// table 1 dword 144) or `63381c3250b287fa` (table 1 dword 56).
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 
+/// Latest full-res specular normal+roughness texture (`outSpecNR`,
+/// `float4(encode_oct24(specN), specRough0)`) observed from
+/// `CS_GenerateMaterialMasks` (`f0c91b4d2578f5bf`, table 1 dword 24).
+static SPEC_NR: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+
+fn take_fresh_capture(slot: &Mutex<Option<(usize, u64)>>, presented: u64) -> Option<usize> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let (res, stamped) = (*guard)?;
+    if presented > stamped.saturating_add(CAPTURE_MAX_STALE_FRAMES) {
+        *guard = None;
+        return None;
+    }
+    Some(res)
+}
+
 /// Records the RT reflection specular hit-distance texture observed on a
-/// compute dispatch of `63381c3250b287fa`.
+/// `RaytraceVBuffer` / reflection compute dispatch.
 pub(crate) fn note_hit_distance(resource: usize) {
     if resource == 0 {
         return;
@@ -1398,19 +1450,51 @@ pub(crate) fn note_hit_distance(resource: usize) {
 }
 
 /// Returns a strong [`crate::resource::Held`] reference to the latest specular
-/// hit-distance texture if it is fresh (within 2 frames of present) and alive.
+/// hit-distance texture if it is fresh (within [`CAPTURE_MAX_STALE_FRAMES`]
+/// frames of present) and alive.
 pub(crate) fn take_hit_distance() -> Option<crate::resource::Held> {
-    let presented = crate::queue::presented();
-    let res = {
-        let mut guard = HIT.lock().unwrap_or_else(|e| e.into_inner());
-        let (res, stamped) = (*guard)?;
-        if presented > stamped.saturating_add(2) {
-            *guard = None;
-            return None;
-        }
-        res
-    };
+    let res = take_fresh_capture(&HIT, crate::queue::presented())?;
     crate::resource::held_texture(res)
+}
+
+/// Records the full-res `outSpecNR` texture (wetness/clearcoat specular normal
+/// and roughness) observed on `CS_GenerateMaterialMasks` (`f0c91b4d2578f5bf`).
+pub(crate) fn note_spec_nr(resource: usize) {
+    if resource == 0 {
+        return;
+    }
+    let frame = crate::queue::presented().saturating_add(1);
+    *SPEC_NR.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, frame));
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            resource = format_args!("{resource:#x}"),
+            "gbuffer: captured CS_GenerateMaterialMasks outSpecNR texture (first time)"
+        );
+    }
+}
+
+/// Returns a strong [`crate::resource::Held`] reference to the latest
+/// `outSpecNR` texture if fresh and alive.
+pub(crate) fn take_spec_nr() -> Option<crate::resource::Held> {
+    let res = take_fresh_capture(&SPEC_NR, crate::queue::presented())?;
+    crate::resource::held_texture(res)
+}
+
+/// Clears cached G-buffer MRT targets, captured RT hit-distance, `outSpecNR`,
+/// and fallback camera state on a title renderer / F10 frame reset so stale
+/// resource pointers are never reused across resource recreation.
+pub(crate) fn on_frame_reset() {
+    {
+        let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+        frame.passes.clear();
+        frame.next_order = 0;
+        frame.last_targets = None;
+        frame.cache_miss_streak = 0;
+    }
+    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *SPEC_NR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *FALLBACK_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Camera view state extracted from compute shader `71883e40620a567a`
@@ -1471,6 +1555,13 @@ impl FallbackView {
                     return None;
                 }
             }
+        }
+        // Require a proper right-handed rotation (det == +1, rejecting mirrored LH frames).
+        let det = rot[0][0] * (rot[1][1] * rot[2][2] - rot[1][2] * rot[2][1])
+            - rot[0][1] * (rot[1][0] * rot[2][2] - rot[1][2] * rot[2][0])
+            + rot[0][2] * (rot[1][0] * rot[2][1] - rot[1][1] * rot[2][0]);
+        if det <= 0.9 {
+            return None;
         }
         let scale = [f(16), f(21)];
         let pos = [f(48), f(49), f(50)];
@@ -1596,10 +1687,10 @@ const LAYOUT_SHADER_RESOURCE: u32 = 6;
 /// Subresource 0 range for single-mip 2D textures.
 const FIRST_SUBRESOURCE: [u32; 6] = [0; 6];
 
-/// Ring slots in the shader-visible descriptor heap (10 descriptors per
-/// dispatch: 5 SRVs `t0..t4` + 5 UAVs `u0..u4`).
+/// Ring slots in the shader-visible descriptor heap (11 descriptors per
+/// dispatch: 6 SRVs `t0..t5` + 5 UAVs `u0..u4`).
 const UNPACK_SLOTS: u32 = 32;
-const UNPACK_DESCRIPTORS_PER_SLOT: u32 = 10;
+const UNPACK_DESCRIPTORS_PER_SLOT: u32 = 11;
 const UNPACK_HEAP_SIZE: u32 = UNPACK_SLOTS * UNPACK_DESCRIPTORS_PER_SLOT;
 const UNPACK_GROUP_SIZE: u32 = 8;
 
@@ -1610,7 +1701,8 @@ struct UnpackConstants {
     width: u32,
     height: u32,
     diffuse_is_srgb: u32,
-    /// Bit 0: `has_camera`, Bit 1: `has_reactive`, Bit 2: `has_hit_distance`.
+    /// Bit 0: `has_camera`, Bit 1: `has_reactive`, Bit 2: `has_hit_distance`,
+    /// Bit 3: `has_spec_nr`.
     flags: u32,
     right: [f32; 3],
     scale_x: f32,
@@ -1624,18 +1716,59 @@ const UNPACK_CONSTANTS_DWORDS: u32 = (size_of::<UnpackConstants>() / 4) as u32;
 const _: () = assert!(UNPACK_CONSTANTS_DWORDS == 16);
 
 #[inline]
-fn unpack_flags(has_camera: bool, has_reactive: bool, has_hit_distance: bool) -> u32 {
+fn parse_rr_spec_nr_dry(raw: Option<&str>) -> Result<bool, ()> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(true);
+    };
+    if s.eq_ignore_ascii_case("dry") {
+        return Ok(true);
+    }
+    if s.eq_ignore_ascii_case("title") {
+        return Ok(false);
+    }
+    Err(())
+}
+
+/// Whether DLSS-RR GBuffer unpacking uses deterministic dry `g1` normals &
+/// roughness (`dry`, default) instead of GTA VI's 64-frame IGN-stochastic
+/// `outSpecNR` (`title`). Controlled via `CLANCY_RR_SPEC_NR=dry|title`.
+pub(crate) fn rr_spec_nr_dry() -> bool {
+    static DRY: OnceLock<bool> = OnceLock::new();
+    *DRY.get_or_init(|| {
+        let raw = std::env::var("CLANCY_RR_SPEC_NR").ok();
+        match parse_rr_spec_nr_dry(raw.as_deref()) {
+            Ok(dry) => dry,
+            Err(()) => {
+                tracing::warn!(
+                    value = raw.as_deref().unwrap_or(""),
+                    "gbuffer: unknown CLANCY_RR_SPEC_NR value (expected dry|title), defaulting to dry"
+                );
+                true
+            }
+        }
+    })
+}
+
+#[inline]
+fn unpack_flags(
+    has_camera: bool,
+    has_reactive: bool,
+    has_hit_distance: bool,
+    has_spec_nr: bool,
+) -> u32 {
     u32::from(has_camera)
         | (u32::from(has_reactive) << 1)
         | (u32::from(has_hit_distance) << 2)
+        | (u32::from(has_spec_nr) << 3)
 }
 
 /// Empirically verified GTA VI RAGE G-buffer unpack shader (`cs_5_1`):
 /// - `t0` (`rtv0` / `t160`): sRGB diffuse albedo -> IEC `srgb_to_linear` (unless HW sRGB SRV)
-/// - `t1` (`rtv1` / `t140`): `.x` smoothness (`roughness = 1 - x` packed into `uNormals.w`), `.yzw` 24-bit 12:12 octahedral Z-up world normal
+/// - `t1` (`rtv1` / `t140`): `.x` dry smoothness (`dry_rough = 1 - x`), `.yzw` 24-bit 12:12 octahedral Z-up world normal
 /// - `t2` (`rtv2` / `te0`): double-sqrt perceptual specular F0 -> `y^2 * (2 - y^2)` -> NVIDIA `EnvBRDFApprox2`
-/// - `t3` (optional HDR `color`): HDR luma reactive mask -> `u4` (`R8_UNORM`) when title FFX reactive mask is null
-/// - `t4` (optional RT reflection hit distance): point-resampled to render-res `u3` (`R16_FLOAT`)
+/// - `t3` (optional HDR `color`, opt-in only): extreme-emissive reactive mask -> `u4` (`R8_UNORM`)
+/// - `t4` (optional RT reflection hit distance): 2x2 valid-hit min-upsample (`t > 1e-4`, else `65504.0`) -> `u3` (`R16_FLOAT`)
+/// - `t5` (optional `CS_GenerateMaterialMasks` `outSpecNR`): wetness/clearcoat oct24 normal `.xyz` + linear perceptual roughness `.w`
 const UNPACK_HLSL: &str = r#"
 cbuffer UnpackConfig : register(b0)
 {
@@ -1656,6 +1789,7 @@ Texture2D<float4> gNormalRough : register(t1);
 Texture2D<float4> gSpecular : register(t2);
 Texture2D<float4> tColor : register(t3);
 Texture2D<float4> tHitDist : register(t4);
+Texture2D<float4> gSpecNR : register(t5);
 
 RWTexture2D<float4> uDiffuse : register(u0);
 RWTexture2D<float4> uSpec : register(u1);
@@ -1703,6 +1837,15 @@ float3 env_brdf_approx2(float3 f0, float alpha, float NoV)
     return saturate(f0 * max(0.0, scale) + max(0.0, bias));
 }
 
+float sanitize_hit_distance(float t)
+{
+    // Untraced RaytraceVBuffer pixels are 0.0, explicit ray misses are -1.0;
+    // map all non-positive / sub-epsilon / NaN / Inf values to fp16 max
+    // (65504.0 = far/miss per DLSS-RR convention) so untraced pixels never
+    // feed 0m contact-locked parallax into DLSS-RR.
+    return (t > 1e-4 && !isnan(t) && !isinf(t)) ? min(t, 65504.0) : 65504.0;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
@@ -1712,29 +1855,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
     int3 coord = int3(dtid.xy, 0);
 
-    // Optional HDR luma reactive mask runs for both sky and geometry pixels.
+    // Optional HDR luma reactive mask (disabled by default; opt-in via
+    // CLANCY_DLSS_RR_REACTIVE=hdr). GTA VI HDR color is un-exposed physical
+    // radiance (daylight median ~8-10, p99 ~40), so only extreme emissives/sparks
+    // (> 64) should bias current color.
     if ((Flags & 2u) != 0u)
     {
         float3 c = tColor.Load(coord).rgb;
         float luma = (any(isnan(c)) || any(isinf(c)))
             ? 0.0
             : dot(max(c, 0.0), float3(0.2126, 0.7152, 0.0722));
-        uReactive[dtid.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
-    }
-
-    // Optional specular hit-distance point-resample runs for both sky and geometry.
-    // RAGE writes -1.0 on reflection miss; map negative / NaN / Inf to fp16 max
-    // (65504.0 = far/sky miss per DLSS-RR convention) and clamp valid hits to fp16.
-    if ((Flags & 4u) != 0u)
-    {
-        uint hit_w, hit_h;
-        tHitDist.GetDimensions(hit_w, hit_h);
-        if (hit_w > 0u && hit_h > 0u)
-        {
-            uint2 hc = min((dtid.xy * uint2(hit_w, hit_h)) / uint2(Width, Height), uint2(hit_w - 1u, hit_h - 1u));
-            float t = tHitDist.Load(int3(hc, 0)).x;
-            uHitDist[dtid.xy] = (t < 0.0 || isnan(t) || isinf(t)) ? 65504.0 : min(t, 65504.0);
-        }
+        uReactive[dtid.xy] = saturate((luma - 64.0) / 192.0) * 0.65;
     }
 
     float4 g0 = gDiffuse.Load(coord);
@@ -1747,7 +1878,53 @@ void main(uint3 dtid : SV_DispatchThreadID)
         uDiffuse[dtid.xy] = float4(0.5, 0.5, 0.5, 1.0);
         uSpec[dtid.xy] = float4(0.0, 0.0, 0.0, 1.0);
         uNormals[dtid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        if ((Flags & 4u) != 0u)
+        {
+            uHitDist[dtid.xy] = 65504.0;
+        }
         return;
+    }
+
+    // Optional specular hit-distance upsample for geometry pixels.
+    // When upsampling half-res RaytraceVBuffer to full render-res, take the
+    // minimum valid hit (t > 1e-4) in the 2x2 neighborhood so sparse glossy
+    // hits survive without smearing untraced 0.0 texels as 0m contact hits.
+    if ((Flags & 4u) != 0u)
+    {
+        uint hit_w, hit_h;
+        tHitDist.GetDimensions(hit_w, hit_h);
+        float hit_out = 65504.0;
+        if (hit_w > 0u && hit_h > 0u)
+        {
+            if (hit_w < Width || hit_h < Height)
+            {
+                float2 fhc = (float2(dtid.xy) + 0.5) * float2((float)hit_w, (float)hit_h)
+                    / float2((float)Width, (float)Height) - 0.5;
+                int2 base = (int2)floor(fhc);
+                int2 max_c = int2((int)hit_w - 1, (int)hit_h - 1);
+                [unroll]
+                for (int oy = 0; oy <= 1; ++oy)
+                {
+                    [unroll]
+                    for (int ox = 0; ox <= 1; ++ox)
+                    {
+                        int2 hc = clamp(base + int2(ox, oy), int2(0, 0), max_c);
+                        float t = tHitDist.Load(int3(hc, 0)).x;
+                        hit_out = min(hit_out, sanitize_hit_distance(t));
+                    }
+                }
+            }
+            else
+            {
+                uint2 hc = min(
+                    (dtid.xy * uint2(hit_w, hit_h)) / uint2(Width, Height),
+                    uint2(hit_w - 1u, hit_h - 1u)
+                );
+                float t = tHitDist.Load(int3(hc, 0)).x;
+                hit_out = sanitize_hit_distance(t);
+            }
+        }
+        uHitDist[dtid.xy] = hit_out;
     }
 
     float3 diffuse = (DiffuseIsSrgb != 0u) ? saturate(g0.rgb) : srgb_to_linear(g0.rgb);
@@ -1755,7 +1932,39 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 y2 = y * y;
     float3 spec_f0 = y2 * (2.0 - y2);
     float3 nrm = decode_octahedral_12_12(g1.yzw);
-    float rough = saturate(1.0 - g1.x);
+    float dry_rough = saturate(1.0 - g1.x);
+    float rough = dry_rough;
+    bool wet_or_coat = false;
+
+    // Incorporate CS_GenerateMaterialMasks outSpecNR (wetness, clearcoat, car paint)
+    // when available and non-zero (guards against unwritten / tileSkip pixels).
+    if ((Flags & 8u) != 0u)
+    {
+        float4 snr = gSpecNR.Load(coord);
+        if (any(snr.xyz) && !any(isnan(snr)) && !any(isinf(snr)))
+        {
+            float spec_rough = saturate(snr.w);
+            rough = min(dry_rough, spec_rough);
+            if (spec_rough + 0.02 < dry_rough)
+            {
+                nrm = decode_octahedral_12_12(snr.xyz);
+            }
+            if (spec_rough + 0.05 < dry_rough)
+            {
+                wet_or_coat = true;
+            }
+        }
+    }
+    rough = clamp(rough, 0.01, 1.0);
+
+    // Floor dielectric F0 to 0.04 (water/clearcoat F0) on glossy, wet, or
+    // clearcoat surfaces so RAGE's dry micro-occlusion cavity factor does not
+    // crush grazing Fresnel via saturate(f0.g * 50.0). Metals (F0 > 0.04) stay
+    // completely intact with their exact chromatic tint.
+    if (rough < 0.35 || wet_or_coat)
+    {
+        spec_f0 = max(spec_f0, float3(0.04, 0.04, 0.04));
+    }
 
     float NoV = 0.5;
     if ((Flags & 1u) != 0u)
@@ -1804,6 +2013,19 @@ fn is_hit_distance_format(format: DXGI_FORMAT) -> bool {
             | DXGI_FORMAT_R32G32B32A32_FLOAT
             | DXGI_FORMAT_R16G16B16A16_FLOAT
             | DXGI_FORMAT_R32G32B32A32_TYPELESS
+            | DXGI_FORMAT_R16G16B16A16_TYPELESS
+    )
+}
+
+fn is_spec_nr_format(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+            | DXGI_FORMAT_R16G16B16A16_UNORM
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
             | DXGI_FORMAT_R16G16B16A16_TYPELESS
     )
 }
@@ -1880,7 +2102,7 @@ impl UnpackPass {
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 5,
+                NumDescriptors: 6,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
@@ -1890,7 +2112,7 @@ impl UnpackPass {
                 NumDescriptors: 5,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
-                OffsetInDescriptorsFromTableStart: 5,
+                OffsetInDescriptorsFromTableStart: 6,
             },
         ];
         let params = [
@@ -2169,55 +2391,156 @@ pub(crate) fn unpack_frame(
         Some((held, copy, tex, d.Format))
     });
 
+    // Resolve optional full-res outSpecNR (wetness/clearcoat normal+roughness)
+    // from CS_GenerateMaterialMasks when `CLANCY_RR_SPEC_NR=title` (never aborts
+    // unpack on miss). Default `dry` skips `gSpecNR` so 64-frame IGN lobe
+    // switching never flickers DLSS-RR's `Normals` / `Roughness` guides.
+    let rr_dry = rr_spec_nr_dry();
+    static MODE_LOGGED: AtomicBool = AtomicBool::new(false);
+    if !MODE_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            mode = if rr_dry { "dry" } else { "title" },
+            "gbuffer: DLSS-RR outSpecNR unpack mode (CLANCY_RR_SPEC_NR)"
+        );
+    }
+    let spec_nr_resolved = if rr_dry {
+        None
+    } else {
+        take_spec_nr().and_then(|held| {
+            let tex = crate::dlss::input_resource(list, held.get())?;
+            // SAFETY: live host resource owned by `held`.
+            let d = unsafe { tex.GetDesc() };
+            if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || d.SampleDesc.Count != 1
+                || d.Width as u32 != render[0]
+                || d.Height != render[1]
+                || !is_spec_nr_format(d.Format)
+            {
+                static REJECTED: AtomicBool = AtomicBool::new(false);
+                if !REJECTED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        width = d.Width,
+                        height = d.Height,
+                        render_w = render[0],
+                        render_h = render[1],
+                        dim = d.Dimension.0,
+                        samples = d.SampleDesc.Count,
+                        format = d.Format.0,
+                        format_name = dxgi_format_name(d.Format.0 as u32),
+                        "gbuffer: captured outSpecNR texture rejected by validation (said once)"
+                    );
+                }
+                return None;
+            }
+            let copy = crate::resource::host_copy(held.get())?;
+            static ACCEPTED: AtomicBool = AtomicBool::new(false);
+            if !ACCEPTED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    width = d.Width,
+                    height = d.Height,
+                    format = d.Format.0,
+                    format_name = dxgi_format_name(d.Format.0 as u32),
+                    "gbuffer: accepted CS_GenerateMaterialMasks outSpecNR texture (first time)"
+                );
+            }
+            Some((held, copy, tex, d.Format))
+        })
+    };
+
     // Bracket any title-managed input whose known current layout does not hold
     // `ACCESS_SHADER_RESOURCE`. When `layout_of_now` is `None` or
     // `LAYOUT_UNDEFINED` (e.g. `xmem_aliaspool` textures transitioned on an
     // unsubmitted parallel worker list), skip the extra barrier and let
     // `dlss::input_resource`'s `list::uses` govern it rather than aborting.
-    let mut input_to = Vec::with_capacity(4);
-    let mut input_back = Vec::with_capacity(4);
-    for (slot, copy) in [&diffuse_copy, &normal_rough_copy, &specular_copy]
-        .into_iter()
-        .enumerate()
+    let compute = list.is_compute();
+    let mut input_to = Vec::with_capacity(5);
+    let mut input_back = Vec::with_capacity(5);
+    for (slot, (tex, copy)) in [
+        (diffuse_tex, &diffuse_copy),
+        (normal_rough_tex, &normal_rough_copy),
+        (specular_tex, &specular_copy),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        if copy.rest().is_none()
+        if std::ptr::eq(tex.as_raw(), copy.texture.as_raw())
+            && copy.rest().is_none()
             && let Some(layout) = list.layout_of_now(copy, 0)
             && layout != crate::barriers::LAYOUT_UNDEFINED
-            && !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE)
         {
-            static BRACKET_LOGGED: AtomicBool = AtomicBool::new(false);
-            if !BRACKET_LOGGED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    slot,
-                    layout,
-                    "gbuffer: unpack_frame bracketed title G-buffer input from non-shader-resource layout (said once)"
-                );
+            if compute && !crate::barriers::is_compute_legal_layout(D3D12_BARRIER_LAYOUT(layout as i32)) {
+                warn_unpack_none_once(1 << 8, "primary G-buffer input is in Direct-only layout on compute list");
+                return None;
             }
-            let [to, back] = crate::barriers::around(
-                &copy.texture,
-                FIRST_SUBRESOURCE,
-                layout,
-                ACCESS_SHADER_RESOURCE,
-            );
-            input_to.push(to);
-            input_back.push(back);
+            if !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE) {
+                static BRACKET_LOGGED: AtomicBool = AtomicBool::new(false);
+                if !BRACKET_LOGGED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        slot,
+                        layout,
+                        "gbuffer: unpack_frame bracketed title G-buffer input from non-shader-resource layout (said once)"
+                    );
+                }
+                let [to, back] = crate::barriers::around_for(
+                    &copy.texture,
+                    FIRST_SUBRESOURCE,
+                    layout,
+                    ACCESS_SHADER_RESOURCE,
+                    compute,
+                );
+                input_to.push(to);
+                input_back.push(back);
+            }
         }
     }
-    if let Some((_, ref hit_copy, _, _)) = hit_resolved
-        && hit_copy.rest().is_none()
-        && let Some(layout) = list.layout_of_now(hit_copy, 0)
-        && layout != crate::barriers::LAYOUT_UNDEFINED
-        && !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE)
-    {
-        let [to, back] = crate::barriers::around(
-            &hit_copy.texture,
-            FIRST_SUBRESOURCE,
-            layout,
-            ACCESS_SHADER_RESOURCE,
-        );
-        input_to.push(to);
-        input_back.push(back);
-    }
+    let hit_resolved = hit_resolved.and_then(|entry| {
+        let (_, ref hit_copy, hit_tex, _) = entry;
+        if std::ptr::eq(hit_tex.as_raw(), hit_copy.texture.as_raw())
+            && hit_copy.rest().is_none()
+            && let Some(layout) = list.layout_of_now(hit_copy, 0)
+            && layout != crate::barriers::LAYOUT_UNDEFINED
+        {
+            if compute && !crate::barriers::is_compute_legal_layout(D3D12_BARRIER_LAYOUT(layout as i32)) {
+                return None;
+            }
+            if !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE) {
+                let [to, back] = crate::barriers::around_for(
+                    &hit_copy.texture,
+                    FIRST_SUBRESOURCE,
+                    layout,
+                    ACCESS_SHADER_RESOURCE,
+                    compute,
+                );
+                input_to.push(to);
+                input_back.push(back);
+            }
+        }
+        Some(entry)
+    });
+    let spec_nr_resolved = spec_nr_resolved.and_then(|entry| {
+        let (_, ref spec_nr_copy, spec_nr_tex, _) = entry;
+        if std::ptr::eq(spec_nr_tex.as_raw(), spec_nr_copy.texture.as_raw())
+            && spec_nr_copy.rest().is_none()
+            && let Some(layout) = list.layout_of_now(spec_nr_copy, 0)
+            && layout != crate::barriers::LAYOUT_UNDEFINED
+        {
+            if compute && !crate::barriers::is_compute_legal_layout(D3D12_BARRIER_LAYOUT(layout as i32)) {
+                return None;
+            }
+            if !crate::barriers::holds(layout, ACCESS_SHADER_RESOURCE) {
+                let [to, back] = crate::barriers::around_for(
+                    &spec_nr_copy.texture,
+                    FIRST_SUBRESOURCE,
+                    layout,
+                    ACCESS_SHADER_RESOURCE,
+                    compute,
+                );
+                input_to.push(to);
+                input_back.push(back);
+            }
+        }
+        Some(entry)
+    });
 
     // SAFETY: live host resources.
     let (d0, d1, d2) = unsafe {
@@ -2256,6 +2579,7 @@ pub(crate) fn unpack_frame(
     };
     let reactive_active = reactive_src.is_some() && unpacked.reactive_mask.is_some();
     let hit_active = hit_resolved.is_some() && unpacked.specular_hit_distance.is_some();
+    let spec_nr_active = spec_nr_resolved.is_some();
 
     let slot_index = pass.next.fetch_add(1, Ordering::Relaxed) % UNPACK_SLOTS;
     let base = slot_index * UNPACK_DESCRIPTORS_PER_SLOT;
@@ -2299,6 +2623,12 @@ pub(crate) fn unpack_frame(
             .as_ref()
             .map(|(_, _, _, fmt)| *fmt)
             .unwrap_or(DXGI_FORMAT_R32_FLOAT),
+    );
+    let srv5 = srv_desc(
+        spec_nr_resolved
+            .as_ref()
+            .map(|(_, _, _, fmt)| *fmt)
+            .unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM),
     );
     let uav_rgba16f = uav_desc(DXGI_FORMAT_R16G16B16A16_FLOAT);
     let uav_r16f = uav_desc(DXGI_FORMAT_R16_FLOAT);
@@ -2354,7 +2684,7 @@ pub(crate) fn unpack_frame(
     }
 
     let cam = camera.and_then(valid_camera_basis);
-    let flags = unpack_flags(cam.is_some(), reactive_active, hit_active);
+    let flags = unpack_flags(cam.is_some(), reactive_active, hit_active, spec_nr_active);
     let (right, up, back, scale_x, scale_y) = match cam {
         Some(c) => (c.right, c.up, c.back, c.scale_x, c.scale_y),
         None => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 1.0, 1.0),
@@ -2407,28 +2737,38 @@ pub(crate) fn unpack_frame(
                 crate::shows::wrote(cpu(4), None, "gbuffer unpack SRV t4 (null)");
             }
         }
+        match (spec_nr_active, &spec_nr_resolved) {
+            (true, Some((_, _, spec_nr_tex, _))) => {
+                host.device.CreateShaderResourceView(*spec_nr_tex, Some(&srv5), cpu(5));
+                crate::shows::wrote(cpu(5), Some(*spec_nr_tex), "gbuffer unpack SRV t5 (outSpecNR)");
+            }
+            _ => {
+                host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv5), cpu(5));
+                crate::shows::wrote(cpu(5), None, "gbuffer unpack SRV t5 (null)");
+            }
+        }
 
         host.device.CreateUnorderedAccessView(
             &unpacked.diffuse_albedo,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(5),
+            cpu(6),
         );
-        crate::shows::wrote(cpu(5), Some(&unpacked.diffuse_albedo), "gbuffer unpack UAV u0 (diffuse)");
+        crate::shows::wrote(cpu(6), Some(&unpacked.diffuse_albedo), "gbuffer unpack UAV u0 (diffuse)");
         host.device.CreateUnorderedAccessView(
             &unpacked.specular_albedo,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(6),
+            cpu(7),
         );
-        crate::shows::wrote(cpu(6), Some(&unpacked.specular_albedo), "gbuffer unpack UAV u1 (specular)");
+        crate::shows::wrote(cpu(7), Some(&unpacked.specular_albedo), "gbuffer unpack UAV u1 (specular)");
         host.device.CreateUnorderedAccessView(
             &unpacked.normals,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(7),
+            cpu(8),
         );
-        crate::shows::wrote(cpu(7), Some(&unpacked.normals), "gbuffer unpack UAV u2 (normals+roughness)");
+        crate::shows::wrote(cpu(8), Some(&unpacked.normals), "gbuffer unpack UAV u2 (normals+roughness)");
         if let Some(hit) = &unpacked.specular_hit_distance
             && hit_active
         {
@@ -2436,17 +2776,17 @@ pub(crate) fn unpack_frame(
                 hit,
                 None::<&ID3D12Resource>,
                 Some(&uav_r16f),
-                cpu(8),
+                cpu(9),
             );
-            crate::shows::wrote(cpu(8), Some(hit), "gbuffer unpack UAV u3 (specular hit distance)");
+            crate::shows::wrote(cpu(9), Some(hit), "gbuffer unpack UAV u3 (specular hit distance)");
         } else {
             host.device.CreateUnorderedAccessView(
                 None::<&ID3D12Resource>,
                 None::<&ID3D12Resource>,
                 Some(&uav_r16f),
-                cpu(8),
+                cpu(9),
             );
-            crate::shows::wrote(cpu(8), None, "gbuffer unpack UAV u3 (null)");
+            crate::shows::wrote(cpu(9), None, "gbuffer unpack UAV u3 (null)");
         }
         if let Some(reactive) = &unpacked.reactive_mask
             && reactive_active
@@ -2455,17 +2795,17 @@ pub(crate) fn unpack_frame(
                 reactive,
                 None::<&ID3D12Resource>,
                 Some(&uav_r8unorm),
-                cpu(9),
+                cpu(10),
             );
-            crate::shows::wrote(cpu(9), Some(reactive), "gbuffer unpack UAV u4 (reactive mask)");
+            crate::shows::wrote(cpu(10), Some(reactive), "gbuffer unpack UAV u4 (reactive mask)");
         } else {
             host.device.CreateUnorderedAccessView(
                 None::<&ID3D12Resource>,
                 None::<&ID3D12Resource>,
                 Some(&uav_r8unorm),
-                cpu(9),
+                cpu(10),
             );
-            crate::shows::wrote(cpu(9), None, "gbuffer unpack UAV u4 (null)");
+            crate::shows::wrote(cpu(10), None, "gbuffer unpack UAV u4 (null)");
         }
 
         if !input_to.is_empty() {
@@ -2501,8 +2841,16 @@ pub(crate) fn unpack_frame(
     }
 
     list.hold(Box::new((diffuse_copy, normal_rough_copy, specular_copy)));
-    if let Some((held, hit_copy, _, _)) = hit_resolved {
+    list.keep(diffuse_tex);
+    list.keep(normal_rough_tex);
+    list.keep(specular_tex);
+    if let Some((held, hit_copy, hit_tex, _)) = hit_resolved {
+        list.keep(hit_tex);
         list.hold(Box::new((held, hit_copy)));
+    }
+    if let Some((held, spec_nr_copy, spec_nr_tex, _)) = spec_nr_resolved {
+        list.keep(spec_nr_tex);
+        list.hold(Box::new((held, spec_nr_copy)));
     }
     list.keep(&unpacked.diffuse_albedo);
     list.keep(&unpacked.specular_albedo);
@@ -2975,6 +3323,18 @@ mod tests {
         assert!(!is_hit_distance_format(DXGI_FORMAT_R8G8B8A8_UNORM));
         assert!(!is_hit_distance_format(DXGI_FORMAT_R32_UINT));
 
+        for fmt in [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_R16G16B16A16_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS,
+        ] {
+            assert!(is_spec_nr_format(fmt), "expected outSpecNR format {fmt:?}");
+        }
+        assert!(!is_spec_nr_format(DXGI_FORMAT_R16_FLOAT));
+        assert!(!is_spec_nr_format(DXGI_FORMAT_R32_UINT));
+
         let bytecode = crate::host::compile(UNPACK_HLSL, s!("main"), s!("cs_5_1"))
             .expect("G-buffer unpack HLSL must compile as cs_5_1");
         assert!(bytecode.len() > 64, "compiled DXBC bytecode unexpectedly small");
@@ -2982,14 +3342,17 @@ mod tests {
     }
 
     #[test]
-    fn unpack_flags_gates_camera_reactive_and_hit_distance() {
-        assert_eq!(unpack_flags(false, false, false), 0);
-        assert_eq!(unpack_flags(true, false, false), 1);
-        assert_eq!(unpack_flags(false, true, false), 2);
-        assert_eq!(unpack_flags(false, false, true), 4);
-        assert_eq!(unpack_flags(true, true, true), 7);
-        assert_ne!(unpack_flags(false, false, true) & 4u32, 0);
-        assert_eq!(unpack_flags(true, true, false) & 4u32, 0);
+    fn unpack_flags_gates_camera_reactive_hit_distance_and_spec_nr() {
+        assert_eq!(unpack_flags(false, false, false, false), 0);
+        assert_eq!(unpack_flags(true, false, false, false), 1);
+        assert_eq!(unpack_flags(false, true, false, false), 2);
+        assert_eq!(unpack_flags(false, false, true, false), 4);
+        assert_eq!(unpack_flags(false, false, false, true), 8);
+        assert_eq!(unpack_flags(true, true, true, true), 15);
+        assert_ne!(unpack_flags(false, false, true, false) & 4u32, 0);
+        assert_eq!(unpack_flags(true, true, false, true) & 4u32, 0);
+        assert_ne!(unpack_flags(false, false, false, true) & 8u32, 0);
+        assert_eq!(unpack_flags(true, true, true, false) & 8u32, 0);
     }
 
     #[test]
@@ -3059,6 +3422,11 @@ mod tests {
         bad_rot[0] = 2.0f32.to_bits();
         bad_rot[32] = 2.0f32.to_bits();
         assert!(FallbackView::of_constants(&bad_rot).is_none());
+        // Left-handed / mirrored rotation (det = -1) rejected.
+        let mut lh_words = words.clone();
+        lh_words[0] = (-1.0f32).to_bits();
+        lh_words[32] = (-1.0f32).to_bits();
+        assert!(FallbackView::of_constants(&lh_words).is_none());
     }
 
     #[test]
@@ -3095,5 +3463,234 @@ mod tests {
         assert_eq!(state.take_cached_on_miss(render), Some(ptrs));
         // Resolution mismatch returns None.
         assert_eq!(state.take_cached_on_miss([1920, 1080]), None);
+    }
+
+    /// CPU mirror of `UNPACK_HLSL::sanitize_hit_distance`.
+    fn cpu_sanitize_hit_distance(t: f32) -> f32 {
+        if t > 1e-4 && t.is_finite() {
+            t.min(65504.0)
+        } else {
+            65504.0
+        }
+    }
+
+    /// CPU mirror of `UNPACK_HLSL` 2x2 neighborhood min-valid-hit upsample.
+    fn cpu_upsample_hit_2x2(samples: [f32; 4]) -> f32 {
+        samples
+            .into_iter()
+            .fold(65504.0f32, |acc, t| acc.min(cpu_sanitize_hit_distance(t)))
+    }
+
+    /// CPU mirror of `UNPACK_HLSL::env_brdf_approx2`.
+    fn cpu_env_brdf_approx2(f0: [f32; 3], alpha: f32, no_v: f32) -> [f32; 3] {
+        let nov = no_v.abs().clamp(0.0, 1.0);
+        let x = [1.0, nov, nov * nov, nov * nov * nov];
+        let y = [1.0, alpha, alpha * alpha, alpha * alpha * alpha];
+        let dot2 = |a: [f32; 2], b: [f32; 2]| a[0] * b[0] + a[1] * b[1];
+        let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let m1x = [
+            0.99044 * x[0] - 1.28514 * x[1],
+            1.29678 * x[0] - 0.755907 * x[1],
+        ];
+        let m2x = [
+            1.0 * x[0] + 2.92338 * x[1] + 59.4188 * x[3],
+            20.3225 * x[0] - 27.0302 * x[1] + 222.592 * x[3],
+            121.563 * x[0] + 626.13 * x[1] + 316.627 * x[3],
+        ];
+        let m3x = [
+            0.0365463 * x[0] + 3.32707 * x[1],
+            9.0632 * x[0] - 9.04756 * x[1],
+        ];
+        let m4x = [
+            1.0 * x[0] + 3.59685 * x[2] - 1.36772 * x[3],
+            9.04401 * x[0] - 16.3174 * x[2] + 9.22949 * x[3],
+            5.56589 * x[0] + 19.7886 * x[2] - 20.2123 * x[3],
+        ];
+        let mut bias = dot2(m1x, [y[0], y[1]]) / dot3(m2x, [y[0], y[1], y[3]]);
+        let scale = dot2(m3x, [y[0], y[1]]) / dot3(m4x, [y[0], y[1], y[3]]);
+        bias *= (f0[1] * 50.0).clamp(0.0, 1.0);
+        let s = scale.max(0.0);
+        let b = bias.max(0.0);
+        [
+            (f0[0] * s + b).clamp(0.0, 1.0),
+            (f0[1] * s + b).clamp(0.0, 1.0),
+            (f0[2] * s + b).clamp(0.0, 1.0),
+        ]
+    }
+
+    /// CPU mirror of `UNPACK_HLSL` specular material combine (wetness/clearcoat
+    /// `outSpecNR` + dielectric F0 0.04 floor + `EnvBRDFApprox2`).
+    fn cpu_unpack_spec_material(
+        g2_rgb: [f32; 3],
+        dry_smooth: f32,
+        dry_nrm: [f32; 3],
+        spec_nr: Option<([f32; 3], f32)>,
+        no_v: f32,
+    ) -> ([f32; 3], [f32; 3], f32) {
+        let mut spec_f0 = g2_rgb.map(|c| {
+            let y = c.clamp(0.0, 1.0);
+            let y2 = y * y;
+            y2 * (2.0 - y2)
+        });
+        let dry_rough = (1.0 - dry_smooth).clamp(0.0, 1.0);
+        let mut rough = dry_rough;
+        let mut nrm = dry_nrm;
+        let mut wet_or_coat = false;
+
+        if let Some((snr_nrm, snr_w)) = spec_nr {
+            let has_nrm = snr_nrm.iter().any(|&v| v != 0.0)
+                && snr_nrm.iter().all(|v| v.is_finite())
+                && snr_w.is_finite();
+            if has_nrm {
+                let spec_rough = snr_w.clamp(0.0, 1.0);
+                rough = dry_rough.min(spec_rough);
+                if spec_rough + 0.02 < dry_rough {
+                    nrm = snr_nrm;
+                }
+                if spec_rough + 0.05 < dry_rough {
+                    wet_or_coat = true;
+                }
+            }
+        }
+        rough = rough.clamp(0.01, 1.0);
+        if rough < 0.35 || wet_or_coat {
+            for c in &mut spec_f0 {
+                *c = c.max(0.04);
+            }
+        }
+        let spec = cpu_env_brdf_approx2(spec_f0, rough * rough, no_v);
+        (spec, nrm, rough)
+    }
+
+    #[test]
+    fn hit_distance_sanitization_and_2x2_upsample() {
+        // Untraced (0.0), sub-epsilon, explicit miss (-1.0), NaN, Inf -> 65504.0
+        assert_eq!(cpu_sanitize_hit_distance(0.0), 65504.0);
+        assert_eq!(cpu_sanitize_hit_distance(1e-5), 65504.0);
+        assert_eq!(cpu_sanitize_hit_distance(-1.0), 65504.0);
+        assert_eq!(cpu_sanitize_hit_distance(f32::NAN), 65504.0);
+        assert_eq!(cpu_sanitize_hit_distance(f32::INFINITY), 65504.0);
+        assert_eq!(cpu_sanitize_hit_distance(f32::NEG_INFINITY), 65504.0);
+
+        // Positive hits preserved; fp16 overflow clamped.
+        assert_eq!(cpu_sanitize_hit_distance(0.25), 0.25);
+        assert_eq!(cpu_sanitize_hit_distance(12.5), 12.5);
+        assert_eq!(cpu_sanitize_hit_distance(10000.0), 10000.0);
+        assert_eq!(cpu_sanitize_hit_distance(90000.0), 65504.0);
+
+        // 2x2 neighborhood upsample preserves sparse hits and picks min valid hit.
+        assert_eq!(cpu_upsample_hit_2x2([0.0, 0.0, 4.5, 0.0]), 4.5);
+        assert_eq!(cpu_upsample_hit_2x2([-1.0, 12.0, 3.25, 0.0]), 3.25);
+        assert_eq!(cpu_upsample_hit_2x2([0.0, -1.0, f32::NAN, 0.0]), 65504.0);
+    }
+
+    #[test]
+    fn wet_clearcoat_spec_nr_and_dielectric_f0_floor_preserve_shine() {
+        // Dry asphalt pixel from gbuffer_dump_hit: g2=24/255 (~0.0941 -> F0=0.0176),
+        // dry_smooth=0.18 (dry_rough=0.82), bumpy dry normal.
+        let dry_g2 = [24.0 / 255.0; 3];
+        let dry_nrm = [0.2, 0.1, 0.9746794];
+        let wet_nrm = [0.0, 0.0, 1.0];
+
+        // Without outSpecNR: matte dry asphalt has low grazing specular albedo.
+        let (dry_spec, out_nrm, out_rough) =
+            cpu_unpack_spec_material(dry_g2, 0.18, dry_nrm, None, 0.1);
+        assert!((out_rough - 0.82).abs() < 1e-5);
+        assert_eq!(out_nrm, dry_nrm);
+        assert!(dry_spec[0] < 0.05);
+
+        // With wet puddle outSpecNR (spec_rough=0.05, smooth puddle normal):
+        // adopts puddle roughness & normal, floors F0 to 0.04, recovers full grazing Fresnel!
+        let (wet_spec, wet_out_nrm, wet_out_rough) =
+            cpu_unpack_spec_material(dry_g2, 0.18, dry_nrm, Some((wet_nrm, 0.05)), 0.1);
+        assert!((wet_out_rough - 0.05).abs() < 1e-5);
+        assert_eq!(wet_out_nrm, wet_nrm);
+        assert!(
+            wet_spec[0] > 0.55,
+            "wet puddle grazing specular albedo should recover Fresnel shine, got {}",
+            wet_spec[0]
+        );
+
+        // Mirror-smooth puddle (spec_rough=0.0) clamps to 0.01 safely.
+        let (mirror_spec, _, mirror_rough) =
+            cpu_unpack_spec_material(dry_g2, 0.18, dry_nrm, Some((wet_nrm, 0.0)), 0.1);
+        assert!((mirror_rough - 0.01).abs() < 1e-5);
+        assert!(mirror_spec.iter().all(|v| v.is_finite() && *v > 0.55));
+
+        // Zero-cleared / tileSkip outSpecNR ([0,0,0], 0.0) MUST NOT turn dry matte into mirror.
+        let (_, zero_nrm, zero_rough) =
+            cpu_unpack_spec_material(dry_g2, 0.18, dry_nrm, Some(([0.0, 0.0, 0.0], 0.0)), 0.1);
+        assert!((zero_rough - 0.82).abs() < 1e-5);
+        assert_eq!(zero_nrm, dry_nrm);
+
+        // Metallic gold surface (high colored F0) keeps full chromatic specular tint untouched.
+        let gold_g2 = [0.85, 0.65, 0.42]; // decoded F0 ≈ [0.923, 0.666, 0.322]
+        let (gold_spec, _, gold_rough) =
+            cpu_unpack_spec_material(gold_g2, 0.85, dry_nrm, Some((dry_nrm, 0.15)), 0.8);
+        assert!((gold_rough - 0.15).abs() < 1e-5);
+        assert!(gold_spec[0] > gold_spec[1] && gold_spec[1] > gold_spec[2]);
+        assert!(gold_spec[0] > 0.85);
+    }
+
+    #[test]
+    fn capture_freshness_window_and_frame_reset_clear_all_state() {
+        // Test 4-frame freshness window on a local capture slot (no global race).
+        let slot: Mutex<Option<(usize, u64)>> = Mutex::new(Some((0x1234, 100)));
+        assert_eq!(take_fresh_capture(&slot, 100), Some(0x1234));
+        assert_eq!(take_fresh_capture(&slot, 104), Some(0x1234));
+        assert_eq!(take_fresh_capture(&slot, 105), None);
+        assert!(slot.lock().unwrap().is_none());
+
+        // Populate all RR capture caches and verify on_frame_reset() clears every one.
+        {
+            let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+            frame.record_hit([2000, 832], [0x100, 0x200, 0x300]);
+            frame.next_order = 5;
+        }
+        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((0xAAAA, 42));
+        *SPEC_NR.lock().unwrap_or_else(|e| e.into_inner()) = Some((0xBBBB, 42));
+        *FALLBACK_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(FallbackView {
+            world_to_view: [[0.0; 4]; 4],
+            view_to_world_axes: [[0.0; 3]; 3],
+            scale: [1.0, 1.0],
+            stamped: 42,
+        });
+
+        on_frame_reset();
+
+        let frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(frame.passes.is_empty());
+        assert_eq!(frame.next_order, 0);
+        assert!(frame.last_targets.is_none());
+        assert_eq!(frame.cache_miss_streak, 0);
+        drop(frame);
+        assert!(HIT.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(SPEC_NR.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(FALLBACK_VIEW.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    }
+
+    #[test]
+    fn spec_nr_format_accepts_bgra8_and_rgba8() {
+        assert!(is_spec_nr_format(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(is_spec_nr_format(DXGI_FORMAT_B8G8R8A8_TYPELESS));
+        assert!(is_spec_nr_format(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(is_spec_nr_format(DXGI_FORMAT_R8G8B8A8_TYPELESS));
+        assert_eq!(
+            srv_format_for(DXGI_FORMAT_B8G8R8A8_TYPELESS),
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        );
+        assert!(!is_spec_nr_format(DXGI_FORMAT_R16G16_FLOAT));
+    }
+
+    #[test]
+    fn clancy_rr_spec_nr_parsing_defaults_to_dry_and_supports_title() {
+        assert_eq!(parse_rr_spec_nr_dry(None), Ok(true));
+        assert_eq!(parse_rr_spec_nr_dry(Some("")), Ok(true));
+        assert_eq!(parse_rr_spec_nr_dry(Some("  ")), Ok(true));
+        assert_eq!(parse_rr_spec_nr_dry(Some("dry")), Ok(true));
+        assert_eq!(parse_rr_spec_nr_dry(Some("DRY")), Ok(true));
+        assert_eq!(parse_rr_spec_nr_dry(Some("title")), Ok(false));
+        assert_eq!(parse_rr_spec_nr_dry(Some(" Title ")), Ok(false));
+        assert_eq!(parse_rr_spec_nr_dry(Some("bogus")), Err(()));
     }
 }

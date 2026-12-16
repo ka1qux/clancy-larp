@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,39 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// Whether host queue [`COMPUTE`] was actually created as a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (set during `Host::new`).
+static ASYNC_COMPUTE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pure selection helper for [`compute_type`].
+fn select_compute_type(async_compute: bool, one_queue: bool, late: bool) -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute && !one_queue && late {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// The command-list type of host queue [`COMPUTE`]. Returns
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` only when `CLANCY_ASYNC_COMPUTE` is on,
+/// `CLANCY_ONE_QUEUE` is off, and `crate::host::late()` is true; otherwise
+/// `D3D12_COMMAND_LIST_TYPE_DIRECT` (zero behavior change when default OFF).
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    select_compute_type(crate::perf_flags::async_compute(), one(), crate::host::late())
+}
+
+/// Records whether host queue [`COMPUTE`] was created as
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+pub(crate) fn set_async_compute_active(active: bool) {
+    ASYNC_COMPUTE_ACTIVE.store(active, std::sync::atomic::Ordering::Release);
+}
+
+/// True iff host queue [`COMPUTE`] was actually created as
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+#[inline]
+pub(crate) fn async_compute_active() -> bool {
+    ASYNC_COMPUTE_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -457,7 +484,8 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{parse_one_queue, select_compute_type};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT};
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
@@ -466,5 +494,25 @@ mod tests {
         assert!(!parse_one_queue(None));
         assert!(!parse_one_queue(Some("0 ")));
         assert!(!parse_one_queue(Some("true")));
+    }
+
+    #[test]
+    fn compute_type_requires_async_compute_and_two_queues_and_late() {
+        assert_eq!(select_compute_type(true, false, true), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        for (async_compute, one_queue, late) in [
+            (false, false, true),
+            (false, true, true),
+            (false, false, false),
+            (false, true, false),
+            (true, true, true),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            assert_eq!(
+                select_compute_type(async_compute, one_queue, late),
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                "async_compute={async_compute} one_queue={one_queue} late={late}"
+            );
+        }
     }
 }

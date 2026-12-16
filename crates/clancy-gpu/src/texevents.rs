@@ -1797,6 +1797,20 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
     with_registry(|r| r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| e.hosted.ready()))
 }
 
+/// Whether the registry's entry for `view` has drained at least once AND
+/// has host level 0 resident (`held <= base`); `None`: no matching entry.
+/// Counts nothing, unlike [`lookup`].
+pub(crate) fn peek_ready_mip0(view: &View) -> Option<bool> {
+    let View::Placed(false, resource, desc) = view else { return None };
+    let key = crate::resource::placed_desc_key(resource);
+    with_registry(|r| {
+        r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| {
+            let (base, held) = e.shape.levels();
+            e.hosted.ready() && held <= base
+        })
+    })
+}
+
 /// The host texture and view description for a record of the registry's
 /// (`View::Placed`): the entry's at the view's address if it has the
 /// view's description, with the view's levels moved to the host texture's

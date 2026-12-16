@@ -313,6 +313,8 @@
         "setting.directional_shadow_quality.label": "太阳阴影品质",
         "setting.dlss_rr.about": "通过本地 nvngx_dlssd.dll（位于 bin\\dlss）并利用游戏解包后的 G-buffer（漫反射反照率、镜面反射、法线、粗糙度），以 NVIDIA DLSS 光线重建替代 DLSS 超分辨率。需要启用 DLSS 缩放。NVIDIA 显卡。",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction（实验性）",
+        "setting.dlss_rr_preset.about": "实时切换 NVIDIA DLSS Ray Reconstruction 模型预设：F（DLSS 4.5 Transformer 2.0，反射最锐利，默认）、E（Transformer 1.x 优化版）、D（Transformer 1.0 基础版）或 auto（NGX 驱动默认）。切换后立即重建 RR 功能。",
+        "setting.dlss_rr_preset.label": "DLSS RR 预设",
         "setting.exposure.about": "成品画面的实时亮度 EV 偏移（-2.0 到 +2.0 EV），无需重启立即生效。",
         "setting.exposure.label": "曝光 (EV)",
         "setting.film_grain.about": "实验性：游戏叠加在画面上的噪点。关闭即可去除。尚未在游戏中确认。仅限游戏版本 1.0.2.1。",

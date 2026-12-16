@@ -34,6 +34,8 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
+pub(crate) mod merge;
+
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -551,21 +553,42 @@ pub(crate) enum Bound {
     Unread = 3,
 }
 
+/// Whether the host adapter & settings permit bypassing `bound_split` for the
+/// 19 `OVER` indirect dispatches (`CLANCY_INDIRECT_WIDE=1`, off by default,
+/// never enabled when `CLANCY_D3D12_DEBUG=1` is active).
+pub(crate) fn wide_bypass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !crate::perf_flags::indirect_wide() || clancy_core::switch::on("CLANCY_D3D12_DEBUG") {
+            return false;
+        }
+        host().is_some_and(|h| h.is_amd() || h.is_discrete_nvidia())
+    })
+}
+
 /// The programs whose indirect dispatches are executed in parts
 /// ([`bound_split`]): by their writer's arithmetic the record can pass
 /// [`PART`] groups in x at a render size the layer gives.
 /// By hash, in order.
 const OVER: &[&str] = &[
+    "002e93a6cc2aa355", // TraceShadowRays_Half: by content
+    "07c93bfb77fecebb", // TraceShadowRays_Full: by content
+    "0e64f14fae060d04", // TraceShadowRays_Quarter: by content
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "4e816e1ef600ddcf", // TraceShadowRays_Fullres: by content
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
+    "96ccb14ef981fd85", // TraceShadowRays_Eighth: by content
+    "b1eb5db361c10621", // DenoiseShadowMaskPoissonDisc: by content
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
+    "c07823591d4c66c0", // DenoiseShadowMaskPoissonDiscPacked: by content
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "dbdbf36298727135", // TraceShadowRays_FullAdaptive: by content
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
 ];
 
@@ -848,7 +871,27 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, SPLIT_LINE, make_for, record_clamp_at};
+    use super::{IN_PARTS, OVER, SOURCE, SPLIT_LINE, bounded, make_for, record_clamp_at};
+
+    #[test]
+    fn over_table_is_sorted_and_covers_local_shadows() {
+        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "OVER must stay sorted for binary_search");
+        assert_eq!(OVER.len(), 19);
+        for hash in [
+            "002e93a6cc2aa355",
+            "07c93bfb77fecebb",
+            "0e64f14fae060d04",
+            "0ea6fac38d096770",
+            "4e816e1ef600ddcf",
+            "559d9f0184e15fe3",
+            "96ccb14ef981fd85",
+            "b1eb5db361c10621",
+            "c07823591d4c66c0",
+            "dbdbf36298727135",
+        ] {
+            assert_eq!(bounded(hash), None, "{hash} must split instead of executing bounded");
+        }
+    }
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {

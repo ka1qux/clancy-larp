@@ -164,6 +164,9 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Same program compiled with diagnostic RT counters (`CLANCY_RT_COUNTS`,
+    /// `rt-counts/`): read and used only by diagnostics builds.
+    counted: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -224,7 +227,14 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "rt-counts",
+        "rt-counts/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -292,7 +302,15 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
 /// the wide heap (`CLANCY_VIEW_HEAP=uncapped`) only a `heap-2097152` build is
 /// usable: without one the program is the translation's, as on `main`.
 fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
-    if clancy_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+    pick_for_heap(wide_heap(), hash, stage, file)
+}
+
+fn wide_heap() -> bool {
+    clancy_shader::emit::view_heap_limit() == (1 << 21) - 1
+}
+
+fn pick_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
+    if wide_heap {
         if file.wide.is_none() {
             let lighting = needs_wide_lighting_variant(hash);
             tracing::debug!(hash, stage, lighting, "shader replacement: no wide-heap build, the translation is used");
@@ -300,6 +318,14 @@ fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a 
         return file.wide.as_deref();
     }
     Some(file)
+}
+
+/// The `-O3` build to use for `base` on a heap known to be wide or not: its
+/// counters variant for that heap when it has one (only a diagnostics build
+/// loads those), else the plain build for that heap.
+fn o3_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, base: &'a File) -> Option<&'a File> {
+    let counted = base.counted.as_deref().filter(|c| !wide_heap || c.wide.is_some());
+    pick_for_heap(wide_heap, hash, stage, counted.unwrap_or(base))
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -505,6 +531,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_counters = files.values().filter(|f| f.counted.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -549,6 +576,16 @@ fn compact(
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+    attach_variants_with(dir, files, refused, cfg!(feature = "diagnostics"), load_variant);
+}
+
+fn attach_variants_with(
+    dir: &Path,
+    files: &mut HashMap<(String, &'static str), File>,
+    refused: &mut u64,
+    diagnostics: bool,
+    mut load_variant: impl FnMut(&Path, &File, &str, &mut u64) -> Option<File>,
+) {
     for file in files.values_mut() {
         let fname = file
             .path
@@ -565,6 +602,19 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
+        }
+        if diagnostics
+            && let Some(mut counted) =
+                load_variant(&dir.join("rt-counts").join(&fname), file, "counters", refused)
+        {
+            counted.wide = load_variant(
+                &dir.join("rt-counts").join("heap-2097152").join(&fname),
+                file,
+                "counters wide",
+                refused,
+            )
+            .map(Box::new);
+            file.counted = Some(Box::new(counted));
         }
     }
 }
@@ -779,6 +829,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        counted: None,
     };
     Ok(((hash, stage), file))
 }
@@ -937,10 +988,15 @@ enum NvidiaShadowPolicy {
     SkipMissingOd,
 }
 
+/// DXIL byte-size ceiling below which the refactored structured `-O3`
+/// replacement for `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) avoids
+/// NVIDIA Blackwell 616-620 `ptxas` OOM (#249/#230/#520/#750).
+const STRUCTURED_O3_MAX_BYTES: usize = 80_000;
+
 /// Selects how `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is loaded:
 /// - Only NVIDIA Blackwell (`RTX 50xx`) on `616.00..621.00` triggers `ptxas` OOM
-///   (#249/#230/#520/#750); it automatically selects the `-Od` sidecar (falling back to
-///   `SkipMissingOd` if `nvidia-od/` is absent).
+///   on large flat `-O3` packs (`o3_bytes > STRUCTURED_O3_MAX_BYTES`); compact
+///   structured `-O3` packs (`o3_bytes <= STRUCTURED_O3_MAX_BYTES`) run directly.
 /// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
 /// - `CLANCY_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
 fn nvidia_shadow_policy(
@@ -950,6 +1006,7 @@ fn nvidia_shadow_policy(
     driver_version: Option<u32>,
     is_blackwell: bool,
     has_od: bool,
+    o3_bytes: usize,
 ) -> NvidiaShadowPolicy {
     if stage != "compute" || hash != "191ecaed66eea3b1" {
         return NvidiaShadowPolicy::UseO3;
@@ -967,6 +1024,9 @@ fn nvidia_shadow_policy(
         _ => {}
     }
     if is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v)) {
+        if o3_bytes <= STRUCTURED_O3_MAX_BYTES {
+            return NvidiaShadowPolicy::UseO3;
+        }
         return if has_od {
             NvidiaShadowPolicy::UseOd
         } else {
@@ -981,14 +1041,15 @@ fn nvidia_shadow_policy(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(hash, stage, base);
+    let o3_variant = o3_for_heap(wide_heap(), hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("CLANCY_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let host_info = crate::host::host();
         let ver = host_info.and_then(|h| h.nvidia_driver_version());
         let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
-        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
+        let o3_bytes = o3_variant.map_or(usize::MAX, |f| f.bytes.len());
+        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some(), o3_bytes) {
             NvidiaShadowPolicy::SkipByOverride => {
                 tracing::warn!(hash, "shader replacement skipped by CLANCY_NVIDIA_SHADOW_REPLACE override");
                 return None;
@@ -1269,7 +1330,58 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{File, NvidiaShadowPolicy, attach_variants_with, nvidia_shadow_policy, o3_for_heap};
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+
+    fn plain_file(path: PathBuf) -> File {
+        File {
+            path,
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            counted: None,
+        }
+    }
+
+    const ALL_VARIANTS: [&str; 3] = [
+        "heap-2097152/191ecaed66eea3b1.compute.dxil",
+        "rt-counts/191ecaed66eea3b1.compute.dxil",
+        "rt-counts/heap-2097152/191ecaed66eea3b1.compute.dxil",
+    ];
+
+    fn attached(diagnostics: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
+        let dir = Path::new("shader-replace");
+        let present: HashSet<PathBuf> = present.iter().map(|p| dir.join(p)).collect();
+        let mut files = HashMap::new();
+        files.insert(("191ecaed66eea3b1".to_owned(), "compute"), plain_file(dir.join("191ecaed66eea3b1.compute.dxil")));
+        let mut read = Vec::new();
+        attach_variants_with(dir, &mut files, &mut 0, diagnostics, |path, _base, _label, _refused| {
+            read.push(path.to_owned());
+            present.contains(path).then(|| plain_file(path.to_owned()))
+        });
+        (files.into_values().next().unwrap(), read)
+    }
+
+    #[test]
+    fn rt_counts_variant_is_used_in_diagnostics_and_skipped_in_plain_builds() {
+        let (diag_file, _) = attached(true, &ALL_VARIANTS);
+        let counted = diag_file.counted.as_deref().expect("diagnostics loads rt-counts");
+        let counted_wide = counted.wide.as_deref().expect("and heap-2097152");
+        assert!(std::ptr::eq(o3_for_heap(false, "191ecaed66eea3b1", "compute", &diag_file).unwrap(), counted));
+        assert!(std::ptr::eq(o3_for_heap(true, "191ecaed66eea3b1", "compute", &diag_file).unwrap(), counted_wide));
+
+        let (plain, read) = attached(false, &ALL_VARIANTS);
+        assert!(plain.counted.is_none());
+        assert!(read.iter().all(|p| !p.components().any(|c| c.as_os_str() == "rt-counts")));
+        assert!(std::ptr::eq(o3_for_heap(false, "191ecaed66eea3b1", "compute", &plain).unwrap(), &plain));
+        assert!(std::ptr::eq(o3_for_heap(true, "191ecaed66eea3b1", "compute", &plain).unwrap(), plain.wide.as_deref().unwrap()));
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
@@ -1329,28 +1441,32 @@ mod tests {
     #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
         const H: &str = "191ecaed66eea3b1";
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61692), false, false), NvidiaShadowPolicy::UseO3);
+        const LEGACY_O3: usize = 173_496;
+        const COMPACT_O3: usize = 40_712;
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61692), false, false, LEGACY_O3), NvidiaShadowPolicy::UseO3);
 
         for drv in [61656, 61664, 61692, 61714] {
-            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true), NvidiaShadowPolicy::UseOd);
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true, LEGACY_O3), NvidiaShadowPolicy::UseOd);
             assert_eq!(
-                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false),
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false, LEGACY_O3),
                 NvidiaShadowPolicy::SkipMissingOd
             );
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true, COMPACT_O3), NvidiaShadowPolicy::UseO3);
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, false, COMPACT_O3), NvidiaShadowPolicy::UseO3);
         }
 
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
 
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true), NvidiaShadowPolicy::UseOd);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true, COMPACT_O3), NvidiaShadowPolicy::UseOd);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false, COMPACT_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
     }
 }
 

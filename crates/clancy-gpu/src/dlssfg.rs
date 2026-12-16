@@ -106,7 +106,11 @@ const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
+/// Must remain compute-legal (no `PIXEL_SHADER_RESOURCE`) because [`dispatched`]
+/// transitions them on whichever host list runs the upscaler dispatch (including
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` lists when `CLANCY_ASYNC_COMPUTE=1`).
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+const _: () = assert!((INPUT_REST.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) == 0);
 
 /// The state our pictures (the kept frame and the generated ones) are in
 /// between the lists that use them: the two they are shown from, a copy
@@ -971,6 +975,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
+    list.note_gpu_work();
     unsafe {
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -3307,6 +3312,16 @@ mod card_time_tests {
         assert_eq!(basis.back, [0.0, -1.0, 0.0]);
         assert!((basis.scale_x - v2c[0][0]).abs() < 1e-6 && basis.scale_x > 0.0);
         assert!((basis.scale_y - v2c[1][1]).abs() < 1e-6 && basis.scale_y > 0.0);
+        // Must pass DLSS-RR right-handed matrix validation and preserve Z-up world normals.
+        assert!(crate::dlssd::validate_w2v_rh(&w2v));
+        assert!(crate::dlssd::validate_v2c_rh(&v2c, true));
+        let mul_dir = |d: [f32; 3]| -> [f32; 3] {
+            [0, 1, 2].map(|j| (0..3).map(|k| d[k] * w2v[k][j]).sum())
+        };
+        let n_up = mul_dir([0.0, 0.0, 1.0]);
+        assert!(n_up[0].abs() < 1e-5 && (n_up[1] - 1.0).abs() < 1e-5 && n_up[2].abs() < 1e-5, "n_up={n_up:?}");
+        let n_back = mul_dir([0.0, -1.0, 0.0]);
+        assert!(n_back[0].abs() < 1e-5 && n_back[1].abs() < 1e-5 && (n_back[2] - 1.0).abs() < 1e-5, "n_back={n_back:?}");
         // Mismatched FOV is rejected.
         assert!(View::from_camera(&cam, [10000.0, 0.15], 90.0_f32.to_radians(), true).is_none());
     }

@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1521,7 +1520,7 @@ fn execute_once(request: &Request, into: Option<&Destination>) -> Result<Served,
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
-            let mut decoded = vec![0; size];
+            let mut decoded = ScratchBuf::acquire_zeroed(&TLS_DECODE_SCRATCH, size);
             let n = unpacked_source(request, bc)
                 .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
@@ -1572,15 +1571,105 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+/// Upper capacity retained in per-worker `dstorage` scratch buffers so an
+/// occasional outlier request does not permanently pin giant allocations.
+const MAX_TLS_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
+
+type ScratchSlot = &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>;
+
+thread_local! {
+    static TLS_READ_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TLS_PACKED_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TLS_DECODE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ScratchBuf {
+    slot: Option<ScratchSlot>,
+    buf: Vec<u8>,
+}
+
+impl ScratchBuf {
+    fn empty() -> Self {
+        Self { slot: None, buf: Vec::new() }
+    }
+
+    fn acquire_zeroed(slot: ScratchSlot, len: usize) -> Self {
+        let mut buf = slot
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut guard| std::mem::take(&mut *guard))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        buf.clear();
+        buf.resize(len, 0);
+        Self { slot: Some(slot), buf }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.buf.truncate(len);
+    }
+}
+
+impl std::ops::Deref for ScratchBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for ScratchBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        if buf.capacity() > MAX_TLS_SCRATCH_BYTES {
+            return;
+        }
+        if let Some(slot) = self.slot {
+            let _ = slot.try_with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && guard.capacity() < buf.capacity()
+                {
+                    *guard = buf;
+                }
+            });
+        }
+    }
+}
+
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Scratch(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed =
+            ScratchBuf::acquire_zeroed(&TLS_PACKED_SCRATCH, request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1638,7 +1727,7 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
 ///
 /// A read its drive failed is tried again after each wait of [`AGAIN`].
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_bytes(request: &Request) -> Result<ScratchBuf, HRESULT> {
     let mut tries = 0;
     loop {
         let read = read_file_once(request);
@@ -1684,10 +1773,10 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
 }
 
 /// One try of [`read_file_bytes`].
-fn read_file_once(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_once(request: &Request) -> Result<ScratchBuf, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(ScratchBuf::empty());
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1700,22 +1789,22 @@ fn read_file_once(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = ScratchBuf::acquire_zeroed(&TLS_READ_SCRATCH, size);
     read_into(request, &mut bytes)?;
     Ok(bytes)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = clancy_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    Ok(SourceBytes::Scratch(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -2812,7 +2901,7 @@ mod queue_tests {
             source: file.cast_const(), offset: 1, source_size: 4, intermediate_size: 0, tag: 0,
             name: std::ptr::null(),
         };
-        assert_eq!(read_file_bytes(&request).unwrap(), b"ello");
+        assert_eq!(&*read_file_bytes(&request).unwrap(), b"ello");
         // SAFETY: created above and not shared.
         assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
         release::<File>(file.cast());
@@ -2839,15 +2928,60 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         };
-        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
-        assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
+        assert_eq!(read_file_bytes(&request).err(), Some(END_OF_FILE));
+        assert_eq!(read_source(&request).err(), Some(END_OF_FILE));
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, source_size: 4, ..request };
-        assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
+        assert_eq!(&*read_file_bytes(&in_range).unwrap(), b"ello");
         // The length was asked at the first read and kept for the ones after.
         // SAFETY: the file object made above, still alive.
         assert_eq!(unsafe { &*file.cast_const().cast::<Instance<File>>() }.state.len.get(), Some(&5));
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn tls_scratch_reuses_buffer_preserves_contents_and_caps_outliers() {
+        // 1. Reuse allocation across sequential requests and zero stale bytes.
+        let (ptr1, cap1) = {
+            let mut b1 = ScratchBuf::acquire_zeroed(&TLS_READ_SCRATCH, 4096);
+            b1.fill(0xAA);
+            (b1.as_ptr(), b1.buf.capacity())
+        };
+        {
+            let b2 = ScratchBuf::acquire_zeroed(&TLS_READ_SCRATCH, 2048);
+            assert_eq!(b2.as_ptr(), ptr1, "TLS scratch must reuse backing allocation");
+            assert_eq!(b2.buf.capacity(), cap1);
+            assert!(b2.iter().all(|&b| b == 0), "reused scratch must be zero-initialized");
+        }
+
+        // 2. Simultaneous multi-slot and re-entrant same-slot borrows stay independent.
+        let mut outer_read = ScratchBuf::acquire_zeroed(&TLS_READ_SCRATCH, 64);
+        outer_read.fill(0x11);
+        let mut outer_packed = ScratchBuf::acquire_zeroed(&TLS_PACKED_SCRATCH, 64);
+        outer_packed.fill(0x22);
+        let mut outer_decode = ScratchBuf::acquire_zeroed(&TLS_DECODE_SCRATCH, 64);
+        outer_decode.fill(0x33);
+        let mut nested_read = ScratchBuf::acquire_zeroed(&TLS_READ_SCRATCH, 64);
+        nested_read.fill(0x44);
+        assert!(outer_read.iter().all(|&b| b == 0x11));
+        assert!(outer_packed.iter().all(|&b| b == 0x22));
+        assert!(outer_decode.iter().all(|&b| b == 0x33));
+        assert!(nested_read.iter().all(|&b| b == 0x44));
+        drop(nested_read);
+        drop(outer_decode);
+        drop(outer_packed);
+        drop(outer_read);
+
+        // 3. Outlier buffers above `MAX_TLS_SCRATCH_BYTES` are released rather than pinned in TLS.
+        {
+            let outlier = ScratchBuf::acquire_zeroed(&TLS_PACKED_SCRATCH, MAX_TLS_SCRATCH_BYTES + 4096);
+            assert!(outlier.buf.capacity() > MAX_TLS_SCRATCH_BYTES);
+        }
+        let retained_cap = TLS_PACKED_SCRATCH.with(|c| c.borrow().capacity());
+        assert!(
+            retained_cap <= MAX_TLS_SCRATCH_BYTES,
+            "outlier capacity {retained_cap} must not stay pinned in TLS"
+        );
     }
 }

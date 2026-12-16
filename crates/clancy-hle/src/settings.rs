@@ -171,6 +171,90 @@ static LIVE: AtomicBool = AtomicBool::new(false);
 /// renamed it (the file's old key is read as this one,
 /// `clancy_game::settings`).
 const LOD_KEY: &str = "object_detail_distance";
+/// The key of the option whose value tracks the active upscaler render scale
+/// (`CLANCY_AUTO_MIP_BIAS=0`/`1`/`auto`; when unset/`auto`, auto-applies only
+/// until `clancy_gpu::sampler::secondary_seen()` confirms native `words[12]` bias).
+const MIP_BIAS_KEY: &str = "texture_level_bias";
+/// Last auto mip-bias offset (`f32` bits) synchronized to the title's block (`NaN` = uninitialized).
+static LAST_AUTO_MIP_BIAS: AtomicU32 = AtomicU32::new(0x7FC0_0000);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoMipBiasMode {
+    Disabled,
+    Enabled,
+    Auto,
+}
+
+fn parse_auto_mip_bias_mode(val: Option<&str>) -> AutoMipBiasMode {
+    match val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|v| v.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "on" | "true" | "yes") => AutoMipBiasMode::Enabled,
+        Some("0" | "off" | "false" | "no") => AutoMipBiasMode::Disabled,
+        _ => AutoMipBiasMode::Auto,
+    }
+}
+
+fn auto_mip_bias_mode() -> AutoMipBiasMode {
+    static MODE: std::sync::OnceLock<AutoMipBiasMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_auto_mip_bias_mode(std::env::var("CLANCY_AUTO_MIP_BIAS").ok().as_deref()))
+}
+
+fn auto_mip_bias_active_with(
+    mode: AutoMipBiasMode,
+    secondary_enabled: bool,
+    secondary_seen: bool,
+) -> bool {
+    match mode {
+        AutoMipBiasMode::Enabled => true,
+        AutoMipBiasMode::Disabled => false,
+        AutoMipBiasMode::Auto => !(secondary_enabled && secondary_seen),
+    }
+}
+
+fn auto_mip_bias_enabled() -> bool {
+    auto_mip_bias_active_with(
+        auto_mip_bias_mode(),
+        clancy_gpu::sampler::secondary_bias_enabled(),
+        clancy_gpu::sampler::secondary_seen(),
+    )
+}
+
+fn compute_auto_dirty(
+    mode: AutoMipBiasMode,
+    secondary_enabled: bool,
+    secondary_seen: bool,
+    last_bits: u32,
+    want_offset: f32,
+) -> bool {
+    const UNINIT: u32 = 0x7FC0_0000;
+    if mode == AutoMipBiasMode::Disabled {
+        return false;
+    }
+    if !auto_mip_bias_active_with(mode, secondary_enabled, secondary_seen) {
+        return last_bits != UNINIT && last_bits != 0.0f32.to_bits();
+    }
+    last_bits != want_offset.to_bits()
+}
+
+/// Computes NVIDIA's recommended negative mip LOD bias `log2(render_scale)` clamped to `[-2.0, 0.0]`.
+fn auto_mip_bias_for_scale(scale: Option<f32>) -> f64 {
+    match scale {
+        Some(s) if s.is_finite() && s > 0.0 && s < 0.99 => f64::from(s).log2().clamp(-2.0, 0.0),
+        _ => 0.0,
+    }
+}
+
+fn auto_mip_bias_offset(scale: Option<f32>) -> f64 {
+    if auto_mip_bias_enabled() {
+        auto_mip_bias_for_scale(scale)
+    } else {
+        0.0
+    }
+}
 /// The world LOD scale the [`LOD_KEY`] option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
@@ -409,6 +493,13 @@ fn env_with(
         Target::DlssRr | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::VSync => {
             switch_value(&text)
         }
+        Target::DlssRrPreset => match text.trim().to_ascii_lowercase().as_str() {
+            "f" | "6" => Some(6.0),
+            "e" | "5" => Some(5.0),
+            "d" | "4" => Some(4.0),
+            "auto" | "0" => Some(0.0),
+            _ => None,
+        },
         Target::TitleDenoisers => match text.trim().to_ascii_lowercase().as_str() {
             "on" | "1" | "true" | "yes" => Some(0.0),
             "reflections" => Some(1.0),
@@ -477,6 +568,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => clancy_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::DlssRr => clancy_gpu::dlssd::set(value == Some(1.0)),
+        Target::DlssRrPreset => clancy_gpu::dlssd::set_preset(value.map(|v| v as u32)),
         Target::TitleDenoisers => {
             TITLE_DENOISERS.store(value.map_or(0, |v| (v as u32).min(3)), Ordering::Relaxed);
         }
@@ -555,7 +647,7 @@ fn ours_status(target: Target) -> String {
         Target::AntiLag2 => clancy_gpu::antilag::status(),
         Target::FrameGeneration => clancy_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => clancy_gpu::dlss::status(),
-        Target::DlssRr => clancy_gpu::dlssd::status(),
+        Target::DlssRr | Target::DlssRrPreset => clancy_gpu::dlssd::status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
         Target::Borderless => clancy_gpu::borderless_status(),
@@ -1181,6 +1273,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::DlssRrPreset
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
@@ -1247,6 +1340,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::DlssRrPreset
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
@@ -1311,8 +1405,30 @@ pub unsafe fn applying(block: *mut u8) {
             clancy_gpu::cardmem::texture_upgrades_setting(effective.unwrap_or(was) as u32, effective.is_some());
         }
         match effective {
+            None if o.def.key == MIP_BIAS_KEY => {
+                let base = *o.title.get_or_insert(was);
+                let offset = auto_mip_bias_offset(clancy_gpu::dlss::active_scale());
+                let target_val = (base + offset).clamp(-2.0, 1.0);
+                LAST_AUTO_MIP_BIAS.store((offset as f32).to_bits(), Ordering::Relaxed);
+                if (target_val - was).abs() > 1e-4 {
+                    // SAFETY: as above, and writable (the caller).
+                    unsafe { put(block, o.def.target, target_val) };
+                    if first {
+                        ours.push(format!(
+                            "{} {:.3} (auto for upscaler, the title's {})",
+                            o.def.key,
+                            target_val,
+                            o.number(was)
+                        ));
+                    }
+                }
+            }
             None => o.title = Some(was),
             Some(v) => {
+                if o.def.key == MIP_BIAS_KEY {
+                    let offset = auto_mip_bias_offset(clancy_gpu::dlss::active_scale());
+                    LAST_AUTO_MIP_BIAS.store((offset as f32).to_bits(), Ordering::Relaxed);
+                }
                 if first {
                     o.title = Some(was);
                 }
@@ -1407,7 +1523,15 @@ pub unsafe fn asking(manager: usize) {
 unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    let want_offset = auto_mip_bias_offset(clancy_gpu::dlss::active_scale()) as f32;
+    let auto_dirty = compute_auto_dirty(
+        auto_mip_bias_mode(),
+        clancy_gpu::sampler::secondary_bias_enabled(),
+        clancy_gpu::sampler::secondary_seen(),
+        LAST_AUTO_MIP_BIAS.load(Ordering::Relaxed),
+        want_offset,
+    );
+    if !QUEUED.load(Ordering::Acquire) && !auto_dirty {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1434,6 +1558,8 @@ unsafe fn hand_over(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let mut mip_bias_handled = false;
+    let mut new_auto_bits: Option<u32> = None;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -1446,6 +1572,27 @@ unsafe fn hand_over(manager: usize) {
         if o.def.key == LOD_KEY {
             lod_want(o.written());
         }
+        if o.def.key == MIP_BIAS_KEY {
+            mip_bias_handled = true;
+            if let Some(i) = pick {
+                let v = o.env.as_ref().map_or(o.def.choices[i].value, |e| e.1);
+                // SAFETY: our copy, BLOCK_SIZE bytes.
+                unsafe { put(block, o.def.target, v) };
+                given.push(format!("{}={}", o.def.key, o.number(v)));
+            } else if let Some(e) = &o.env {
+                // SAFETY: our copy, BLOCK_SIZE bytes.
+                unsafe { put(block, o.def.target, e.1) };
+                given.push(format!("{}={}", o.def.key, o.number(e.1)));
+            } else {
+                let base = o.title.unwrap_or(0.0);
+                let v = (base + f64::from(want_offset)).clamp(-2.0, 1.0);
+                // SAFETY: our copy, BLOCK_SIZE bytes.
+                unsafe { put(block, o.def.target, v) };
+                given.push(format!("{}={:.3}", o.def.key, v));
+            }
+            new_auto_bits = Some(want_offset.to_bits());
+            continue;
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
@@ -1453,6 +1600,22 @@ unsafe fn hand_over(manager: usize) {
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
+    }
+    if !mip_bias_handled
+        && auto_dirty
+        && let Some(o) = s.opts.iter().find(|o| o.def.key == MIP_BIAS_KEY)
+    {
+        if o.written().is_none() {
+            let base = o.title.unwrap_or(0.0);
+            let v = (base + f64::from(want_offset)).clamp(-2.0, 1.0);
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            unsafe { put(block, o.def.target, v) };
+            given.push(format!("{}={:.3} (auto)", o.def.key, v));
+        }
+        new_auto_bits = Some(want_offset.to_bits());
+    }
+    if let Some(bits) = new_auto_bits {
+        LAST_AUTO_MIP_BIAS.store(bits, Ordering::Relaxed);
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
@@ -1873,6 +2036,39 @@ mod tests {
     }
 
     #[test]
+    fn dlss_rr_preset_takes_presets_and_env() {
+        let s = SETTINGS.iter().find(|s| s.key == "dlss_rr_preset").expect("the dlss_rr_preset option");
+        assert_eq!(parse(s, "F"), Some(Some(0)));
+        assert_eq!(parse(s, "f"), Some(Some(0)));
+        assert_eq!(parse(s, "6"), Some(Some(0)));
+        assert_eq!(parse(s, "E"), Some(Some(1)));
+        assert_eq!(parse(s, "5"), Some(Some(1)));
+        assert_eq!(parse(s, "D"), Some(Some(2)));
+        assert_eq!(parse(s, "4"), Some(Some(2)));
+        assert_eq!(parse(s, "auto"), Some(Some(3)));
+        assert_eq!(parse(s, "0"), Some(Some(3)));
+        assert_eq!(parse(s, "default"), Some(None));
+        assert_eq!(parse(s, "K"), None);
+        const VAR: &str = "CLANCY_TEST_DLSS_RR_PRESET";
+        for (input, expected) in [
+            ("F", Some(6.0)),
+            (" f ", Some(6.0)),
+            ("6", Some(6.0)),
+            ("E", Some(5.0)),
+            ("5", Some(5.0)),
+            ("D", Some(4.0)),
+            ("4", Some(4.0)),
+            ("auto", Some(0.0)),
+            ("0", Some(0.0)),
+            ("", None),
+            ("K", None),
+            ("99", None),
+        ] {
+            assert_eq!(from_env("dlss_rr_preset", VAR, input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
     fn title_denoisers_takes_its_four_values_and_env() {
         let s = SETTINGS.iter().find(|s| s.key == "title_denoisers").expect("the title_denoisers option");
         assert_eq!(parse(s, "on"), Some(Some(0)));
@@ -2095,5 +2291,61 @@ mod tests {
             resolution_from_env(&[("CLANCY_NATIVE_OUTPUT", Some("junk"))]),
             None
         );
+    }
+
+    #[test]
+    fn auto_mip_bias_matches_log2_render_scale_and_clamps() {
+        use super::auto_mip_bias_for_scale;
+        assert_eq!(auto_mip_bias_for_scale(None), 0.0);
+        assert_eq!(auto_mip_bias_for_scale(Some(1.0)), 0.0);
+        assert!((auto_mip_bias_for_scale(Some(0.77)) - 0.77_f64.log2()).abs() < 1e-6);
+        assert!((auto_mip_bias_for_scale(Some(0.667)) - 0.667_f64.log2()).abs() < 1e-3);
+        assert!((auto_mip_bias_for_scale(Some(0.58)) - 0.58_f64.log2()).abs() < 1e-6);
+        assert!((auto_mip_bias_for_scale(Some(0.5)) + 1.0).abs() < 1e-6);
+        assert!((auto_mip_bias_for_scale(Some(0.333)) - 0.333_f64.log2()).abs() < 1e-3);
+        assert_eq!(auto_mip_bias_for_scale(Some(0.1)), -2.0);
+    }
+
+    #[test]
+    fn auto_mip_bias_runtime_handoff_and_explicit_overrides() {
+        use super::{
+            AutoMipBiasMode, auto_mip_bias_active_with, compute_auto_dirty,
+            parse_auto_mip_bias_mode,
+        };
+
+        assert_eq!(parse_auto_mip_bias_mode(None), AutoMipBiasMode::Auto);
+        assert_eq!(parse_auto_mip_bias_mode(Some("")), AutoMipBiasMode::Auto);
+        assert_eq!(parse_auto_mip_bias_mode(Some("auto")), AutoMipBiasMode::Auto);
+        for on in ["1", "on", "true", "yes", " YES "] {
+            assert_eq!(parse_auto_mip_bias_mode(Some(on)), AutoMipBiasMode::Enabled);
+        }
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert_eq!(parse_auto_mip_bias_mode(Some(off)), AutoMipBiasMode::Disabled);
+        }
+
+        // Auto mode: stays ON when secondary bias is off (new default) or unseen;
+        // hands off only when secondary bias is opt-in enabled AND observed.
+        assert!(auto_mip_bias_active_with(AutoMipBiasMode::Auto, true, false));
+        assert!(!auto_mip_bias_active_with(AutoMipBiasMode::Auto, true, true));
+        assert!(auto_mip_bias_active_with(AutoMipBiasMode::Auto, false, true));
+        assert!(auto_mip_bias_active_with(AutoMipBiasMode::Auto, false, false));
+        if std::env::var_os("CLANCY_SECONDARY_BIAS").is_none()
+            && std::env::var_os("CLANCY_AUTO_MIP_BIAS").is_none()
+        {
+            assert!(!clancy_gpu::sampler::secondary_bias_enabled());
+            assert!(super::auto_mip_bias_enabled());
+        }
+
+        // Explicit overrides win regardless of secondary_enabled / secondary_seen.
+        assert!(auto_mip_bias_active_with(AutoMipBiasMode::Enabled, true, true));
+        assert!(!auto_mip_bias_active_with(AutoMipBiasMode::Disabled, false, false));
+
+        // Mid-run handoff: once secondary_seen transitions false -> true, auto_dirty fires
+        // so hand_over() restores 0.0 offset (the title's texture_level_bias), then settles.
+        let prev_bias = (-0.585_f32).to_bits();
+        assert!(compute_auto_dirty(AutoMipBiasMode::Auto, true, true, prev_bias, 0.0));
+        assert!(!compute_auto_dirty(AutoMipBiasMode::Auto, true, true, 0.0f32.to_bits(), 0.0));
+        assert!(!compute_auto_dirty(AutoMipBiasMode::Auto, true, true, 0x7FC0_0000, 0.0));
+        assert!(!compute_auto_dirty(AutoMipBiasMode::Disabled, true, false, prev_bias, 0.0));
     }
 }

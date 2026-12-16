@@ -197,6 +197,70 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MeshLink<'a> {
+    Pixel { masked: bool },
+    Mesh(Option<&'a [(String, u32, u8)]>),
+}
+
+fn linked_translator_key(base: &[u8; 32], link: MeshLink<'_>) -> (&'static str, [u8; 32]) {
+    let mut h = blake3::Hasher::new();
+    h.update(base);
+    let id = match link {
+        MeshLink::Pixel { masked: false } => {
+            h.update(b"clancy:mesh-link:pixel:v1");
+            "shader-mesh-link.dxil"
+        }
+        MeshLink::Pixel { masked: true } => {
+            h.update(b"clancy:mesh-link:pixel-quad:v1");
+            "shader-mesh-link-quad.dxil"
+        }
+        MeshLink::Mesh(sig) => {
+            h.update(b"clancy:mesh-link:mesh:v2");
+            let entries = sig.unwrap_or(&[]);
+            h.update(&(entries.len() as u32).to_le_bytes());
+            for (name, index, mask) in entries {
+                h.update(&(name.len() as u32).to_le_bytes());
+                h.update(name.as_bytes());
+                h.update(&index.to_le_bytes());
+                h.update(&[*mask]);
+            }
+            "shader-mesh-link.dxil"
+        }
+    };
+    (id, *h.finalize().as_bytes())
+}
+
+/// Linked mesh/pixel translation (`clancy_shader::emit::link_*`), keyed
+/// distinctly from unlinked entries and by the canonical paired `ISG1` usage.
+pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        match link {
+            MeshLink::Pixel { masked: false } => clancy_shader::emit::link_pixel(c),
+            MeshLink::Pixel { masked: true } => clancy_shader::emit::link_pixel_quad_masked(c),
+            MeshLink::Mesh(sig) => clancy_shader::emit::link_mesh_for_signature(c, sig),
+        }
+        .map_err(|e| e.to_string())
+    };
+    match CACHE.get() {
+        Some(cache) => {
+            let (translator, rules) = translator_key(container);
+            let (id, linked_translator) = linked_translator_key(&translator, link);
+            cached(
+                cache,
+                id,
+                &linked_translator,
+                clancy_shader::emit::host_uses_wave32(),
+                clancy_shader::emit::differs_by_diagnostics(container),
+                &rules,
+                container,
+                translate,
+            )
+        }
+        None => translate(container),
+    }
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
@@ -710,5 +774,36 @@ mod tests {
         assert_eq!(lf_line_ends("a\r\nb\r\n"), "a\nb\n");
         assert!(matches!(lf_line_ends("a\nb\n"), std::borrow::Cow::Borrowed(_)));
         assert_eq!(lf_line_ends("a\rb"), "a\rb");
+    }
+
+    #[test]
+    fn linked_mesh_variants_key_disjointly() {
+        use super::{MeshLink, linked_translator_key};
+        let base = [0x42u8; 32];
+        let sig_a = vec![("texcoord".to_owned(), 0, 0x2u8)];
+        let sig_b = vec![("texcoord".to_owned(), 0, 0x3u8)];
+        let sig_c = vec![("texcoord".to_owned(), 0, 0x2u8), ("color".to_owned(), 0, 0x1u8)];
+        // Empty PS signature and `None` (depth-only) share the same stripped MS key.
+        assert_eq!(
+            linked_translator_key(&base, MeshLink::Mesh(None)),
+            linked_translator_key(&base, MeshLink::Mesh(Some(&[]))),
+        );
+        let variants = [
+            ("shader.dxil", base),
+            ("shader-quad-mask.dxil", base),
+            linked_translator_key(&base, MeshLink::Pixel { masked: false }),
+            linked_translator_key(&base, MeshLink::Pixel { masked: true }),
+            linked_translator_key(&base, MeshLink::Mesh(None)),
+            linked_translator_key(&base, MeshLink::Mesh(Some(&sig_a))),
+            linked_translator_key(&base, MeshLink::Mesh(Some(&sig_b))),
+            linked_translator_key(&base, MeshLink::Mesh(Some(&sig_c))),
+        ];
+        for (i, a) in variants.iter().enumerate() {
+            for (j, b) in variants.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "variant {i} collided with {j}");
+                }
+            }
+        }
     }
 }

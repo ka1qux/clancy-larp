@@ -129,22 +129,15 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: std::sync::Arc<Vec<Mutex<Option<ID3D12Resource>>>>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// Two-level `u64` bitmap tracking free dynamic slots and the search cursor
+    /// (taken by lists not yet reset).
+    next: Mutex<DynamicSlots>,
     /// Per-thread runs of dynamic slots taken from `next` in one go
     /// ([`dynamic_chunk`]): `(next, end)` of each, a thread's by [`chunk_index`].
-    chunks: [Mutex<(u32, u32)>; CHUNKS],
-    /// How many dynamic slots are free (changed under `next`'s lock): with
-    /// fewer than a taker needs, the search is not made.
+    chunks: [CacheAlignedChunk; CHUNKS],
+    /// How many dynamic slots are free (mirrored from `next` under `next`'s
+    /// lock so diagnostics can read it without locking).
     free: std::sync::atomic::AtomicU32,
-    /// The shortest run that found no free slots since slots were last
-    /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
-    /// something is given back the free runs only shrink, so a run of that
-    /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs. (A free run that lies
-    /// across the place the search starts from is seen by neither.)
-    too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`clancy_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -187,6 +180,14 @@ pub(crate) struct HostHeap {
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
 }
+
+#[repr(align(64))]
+struct CacheAlignedChunk(Mutex<(u32, u32)>);
+
+const _: () = {
+    assert!(std::mem::align_of::<CacheAlignedChunk>() == 64);
+    assert!(std::mem::size_of::<CacheAlignedChunk>() % 64 == 0);
+};
 
 /// The key in `made` of a slot that shows a view made from its record while
 /// that record names another texture now ([`HostHeap::make_from`]): a key
@@ -660,10 +661,13 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
-            chunks: [const { Mutex::new((0, 0)) }; CHUNKS],
+            next: Mutex::new({
+                let mut slots = DynamicSlots::new(dynamic);
+                slots.reserve_front(fixed);
+                slots
+            }),
+            chunks: [const { CacheAlignedChunk(Mutex::new((0, 0))) }; CHUNKS],
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
-            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
                 let len = (count as usize).min(clancy_shader::emit::SLOT_STRIDES_COUNT as usize);
                 (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
@@ -1148,71 +1152,489 @@ fn dynamic_refusal_due(failures: u64) -> bool {
     failures == 1 || failures.is_multiple_of(1024)
 }
 
-/// The slots a search for a free run of `n` looks at, in order: from `next` to
-/// the end of the ring, then from the start up to `n - 1` slots past `next`,
-/// so a free run that lies across `next` is found too. From `next == 0` the
-/// first part is the whole ring and there is nothing before `next` to come
-/// back for.
-fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
-    let next = next.min(len);
-    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
-    (next..len).chain(0..back)
+/// Two-level `u64` bitmap allocator for consecutive dynamic descriptor slots.
+///
+/// `bits[w]` has bit `b` set when slot `(w << 6) + b` is taken (out-of-range
+/// tail bits in the final word are initialized to `1`). `full[sw]` has bit
+/// `sb` set when `bits[(sw << 6) + sb] == u64::MAX`, allowing single-slot and
+/// multi-slot searches to skip full 64-word (4096-slot) blocks in one instruction.
+pub(crate) struct DynamicSlots {
+    len: u32,
+    cursor: u32,
+    free: u32,
+    too_long: u32,
+    bits: Vec<u64>,
+    full: Vec<u64>,
 }
 
-/// The first of `n` free slots in a row in `taken` (a ring of `taken.len()`
-/// slots), searched from `next` ([`search_order`]). A run does not wrap past
-/// the end of the ring.
-fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
-    let len = taken.len();
-    if n == 0 || n > len {
-        return None;
-    }
-    let (mut run, mut last) = (0, usize::MAX);
-    for at in search_order(len, next, n) {
-        if at != last.wrapping_add(1) {
-            run = 0;
+impl DynamicSlots {
+    pub(crate) fn new(len: u32) -> Self {
+        if len == 0 {
+            return Self {
+                len: 0,
+                cursor: 0,
+                free: 0,
+                too_long: u32::MAX,
+                bits: Vec::new(),
+                full: Vec::new(),
+            };
         }
-        last = at;
-        run = if taken[at] { 0 } else { run + 1 };
-        if run == n {
-            return Some(at + 1 - n);
+        let words = (len as usize).div_ceil(64);
+        let mut bits = vec![0u64; words];
+        let rem = len & 63;
+        if rem != 0 {
+            bits[words - 1] = u64::MAX << rem;
+        }
+        let summary_words = words.div_ceil(64);
+        let mut full = vec![0u64; summary_words];
+        let srem = (words & 63) as u32;
+        if srem != 0 {
+            full[summary_words - 1] = u64::MAX << srem;
+        }
+        Self {
+            len,
+            cursor: 0,
+            free: len,
+            too_long: u32::MAX,
+            bits,
+            full,
         }
     }
-    None
+
+    /// Reserves slots `[0, fixed)` at heap creation (for fixed heap/report slots).
+    pub(crate) fn reserve_front(&mut self, fixed: u32) {
+        let n = fixed.min(self.len);
+        if n > 0 {
+            self.set_range(0, n as usize);
+            self.free -= n;
+        }
+    }
+
+    #[cfg(test)]
+    fn mark_taken_for_test(&mut self, index: u32) {
+        if self.is_taken(index) == Some(false) {
+            self.set_one(index as usize);
+            self.free -= 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn free(&self) -> u32 {
+        self.free
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_taken(&self, index: u32) -> Option<bool> {
+        (index < self.len).then(|| {
+            let i = index as usize;
+            (self.bits[i >> 6] >> (i & 63)) & 1 != 0
+        })
+    }
+
+    pub(crate) fn alloc(&mut self, n: u32) -> Option<u32> {
+        if n == 0 || n > self.len {
+            return None;
+        }
+        if self.free < n || n >= self.too_long {
+            return None;
+        }
+        let len = self.len as usize;
+        let cursor = self.cursor as usize;
+        let count = n as usize;
+        let found = if count == 1 {
+            self.find_one(cursor, len)
+                .or_else(|| (cursor > 0).then(|| self.find_one(0, cursor)).flatten())
+        } else {
+            self.find_run(cursor, len, count).or_else(|| {
+                if cursor > 0 {
+                    let second_end = cursor.saturating_add(count - 1).min(len);
+                    self.find_run(0, second_end, count)
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(first) = found else {
+            self.too_long = self.too_long.min(n);
+            return None;
+        };
+        if count == 1 {
+            self.set_one(first as usize);
+        } else {
+            self.set_range(first as usize, count);
+        }
+        self.free -= n;
+        let next = first + n;
+        self.cursor = if next == self.len { 0 } else { next };
+        Some(first)
+    }
+
+    pub(crate) fn release(&mut self, at: u32, n: u32) -> u32 {
+        if at >= self.len || n == 0 {
+            return 0;
+        }
+        let end = at.saturating_add(n).min(self.len);
+        let given = self.clear_bits(at as usize, end as usize);
+        if given > 0 {
+            self.free += given;
+            self.too_long = u32::MAX;
+        }
+        given
+    }
+
+    /// Invokes `on_taken(slot)` for every taken slot in `[at, at + n)` (clamped
+    /// to `self.len`) BEFORE clearing its bit, returning how many slots were
+    /// freed.
+    pub(crate) fn release_each(&mut self, at: u32, n: u32, mut on_taken: impl FnMut(u32)) -> u32 {
+        if at >= self.len || n == 0 {
+            return 0;
+        }
+        let start = at as usize;
+        let end = at.saturating_add(n).min(self.len) as usize;
+        let first_word = start >> 6;
+        let start_bit = start & 63;
+        let end_word = (end - 1) >> 6;
+        let end_bit = ((end - 1) & 63) + 1;
+        let mut given = 0u32;
+
+        for w in first_word..=end_word {
+            let mut mask = u64::MAX;
+            if w == first_word {
+                mask &= u64::MAX << start_bit;
+            }
+            if w == end_word {
+                mask &= u64::MAX >> (64 - end_bit);
+            }
+            let old = self.bits[w];
+            let mut hit = old & mask;
+            if hit != 0 {
+                let base = (w << 6) as u32;
+                given += hit.count_ones();
+                while hit != 0 {
+                    let bit = hit.trailing_zeros();
+                    on_taken(base + bit);
+                    hit &= hit - 1;
+                }
+                self.bits[w] = old & !mask;
+                if old == u64::MAX {
+                    self.clear_full(w);
+                }
+            }
+        }
+        if given > 0 {
+            self.free += given;
+            self.too_long = u32::MAX;
+        }
+        given
+    }
+
+    #[inline]
+    fn next_non_full(&self, from_word: usize, end_word: usize) -> Option<usize> {
+        if from_word > end_word {
+            return None;
+        }
+        let mut sw = from_word >> 6;
+        let mut sb = from_word & 63;
+        let last_sw = end_word >> 6;
+        while sw <= last_sw {
+            let mut s = self.full[sw] | ((1u64 << sb) - 1);
+            if sw == last_sw {
+                let s_end_bit = (end_word & 63) + 1;
+                if s_end_bit < 64 {
+                    s |= u64::MAX << s_end_bit;
+                }
+            }
+            if s != u64::MAX {
+                return Some((sw << 6) + (!s).trailing_zeros() as usize);
+            }
+            sw += 1;
+            sb = 0;
+        }
+        None
+    }
+
+    #[inline]
+    fn find_one(&self, lo: usize, hi: usize) -> Option<u32> {
+        if lo >= hi {
+            return None;
+        }
+        let start_word = lo >> 6;
+        let start_bit = lo & 63;
+        let end_word = (hi - 1) >> 6;
+        let end_bit = ((hi - 1) & 63) + 1;
+        let low_taken = (1u64 << start_bit) - 1;
+        let high_taken = if end_bit == 64 { 0 } else { u64::MAX << end_bit };
+
+        let first_word = self.bits[start_word]
+            | low_taken
+            | if start_word == end_word { high_taken } else { 0 };
+        if first_word != u64::MAX {
+            return Some(((start_word << 6) + (!first_word).trailing_zeros() as usize) as u32);
+        }
+        if start_word == end_word {
+            return None;
+        }
+
+        let w = self.next_non_full(start_word + 1, end_word)?;
+        let word = if w == end_word {
+            self.bits[w] | high_taken
+        } else {
+            self.bits[w]
+        };
+        if word != u64::MAX {
+            Some(((w << 6) + (!word).trailing_zeros() as usize) as u32)
+        } else {
+            None
+        }
+    }
+
+    fn find_run(&self, lo: usize, hi: usize, n: usize) -> Option<u32> {
+        debug_assert!(n >= 2);
+        if hi.saturating_sub(lo) < n {
+            return None;
+        }
+        let start_word = lo >> 6;
+        let start_bit = lo & 63;
+
+        if n <= 64 {
+            if start_bit + n <= 64 {
+                let mask = (u64::MAX >> (64 - n)) << start_bit;
+                if self.bits[start_word] & mask == 0 {
+                    return Some(lo as u32);
+                }
+            } else {
+                let overflow = start_bit + n - 64;
+                if (self.bits[start_word] >> start_bit) == 0
+                    && (self.bits[start_word + 1] & ((1u64 << overflow) - 1)) == 0
+                {
+                    return Some(lo as u32);
+                }
+            }
+        }
+
+        let end_word = (hi - 1) >> 6;
+        let end_bit = ((hi - 1) & 63) + 1;
+        let low_taken = (1u64 << start_bit) - 1;
+        let high_taken = if end_bit == 64 { 0 } else { u64::MAX << end_bit };
+
+        let mut w = if self.bits[start_word] != u64::MAX {
+            start_word
+        } else {
+            self.next_non_full(start_word + 1, end_word)?
+        };
+        let mut run = 0usize;
+
+        loop {
+            if ((w << 6) - run).saturating_add(n) > hi {
+                return None;
+            }
+            let mut word = self.bits[w];
+            if w == start_word {
+                word |= low_taken;
+            }
+            if w == end_word {
+                word |= high_taken;
+            }
+
+            if word == 0 {
+                run += 64;
+                if run >= n {
+                    return Some(((w << 6) + 64 - run) as u32);
+                }
+                if w == end_word {
+                    return None;
+                }
+                w += 1;
+                continue;
+            }
+
+            if word != u64::MAX {
+                let low_zeros = word.trailing_zeros() as usize;
+                if run + low_zeros >= n {
+                    return Some(((w << 6) - run) as u32);
+                }
+                if n < 64
+                    && word.count_zeros() as usize >= n
+                    && let Some(bit) = find_zero_run_in_word(word, n as u32)
+                {
+                    return Some(((w << 6) + bit as usize) as u32);
+                }
+                run = word.leading_zeros() as usize;
+            } else {
+                run = 0;
+            }
+
+            if w == end_word {
+                return None;
+            }
+            if run == 0 {
+                w = self.next_non_full(w + 1, end_word)?;
+            } else {
+                w += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn set_full(&mut self, w: usize) {
+        self.full[w >> 6] |= 1u64 << (w & 63);
+    }
+
+    #[inline]
+    fn clear_full(&mut self, w: usize) {
+        self.full[w >> 6] &= !(1u64 << (w & 63));
+    }
+
+    #[inline]
+    fn set_one(&mut self, index: usize) {
+        let w = index >> 6;
+        self.bits[w] |= 1u64 << (index & 63);
+        if self.bits[w] == u64::MAX {
+            self.set_full(w);
+        }
+    }
+
+    fn set_range(&mut self, first: usize, n: usize) {
+        debug_assert!(n > 0 && first + n <= self.len as usize);
+        let end = first + n;
+        let mut w = first >> 6;
+        let start_bit = first & 63;
+        let end_word = (end - 1) >> 6;
+        let end_bit = ((end - 1) & 63) + 1;
+
+        if w == end_word {
+            let mask = (u64::MAX << start_bit) & (u64::MAX >> (64 - end_bit));
+            self.bits[w] |= mask;
+            if self.bits[w] == u64::MAX {
+                self.set_full(w);
+            }
+            return;
+        }
+
+        let first_mask = u64::MAX << start_bit;
+        self.bits[w] |= first_mask;
+        if self.bits[w] == u64::MAX {
+            self.set_full(w);
+        }
+        w += 1;
+
+        while w < end_word {
+            self.bits[w] = u64::MAX;
+            self.set_full(w);
+            w += 1;
+        }
+
+        let last_mask = u64::MAX >> (64 - end_bit);
+        self.bits[end_word] |= last_mask;
+        if self.bits[end_word] == u64::MAX {
+            self.set_full(end_word);
+        }
+    }
+
+    fn clear_bits(&mut self, start: usize, end: usize) -> u32 {
+        debug_assert!(start < end && end <= self.len as usize);
+        let mut w = start >> 6;
+        let start_bit = start & 63;
+        let end_word = (end - 1) >> 6;
+        let end_bit = ((end - 1) & 63) + 1;
+
+        if w == end_word {
+            let mask = (u64::MAX << start_bit) & (u64::MAX >> (64 - end_bit));
+            let old = self.bits[w];
+            let hit = old & mask;
+            if hit != 0 {
+                self.bits[w] = old & !mask;
+                if old == u64::MAX {
+                    self.clear_full(w);
+                }
+                return hit.count_ones();
+            }
+            return 0;
+        }
+
+        let mut given = 0u32;
+
+        {
+            let mask = u64::MAX << start_bit;
+            let old = self.bits[w];
+            let hit = old & mask;
+            if hit != 0 {
+                self.bits[w] = old & !mask;
+                if old == u64::MAX {
+                    self.clear_full(w);
+                }
+                given += hit.count_ones();
+            }
+            w += 1;
+        }
+
+        while w < end_word {
+            let old = self.bits[w];
+            if old != 0 {
+                self.bits[w] = 0;
+                if old == u64::MAX {
+                    self.clear_full(w);
+                }
+                given += old.count_ones();
+            }
+            w += 1;
+        }
+
+        {
+            let mask = u64::MAX >> (64 - end_bit);
+            let old = self.bits[end_word];
+            let hit = old & mask;
+            if hit != 0 {
+                self.bits[end_word] = old & !mask;
+                if old == u64::MAX {
+                    self.clear_full(end_word);
+                }
+                given += hit.count_ones();
+            }
+        }
+
+        given
+    }
+}
+
+#[inline]
+fn find_zero_run_in_word(word: u64, n: u32) -> Option<u32> {
+    debug_assert!((2..64).contains(&n));
+    let mut rem = n;
+    let mut span = word;
+    let mut step = 1u32;
+    let mut acc = 0u64;
+    let mut acc_len = 0u32;
+    loop {
+        if rem & 1 != 0 {
+            if acc_len == 0 {
+                acc = span;
+            } else {
+                acc |= (span >> acc_len) | (u64::MAX << (64 - acc_len));
+            }
+            acc_len += step;
+        }
+        rem >>= 1;
+        if rem == 0 {
+            break;
+        }
+        span |= (span >> step) | (u64::MAX << (64 - step));
+        step <<= 1;
+    }
+    (acc != u64::MAX).then(|| (!acc).trailing_zeros())
 }
 
 impl HostHeap {
-    fn alloc_slots(&self, slots: &mut (u32, Vec<bool>), n: u32) -> Option<u32> {
-        let (next, taken) = slots;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n_usize = n as usize;
-        let end = self.dynamic as usize;
-        // From `next` to the end, then back to `n - 1` slots past `next`: a
-        // free run that lies across `next` is found too, and a run never wraps
-        // past the end.
-        let found = if enough { free_run(taken, *next as usize, n_usize) } else { None };
-        let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
-            }
-            return None;
-        };
-        taken[first..first + n_usize].fill(true);
-        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n_usize) % end) as u32;
-        Some(first as u32)
+    fn alloc_slots(&self, slots: &mut DynamicSlots, n: u32) -> Option<u32> {
+        let first = slots.alloc(n)?;
+        self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
+        Some(first)
     }
 
-    fn release_unused_slots(&self, slots: &mut (u32, Vec<bool>), at: u32, n: u32) {
-        let end = at.saturating_add(n).min(self.dynamic) as usize;
-        if let Some(slice) = slots.1.get_mut(at as usize..end) {
-            let given = slice.iter().filter(|taken| **taken).count() as u32;
-            if given > 0 {
-                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-                slice.fill(false);
-            }
+    fn release_unused_slots(&self, slots: &mut DynamicSlots, at: u32, n: u32) {
+        if slots.release(at, n) > 0 {
+            self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1229,7 +1651,7 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let chunk = dynamic_chunk().min(self.dynamic);
         let found = if chunk > 0 && n < chunk {
-            let mut own = self.chunks[chunk_index()].lock().unwrap_or_else(|e| e.into_inner());
+            let mut own = self.chunks[chunk_index()].0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(first) = bump_chunk(&mut own, n) {
                 Some(first)
             } else {
@@ -1694,8 +2116,9 @@ impl HostHeap {
             return;
         };
         let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            if given > 0 {
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            }
         });
         for old in old {
             crate::host::retire(old);
@@ -4040,11 +4463,12 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            crate::sampler::apply_anisotropy_override(&mut desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -4651,7 +5075,7 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
 fn give_back<T>(
-    next: &Mutex<(u32, Vec<bool>)>,
+    next: &Mutex<DynamicSlots>,
     kept: &[Mutex<Option<T>>],
     base: u32,
     dynamic: u32,
@@ -4661,22 +5085,16 @@ fn give_back<T>(
 ) -> Vec<T> {
     let mut old = Vec::new();
     let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
-    let end = at.saturating_add(n).min(dynamic) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
-        let mut count = 0;
-        for (i, taken) in slots.iter_mut().enumerate() {
-            if !*taken {
-                continue;
-            }
-            count += 1;
-            let index = (base as usize).saturating_add(at as usize + i);
+    if at < dynamic {
+        let clamped_n = n.min(dynamic - at);
+        let count = guard.release_each(at, clamped_n, |slot_at| {
+            let index = (base as usize).saturating_add(slot_at as usize);
             if let Some(slot) = kept.get(index)
                 && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
                 old.push(resource);
             }
-            *taken = false;
-        }
+        });
         given(count);
     }
     drop(guard);
@@ -5623,7 +6041,11 @@ mod tests {
     fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
         use std::sync::{Arc, Barrier};
         const ROUNDS: usize = 20_000;
-        let next = Arc::new(Mutex::new((0u32, vec![true])));
+        let next = Arc::new(Mutex::new({
+            let mut slots = DynamicSlots::new(1);
+            slots.reserve_front(1);
+            slots
+        }));
         let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
         let barrier = Arc::new(Barrier::new(2));
         let releaser = {
@@ -5633,7 +6055,7 @@ mod tests {
                 for round in 0..ROUNDS {
                     // The slot is taken and keeps this round's old resource.
                     *kept[0].lock().unwrap() = Some(2 * round);
-                    next.lock().unwrap().1[0] = true;
+                    next.lock().unwrap().mark_taken_for_test(0);
                     barrier.wait();
                     let mut count = 0;
                     retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
@@ -5651,8 +6073,7 @@ mod tests {
             // Take the slot as soon as it reads free, and keep a new resource.
             loop {
                 let mut guard = next.lock().unwrap();
-                if !guard.1[0] {
-                    guard.1[0] = true;
+                if guard.alloc(1) == Some(0) {
                     break;
                 }
                 drop(guard);
@@ -5678,13 +6099,22 @@ mod tests {
     /// the dynamic slots or one that overflows is cut where they end.
     #[test]
     fn give_back_counts_and_empties_only_taken_slots() {
-        let next = Mutex::new((0u32, vec![true, false, true, true]));
+        let mut slots = DynamicSlots::new(4);
+        assert_eq!(slots.alloc(4), Some(0));
+        assert_eq!(slots.release(1, 1), 1); // taken = [true, false, true, true]
+        let next = Mutex::new(slots);
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
         let mut count = 0;
         let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
         assert_eq!((count, old), (2, vec![2, 4]));
         assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
-        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
+        {
+            let g = next.lock().unwrap();
+            assert_eq!(
+                (g.is_taken(0), g.is_taken(1), g.is_taken(2), g.is_taken(3)),
+                (Some(false), Some(false), Some(false), Some(true))
+            );
+        }
         let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
@@ -5707,6 +6137,12 @@ mod chunk_tests {
         assert_eq!(bump_chunk(&mut run, 2), Some(108));
         assert_eq!(bump_chunk(&mut run, 0), None);
         assert_eq!(bump_chunk(&mut (0, 0), 1), None);
+    }
+
+    #[test]
+    fn host_heap_chunks_are_cache_line_padded() {
+        assert_eq!(std::mem::align_of::<super::CacheAlignedChunk>(), 64);
+        assert_eq!(std::mem::size_of::<super::CacheAlignedChunk>() % 64, 0);
     }
 }
 
@@ -5894,10 +6330,32 @@ mod stride_tests {
 /// The free-run search of [`super::HostHeap::dynamic`], on its own.
 #[cfg(test)]
 mod free_run_tests {
-    use super::{free_run, search_order};
+    use super::DynamicSlots;
+
+    fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
+        let next = next.min(len);
+        let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+        (next..len).chain(0..back)
+    }
 
     fn ring(taken: &str) -> Vec<bool> {
         taken.bytes().map(|b| b == b'x').collect()
+    }
+
+    fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+        let len = taken.len();
+        if n == 0 || n > len {
+            return None;
+        }
+        let mut slots = DynamicSlots::new(len as u32);
+        for (i, &t) in taken.iter().enumerate() {
+            if t {
+                slots.set_one(i);
+                slots.free -= 1;
+            }
+        }
+        slots.cursor = next.min(len) as u32;
+        slots.alloc(n as u32).map(|x| x as usize)
     }
 
     /// A run that begins before `next` and runs past it is found: the first
@@ -5934,5 +6392,136 @@ mod free_run_tests {
         assert_eq!(free_run(&ring("...."), 0, 5), None);
         assert_eq!(free_run(&ring("...."), 0, 0), None);
         assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
+    }
+
+    struct RefSlots {
+        cursor: u32,
+        taken: Vec<bool>,
+        free: u32,
+        too_long: u32,
+    }
+
+    impl RefSlots {
+        fn new(len: u32) -> Self {
+            Self {
+                cursor: 0,
+                taken: vec![false; len as usize],
+                free: len,
+                too_long: u32::MAX,
+            }
+        }
+
+        fn alloc(&mut self, n: u32) -> Option<u32> {
+            let len = self.taken.len() as u32;
+            if n == 0 || n > len || self.free < n || n >= self.too_long {
+                return None;
+            }
+            let n_usize = n as usize;
+            let cursor = self.cursor as usize;
+            let end = self.taken.len();
+            let back = if cursor == 0 { 0 } else { (cursor + n_usize - 1).min(end) };
+            let (mut run, mut last, mut found) = (0, usize::MAX, None);
+            for at in (cursor..end).chain(0..back) {
+                if at != last.wrapping_add(1) {
+                    run = 0;
+                }
+                last = at;
+                run = if self.taken[at] { 0 } else { run + 1 };
+                if run == n_usize {
+                    found = Some(at + 1 - n_usize);
+                    break;
+                }
+            }
+            let Some(first) = found else {
+                self.too_long = self.too_long.min(n);
+                return None;
+            };
+            self.taken[first..first + n_usize].fill(true);
+            self.free -= n;
+            let next = first + n_usize;
+            self.cursor = if next == end { 0 } else { next as u32 };
+            Some(first as u32)
+        }
+
+        fn release(&mut self, at: u32, n: u32) -> u32 {
+            if at >= self.taken.len() as u32 || n == 0 {
+                return 0;
+            }
+            let end = at.saturating_add(n).min(self.taken.len() as u32) as usize;
+            let slice = &mut self.taken[at as usize..end];
+            let given = slice.iter().filter(|&&t| t).count() as u32;
+            slice.fill(false);
+            if given > 0 {
+                self.free += given;
+                self.too_long = u32::MAX;
+            }
+            given
+        }
+    }
+
+    #[test]
+    fn dynamic_slots_matches_reference_across_word_and_summary_boundaries() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Cover 0, sub-word, exact word, multi-word, and >4096 (multi-summary-word) sizes.
+        for len in [0u32, 1, 63, 64, 65, 130, 4095, 4096, 4097, 5000] {
+            let mut bm = DynamicSlots::new(len);
+            let mut rf = RefSlots::new(len);
+            bm.reserve_front(2.min(len));
+            if len > 0 {
+                let r = 2.min(len) as usize;
+                rf.taken[..r].fill(true);
+                rf.free -= r as u32;
+            }
+            let mut live: Vec<(u32, u32)> = Vec::new();
+            for _ in 0..800 {
+                if (next_u64() % 10) < 6 || live.is_empty() {
+                    let n = match (next_u64() % 10) as u32 {
+                        0..=4 => 1,
+                        5..=7 => ((next_u64() % 63) + 2) as u32,
+                        _ => ((next_u64() % 150) + 64) as u32,
+                    };
+                    let got_bm = bm.alloc(n);
+                    let got_rf = rf.alloc(n);
+                    assert_eq!(got_bm, got_rf, "len={len} alloc({n})");
+                    assert_eq!(bm.free(), rf.free);
+                    if let Some(at) = got_bm {
+                        live.push((at, n));
+                    }
+                } else {
+                    let idx = (next_u64() as usize) % live.len();
+                    let (at, n) = live.swap_remove(idx);
+                    assert_eq!(bm.release(at, n), rf.release(at, n), "len={len} release({at},{n})");
+                    assert_eq!(bm.free(), rf.free);
+                }
+            }
+            for i in 0..len {
+                assert_eq!(bm.is_taken(i), Some(rf.taken[i as usize]), "len={len} slot {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn release_each_invokes_callback_only_on_taken_before_clearing() {
+        let mut slots = DynamicSlots::new(130);
+        slots.reserve_front(3);
+        assert_eq!(slots.alloc(70), Some(3));
+        assert_eq!(slots.release(62, 5), 5); // punch a hole across word 0/1 boundary
+        let mut seen = Vec::new();
+        let given = slots.release_each(60, 12, |idx| {
+            seen.push(idx);
+        });
+        assert_eq!(given, 7); // {60, 61, 67, 68, 69, 70, 71}
+        assert_eq!(seen, vec![60, 61, 67, 68, 69, 70, 71]);
+        for idx in 60..72 {
+            assert_eq!(slots.is_taken(idx), Some(false));
+        }
+        assert_eq!(slots.is_taken(59), Some(true));
+        assert_eq!(slots.is_taken(72), Some(true));
     }
 }

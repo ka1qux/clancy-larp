@@ -7,7 +7,7 @@
 //! third-party DLL is ever bundled or tracked in this repository.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
@@ -75,8 +75,16 @@ const CAP_UNCHECKED: u8 = 0;
 const CAP_READY: u8 = 1;
 const CAP_UNAVAILABLE: u8 = 2;
 
+/// Sentinel for `PRESET` indicating fallback to `CLANCY_DLSS_RR_PRESET` / [`DEFAULT_PRESET`].
+const PRESET_UNSET: u32 = u32::MAX;
+
 /// User preference (`WANT_UNSET` falls back to `CLANCY_DLSS_RR` env var).
 static WANTED: AtomicU8 = AtomicU8::new(WANT_UNSET);
+/// Live preset override (`PRESET_UNSET` falls back to `CLANCY_DLSS_RR_PRESET` / [`DEFAULT_PRESET`]).
+static PRESET: AtomicU32 = AtomicU32::new(PRESET_UNSET);
+/// Monotonic counter bumped on live RR toggle, preset switch, or frame reset so
+/// `dlss.rs` always pulses `Reset = 1` and clears any stale refusal cache.
+static STATE_GEN: AtomicU64 = AtomicU64::new(0);
 /// Cached NGX Ray Reconstruction probe status.
 static CAPABLE: AtomicU8 = AtomicU8::new(CAP_UNCHECKED);
 static UNAVAILABLE_REASON: Mutex<Option<String>> = Mutex::new(None);
@@ -90,12 +98,18 @@ static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static LAST_FALLBACK: Mutex<Option<String>> = Mutex::new(None);
 /// True while the most recent dispatch ran on DLSS-RR rather than falling back to SR.
 static LAST_EVAL_OK: AtomicBool = AtomicBool::new(false);
+/// True when the most recent successful RR evaluation had a valid `SpecularHitDistance`.
+static LAST_HAS_HIT_DISTANCE: AtomicBool = AtomicBool::new(false);
+/// True when the most recent successful RR evaluation had valid RH camera matrices.
+static LAST_HAS_CAMERA: AtomicBool = AtomicBool::new(false);
 
 /// Records a successful DLSS Ray Reconstruction frame evaluation.
 #[inline]
 pub(crate) fn note_evaluated(has_camera: bool, has_hit_distance: bool, reactive_source: &'static str) {
     let prev = EVALUATED.fetch_add(1, Ordering::Relaxed);
     LAST_EVAL_OK.store(true, Ordering::Relaxed);
+    let prev_hit = LAST_HAS_HIT_DISTANCE.swap(has_hit_distance, Ordering::Relaxed);
+    let prev_cam = LAST_HAS_CAMERA.swap(has_camera, Ordering::Relaxed);
     if prev == 0 {
         tracing::info!(
             preset = preset_name(preset()),
@@ -103,6 +117,22 @@ pub(crate) fn note_evaluated(has_camera: bool, has_hit_distance: bool, reactive_
             hit_distance = has_hit_distance,
             reactive = reactive_source,
             "DLSS Ray Reconstruction: first frame evaluated via direct NGX"
+        );
+    } else if prev_hit != has_hit_distance {
+        tracing::info!(
+            preset = preset_name(preset()),
+            hit_distance = has_hit_distance,
+            prev_hit_distance = prev_hit,
+            camera = has_camera,
+            "DLSS Ray Reconstruction: SpecularHitDistance state changed"
+        );
+    } else if prev_cam != has_camera {
+        tracing::info!(
+            preset = preset_name(preset()),
+            camera = has_camera,
+            prev_camera = prev_cam,
+            hit_distance = has_hit_distance,
+            "DLSS Ray Reconstruction: camera matrix state changed"
         );
     }
 }
@@ -161,15 +191,83 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
+/// True once NGX Ray Reconstruction has been probed ready (`CAP_READY`).
+///
+/// Used by `crate::gbuffer::should_track` to keep lightweight hit-distance and
+/// specular normal/roughness capture warm across live RR OFF <-> ON toggles,
+/// while remaining a single relaxed atomic `false` (zero overhead) when RR has
+/// never been enabled.
+#[inline]
+pub fn capable() -> bool {
+    CAPABLE.load(Ordering::Acquire) == CAP_READY
+}
+
+/// Monotonic generation bumped on live RR toggle, preset switch, or frame reset.
+#[inline]
+pub(crate) fn state_generation() -> u64 {
+    STATE_GEN.load(Ordering::Acquire)
+}
+
+/// Notifies DLSS-RR runtime state of a title frame reset (F10 upscaler/scale/resolution
+/// reset) so temporal history pulses `Reset = 1` and diagnostics re-log cleanly.
+pub(crate) fn note_frame_reset() {
+    STATE_GEN.fetch_add(1, Ordering::AcqRel);
+    LAST_HAS_HIT_DISTANCE.store(false, Ordering::Relaxed);
+    LAST_HAS_CAMERA.store(false, Ordering::Relaxed);
+}
+
+/// Whether the opt-in synthetic HDR-luma reactive mask is enabled
+/// (`CLANCY_DLSS_RR_REACTIVE=hdr`). Off by default because GTA VI's un-exposed
+/// physical HDR radiance exceeds fixed luma thresholds across ~70% of the frame,
+/// which would otherwise force `Bias.Current.Color.Mask` to discard temporal history.
+#[inline]
+pub fn synthetic_reactive_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_reactive_env(std::env::var("CLANCY_DLSS_RR_REACTIVE").ok().as_deref())
+    })
+}
+
+fn parse_reactive_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "hdr" | "hdr-luma" | "luma" | "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Whether `DLSSD.SpecularHitDistance` capture/binding is enabled
+/// (`CLANCY_DLSS_RR_HIT_DIST`, on by default; set to `0`/`off`/`false`/`no` for A/B testing).
+#[inline]
+pub fn hit_distance_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_hit_dist_env(std::env::var("CLANCY_DLSS_RR_HIT_DIST").ok().as_deref())
+    })
+}
+
+fn parse_hit_dist_env(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 /// Live toggle for DLSS Ray Reconstruction (settings menu or programmatic).
 /// Probes NGX lazily on the first live enable if NGX is already initialized.
 pub fn set(on: bool) {
-    WANTED.store(if on { WANT_ON } else { WANT_OFF }, Ordering::Release);
+    let next = if on { WANT_ON } else { WANT_OFF };
+    let prev = WANTED.swap(next, Ordering::AcqRel);
+    if prev != next {
+        STATE_GEN.fetch_add(1, Ordering::AcqRel);
+    }
     if !on {
         ACTIVE.store(false, Ordering::Release);
         EVALUATED.store(0, Ordering::Relaxed);
         FALLBACKS.store(0, Ordering::Relaxed);
         LAST_EVAL_OK.store(false, Ordering::Relaxed);
+        LAST_HAS_HIT_DISTANCE.store(false, Ordering::Relaxed);
+        LAST_HAS_CAMERA.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = LAST_FALLBACK.lock() {
             *guard = None;
         }
@@ -194,7 +292,14 @@ pub fn status() -> String {
     match CAPABLE.load(Ordering::Acquire) {
         CAP_READY => {
             if LAST_EVAL_OK.load(Ordering::Relaxed) {
-                format!("on (direct NGX, preset {})", preset_name(preset()))
+                let hit = if !hit_distance_enabled() {
+                    ", hit-dist off"
+                } else if LAST_HAS_HIT_DISTANCE.load(Ordering::Relaxed) {
+                    ", hit-dist"
+                } else {
+                    ", no hit-dist"
+                };
+                format!("on (direct NGX, preset {}{hit})", preset_name(preset()))
             } else if FALLBACKS.load(Ordering::Relaxed) > 0 {
                 let why = LAST_FALLBACK
                     .lock()
@@ -218,11 +323,11 @@ pub fn status() -> String {
     }
 }
 
-/// The Ray Reconstruction preset requested (`CLANCY_DLSS_RR_PRESET`: a letter
-/// `A`..`O` or a number `0`..`15`), else [`DEFAULT_PRESET`].
-pub fn preset() -> u32 {
-    static PRESET: OnceLock<u32> = OnceLock::new();
-    *PRESET.get_or_init(|| {
+/// Environment-configured Ray Reconstruction preset (`CLANCY_DLSS_RR_PRESET`),
+/// parsed once; defaults to [`DEFAULT_PRESET`] (`PRESET_F`).
+fn env_preset() -> u32 {
+    static ENV_PRESET: OnceLock<u32> = OnceLock::new();
+    *ENV_PRESET.get_or_init(|| {
         let value = std::env::var("CLANCY_DLSS_RR_PRESET").ok();
         parse_preset(value.as_deref()).unwrap_or_else(|v| {
             tracing::warn!(
@@ -234,12 +339,48 @@ pub fn preset() -> u32 {
     })
 }
 
-/// Parses `CLANCY_DLSS_RR_PRESET`: `A`..`O` map to 1..=15, numeric `0`..=`15`
-/// are taken as-is (`0` = NGX default), empty/unset yields [`DEFAULT_PRESET`].
+/// The active Ray Reconstruction preset (`0` = NGX default, `4` = D, `5` = E, `6` = F).
+/// Uses any live F10/programmatic override set via [`set_preset`], falling back to
+/// `CLANCY_DLSS_RR_PRESET` or [`DEFAULT_PRESET`] (`PRESET_F`).
+#[inline]
+pub fn preset() -> u32 {
+    match PRESET.load(Ordering::Acquire) {
+        PRESET_UNSET => env_preset(),
+        p => p,
+    }
+}
+
+/// Live setter for the Ray Reconstruction preset (`None` restores default /
+/// `CLANCY_DLSS_RR_PRESET`; `Some(n)` clamps to `0..=15` and recreates the
+/// NGX RR feature + pulses `Reset = 1` on the next dispatch when changed).
+pub fn set_preset(value: Option<u32>) {
+    let before = preset();
+    let stored = match value {
+        Some(n) if n <= 15 => n,
+        Some(_) => DEFAULT_PRESET,
+        None => PRESET_UNSET,
+    };
+    PRESET.store(stored, Ordering::Release);
+    let after = preset();
+    if before != after {
+        STATE_GEN.fetch_add(1, Ordering::AcqRel);
+        tracing::info!(
+            from = preset_name(before),
+            to = preset_name(after),
+            "DLSS Ray Reconstruction: preset changed (feature will recreate cleanly)"
+        );
+    }
+}
+
+/// Parses `CLANCY_DLSS_RR_PRESET`: `A`..`O` map to 1..=15, `auto`/`default` map
+/// to `0`, numeric `0`..=`15` are taken as-is, empty/unset yields [`DEFAULT_PRESET`].
 fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
         return Ok(DEFAULT_PRESET);
+    }
+    if v.eq_ignore_ascii_case("auto") {
+        return Ok(PRESET_DEFAULT);
     }
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(n),
@@ -248,6 +389,68 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
             [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
             _ => Err(v),
         },
+    }
+}
+
+/// Validates a row-major, row-vector right-handed `WorldToViewMatrix`
+/// (`v_view = v_world * M`):
+/// - All 16 elements finite
+/// - Affine right column `[0, 0, 0, 1]` (tolerance `1e-4`)
+/// - Orthonormal 3x3 rotation submatrix (tolerance `0.02`, matching `dlssfg::View`)
+/// - Positive determinant `det(R) > 0.9` (proper right-handed rotation matching
+///   RAGE's Z-up world-space normals without chirality flip)
+pub fn validate_w2v_rh(m: &[[f32; 4]; 4]) -> bool {
+    if !m.iter().flatten().all(|v| v.is_finite()) {
+        return false;
+    }
+    if m[0][3].abs() > 1e-4
+        || m[1][3].abs() > 1e-4
+        || m[2][3].abs() > 1e-4
+        || (m[3][3] - 1.0).abs() > 1e-4
+    {
+        return false;
+    }
+    let col = |j: usize| [f64::from(m[0][j]), f64::from(m[1][j]), f64::from(m[2][j])];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (c0, c1, c2) = (col(0), col(1), col(2));
+    for c in [c0, c1, c2] {
+        if (dot(c, c) - 1.0).abs() > 0.02 {
+            return false;
+        }
+    }
+    if dot(c0, c1).abs() > 0.02 || dot(c1, c2).abs() > 0.02 || dot(c2, c0).abs() > 0.02 {
+        return false;
+    }
+    let cross = [
+        c0[1] * c1[2] - c0[2] * c1[1],
+        c0[2] * c1[0] - c0[0] * c1[2],
+        c0[0] * c1[1] - c0[1] * c1[0],
+    ];
+    let det = dot(cross, c2);
+    det > 0.9
+}
+
+/// Validates a row-major, row-vector right-handed `ViewToClipMatrix`
+/// (`v_clip = v_view * M`):
+/// - All 16 elements finite
+/// - Positive focal scales (`m[0][0] > 0`, `m[1][1] > 0`)
+/// - Right-handed perspective divide `w_clip = -z_view` (`m[2][3] ≈ -1.0`, `m[3][3] ≈ 0.0`)
+/// - Reversed-Z (`depth_inverted`): `m[2][2] >= 0.0` and `m[3][2] > 0.0`
+/// - Standard-Z (`!depth_inverted`): `m[2][2] <= -1.0` and `m[3][2] < 0.0`
+pub fn validate_v2c_rh(m: &[[f32; 4]; 4], depth_inverted: bool) -> bool {
+    if !m.iter().flatten().all(|v| v.is_finite()) {
+        return false;
+    }
+    if m[0][0] <= 0.0 || m[1][1] <= 0.0 {
+        return false;
+    }
+    if (m[2][3] + 1.0).abs() > 1e-4 || m[3][3].abs() > 1e-4 {
+        return false;
+    }
+    if depth_inverted {
+        m[2][2] >= 0.0 && m[3][2] > 0.0
+    } else {
+        m[2][2] <= -1.0 && m[3][2] < 0.0
     }
 }
 
@@ -397,6 +600,12 @@ impl CreateDesc {
     /// Builds a standard Ray Reconstruction descriptor (`DLUnified`, roughness
     /// packed in `GBuffer.Normals.w`, hardware depth, and the configured preset).
     pub fn new(render: [u32; 2], output: [u32; 2], flags: i32) -> Self {
+        Self::with_preset(render, output, flags, preset())
+    }
+
+    /// Builds a standard Ray Reconstruction descriptor with an explicit preset
+    /// snapshot so callers sampling [`preset`] once per frame avoid mid-frame races.
+    pub fn with_preset(render: [u32; 2], output: [u32; 2], flags: i32, preset: u32) -> Self {
         Self {
             render,
             output,
@@ -404,7 +613,7 @@ impl CreateDesc {
             denoise_mode: DenoiseMode::DlUnified,
             roughness_mode: RoughnessMode::PackedInNormalsW,
             depth_type: DepthType::Hardware,
-            preset: preset(),
+            preset,
             perf_quality: None,
         }
     }
@@ -667,19 +876,21 @@ impl Feature {
     }
 
     /// Whether this feature can evaluate a frame of `render` -> `output` with
-    /// the given exposure and roughness mode without recreating the feature.
+    /// the given exposure, roughness mode, and preset without recreating the feature.
     pub fn fits(
         &self,
         render: [u32; 2],
         output: [u32; 2],
         auto_exposure: bool,
         roughness_mode: RoughnessMode,
+        preset: u32,
     ) -> bool {
         self.output == output
             && render[0] <= self.render[0]
             && render[1] <= self.render[1]
             && (self.auto_exposure() || !auto_exposure)
             && self.roughness_mode == roughness_mode
+            && self.preset == preset
     }
 
     /// Maximum render resolution `[width, height]` this feature was created for.
@@ -800,6 +1011,8 @@ mod tests {
             assert_eq!(parse_preset(empty), Ok(PRESET_F), "{empty:?}");
         }
         assert_eq!(parse_preset(Some("0")), Ok(PRESET_DEFAULT));
+        assert_eq!(parse_preset(Some("auto")), Ok(PRESET_DEFAULT));
+        assert_eq!(parse_preset(Some(" AUTO ")), Ok(PRESET_DEFAULT));
         assert_eq!(parse_preset(Some("D")), Ok(PRESET_D));
         assert_eq!(parse_preset(Some(" e ")), Ok(PRESET_E));
         assert_eq!(parse_preset(Some("F")), Ok(PRESET_F));
@@ -829,10 +1042,11 @@ mod tests {
     #[test]
     fn create_desc_and_feature_fits_logic() {
         let flags = DLSS_IS_HDR | DLSS_MV_LOW_RES | DLSS_DEPTH_INVERTED | DLSS_AUTO_EXPOSURE;
-        let desc = CreateDesc::new([1280, 720], [1920, 1080], flags);
+        let desc = CreateDesc::with_preset([1280, 720], [1920, 1080], flags, PRESET_F);
         assert_eq!(desc.denoise_mode, DenoiseMode::DlUnified);
         assert_eq!(desc.roughness_mode, RoughnessMode::PackedInNormalsW);
         assert_eq!(desc.depth_type, DepthType::Hardware);
+        assert_eq!(desc.preset, PRESET_F);
         assert_eq!(desc.resolved_perf_quality(), 2); // 1280/1920 = 0.667 -> Quality
 
         let dummy = Feature {
@@ -844,18 +1058,155 @@ mod tests {
             roughness_mode: desc.roughness_mode,
             preset: desc.preset,
         };
-        assert!(dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::PackedInNormalsW));
-        assert!(dummy.fits([960, 540], [1920, 1080], false, RoughnessMode::PackedInNormalsW));
-        assert!(!dummy.fits([1440, 810], [1920, 1080], true, RoughnessMode::PackedInNormalsW));
-        assert!(!dummy.fits([1280, 720], [2560, 1440], true, RoughnessMode::PackedInNormalsW));
-        assert!(!dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::Unpacked));
+        assert!(dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::PackedInNormalsW, desc.preset));
+        assert!(dummy.fits([960, 540], [1920, 1080], false, RoughnessMode::PackedInNormalsW, desc.preset));
+        assert!(!dummy.fits([1440, 810], [1920, 1080], true, RoughnessMode::PackedInNormalsW, desc.preset));
+        assert!(!dummy.fits([1280, 720], [2560, 1440], true, RoughnessMode::PackedInNormalsW, desc.preset));
+        assert!(!dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::Unpacked, desc.preset));
+        assert!(!dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::PackedInNormalsW, PRESET_E));
+        assert!(!dummy.fits([1280, 720], [1920, 1080], true, RoughnessMode::PackedInNormalsW, PRESET_D));
+    }
+
+    #[test]
+    fn reactive_and_hit_dist_env_defaults_and_overrides() {
+        // Synthetic HDR-luma reactive mask must be OFF by default.
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("none")] {
+            assert!(!parse_reactive_env(off), "{off:?}");
+        }
+        for on in [Some("hdr"), Some(" HDR "), Some("hdr-luma"), Some("luma"), Some("1"), Some("on"), Some("true")] {
+            assert!(parse_reactive_env(on), "{on:?}");
+        }
+        // SpecularHitDistance must be ON by default.
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert!(parse_hit_dist_env(on), "{on:?}");
+        }
+        for off in [Some("0"), Some("off"), Some(" OFF "), Some("false"), Some("no")] {
+            assert!(!parse_hit_dist_env(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rh_camera_matrices_and_z_up_normal_mapping() {
+        // Z-up RH camera at (10, 20, 5) looking along +Y:
+        // right = +X (1,0,0), up = +Z (0,0,1), back = -Y (0,-1,0).
+        let w2v_rh: [[f32; 4]; 4] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-10.0, -5.0, 20.0, 1.0],
+        ];
+        assert!(validate_w2v_rh(&w2v_rh));
+
+        // Z-up world normal (0, 0, 1) must transform to view +Y (0, 1, 0).
+        let n_world = [0.0f32, 0.0, 1.0, 0.0];
+        let mut n_view = [0.0f32; 4];
+        for j in 0..4 {
+            n_view[j] = (0..4).map(|k| n_world[k] * w2v_rh[k][j]).sum();
+        }
+        assert!((n_view[0]).abs() < 1e-6 && (n_view[1] - 1.0).abs() < 1e-6 && n_view[2].abs() < 1e-6);
+
+        // Left-handed matrix (negated 3rd column -> det = -1) must be rejected.
+        let mut w2v_lh = w2v_rh;
+        for row in &mut w2v_lh[..3] {
+            row[2] = -row[2];
+        }
+        assert!(!validate_w2v_rh(&w2v_lh));
+
+        // Non-finite or non-affine matrix must be rejected.
+        let mut bad = w2v_rh;
+        bad[0][0] = f32::NAN;
+        assert!(!validate_w2v_rh(&bad));
+        let mut bad_col3 = w2v_rh;
+        bad_col3[0][3] = 1.0;
+        assert!(!validate_w2v_rh(&bad_col3));
+
+        // Reversed-Z RH projection (near=0.15, far=10000).
+        let (near, far) = (0.15_f32, 10000.0_f32);
+        let v2c_rev = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.732, 0.0, 0.0],
+            [0.0, 0.0, near / (far - near), -1.0],
+            [0.0, 0.0, near * far / (far - near), 0.0],
+        ];
+        assert!(validate_v2c_rh(&v2c_rev, true));
+        assert!(!validate_v2c_rh(&v2c_rev, false));
+
+        // Standard-Z RH projection.
+        let v2c_std = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.732, 0.0, 0.0],
+            [0.0, 0.0, far / (near - far), -1.0],
+            [0.0, 0.0, near * far / (near - far), 0.0],
+        ];
+        assert!(validate_v2c_rh(&v2c_std, false));
+        assert!(!validate_v2c_rh(&v2c_std, true));
+
+        // LH projection (m[2][3] == +1.0) must be rejected.
+        let mut v2c_lh = v2c_rev;
+        v2c_lh[2][3] = 1.0;
+        assert!(!validate_v2c_rh(&v2c_lh, true));
+    }
+
+    static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn live_preset_toggle_and_frame_reset_bump_state_generation() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gen0 = state_generation();
+        let orig_preset = PRESET.load(Ordering::Acquire);
+        let orig_wanted = WANTED.load(Ordering::Acquire);
+
+        set_preset(Some(PRESET_E));
+        assert_eq!(preset(), PRESET_E);
+        let gen1 = state_generation();
+        assert!(gen1 > gen0, "switching to Preset E must bump state_generation");
+
+        // Setting the same preset is a no-op (no spurious reset pulse).
+        set_preset(Some(PRESET_E));
+        assert_eq!(state_generation(), gen1);
+
+        set_preset(Some(PRESET_D));
+        assert_eq!(preset(), PRESET_D);
+        let gen2 = state_generation();
+        assert!(gen2 > gen1);
+
+        // Restoring default (`None`) reverts to DEFAULT_PRESET (F) unless env overrides it.
+        set_preset(None);
+        let gen3 = state_generation();
+        if std::env::var_os("CLANCY_DLSS_RR_PRESET").is_none() {
+            assert_eq!(preset(), DEFAULT_PRESET);
+            assert!(gen3 > gen2);
+        }
+
+        // Live toggle OFF -> ON -> OFF updates state generation and resets eval flags.
+        set(true);
+        let gen4 = state_generation();
+        assert!(gen4 > gen3);
+        LAST_HAS_HIT_DISTANCE.store(true, Ordering::Relaxed);
+        LAST_HAS_CAMERA.store(true, Ordering::Relaxed);
+        set(false);
+        let gen5 = state_generation();
+        assert!(gen5 > gen4);
+        assert!(!active());
+        assert!(!LAST_HAS_HIT_DISTANCE.load(Ordering::Relaxed));
+        assert!(!LAST_HAS_CAMERA.load(Ordering::Relaxed));
+        assert_eq!(evaluated_count(), 0);
+
+        note_frame_reset();
+        assert!(state_generation() > gen5);
+
+        // Restore original raw atomics so sibling tests see clean default state.
+        PRESET.store(orig_preset, Ordering::Release);
+        WANTED.store(orig_wanted, Ordering::Release);
     }
 
     #[test]
     fn disabled_fast_path_is_off_by_default() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var_os("CLANCY_DLSS_RR").is_none() {
             assert!(!requested());
             assert!(!active());
+            assert!(!capable());
             assert_eq!(prepare(), None);
             assert!(status().is_empty());
         }

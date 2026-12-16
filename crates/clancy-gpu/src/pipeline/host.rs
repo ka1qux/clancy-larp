@@ -609,6 +609,10 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed draw/mesh->OMM alpha-source metadata when `Shader` kills or blends.
     pub(crate) omm_hook: Option<OmmHookBinding>,
+    /// Per-pipeline OMM capture attempt / registration counters and give-up frame stamp.
+    pub(crate) omm_tries: std::sync::atomic::AtomicU32,
+    pub(crate) omm_regs: std::sync::atomic::AtomicU32,
+    pub(crate) omm_giveup_frame: std::sync::atomic::AtomicU32,
 }
 
 /// Vertex input element mapping for IA alpha-tested UV streams.
@@ -638,6 +642,10 @@ pub(crate) struct OmmHookBinding {
     pub(crate) geom_tables: Vec<OmmTableSlot>,
     pub(crate) geom_root_srvs: Vec<u8>,
     pub(crate) geom_bindless: bool,
+    /// IR-derived stream-header & skinned-position metadata for the VS/MS stage.
+    pub(crate) geom_meta: Option<super::omm_meta::OmmGeomMeta>,
+    /// IR-derived alpha texture source hints for the PS stage.
+    pub(crate) ps_meta: Option<super::omm_meta::OmmPsMeta>,
 }
 
 /// Maps DXGI UV element formats (both 2-component and 4-component packed) to
@@ -692,8 +700,11 @@ fn collect_omm_stage_tables(t: &Translated) -> (Vec<OmmTableSlot>, bool) {
     }
     let unknown_table = t.host.slot_views.iter().any(|&(_, entry)| entry == EVERY_ENTRY);
     let bindless = unknown_table
+        || t.resource_heap
+        || t.omm_meta.get().is_some_and(|m| m.resource_heap)
         || t.used.iter().any(|u| u.root == RootType::ResourceHeap)
-        || !t.host.root_indexed_views.is_empty();
+        || !t.host.root_indexed_views.is_empty()
+        || t.host.root_srvs.contains(&clancy_shader::emit::SLOT_STRIDES);
     (slots, bindless)
 }
 
@@ -778,11 +789,44 @@ fn compute_omm_hook_from_translated(
     } else {
         (Vec::new(), Vec::new(), false)
     };
-    let has_ps_source = !ps_tables.is_empty() || ps_bindless;
+    let geom_meta = geom.and_then(|gt| gt.omm_meta.get().and_then(|m| m.geom.clone()));
+    let ps_meta = ps_t.omm_meta.get().and_then(|m| m.ps.clone());
+    let is_ps_ours = |slot: u8| slot == emit::SLOT_STRIDES || slot == emit::SLOT_MEMORY;
+    let mut ps_root_srvs: Vec<u8> = ps_t
+        .host
+        .root_srvs
+        .iter()
+        .copied()
+        .filter(|&slot| !is_ps_ours(slot))
+        .collect();
+    for u in &ps_t.used {
+        if u.kind == ResourceType::Srv
+            && u.root == RootType::Descriptor
+            && !is_ps_ours(u.slot)
+            && !ps_root_srvs.contains(&u.slot)
+        {
+            ps_root_srvs.push(u.slot);
+        }
+    }
+    let has_ps_source = !ps_tables.is_empty()
+        || ps_bindless
+        || !ps_root_srvs.is_empty()
+        || !ps_t.host.root_indexed_views.is_empty()
+        || ps_meta.as_ref().is_some_and(|m| {
+            !m.kill_table_textures.is_empty()
+                || !m.heap_slot_sources.is_empty()
+                || !m.kill_srv_tables.is_empty()
+        })
+        || ps_t.kills
+        || alpha_to_coverage;
     let has_geom_source = ia_uv.is_some()
         || !geom_tables.is_empty()
         || !geom_root_srvs.is_empty()
-        || geom_bindless;
+        || geom_bindless
+        || geom_meta.as_ref().is_some_and(|m| {
+            !m.stream_headers.is_empty() || !m.skinned_positions.is_empty()
+        })
+        || !inputs.is_empty();
     if !has_ps_source || !has_geom_source {
         return None;
     }
@@ -794,6 +838,8 @@ fn compute_omm_hook_from_translated(
         geom_tables,
         geom_root_srvs,
         geom_bindless,
+        geom_meta,
+        ps_meta,
     })
 }
 
@@ -804,6 +850,15 @@ fn compute_omm_hook(stages: &[Stage], inputs: &[Input], alpha_to_coverage: bool)
             .is_some_and(|v| v == "1")
     });
     let translated: Vec<&Translated> = stages.iter().map(Stage::translated).collect();
+    let ps_active = translated
+        .iter()
+        .find(|t| t.host.stage == clancy_shader::HwStage::Ps)
+        .is_some_and(|ps| ps.kills || alpha_to_coverage || allow_all);
+    if ps_active {
+        for s in stages {
+            let _ = s.shader.omm_meta();
+        }
+    }
     compute_omm_hook_from_translated(&translated, inputs, alpha_to_coverage, allow_all)
 }
 
@@ -1191,6 +1246,9 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 omm_hook: None,
+                omm_tries: std::sync::atomic::AtomicU32::new(0),
+                omm_regs: std::sync::atomic::AtomicU32::new(0),
+                omm_giveup_frame: std::sync::atomic::AtomicU32::new(0),
             });
         }
         let Some(g) = g else {
@@ -1215,13 +1273,151 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let wants_omm_gfx = crate::rt_hw::omm_pipelines()
+            && bound.iter().any(|s| s.plan.structures || s.heap_structures);
+        let omm_flag = D3D12_PIPELINE_STATE_FLAGS(
+            clancy_shader::emit::omm::d3d12::PIPELINE_FLAG_RAYQUERY_ALLOW_OMM_PRE_SM69,
+        );
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
-            // Before the host compiles it: a crash in the driver's compiler
-            // leaves this line without the "made" line after it.
-            tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let mesh_state = |omm: bool| {
+                if !omm {
+                    state.clone()
+                } else if state.is_empty() {
+                    "omm".to_owned()
+                } else {
+                    format!("{state} omm")
+                }
+            };
+            let (linked_ms, linked_ps): (Option<clancy_shader::emit::HostShader>, Option<clancy_shader::emit::HostShader>) =
+                (|| {
+                    if !clancy_shader::emit::mesh_link_enabled()
+                        || quad_stage.is_some()
+                        || bound.iter().any(|s| s.translated().replaced)
+                    {
+                        return (None, None);
+                    }
+                    let ms_dxil = dxil(0);
+                    let ps_opt = (!dxil(1).is_empty()).then_some(dxil(1));
+                    let over_limit = clancy_shader::emit::mesh_requires_link(ms_dxil).unwrap_or(false);
+                    let prunable = if clancy_shader::emit::mesh_link_limit_only() {
+                        false
+                    } else {
+                        clancy_shader::emit::mesh_prunable(ms_dxil, ps_opt).unwrap_or(false)
+                    };
+                    if !over_limit && !prunable {
+                        return (None, None);
+                    }
+                    let linked_ps = if let Some(&(ps, _, quad_ps)) = stages.get(1) {
+                        match crate::shader_cache::linked_shader(
+                            ps.container(),
+                            crate::shader_cache::MeshLink::Pixel { masked: quad_ps },
+                        ) {
+                            Ok(host) => Some(host),
+                            Err(e) => {
+                                tracing::warn!(
+                                    hash = %ps.hash,
+                                    error = %e,
+                                    "mesh link: pixel stage linking failed, falling back to unlinked pipeline"
+                                );
+                                return (None, None);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let ps_sig = match linked_ps.as_ref() {
+                        Some(p) => match clancy_shader::emit::pixel_signature_key(&p.dxil) {
+                            Ok(sig) => Some(sig),
+                            Err(e) => {
+                                tracing::warn!(
+                                    hash = %stages[0].0.hash,
+                                    error = %e,
+                                    "mesh link: pixel ISG1 parse failed, falling back to unlinked pipeline"
+                                );
+                                return (None, None);
+                            }
+                        },
+                        None => None,
+                    };
+                    match crate::shader_cache::linked_shader(
+                        stages[0].0.container(),
+                        crate::shader_cache::MeshLink::Mesh(ps_sig.as_deref()),
+                    ) {
+                        Ok(ms_host) => (Some(ms_host), linked_ps),
+                        Err(e) => {
+                            tracing::warn!(
+                                hash = %stages[0].0.hash,
+                                error = %e,
+                                "mesh link: mesh stage linking failed, falling back to unlinked pipeline"
+                            );
+                            (None, None)
+                        }
+                    }
+                })();
+            let (ms_dxil, ps_dxil) = match (&linked_ms, &linked_ps) {
+                (Some(ms), _) => (
+                    ms.dxil.as_slice(),
+                    linked_ps.as_ref().map_or(&[][..], |p| p.dxil.as_slice()),
+                ),
+                _ => (dxil(0), dxil(1)),
+            };
+            let to_bytecode = |bytes: &[u8]| {
+                if bytes.is_empty() {
+                    D3D12_SHADER_BYTECODE::default()
+                } else {
+                    D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    }
+                }
+            };
+            let try_mesh_pso = |ms_bytes: &[u8], ps_bytes: &[u8]| {
+                let omm_name = super::blobs::name("mesh triangles", &root_blob, &[ms_bytes, ps_bytes], &mesh_state(wants_omm_gfx));
+                // Before the host compiles it: a crash in the driver's compiler
+                // leaves this line without the "made" line after it.
+                tracing::trace!(?shaders, "host pipeline: creating");
+                let initial_flags = if wants_omm_gfx { omm_flag } else { D3D12_PIPELINE_STATE_FLAG_NONE };
+                let mut made = mesh_pipeline(
+                    &host.device,
+                    &root,
+                    to_bytecode(ms_bytes),
+                    to_bytecode(ps_bytes),
+                    g,
+                    sample_mask,
+                    depth_bounds,
+                    initial_flags,
+                    &omm_name,
+                );
+                if wants_omm_gfx
+                    && let Err(ref e) = made
+                    && e.code() == windows::Win32::Foundation::E_INVALIDARG
+                {
+                    warn_omm_flag_unsupported(e);
+                    let plain_name = super::blobs::name("mesh triangles", &root_blob, &[ms_bytes, ps_bytes], &state);
+                    made = mesh_pipeline(
+                        &host.device,
+                        &root,
+                        to_bytecode(ms_bytes),
+                        to_bytecode(ps_bytes),
+                        g,
+                        sample_mask,
+                        depth_bounds,
+                        D3D12_PIPELINE_STATE_FLAG_NONE,
+                        &plain_name,
+                    );
+                }
+                made
+            };
+            let linked_pair = linked_ms.as_ref().map(|_| (ms_dxil, ps_dxil));
+            let made = make_mesh_pso_with_fallback(
+                linked_pair,
+                (dxil(0), dxil(1)),
+                &stages[0].0.hash,
+                super::blobs::passed_over,
+                try_mesh_pso,
+            );
+            let pso = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -1251,6 +1447,9 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 omm_hook,
+                omm_tries: std::sync::atomic::AtomicU32::new(0),
+                omm_regs: std::sync::atomic::AtomicU32::new(0),
+                omm_giveup_frame: std::sync::atomic::AtomicU32::new(0),
             });
         }
 
@@ -1301,24 +1500,49 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
-        };
-        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
-            if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+        let gfx_state = |omm: bool| {
+            if !omm {
+                state.clone()
+            } else if state.is_empty() {
+                "omm".to_owned()
+            } else {
+                format!("{state} omm")
             }
-            super::blobs::pipeline(
-                &host.device,
-                name,
-                "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
-                },
-            )
+        };
+        let name = |gs: Option<&Vec<u8>>, omm: bool| {
+            let s = gfx_state(omm);
+            match gs {
+                Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &s),
+                None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &s),
+            }
+        };
+        let make = |desc: &mut D3D12_GRAPHICS_PIPELINE_STATE_DESC, gs_slice: Option<&Vec<u8>>| {
+            let make_with_flags = |desc: &mut D3D12_GRAPHICS_PIPELINE_STATE_DESC, flags: D3D12_PIPELINE_STATE_FLAGS, n: &str| {
+                desc.Flags = flags;
+                if depth_bounds {
+                    return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), n);
+                }
+                super::blobs::pipeline(
+                    &host.device,
+                    n,
+                    "graphics",
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    |cached| unsafe {
+                        host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                )
+            };
+            let initial_flags = if wants_omm_gfx { omm_flag } else { D3D12_PIPELINE_STATE_FLAG_NONE };
+            let res = make_with_flags(desc, initial_flags, &name(gs_slice, wants_omm_gfx));
+            if wants_omm_gfx
+                && let Err(ref e) = res
+                && e.code() == windows::Win32::Foundation::E_INVALIDARG
+            {
+                warn_omm_flag_unsupported(e);
+                return make_with_flags(desc, D3D12_PIPELINE_STATE_FLAG_NONE, &name(gs_slice, false));
+            }
+            res
         };
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
@@ -1329,7 +1553,7 @@ impl HostPipeline {
                 if !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                make(&mut desc, rect_gs.as_ref().filter(|_| with_gs))
             },
             super::blobs::passed_over,
             || {
@@ -1382,6 +1606,9 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             omm_hook,
+            omm_tries: std::sync::atomic::AtomicU32::new(0),
+            omm_regs: std::sync::atomic::AtomicU32::new(0),
+            omm_giveup_frame: std::sync::atomic::AtomicU32::new(0),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1435,6 +1662,40 @@ fn with_cached<D>(
     let mut copy = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(desc) });
     set(&mut copy, cached_pso(cached));
     copy
+}
+
+fn warn_omm_flag_unsupported(e: &windows::core::Error) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            error = %e,
+            "D3D12 refused RAYQUERY_ALLOW_OMM_PRE_SM69 (0x80) — Agility SDK 1.620 D3D12Core.dll missing or older; retrying graphics/mesh pipelines without OMM flag"
+        );
+    }
+}
+
+/// Appends a `FLAGS` subobject to a pipeline-state stream when non-empty.
+fn stream_pipeline_flagged<S>(
+    device: &ID3D12Device,
+    stream: &mut S,
+    flags: D3D12_PIPELINE_STATE_FLAGS,
+    name: &str,
+    kind: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if flags == D3D12_PIPELINE_STATE_FLAG_NONE {
+        return stream_pipeline(device, stream, name, kind);
+    }
+    #[repr(C)]
+    struct WithFlags<S> {
+        base: std::mem::ManuallyDrop<S>,
+        flags: Sub<D3D12_PIPELINE_STATE_FLAGS>,
+    }
+    let mut with = WithFlags {
+        // SAFETY: `stream` holds plain subobjects with borrowed pointers, copied once for the call.
+        base: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(stream) }),
+        flags: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, flags),
+    };
+    stream_pipeline(device, &mut with, name, kind)
 }
 
 /// A stream subobject: its type, then its description, pointer-aligned.
@@ -1563,13 +1824,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline_flagged(device, &mut stream, d.Flags, name, "graphics")
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline_flagged(device, &mut stream, d.Flags, name, "graphics")
     }
 }
 
@@ -1580,6 +1841,38 @@ fn graphics_depth_bounds_pipeline(
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
 /// refuses others).
+/// Attempts linked mesh PSO creation and retries once with unlinked bytecode
+/// only when a real creation error occurred (`!passed_over()`), never when
+/// warming skipped an already-cached PSO via `blobs::unless_on_disk` (`E_ABORT`).
+fn make_mesh_pso_with_fallback<T, E>(
+    linked: Option<(&[u8], &[u8])>,
+    unlinked: (&[u8], &[u8]),
+    hash: &str,
+    passed_over: impl Fn() -> bool,
+    mut try_pso: impl FnMut(&[u8], &[u8]) -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: std::fmt::Display,
+{
+    match linked {
+        Some((ms, ps)) => {
+            let made = try_pso(ms, ps);
+            if !passed_over()
+                && let Err(ref e) = made
+            {
+                tracing::warn!(
+                    hash = %hash,
+                    error = %e,
+                    "mesh link: linked PSO failed, retrying unlinked pipeline"
+                );
+                return try_pso(unlinked.0, unlinked.1);
+            }
+            made
+        }
+        None => try_pso(unlinked.0, unlinked.1),
+    }
+}
+
 // The graphics pipeline's inputs as the caller holds them.
 #[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
@@ -1590,6 +1883,7 @@ fn mesh_pipeline(
     g: &GraphicsState,
     sample_mask: u32,
     depth_bounds: bool,
+    flags: D3D12_PIPELINE_STATE_FLAGS,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
@@ -1624,7 +1918,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline_flagged(device, &mut stream, flags, name, "mesh")
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1643,7 +1937,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline_flagged(device, &mut stream, flags, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
@@ -1915,6 +2209,571 @@ mod quad_mask_tests {
 }
 
 #[cfg(test)]
+mod omm_hook_tests {
+    use super::*;
+
+    fn fake_translated(stage: clancy_shader::HwStage, kills: bool) -> Translated {
+        Translated {
+            host: clancy_shader::emit::HostShader {
+                stage,
+                dxil: Vec::new(),
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0, 0],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            },
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            kills,
+            resource_heap: false,
+            omm_meta: Default::default(),
+        }
+    }
+
+    #[test]
+    fn omm_hook_detects_resource_heap_and_keeps_stage_meta() {
+        use crate::pipeline::omm_meta::{
+            OmmGeomMeta, OmmHeaderUvSpec, OmmPsMeta, OmmPsSlotSource, OmmPsSrvTableHint,
+            OmmStageMeta, OmmStreamHeaderSpec,
+        };
+        use clancy_shader::HwStage;
+        use clancy_shader::emit::omm_bake::UvFormat;
+
+        let ms = fake_translated(HwStage::Ms, false);
+        let _ = ms.omm_meta.set(OmmStageMeta {
+            resource_heap: false,
+            geom: Some(OmmGeomMeta {
+                stream_headers: vec![OmmStreamHeaderSpec {
+                    root_srv_slot: 3,
+                    pos_hdr_byte: Some(0),
+                    pos_elem_offset: 0,
+                    uv_streams: vec![OmmHeaderUvSpec {
+                        hdr_byte: 12,
+                        uv_offset: 0,
+                        fmt_4b: Some(UvFormat::I16Snorm2),
+                        fmt_8b: Some(UvFormat::F32x2),
+                        feeds_texcoord: true,
+                        min_texcoord: 0,
+                    }],
+                }],
+                skinned_positions: Vec::new(),
+            }),
+            ps: None,
+        });
+
+        let mut ps_rh = fake_translated(HwStage::Ps, true);
+        ps_rh.resource_heap = true;
+        let _ = ps_rh.omm_meta.set(OmmStageMeta {
+            resource_heap: true,
+            geom: None,
+            ps: Some(OmmPsMeta {
+                kill_table_textures: Vec::new(),
+                heap_slot_sources: vec![OmmPsSlotSource::FixedHeapSlot(77)],
+                kill_srv_tables: vec![OmmPsSrvTableHint {
+                    root_param: 2,
+                    table_offset: 0,
+                    stride: 288,
+                    feeds_kill: true,
+                    field_byte_offsets: vec![16],
+                }],
+            }),
+        });
+
+        let hook = compute_omm_hook_from_translated(&[&ms, &ps_rh], &[], false, false)
+            .expect("mesh + ResourceHeap PS should be captured from omm_meta even with empty `used`");
+        assert!(hook.is_mesh);
+        assert!(hook.ps_bindless);
+        assert!(hook.geom_meta.as_ref().is_some_and(|g| g.stream_headers.len() == 1));
+        assert!(
+            hook.ps_meta
+                .as_ref()
+                .is_some_and(|p| p.heap_slot_sources == vec![OmmPsSlotSource::FixedHeapSlot(77)])
+        );
+    }
+}
+
+#[cfg(test)]
+mod mesh_link_pso_tests {
+    use super::*;
+
+    type SigRow = (&'static str, u32, u32, u32, u8, u8);
+
+    const MS_CLIP_CNTL: usize = 0x194;
+    const MS_INFO: usize = 0x448;
+    const MS_OUTPUTS: usize = 0xc8;
+    const MS_OUTPUT_COUNT: usize = 0x188;
+    const PS_INPUTS: usize = 0x24;
+    const PS_INPUT_COUNT: usize = 0x124;
+    const PS_INPUT_ADDR: usize = 0x134;
+    const KIND_NATIVE: u32 = 0x0d;
+    const XBCH_VERSION: u32 = 3;
+    const FSSM_VERSION: u32 = 0x101;
+    const XDAT_OFFSET: usize = 0x18;
+
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        if data.is_empty() {
+            out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+        } else {
+            let chunks: Vec<&[u8]> = data.chunks(0xFFFF).collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let last = u8::from(i + 1 == chunks.len());
+                let len = chunk.len() as u16;
+                out.push(last);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(!len).to_le_bytes());
+                out.extend_from_slice(chunk);
+            }
+        }
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in data {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        out.extend_from_slice(&adler.to_be_bytes());
+        out
+    }
+
+    fn dxbc_build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let table = 0x20 + 4 * parts.len();
+        let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        let mut off = table as u32;
+        for (_, d) in parts {
+            out.extend_from_slice(&off.to_le_bytes());
+            off += 8 + d.len() as u32;
+        }
+        for (fourcc, d) in parts {
+            out.extend_from_slice(*fourcc);
+            out.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            out.extend_from_slice(d);
+        }
+        out
+    }
+
+    fn fssm(stages: &[(u8, &[u8])]) -> Vec<u8> {
+        // 0 = PS (slot 0x30), 1 = MS (slot 0x48)
+        let mut payload = vec![0u8; 0x68];
+        payload[0..8].copy_from_slice(&6u64.to_le_bytes());
+        for off in [0x08usize, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            payload[off..off + 8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+        }
+        for &(stage, code) in stages {
+            let rec_at = payload.len();
+            let slot_off = if stage == 0 { 0x30 } else { 0x48 };
+            payload[slot_off..slot_off + 8].copy_from_slice(&(rec_at as u64).to_le_bytes());
+            let stage_size = if stage == 0 { 0x1000 } else { 0x460 };
+            let code_at = rec_at + 0x54 + stage_size;
+            payload.resize(code_at, 0);
+            payload[rec_at..rec_at + 8].copy_from_slice(&(code_at as u64).to_le_bytes());
+            payload[rec_at + 8..rec_at + 16].copy_from_slice(&(code.len() as u64).to_le_bytes());
+            payload[rec_at + 0x50..rec_at + 0x54].copy_from_slice(&16u32.to_le_bytes());
+            payload.extend_from_slice(code);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"FSSM");
+        out.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn stage_data_at(blob: &[u8], slot_off: usize) -> usize {
+        let rec = u64::from_le_bytes(blob[0x10 + slot_off..][..8].try_into().unwrap()) as usize;
+        0x10 + rec + 0x54
+    }
+
+    fn xbch(unpacked: &[u8]) -> Vec<u8> {
+        let stream = zlib_stored(unpacked);
+        let mut out = b"XBCH".to_vec();
+        out.extend_from_slice(&XBCH_VERSION.to_le_bytes());
+        out.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(unpacked.len() as u64).to_le_bytes());
+        out.extend_from_slice(&stream);
+        out
+    }
+
+    fn xdat_part(blobs: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut out = vec![0u8; XDAT_OFFSET];
+        out.extend_from_slice(b"XDAT");
+        out.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x24u32.to_le_bytes());
+        let mut offset = out.len() + 12 * blobs.len();
+        for (kind, blob) in blobs {
+            for v in [*kind, offset as u32, blob.len() as u32] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            offset += blob.len();
+        }
+        for (_, blob) in blobs {
+            out.extend_from_slice(blob);
+        }
+        out
+    }
+
+    fn signature_part(rows: &[SigRow]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in [rows.len() as u32, 8] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut names = Vec::new();
+        for &(name, index, system, register, mask, rw) in rows {
+            let name_at = (8 + 32 * rows.len() + names.len()) as u32;
+            for v in [0, name_at, index, system, 3, register] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&[mask, rw, 0, 0]);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+        }
+        out.extend_from_slice(&names);
+        out
+    }
+
+    fn ms_container(osg: &[SigRow], param_rows: &[SigRow], with_clip_dist: bool) -> Vec<u8> {
+        let mut words = vec![0x7E00_02F2u32]; // v_mov_b32 v0, 1.0
+        let total = 1 + usize::from(with_clip_dist) + param_rows.len();
+        // pos0 (target 12)
+        words.push(0xF800_00CF | (u32::from(total == 1) << 11));
+        words.push(0x0000_0000);
+        if with_clip_dist {
+            // pos1 (target 13, en=0x1)
+            let last = param_rows.is_empty();
+            words.push(0xF800_00D1 | (u32::from(last) << 11));
+            words.push(0x0000_0000);
+        }
+        for i in 0..param_rows.len() {
+            let target = 32 + i as u32;
+            let last = i + 1 == param_rows.len();
+            words.push(0xF800_000F | (target << 4) | (u32::from(last) << 11));
+            words.push(0x0000_0000);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut blob = fssm(&[(1, &code)]);
+        let e = stage_data_at(&blob, 0x48);
+        if with_clip_dist {
+            blob[e + MS_CLIP_CNTL..][..4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        for (i, r) in param_rows.iter().enumerate() {
+            let at = e + MS_OUTPUTS + i * 6;
+            blob[at..at + 6].copy_from_slice(&[r.4, r.3 as u8, i as u8, r.3 as u8, i as u8, 0]);
+        }
+        blob[e + MS_OUTPUT_COUNT..][..4].copy_from_slice(&(param_rows.len() as u32).to_le_bytes());
+        blob[e + MS_INFO..][..8].copy_from_slice(&[0x40, 0, 0x40, 0, 0x40, 0, 0, 2]);
+        let native = xdat_part(&[(KIND_NATIVE, &xbch(&blob))]);
+        dxbc_build(&[(b"DXIL", &native), (b"OSG1", &signature_part(osg))])
+    }
+
+    fn ps_container(
+        isg: &[SigRow],
+        interp: Option<(usize, u8, u8)>, // (isg_idx, attr_slot, chan)
+        front_face: bool,
+    ) -> Vec<u8> {
+        // v0, v1 = barycentrics; if front_face, v2 = FrontFace
+        let mut words = vec![0x7E06_02F2u32]; // v_mov_b32 v3, 1.0
+        if let Some((_, attr, chan)) = interp {
+            // v_interp_p1_f32 v3, v0, attr<attr>.<chan>
+            words.push(0xC800_0000 | (3 << 18) | (u32::from(attr) << 10) | (u32::from(chan) << 8));
+            // v_interp_p2_f32 v3, v1, attr<attr>.<chan>
+            words.push(0xC801_0001 | (3 << 18) | (u32::from(attr) << 10) | (u32::from(chan) << 8));
+        }
+        // exp mrt0, v3, v2, v3, v3 done vm (reads v2 when front_face is on)
+        let srcs = if front_face { 0x0303_0203u32 } else { 0x0303_0303u32 };
+        words.extend_from_slice(&[0xF800_180F, srcs, 0xBF81_0000]);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut blob = fssm(&[(0, &code)]);
+        let stage = stage_data_at(&blob, 0x30);
+        let input_addr = (1u32 << 1) | if front_face { 1u32 << 12 } else { 0 };
+        blob[stage + PS_INPUT_ADDR..][..4].copy_from_slice(&input_addr.to_le_bytes());
+        blob[stage + PS_INPUT_COUNT..][..4].copy_from_slice(&(isg.len() as u32).to_le_bytes());
+        let mut attr_idx = 0u8;
+        for (i, r) in isg.iter().enumerate() {
+            let usage = if r.2 != 0 {
+                // system values: SV_IsFrontFace uses usage 0 or generic; skip parameter attr
+                0
+            } else {
+                r.5
+            };
+            let at = stage + PS_INPUTS + 8 * i;
+            blob[at..at + 8].copy_from_slice(&[usage, r.3 as u8, r.4, attr_idx, 0, r.3 as u8, attr_idx, 2]);
+            if r.2 == 0 {
+                attr_idx += 1;
+            }
+        }
+        let native = xdat_part(&[(KIND_NATIVE, &xbch(&blob))]);
+        let target: [SigRow; 1] = [("SV_Target", 0, 64, 0, 0xF, 0)];
+        dxbc_build(&[
+            (b"DXIL", &native),
+            (b"ISG1", &signature_part(isg)),
+            (b"OSG1", &signature_part(&target)),
+        ])
+    }
+
+    fn mesh_device() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+        let try_dev = |adapter: Option<&windows::core::IUnknown>| -> Option<ID3D12Device> {
+            let mut dev: Option<ID3D12Device> = None;
+            unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut dev) }.ok()?;
+            let dev = dev?;
+            if crate::host::mesh_shaders_supported(&dev) == Some(true) {
+                Some(dev)
+            } else {
+                None
+            }
+        };
+        if let Some(hw) = try_dev(None) {
+            return Some(hw);
+        }
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }.ok()?;
+        let warp: IDXGIAdapter = unsafe { factory.EnumWarpAdapter() }.ok()?;
+        try_dev(Some(&warp.cast().ok()?))
+    }
+
+    fn empty_root_bytes() -> Vec<u8> {
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1::default(),
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        unsafe {
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).expect("serialize empty root");
+            let blob = blob.expect("blob");
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
+        }
+    }
+
+    fn color_gfx_state() -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.rasterizer.DepthClipEnable = true.into();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT(28); // DXGI_FORMAT_R8G8B8A8_UNORM
+        g.blend.RenderTarget[0].RenderTargetWriteMask = 0xF;
+        g.samples.Count = 1;
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g
+    }
+
+    #[test]
+    fn linked_mesh_pso_links_on_d3d12() {
+        let Some(device) = mesh_device() else {
+            eprintln!("no SM 6.6 mesh-shader D3D12 device/WARP available; PSO test skipped");
+            return;
+        };
+        let root = cached_root(&device, &empty_root_bytes()).expect("root sig");
+        let g = color_gfx_state();
+        let bc = |b: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: b.as_ptr().cast(),
+            BytecodeLength: b.len(),
+        };
+
+        // 1. Under-limit pair: MS writes SV_Position + TEXCOORD0..2; PS reads only TEXCOORD1.x.
+        {
+            let ms = ms_container(
+                &[
+                    ("SV_Position", 0, 1, 0, 0xF, 0),
+                    ("TEXCOORD", 0, 0, 1, 0xF, 0),
+                    ("TEXCOORD", 1, 0, 2, 0xF, 0),
+                    ("TEXCOORD", 2, 0, 3, 0xF, 0),
+                ],
+                &[
+                    ("TEXCOORD", 0, 0, 1, 0xF, 0),
+                    ("TEXCOORD", 1, 0, 2, 0xF, 0),
+                    ("TEXCOORD", 2, 0, 3, 0xF, 0),
+                ],
+                false,
+            );
+            let ps = ps_container(
+                &[
+                    ("TEXCOORD", 0, 0, 1, 0xF, 0),
+                    ("TEXCOORD", 1, 0, 2, 0xF, 0x1),
+                    ("TEXCOORD", 2, 0, 3, 0xF, 0),
+                ],
+                Some((1, 1, 0)),
+                false,
+            );
+            let linked_ps = clancy_shader::emit::link_pixel(&ps).expect("link_pixel under-limit");
+            let linked_ms = clancy_shader::emit::link_mesh(&ms, Some(&linked_ps.dxil))
+                .expect("link_mesh under-limit");
+            mesh_pipeline(
+                &device,
+                &root,
+                bc(&linked_ms.dxil),
+                bc(&linked_ps.dxil),
+                &g,
+                u32::MAX,
+                false,
+                D3D12_PIPELINE_STATE_FLAG_NONE,
+                "mesh_link_test_under_limit",
+            )
+            .expect("D3D12 CreatePipelineState failed for under-limit linked pair");
+        }
+
+        // 2. PS reads only .y (0x2): both MS and PS keep 2 columns (`xy` mask 0x3) with shift = 0.
+        {
+            let ms = ms_container(
+                &[
+                    ("SV_Position", 0, 1, 0, 0xF, 0),
+                    ("TEXCOORD", 0, 0, 1, 0xF, 0),
+                ],
+                &[("TEXCOORD", 0, 0, 1, 0xF, 0)],
+                false,
+            );
+            let ps = ps_container(&[("TEXCOORD", 0, 0, 1, 0xF, 0x2)], Some((0, 0, 1)), false);
+            let linked_ps = clancy_shader::emit::link_pixel(&ps).expect("link_pixel y-only");
+            let linked_ms = clancy_shader::emit::link_mesh(&ms, Some(&linked_ps.dxil))
+                .expect("link_mesh y-only");
+            assert_eq!(
+                clancy_shader::emit::pixel_signature_key(&linked_ps.dxil).unwrap(),
+                vec![("texcoord".into(), 0, 0x2)]
+            );
+            mesh_pipeline(
+                &device,
+                &root,
+                bc(&linked_ms.dxil),
+                bc(&linked_ps.dxil),
+                &g,
+                u32::MAX,
+                false,
+                D3D12_PIPELINE_STATE_FLAG_NONE,
+                "mesh_link_test_y_only",
+            )
+            .expect("D3D12 CreatePipelineState failed for .y-only linked pair");
+        }
+
+        // 3. PS has SV_IsFrontFace alongside MS having SV_ClipDistance, plus dropped row 2 & kept row 3.
+        {
+            let ms = ms_container(
+                &[
+                    ("SV_Position", 0, 1, 0, 0xF, 0),
+                    ("SV_ClipDistance", 0, 2, 1, 0x1, 0),
+                    ("TEXCOORD", 0, 0, 2, 0xF, 0),
+                    ("TEXCOORD", 1, 0, 3, 0xF, 0),
+                ],
+                &[
+                    ("TEXCOORD", 0, 0, 2, 0xF, 0),
+                    ("TEXCOORD", 1, 0, 3, 0xF, 0),
+                ],
+                true,
+            );
+            let ps = ps_container(
+                &[
+                    ("TEXCOORD", 0, 0, 2, 0xF, 0),
+                    ("TEXCOORD", 1, 0, 3, 0xF, 0x1),
+                    ("SV_IsFrontFace", 0, 9, 4, 0x1, 0),
+                ],
+                Some((1, 1, 0)),
+                true,
+            );
+            let linked_ps = clancy_shader::emit::link_pixel(&ps).expect("link_pixel frontface");
+            let linked_ms = clancy_shader::emit::link_mesh(&ms, Some(&linked_ps.dxil))
+                .expect("link_mesh clipdist");
+            mesh_pipeline(
+                &device,
+                &root,
+                bc(&linked_ms.dxil),
+                bc(&linked_ps.dxil),
+                &g,
+                u32::MAX,
+                false,
+                D3D12_PIPELINE_STATE_FLAG_NONE,
+                "mesh_link_test_frontface_clipdist",
+            )
+            .expect("D3D12 CreatePipelineState failed for SV_IsFrontFace + SV_ClipDistance linked pair");
+
+            // 4. Depth-only linked MS PSO (PS = null).
+            let depth_ms = clancy_shader::emit::link_mesh(&ms, None).expect("link_mesh depth-only");
+            let mut dg = GraphicsState::default();
+            dg.rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
+            dg.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+            dg.rasterizer.DepthClipEnable = true.into();
+            dg.depth_format = DXGI_FORMAT(40); // DXGI_FORMAT_D32_FLOAT
+            dg.samples.Count = 1;
+            dg.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            mesh_pipeline(
+                &device,
+                &root,
+                bc(&depth_ms.dxil),
+                D3D12_SHADER_BYTECODE::default(),
+                &dg,
+                u32::MAX,
+                false,
+                D3D12_PIPELINE_STATE_FLAG_NONE,
+                "mesh_link_test_depth_only",
+            )
+            .expect("D3D12 CreatePipelineState failed for depth-only linked mesh");
+        }
+    }
+
+    #[test]
+    fn passed_over_skips_unlinked_mesh_pso_retry() {
+        let mut attempts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let res: Result<(), &str> = make_mesh_pso_with_fallback(
+            Some((b"linked-ms", b"linked-ps")),
+            (b"unlinked-ms", b"unlinked-ps"),
+            "deadbeef",
+            || true,
+            |ms, ps| {
+                attempts.push((ms.to_vec(), ps.to_vec()));
+                Err("E_ABORT")
+            },
+        );
+        assert_eq!(res, Err("E_ABORT"));
+        assert_eq!(attempts, vec![(b"linked-ms".to_vec(), b"linked-ps".to_vec())]);
+
+        // Without passed_over, a real creation failure retries once with unlinked bytes.
+        let mut retry_attempts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let res2: Result<&'static str, &str> = make_mesh_pso_with_fallback(
+            Some((b"linked-ms", b"linked-ps")),
+            (b"unlinked-ms", b"unlinked-ps"),
+            "deadbeef",
+            || false,
+            |ms, ps| {
+                retry_attempts.push((ms.to_vec(), ps.to_vec()));
+                if ms == b"linked-ms" {
+                    Err("linkage error")
+                } else {
+                    Ok("unlinked ok")
+                }
+            },
+        );
+        assert_eq!(res2, Ok("unlinked ok"));
+        assert_eq!(
+            retry_attempts,
+            vec![
+                (b"linked-ms".to_vec(), b"linked-ps".to_vec()),
+                (b"unlinked-ms".to_vec(), b"unlinked-ps".to_vec()),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod unreplaced_tests {
     use super::{Shader, Stage, Translated, retry_unreplaced, stage_translation};
     use std::sync::{Arc, OnceLock};
@@ -1944,6 +2803,8 @@ mod unreplaced_tests {
             threads: None,
             replaced,
             kills: false,
+            resource_heap: false,
+            omm_meta: Default::default(),
         }
     }
 

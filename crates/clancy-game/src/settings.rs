@@ -42,6 +42,9 @@ pub enum Target {
     Upscaler,
     /// NVIDIA DLSS Ray Reconstruction (`clancy_gpu::dlssd`): 0 off, 1 on.
     DlssRr,
+    /// NVIDIA DLSS Ray Reconstruction model preset (`clancy_gpu::dlssd`):
+    /// 6 = F (DLSS 4.5 Transformer 2.0, default), 5 = E, 4 = D, 0 = auto.
+    DlssRrPreset,
     /// Title RT denoiser patch mode (`clancy_hle::settings::title_denoisers`):
     /// 0 on (default), 1 reflections (spatial filters off), 2 reflections raw
     /// (reflection filters + reflection temporal history off, GI preserved),
@@ -124,6 +127,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::DlssRr => Some("off"),
+            Target::DlssRrPreset => Some("F"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
@@ -162,6 +166,7 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::DlssRrPreset
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
@@ -459,6 +464,21 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("CLANCY_DLSS_RR"),
+    },
+    Setting {
+        key: "dlss_rr_preset",
+        page: Page::Picture,
+        label: "DLSS RR preset",
+        about: "Live NVIDIA DLSS Ray Reconstruction model preset: F (DLSS 4.5 Transformer 2.0, sharpest reflections, default), E (Transformer 1.x refined), D (Transformer 1.0 baseline), or auto (NGX driver default). Recreates the RR feature immediately.",
+        target: Target::DlssRrPreset,
+        choices: &[
+            c("F", 6.0),
+            c("E", 5.0),
+            c("D", 4.0),
+            c("auto", 0.0),
+        ],
+        when: When::Now,
+        env: Some("CLANCY_DLSS_RR_PRESET"),
     },
     Setting {
         key: "title_denoisers",

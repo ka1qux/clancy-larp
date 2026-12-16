@@ -24,6 +24,7 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub mod fold;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -86,20 +87,27 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/extra.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/key.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/bit_native.rs"),
+        include_str!("emit/lower/div_f32.rs"),
         include_str!("emit/lower/dot.rs"),
+        include_str!("emit/lower/f16_native.rs"),
+        include_str!("emit/lower/lds_batch.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/mesh_link.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/wave.rs"),
+        include_str!("fold.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),

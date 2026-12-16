@@ -528,7 +528,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -592,12 +592,13 @@ impl View {
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
+#[derive(Default)]
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: crate::host::FastMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: crate::host::FastMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// Table entries of views with no resource, oldest first
     /// ([`Views::entry`]). A placed view that no longer fits in a record
@@ -612,28 +613,24 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    ownerless: std::collections::VecDeque::new(),
-    asked_again: std::collections::BTreeSet::new(),
-    shapes: 0,
-});
+static VIEWS: std::sync::OnceLock<std::sync::RwLock<Views>> = std::sync::OnceLock::new();
+
+fn views_cell() -> &'static std::sync::RwLock<Views> {
+    VIEWS.get_or_init(|| std::sync::RwLock::new(Views::default()))
+}
+
+fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
+    views_cell().read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
+    views_cell().write().unwrap_or_else(|e| e.into_inner())
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 #[test]
 fn an_ownerless_view_asked_for_again_outlives_its_turn_once() {
-    let mut v = Views {
-        list: Vec::new(),
-        index: std::collections::BTreeMap::new(),
-        by_resource: std::collections::BTreeMap::new(),
-        free: Vec::new(),
-        ownerless: std::collections::VecDeque::new(),
-        asked_again: std::collections::BTreeSet::new(),
-        shapes: 0,
-    };
+    let mut v = Views::default();
     let view = |n: u64| View::Constant(n << 8, 256);
     let kept = |v: &Views, n: u64| v.index.contains_key(&view(n));
     v.entry_kept(view(1), 2);
@@ -776,7 +773,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            views_write().shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -1063,7 +1060,7 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    views_write().entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1077,7 +1074,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = views_read();
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1336,6 +1333,11 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
+const _: () = {
+    assert!(std::mem::align_of::<Stripe>() >= 64);
+    assert!(std::mem::align_of::<Stripe>() % 64 == 0);
+    assert!(std::mem::size_of::<Stripe>() % 64 == 0);
+};
 const STRIPES: usize = 64;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
@@ -1525,7 +1527,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1569,7 +1571,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -2080,5 +2082,25 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn stripe_elements_are_cache_line_aligned() {
+        assert!(std::mem::align_of::<super::Stripe>() >= 64);
+        assert_eq!(std::mem::align_of::<super::Stripe>() % 64, 0);
+        assert_eq!(std::mem::size_of::<super::Stripe>() % 64, 0);
+    }
+
+    #[test]
+    fn views_rwlock_allows_shared_reads_and_sees_writes() {
+        let view = super::View::Sampler([7; 13]);
+        let [idx, generation] = super::views_write().entry(view.clone());
+        let r1 = super::views_read();
+        let r2 = super::views_read();
+        assert_eq!(r1.list.get(idx as usize).map(|e| &e.0), Some(&view));
+        assert_eq!(r2.list.get(idx as usize).map(|e| e.1), Some(generation));
+        drop((r1, r2));
+        assert_eq!(super::view_at(idx, generation), Some(view));
+        assert_eq!(super::view_at(idx, generation.wrapping_add(1)), None);
     }
 }
