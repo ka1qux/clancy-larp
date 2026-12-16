@@ -325,6 +325,9 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
+    if clancy_gpu::reflex::handle_window_message(message) {
+        return 0;
+    }
     if clancy_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }

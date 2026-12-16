@@ -142,6 +142,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod pclstats;
 pub mod reflex;
 pub mod regions;
 mod residency;

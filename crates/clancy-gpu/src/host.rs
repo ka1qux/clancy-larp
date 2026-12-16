@@ -18903,6 +18903,9 @@ extern "system" fn window_proc(
     if message == WM_NCDESTROY {
         window_destroyed(hwnd.0);
     }
+    if crate::reflex::handle_window_message(message) {
+        return LRESULT(0);
+    }
     if handle_presenter_window_proc(hwnd.0, message, wparam.0, lparam.0) {
         // A handled WM_SETCURSOR must return TRUE to stop child-window fallback.
         return LRESULT(isize::from(message == WM_SETCURSOR));
