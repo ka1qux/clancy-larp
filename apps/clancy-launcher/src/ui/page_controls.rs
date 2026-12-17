@@ -138,7 +138,6 @@ impl App {
         ui.add_space(8.0);
 
         let cur = self.s.get("prompts").to_owned();
-        let game_dir = self.s.get("game_dir").to_owned();
         let cards: [(&str, Option<ControllerStyle>, &str); 8] = [
             ("auto", None, "v_prompts_auto_short"),
             ("xbox", Some(ControllerStyle::Xbox), "v_xbox_series"),
@@ -187,11 +186,9 @@ impl App {
 
                     let img_rect = Rect::from_min_size(pos2(rect.left() + 8.0, rect.top() + 8.0), vec2(card_w - 16.0, img_h));
                     if let Some(style) = style {
-                        if let Some(tex) = self.controller_art.texture(ui.ctx(), style, &game_dir) {
+                        if let Some(tex) = self.controller_art.texture(ui.ctx(), style) {
                             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                             ui.painter().image(tex.id(), img_rect, uv, Color32::WHITE);
-                        } else {
-                            paint_text(ui, img_rect.center(), Align2::CENTER_CENTER, self.t("prompts_xbox_missing"), small(), c::DIM);
                         }
                     } else {
                         paint_text(ui, pos2(img_rect.center().x, img_rect.center().y - 6.0), Align2::CENTER_CENTER, "\u{E895}", icon(20.0), if selected { c::ACCENT } else { c::SUB });

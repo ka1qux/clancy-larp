@@ -76,8 +76,17 @@ impl App {
         if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
             self.start_check();
         }
+        if let Some(prev) = update::previous_backup(&self.root) {
+            let mut rollback = false;
+            card(ui, self.t("upd_rollback"), &fmt(self.t("upd_rollback_note"), &[&prev.version]), self.task.is_none(), |ui| {
+                rollback = button(ui, &fmt(self.t("b_rollback"), &[&prev.version]), false, 0.0, 32.0).clicked();
+            });
+            if rollback {
+                self.ask(fmt(self.t("m_rollback"), &[&prev.version, &self.root.version]), Kind::Question, Then::Rollback(prev.version));
+            }
+        }
         if let Some(task) = &self.task
-            && let Work::Update(_) = task.work
+            && matches!(task.work, Work::Update(_) | Work::Rollback(_))
         {
             let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
             banner(ui, &format!("… {p}"), false);

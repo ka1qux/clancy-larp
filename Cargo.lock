@@ -370,7 +370,6 @@ dependencies = [
  "eframe",
  "sevenz-rust2",
  "windows-sys 0.61.2",
- "zlib-rs",
 ]
 
 [[package]]

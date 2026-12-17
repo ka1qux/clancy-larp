@@ -43,6 +43,7 @@ impl App {
                 if button(ui, self.t("tab_support"), false, 0.0, 34.0).clicked() {
                     self.page = PAGES.iter().position(|p| p.0 == "support").unwrap_or(0);
                 }
+                self.modified_pill(ui);
             });
         });
         // Behind what was laid out: the block and the mark.

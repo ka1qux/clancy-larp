@@ -68,6 +68,7 @@ impl App {
             let resp = ui.interact(r, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
             if resp.clicked() {
                 self.page = n;
+                self.show_modified = false;
             }
             let sel = self.page == n;
             let p = ui.painter();
