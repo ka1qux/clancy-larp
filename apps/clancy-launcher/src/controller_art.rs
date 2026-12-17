@@ -216,8 +216,10 @@ const ANCHOR_2: [u8; 64] = [
 ];
 
 const ANCHOR_3_1: [u8; 64] = [
-    3,3,15,15,8,3,15,15,8,8,6,6,6,5,3,3,3,3,8,15,3,3,6,10,5,8,8,6,8,5,15,15,
-    8,13,15,3,12,3,2,5,15,3,14,8,13,4,14,13,3,14,14,15,14,14,12,15,8,15,8,14,3,3,15,15,
+    3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3,
+    3, 3, 8, 15, 3, 3, 6, 10, 5, 8, 8, 6, 8, 5, 15, 15,
+    8, 15, 3, 5, 6, 10, 8, 15, 15, 3, 15, 5, 15, 15, 15, 15,
+    3, 15, 5, 5, 5, 8, 5, 10, 5, 10, 8, 13, 15, 12, 3, 3,
 ];
 
 const ANCHOR_3_2: [u8; 64] = [
@@ -395,5 +397,32 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 4096);
+    }
+
+    #[test]
+    fn bc7_anchor_tables_match_partition_subsets() {
+        for p in 0..64 {
+            assert_ne!(ANCHOR_2[p], 0);
+            assert_eq!(PARTITIONS_2[p][ANCHOR_2[p] as usize], 1);
+            assert_ne!(ANCHOR_3_1[p], 0);
+            assert_ne!(ANCHOR_3_2[p], 0);
+            assert_ne!(ANCHOR_3_1[p], ANCHOR_3_2[p]);
+            assert_eq!(PARTITIONS_3[p][ANCHOR_3_1[p] as usize], 1);
+            assert_eq!(PARTITIONS_3[p][ANCHOR_3_2[p] as usize], 2);
+        }
+    }
+
+    #[test]
+    fn bc7_decoder_handles_all_modes_and_partitions_without_overreading() {
+        assert_eq!(decode_bc7_block(&[0u8; 16]), [[0, 0, 0, 0]; 16]);
+        for mode in 0u8..8 {
+            for part in 0u8..64 {
+                let mut block = [0u8; 16];
+                let header = u16::from(1u8 << mode) | (u16::from(part) << (mode + 1));
+                block[0] = header as u8;
+                block[1] = (header >> 8) as u8;
+                let _ = decode_bc7_block(&block);
+            }
+        }
     }
 }
