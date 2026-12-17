@@ -109,7 +109,9 @@ impl App {
     }
 
     pub(super) fn page_support(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_launcher_lang"), true);
+        self.update_highlight(ui);
+        ui.add_space(12.0);
+        head(ui, self.t("grp_launcher_lang"), false);
         self.language_row(ui);
         ui.add_space(12.0);
         self.page_tools(ui);

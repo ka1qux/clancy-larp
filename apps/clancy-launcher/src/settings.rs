@@ -152,6 +152,9 @@ impl Settings {
             }
             s.set("prompts_version", PROMPTS_VERSION);
         }
+        if s.get("prompts") == "playstation" {
+            s.set("prompts", "ps5");
+        }
         // Saved before 1.9: the priority switches, off then by default, are turned on once.
         if priority_version != Some(PRIORITY_VERSION) {
             s.set("priority", "on");
@@ -229,8 +232,8 @@ mod tests {
         let old = Settings::parse("prompts = xbox\r\n");
         assert_eq!(old.get("prompts"), "auto");
         assert_eq!(old.get("prompts_version"), PROMPTS_VERSION);
-        // Another choice of then is kept.
-        assert_eq!(Settings::parse("prompts = playstation\r\n").get("prompts"), "playstation");
+        // Another choice of then is kept (legacy `playstation` normalizes to `ps5`).
+        assert_eq!(Settings::parse("prompts = playstation\r\n").get("prompts"), "ps5");
         // Xbox chosen since: kept.
         let mut s = Settings::default();
         assert_eq!(s.get("prompts"), "auto");

@@ -35,9 +35,43 @@ mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
 
+/// Connected PlayStation controller family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayStationKind {
+    DualShock4,
+    DualSense,
+}
+
+/// Which PlayStation pad (DualSense or DualShock 4) is connected over HID, if any.
+pub fn playstation_pad_kind() -> Option<PlayStationKind> {
+    #[cfg(windows)]
+    {
+        playstation::present_kind().map(|k| match k {
+            playstation::Sony::DualShock4 => PlayStationKind::DualShock4,
+            playstation::Sony::DualSense => PlayStationKind::DualSense,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
-    playstation::present()
+    playstation_pad_kind().is_some()
+}
+
+/// First connected SDL gamepad's detected input family, if SDL is running.
+pub fn connected_sdl_pad_input() -> Option<LastInput> {
+    #[cfg(windows)]
+    {
+        sdl::connected_pad_input()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
@@ -257,33 +291,45 @@ impl PadState {
 pub enum LastInput {
     /// A key, a mouse button or a mouse movement.
     KeyboardMouse,
-    /// A host pad read through XInput or an unclassified SDL pad.
-    Pad,
-    /// A DualSense or DualShock 4 read over native HID.
-    PlayStationPad,
+    /// An Xbox One / Series pad (or XInput / unclassified SDL pad).
+    XboxSeriesPad,
+    /// An Xbox 360 pad.
+    Xbox360Pad,
+    /// A DualSense (PlayStation 5) pad.
+    PlayStation5Pad,
+    /// A DualShock 4 (PlayStation 4) pad.
+    PlayStation4Pad,
     /// A Switch Pro or paired Joy-Con identified by SDL.
     NintendoPad,
+    /// A Steam Deck controller identified by SDL.
+    SteamDeckPad,
 }
 
 /// [`LastInput`] as a number; 0 until anything is used.
 static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 impl LastInput {
-    const fn code(self) -> u8 {
+    pub(crate) const fn code(self) -> u8 {
         match self {
             Self::KeyboardMouse => 1,
-            Self::Pad => 2,
-            Self::PlayStationPad => 3,
-            Self::NintendoPad => 4,
+            Self::XboxSeriesPad => 2,
+            Self::Xbox360Pad => 3,
+            Self::PlayStation5Pad => 4,
+            Self::PlayStation4Pad => 5,
+            Self::NintendoPad => 6,
+            Self::SteamDeckPad => 7,
         }
     }
 
-    const fn from_code(code: u8) -> Option<Self> {
+    pub(crate) const fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(Self::KeyboardMouse),
-            2 => Some(Self::Pad),
-            3 => Some(Self::PlayStationPad),
-            4 => Some(Self::NintendoPad),
+            2 => Some(Self::XboxSeriesPad),
+            3 => Some(Self::Xbox360Pad),
+            4 => Some(Self::PlayStation5Pad),
+            5 => Some(Self::PlayStation4Pad),
+            6 => Some(Self::NintendoPad),
+            7 => Some(Self::SteamDeckPad),
             _ => None,
         }
     }
@@ -301,7 +347,15 @@ pub fn last_input() -> Option<LastInput> {
 #[cfg(test)]
 #[test]
 fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
-    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad, LastInput::NintendoPad] {
+    for input in [
+        LastInput::XboxSeriesPad,
+        LastInput::Xbox360Pad,
+        LastInput::KeyboardMouse,
+        LastInput::PlayStation5Pad,
+        LastInput::PlayStation4Pad,
+        LastInput::NintendoPad,
+        LastInput::SteamDeckPad,
+    ] {
         assert_eq!(LastInput::from_code(input.code()), Some(input));
     }
     assert_eq!(LastInput::from_code(0), None);
@@ -427,7 +481,7 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
-        self.read_as(slot, packet, down, pad, LastInput::Pad);
+        self.read_as(slot, packet, down, pad, LastInput::XboxSeriesPad);
     }
 
     /// Keep SDL's controller family with the input snapshot that caused it.
@@ -1967,7 +2021,11 @@ mod host {
                 ps_slot(slot, ps_id);
                 observe_host_pad(slot, &ps_pad);
                 if ps_pad.pressed() {
-                    note_input(LastInput::PlayStationPad);
+                    let kind = match super::playstation::kind_for_id(ps_id) {
+                        Some(super::playstation::Sony::DualShock4) => LastInput::PlayStation4Pad,
+                        _ => LastInput::PlayStation5Pad,
+                    };
+                    note_input(kind);
                 }
                 return Some(ps_pad);
             }

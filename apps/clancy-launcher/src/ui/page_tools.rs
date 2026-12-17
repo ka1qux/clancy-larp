@@ -3,6 +3,90 @@
 use super::*;
 
 impl App {
+    /// Highlighted current version and update check at the top of Support.
+    pub(super) fn update_highlight(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_update"), true);
+        ui.add_space(4.0);
+        let (dot_color, status_text) = match &self.check {
+            Check::Idle => (c::SUB, fmt(self.t("upd_current"), &[&self.root.version])),
+            Check::Checking(_) => (c::SUB, self.t("upd_checking").to_owned()),
+            Check::Latest => (c::GOOD, self.t("upd_latest").to_owned()),
+            Check::New(r) => (c::ACCENT, fmt(self.t("upd_new"), &[&r.version_text()])),
+            Check::Failed(e) => (c::WARN, fmt(self.t("upd_failed"), &[e])),
+            Check::Dev => (c::SUB, self.t("upd_dev").to_owned()),
+        };
+        let upd_label = match &self.check {
+            Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
+            _ => self.t("b_check").to_owned(),
+        };
+        let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
+        let has_new = matches!(self.check, Check::New(_));
+        let notes_url = match &self.check {
+            Check::New(r) => Some(r.notes_url()),
+            _ => None,
+        };
+        let mut do_update = false;
+        let width = ui.available_width();
+        let top = ui.cursor().top();
+        let back = ui.painter().add(egui::Shape::Noop);
+        let inner = egui::Frame::new()
+            .inner_margin(egui::Margin { left: 20, right: 16, top: 16, bottom: 16 })
+            .show(ui, |ui| {
+                ui.set_width((width - 36.0).max(0.0));
+                egui::Sides::new().shrink_left().spacing(20.0).show(
+                    ui,
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(RichText::new(format!("v{}", self.root.version)).font(cond(22.0)).color(c::TEXT));
+                            ui.horizontal_wrapped(|ui| {
+                                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 4.0, dot_color);
+                                ui.add(egui::Label::new(RichText::new(&status_text).font(desc()).color(if has_new { c::ACCENT } else { c::SUB })).wrap());
+                            });
+                        });
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(url) = &notes_url
+                                && button(ui, self.t("b_notes"), false, 0.0, 34.0).clicked()
+                            {
+                                paths::open(url);
+                            }
+                            ui.add_enabled_ui(can, |ui| {
+                                if button(ui, &upd_label, true, 0.0, 34.0).clicked() {
+                                    do_update = true;
+                                }
+                            });
+                        });
+                    },
+                );
+            });
+        let rect = Rect::from_min_max(pos2(ui.min_rect().left(), top), pos2(ui.min_rect().left() + width, inner.response.rect.bottom()));
+        let shapes = vec![
+            egui::Shape::rect_filled(rect, CornerRadius::same(8), c::CARD),
+            egui::Shape::rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, if has_new { c::ACCENT } else { c::CARD_LINE }), StrokeKind::Inside),
+            egui::Shape::rect_filled(Rect::from_min_size(rect.left_top(), vec2(3.0, rect.height())), CornerRadius::ZERO, c::ACCENT),
+        ];
+        ui.painter().set(back, egui::Shape::Vec(shapes));
+        ui.add_space(4.0);
+        // The test channel: test builds (pre-releases) offered as updates too; check again when it changes.
+        let tests_were = self.s.on("update_tests");
+        self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
+        if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
+            self.start_check();
+        }
+        if let Some(task) = &self.task
+            && let Work::Update(_) = task.work
+        {
+            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            banner(ui, &format!("… {p}"), false);
+        }
+        if do_update {
+            self.on_update();
+        }
+    }
+
     /// Windows' GPU timeout: how long a card may take before Windows resets it (the run then
     /// ends with a device removal), read from the registry; raised to 10 s, or back to Windows'
     /// own, by `clancy.exe tdr` run as Administrator.
@@ -144,48 +228,6 @@ impl App {
                 act = "pix";
             }
         });
-        let note = format!(
-            "{}{}",
-            fmt(self.t("upd_current"), &[&self.root.version]),
-            match &self.check {
-                Check::Idle => String::new(),
-                Check::Checking(_) => self.t("upd_checking").to_owned(),
-                Check::Latest => self.t("upd_latest").to_owned(),
-                Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
-                Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
-                Check::Dev => self.t("upd_dev").to_owned(),
-            }
-        );
-        let upd_label = match &self.check {
-            Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
-            _ => self.t("b_check").to_owned(),
-        };
-        let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
-        card(ui, self.t("t_update"), &note, true, |ui| {
-            ui.add_enabled_ui(can, |ui| {
-                if button(ui, &upd_label, false, bw, 32.0).clicked() {
-                    act = "update";
-                }
-            });
-            if let Check::New(r) = &self.check
-                && button(ui, self.t("b_notes"), false, bw, 32.0).clicked()
-            {
-                paths::open(&r.notes_url());
-            }
-        });
-        // The test channel: test builds (pre-releases) offered as updates too; a check again
-        // when it changes.
-        let tests_were = self.s.on("update_tests");
-        self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
-        if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
-            self.start_check();
-        }
-        if let Some(task) = &self.task
-            && let Work::Update(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
-        }
         if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
@@ -256,7 +298,6 @@ impl App {
                 ui.ctx().copy_text(paths::PIX_CODE.to_owned());
                 self.say(self.t("m_pix_copied"), Kind::Info);
             }
-            "update" => self.on_update(),
             _ => {}
         }
     }

@@ -200,6 +200,8 @@ pub struct App {
     key_wait: Option<(usize, bool)>,
     /// What the key editor's last change did.
     key_note: String,
+    /// Cached preview textures for the controller style selector.
+    controller_art: crate::controller_art::Cache,
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -274,6 +276,7 @@ impl App {
             old_offered: false,
             key_wait: None,
             key_note: String::new(),
+            controller_art: crate::controller_art::Cache::default(),
             root,
         };
         app.take_f10_changes();
@@ -956,7 +959,16 @@ impl App {
             .into_iter()
             .map(|(v, l)| (v.to_owned(), l))
             .collect(),
-            "prompts" => vec![("auto".into(), t("v_prompts_auto")), ("xbox".into(), t("v_xbox")), ("playstation".into(), t("v_playstation")), ("nintendo".into(), t("v_nintendo")), ("keys".into(), t("v_keys"))],
+            "prompts" => vec![
+                ("auto".into(), t("v_prompts_auto")),
+                ("xbox".into(), t("v_xbox_series")),
+                ("xbox360".into(), t("v_xbox360")),
+                ("ps5".into(), t("v_ps5")),
+                ("ps4".into(), t("v_ps4")),
+                ("nintendo".into(), t("v_nintendo")),
+                ("steamdeck".into(), t("v_steamdeck")),
+                ("keys".into(), t("v_keys")),
+            ],
             "window_mode" => vec![("borderless".into(), t("v_borderless")), ("fullscreen".into(), t("v_fullscreen")), ("windowed".into(), t("v_windowed"))],
             // The monitors of the desktop: the primary first (Windows' own choice), then each by
             // its number, size and name.

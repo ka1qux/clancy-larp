@@ -21,6 +21,8 @@ impl App {
         self.picker_card(ui, "mouse_sens", "sens", "", true);
         self.toggle_card(ui, "invert_y", "invert", "invert_note", true);
         head(ui, self.t("grp_pad"), false);
+        self.controller_style_picker(ui);
+        ui.add_space(6.0);
         // Under SDL the DualSense's trigger effects and light bar are not sent: the switch is off there.
         let sdl = self.s.on("sdl_pads");
         self.toggle_card(ui, "ds_triggers", "triggers", if sdl { "triggers_sdl" } else { "triggers_note" }, !sdl);
@@ -124,5 +126,93 @@ impl App {
             Ok(()) => fmt(self.t("keys_moved"), &[self.t(&format!("kb_{}", f.id)), &keymap::cap(key), &keymap::cap(now)]),
             Err(e) => format!("{}: {e}", ini.display()),
         };
+    }
+
+    /// Visual controller style selector (Auto + 7 controller styles with preview art).
+    fn controller_style_picker(&mut self, ui: &mut egui::Ui) {
+        use clancy_core::controller::ControllerStyle;
+        ui.add_space(4.0);
+        ui.label(RichText::new(self.t("prompts")).font(title_font()).color(c::TEXT));
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(self.t("prompts_note")).font(desc()).color(c::SUB)).wrap());
+        ui.add_space(8.0);
+
+        let cur = self.s.get("prompts").to_owned();
+        let game_dir = self.s.get("game_dir").to_owned();
+        let cards: [(&str, Option<ControllerStyle>, &str); 8] = [
+            ("auto", None, "v_prompts_auto_short"),
+            ("xbox", Some(ControllerStyle::Xbox), "v_xbox_series"),
+            ("xbox360", Some(ControllerStyle::Xbox360), "v_xbox360"),
+            ("ps5", Some(ControllerStyle::Ps5), "v_ps5"),
+            ("ps4", Some(ControllerStyle::Ps4), "v_ps4"),
+            ("nintendo", Some(ControllerStyle::Nintendo), "v_nintendo"),
+            ("steamdeck", Some(ControllerStyle::SteamDeck), "v_steamdeck"),
+            ("keys", Some(ControllerStyle::Keys), "v_keys"),
+        ];
+
+        let cols = 4usize;
+        let gap = 8.0;
+        let card_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(110.0);
+        let img_h = (card_w - 16.0) * 0.5;
+        let mut picked: Option<&'static str> = None;
+
+        for row in cards.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &(key, style, label_key) in row {
+                    let selected = cur == key;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(card_w, img_h + 38.0), Sense::click());
+                    if resp.clicked() {
+                        picked = Some(match key {
+                            "auto" => "auto",
+                            "xbox" => "xbox",
+                            "xbox360" => "xbox360",
+                            "ps5" => "ps5",
+                            "ps4" => "ps4",
+                            "nintendo" => "nintendo",
+                            "steamdeck" => "steamdeck",
+                            _ => "keys",
+                        });
+                    }
+                    let fill = if selected {
+                        Color32::from_rgb(0x2A, 0x16, 0x19)
+                    } else if resp.hovered() {
+                        c::FIELD_HOVER
+                    } else {
+                        c::CARD
+                    };
+                    let stroke = Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { c::ACCENT } else { c::CARD_LINE });
+                    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+                    ui.painter().rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+
+                    let img_rect = Rect::from_min_size(pos2(rect.left() + 8.0, rect.top() + 8.0), vec2(card_w - 16.0, img_h));
+                    if let Some(style) = style {
+                        if let Some(tex) = self.controller_art.texture(ui.ctx(), style, &game_dir) {
+                            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                            ui.painter().image(tex.id(), img_rect, uv, Color32::WHITE);
+                        } else {
+                            paint_text(ui, img_rect.center(), Align2::CENTER_CENTER, self.t("prompts_xbox_missing"), small(), c::DIM);
+                        }
+                    } else {
+                        paint_text(ui, pos2(img_rect.center().x, img_rect.center().y - 6.0), Align2::CENTER_CENTER, "\u{E895}", icon(20.0), if selected { c::ACCENT } else { c::SUB });
+                        paint_text(ui, pos2(img_rect.center().x, img_rect.center().y + 14.0), Align2::CENTER_CENTER, self.t("prompts_auto_sub"), small(), c::SUB);
+                    }
+
+                    let label_color = if selected { c::TEXT } else { c::SUB };
+                    paint_text(
+                        ui,
+                        pos2(rect.center().x, rect.bottom() - 14.0),
+                        Align2::CENTER_CENTER,
+                        self.t(label_key),
+                        if selected { strong() } else { small() },
+                        label_color,
+                    );
+                }
+            });
+            ui.add_space(gap);
+        }
+        if let Some(value) = picked {
+            self.s.set("prompts", value);
+        }
     }
 }

@@ -368,6 +368,11 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
     }
     for (file_key, key) in [("prompts", "prompts"), ("controls", "input"), ("fg_backend", "fg_backend")] {
         if let Some(v) = mn(file_key) {
+            let v = if key == "prompts" {
+                clancy_core::controller::PromptsChoice::parse(&v).key().to_owned()
+            } else {
+                v
+            };
             out.push((key, v));
         }
     }
@@ -1029,7 +1034,7 @@ mod tests {
             ("language", "pt-BR"),
             ("upscaler", "dlss quality"),
             ("frame_generation", "dlss 2x"),
-            ("prompts", "playstation"),
+            ("prompts", "ps5"),
             ("hdr", "on"),
         ] {
             assert!(got.contains(&(want.0, want.1.to_owned())), "{want:?} in {got:?}");

@@ -10,6 +10,7 @@
 //!   they make a small processor.
 
 pub mod config;
+pub mod controller;
 pub mod i18n;
 pub mod logging;
 pub mod out;

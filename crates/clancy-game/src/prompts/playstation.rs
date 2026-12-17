@@ -98,6 +98,12 @@ pub(super) enum Redraw {
     Face(Symbol),
     /// Replace a face letter, retaining its original disc.
     FaceLabel(&'static str),
+    /// Colored Xbox 360 face button disc and letter.
+    ColoredFace {
+        label: &'static str,
+        disc: [u8; 4],
+        ink: [u8; 4],
+    },
     /// A labelled round button (Switch Plus/Minus).
     Button(&'static str),
     /// The back shape becomes a tag in the frame's colour and the front
@@ -611,6 +617,16 @@ fn redrawn(
     Some(match redraw {
         Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
         Redraw::FaceLabel(text) => vec![drawn(&lettering(text, glyphs, room)?.concat())?],
+        Redraw::ColoredFace { label, disc: disc_rgba, ink } => {
+            let mut bodies = vec![gfx::shape(
+                back,
+                disc_rgba,
+                &rounded(&[circle(middle(frame), across / 2.0, true)]),
+            )?];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies.push(gfx::shape(front, ink, &rounded(&lettering(label, glyphs, room)?.concat()))?);
+            bodies
+        }
         Redraw::Button(text) => {
             let center = middle(frame);
             let half = across * 0.30;

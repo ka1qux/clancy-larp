@@ -8,6 +8,7 @@
 #![windows_subsystem = "windows"]
 
 mod cachesize;
+mod controller_art;
 mod deps;
 #[cfg(test)]
 mod iconres;
