@@ -884,6 +884,8 @@ static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+/// Presents tagged with the colour without the interface (`DLSSG.HUDLess`).
+static HUDLESS_TAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// Presents in a row with frame generation on at which DLSS-G said it showed
@@ -943,9 +945,11 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
-/// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+/// generation switched as the layer's setting asks. `hudless`: the frame's
+/// colour without the interface (`crate::hudless`, a copy's destination),
+/// tagged as `DLSSG.HUDLess` so the interface is not warped with the scene.
+/// Call only on a swap chain that is Streamline's ([`live`]).
+pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<&ID3D12Resource>) {
     if !live() {
         return;
     }
@@ -988,11 +992,28 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         // gets a halo in the generated frames (a 2560x1440 swap chain on a
         // 3440x1440 monitor: each vector 1.34x too wide).
         let picture = picture_in(crate::planes::aspect_viewport(size), size);
-        let tags = [
+        // The colour without the interface, where it is the back buffer's
+        // size (the title's picture copied whole): DLSS-G then takes the
+        // interface out of the frames it generates and lays it back unmoved,
+        // instead of warping it with the scene's motion (HUD ghosting).
+        let hudless = hudless.filter(|t| {
+            // SAFETY: a live texture.
+            let desc = unsafe { t.GetDesc() };
+            desc.Width == u64::from(size[0]) && desc.Height == size[1]
+        });
+        let mut hud = hudless.map(|t| abi::Resource::texture(t.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
+        let mut tags = vec![
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
         ];
+        let hud_tagged = hud.is_some();
+        if hud_tagged {
+            HUDLESS_TAGGED.fetch_add(1, Relaxed);
+        }
+        if let Some(r) = hud.as_mut() {
+            tags.push(abi::ResourceTag::new(r, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, picture));
+        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -1012,20 +1033,26 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
             picture = ?picture,
+            hudless = hud_tagged,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
+        if hud_tagged {
+            once!(info, "Streamline: the colour without the interface is tagged (DLSSG.HUDLess)");
+        }
         true
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER, abi::BUFFER_HUDLESS_COLOR]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        // The colour without the interface goes with them: DLSS-G may read it
+        // after this present, while the layer's copies could be made again.
+        state.kept.push(Box::new((f.keep, hudless.cloned())));
         let keep_limit = kept_limit(buffers());
         while state.kept.len() > keep_limit {
             let old = state.kept.remove(0);
@@ -1254,9 +1281,10 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged ({} with the colour without the interface), {} without inputs, {} frames shown by DLSS-G, status {:#x}",
         presents as f64 / frames.max(1.0),
         TAGGED.swap(0, Relaxed),
+        HUDLESS_TAGGED.swap(0, Relaxed),
         UNTAGGED.swap(0, Relaxed),
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
