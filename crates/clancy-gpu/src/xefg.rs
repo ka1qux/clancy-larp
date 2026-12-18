@@ -526,7 +526,9 @@ fn sleep(api: &Api, r: &mut Running) {
         let started = std::time::Instant::now();
         // SAFETY: a live XeLL context.
         unsafe { (api.xell_sleep)(r.xell, r.id) };
-        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        let elapsed = started.elapsed();
+        crate::hitch::note(&crate::hitch::XELL_WAIT, elapsed);
+        let ms = elapsed.as_secs_f32() * 1000.0;
         r.meter.sleep_ms += f64::from(ms);
         r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
         r.slept = Some(r.id);

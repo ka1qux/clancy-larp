@@ -34,6 +34,7 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+const IDLE_MS_WARM: u64 = 30_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -71,8 +72,13 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
+    }
+
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
     }
 }
 
@@ -204,9 +210,10 @@ impl Staging {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let idle_ms = if crate::lowram::commit_tight() { IDLE_MS } else { IDLE_MS_WARM };
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, idle_ms)) {
                 released.push(slot.take().unwrap().buffer);
             }
         }

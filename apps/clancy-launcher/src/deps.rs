@@ -23,12 +23,12 @@ use crate::update::Progress;
 
 const AGILITY_URL: &str = "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2";
 const AGILITY_SHA: &str = "70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC";
-const AGILITY_FILES: [(&str, &str); 2] = [
+pub(crate) const AGILITY_FILES: [(&str, &str); 2] = [
     ("D3D12Core.dll", "70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0"),
     ("d3d12SDKLayers.dll", "3140822F550003D322B0A0681E0C40AF7364C561296A1D7EEB96B3258C9CD32D"),
 ];
 const FSR_BASE: &str = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/";
-const FSR_FILES: [(&str, &str); 3] = [
+pub(crate) const FSR_FILES: [(&str, &str); 3] = [
     ("amd_fidelityfx_loader_dx12.dll", "E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB"),
     ("amd_fidelityfx_upscaler_dx12.dll", "AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"),
     ("amd_fidelityfx_framegeneration_dx12.dll", "E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6"),
@@ -53,7 +53,7 @@ const DLSS_FILES: [(&str, &str); 3] = [
 
 const XESS_URL: &str = "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip";
 const XESS_SHA: &str = "88B8A373F30E33F3558A77A93E634F11B8132FC3047EA1A8EDEEAD32B8471990";
-const XESS_FILES: [(&str, &str); 2] = [
+pub(crate) const XESS_FILES: [(&str, &str); 2] = [
     ("libxess_fg.dll", "EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27"),
     ("libxell.dll", "D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7"),
 ];
@@ -90,7 +90,7 @@ pub enum Set {
     Streamline,
 }
 
-fn has_sha(path: &Path, sha: &str) -> bool {
+pub(crate) fn has_sha(path: &Path, sha: &str) -> bool {
     path.is_file() && clancy_net::sha256_file(path).is_ok_and(|s| s == sha)
 }
 

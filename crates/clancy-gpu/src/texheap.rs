@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn clancy_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn clancy_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn clancy_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
+    fn clancy_d3d12ma_occupancy(heaps: *mut c_void, rows: *mut u64, cap: u64, count: *mut u64) -> HRESULT;
     fn clancy_d3d12ma_relocate(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -404,6 +405,10 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
+    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
+}
+
+pub(crate) fn block_usage() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
@@ -411,7 +416,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         clancy_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
         clancy_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
-    Some([count, pooled, all])
+    Some([count, pooled, all, taken])
 }
 
 /// The heap `texture` was placed in, as a number (never 0); `None` for a
@@ -478,9 +483,23 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// card past its target (`card_over`) the quarter is not waited for: the
 /// streaming pressure thins textures then, and on a 6 GB card in a drive
 /// 31 heaps held 182 MB free (18%) while it did.
+#[cfg(test)]
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    compaction_wanted_guarded(heaps, taken, block, card_over, false)
+}
+
+/// Like [`compaction_wanted`], lowering the slack threshold to 2 blocks under 8 GiB session-guard
+/// card pressure (`guard && card_over`) so fragmented heaps drain earlier.
+pub(crate) fn compaction_wanted_guarded(
+    heaps: u64,
+    taken: u64,
+    block: u64,
+    card_over: bool,
+    guard: bool,
+) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+    let slack = if card_over && guard { 2 } else { COMPACT_SLACK_BLOCKS };
+    block != 0 && free >= block * slack && (card_over || free * 4 >= heaps)
 }
 
 /// [`compaction_wanted`]'s free space, in heaps.
@@ -584,6 +603,15 @@ mod tests {
         // The allocator's own slack is never moved for.
         assert!(!compaction_wanted(40 * B, 38 * B, B, true));
         assert!(!compaction_wanted(10 * B, 0, 0, true));
+    }
+
+    #[test]
+    fn guarded_compaction_wakes_at_two_blocks_under_pressure() {
+        const B: u64 = 16 << 20;
+        let (heaps, taken) = (40 * B, 38 * B);
+        assert!(!compaction_wanted(heaps, taken, B, true));
+        assert!(!compaction_wanted_guarded(heaps, taken, B, false, true));
+        assert!(compaction_wanted_guarded(heaps, taken, B, true, true));
     }
 
     unsafe extern "C" {
@@ -737,5 +765,269 @@ mod tests {
             assert_eq!((count(), clancy_d3d12ma_empty_bytes(heaps), clancy_d3d12ma_oldest_empty_ms(heaps)), (0, 0, 0));
             clancy_d3d12ma_keep_empty_heaps(false.into());
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated D3D12 mixed texture trace, run in a fresh process"]
+fn r3_mixed_texture_trace() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
+    // SAFETY: one test-owned device, no submitted work. Each COM object
+    // is released after it has been removed from the simulated live set.
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory4>().unwrap();
+        let mut dev: Option<ID3D12Device> = None;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).unwrap();
+        let dev = dev.unwrap();
+        let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(dev.GetAdapterLuid()).unwrap();
+        let mut comparable = Vec::new();
+        for block in [32_u64, 16, 64, 128] {
+            let mut heaps = std::ptr::null_mut();
+            clancy_d3d12ma_create(dev.as_raw(), adapter.as_raw(), block << 20, true.into(), &mut heaps).ok().unwrap();
+            let mut live = vec![None::<ID3D12Resource>; 1024];
+            let mut seed = 1447917u32;
+            let mut total = 0u64;
+            let mut high = 0;
+            let mut samples = 0;
+            let mut sizes = Vec::new();
+            for i in 0..6144 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let slot = if i < 1024 { i } else { (seed >> 22) as usize };
+                live[slot] = None;
+                let edge: u32 = [64, 64, 128, 128, 256, 256, 512, 1024][((seed >> 12) & 7) as usize];
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: edge.into(), Height: edge, DepthOrArraySize: 1, MipLevels: 5,
+                    Format: if (seed >> 7) & 3 == 0 { DXGI_FORMAT_R8G8B8A8_UNORM } else { DXGI_FORMAT_BC7_UNORM },
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let mut texture = std::ptr::null_mut();
+                let (mut bytes, mut how, mut saved) = (0,0,0);
+                clancy_d3d12ma_texture(heaps, dev.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1,
+                                       &mut texture, &mut bytes, &mut how, &mut saved).ok().unwrap();
+                live[slot] = Some(ID3D12Resource::from_raw(texture));
+                if i >= 1023 && (i + 1) % 64 == 0 {
+                    let (mut all, mut taken) = (0,0);
+                    clancy_d3d12ma_bytes(heaps, &mut all, &mut taken);
+                    sizes.push(taken);
+                    total += all;
+                    high = high.max(all);
+                    samples += 1;
+                }
+            }
+            println!("R3 texture block={block} MiB samples={samples} mean_KiB={} peak_KiB={}", total/samples/1024, high/1024);
+            comparable.push(sizes);
+            drop(live);
+            let (mut all, mut taken) = (0,0);
+            clancy_d3d12ma_bytes(heaps, &mut all, &mut taken);
+            assert_eq!(taken,0);
+        }
+        for other in &comparable[1..] { assert_eq!(&comparable[0], other); }
+    }
+}
+
+// One row is [heap identity, allocated bytes, block bytes, pool number].
+// Identity is never dereferenced. No renderer lock is taken by the shim.
+const MAX_ROWS: usize = 256;
+type Row = [u64; 4];
+
+fn read_occupancy(allocator: *mut c_void, rows: &mut [Row]) -> Option<usize> {
+    let mut count = 0;
+    // SAFETY: only called with the live allocator and a writable buffer
+    // of 4*len u64. The shim checks capacity before each whole row.
+    let hr = unsafe {
+        clancy_d3d12ma_occupancy(allocator, rows.as_mut_ptr().cast(), rows.len() as u64, &mut count)
+    };
+    if hr.is_err() { return None; }
+    (count <= rows.len() as u64).then_some(count as usize)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Source {
+    pub id: u64,
+    pub live: u64,
+    pub largest: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Plan {
+    pub sources: Vec<Source>,
+    pub skipped: u64,
+}
+
+// A relocation may only go to a nonempty, at least equally occupied
+// block in the same pool. Total free bytes over all pools used to start
+// compaction even when not a single block could be released. Fragmentation
+// can make the real space smaller; the allocator is always authoritative.
+fn plan(rows: &[Row], most: u64, cap: usize) -> Plan {
+    let mut result = Plan::default();
+    for &[id, live, size, pool] in rows {
+        if pool == 1 || live == 0 || live * 1000 > size * most { continue; }
+        let (mut total,mut largest) = (0_u64,0_u64);
+        for &[other, used, capacity, class] in rows {
+            if pool != class || other == id || used < live { continue; }
+            let room = capacity.saturating_sub(used);
+            total += room;
+            largest = largest.max(room);
+        }
+        if total < live {
+            result.skipped += 1;
+            continue;
+        }
+        result.sources.push(Source { id, live, largest });
+    }
+    result.sources.sort_unstable_by_key(|s| (s.live,s.id));
+    result.sources.truncate(cap);
+    result
+}
+
+pub(crate) fn drain_plan(most: u64, cap: usize) -> Option<Plan> {
+    let mut rows = [[0;4]; MAX_ROWS];
+    let n = read_occupancy(ALLOCATOR.get()?.0, &mut rows)?;
+    Some(plan(&rows[..n], most, cap))
+}
+
+#[test]
+fn r4_does_not_borrow_space_from_other_texture_classes() {
+    let rows = [[1,4,16,0], [2,14,16,0], [3,5,8,2], [4,5,32,1]];
+    let p = plan(&rows,500,64);
+    assert!(p.sources.is_empty());
+    assert_eq!(p.skipped,1);
+}
+
+#[test]
+fn r4_sources_have_room_in_denser_blocks_and_never_count_themselves() {
+    let rows = [[10,5,16,0],[11,13,16,0],[12,14,16,0],[13,3,16,0]];
+    let p = plan(&rows,500,64);
+    assert_eq!(p.sources, [Source{id:13,live:3,largest:11},Source{id:10,live:5,largest:3}]);
+    assert_eq!(plan(&rows,500,1).sources, &p.sources[..1]);
+    assert!(plan(&[[2,1,4,2]],500,9).sources.is_empty());
+    assert_eq!(plan(&[[1,4,8,2],[2,4,8,2]],500,64).sources.len(),2);
+}
+
+#[test]
+fn r4_plan_randomized_over_multiple_pools() {
+    let mut seed = 79_u32;
+    for _ in 0..100 {
+        let rows: Vec<Row> = (1..=100).map(|id| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            [id, ((seed>>10) as u64 % 64)+1, 64, seed as u64 % 5]
+        }).collect();
+        let result = plan(&rows,500,64);
+        for s in result.sources {
+            let src = rows[s.id as usize - 1];
+            assert_ne!(src[3],1);
+            let room: Vec<_> = rows.iter().filter(|r|r[0]!=s.id && r[1]>=s.live && r[3]==src[3])
+                .map(|r|r[2]-r[1]).collect();
+            assert!(room.iter().sum::<u64>()>=s.live);
+            assert_eq!(room.iter().max(),Some(&s.largest));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires D3D12, use an isolated test process"]
+fn r4_texture_destination_trace() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_SAMPLE_DESC};
+    // SAFETY: isolated test device, no title resources and no GPU submissions.
+    // No texture is read: the test checks placement and lifetime only.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).unwrap();
+        let mut dev: Option<ID3D12Device> = None;
+        if std::env::var_os("CLANCY_TEST_WARP").is_some() {
+            let warp = factory.EnumWarpAdapter::<IDXGIAdapter>().unwrap();
+            D3D12CreateDevice(&warp,D3D_FEATURE_LEVEL_12_0,&mut dev).unwrap();
+            println!("texture placement on WARP");
+        } else {
+            D3D12CreateDevice(None,D3D_FEATURE_LEVEL_12_0,&mut dev).unwrap();
+        }
+        let dev = dev.unwrap();
+        let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(dev.GetAdapterLuid()).unwrap();
+        let mut heaps = std::ptr::null_mut();
+        clancy_d3d12ma_create(dev.as_raw(),adapter.as_raw(),32<<20,true.into(),&mut heaps).ok().unwrap();
+        let mut live = Vec::new();
+        let mut placed = 0;
+        let mut rows = [[0;4];MAX_ROWS];
+        let mut base_candidates = 0;
+        let mut retained = 0;
+        let mut rejected = 0;
+        let mut checks = 0;
+        let mut denied = 0;
+        let mut free = 0;
+        for edge in [512u32,256,1024] {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: edge.into(),
+                Height: edge, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {Count:1,Quality:0}, ..Default::default()
+            };
+            for _ in 0..67 {
+                let mut texture = std::ptr::null_mut();
+                let (mut bytes,mut how,mut saved) = (0,0,0);
+                clancy_d3d12ma_texture(heaps,dev.as_raw(),&desc,D3D12_RESOURCE_STATE_COMMON.0,1,
+                    &mut texture,&mut bytes,&mut how,&mut saved).ok().unwrap();
+                let obj = ID3D12Resource::from_raw(texture);
+                let (mut id,mut taken,mut size) = (0,0,0);
+                clancy_d3d12ma_where(heaps,obj.as_raw(),&mut id,&mut taken,&mut size);
+                assert_ne!(id,0);
+                live.push((obj,bytes,id));
+                placed += bytes;
+            }
+        }
+        assert!(read_occupancy(heaps,&mut rows[..1]).is_none());
+        let mut moved = 0;
+        let mut seed = 1323_u32;
+        // Free in bursts. Compare both source selectors on the same snapshot.
+        for _ in 0..30 {
+            let n = read_occupancy(heaps,&mut rows).unwrap();
+            assert_eq!(rows[..n].iter().map(|r|r[1]).sum::<u64>(),placed);
+            let p = plan(&rows[..n],500,64);
+            let mut old_ids = [0_u64;64];
+            let mut count = 0;
+            clancy_d3d12ma_sparse(heaps,500,old_ids.as_mut_ptr(),64,&mut count,&mut free);
+            assert_eq!(p.skipped + p.sources.len() as u64,count);
+            if free > 0 {
+                base_candidates += count;
+                retained += p.sources.len();
+                rejected += p.skipped;
+                for src in p.sources {
+                    assert!(old_ids[..count as usize].contains(&src.id));
+                    let Some((obj,bytes,id)) = live.iter_mut().find(|(_,size,id)|*id==src.id && *size<=src.largest) else {continue};
+                    let (mut dst,mut nbytes) = (std::ptr::null_mut(),0);
+                    let result = clancy_d3d12ma_relocate(heaps,dev.as_raw(),obj.as_raw(),
+                        D3D12_RESOURCE_STATE_COPY_DEST.0,&mut dst,&mut nbytes);
+                    if result.is_err() {
+                        assert!(dst.is_null()); assert_eq!(nbytes,0);
+                        denied += 1;
+                        continue;
+                    }
+                    assert_eq!(nbytes,*bytes);
+                    let copy = ID3D12Resource::from_raw(dst);
+                    let (mut next,mut used,mut size) = (0,0,0);
+                    clancy_d3d12ma_where(heaps,copy.as_raw(),&mut next,&mut used,&mut size);
+                    assert!(next!=*id && next!=0);
+                    assert_eq!(copy.GetDesc().Width,obj.GetDesc().Width);
+                    *obj = copy;
+                    *id = next;
+                    moved += 1;
+                }
+            }
+            checks+=1;
+            for _ in 0..6 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let (_,bytes,_) = live.swap_remove(seed as usize % live.len());
+                placed -= bytes;
+            }
+        }
+        println!("R4 occupancy snapshots={checks} old_candidates={base_candidates} kept={retained} no_room={rejected} tested_placements={moved} rejected_by_allocator={denied}");
+        assert!(moved > 0 && rejected > 0);
+        drop(live);
+        assert_eq!(read_occupancy(heaps,&mut rows),Some(0));
     }
 }

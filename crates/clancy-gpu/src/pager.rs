@@ -123,8 +123,9 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -1142,6 +1143,30 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
+const PAGER_CACHE_MAX_ORDER: usize = 9;
+const PAGER_CACHE_IDLE_MS: u64 = 45_000;
+const PAGER_CACHE_MAX_MB: u64 = 512;
+
+fn pager_cache_cap_bytes() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let default_mb = if crate::lowram::on() { 128 } else { 256 };
+        let mb = std::env::var("CLANCY_PAGER_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(default_mb, |n| n.min(PAGER_CACHE_MAX_MB));
+        tracing::info!(
+            cap_mb = mb,
+            "streamed memory: committed-block reuse cache ceiling (CLANCY_PAGER_CACHE_MB)"
+        );
+        mb << 20
+    })
+}
+
+fn effective_cache_cap_bytes() -> u64 {
+    crate::lowram::ram_cache_cap(pager_cache_cap_bytes())
+}
+
 struct State {
     base: usize,
     pages: u32,
@@ -1156,9 +1181,21 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    /// Freed blocks whose first `committed` pages remain committed for
+    /// lock-step reuse without `MEM_DECOMMIT`/`MEM_COMMIT`/demand-zero page
+    /// faults: per order `0..=PAGER_CACHE_MAX_ORDER`, `(page, committed, ts)`.
+    committed_free: Vec<Vec<(u32, u32, u64)>>,
+    /// Total bytes currently held committed in `committed_free`.
+    cached_committed_bytes: u64,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.evict_all_cached();
+    }
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -1196,6 +1233,8 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            committed_free: vec![Vec::new(); PAGER_CACHE_MAX_ORDER + 1],
+            cached_committed_bytes: 0,
             counted: 0,
         }
     }
@@ -1227,31 +1266,180 @@ impl State {
         written
     }
 
+    /// Evicts the oldest entry across all cached orders, decommitting its pages
+    /// and returning its buddy range so larger allocations can coalesce cleanly.
+    fn evict_one_cached(&mut self) -> bool {
+        self.evict_for(u64::MAX)
+    }
+
+    /// Under a byte limit, avoid throwing away an entire large, warm block
+    /// for a small overrun. Only split *fully committed* buddies, at most
+    /// down to 1 MiB to keep VirtualFree calls and fragmentation bounded.
+    /// Address-space pressure still returns a whole block to the buddy list.
+    fn evict_for(&mut self, excess: u64) -> bool {
+        let Some(mut order) = self.committed_free.iter().enumerate()
+            .filter_map(|(order, list)| list.first().map(|e| (order, e.2)))
+            .min_by_key(|&(_, ts)| ts).map(|(order, _)| order) else { return false };
+        let (mut page, mut committed, ts) = self.committed_free[order].remove(0);
+        while committed == 1u32 << order && u64::from(committed) * PAGE as u64 / 2 >= excess.max(1 << 20) {
+            order -= 1;
+            committed /= 2;
+            self.insert_warm(order, page, committed, ts);
+            page += committed;
+        }
+        self.cached_committed_bytes -= u64::from(committed) * PAGE as u64;
+        self.decommit(page, committed);
+        self.buddy.give(page, order);
+        true
+    }
+
+    fn insert_warm(&mut self, order: usize, page: u32, committed: u32, ts: u64) {
+        let list = &mut self.committed_free[order];
+        // A split inherits its parent's age. The oldest must stay at index zero.
+        let i = list.partition_point(|e| e.2 <= ts);
+        list.insert(i, (page, committed, ts));
+    }
+
+    fn evict_all_cached(&mut self) {
+        for (order, list) in self.committed_free.iter_mut().enumerate() {
+            for (page, committed, _) in list.drain(..) {
+                Self::decommit_at(self.base, page, committed);
+                self.buddy.give(page, order);
+            }
+        }
+        self.cached_committed_bytes = 0;
+    }
+
+    /// Both halves must already be safe for reuse. A cached buddy describes
+    /// a single committed prefix. Only a completely committed left half can
+    /// precede a non-empty right half, or we would expose a hole to writes.
+    fn cache_warm(&mut self, mut page: u32, mut order: usize, mut committed: u32, now: u64) {
+        self.cached_committed_bytes += u64::from(committed) * PAGE as u64;
+        while order < PAGER_CACHE_MAX_ORDER {
+            let width = 1u32 << order;
+            let sibling = page ^ width;
+            if page < sibling && committed != width {
+                break;
+            }
+            let list = &mut self.committed_free[order];
+            let Some(i) = list.iter().rposition(|&(p, _, _)| p == sibling) else { break };
+            if sibling < page && list[i].1 != width {
+                break;
+            }
+            let (_, other, _) = list.remove(i);
+            page = page.min(sibling);
+            committed += other;
+            order += 1;
+        }
+        self.insert_warm(order, page, committed, now);
+    }
+
+    /// Keeps a freed block's committed pages warm in `committed_free` within
+    /// the current cap, or immediately decommits and returns it to `buddy`.
+    fn recycle_or_decommit(&mut self, page: u32, order: usize, committed: u32) {
+        let bytes = committed as u64 * PAGE as u64;
+        let cap = effective_cache_cap_bytes();
+        if committed > 0 && order <= PAGER_CACHE_MAX_ORDER && bytes <= cap {
+            while self.cached_committed_bytes + bytes > cap {
+                if !self.evict_for(self.cached_committed_bytes + bytes - cap) {
+                    break;
+                }
+            }
+            if self.cached_committed_bytes + bytes <= cap {
+                self.cache_warm(page, order, committed, crate::host::now_ms());
+                return;
+            }
+        }
+        self.decommit(page, committed);
+        self.buddy.give(page, order);
+    }
+
+    /// Takes a warm committed block of `order` (splitting a larger cached block
+    /// if needed) with at least `needed_committed` committed pages.
+    /// Returns `Ok(None)` on cache miss and `Err(())` if extending an existing
+    /// cached block's commit failed.
+    fn take_cached_block(&mut self, order: usize, needed_committed: u32) -> Result<Option<(u32, u32)>, ()> {
+        if order > PAGER_CACHE_MAX_ORDER {
+            return Ok(None);
+        }
+        // A short, same-order prefix can require fresh commits on every cycle.
+        // Prefer the smallest order with full coverage before extending anything.
+        let mut best = None;
+        for k in order..=PAGER_CACHE_MAX_ORDER {
+            let list = &self.committed_free[k];
+            if list.is_empty() { continue; }
+            let idx = list.iter().rposition(|e| e.1 == needed_committed).unwrap_or_else(|| {
+                list.iter().enumerate().rev()
+                    .min_by_key(|(_, e)| (needed_committed.saturating_sub(e.1), e.1))
+                    .map(|(i, _)| i).unwrap()
+            });
+            let deficit = needed_committed.saturating_sub(list[idx].1);
+            if best.is_none_or(|(_, _, previous)| deficit < previous) {
+                best = Some((k, idx, deficit));
+            }
+            if deficit == 0 { break; }
+        }
+        let Some((mut k, idx, _)) = best else { return Ok(None) };
+        let (page, mut comm, ts) = self.committed_free[k].remove(idx);
+        while k > order {
+            k -= 1;
+            let half = 1u32 << k;
+            let right = comm.saturating_sub(half);
+            if right == 0 {
+                self.buddy.give(page + half, k);
+            } else {
+                self.insert_warm(k, page + half, right, ts);
+            }
+            comm = comm.min(half);
+        }
+        self.cached_committed_bytes -= u64::from(comm) * PAGE as u64;
+        crate::hitch::PAGER_REUSE.fetch_add(u64::from(comm.min(needed_committed)) * PAGE as u64, Relaxed);
+        if comm >= needed_committed {
+            return Ok(Some((page, comm)));
+        }
+        if !self.commit(page + comm, needed_committed - comm) {
+            self.decommit(page, comm);
+            self.buddy.give(page, order);
+            return Err(());
+        }
+        Ok(Some((page, needed_committed)))
+    }
+
+    fn take_buddy_or_evict(&mut self, order: usize) -> Option<u32> {
+        loop {
+            if let Some(page) = self.buddy.take(order) {
+                return Some(page);
+            }
+            if !self.evict_one_cached() {
+                return None;
+            }
+        }
+    }
+
     /// A block nothing holds any more, its first `committed` pages
-    /// committed, goes back to the free ones and its pages to the system,
+    /// committed, goes back to the warm cache or back to the system,
     /// unless a storage read still writes it: then it rests as it is.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
-            self.buddy.give(page, order);
+            self.recycle_or_decommit(page, order, committed);
         }
     }
 
-    /// The resting blocks whose reads are done go back to the free ones.
+    /// The resting blocks whose reads are done go back to the free/cached ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let mut ready = Vec::new();
         settle_resting(
-            resting,
+            &mut self.resting,
             |page, order| Self::written_at(base, page, order),
-            |page, order, committed| {
-                Self::decommit_at(base, page, committed);
-                buddy.give(page, order);
-            },
+            |page, order, committed| ready.push((page, order, committed)),
         );
+        for (page, order, committed) in ready {
+            self.recycle_or_decommit(page, order, committed);
+        }
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
@@ -1282,6 +1470,7 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
+        crate::hitch::PAGER_COMMIT.fetch_add(len as u64, Relaxed);
         COMMITTED.fetch_add(len as u64, Relaxed);
         true
     }
@@ -1313,6 +1502,7 @@ impl State {
             return;
         }
         add(DECOMMITS, 1);
+        crate::hitch::PAGER_DECOMMIT.fetch_add(len as u64, Relaxed);
         COMMITTED.fetch_sub(len as u64, Relaxed);
     }
 
@@ -1321,16 +1511,26 @@ impl State {
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
-        let Some(page) = self.buddy.take(order) else {
-            refuse(REFUSED_ROOM, round64k(bytes));
-            return None;
+        let needed = (round64k(bytes) / PAGE as u64) as u32;
+        let (page, committed) = match self.take_cached_block(order, needed) {
+            Ok(Some(hit)) => hit,
+            Ok(None) => {
+                let Some(page) = self.take_buddy_or_evict(order) else {
+                    refuse(REFUSED_ROOM, round64k(bytes));
+                    return None;
+                };
+                if !self.commit(page, needed) {
+                    self.buddy.give(page, order);
+                    refuse(REFUSED_ROOM, round64k(bytes));
+                    return None;
+                }
+                (page, needed)
+            }
+            Err(()) => {
+                refuse(REFUSED_ROOM, round64k(bytes));
+                return None;
+            }
         };
-        let committed = (round64k(bytes) / PAGE as u64) as u32;
-        if !self.commit(page, committed) {
-            self.buddy.give(page, order);
-            refuse(REFUSED_ROOM, round64k(bytes));
-            return None;
-        }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
         self.counted += round64k(bytes);
         Some(self.address(page))
@@ -1411,15 +1611,25 @@ impl State {
             return None;
         }
         self.settle();
-        let Some(page) = self.buddy.take(0) else {
-            refuse(REFUSED_ROOM, asked);
-            return None;
+        let page = match self.take_cached_block(0, 1) {
+            Ok(Some((page, _))) => page,
+            Ok(None) => {
+                let Some(page) = self.take_buddy_or_evict(0) else {
+                    refuse(REFUSED_ROOM, asked);
+                    return None;
+                };
+                if !self.commit(page, 1) {
+                    self.buddy.give(page, 0);
+                    refuse(REFUSED_ROOM, asked);
+                    return None;
+                }
+                page
+            }
+            Err(()) => {
+                refuse(REFUSED_ROOM, asked);
+                return None;
+            }
         };
-        if !self.commit(page, 1) {
-            self.buddy.give(page, 0);
-            refuse(REFUSED_ROOM, asked);
-            return None;
-        }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
@@ -1521,9 +1731,14 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     drop(t);
     if done {
         REFUSAL_STREAK.set((0, 0));
-    } else if past_refusal_burst(GIVEN_BACK.load(Relaxed)) {
-        // Out of the title's lock: the threads that give memory back get it and the core.
-        std::thread::yield_now();
+    } else {
+        let seen = GIVEN_BACK.load(Acquire);
+        match refusal_action(seen) {
+            RefusalAction::None => {}
+            // Out of the title's lock: the threads that give memory back get it and the core.
+            RefusalAction::Yield => std::thread::yield_now(),
+            RefusalAction::Wait => wait_for_given_back(seen),
+        }
     }
     done
 }
@@ -1537,27 +1752,80 @@ static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 /// trying a smaller level of detail) goes back to it at once.
 const REFUSAL_BURST: u32 = 16;
 
+/// Refusals in a row with nothing given back between them before a spinning
+/// thread waits briefly on [`REFUSAL_WAIT`] (woken immediately by `free_map`)
+/// instead of hammering the pager lock with `yield_now()` hundreds of
+/// thousands of times per second.
+const REFUSAL_YIELD_END: u32 = 32;
+const REFUSAL_WAIT_MS: u64 = 1;
+
+static REFUSAL_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static REFUSAL_WAIT: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static PAGER_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn wait_us_total() -> u64 {
+    PAGER_WAIT_US.load(Relaxed)
+}
+
 thread_local! {
     /// This thread's refusals in a row, and the count of [`GIVEN_BACK`] at the last one.
     static REFUSAL_STREAK: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Counts a refusal of this thread's, `given_back` the count of releases
-/// that gave memory back as it is now; true once the streak is past
-/// [`REFUSAL_BURST`].
-///
-/// With the pool full, the title's streaming threads (its frame thread
-/// among them) try their hand-outs again in a tight loop, each try taking
-/// the title's lock and a core from the threads that would free memory. Past
-/// the burst the refused thread yields: a yield returns at once when no other
-/// thread is ready to run, and never sleeps out a timer tick as a timed wait
-/// would (about 15.6 ms on Windows), so the title's frame thread is never held.
-/// A release in between starts the streak again.
-fn past_refusal_burst(given_back: u64) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusalAction {
+    None,
+    Yield,
+    Wait,
+}
+
+fn refusal_action(given_back: u64) -> RefusalAction {
     let (seen, streak) = REFUSAL_STREAK.get();
     let streak = if streak == 0 || seen != given_back { 1 } else { streak.saturating_add(1) };
     REFUSAL_STREAK.set((given_back, streak));
-    streak > REFUSAL_BURST
+    if streak <= REFUSAL_BURST {
+        RefusalAction::None
+    } else if streak <= REFUSAL_YIELD_END {
+        RefusalAction::Yield
+    } else {
+        RefusalAction::Wait
+    }
+}
+
+fn wait_for_given_back(seen: u64) {
+    struct WaiterGuard;
+    impl Drop for WaiterGuard {
+        fn drop(&mut self) {
+            REFUSAL_WAITERS.fetch_sub(1, AcqRel);
+        }
+    }
+    REFUSAL_WAITERS.fetch_add(1, AcqRel);
+    let _guard = WaiterGuard;
+    let lock = REFUSAL_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+    if GIVEN_BACK.load(Acquire) == seen {
+        let t0 = std::time::Instant::now();
+        let _ = REFUSAL_WAIT.1.wait_timeout(lock, Duration::from_millis(REFUSAL_WAIT_MS));
+        let elapsed = t0.elapsed();
+        PAGER_WAIT_US.fetch_add(elapsed.as_micros() as u64, Relaxed);
+        crate::hitch::note(&crate::hitch::PAGER_WAIT, elapsed);
+    }
+}
+
+fn notify_refusal_waiters() {
+    if REFUSAL_WAITERS.load(Acquire) == 0 {
+        return;
+    }
+    let lock = REFUSAL_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+    drop(lock);
+    REFUSAL_WAIT.1.notify_all();
+}
+
+/// Counts a refusal of this thread's, `given_back` the count of releases
+/// that gave memory back as it is now; true once the streak is past
+/// [`REFUSAL_BURST`].
+#[cfg(test)]
+fn past_refusal_burst(given_back: u64) -> bool {
+    refusal_action(given_back) != RefusalAction::None
 }
 
 /// [`alloc_map`] under the title's lock, `t`.
@@ -1721,8 +1989,11 @@ pub unsafe fn free_map(map: *mut u8) {
         }
     }
     t.settle();
+    drop(g);
+    drop(t);
     // Refused threads start their streak again: something may fit now.
-    GIVEN_BACK.fetch_add(1, Relaxed);
+    GIVEN_BACK.fetch_add(1, Release);
+    notify_refusal_waiters();
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -2016,6 +2287,35 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
     elastic_step(REFUSED_FOR_BUDGET.load(Relaxed), card, room, target)
 }
 
+fn prefill_stream(base: u64, now: u64, most: u64, used: u64, spare: u64) -> Option<u64> {
+    // Only one proactive 32 MiB step, with hysteresis. Count real VRAM headroom,
+    // not potentially reusable texture heaps, against the already guarded target.
+    if base == 0 || now > base + ELASTIC_STEP || most <= base || used > now { return None; }
+    if now == base && used + ELASTIC_STEP / 2 >= base && spare >= 2 * ELASTIC_STEP {
+        return Some((base + ELASTIC_STEP).min(most));
+    }
+    if now > base && used + ELASTIC_STEP >= base && spare >= ELASTIC_STEP {
+        return Some(now);
+    }
+    None
+}
+
+#[test]
+fn r15_stream_reserve_needs_real_room_and_respects_the_arena() {
+    let base = 3000 << 20;
+    let step = ELASTIC_STEP;
+    assert_eq!(prefill_stream(base, base, base + step, base, step), None);
+    assert_eq!(prefill_stream(base, base, base + step, base - step, 4 * step), None);
+    assert_eq!(prefill_stream(base, base, base + step / 2, base - step / 2, 2 * step), Some(base + step / 2));
+    assert_eq!(prefill_stream(base, base + step, base + step * 3, base, step), Some(base + step));
+    assert_eq!(prefill_stream(base, base + step, base + step * 3, base, 0), None);
+    assert_eq!(prefill_stream(base, base + step, base + step * 3, base - 2 * step, 3 * step), None);
+}
+
+pub(crate) fn stream_counters() -> (u64, u64) {
+    (REFUSED_FOR_BUDGET.load(Relaxed), ELASTIC_NOW.load(Relaxed) >> 20)
+}
+
 /// [`elastic_tick`] with `total` refusals for the budget since the start. The
 /// elastic budget steps from its own value ([`ELASTIC_NOW`]), not from the
 /// title's, which a loan may have raised; the title's then follows it under
@@ -2042,7 +2342,12 @@ fn elastic_step(total: u64, card: u64, room: u64, target: u64) -> Option<u64> {
             most >> 20
         );
     }
-    let next = elastic_next(now, base, most, used, refused, calm, card, room, target);
+    let prefill = if refused == 0 && crate::r15() && BUDGET_FROM.load(Relaxed) == BUDGET_AUTO
+        && crate::cardmem::session_guard() && !crate::cardmem::sustained_spill()
+        && !crate::lowram::commit_tight() && !crate::lowram::physical_tight() {
+        prefill_stream(base, now, most, used, target.saturating_sub(card))
+    } else { None };
+    let next = prefill.unwrap_or_else(|| elastic_next(now, base, most, used, refused, calm, card, room, target));
     if next == now {
         return None;
     }
@@ -2332,6 +2637,65 @@ fn given_up_line(bytes: u64, since: Option<std::time::Duration>) -> String {
     )
 }
 
+const TRIM_STEP_BYTES: u64 = 16 << 20;
+const TRIM_STEP_BLOCKS: usize = 8;
+
+fn trim_committed_at(s: &mut State, now: u64, idle_ms: u64, cap: u64) -> usize {
+    if cap == 0 {
+        let count: usize = s.committed_free.iter().map(Vec::len).sum();
+        s.evict_all_cached();
+        return count;
+    }
+    let base = s.base;
+    let mut evicted = Vec::new();
+    let mut evicted_bytes = 0u64;
+    'outer: for (order, list) in s.committed_free.iter_mut().enumerate() {
+        let mut i = 0;
+        while i < list.len() {
+            if now.saturating_sub(list[i].2) >= idle_ms {
+                let (page, committed, _) = list.remove(i);
+                let block_bytes = committed as u64 * PAGE as u64;
+                s.cached_committed_bytes = s.cached_committed_bytes.saturating_sub(block_bytes);
+                evicted.push((order, page, committed));
+                evicted_bytes += block_bytes;
+                if evicted.len() >= TRIM_STEP_BLOCKS || evicted_bytes >= TRIM_STEP_BYTES {
+                    break 'outer;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let mut count = evicted.len();
+    for (order, page, committed) in evicted {
+        State::decommit_at(base, page, committed);
+        s.buddy.give(page, order);
+    }
+    while s.cached_committed_bytes > cap && count < TRIM_STEP_BLOCKS && evicted_bytes < TRIM_STEP_BYTES {
+        let before = s.cached_committed_bytes;
+        if !s.evict_for(s.cached_committed_bytes - cap) {
+            break;
+        }
+        count += 1;
+        evicted_bytes += before.saturating_sub(s.cached_committed_bytes);
+    }
+    count
+}
+
+/// Releases the cached committed blocks on commit pressure or after sitting
+/// idle longer than `PAGER_CACHE_IDLE_MS`. Called once a second from `host::sweep`.
+pub(crate) fn trim_committed() {
+    // A busy streaming allocator takes priority over idle maintenance.
+    let mut g = match STATE.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    let Some(s) = g.as_mut() else { return };
+    s.settle();
+    trim_committed_at(s, crate::host::now_ms(), PAGER_CACHE_IDLE_MS, effective_cache_cap_bytes());
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -2510,6 +2874,40 @@ mod tests {
         // A hand-out that succeeded ends the streak.
         REFUSAL_STREAK.set((0, 0));
         assert!(!past_refusal_burst(8));
+    }
+
+    #[test]
+    fn refusal_action_escalates_from_none_to_yield_then_wait_and_resets() {
+        REFUSAL_STREAK.set((0, 0));
+        for _ in 0..REFUSAL_BURST {
+            assert_eq!(refusal_action(42), RefusalAction::None);
+        }
+        for _ in REFUSAL_BURST..REFUSAL_YIELD_END {
+            assert_eq!(refusal_action(42), RefusalAction::Yield);
+        }
+        assert_eq!(refusal_action(42), RefusalAction::Wait);
+        assert_eq!(refusal_action(42), RefusalAction::Wait);
+        assert_eq!(refusal_action(43), RefusalAction::None);
+    }
+
+    #[test]
+    fn refusal_wait_returns_immediately_on_stale_seen_or_when_notified() {
+        let base = GIVEN_BACK.load(Acquire);
+        // Already advanced: must not block even with no notifier.
+        let t0 = Instant::now();
+        wait_for_given_back(base.wrapping_sub(1));
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // Matches current count: wakes promptly on free_map notification.
+        let waiter = std::thread::spawn(move || {
+            wait_for_given_back(base);
+        });
+        while REFUSAL_WAITERS.load(Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        GIVEN_BACK.store(base + 1, Release);
+        notify_refusal_waiters();
+        waiter.join().unwrap();
     }
 
     thread_local! {
@@ -3853,6 +4251,366 @@ mod tests {
         );
         // And with them said, further reports with nothing new are quiet.
         assert_eq!(g.note(t0 + Duration::from_secs(200), 20 * MIB), None);
+    }
+
+    /// Alternating sizes exercise a burst of small loads followed by a large one.
+    /// Run alone so the Windows process-wide fault delta is meaningful.
+    #[test]
+    #[ignore = "standalone Windows memory benchmark"]
+    fn warm_buddy_fault_bench() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let faults = || {
+            let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+            // SAFETY: valid local process and matching structure size.
+            assert_ne!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) }, 0);
+            c.PageFaultCount
+        };
+        const N: usize = 256;
+        let _serial = title_of_statics(0, 2 * (N * PAGE) as u64);
+        // SAFETY: private reservation, freed after the state is dropped.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), N * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, N as u32);
+        let round = |st: &mut State, parts: usize| {
+            let mut addresses = [0; 16];
+            let bytes = (N * PAGE / parts) as u64;
+            for ptr in &mut addresses[..parts] {
+                *ptr = st.block(bytes, Kind::Cpu).unwrap();
+                for off in (0..bytes as usize).step_by(4096) {
+                    // SAFETY: one byte of each live writable page within this block.
+                    unsafe { ((*ptr + off) as *mut u8).write_volatile(17) };
+                }
+            }
+            for ptr in &addresses[..parts] {
+                st.unblock(*ptr, bytes, Kind::Cpu, "benchmark").unwrap();
+            }
+        };
+        round(&mut st, 1);
+        let n0 = faults();
+        let c0 = FRAME[COMMITS].load(Relaxed);
+        let d0 = FRAME[DECOMMITS].load(Relaxed);
+        let t = std::time::Instant::now();
+        for _ in 0..32 {
+            round(&mut st, 16);
+            round(&mut st, 1);
+        }
+        let elapsed = t.elapsed();
+        let delta = faults().wrapping_sub(n0);
+        println!("pager benchmark: 32 cycles, 16 MiB -> 16 x 1 MiB -> 16 MiB, faults={delta}, commits={}, decommits={}, elapsed_us={}", FRAME[COMMITS].load(Relaxed) - c0, FRAME[DECOMMITS].load(Relaxed) - d0, elapsed.as_micros());
+        drop(st);
+        // SAFETY: reservation no longer referenced.
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn warm_siblings_join_in_either_order_but_never_bridge_an_uncommitted_gap() {
+        for (lo, hi, reverse, joined) in [(2, 2, false, true), (2, 1, true, true),
+                                         (1, 2, false, false), (1, 1, true, false)] {
+            let mut s = State::new(0, 4);
+            assert_eq!(s.buddy.take(2), Some(0));
+            // This test exercises only metadata, without calling the system.
+            let (first, second) = if reverse { ((2, hi), (0, lo)) } else { ((0, lo), (2, hi)) };
+            s.cache_warm(first.0, 1, first.1, 5);
+            s.cache_warm(second.0, 1, second.1, 7);
+            let bytes = s.cached_committed_bytes;
+            let result = (s.committed_free[1].len(), s.committed_free[2].clone());
+            s.committed_free.clear();
+            s.cached_committed_bytes = 0;
+            assert_eq!(bytes, u64::from(lo + hi) * PAGE as u64);
+            if joined {
+                assert_eq!(result, (0, vec![(0, lo + hi, 7)]));
+            } else {
+                assert_eq!(result, (2, vec![]));
+            }
+        }
+    }
+
+    #[test]
+    fn r15_a_full_larger_buddy_beats_a_short_same_order_prefix() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(0, 16 * PAGE as u64);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 16 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, 16);
+        let prefix = st.block((3 * PAGE) as u64, Kind::Cpu).unwrap();
+        let full = st.block((8 * PAGE) as u64, Kind::Cpu).unwrap();
+        st.unblock(prefix, (3 * PAGE) as u64, Kind::Cpu, "test").unwrap();
+        st.unblock(full, (8 * PAGE) as u64, Kind::Cpu, "test").unwrap();
+        let commits = FRAME[COMMITS].load(Relaxed);
+        let part = st.block((4 * PAGE) as u64, Kind::Cpu).unwrap();
+        assert_eq!(part, full);
+        assert_eq!(FRAME[COMMITS].load(Relaxed), commits);
+        assert_eq!(st.cached_committed_bytes, (7 * PAGE) as u64);
+        st.unblock(part, (4 * PAGE) as u64, Kind::Cpu, "test").unwrap();
+        assert_eq!(st.cached_committed_bytes, (11 * PAGE) as u64);
+        drop(st);
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn r15_small_excess_does_not_discard_a_whole_warm_slab() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(0, 256 * PAGE as u64);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 128 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, 128);
+        let size = (128 * PAGE) as u64;
+        let big = st.block(size, Kind::Cpu).unwrap();
+        st.unblock(big, size, Kind::Cpu, "test").unwrap();
+        assert!(st.evict_for(PAGE as u64));
+        assert_eq!(st.cached_committed_bytes, size - (1 << 20));
+        let commits = FRAME[COMMITS].load(Relaxed);
+        let mut warm = Vec::new();
+        for _ in 0..7 { warm.push(st.block(1 << 20, Kind::Cpu).unwrap()); }
+        assert_eq!(FRAME[COMMITS].load(Relaxed), commits);
+        for p in warm { st.unblock(p, 1 << 20, Kind::Cpu, "test").unwrap(); }
+        st.evict_all_cached();
+        assert_eq!(st.buddy.take(7), Some(0));
+        drop(st);
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+
+    #[test]
+    #[ignore = "isolated Windows memory benchmark; run alone"]
+    fn r15_pager_replay() {
+        use windows_sys::Win32::System::{
+            Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree},
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        };
+        fn pf() -> u32 {
+            let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+            assert_ne!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) }, 0);
+            c.PageFaultCount
+        }
+        let _serial = title_of_statics(0, 1024 << 20);
+        for mode in ["mixed", "bursts"] {
+            let pages = 16384;
+            let base = unsafe { VirtualAlloc(std::ptr::null(), pages * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+            assert_ne!(base, 0);
+            let mut st = State::new(base, pages as u32);
+            let mut slots = vec![None; 64];
+            let mut seed = 8727391u32;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as usize
+            };
+            let sizes = [1,1,2,2,3,4,5,7,8,10,12,16,17,24,31,32,40,48,64,80,96,128,192,256];
+            let mut bytes = 0u64;
+            let mut changes = 0;
+            let mut roll = || {
+                let i = next() % slots.len();
+                if let Some((ptr, len)) = slots[i].take() {
+                    st.unblock(ptr, len, Kind::Cpu, "replay").unwrap();
+                }
+                let count = if mode == "mixed" { sizes[next() % 20] }
+                    else { sizes[next() % (if (changes / 80) % 2 == 0 { 14 } else { 24 })] };
+                let len = (count * PAGE) as u64;
+                let ptr = st.block(len, Kind::Cpu).expect("replay allocation");
+                for off in (0..len as usize).step_by(4096) {
+                    unsafe { ((ptr + off) as *mut u8).write_volatile(77) };
+                }
+                slots[i] = Some((ptr, len));
+                changes += 1;
+                len
+            };
+            for _ in 0..400 { roll(); }
+            let start = std::time::Instant::now();
+            let before = pf();
+            let commits = FRAME[COMMITS].load(Relaxed);
+            let decommits = FRAME[DECOMMITS].load(Relaxed);
+            for _ in 0..4000 { bytes += roll(); }
+            let faults = pf().wrapping_sub(before);
+            println!("REPLAY mode={mode} cap={} MiB={} faults={faults} commits={} decommits={} ms={}",
+                effective_cache_cap_bytes() >> 20, bytes >> 20, FRAME[COMMITS].load(Relaxed)-commits,
+                FRAME[DECOMMITS].load(Relaxed)-decommits, start.elapsed().as_millis());
+            for (ptr, len) in slots.into_iter().flatten() { st.unblock(ptr, len, Kind::Cpu, "replay").unwrap(); }
+            st.evict_all_cached();
+            assert_eq!(st.buddy.take(14), Some(0));
+            drop(st);
+            assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+        }
+    }
+
+    #[test]
+    fn warm_buddies_rejoin_without_faulting_new_pages() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(0, 16 * PAGE as u64);
+        // SAFETY: private arena owned for the test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, 8);
+        let size = (PAGE * 8) as u64;
+        let big = st.block(size, Kind::Cpu).unwrap();
+        st.unblock(big, size, Kind::Cpu, "test").unwrap();
+        let c0 = FRAME[COMMITS].load(Relaxed);
+        let d0 = FRAME[DECOMMITS].load(Relaxed);
+        let mut pieces = [0; 8];
+        for ptr in &mut pieces {
+            *ptr = st.block(PAGE as u64, Kind::Cpu).unwrap();
+        }
+        for i in [7, 1, 4, 6, 3, 5, 0, 2] {
+            st.unblock(pieces[i], PAGE as u64, Kind::Cpu, "test").unwrap();
+        }
+        assert_eq!(st.cached_committed_bytes, size);
+        assert_eq!(st.committed_free[3].len(), 1);
+        assert_eq!(st.block(size, Kind::Cpu), Some(big));
+        assert_eq!(st.cached_committed_bytes, 0);
+        assert_eq!(FRAME[COMMITS].load(Relaxed), c0);
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), d0);
+        st.unblock(big, size, Kind::Cpu, "test").unwrap();
+        drop(st);
+        // SAFETY: no outstanding blocks.
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn committed_cache_reuses_splits_and_evicts_to_avoid_refusals() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(0, 16 * PAGE as u64);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        *state() = Some(State::new(base, 8));
+
+        let c0 = FRAME[COMMITS].load(Relaxed);
+        let d0 = FRAME[DECOMMITS].load(Relaxed);
+
+        // Allocate a 4-page block (order 2), write sentinel, free it -> stays cached with 0 decommits.
+        let mut m4 = map_of(&[4 * PAGE as u64]);
+        assert!(unsafe { alloc_map(m4.as_mut_ptr()) });
+        let addr4 = unsafe { chunk(m4.as_mut_ptr(), 0).add(1).read_unaligned() } as usize;
+        unsafe { (addr4 as *mut u64).write(0xCAFE_BABE_1234_5678) };
+        unsafe { free_map(m4.as_mut_ptr()) };
+
+        let c1 = FRAME[COMMITS].load(Relaxed);
+        let d1 = FRAME[DECOMMITS].load(Relaxed);
+        assert_eq!(c1 - c0, 1);
+        assert_eq!(d1 - d0, 0);
+
+        // Reallocate exact same size -> zero commits/decommits, warm pages still hold data.
+        assert!(unsafe { alloc_map(m4.as_mut_ptr()) });
+        let addr4_b = unsafe { chunk(m4.as_mut_ptr(), 0).add(1).read_unaligned() } as usize;
+        assert_eq!(addr4_b, addr4);
+        assert_eq!(unsafe { (addr4_b as *const u64).read() }, 0xCAFE_BABE_1234_5678);
+        assert_eq!(FRAME[COMMITS].load(Relaxed) - c0, 1);
+        unsafe { free_map(m4.as_mut_ptr()) };
+
+        // Split the cached 4-page block (order 2) into a 1-page block (order 0) with 0 commits.
+        let mut m1 = map_of(&[PAGE as u64]);
+        assert!(unsafe { alloc_map(m1.as_mut_ptr()) });
+        assert_eq!(FRAME[COMMITS].load(Relaxed) - c0, 1);
+        unsafe { free_map(m1.as_mut_ptr()) };
+
+        // Request an 8-page block (order 3) -> evicts cached pieces back into Buddy and succeeds!
+        let mut m8 = map_of(&[8 * PAGE as u64]);
+        assert!(unsafe { alloc_map(m8.as_mut_ptr()) });
+        unsafe { free_map(m8.as_mut_ptr()) };
+
+        *state() = None;
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn trim_committed_caps_idle_eviction_per_sweep() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(0, 64 * PAGE as u64);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 32 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        *state() = Some(State::new(base, 32));
+
+        let mut maps = Vec::new();
+        for _ in 0..20 {
+            let mut m = map_of(&[PAGE as u64]);
+            assert!(unsafe { alloc_map(m.as_mut_ptr()) });
+            maps.push(m);
+        }
+        // Keep odd siblings live so this checks the per-sweep cap independently of merging.
+        for m in maps.iter_mut().step_by(2) {
+            unsafe { free_map(m.as_mut_ptr()) };
+        }
+
+        let future = crate::host::now_ms() + PAGER_CACHE_IDLE_MS + 10_000;
+        let first = {
+            let mut g = state();
+            let st = g.as_mut().unwrap();
+            assert_eq!(st.committed_free[0].len(), 10);
+            trim_committed_at(st, future, PAGER_CACHE_IDLE_MS, 128 << 20)
+        };
+        assert_eq!(first, TRIM_STEP_BLOCKS);
+        let second = {
+            let mut g = state();
+            let st = g.as_mut().unwrap();
+            assert_eq!(st.committed_free[0].len(), 2);
+            let n = trim_committed_at(st, future + 1000, PAGER_CACHE_IDLE_MS, 128 << 20);
+            assert!(st.committed_free[0].is_empty());
+            assert_eq!(st.cached_committed_bytes, 0);
+            n
+        };
+        assert_eq!(second, 2);
+        for m in maps.iter_mut().skip(1).step_by(2) {
+            unsafe { free_map(m.as_mut_ptr()) };
+        }
+
+        *state() = None;
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn trim_committed_caps_over_cap_eviction_per_sweep_unless_zero() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(0, 64 * PAGE as u64);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 32 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        *state() = Some(State::new(base, 32));
+
+        let mut maps = Vec::new();
+        for _ in 0..20 {
+            let mut m = map_of(&[PAGE as u64]);
+            assert!(unsafe { alloc_map(m.as_mut_ptr()) });
+            maps.push(m);
+        }
+        for m in maps.iter_mut().step_by(2) {
+            unsafe { free_map(m.as_mut_ptr()) };
+        }
+
+        let now = crate::host::now_ms();
+        let small_cap = PAGE as u64;
+        let first = {
+            let mut g = state();
+            let st = g.as_mut().unwrap();
+            assert_eq!(st.committed_free[0].len(), 10);
+            trim_committed_at(st, now, PAGER_CACHE_IDLE_MS, small_cap)
+        };
+        assert_eq!(first, TRIM_STEP_BLOCKS);
+        let second = {
+            let mut g = state();
+            let st = g.as_mut().unwrap();
+            assert_eq!(st.committed_free[0].len(), 2);
+            let n = trim_committed_at(st, now, PAGER_CACHE_IDLE_MS, small_cap);
+            assert_eq!(st.committed_free[0].len(), 1);
+            assert_eq!(st.cached_committed_bytes, small_cap);
+            n
+        };
+        assert_eq!(second, 1);
+
+        // Passing cap == 0 drains all remaining cached blocks at once.
+        {
+            let mut g = state();
+            let st = g.as_mut().unwrap();
+            assert_eq!(trim_committed_at(st, now, PAGER_CACHE_IDLE_MS, 0), 1);
+            assert_eq!(st.cached_committed_bytes, 0);
+        }
+        for m in maps.iter_mut().skip(1).step_by(2) {
+            unsafe { free_map(m.as_mut_ptr()) };
+        }
+
+        *state() = None;
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

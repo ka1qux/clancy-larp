@@ -18,7 +18,8 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -141,6 +142,91 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
     /// Pixel shader uses `discard` (`db_shader_control` kill bit).
     pub(crate) kills: bool,
+    /// Translated DXIL bytecode kept until trimmed ([`trim_cold_dxil`]), then
+    /// reloaded transparently from `crate::shader_cache` on demand.
+    dxil: RwLock<Option<Arc<[u8]>>>,
+    dxil_used_ms: AtomicU64,
+    dxil_pinned: bool,
+}
+
+impl Translated {
+    /// Moves `host.dxil` into the trimmable slot, pinning shaders that have no
+    /// cached disk entry to reload from (replacements or empty-container mocks).
+    pub(crate) fn seal_dxil(&mut self, pinned: bool) {
+        let bytes = std::mem::take(&mut self.host.dxil);
+        *self.dxil.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(bytes));
+        self.dxil_used_ms.store(crate::host::now_ms(), Relaxed);
+        self.dxil_pinned = pinned;
+    }
+
+    pub(crate) fn peek_dxil(&self) -> Option<Arc<[u8]>> {
+        let guard = self.dxil.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = guard.as_ref() {
+            self.dxil_used_ms.store(crate::host::now_ms(), Relaxed);
+            return Some(Arc::clone(bytes));
+        }
+        drop(guard);
+        if !self.host.dxil.is_empty() {
+            self.dxil_used_ms.store(crate::host::now_ms(), Relaxed);
+            return Some(Arc::from(self.host.dxil.as_slice()));
+        }
+        None
+    }
+
+    /// Clears retained DXIL bytes after pipeline creation so linked duplicates
+    /// do not remain in RAM.
+    pub(crate) fn clear_dxil(&self) {
+        *self.dxil.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Builds a linked per-pipeline `Translated` inheriting metadata from `self`
+    /// with pruned `host` bytecode sealed in its transient DXIL slot.
+    pub(crate) fn with_linked_host(&self, host: clancy_shader::emit::HostShader) -> Self {
+        let mut out = Self {
+            host,
+            used: self.used.clone(),
+            stores: self.stores,
+            stores_by_address: self.stores_by_address,
+            stores_images: self.stores_images,
+            threads: self.threads,
+            replaced: false,
+            kills: self.kills,
+            dxil: RwLock::new(None),
+            dxil_used_ms: AtomicU64::new(0),
+            dxil_pinned: true,
+        };
+        out.seal_dxil(true);
+        out
+    }
+
+    /// Stores freshly reloaded DXIL unless another thread already populated the slot;
+    /// returns the stored bytes and the byte count newly added to RAM (`0` on race).
+    fn store_dxil(&self, bytes: Vec<u8>) -> (Arc<[u8]>, usize) {
+        let mut guard = self.dxil.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            self.dxil_used_ms.store(crate::host::now_ms(), Relaxed);
+            return (Arc::clone(existing), 0);
+        }
+        let len = bytes.len();
+        let arc: Arc<[u8]> = Arc::from(bytes);
+        *guard = Some(Arc::clone(&arc));
+        self.dxil_used_ms.store(crate::host::now_ms(), Relaxed);
+        (arc, len)
+    }
+
+    fn trim_dxil(&self, now_ms: u64, min_idle_ms: u64) -> Option<Arc<[u8]>> {
+        if self.dxil_pinned || now_ms.saturating_sub(self.dxil_used_ms.load(Relaxed)) < min_idle_ms {
+            return None;
+        }
+        let guard = self.dxil.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref()?;
+        drop(guard);
+        let mut guard = self.dxil.write().unwrap_or_else(|e| e.into_inner());
+        if now_ms.saturating_sub(self.dxil_used_ms.load(Relaxed)) < min_idle_ms {
+            return None;
+        }
+        guard.take()
+    }
 }
 
 impl Shader {
@@ -266,7 +352,10 @@ impl Shader {
                         }
                     }
                 }
-                done.ok()
+                done.ok().map(|mut t| {
+                    t.seal_dxil(t.replaced || self.container.is_empty());
+                    t
+                })
             },
         )
     }
@@ -285,9 +374,10 @@ impl Shader {
             let done = translate(&self.container, false);
             drop(zone);
             match done {
-                Ok(t) => {
+                Ok(mut t) => {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    t.seal_dxil(self.container.is_empty());
                     Some(t)
                 }
                 Err(e) => {
@@ -328,7 +418,7 @@ impl Shader {
                 let done = translate(&self.container, true);
                 drop(zone);
                 match done {
-                    Ok(t) => {
+                    Ok(mut t) => {
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -339,6 +429,7 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
+                        t.seal_dxil(self.container.is_empty());
                         Some(t)
                     }
                     Err(e) => {
@@ -352,6 +443,177 @@ impl Shader {
                 }
             },
         )
+    }
+
+    pub(crate) fn dxil(&self, quad: bool, unreplaced: bool) -> Option<Arc<[u8]>> {
+        let t = if quad {
+            self.quad_translated()?
+        } else if unreplaced {
+            self.unreplaced()?
+        } else {
+            self.translated()?
+        };
+        if let Some(bytes) = t.peek_dxil() {
+            return Some(bytes);
+        }
+        if self.container.is_empty() {
+            return None;
+        }
+        let host = if quad {
+            crate::shader_cache::host_shader_quad_masked(&self.container).ok()?
+        } else {
+            crate::shader_cache::host_shader(&self.container).ok()?
+        };
+        let (arc, added) = t.store_dxil(host.dxil);
+        if added > 0 {
+            KEPT[3].fetch_add(added as u64, Relaxed);
+        }
+        Some(arc)
+    }
+}
+
+fn parse_dxil_trim_env(asked: Option<&str>, low_ram: bool) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => low_ram,
+    }
+}
+
+/// Under auto DXIL trim, keep translated DXIL warm in RAM while the PC has
+/// comfortable physical RAM headroom (>= 1.5 GiB) and commit is not tight;
+/// trim immediately when physical RAM drops below 1.5 GiB or commit is tight.
+const DXIL_TRIM_RAM_THRESHOLD: u64 = 1536 << 20;
+
+fn dxil_trim_mode() -> (bool, bool) {
+    static MODE: OnceLock<(bool, bool)> = OnceLock::new();
+    if crate::host::host_if_initialized().is_none() {
+        return (false, false);
+    }
+    *MODE.get_or_init(|| {
+        let asked = std::env::var("CLANCY_SHADER_DXIL_TRIM").ok();
+        let on = parse_dxil_trim_env(asked.as_deref(), crate::lowram::on());
+        let explicit_on = on && asked.as_deref().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        tracing::info!(
+            on,
+            explicit_on,
+            "shaders: cold translated DXIL trimmed from RAM and reloaded from cache on demand (CLANCY_SHADER_DXIL_TRIM)"
+        );
+        (on, explicit_on)
+    })
+}
+
+fn should_trim_dxil_now(explicit_on: bool, available_ram: Option<u64>, commit_tight: bool) -> bool {
+    if explicit_on || commit_tight {
+        return true;
+    }
+    available_ram.is_some_and(|avail| avail < DXIL_TRIM_RAM_THRESHOLD)
+}
+
+/// Schedules cold translated DXIL eviction on a low-priority background worker once the
+/// title's render phases have settled, so loading and world entry never stutter on bulk drops.
+pub(crate) fn trim_cold_dxil() {
+    const EVERY_MS: u64 = 15_000;
+    const WORLD_SETTLE_MS: u64 = 30_000;
+    static PHASES_DONE_AT_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+    let (on, explicit_on) = dxil_trim_mode();
+    if !on
+        || !crate::shader_cache::is_open()
+        || make::holding_input()
+        || !make::phases_done()
+        || !should_trim_dxil_now(explicit_on, crate::host::available_physical_ram(), crate::lowram::commit_tight())
+    {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let mut done_at = PHASES_DONE_AT_MS.load(Relaxed);
+    if done_at == 0 {
+        let recorded = now.max(1);
+        match PHASES_DONE_AT_MS.compare_exchange(0, recorded, Relaxed, Relaxed) {
+            Ok(_) => done_at = recorded,
+            Err(existing) => done_at = existing,
+        }
+    }
+    if !dxil_trim_ready(true, done_at, now, WORLD_SETTLE_MS) {
+        return;
+    }
+    let last = LAST_TRIM_MS.load(Relaxed);
+    if last != 0 && now < last + EVERY_MS {
+        return;
+    }
+    if LAST_TRIM_MS.compare_exchange(last, now.max(1), Relaxed, Relaxed).is_err() {
+        return;
+    }
+    if let Some(worker) = dxil_trim_worker() {
+        let _ = worker.push(());
+    }
+}
+
+fn dxil_trim_ready(phases_done: bool, phases_done_at_ms: u64, now_ms: u64, settle_ms: u64) -> bool {
+    phases_done && phases_done_at_ms != 0 && now_ms.saturating_sub(phases_done_at_ms) >= settle_ms
+}
+
+fn dxil_trim_worker_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: sets this worker thread's own priority below the title's threads.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
+
+fn dxil_trim_worker() -> Option<&'static Arc<crate::workers::Workers<()>>> {
+    static WORKER: OnceLock<Option<Arc<crate::workers::Workers<()>>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            crate::workers::start("clancy-dxil-trim", 1, Some(1), dxil_trim_worker_priority, |()| {
+                run_trim_cold_dxil();
+            })
+        })
+        .as_ref()
+}
+
+fn run_trim_cold_dxil() {
+    const MIN_IDLE_MS: u64 = 45_000;
+    const DROP_CHUNK: usize = 256;
+    let now = crate::host::now_ms();
+    let snapshot: Vec<Arc<Shader>> = {
+        let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shaders.as_ref() else { return };
+        map.values().cloned().collect()
+    };
+    let mut dropped = Vec::new();
+    let mut freed_bytes = 0u64;
+    for s in &snapshot {
+        for slot in [&s.translated, &s.quad, &s.unreplaced] {
+            if let Some(Some(t)) = slot.get()
+                && let Some(arc) = t.trim_dxil(now, MIN_IDLE_MS)
+            {
+                freed_bytes += arc.len() as u64;
+                dropped.push(arc);
+            }
+        }
+    }
+    if freed_bytes == 0 {
+        return;
+    }
+    let trimmed = dropped.len();
+    let mut iter = dropped.into_iter();
+    loop {
+        let chunk: Vec<Arc<[u8]>> = iter.by_ref().take(DROP_CHUNK).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        drop(chunk);
+        std::thread::yield_now();
+    }
+    let _ = KEPT[3].fetch_update(Relaxed, Relaxed, |k| Some(k.saturating_sub(freed_bytes)));
+    if freed_bytes >= (1 << 20) {
+        let remaining_dxil_mb = KEPT[3].load(Relaxed) >> 20;
+        tracing::info!(
+            trimmed,
+            freed_mb = freed_bytes >> 20,
+            remaining_dxil_mb,
+            "shaders: trimmed cold translated DXIL from RAM (CLANCY_SHADER_DXIL_TRIM)"
+        );
     }
 }
 
@@ -406,8 +668,8 @@ fn depth_first(container: &[u8]) -> bool {
 /// match the first stage's own translation rather than its replacement
 /// ([`Shader::unreplaced`]), whose outputs may differ.
 pub(crate) fn quad_mask_stage(first: &Shader, unreplaced: bool) -> Option<Arc<Shader>> {
-    let source = if unreplaced { first.unreplaced()? } else { first.translated()? };
-    let host = match clancy_shader::emit::quad_mask_ps(&source.host.dxil) {
+    let source_dxil = first.dxil(false, unreplaced)?;
+    let host = match clancy_shader::emit::quad_mask_ps(&source_dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -415,7 +677,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, unreplaced: bool) -> Option<Arc<Sh
         }
     };
     let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let mut t = Translated {
         host,
         used: Vec::new(),
         stores: false,
@@ -424,7 +686,12 @@ pub(crate) fn quad_mask_stage(first: &Shader, unreplaced: bool) -> Option<Arc<Sh
         threads: None,
         replaced: false,
         kills: false,
-    }));
+        dxil: RwLock::new(None),
+        dxil_used_ms: AtomicU64::new(0),
+        dxil_pinned: true,
+    };
+    t.seal_dxil(true);
+    let _ = translated.set(Some(t));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
@@ -459,7 +726,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 }
 
 /// `f`'s result, or its panic as an error.
-fn panic_as_error<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn panic_as_error<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .unwrap_or_else(|panic| Err(format!("the translator panicked: {}", panic_message(panic.as_ref()))))
 }
@@ -511,7 +778,19 @@ fn native_half(host: clancy_shader::emit::HostShader, programs: Vec<clancy_shade
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, kills }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        kills,
+        dxil: RwLock::new(None),
+        dxil_used_ms: AtomicU64::new(0),
+        dxil_pinned: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -649,7 +928,7 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn host_pipeline(this: This) -> Option<std::sync::Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -661,7 +940,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn quad_pipeline(this: This) -> Option<std::sync::Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -679,6 +958,11 @@ pub(crate) fn use_counts(frames: u64) -> [u64; 2] {
 /// [`kept`], the shaders kept.
 pub(crate) fn pipelines_kept() -> u64 {
     make::kept()
+}
+
+/// Evicts cold resident graphics pipelines when the 8 GiB session guard sees pressure.
+pub(crate) fn evict_cold_graphics() {
+    make::evict_cold_graphics();
 }
 
 /// Host pipelines queued and not made yet.
@@ -1079,6 +1363,15 @@ pub fn stacks_at_stall(dump: fn()) {
 pub use make::configure_graphics_pipeline_residency;
 pub(crate) use make::{CardWaitFeed, SystemCommit, card_stall_feeds_until, card_wait_feeds, total_ram_gib};
 
+pub(crate) fn blocked_us_total() -> u64 {
+    make::blocked_us_total()
+}
+
+pub(crate) fn in_play_counts() -> (u64, u64) {
+    let (from_blob, compiled) = blobs::in_play_counts();
+    (from_blob.n, compiled.n)
+}
+
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
@@ -1244,5 +1537,65 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    #[test]
+    fn cold_translated_dxil_trims_only_unpinned_idle_entries() {
+        let mut t = super::native_half(
+            clancy_shader::emit::HostShader {
+                stage: clancy_shader::HwStage::Ps,
+                dxil: vec![1, 2, 3, 4],
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0, 0],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            },
+            Vec::new(),
+        );
+        t.seal_dxil(false);
+        let used = t.dxil_used_ms.load(super::Relaxed);
+        // Fresh entry is kept.
+        assert!(t.trim_dxil(used + 5_000, 30_000).is_none());
+        assert_eq!(&*t.peek_dxil().unwrap(), &[1, 2, 3, 4]);
+        // Idle past threshold is evicted cleanly while metadata stays.
+        let after_peek = t.dxil_used_ms.load(super::Relaxed);
+        let dropped = t.trim_dxil(after_peek + 30_000, 30_000).expect("idle unpinned dxil should trim");
+        assert_eq!(&*dropped, &[1, 2, 3, 4]);
+        assert!(t.peek_dxil().is_none());
+
+        // Reload and pin: pinned entry must never be evicted.
+        let (reloaded, added) = t.store_dxil(vec![9, 8, 7]);
+        assert_eq!(added, 3);
+        assert_eq!(&*reloaded, &[9, 8, 7]);
+        t.dxil_pinned = true;
+        let used_again = t.dxil_used_ms.load(super::Relaxed);
+        assert!(t.trim_dxil(used_again + 120_000, 30_000).is_none());
+
+        // Switch defaults to low_ram when unset and honours explicit 0/1.
+        assert!(super::parse_dxil_trim_env(None, true));
+        assert!(!super::parse_dxil_trim_env(None, false));
+        assert!(!super::parse_dxil_trim_env(Some("0"), true));
+        assert!(super::parse_dxil_trim_env(Some("1"), false));
+
+        // Trim waits until render phases are done plus settle window.
+        assert!(!super::dxil_trim_ready(false, 10_000, 100_000, 30_000));
+        assert!(!super::dxil_trim_ready(true, 0, 100_000, 30_000));
+        assert!(!super::dxil_trim_ready(true, 10_000, 39_999, 30_000));
+        assert!(super::dxil_trim_ready(true, 10_000, 40_000, 30_000));
+
+        // Auto mode skips trimming when physical RAM >= 1.5 GiB and commit is healthy.
+        assert!(!super::should_trim_dxil_now(false, Some(2 << 30), false));
+        assert!(!super::should_trim_dxil_now(false, None, false));
+        assert!(super::should_trim_dxil_now(false, Some(1024 << 20), false));
+        assert!(super::should_trim_dxil_now(false, Some(2 << 30), true));
+        assert!(super::should_trim_dxil_now(true, Some(4 << 30), false));
     }
 }

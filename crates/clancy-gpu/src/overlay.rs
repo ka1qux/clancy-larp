@@ -16,7 +16,7 @@
 
 mod font;
 pub mod perf;
-mod sensors;
+pub(crate) mod sensors;
 mod painted;
 pub mod panels;
 

@@ -176,6 +176,18 @@ pub(crate) fn pipeline_made() {
     }
 }
 
+fn should_skip_periodic_trim(
+    is_burst: bool,
+    physical_tight: bool,
+    commit_tight: bool,
+    available_ram: Option<u64>,
+) -> bool {
+    !is_burst
+        && !physical_tight
+        && !commit_tight
+        && available_ram.is_some_and(|avail| avail >= (2 << 30))
+}
+
 fn run() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
@@ -196,6 +208,15 @@ fn run() {
         let now = crate::host::now_ms();
         if let Some(wait) = wait_ms(now, last_pass, made_since) {
             std::thread::park_timeout(std::time::Duration::from_millis(wait));
+            continue;
+        }
+        if should_skip_periodic_trim(
+            made_since.is_some(),
+            crate::lowram::physical_tight(),
+            crate::lowram::commit_tight(),
+            crate::host::available_physical_ram(),
+        ) {
+            last_pass = crate::host::now_ms();
             continue;
         }
         let began = std::time::Instant::now();
@@ -515,6 +536,16 @@ mod tests {
         let mut odd = wide(r"\Device\X\NVIDIA\DXCache\");
         odd.insert(3, 0xd800);
         assert!(is_driver_cache(&odd));
+    }
+
+    #[test]
+    fn skips_periodic_trim_only_when_ram_is_comfortable() {
+        assert!(super::should_skip_periodic_trim(false, false, false, Some(2 << 30)));
+        assert!(!super::should_skip_periodic_trim(true, false, false, Some(2 << 30)));
+        assert!(!super::should_skip_periodic_trim(false, true, false, Some(2 << 30)));
+        assert!(!super::should_skip_periodic_trim(false, false, true, Some(2 << 30)));
+        assert!(!super::should_skip_periodic_trim(false, false, false, Some(1500 << 20)));
+        assert!(!super::should_skip_periodic_trim(false, false, false, None));
     }
 
     #[test]

@@ -477,6 +477,9 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
     let equal_count = Arc::new(AtomicUsize::new(0));
     let not_judged_count = Arc::new(AtomicUsize::new(0));
     let false_diff_count = Arc::new(AtomicUsize::new(0));
+    // On a loaded host the writer could finish before either reader ran.
+    // Require one observation from each before racing the 20k writes.
+    let (started, ready) = std::sync::mpsc::channel();
 
     let readers: Vec<_> = (0..2)
         .map(|_| {
@@ -486,6 +489,7 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
             let equal_count = equal_count.clone();
             let not_judged_count = not_judged_count.clone();
             let false_diff_count = false_diff_count.clone();
+            let mut started = Some(started.clone());
             std::thread::spawn(move || {
                 let mut local = [0u8; LEN];
                 while !done.load(Ordering::Acquire) {
@@ -506,11 +510,14 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
                             false_diff_count.fetch_add(1, Relaxed);
                         }
                     }
+                    if let Some(signal) = started.take() { signal.send(()).unwrap(); }
                 }
             })
         })
         .collect();
 
+    drop(started);
+    for _ in 0..readers.len() { ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap(); }
     let mut scratch = [0u8; LEN];
     for step in 1u32..=20_000 {
         let byte = (step & 0xFF) as u8;

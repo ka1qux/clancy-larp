@@ -254,6 +254,7 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
+    let mut expected = std::collections::HashSet::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -282,6 +283,7 @@ fn replacements() {
                 continue;
             }
             let to = out.join(format!("{name}.{kind}"));
+            expected.insert(to.clone());
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -307,6 +309,7 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
+            expected.insert(to.clone());
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
@@ -340,4 +343,19 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    // Only prune recognised compiler outputs, after every variant succeeded.
+    for subdir in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+        let dir = out.join(subdir);
+        if !dir.is_dir() || !dir.canonicalize().unwrap().starts_with(out.canonicalize().unwrap()) { continue; }
+        for file in std::fs::read_dir(&dir).unwrap() {
+            let file = file.unwrap();
+            let path = file.path();
+            if !file.file_type().unwrap().is_file() || expected.contains(&path) { continue; }
+            if matches!(path.extension().and_then(|s| s.to_str()), Some("dxil" | "interface" | "views"))
+                && path.file_stem().and_then(|s| s.to_str()).and_then(profile).is_some()
+            {
+                std::fs::remove_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            }
+        }
+    }
 }

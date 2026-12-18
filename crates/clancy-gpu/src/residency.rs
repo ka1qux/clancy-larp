@@ -16,6 +16,7 @@
 //!   generation and sharpening surfaces, and card-local buffer heaps (`heaps::Kind::Card`).
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
 //!   committed unordered-access textures, shader-writable card buffers, and
+//!   protected sparse geometry and ray-tracing tile heaps in R3, and
 //!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
 //! - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: read-only streamed and
 //!   sampled textures, so WDDM trims cold streamed textures before hot targets.
@@ -530,7 +531,36 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "paged in within 5 s");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(super::paged_counts()[2] >= 1, "the queue waited for it");
+        // The real texture may already be resident before CreateCommandQueue
+        // returns. In that case prune correctly skips the redundant wait.
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+        let before = super::paged_counts();
+        // Exercise the pending branch deterministically as well. Keep the
+        // fence incomplete until two submissions have checked it.
+        use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0,D3D12_FENCE_FLAG_NONE) }.unwrap();
+        {
+            let mut p = super::paging();
+            p.pending.push(super::Paged {
+                fence: super::PagingFence { fence: fence.clone(), value: 1 },
+                waited: Vec::new()
+            });
+            super::PENDING.store(p.pending.len() as u64,std::sync::atomic::Ordering::Release);
+        }
+        let (finish, release) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = release.recv_timeout(std::time::Duration::from_secs(3));
+            unsafe { fence.Signal(1) }.unwrap();
+        });
+        super::gate(&queue);
+        super::gate(&queue);
+        let after = super::paged_counts();
+        let _ = finish.send(());
+        worker.join().unwrap();
+        super::gate(&queue);
+        assert_eq!(after[2],before[2]+1,"exactly one queue wait while pending");
+        assert_eq!(after[3],before[3],"no CPU wait");
+        assert!(super::paging().pending.is_empty());
     }
 
     #[test]

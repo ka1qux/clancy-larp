@@ -626,6 +626,7 @@ bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     return 4294967295u == b18;
 }
 
+static RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq_shared_0;
 void comp_main()
 {
     uint _81 = WaveReadLaneFirst(gl_LocalInvocationIndex);
@@ -2816,35 +2817,34 @@ void comp_main()
                             uint rq_count = 0u;
                             if ((rq_tmin < rq_tmax) && !isnan(_3502) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                rq.TraceRayInline(scene0, _3499, 0xA0u, ray_safe(rq_ray));
-                                while (rq.Proceed())
+                                rq_shared_0.TraceRayInline(scene0, _3499, 0xA0u, ray_safe(rq_ray));
+                                while (rq_shared_0.Proceed())
                                 {
                                     // the walk's stop (console 0x2b54): the lane leaves where 65535u > its count of passes fails
                                     if (!(65535u > rq_count))
                                     {
-                                        rq.Abort();
+                                        rq_shared_0.Abort();
                                         break;
                                     }
                                     rq_count = rq_count + 1u;
                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site0_commits(rq.CandidateTriangleRayT(),
-                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _205, _1745, _3395, _1752, _3396, _1741, _3394, _64))
+                                    if ((rq_shared_0.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site0_commits(rq_shared_0.CandidateTriangleRayT(),
+                                        rq_shared_0.CandidateInstanceID(), rq_shared_0.CandidateInstanceContributionToHitGroupIndex(), rq_shared_0.CandidateGeometryIndex(), _205, _1745, _3395, _1752, _3396, _1741, _3394, _64))
                                     {
-                                        rq.CommitNonOpaqueTriangleHit();
+                                        rq_shared_0.CommitNonOpaqueTriangleHit();
                                         break;
                                     }
                                 }
-                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                if (rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                 {
                                     rq_hit = true;
-                                    rq_t = rq.CommittedRayT();
-                                    rq_bary = rq.CommittedTriangleBarycentrics();
-                                    rq_front = rq.CommittedTriangleFrontFace();
-                                    rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                    rt_geometry = rq.CommittedGeometryIndex();
-                                    rt_primitive = rq.CommittedPrimitiveIndex();
+                                    rq_t = rq_shared_0.CommittedRayT();
+                                    rq_bary = rq_shared_0.CommittedTriangleBarycentrics();
+                                    rq_front = rq_shared_0.CommittedTriangleFrontFace();
+                                    rt_contribution = rq_shared_0.CommittedInstanceContributionToHitGroupIndex();
+                                    rt_geometry = rq_shared_0.CommittedGeometryIndex();
+                                    rt_primitive = rq_shared_0.CommittedPrimitiveIndex();
                                 }
                             }
                             _7014 = rq_hit ? asuint(rq_bary.y) : 0u; // v21 BaryJ
@@ -5378,35 +5378,34 @@ void comp_main()
                                     uint rq_count = 0u;
                                     if ((rq_tmin < rq_tmax) && !isnan(_10814) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                        rq.TraceRayInline(scene0, _10793, 0xA0u, ray_safe(rq_ray));
-                                        while (rq.Proceed())
+                                        rq_shared_0.TraceRayInline(scene0, _10793, 0xA0u, ray_safe(rq_ray));
+                                        while (rq_shared_0.Proceed())
                                         {
                                             // the walk's stop (console 0x5c94): the lane leaves where 65535u > its count of passes fails
                                             if (!(65535u > rq_count))
                                             {
-                                                rq.Abort();
+                                                rq_shared_0.Abort();
                                                 break;
                                             }
                                             rq_count = rq_count + 1u;
                                             // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site1_commits(rq.CandidateTriangleRayT(),
-                                                rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _205, _8880, _10712, _8889, _10714, _8883, _10713, _64))
+                                            if ((rq_shared_0.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site1_commits(rq_shared_0.CandidateTriangleRayT(),
+                                                rq_shared_0.CandidateInstanceID(), rq_shared_0.CandidateInstanceContributionToHitGroupIndex(), rq_shared_0.CandidateGeometryIndex(), _205, _8880, _10712, _8889, _10714, _8883, _10713, _64))
                                             {
-                                                rq.CommitNonOpaqueTriangleHit();
+                                                rq_shared_0.CommitNonOpaqueTriangleHit();
                                                 break;
                                             }
                                         }
-                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                        if (rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                         {
                                             rq_hit = true;
-                                            rq_t = rq.CommittedRayT();
-                                            rq_bary = rq.CommittedTriangleBarycentrics();
-                                            rq_front = rq.CommittedTriangleFrontFace();
-                                            rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                            rt_geometry = rq.CommittedGeometryIndex();
-                                            rt_primitive = rq.CommittedPrimitiveIndex();
+                                            rq_t = rq_shared_0.CommittedRayT();
+                                            rq_bary = rq_shared_0.CommittedTriangleBarycentrics();
+                                            rq_front = rq_shared_0.CommittedTriangleFrontFace();
+                                            rt_contribution = rq_shared_0.CommittedInstanceContributionToHitGroupIndex();
+                                            rt_geometry = rq_shared_0.CommittedGeometryIndex();
+                                            rt_primitive = rq_shared_0.CommittedPrimitiveIndex();
                                         }
                                     }
                                     _14114 = rq_hit ? asuint(rq_bary.y) : _7912; // v21 BaryJ
@@ -8376,35 +8375,34 @@ void comp_main()
                             uint rq_count = 0u;
                             if ((rq_tmin < rq_tmax) && !isnan(_19061) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                rq.TraceRayInline(scene0, _19053, 0xA0u, ray_safe(rq_ray));
-                                while (rq.Proceed())
+                                rq_shared_0.TraceRayInline(scene0, _19053, 0xA0u, ray_safe(rq_ray));
+                                while (rq_shared_0.Proceed())
                                 {
                                     // the walk's stop (console 0x991c): the lane leaves where 65535u > its count of passes fails
                                     if (!(65535u > rq_count))
                                     {
-                                        rq.Abort();
+                                        rq_shared_0.Abort();
                                         break;
                                     }
                                     rq_count = rq_count + 1u;
                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site2_commits(rq.CandidateTriangleRayT(),
-                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _205, _17389, _18964, _17396, _18965, _17385, _18963, _64))
+                                    if ((rq_shared_0.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site2_commits(rq_shared_0.CandidateTriangleRayT(),
+                                        rq_shared_0.CandidateInstanceID(), rq_shared_0.CandidateInstanceContributionToHitGroupIndex(), rq_shared_0.CandidateGeometryIndex(), _205, _17389, _18964, _17396, _18965, _17385, _18963, _64))
                                     {
-                                        rq.CommitNonOpaqueTriangleHit();
+                                        rq_shared_0.CommitNonOpaqueTriangleHit();
                                         break;
                                     }
                                 }
-                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                if (rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                 {
                                     rq_hit = true;
-                                    rq_t = rq.CommittedRayT();
-                                    rq_bary = rq.CommittedTriangleBarycentrics();
-                                    rq_front = rq.CommittedTriangleFrontFace();
-                                    rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                    rt_geometry = rq.CommittedGeometryIndex();
-                                    rt_primitive = rq.CommittedPrimitiveIndex();
+                                    rq_t = rq_shared_0.CommittedRayT();
+                                    rq_bary = rq_shared_0.CommittedTriangleBarycentrics();
+                                    rq_front = rq_shared_0.CommittedTriangleFrontFace();
+                                    rt_contribution = rq_shared_0.CommittedInstanceContributionToHitGroupIndex();
+                                    rt_geometry = rq_shared_0.CommittedGeometryIndex();
+                                    rt_primitive = rq_shared_0.CommittedPrimitiveIndex();
                                 }
                             }
                             _22536 = rq_hit ? asuint(rq_bary.y) : 0u; // v13 BaryJ
@@ -10911,35 +10909,34 @@ void comp_main()
                                     uint rq_count = 0u;
                                     if ((rq_tmin < rq_tmax) && !isnan(_26305) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                        rq.TraceRayInline(scene0, _26284, 0xA0u, ray_safe(rq_ray));
-                                        while (rq.Proceed())
+                                        rq_shared_0.TraceRayInline(scene0, _26284, 0xA0u, ray_safe(rq_ray));
+                                        while (rq_shared_0.Proceed())
                                         {
                                             // the walk's stop (console 0xca6c): the lane leaves where 65535u > its count of passes fails
                                             if (!(65535u > rq_count))
                                             {
-                                                rq.Abort();
+                                                rq_shared_0.Abort();
                                                 break;
                                             }
                                             rq_count = rq_count + 1u;
                                             // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site3_commits(rq.CandidateTriangleRayT(),
-                                                rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _205, _24385, _26204, _24391, _26205, _24382, _26203, _64))
+                                            if ((rq_shared_0.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site3_commits(rq_shared_0.CandidateTriangleRayT(),
+                                                rq_shared_0.CandidateInstanceID(), rq_shared_0.CandidateInstanceContributionToHitGroupIndex(), rq_shared_0.CandidateGeometryIndex(), _205, _24385, _26204, _24391, _26205, _24382, _26203, _64))
                                             {
-                                                rq.CommitNonOpaqueTriangleHit();
+                                                rq_shared_0.CommitNonOpaqueTriangleHit();
                                                 break;
                                             }
                                         }
-                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                        if (rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                         {
                                             rq_hit = true;
-                                            rq_t = rq.CommittedRayT();
-                                            rq_bary = rq.CommittedTriangleBarycentrics();
-                                            rq_front = rq.CommittedTriangleFrontFace();
-                                            rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                            rt_geometry = rq.CommittedGeometryIndex();
-                                            rt_primitive = rq.CommittedPrimitiveIndex();
+                                            rq_t = rq_shared_0.CommittedRayT();
+                                            rq_bary = rq_shared_0.CommittedTriangleBarycentrics();
+                                            rq_front = rq_shared_0.CommittedTriangleFrontFace();
+                                            rt_contribution = rq_shared_0.CommittedInstanceContributionToHitGroupIndex();
+                                            rt_geometry = rq_shared_0.CommittedGeometryIndex();
+                                            rt_primitive = rq_shared_0.CommittedPrimitiveIndex();
                                         }
                                     }
                                     _29609 = rq_hit ? asuint(rq_bary.y) : _23419; // v13 BaryJ

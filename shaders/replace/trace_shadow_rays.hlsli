@@ -611,6 +611,8 @@ ShadowRaysHit shadow_rays_miss(float tmax)
 //   let one go on that the console would have ended.
 // - The LDS stack and the walk's registers are gone with the walk.
 // - `kind` and `bound`: the hit kind the walk is entered with and the matched path's bound (shadow_rays_body_at).
+static RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> shadow_rays_q;
+
 ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3 origin, float tmin, float3 direction,
                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
@@ -620,47 +622,46 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
     {
         return h;
     }
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
     RayDesc ray = { origin, t0, direction, tmax };
-    q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xD5u, ray);
-    while (q.Proceed())
+    shadow_rays_q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xD5u, ray);
+    while (shadow_rays_q.Proceed())
     {
         // The stop (above): a capped lane leaves with nothing committed.
         h.count += 1u;
         if (h.count > 65534u)
         {
             h.cap = 4294967295u;
-            q.Abort();
+            shadow_rays_q.Abort();
             break;
         }
         // A non-opaque candidate: the body (C 0x2450 to J 0x4224).
         ShadowRaysCandidate c;
-        c.t = q.CandidateTriangleRayT();
-        float2 b = q.CandidateTriangleBarycentrics();
+        c.t = shadow_rays_q.CandidateTriangleRayT();
+        float2 b = shadow_rays_q.CandidateTriangleBarycentrics();
         c.i = b.x;
         c.j = b.y;
-        c.contribution = q.CandidateInstanceContributionToHitGroupIndex();
-        c.geometry = q.CandidateGeometryIndex();
-        c.instance_id = q.CandidateInstanceID();
-        c.primitive = q.CandidatePrimitiveIndex();
+        c.contribution = shadow_rays_q.CandidateInstanceContributionToHitGroupIndex();
+        c.geometry = shadow_rays_q.CandidateGeometryIndex();
+        c.instance_id = shadow_rays_q.CandidateInstanceID();
+        c.primitive = shadow_rays_q.CandidatePrimitiveIndex();
         // J (0x4224): v65 == -1 commits; the commit ends the lane's walk.
         if (shadow_rays_body_at(c, p, s0, kind, bound) == 4294967295u)
         {
-            q.CommitNonOpaqueTriangleHit();
-            q.Abort();
+            shadow_rays_q.CommitNonOpaqueTriangleHit();
+            shadow_rays_q.Abort();
         }
     }
-    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    if (shadow_rays_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
         h.hit = true;
-        h.t = q.CommittedRayT();
-        float2 b = q.CommittedTriangleBarycentrics();
+        h.t = shadow_rays_q.CommittedRayT();
+        float2 b = shadow_rays_q.CommittedTriangleBarycentrics();
         h.i = b.x;
         h.j = b.y;
-        h.contribution = q.CommittedInstanceContributionToHitGroupIndex();
-        h.geometry = q.CommittedGeometryIndex();
-        h.primitive = q.CommittedPrimitiveIndex();
-        h.kind = q.CommittedTriangleFrontFace() ? 254u : 255u;
+        h.contribution = shadow_rays_q.CommittedInstanceContributionToHitGroupIndex();
+        h.geometry = shadow_rays_q.CommittedGeometryIndex();
+        h.primitive = shadow_rays_q.CommittedPrimitiveIndex();
+        h.kind = shadow_rays_q.CommittedTriangleFrontFace() ? 254u : 255u;
     }
     return h;
 }

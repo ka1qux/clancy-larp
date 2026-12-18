@@ -436,6 +436,31 @@ extern "C" void clancy_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse,
     });
 }
 
+// R4. Occupancy only, with no D3D calls, references or dynamic allocations.
+// The caller treats heap numbers as opaque hints and rechecks each move in
+// relocate(). A partial snapshot must never be mistaken for a whole pool.
+extern "C" HRESULT clancy_d3d12ma_occupancy(Heaps* heaps, UINT64* rows, UINT64 capacity, UINT64* count) {
+    *count = 0;
+    return guarded([&]() -> HRESULT {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        UINT64 n = 0;
+        for (const auto& [heap, held] : heaps->taken) {
+            const UINT64 live = held.taken.load();
+            if (!live || held.pool == 1 || held.pool < 0 || held.pool >= 5) continue;
+            if (n == capacity) return E_FAIL;
+            const UINT64 block = pool_block(heaps, held.pool);
+            if (live > block) return E_FAIL;
+            rows[4*n] = reinterpret_cast<UINT64>(heap);
+            rows[4*n+1] = live;
+            rows[4*n+2] = block;
+            rows[4*n+3] = static_cast<UINT64>(held.pool);
+            ++n;
+        }
+        *count = n;
+        return S_OK;
+    });
+}
+
 // A texture like `old` (its description and pool) in `state`, placed in the free space of a heap
 // there is that holds more than `old`'s heap holds: no heap is made for it. `old` is left as it is;
 // the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there is no such

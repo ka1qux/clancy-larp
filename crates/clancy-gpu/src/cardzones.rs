@@ -1089,7 +1089,25 @@ pub(crate) fn report() {
         for (ms, n, longest, name) in &all {
             text.push_str(&format!("{ms:.4},{n:.2},{longest:.4},\"{}\"\n", name.replace('"', "'")));
         }
-        let _ = std::fs::write(path, text);
+        let _ = std::fs::write(&path, text);
+        // The last sample may be a menu or a shutdown frame. Keep the
+        // most expensive work in each interval for time-aligned analysis.
+        if crate::metrics::enabled() {
+            use std::io::Write;
+            let history = std::path::Path::new(&path).with_extension("top.csv");
+            if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(history) {
+                let fresh = file.metadata().is_ok_and(|m| m.len() == 0);
+                let mut out = std::io::BufWriter::new(file);
+                if fresh {
+                    let _ = writeln!(out, "unix_ms,frame,interval_frames,rank,ms_per_frame,stretches_per_frame,longest_ms,what");
+                }
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                let frame = crate::frame::current();
+                for (rank, (ms, n, longest, name)) in all.iter().take(20).enumerate() {
+                    let _ = writeln!(out, "{t},{frame},{frames:.0},{},{ms:.4},{n:.2},{longest:.4},\"{}\"", rank+1, name.replace('"', "\"\""));
+                }
+            }
+        }
     }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();

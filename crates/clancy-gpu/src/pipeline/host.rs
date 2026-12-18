@@ -436,6 +436,8 @@ pub(crate) struct Stage {
     /// The stage runs its program's own translation in place of its
     /// replacement, which the host refused (`Shader::unreplaced`).
     pub(crate) unreplaced: bool,
+    /// Optional pixel-linked shader translation for mesh PSO creation (`CLANCY_MESH_LINK`).
+    pub(crate) linked: Option<Arc<Translated>>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -588,7 +590,17 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        stage_translation(&self.shader, self.quad, self.unreplaced).expect("host pipelines are made from translated shaders")
+        self.linked.as_deref().unwrap_or_else(|| {
+            stage_translation(&self.shader, self.quad, self.unreplaced)
+                .expect("host pipelines are made from translated shaders")
+        })
+    }
+
+    pub(crate) fn dxil(&self) -> Option<Arc<[u8]>> {
+        if let Some(linked) = &self.linked {
+            return linked.peek_dxil();
+        }
+        self.shader.dxil(self.quad, self.unreplaced)
     }
 }
 
@@ -911,7 +923,7 @@ impl HostPipeline {
     /// programs' own translations, which the replacement stood in for.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let refused = std::cell::Cell::new(false);
-        if let Some(made) = Self::make(shaders, g, quad, false, &refused) {
+        if let Some(made) = Self::make_inner(shaders, g, quad, false, true, &refused) {
             return Some(made);
         }
         // (no translation is made again for a pipeline the host never saw)
@@ -925,21 +937,119 @@ impl HostPipeline {
             return None;
         }
         tracing::warn!(?shaders, "host pipeline: refused with a shader replacement, made again from the translations");
-        let made = Self::make(shaders, g, quad, true, &std::cell::Cell::new(false));
+        let made = Self::make_inner(shaders, g, quad, true, true, &std::cell::Cell::new(false));
         if made.is_none() {
             tracing::warn!(?shaders, "host pipeline: refused from the translations as well");
         }
         made
     }
 
+    /// Resolves linked `(mesh, pixel)` translations when `CLANCY_MESH_LINK` is active
+    /// and pruning either resolves a >32 KiB output violation or drops unused outputs.
+    fn link_mesh_stages(
+        stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+        shaders: &[Arc<Shader>],
+        unreplaced: bool,
+    ) -> [Option<Arc<Translated>>; 2] {
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        static LINKED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if !clancy_shader::emit::mesh_link_enabled() {
+            return [None, None];
+        }
+        LOGGED.get_or_init(|| {
+            tracing::info!(
+                limit_only = clancy_shader::emit::mesh_link_limit_only(),
+                "mesh link: pixel-driven mesh output pruning active (CLANCY_MESH_LINK)"
+            );
+        });
+        let unreplaced_of = |s: &Shader, quad: bool| unreplaced && !quad && s.translated().is_some_and(|t| t.replaced);
+        let Some(&(ms_shader, _, _)) = stages.first() else {
+            return [None, None];
+        };
+        let ms_unrep = unreplaced_of(ms_shader, false);
+        let Some(ms_base) = stage_translation(ms_shader, false, ms_unrep) else {
+            return [None, None];
+        };
+        if ms_base.replaced || ms_shader.container.is_empty() {
+            return [None, None];
+        }
+        let Some(ms_dxil) = ms_shader.dxil(false, ms_unrep) else {
+            return [None, None];
+        };
+
+        let (linked_ps, ps_dxil_for_mesh) = match stages.get(1) {
+            Some(&(ps_shader, _, ps_quad)) => {
+                let ps_unrep = unreplaced_of(ps_shader, ps_quad);
+                let Some(ps_base) = stage_translation(ps_shader, ps_quad, ps_unrep) else {
+                    return [None, None];
+                };
+                if !ps_base.replaced && !ps_shader.container.is_empty() {
+                    match super::panic_as_error(|| {
+                        crate::shader_cache::host_shader_linked_pixel(&ps_shader.container, ps_quad)
+                    }) {
+                        Ok(host) => {
+                            let arc = Arc::new(ps_base.with_linked_host(host));
+                            let dxil = arc.peek_dxil();
+                            (Some(arc), dxil)
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, ?shaders, "mesh link: pixel link skipped");
+                            (None, ps_shader.dxil(ps_quad, ps_unrep))
+                        }
+                    }
+                } else {
+                    (None, ps_shader.dxil(ps_quad, ps_unrep))
+                }
+            }
+            None => (None, None),
+        };
+
+        let requires = clancy_shader::emit::mesh_requires_link(&ms_dxil).unwrap_or(false);
+        let should_link = if clancy_shader::emit::mesh_link_limit_only() {
+            requires
+        } else {
+            requires
+                || clancy_shader::emit::mesh_prunable(&ms_dxil, ps_dxil_for_mesh.as_deref())
+                    .unwrap_or(false)
+        };
+        if !should_link {
+            return [None, None];
+        }
+
+        let sig_opt = match ps_dxil_for_mesh.as_deref() {
+            Some(ps_dxil) => match clancy_shader::emit::pixel_signature_key(ps_dxil) {
+                Ok(sig) => Some(sig),
+                Err(error) => {
+                    tracing::debug!(%error, ?shaders, "mesh link: pixel signature key failed");
+                    return [None, None];
+                }
+            },
+            None => None,
+        };
+        match super::panic_as_error(|| {
+            crate::shader_cache::host_shader_linked_mesh(&ms_shader.container, sig_opt.as_deref())
+        }) {
+            Ok(host) => {
+                LINKED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let linked_ms = Arc::new(ms_base.with_linked_host(host));
+                [Some(linked_ms), linked_ps]
+            }
+            Err(error) => {
+                tracing::debug!(%error, ?shaders, "mesh link: falling back to unlinked mesh shader");
+                [None, None]
+            }
+        }
+    }
+
     /// [`HostPipeline::new`]'s pipeline, with `unreplaced` from the
     /// translations of replaced programs; `refused` is set when the host
     /// refused its root signature or the pipeline.
-    fn make(
+    fn make_inner(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
         unreplaced: bool,
+        allow_mesh_link: bool,
         refused: &std::cell::Cell<bool>,
     ) -> Option<HostPipeline> {
         // The queue left on a removed device is not made (#1035: 83,494).
@@ -997,6 +1107,12 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             stage_translation(s, quad, unreplaced_of(s, quad))?;
         }
+        let linked_stages = if mesh.is_some() && allow_mesh_link {
+            Self::link_mesh_stages(&stages, shaders, unreplaced)
+        } else {
+            [None, None]
+        };
+        let linked_used = linked_stages.iter().any(Option::is_some);
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.
@@ -1008,34 +1124,39 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
-        for &(shader, visibility, quad) in &stages {
+        for (idx, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let unreplaced = unreplaced_of(shader, quad);
-            let translated = stage_translation(shader, quad, unreplaced)?;
+            let linked = linked_stages.get(idx).and_then(|o| o.clone());
+            let base_translated = stage_translation(shader, quad, unreplaced)?;
+            let translated = linked.as_deref().unwrap_or(base_translated);
             let t = &translated.host;
+            let plan = Plan::of(translated);
+            let walks_listed = !t.root_srvs.iter().any(|&s| clancy_shader::emit::sites::is_rtas_slot(s))
+                && u64::from_str_radix(&shader.hash, 16).is_ok_and(clancy_shader::emit::sites::listed);
+            let user_data_dwords = t.user_data_dwords();
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| clancy_shader::emit::sites::is_rtas_slot(s))
-                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(clancy_shader::emit::sites::listed),
+                walks_listed,
                 // (the replacement's: not when its program's own code runs)
                 heap_structures: !unreplaced && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 unreplaced,
-                plan: Plan::of(translated),
+                linked: linked.clone(),
+                plan,
             };
-            let dwords = t.user_data_dwords();
-            if dwords > 0 {
-                stage.user_data = Some((params.len() as u32, dwords));
+            if user_data_dwords > 0 {
+                stage.user_data = Some((params.len() as u32, user_data_dwords));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
                         Constants: D3D12_ROOT_CONSTANTS {
                             ShaderRegister: 0,
                             RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
+                            Num32BitValues: user_data_dwords,
                         },
                     },
                     ShaderVisibility: visibility,
@@ -1148,6 +1269,10 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) if crate::host::creation_lost(&e, "a root signature's creation") => return None,
             Err(e) => {
+                if allow_mesh_link && linked_used && !crate::host::lost() {
+                    tracing::warn!(error = %e, ?shaders, "mesh link: root signature refused, retrying unlinked");
+                    return Self::make_inner(shaders, g, quad, unreplaced, false, refused);
+                }
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 refused.set(true);
                 return None;
@@ -1155,18 +1280,19 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
+        let stage_dxil: Vec<Arc<[u8]>> = bound.iter().map(Stage::dxil).collect::<Option<_>>()?;
         let code = |i: usize| {
-            bound.get(i).map(Stage::translated).map_or(
+            stage_dxil.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |b| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: b.as_ptr().cast(),
+                    BytecodeLength: b.len(),
                 },
             )
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(bound.get(i).map(Stage::translated));
+        let dxil = |i: usize| stage_dxil.get(i).map_or(&[][..], |b| &b[..]);
         if compute.is_some() {
             let wants_omm = crate::rt_hw::omm_pipelines()
                 && (bound[0].plan.structures || bound[0].heap_structures);
@@ -1273,12 +1399,22 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let made = mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name);
+            for s in &bound {
+                if let Some(linked) = &s.linked {
+                    linked.clear_dxil();
+                }
+            }
+            let pso = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) if crate::host::creation_lost(&e, "a mesh pipeline's creation") => return None,
                 Err(e) => {
+                    if allow_mesh_link && linked_used {
+                        tracing::warn!(error = %e, ?shaders, "mesh link: host refused linked mesh pipeline, retrying unlinked");
+                        return Self::make_inner(shaders, Some(g), quad, unreplaced, false, refused);
+                    }
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
                     refused.set(true);
@@ -1313,9 +1449,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = bound.get(1).map(Stage::translated);
-            let vs = &bound[0].translated().host.dxil;
-            match clancy_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = stage_dxil.get(1).map(|b| &b[..]);
+            let vs = &stage_dxil[0];
+            match clancy_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1703,13 +1839,6 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
-}
-
 /// The stages a pipeline runs, for its root signature's flags ([`root_flags`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RootStages {
@@ -1906,7 +2035,8 @@ mod cache_tests {
                 super::super::blobs::name(kind, &root, &copies_gs, state),
             );
         }
-        assert!(code_slice(None).is_empty());
+        let absent: Option<&Arc<[u8]>> = None;
+        assert!(absent.map_or(&[][..], |b| &b[..]).is_empty());
     }
 
     /// A serialized root signature with `constants` root constants.
@@ -2039,7 +2169,7 @@ mod unreplaced_tests {
     use std::sync::{Arc, OnceLock};
 
     fn translated(tag: u8, replaced: bool) -> Translated {
-        Translated {
+        let mut t = Translated {
             host: clancy_shader::emit::HostShader {
                 stage: clancy_shader::HwStage::Ps,
                 dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
@@ -2063,7 +2193,12 @@ mod unreplaced_tests {
             threads: None,
             replaced,
             kills: false,
-        }
+            dxil: std::sync::RwLock::new(None),
+            dxil_used_ms: std::sync::atomic::AtomicU64::new(0),
+            dxil_pinned: true,
+        };
+        t.seal_dxil(true);
+        t
     }
 
     /// A pixel shader whose translation is `first`, and whose own
@@ -2096,8 +2231,10 @@ mod unreplaced_tests {
     #[test]
     fn a_stage_without_its_replacement_runs_its_own_translation() {
         let s = shader(translated(1, true), Some(translated(2, false)));
-        assert_eq!(stage_translation(&s, false, false).unwrap().host.dxil[4], 1);
-        assert_eq!(stage_translation(&s, false, true).unwrap().host.dxil[4], 2);
+        assert_eq!(s.dxil(false, false).unwrap()[4], 1);
+        assert_eq!(s.dxil(false, true).unwrap()[4], 2);
+        assert!(stage_translation(&s, false, false).unwrap().replaced);
+        assert!(!stage_translation(&s, false, true).unwrap().replaced);
         let stage = Stage {
             shader: s.clone(),
             user_data: None,
@@ -2108,10 +2245,47 @@ mod unreplaced_tests {
             heap_structures: false,
             quad: false,
             unreplaced: true,
+            linked: None,
             plan: super::Plan::of(s.unreplaced().unwrap()),
         };
         assert!(!stage.translated().replaced);
         assert!(std::ptr::eq(stage.translated(), s.unreplaced().unwrap()));
+
+        // Linked override takes precedence for both `translated()` and `dxil()`,
+        // and `clear_dxil()` releases bytecode bytes once PSO creation finishes.
+        let linked = Arc::new(s.translated().unwrap().with_linked_host(clancy_shader::emit::HostShader {
+            stage: clancy_shader::HwStage::Ps,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, 9],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }));
+        let linked_stage = Stage {
+            shader: s.clone(),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            unreplaced: false,
+            linked: Some(Arc::clone(&linked)),
+            plan: super::Plan::of(linked.as_ref()),
+        };
+        assert_eq!(linked_stage.dxil().unwrap()[4], 9);
+        assert!(std::ptr::eq(linked_stage.translated(), linked.as_ref()));
+        linked.clear_dxil();
+        assert!(linked_stage.dxil().is_none());
     }
 
     #[test]

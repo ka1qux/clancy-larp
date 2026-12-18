@@ -76,6 +76,10 @@ static const uint SPLIT = 2;
 // compare and swap per record, 64 threads racing for one word, cost a
 // round for each record, and in memory the CPU maps (where the
 // budget was) every atomic crosses the bus on a card of its own.
+#ifdef R2_SINGLE
+// One logical record has no neighbours to exchange costs with.
+[numthreads(1, 1, 1)]
+#else
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint group_all_fit;
@@ -83,6 +87,7 @@ groupshared uint largest_asked;
 groupshared uint all_asked;
 groupshared uint changed_count;
 [numthreads(64, 1, 1)]
+#endif
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
@@ -119,12 +124,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     uint3 orig = uint3(0, 0, 0);
+#ifdef R2_SINGLE
+    if (!active) return;
+#else
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
         changed_count = 0;
         group_all_fit = 0;
     }
+#endif
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
@@ -171,6 +180,31 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+#ifdef R2_SINGLE
+    // The same saturating CAS as the general path for n == 1. Cost
+    // zero always passes, even when the list budget is exhausted.
+    bool over = false;
+    uint old_value;
+    if (cost != 0u) {
+        uint seen;
+        InterlockedOr(budget[0], 0u, seen);
+        while (seen < BUDGET) {
+            uint next_value = seen + min(cost, BUDGET - seen);
+            InterlockedCompareExchange(budget[0], seen, next_value, old_value);
+            if (old_value == seen) break;
+            seen = old_value;
+        }
+        over = seen >= BUDGET || cost > BUDGET - seen;
+    }
+    if (rkind > 2u && asked != 0u) {
+        InterlockedMax(budget[1], asked, old_value);
+        InterlockedAdd(budget[2], min(asked, 1u << 24), old_value);
+    }
+    bool modified = rkind <= 1u ? any((over ? uint2(0,0) : draw_counts) != orig.xy)
+                                : any((over ? uint3(0,0,0) : groups) != orig);
+    InterlockedAdd(budget[6], 1u, old_value);
+    if (modified) InterlockedAdd(budget[5], 1u, old_value);
+#else
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && rkind > 2 && asked != 0) {
@@ -278,6 +312,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
+#endif
     if (rkind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -314,6 +349,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    single: Option<ID3D12PipelineState>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -431,6 +467,14 @@ mod guarded_tests {
 
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let root = root_signature(device)?;
+    let pso = make_pso(device, &root, source)?;
+    let single = make_pso(device, &root, &format!("#define R2_SINGLE 1\n{source}")).ok();
+    tracing::info!(enabled = single.is_some(), "single-record indirect fast path");
+    Ok(Clamp { root, pso, single })
+}
+
+fn make_pso(device: &ID3D12Device, root: &ID3D12RootSignature, source: &str) -> windows::core::Result<ID3D12PipelineState> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -463,20 +507,19 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+            pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             },
             ..Default::default()
         })?;
-        Ok(Clamp { root, pso })
+        Ok(pso)
     }
 }
 
@@ -918,16 +961,19 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion, and the
     // scratch destination stays `COMMON`, as the host copies do.
     unsafe {
-        let mut bound = false;
+        let mut bound = None;
         for &(src_gpu, count_gpu, dst_gpu, constants, records) in passes {
             if records == 0 {
                 continue;
             }
-            if !bound {
+            let single = records == 1 && constants[2] == 1 && c.single.is_some();
+            if bound.is_none() {
                 l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
                 l.SetComputeRootUnorderedAccessView(4, budget);
-                bound = true;
+            }
+            if bound != Some(single) {
+                l.SetPipelineState(if single { c.single.as_ref().unwrap_or(&c.pso) } else { &c.pso });
+                bound = Some(single);
             }
             l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
@@ -953,11 +999,34 @@ mod clamp_shader_tests {
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
         assert!(SOURCE.contains(SPLIT_LINE), "the parts line CLANCY_INDIRECT_PARTS replaces");
-        assert!(SOURCE.contains("InterlockedAdd(budget[6], n, was)"));
-        assert!(SOURCE.contains("InterlockedAdd(budget[5], changed_count, was)"));
-        assert!(!SOURCE.contains("InterlockedAdd(budget[6], 1u"));
-        assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
-        assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
+        // Evaluate the R2_SINGLE conditionals for both variants. Only the
+        // one-lane path may issue per-record atomics.
+        let variant = |single: bool| {
+            let mut include = true;
+            let mut selected = Vec::new();
+            for line in SOURCE.lines() {
+                match line.trim() {
+                    "#ifdef R2_SINGLE" => include = single,
+                    "#else" => include = !single,
+                    "#endif" => include = true,
+                    _ if include => selected.push(line),
+                    _ => {}
+                }
+            }
+            selected.join("\n")
+        };
+        let one = variant(true);
+        assert!(one.contains("[numthreads(1, 1, 1)]"));
+        assert!(one.contains("InterlockedAdd(budget[6], 1u, old_value)"));
+        assert!(one.contains("if (modified) InterlockedAdd(budget[5], 1u, old_value)"));
+        assert!(!one.contains("GroupMemoryBarrierWithGroupSync()"));
+        let group = variant(false);
+        assert!(group.contains("[numthreads(64, 1, 1)]"));
+        assert!(group.contains("InterlockedAdd(budget[6], n, was)"));
+        assert!(group.contains("InterlockedAdd(budget[5], changed_count, was)"));
+        assert!(!group.contains("InterlockedAdd(budget[6], 1u"));
+        assert!(!group.contains("InterlockedAdd(budget[5], 1u"));
+        assert!(group.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
 
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
@@ -992,6 +1061,7 @@ mod clamp_shader_tests {
             .expect("D3D12CreateDevice failed");
         let device = device.expect("D3D12 device");
         let clamp = make_for(&device).expect("compile clamp pipeline");
+        assert!(clamp.single.is_some(), "compile single record variant on hardware");
 
         // Helper for a mapped shared UAV buffer (CPU write-back + GPU read/write).
         let make_shared = |bytes: u64| -> (ID3D12Resource, *mut u32) {

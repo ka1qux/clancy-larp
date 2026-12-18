@@ -61,7 +61,7 @@ fn eligible(p: &Pending) -> bool {
         && !p.computes()
         && p.warmed.load(Ordering::Relaxed)
         && p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.made.get().is_none()
+        && !p.made_is_settled()
 }
 
 /// One worker's pass.
@@ -145,9 +145,10 @@ impl Pass {
         forget_described();
         self.next = Instant::now() + GAP;
         if let Some(made) = made {
-            KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
-            HYDRATED.fetch_add(1, Ordering::Relaxed);
-            let _ = p.made.set(Some(made));
+            if p.set_made(Some(Arc::new(made))) {
+                KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+                HYDRATED.fetch_add(1, Ordering::Relaxed);
+            }
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -256,7 +257,7 @@ mod tests {
         assert!(!eligible(&p), "asked for");
         let q = Pending::new(Vec::new(), None);
         assert!(q.release_if_unasked(false));
-        let _ = q.made.set(None);
+        let _ = q.set_made(None);
         assert!(!eligible(&q), "made");
     }
 }

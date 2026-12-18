@@ -1988,6 +1988,20 @@ static PREBUILT_COMPACTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// rehydrates (a drawable streamed in) spreads its copies over a few builds.
 const COMPACT_MOST: usize = 64;
 
+/// Maximum prebuilt BLAS compactions queued per top-level build, raised on 8 GiB cards
+/// (`session_guard`) especially when tight or over VRAM budget so city transitions shed RT spikes quickly.
+fn compact_limit(guard: bool, tight: bool, over: bool) -> usize {
+    if !guard { COMPACT_MOST } else if tight || over { 256 } else { 128 }
+}
+
+/// Selects up to `limit` prebuilt compaction targets sorted by descending byte savings
+/// (`(at, compacted_size, savings)` -> `(at, compacted_size)`), breaking ties by `at` ascending.
+fn select_compactions(mut candidates: Vec<(u64, u64, u64)>, limit: usize) -> Vec<(u64, u64)> {
+    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    candidates.truncate(limit);
+    candidates.into_iter().map(|(at, compacted, _)| (at, compacted)).collect()
+}
+
 /// A prebuilt structure's compaction, its copy recorded on a list: the range it is read from
 /// and the one it is written to, both kept while the list may run. The structure's record names
 /// the new range only once the card has finished the submission with the copy ([`Landed`]). Until
@@ -2069,7 +2083,7 @@ fn start_compactions(l: &HostList, sized: Vec<(u64, u64)>) -> Vec<Arc<Compaction
     let mut started = Vec::new();
     for (at, size) in sized {
         // (outside the map's lock: it may make a slab)
-        let Some(new) = Lease::take(size) else { break };
+        let Some(new) = Lease::take_for(size, SlabKind::Resident) else { break };
         let mut m = map();
         // (looked at again: the map was let go since)
         let Some(s) = m.as_mut().and_then(|m| m.get_mut(&at)).filter(|s| s.compaction_size() == Some(size)) else {
@@ -2101,12 +2115,17 @@ fn compact_prebuilt(l: &crate::host::HostList) {
         return;
     }
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
-    let wanted: Vec<(u64, u64)> = map_read()
+    let guard = crate::cardmem::session_guard();
+    let figures = crate::cardmem::figures();
+    let tight = figures.is_some_and(|f| f.used >= f.target());
+    let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.budget);
+    let limit = compact_limit(guard, tight, over);
+    let candidates: Vec<(u64, u64, u64)> = map_read()
         .iter()
         .flat_map(|m| m.iter())
-        .filter_map(|(&at, s)| s.compaction_size().map(|n| (at, n)))
-        .take(COMPACT_MOST)
+        .filter_map(|(&at, s)| s.compaction_size().map(|n| (at, n, s.size.saturating_sub(n))))
         .collect();
+    let wanted = select_compactions(candidates, limit);
     if wanted.is_empty() {
         return;
     }
@@ -2204,6 +2223,34 @@ const SLAB: u64 = 4 << 20;
 /// a large buffer a buffer of its own).
 const SLAB_OWN: u64 = SLAB / 2;
 
+/// Smaller slabs under `session_guard` (8 GiB discrete cards) cut worst-case tail-pinning waste
+/// in half when prebuilt BLAS expire across districts.
+const SLAB_GUARD: u64 = 2 << 20;
+const SLAB_OWN_GUARD: u64 = SLAB_GUARD / 2;
+
+/// Always keep the newest resident slabs open for packing before opening a new slab, while
+/// protecting older, half-empty slabs whose leases were recently freed so unloading districts drain
+/// to zero instead of being re-pinned by incoming structures.
+const RECENT_RESIDENT_SLABS: usize = 4;
+const DRAIN_PROTECT_MS: u64 = 20_000;
+
+fn slab_geometry(guard: bool) -> (u64, u64) {
+    if guard { (SLAB_GUARD, SLAB_OWN_GUARD) } else { (SLAB, SLAB_OWN) }
+}
+
+fn slab_is_draining(rev_idx: usize, used: u64, len: u64, last_free_ms: u64, now_ms: u64) -> bool {
+    rev_idx >= RECENT_RESIDENT_SLABS
+        && used.saturating_mul(2) < len
+        && last_free_ms != 0
+        && now_ms.saturating_sub(last_free_ms) < DRAIN_PROTECT_MS
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlabKind {
+    Transient,
+    Resident,
+}
+
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
@@ -2213,10 +2260,13 @@ struct Slab {
     free: Runs,
     /// Bytes leased.
     used: u64,
+    /// Host millisecond timestamp of the most recent returned lease (0 if never freed yet).
+    last_free_ms: u64,
 }
 
-/// The slabs by the order they were made in, which is the order a range is looked for in: the
-/// oldest fill first, and the newest are the first to empty and go.
+/// The slabs by the order they were made in, separated between short-lived uncompacted builds
+/// (`Transient`) and compacted/non-compactable structures (`Resident`) so transient builds never
+/// leave swiss-cheese holes pinned inside long-lived slabs.
 struct Slabs {
     by_id: BTreeMap<u64, Slab>,
     next: u64,
@@ -2230,10 +2280,14 @@ struct Slabs {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slabs {}
 
-static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
+static SLABS_TRANSIENT: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
+static SLABS_RESIDENT: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
 
-fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
-    SLABS.lock().unwrap_or_else(|e| e.into_inner())
+fn slabs(kind: SlabKind) -> std::sync::MutexGuard<'static, Slabs> {
+    match kind {
+        SlabKind::Transient => SLABS_TRANSIENT.lock().unwrap_or_else(|e| e.into_inner()),
+        SlabKind::Resident => SLABS_RESIDENT.lock().unwrap_or_else(|e| e.into_inner()),
+    }
 }
 
 /// A structure's range of a [`Slab`]: its bytes are free again when its last holder drops it.
@@ -2244,9 +2298,10 @@ fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
 /// top level that named its structure was not read in the title, so the layer does not rest on
 /// it (the positions' copies are held the same way, [`Range`]).
 ///
-/// A slab whose last range is given back leaves [`SLABS`] and its buffer is let go once the
+/// A slab whose last range is given back leaves its pool and its buffer is let go once the
 /// submissions in flight have run (`crate::host::retire`).
 struct Lease {
+    kind: SlabKind,
     slab: u64,
     at: u64,
     len: u64,
@@ -2259,31 +2314,56 @@ struct Lease {
 unsafe impl Send for Lease {}
 
 impl Lease {
-    /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
-    /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
+    /// A range for a structure of `size` bytes: in `Resident` by default for existing callers.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn take(size: u64) -> Option<Lease> {
+        Self::take_for(size, SlabKind::Resident)
+    }
+
+    /// A range for a structure of `size` bytes in the requested `kind` pool (`Transient` for
+    /// uncompacted BLAS awaiting compaction, `Resident` for compacted/static structures); over
+    /// `slab_own` bytes, a slab of its own. `None` when no buffer could be made (counted).
+    fn take_for(size: u64, kind: SlabKind) -> Option<Lease> {
+        let (slab_size, slab_own) = slab_geometry(crate::cardmem::session_guard());
         let len = size.max(1).next_multiple_of(256);
-        let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let mut s = slabs(kind);
+        let found = if len > slab_own {
             None
         } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            match kind {
+                SlabKind::Transient => s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at))),
+                SlabKind::Resident => {
+                    let now = crate::host::now_ms();
+                    s.by_id.iter_mut().rev().enumerate().find_map(|(rev_idx, (&id, b))| {
+                        if slab_is_draining(rev_idx, b.used, b.len, b.last_free_ms, now) {
+                            None
+                        } else {
+                            b.free.take(len).map(|at| (id, at))
+                        }
+                    })
+                }
+            }
         };
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
-                let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
-                crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
-                // SAFETY: a live buffer.
-                let gpu = unsafe { resource.GetGPUVirtualAddress() };
-                let mut free = Runs::new(whole);
-                let at = free.take(len)?;
-                let id = s.next;
-                s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
-                C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                (id, at)
+                let whole = if len > slab_own { len } else { slab_size };
+                if let Some((resource, _)) = structure_buffer(whole, "ray tracing prebuilt structures", false) {
+                    crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
+                    // SAFETY: a live buffer.
+                    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                    let mut free = Runs::new(whole);
+                    let at = free.take(len)?;
+                    let id = s.next;
+                    s.next += 1;
+                    s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0, last_free_ms: 0 });
+                    C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
+                    (id, at)
+                } else if kind == SlabKind::Resident && len <= slab_own {
+                    s.by_id.iter_mut().rev().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))?
+                } else {
+                    return None;
+                }
             }
         };
         let b = s.by_id.get_mut(&id)?;
@@ -2291,20 +2371,21 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        Some(Lease { kind, slab: id, at, len, resource, gpu })
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let emptied = {
-            let mut s = slabs();
+            let mut s = slabs(self.kind);
             s.leases -= 1;
             s.leased -= self.len;
             match s.by_id.get_mut(&self.slab) {
                 Some(b) => {
                     b.free.give(self.at, self.len);
                     b.used -= self.len;
+                    b.last_free_ms = crate::host::now_ms().max(1);
                     if b.used == 0 { s.by_id.remove(&self.slab) } else { None }
                 }
                 None => None,
@@ -2322,9 +2403,21 @@ impl Drop for Lease {
 /// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
 #[cfg(feature = "diagnostics")]
 fn slab_counts() -> (u64, u64, usize, u64, usize) {
-    let s = slabs();
-    let own = s.by_id.values().filter(|b| b.len != SLAB).count();
-    (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
+    let (slab_size, _) = slab_geometry(crate::cardmem::session_guard());
+    let (t_leases, t_leased, t_slabs, t_bytes, t_own) = {
+        let s = slabs(SlabKind::Transient);
+        let own = s.by_id.values().filter(|b| b.len != slab_size).count();
+        (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum::<u64>(), own)
+    };
+    let s = slabs(SlabKind::Resident);
+    let r_own = s.by_id.values().filter(|b| b.len != slab_size).count();
+    (
+        t_leases + s.leases,
+        t_leased + s.leased,
+        t_slabs + s.by_id.len(),
+        t_bytes + s.by_id.values().map(|b| b.len).sum::<u64>(),
+        t_own + r_own,
+    )
 }
 
 // ---- the title's structure memory ----
@@ -2606,8 +2699,9 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
 pub(crate) fn window_opened(base: u64, len: u64) {
     let meets = |gpu: u64, width: u64| gpu < base + len && base < gpu + width;
     let blocks = blocks().by_gpu.iter().filter(|(g, b)| meets(**g, b.width)).count();
-    let slabs = slabs().by_id.values().filter(|b| meets(b.gpu, b.len)).count();
-    let n = (blocks + slabs) as u64;
+    let count_slabs = |kind: SlabKind| slabs(kind).by_id.values().filter(|b| meets(b.gpu, b.len)).count();
+    let slab_count = count_slabs(SlabKind::Transient) + count_slabs(SlabKind::Resident);
+    let n = (blocks + slab_count) as u64;
     if n > 0 {
         MET_AT_OPEN.fetch_add(n, Ordering::Relaxed);
         tracing::warn!(
@@ -4446,7 +4540,9 @@ fn record_jobs(
     // Each built structure's scratch position (Ok(title_gpu) or Err(layer_offset)),
     // scratch byte size, and destination byte size, paired with `descs`.
     let mut scratch_at: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
+    let mut scratch_cursor = 0u64;
     let mut scratch_len = 0u64;
+    let scratch_cap = crate::cardmem::session_guard().then_some(REHYDRATE_SCRATCH_CAP_GUARD);
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
@@ -4619,8 +4715,15 @@ fn record_jobs(
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
                     }
-                    None => Lease::take(info.ResultDataMaxSizeInBytes)
-                        .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
+                    None => {
+                        let slab_kind = if compact_prebuilt_on() && compactable && !job.top {
+                            SlabKind::Transient
+                        } else {
+                            SlabKind::Resident
+                        };
+                        Lease::take_for(info.ResultDataMaxSizeInBytes, slab_kind)
+                            .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l))))
+                    }
                 },
             };
             let mut m = map();
@@ -4662,11 +4765,7 @@ fn record_jobs(
                     continue;
                 }
                 Some((at, _)) => Ok(at),
-                None => {
-                    let offset = scratch_len;
-                    scratch_len += need.max(1).next_multiple_of(256);
-                    Err(offset)
-                }
+                None => Err(next_rehydrate_scratch(&mut scratch_cursor, &mut scratch_len, need, scratch_cap)),
             };
             if let Some(ref prepared) = job_prepared_omm
                 && chosen_omm.is_some()
@@ -4937,6 +5036,25 @@ fn record_jobs(
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 /// D3D12's `ALLOW_UPDATE` build flag.
 const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+
+/// Maximum rehydrate scratch buffer size before wrapping back to offset 0 under `session_guard`.
+/// Prevents giant city/Vice Beach rehydrate bursts from allocating 40-120 MiB monolithic scratch
+/// buffers; `batch_needs_barrier` automatically inserts a UAV barrier when offsets wrap.
+const REHYDRATE_SCRATCH_CAP_GUARD: u64 = 8 << 20;
+
+fn next_rehydrate_scratch(cursor: &mut u64, peak: &mut u64, need: u64, cap: Option<u64>) -> u64 {
+    let aligned = need.max(1).next_multiple_of(256);
+    if let Some(limit) = cap
+        && *cursor > 0
+        && cursor.saturating_add(aligned) > limit
+    {
+        *cursor = 0;
+    }
+    let offset = *cursor;
+    *cursor = offset.saturating_add(aligned);
+    *peak = (*peak).max(*cursor);
+    offset
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -7996,5 +8114,108 @@ mod stale_table_tests {
         assert!(take_stale(&cache, 9, &previous).is_none());
         drop(held);
         assert!(take_stale(&cache, 9, &previous).is_some());
+    }
+}
+
+#[cfg(test)]
+mod compaction_select_tests {
+    use super::{COMPACT_MOST, compact_limit, select_compactions};
+
+    #[test]
+    fn compact_limit_scales_only_under_session_guard() {
+        assert_eq!(compact_limit(false, false, false), COMPACT_MOST);
+        assert_eq!(compact_limit(false, true, true), COMPACT_MOST);
+        assert_eq!(compact_limit(true, false, false), 128);
+        assert_eq!(compact_limit(true, true, false), 256);
+        assert_eq!(compact_limit(true, false, true), 256);
+    }
+
+    #[test]
+    fn select_compactions_picks_largest_savings_first_with_deterministic_ties() {
+        let candidates = vec![
+            (300, 100, 50),
+            (200, 80, 400),
+            (100, 90, 400),
+            (400, 200, 150),
+        ];
+        assert_eq!(select_compactions(candidates, 3), vec![(100, 90), (200, 80), (400, 200)]);
+    }
+}
+
+#[cfg(test)]
+mod r11_slab_and_scratch_tests {
+    use super::{
+        DRAIN_PROTECT_MS, RECENT_RESIDENT_SLABS, REHYDRATE_SCRATCH_CAP_GUARD, SLAB, SLAB_GUARD,
+        SLAB_OWN, SLAB_OWN_GUARD, batch_needs_barrier, next_rehydrate_scratch, slab_geometry,
+        slab_is_draining,
+    };
+
+    #[test]
+    fn slab_geometry_halves_on_8gb_session_guard() {
+        assert_eq!(slab_geometry(false), (SLAB, SLAB_OWN));
+        assert_eq!(slab_geometry(true), (SLAB_GUARD, SLAB_OWN_GUARD));
+        assert_eq!(SLAB_GUARD, 2 << 20);
+        assert_eq!(SLAB_OWN_GUARD, 1 << 20);
+    }
+
+    #[test]
+    fn slab_draining_protects_unloading_old_slabs_but_reopens_recent_full_or_settled() {
+        let len = SLAB_GUARD;
+        let half = len / 2;
+        let now = 50_000;
+        // Recent tail slabs stay open even when half-empty.
+        assert!(!slab_is_draining(RECENT_RESIDENT_SLABS - 1, 256, len, now - 100, now));
+        // Older slab >= 50% full is still active, not draining.
+        assert!(!slab_is_draining(RECENT_RESIDENT_SLABS, half, len, now - 100, now));
+        // Never freed yet: not draining.
+        assert!(!slab_is_draining(RECENT_RESIDENT_SLABS, half - 1, len, 0, now));
+        // Old + < 50% full + recently freed (< 20s): protected so it can empty to 0.
+        assert!(slab_is_draining(RECENT_RESIDENT_SLABS, half - 1, len, now - 100, now));
+        assert!(slab_is_draining(RECENT_RESIDENT_SLABS, half - 1, len, now - (DRAIN_PROTECT_MS - 1), now));
+        // Settled for >= 20s: reopens so stray 1-item survivors don't stay orphaned forever.
+        assert!(!slab_is_draining(RECENT_RESIDENT_SLABS, half - 1, len, now - DRAIN_PROTECT_MS, now));
+    }
+
+    #[test]
+    fn rehydrate_scratch_caps_and_wraps_under_guard_and_supports_oversized_single_build() {
+        // Without cap, scratch grows monotonically with 256-byte alignment.
+        let (mut cur, mut peak) = (0, 0);
+        assert_eq!(next_rehydrate_scratch(&mut cur, &mut peak, 100, None), 0);
+        assert_eq!(next_rehydrate_scratch(&mut cur, &mut peak, 500, None), 256);
+        assert_eq!(peak, 256 + 512);
+
+        // Under 8 MiB guard cap, wraps cleanly and `batch_needs_barrier` inserts a UAV barrier.
+        let (mut cur, mut peak) = (0, 0);
+        let first = next_rehydrate_scratch(&mut cur, &mut peak, 5 << 20, Some(REHYDRATE_SCRATCH_CAP_GUARD));
+        let second = next_rehydrate_scratch(&mut cur, &mut peak, 4 << 20, Some(REHYDRATE_SCRATCH_CAP_GUARD));
+        assert_eq!((first, second), (0, 0));
+        assert_eq!(peak, 5 << 20);
+
+        let mut active_scratch = Vec::new();
+        let mut active_dest = Vec::new();
+        let mut active_levels = super::Levels::default();
+        assert!(!batch_needs_barrier(
+            &mut active_scratch,
+            &mut active_dest,
+            &mut active_levels,
+            (0x1000 + first, 0x1000 + first + (5 << 20)),
+            (0x8000_0000, 0x8000_1000),
+            false,
+        ));
+        assert!(batch_needs_barrier(
+            &mut active_scratch,
+            &mut active_dest,
+            &mut active_levels,
+            (0x1000 + second, 0x1000 + second + (4 << 20)),
+            (0x8001_0000, 0x8001_1000),
+            false,
+        ));
+
+        // An oversized single build (> 8 MiB) gets offset 0 and raises peak cleanly, then next wraps.
+        let (mut cur, mut peak) = (0, 0);
+        let _ = next_rehydrate_scratch(&mut cur, &mut peak, 1 << 20, Some(REHYDRATE_SCRATCH_CAP_GUARD));
+        let big = next_rehydrate_scratch(&mut cur, &mut peak, 12 << 20, Some(REHYDRATE_SCRATCH_CAP_GUARD));
+        let after = next_rehydrate_scratch(&mut cur, &mut peak, 1 << 20, Some(REHYDRATE_SCRATCH_CAP_GUARD));
+        assert_eq!((big, after, peak), (0, 0, 12 << 20));
     }
 }

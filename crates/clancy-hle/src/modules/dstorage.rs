@@ -58,6 +58,99 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
+const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+const UNBUFFERED_ALIGN: usize = 4096;
+const UNBUFFERED_MIN_BYTES: usize = 64 << 10;
+const UNBUFFERED_MAX_BYTES: usize = 16 << 20;
+
+fn parse_unbuffered_env(asked: Option<&str>, total_phys_bytes: u64) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => total_phys_bytes > 0 && total_phys_bytes <= (16u64 << 30),
+    }
+}
+
+fn unbuffered_reads_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `dwLength` initialized to the struct size.
+        let total = if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            status.ullTotalPhys
+        } else {
+            0
+        };
+        let asked = std::env::var("CLANCY_DSTORAGE_UNBUFFERED").ok();
+        let on = parse_unbuffered_env(asked.as_deref(), total);
+        tracing::info!(
+            on,
+            total_ram_mib = total >> 20,
+            "dstorage: large archive reads (>= 64 KiB) bypass Windows file cache on SSDs (CLANCY_DSTORAGE_UNBUFFERED=auto|1|0)"
+        );
+        on
+    })
+}
+
+struct AlignedBuf {
+    ptr: *mut u8,
+    cap: usize,
+}
+
+impl AlignedBuf {
+    const fn new() -> Self {
+        Self { ptr: std::ptr::null_mut(), cap: 0 }
+    }
+
+    fn ensure(&mut self, len: usize) -> Option<&mut [u8]> {
+        let aligned = (len + UNBUFFERED_ALIGN - 1) & !(UNBUFFERED_ALIGN - 1);
+        if aligned == 0 {
+            return None;
+        }
+        if aligned > self.cap {
+            let new_layout = std::alloc::Layout::from_size_align(aligned, UNBUFFERED_ALIGN).ok()?;
+            // SAFETY: `new_layout` has non-zero size and power-of-two alignment.
+            // seek_read takes initialized bytes. Reuse the aligned area
+            // between requests and initialize only on a capacity change.
+            let new_ptr = unsafe { std::alloc::alloc_zeroed(new_layout) };
+            if new_ptr.is_null() {
+                return None;
+            }
+            if !self.ptr.is_null() && self.cap > 0 {
+                if let Ok(old_layout) = std::alloc::Layout::from_size_align(self.cap, UNBUFFERED_ALIGN) {
+                    // SAFETY: `self.ptr` was allocated with `old_layout`.
+                    unsafe { std::alloc::dealloc(self.ptr, old_layout) };
+                }
+            }
+            self.ptr = new_ptr;
+            self.cap = aligned;
+        }
+        // SAFETY: `self.ptr` points to at least `aligned >= len` writable bytes.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr, len) })
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.cap > 0 {
+            if let Ok(layout) = std::alloc::Layout::from_size_align(self.cap, UNBUFFERED_ALIGN) {
+                // SAFETY: `self.ptr` was allocated with `layout`.
+                unsafe { std::alloc::dealloc(self.ptr, layout) };
+            }
+            self.ptr = std::ptr::null_mut();
+            self.cap = 0;
+        }
+    }
+}
+
+thread_local! {
+    static UNBUFFERED_BUF: std::cell::RefCell<AlignedBuf> = const { std::cell::RefCell::new(AlignedBuf::new()) };
+}
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 /// `E_FAIL`: what a request that panicked ends with.
@@ -146,7 +239,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_RANDOM_ACCESS,
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -302,10 +395,15 @@ struct File {
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
     readers: Mutex<Vec<std::fs::File>>,
+    /// Handles opened with `FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS`
+    /// for large archive reads so streaming does not flood Windows' file cache.
+    unbuffered_readers: Mutex<Vec<std::fs::File>>,
     /// No more handles are opened: `file` is on a drive that seeks (or one
     /// the host can't tell), or the host refused to reopen it. Reads that
     /// find `readers` empty go through `file`, one at a time as before.
     no_readers: AtomicBool,
+    /// Whether large unbuffered reads are disabled for this file.
+    no_unbuffered: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -369,11 +467,14 @@ impl File {
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         let side_by_side = seeks == Some(false) && side_by_side_reads();
+        let unbuffered = side_by_side && unbuffered_reads_on();
         let path = path_of(&file);
         File {
             file,
             readers: Mutex::new(Vec::new()),
+            unbuffered_readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(!side_by_side),
+            no_unbuffered: AtomicBool::new(!unbuffered),
             id,
             path,
             again: RwLock::new(None),
@@ -427,7 +528,7 @@ impl File {
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
         const GENERIC_READ: u32 = 0x8000_0000;
         // SAFETY: `file` is an open handle; the new one is ours alone.
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_RANDOM_ACCESS) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             if !self.no_readers.swap(true, Ordering::Relaxed) {
                 tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: reopening a file failed");
@@ -436,6 +537,32 @@ impl File {
         }
         // SAFETY: a handle we just opened and nobody else owns.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+
+    fn unbuffered_reader(&self) -> Option<std::fs::File> {
+        if let Some(reader) = self.unbuffered_readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_unbuffered.load(Ordering::Relaxed) {
+            return None;
+        }
+        let path = self.path.as_ref()?;
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_RW: u32 = 1 | 2;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_RW)
+            .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS)
+            .open(path)
+        {
+            Ok(file) => Some(file),
+            Err(error) => {
+                if !self.no_unbuffered.swap(true, Ordering::Relaxed) {
+                    tracing::debug!(path = %path.display(), %error, "dstorage: unbuffered open failed; using normal reads");
+                }
+                None
+            }
+        }
     }
 }
 
@@ -1789,7 +1916,7 @@ mod kept {
     use std::cell::RefCell;
 
     pub(super) const MOST: usize = 16 << 20;
-    pub(super) const KEPT: usize = 2;
+    pub(super) const KEPT: usize = 4;
 
     thread_local! {
         static BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
@@ -1932,6 +2059,55 @@ fn file_read_limit() -> Option<&'static FileReadLimit> {
     }).as_ref()
 }
 
+fn try_read_unbuffered(state: &File, offset: u64, out: &mut [u8]) -> Option<Result<(), HRESULT>> {
+    if out.len() < UNBUFFERED_MIN_BYTES
+        || out.len() > UNBUFFERED_MAX_BYTES
+        || state.no_unbuffered.load(Ordering::Relaxed)
+    {
+        return None;
+    }
+    let align = UNBUFFERED_ALIGN as u64;
+    let aligned_off = offset & !(align - 1);
+    let lead = (offset - aligned_off) as usize;
+    let aligned_len = (lead + out.len() + UNBUFFERED_ALIGN - 1) & !(UNBUFFERED_ALIGN - 1);
+    if aligned_len > UNBUFFERED_MAX_BYTES {
+        return None;
+    }
+    let file_len = state.len(&state.file).ok()?;
+    if aligned_off.checked_add(aligned_len as u64).is_none_or(|end| end > file_len) {
+        return None;
+    }
+    let unbuf = state.unbuffered_reader()?;
+    UNBUFFERED_BUF.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(buf) = guard.ensure(aligned_len) else {
+            state.unbuffered_readers.lock().unwrap_or_else(|e| e.into_inner()).push(unbuf);
+            return None;
+        };
+        let mut done = 0;
+        while done < aligned_len {
+            match unbuf.seek_read(&mut buf[done..aligned_len], aligned_off + done as u64) {
+                Ok(0) => {
+                    state.unbuffered_readers.lock().unwrap_or_else(|e| e.into_inner()).push(unbuf);
+                    return None;
+                }
+                Ok(n) => done += n,
+                Err(error) => {
+                    if error.raw_os_error() == Some(87) {
+                        state.no_unbuffered.store(true, Ordering::Relaxed);
+                    } else {
+                        state.unbuffered_readers.lock().unwrap_or_else(|e| e.into_inner()).push(unbuf);
+                    }
+                    return None;
+                }
+            }
+        }
+        out.copy_from_slice(&buf[lead..lead + out.len()]);
+        state.unbuffered_readers.lock().unwrap_or_else(|e| e.into_inner()).push(unbuf);
+        Some(Ok(()))
+    })
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -1943,6 +2119,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let again = state.opened_again();
+    if again.is_none()
+        && let Some(res) = try_read_unbuffered(state, request.offset, out)
+    {
+        return res;
+    }
     let reader = if again.is_some() { None } else { state.reader() };
     let file = again.as_deref().or(reader.as_ref()).unwrap_or(&state.file);
     let mut done = 0;
@@ -2243,6 +2424,59 @@ mod queue_tests {
         }
         // SAFETY: created above and not shared.
         assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn unbuffered_reads_match_buffered_across_unaligned_and_eof_ranges() {
+        let path = std::env::temp_dir().join(format!("clancy-dstorage-unbuf-{}", std::process::id()));
+        let len = 520_123usize;
+        let bytes: Vec<u8> = (0..len).map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let state = File {
+            no_readers: AtomicBool::new(false),
+            no_unbuffered: AtomicBool::new(false),
+            ..File::new(std::fs::File::open(&path).unwrap(), Some(false), None)
+        };
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+
+        for (offset, size, expect_unbuf) in [
+            (0usize, 65_536usize, true),
+            (13, 70_000, true),
+            (4099, 131_077, true),
+            (450_000, len - 450_000, false),
+        ] {
+            let mut out = vec![0u8; size];
+            let req = Request {
+                options: 0,
+                destination: std::ptr::null_mut(),
+                _page_offset: 0,
+                destination_size: size as u32,
+                source: file.cast_const(),
+                offset: offset as u64,
+                source_size: size as u32,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            assert_eq!(read_from(&req, &mut out), Ok(()), "offset={offset} size={size}");
+            assert_eq!(out[..], bytes[offset..offset + size], "mismatch at offset={offset}");
+            if expect_unbuf {
+                // SAFETY: created above and not shared.
+                let st = &unsafe { &*file.cast::<Instance<File>>() }.state;
+                assert!(
+                    !st.unbuffered_readers.lock().unwrap().is_empty(),
+                    "expected unbuffered reader pool to be used at offset={offset}"
+                );
+            }
+        }
+        assert!(parse_unbuffered_env(Some("1"), 32 << 30));
+        assert!(!parse_unbuffered_env(Some("0"), 16 << 30));
+        assert!(parse_unbuffered_env(Some("auto"), 16 << 30));
+        assert!(!parse_unbuffered_env(Some("auto"), 32 << 30));
+
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }

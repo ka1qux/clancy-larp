@@ -241,6 +241,8 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq_shared_0;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq_shared_1;
 void comp_main()
 {
     uint4 _152 = asuint(_65_m0[3u]);
@@ -1256,9 +1258,8 @@ void comp_main()
                                         if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
-                                            rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, ray_safe(rq_ray));
-                                            while (rq.Proceed())
+                                            rq_shared_0.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, ray_safe(rq_ray));
+                                            while (rq_shared_0.Proceed())
                                             {
                                                 // The title's stop (console 0xCEC-0xD14): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
                                                 // count) the cap flag is all ones and the query ends.
@@ -1266,23 +1267,23 @@ void comp_main()
                                                 if (_1008 <= _5685)
                                                 {
                                                     _6063 = 4294967295u;
-                                                    rq.Abort();
+                                                    rq_shared_0.Abort();
                                                     break;
                                                 }
-                                                float _7461 = rq.CandidateTriangleRayT();
+                                                float _7461 = rq_shared_0.CandidateTriangleRayT();
                                                 uint _7462 = asuint(_7461);
-                                                float _7482 = rq.CandidateTriangleBarycentrics().x;
+                                                float _7482 = rq_shared_0.CandidateTriangleBarycentrics().x;
                                                 uint _7483 = asuint(_7482);
-                                                float _7474 = rq.CandidateTriangleBarycentrics().y;
+                                                float _7474 = rq_shared_0.CandidateTriangleBarycentrics().y;
                                                 uint _7475 = asuint(_7474);
-                                                uint _7485 = rq.CandidateTriangleFrontFace() ? 254u : 255u;
+                                                uint _7485 = rq_shared_0.CandidateTriangleFrontFace() ? 254u : 255u;
                                                 uint _6920 = 1u;
                                                 uint _6921 = 1u;
                                                 uint _7468 = 0u;  // walk state, not read
-                                                uint rqc_id = rq.CandidateInstanceID();
-                                                uint rqc_contrib = rq.CandidateInstanceContributionToHitGroupIndex();
-                                                uint rqc_geom = rq.CandidateGeometryIndex();
-                                                uint rqc_prim = rq.CandidatePrimitiveIndex();
+                                                uint rqc_id = rq_shared_0.CandidateInstanceID();
+                                                uint rqc_contrib = rq_shared_0.CandidateInstanceContributionToHitGroupIndex();
+                                                uint rqc_geom = rq_shared_0.CandidateGeometryIndex();
+                                                uint rqc_prim = rq_shared_0.CandidatePrimitiveIndex();
                                                 uint _17857;
                                                 uint _17859;
                                                 uint _17861;
@@ -1975,23 +1976,23 @@ void comp_main()
                                                 _5760 = _17889;
                                                 if (_8868)
                                                 {
-                                                    rq.CommitNonOpaqueTriangleHit();
+                                                    rq_shared_0.CommitNonOpaqueTriangleHit();
                                                 }
                                             }
-                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                            if (rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                             {
                                                 rq1_hit = true;
-                                                rq1_t = rq.CommittedRayT();
-                                                rq1_bary = rq.CommittedTriangleBarycentrics();
-                                                rq1_front = rq.CommittedTriangleFrontFace();
-                                                rq1_id = rq.CommittedInstanceID();
-                                                rq1_contrib = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                rq1_index = rq.CommittedInstanceIndex();
-                                                rq1_geom = rq.CommittedGeometryIndex();
-                                                rq1_prim = rq.CommittedPrimitiveIndex();
-                                                rq12_prim = rq.CommittedPrimitiveIndex();
-                                                rq1_tri = rt_triangle(rt_instances0.Load(4u * rq.CommittedInstanceIndex()), rq.CommittedGeometryIndex(), rq.CommittedPrimitiveIndex());
-                                                rq1_o2w = rq.CommittedObjectToWorld3x4();
+                                                rq1_t = rq_shared_0.CommittedRayT();
+                                                rq1_bary = rq_shared_0.CommittedTriangleBarycentrics();
+                                                rq1_front = rq_shared_0.CommittedTriangleFrontFace();
+                                                rq1_id = rq_shared_0.CommittedInstanceID();
+                                                rq1_contrib = rq_shared_0.CommittedInstanceContributionToHitGroupIndex();
+                                                rq1_index = rq_shared_0.CommittedInstanceIndex();
+                                                rq1_geom = rq_shared_0.CommittedGeometryIndex();
+                                                rq1_prim = rq_shared_0.CommittedPrimitiveIndex();
+                                                rq12_prim = rq_shared_0.CommittedPrimitiveIndex();
+                                                rq1_tri = rt_triangle(rt_instances0.Load(4u * rq_shared_0.CommittedInstanceIndex()), rq_shared_0.CommittedGeometryIndex(), rq_shared_0.CommittedPrimitiveIndex());
+                                                rq1_o2w = rq_shared_0.CommittedObjectToWorld3x4();
                                             }
                                         }
                                     }
@@ -4066,9 +4067,8 @@ void comp_main()
                                         if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                         {
                                             RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
-                                            rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, ray_safe(rq_ray));
-                                            while (rq.Proceed())
+                                            rq_shared_0.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, _800, ray_safe(rq_ray));
+                                            while (rq_shared_0.Proceed())
                                             {
                                                 // The title's stop (console 0x24AC-0x24D4): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
                                                 // count) the cap flag is all ones and the query ends.
@@ -4076,23 +4076,23 @@ void comp_main()
                                                 if (_1008 <= _1259)
                                                 {
                                                     _1644 = 4294967295u;
-                                                    rq.Abort();
+                                                    rq_shared_0.Abort();
                                                     break;
                                                 }
-                                                float _3067 = rq.CandidateTriangleRayT();
+                                                float _3067 = rq_shared_0.CandidateTriangleRayT();
                                                 uint _3068 = asuint(_3067);
-                                                float _3088 = rq.CandidateTriangleBarycentrics().x;
+                                                float _3088 = rq_shared_0.CandidateTriangleBarycentrics().x;
                                                 uint _3089 = asuint(_3088);
-                                                float _3080 = rq.CandidateTriangleBarycentrics().y;
+                                                float _3080 = rq_shared_0.CandidateTriangleBarycentrics().y;
                                                 uint _3081 = asuint(_3080);
-                                                uint _3092 = rq.CandidateTriangleFrontFace() ? 254u : 255u;
+                                                uint _3092 = rq_shared_0.CandidateTriangleFrontFace() ? 254u : 255u;
                                                 uint _2513 = 1u;
                                                 uint _2514 = 1u;
                                                 uint _3074 = 0u;  // walk state, not read
-                                                uint rqc_id = rq.CandidateInstanceID();
-                                                uint rqc_contrib = rq.CandidateInstanceContributionToHitGroupIndex();
-                                                uint rqc_geom = rq.CandidateGeometryIndex();
-                                                uint rqc_prim = rq.CandidatePrimitiveIndex();
+                                                uint rqc_id = rq_shared_0.CandidateInstanceID();
+                                                uint rqc_contrib = rq_shared_0.CandidateInstanceContributionToHitGroupIndex();
+                                                uint rqc_geom = rq_shared_0.CandidateGeometryIndex();
+                                                uint rqc_prim = rq_shared_0.CandidatePrimitiveIndex();
                                                 uint _18002;
                                                 uint _18004;
                                                 uint _18006;
@@ -4713,23 +4713,23 @@ void comp_main()
                                                 _1333 = _18032;
                                                 if (_4318)
                                                 {
-                                                    rq.CommitNonOpaqueTriangleHit();
+                                                    rq_shared_0.CommitNonOpaqueTriangleHit();
                                                 }
                                             }
-                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                            if (rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                             {
                                                 rq2_hit = true;
-                                                rq2_t = rq.CommittedRayT();
-                                                rq2_bary = rq.CommittedTriangleBarycentrics();
-                                                rq2_front = rq.CommittedTriangleFrontFace();
-                                                rq2_id = rq.CommittedInstanceID();
-                                                rq2_contrib = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                rq2_index = rq.CommittedInstanceIndex();
-                                                rq2_geom = rq.CommittedGeometryIndex();
-                                                rq2_prim = rq.CommittedPrimitiveIndex();
-                                                rq12_prim = rq.CommittedPrimitiveIndex();
-                                                rq2_tri = rt_triangle(rt_instances0.Load(4u * rq.CommittedInstanceIndex()), rq.CommittedGeometryIndex(), rq.CommittedPrimitiveIndex());
-                                                rq2_o2w = rq.CommittedObjectToWorld3x4();
+                                                rq2_t = rq_shared_0.CommittedRayT();
+                                                rq2_bary = rq_shared_0.CommittedTriangleBarycentrics();
+                                                rq2_front = rq_shared_0.CommittedTriangleFrontFace();
+                                                rq2_id = rq_shared_0.CommittedInstanceID();
+                                                rq2_contrib = rq_shared_0.CommittedInstanceContributionToHitGroupIndex();
+                                                rq2_index = rq_shared_0.CommittedInstanceIndex();
+                                                rq2_geom = rq_shared_0.CommittedGeometryIndex();
+                                                rq2_prim = rq_shared_0.CommittedPrimitiveIndex();
+                                                rq12_prim = rq_shared_0.CommittedPrimitiveIndex();
+                                                rq2_tri = rt_triangle(rt_instances0.Load(4u * rq_shared_0.CommittedInstanceIndex()), rq_shared_0.CommittedGeometryIndex(), rq_shared_0.CommittedPrimitiveIndex());
+                                                rq2_o2w = rq_shared_0.CommittedObjectToWorld3x4();
                                             }
                                         }
                                     }
@@ -7783,9 +7783,8 @@ void comp_main()
                                             if ((0.0f < rq_tmax) && !any(isnan(rq_o)) && !any(isnan(rq_d)))
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
-                                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq;
-                                                rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, ray_safe(rq_ray));
-                                                while (rq.Proceed())
+                                                rq_shared_1.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, ray_safe(rq_ray));
+                                                while (rq_shared_1.Proceed())
                                                 {
                                                     // The title's stop (console 0x4EDC-0x4F04): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
                                                     // count) the cap flag is all ones and the query ends.
@@ -7793,11 +7792,11 @@ void comp_main()
                                                     if (_1008 <= _12462)
                                                     {
                                                         _12815 = 4294967295u;
-                                                        rq.Abort();
+                                                        rq_shared_1.Abort();
                                                         break;
                                                     }
-                                                    float rq_ct = rq.CandidateTriangleRayT();
-                                                    if (rq.CandidateTriangleFrontFace())
+                                                    float rq_ct = rq_shared_1.CandidateTriangleRayT();
+                                                    if (rq_shared_1.CandidateTriangleFrontFace())
                                                     {
                                                         // The walk's min, as the translation computes v_min_f32 (0x533c-0x534c).
                                                         uint rq_or = _12465 | asuint(rq_ct);
@@ -7805,13 +7804,13 @@ void comp_main()
                                                     }
                                                     else
                                                     {
-                                                        rq.CommitNonOpaqueTriangleHit();
+                                                        rq_shared_1.CommitNonOpaqueTriangleHit();
                                                     }
                                                 }
-                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                if (rq_shared_1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq3_hit = true;
-                                                    rq3_t = rq.CommittedRayT();
+                                                    rq3_t = rq_shared_1.CommittedRayT();
                                                 }
                                             }
                                         }

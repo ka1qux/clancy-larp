@@ -408,8 +408,13 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     }
 
     // The words of the two exchanges below, cleared before either is written.
-    if (gi < 8u) wave_flags[gi] = 0u;
-    GroupMemoryBarrierWithGroupSync();
+    // R5: on 64-lane hosts (RDNA 2/3/4), threads 64*w..64*w+63 are already one
+    // hardware wave, so WaveActiveAnyTrue replaces the LDS flags and all 3 barriers.
+    bool wave64 = WaveGetLaneCount() == 64u;
+    if (!wave64) {
+        if (gi < 8u) wave_flags[gi] = 0u;
+        GroupMemoryBarrierWithGroupSync();
+    }
 
     if (live) {
         { uint2 w = raw_const(e_1_80, sh_1_80, 68u); s64 = view_dword(w, 0u); s65 = view_dword(w, 1u); s66 = view_dword(w, 2u); s67 = view_dword(w, 3u); } // 000fc
@@ -3474,9 +3479,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // ---- exchange 0: the s_bcnt1 of VCC at 03f88 and its branch, over the console wave of 64 (threads
     // 64 w .. 64 w + 63 of the group): a thread that is at 03f88 with its VCC bit set marks its console
     // wave's word; after the barrier every thread reads its wave's word. ----
-    if (live && vcc) wave_flags[0u * 4u + (gi >> 6u)] = 1u;
-    GroupMemoryBarrierWithGroupSync();
-    bool wave_any0 = wave_flags[0u * 4u + (gi >> 6u)] != 0u;
+    bool wave_any0;
+    if (wave64) {
+        wave_any0 = WaveActiveAnyTrue(live && vcc);
+    } else {
+        if (live && vcc) wave_flags[0u * 4u + (gi >> 6u)] = 1u;
+        GroupMemoryBarrierWithGroupSync();
+        wave_any0 = wave_flags[0u * 4u + (gi >> 6u)] != 0u;
+    }
     if (live) {
         scc = wave_any0; s16 = scc ? 1u : 0u; // s_bcnt1 of VCC over the console wave: the exchange above // 03f88
         j_0468c = j_0468c || (!scc); live = !(!scc); // 03f8c
@@ -6102,9 +6112,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // ---- exchange 1: the s_bcnt1 of VCC at 07610 and its branch, over the console wave of 64 (threads
     // 64 w .. 64 w + 63 of the group): a thread that is at 07610 with its VCC bit set marks its console
     // wave's word; after the barrier every thread reads its wave's word. ----
-    if (live && vcc) wave_flags[1u * 4u + (gi >> 6u)] = 1u;
-    GroupMemoryBarrierWithGroupSync();
-    bool wave_any1 = wave_flags[1u * 4u + (gi >> 6u)] != 0u;
+    bool wave_any1;
+    if (wave64) {
+        wave_any1 = WaveActiveAnyTrue(live && vcc);
+    } else {
+        if (live && vcc) wave_flags[1u * 4u + (gi >> 6u)] = 1u;
+        GroupMemoryBarrierWithGroupSync();
+        wave_any1 = wave_flags[1u * 4u + (gi >> 6u)] != 0u;
+    }
     if (live) {
         scc = wave_any1; s16 = scc ? 1u : 0u; // s_bcnt1 of VCC over the console wave: the exchange above // 07610
         j_07d14 = j_07d14 || (!scc); live = !(!scc); // 07614

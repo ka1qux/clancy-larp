@@ -830,6 +830,11 @@ impl Drop for State {
 }
 
 impl State {
+    /// Marks this list's recording state as submitted so retired GPU resources no longer wait on it.
+    pub(crate) fn mark_submitted(&mut self) {
+        self.live.submitted();
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
@@ -1598,8 +1603,13 @@ fn table_constants(
 #[cfg(feature = "diagnostics")]
 fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
     crate::pipeline::host_pipeline(pipeline as This)
-        .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
-        .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
+        .and_then(|p| {
+            p.stages
+                .iter()
+                .find(|s| std::ptr::eq(s.translated(), t))
+                .map(|s| s.shader.hash.to_string())
+        })
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 /// Draws recorded on the host GPU so far, from the lists closed so far
@@ -3169,7 +3179,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
+        let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
         if out {
@@ -3184,12 +3194,12 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    fn quad_pipeline(&mut self, p: std::sync::Arc<HostPipeline>) -> std::sync::Arc<HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
-        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
             return p;
         };
         #[cfg(feature = "diagnostics")]
@@ -3781,7 +3791,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        if !self.bind(list, &p, false) {
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
@@ -5037,13 +5047,13 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, &p, true) {
             list.draw_counts.dropped();
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(&p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -5061,7 +5071,7 @@ impl State {
             crate::rt::gather_fence(list);
         }
         let over = [x, y, z].iter().any(|&n| n > crate::indirect::PART);
-        match group_base(p) {
+        match group_base(&p) {
             Some((param, dword)) if over => {
                 // More than the host runs in a dimension (D3D12's 65,535):
                 // in parts, each told the number of its first group in x.
@@ -5104,7 +5114,7 @@ impl State {
         {
             crate::barriers::wait(list, crate::barriers::Wait::BlackwellDofAfter);
         }
-        order_compute_output(list, p);
+        order_compute_output(list, &p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -5124,7 +5134,7 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -7348,7 +7358,7 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle);
+        crate::hudless::before_target_draw(list, target as This, &p, triangle);
     }
 
     pub(crate) fn draw(
@@ -7846,7 +7856,7 @@ impl State {
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
+            group_base(&p)
         } else {
             None
         };
@@ -7904,7 +7914,7 @@ impl State {
                 return false;
             };
             #[cfg(feature = "diagnostics")]
-            note_based(exempt, parts.is_some().then_some(p));
+            note_based(exempt, parts.is_some().then_some(&*p));
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
@@ -7926,7 +7936,7 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, &p, true),
             _ => false,
         };
         if !ran {
@@ -7934,7 +7944,7 @@ impl State {
             return false;
         }
         if kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(&p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -7994,7 +8004,7 @@ impl State {
             crate::rt::gather_fence(list);
         }
         if kind == DISPATCH {
-            order_compute_output(list, p);
+            order_compute_output(list, &p);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -9599,7 +9609,7 @@ impl State {
             return;
         };
         let p = self.quad_pipeline(p);
-        self.capture_omm_source(p, base_vertex);
+        self.capture_omm_source(&p, base_vertex);
     }
 
     fn find_draw_shadow(&self, title_va: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {

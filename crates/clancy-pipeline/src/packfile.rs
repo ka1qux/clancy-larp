@@ -2802,7 +2802,14 @@ mod tests {
         corrupt[FILE_HEADER_LEN as usize + INDEX_RECORD_LEN * 4 + 9] ^= 0xFF;
         std::fs::write(&index_path, &corrupt).unwrap();
         let earlier_index = dir.0.join("earlier-index");
-        std::fs::hard_link(&index_path, &earlier_index).unwrap();
+        // On restricted volumes a hard link may be unavailable. An open
+        // reader keeps the original file identity across a rename too.
+        let mut original_reader = std::fs::File::open(&index_path).unwrap();
+        let linked = match std::fs::hard_link(&index_path, &earlier_index) {
+            Ok(()) => true,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported) => false,
+            Err(e) => panic!("hard link: {e}"),
+        };
 
         let rebuilt = PackfileStore::open(&dir.0, "shaders", sc).unwrap();
         assert!(rebuilt.open_stats().rebuilt_index);
@@ -2812,7 +2819,10 @@ mod tests {
         for i in (0..30u64).filter(|&i| i != 7) {
             assert_eq!(rebuilt.get(&key(i)).unwrap(), vec![(i * 3) as u8; 200]);
         }
-        assert_eq!(std::fs::read(&earlier_index).unwrap(), corrupt);
+        let mut old = Vec::new();
+        std::io::Read::read_to_end(&mut original_reader, &mut old).unwrap();
+        assert_eq!(old, corrupt);
+        if linked { assert_eq!(std::fs::read(&earlier_index).unwrap(), corrupt); }
         assert!(rebuild_leftovers(&dir.0).is_empty());
         drop(rebuilt);
 

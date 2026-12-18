@@ -225,13 +225,48 @@ pub fn controls_path(layer: &Layer) -> PathBuf {
     places.into_iter().find(|p| p.is_file()).unwrap_or_else(|| beside.join("controls.ini"))
 }
 
+// Never truncate a live INI. Stage on the same volume and flush before rename.
+pub(crate) fn atomic_write(path: &Path, value: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::{fs, io::Write, sync::atomic::{AtomicU64,Ordering}};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_file_name(format!(".clancy-{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(value.as_ref())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
+}
+
+pub(crate) fn decode_strict(bytes: &[u8]) -> std::io::Result<String> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid INI encoding");
+    if bytes.starts_with(&[0xff,0xfe]) || bytes.starts_with(&[0xfe,0xff]) {
+        let (pairs, rest) = bytes[2..].as_chunks::<2>();
+        if !rest.is_empty() { return Err(invalid()); }
+        let units: Vec<_> = pairs.iter().map(|&c| if bytes[0] == 0xff { u16::from_le_bytes(c) } else { u16::from_be_bytes(c) }).collect();
+        return String::from_utf16(&units).map_err(|_| invalid());
+    }
+    Ok(std::str::from_utf8(bytes).map_err(|_| invalid())?.trim_start_matches('\u{FEFF}').to_owned())
+}
+
+fn encode_like(previous: &[u8], text: &str) -> Vec<u8> {
+    if previous.starts_with(&[0xff,0xfe]) || previous.starts_with(&[0xfe,0xff]) {
+        let mut out = previous[..2].to_vec();
+        for c in text.encode_utf16() {
+            out.extend(if previous[0] == 0xff { c.to_le_bytes() } else { c.to_be_bytes() });
+        }
+        return out;
+    }
+    if previous.starts_with(&[0xef,0xbb,0xbf]) { return format!("\u{FEFF}{text}").into_bytes(); }
+    text.as_bytes().to_vec()
+}
+
 /// A file's text: UTF-16 by its byte order mark, else UTF-8 (a byte that is not, replaced).
 fn decode(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-        return String::from_utf16_lossy(&units);
-    }
-    String::from_utf8_lossy(bytes).trim_start_matches('\u{FEFF}').to_owned()
+    decode_strict(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// A file's text as [`decode`] reads it; empty where there is none.
@@ -245,23 +280,24 @@ pub fn set_values(path: &Path, values: &[(&str, String)]) -> std::io::Result<()>
     if values.is_empty() {
         return Ok(());
     }
-    let old = match std::fs::read(path) {
-        Ok(b) => Some(decode(&b)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
-    let mut text = old.clone().unwrap_or_default();
+    let old = decode_strict(&bytes)?;
+    let mut text = old.clone();
     for (k, v) in values {
         text = with_value(&text, k, v);
     }
     // Unchanged: not written (a file made read-only by hand stays as it is).
-    if old.as_deref() == Some(text.as_str()) {
+    if old == text {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, text)
+    atomic_write(path, encode_like(&bytes, &text))
 }
 
 /// `key`'s value in an ini text: its last `key = value` line, the value without its comment
@@ -325,16 +361,7 @@ pub fn write(files: &Files, values: &mut Values, opt: &Opt, value: &str) -> std:
     let path = files.path(opt.store);
     // A file that is there but cannot be read is left as it is: written from nothing, it would
     // lose every other line.
-    let text = match std::fs::read(path) {
-        Ok(b) => decode(&b),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
-    // The game's data folder is made at its first start: an option set before that makes it.
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, with_value(&text, &opt.key, value))?;
+    set_values(path, &[(&opt.key, value.to_owned())])?;
     values.set(opt, value);
     Ok(())
 }

@@ -141,7 +141,7 @@ void divide(uint n, uint d, out uint q, out uint r)
 
 [numthreads(1024, 1, 1)]
 [WaveSize(32)]
-void main(uint3 group_id : SV_GroupID)
+void main(uint3 group_id : SV_GroupID, uint index : SV_GroupIndex)
 {
     uint4 u = ud[1u];
     uint table0 = u.x;
@@ -149,11 +149,14 @@ void main(uint3 group_id : SV_GroupID)
     uint group = group_id.x + u.z;              // s6
 
     // The translation's numbering of the console's threads: host wave by host wave, in the order they come.
-    lds[928u] = 0u;
+    // R2: one writer to initialise the counter, and one reservation
+    // for each complete wave of 32. WaveReadLaneFirst broadcasts the
+    // allocated logical tile range independently of hardware ordering.
+    if (index == 0u) lds[928u] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    uint first;
-    InterlockedAdd(lds[928u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, first);
-    uint t = (WaveReadLaneFirst(first) + WaveGetLaneIndex()) % 1024u;   // v0
+    uint first = 0u;
+    if (WaveIsFirstLane()) InterlockedAdd(lds[928u], 32u, first);
+    uint t = WaveReadLaneFirst(first) + WaveGetLaneIndex();
     uint lane = WaveGetLaneIndex();
     uint host_wave = t >> 5u;                   // 0..31
     uint w = t >> 6u;                           // the console wave, 0..15 (0xf38)
@@ -262,24 +265,25 @@ void main(uint3 group_id : SV_GroupID)
     // 0xfc0-0x1050, when thread 0 is live, class c by thread c: the counts made exclusive sums over the 16
     // waves (0xffc), and the group's first element, the dword at element s6, byte 4 c of table 1 +0x40 (its
     // stride 100; descriptor 0xfc8, load 0x1038).
-    if (live0 && t < 25u)
+    // R2: one 32-lane wave per class. The first 16 lanes read the
+    // console-wave counts in order. Prefix sums are exact integers
+    // bounded by 1024. The upper lanes contribute zero.
+    if (live0 && host_wave < 25u)
     {
-        uint c = t;
-        uint sum = 0u;
-        [unroll]
-        for (uint v = 0u; v < 16u; v += 1u)
+        uint c = host_wave;
+        uint at = lane + (c << 5u);
+        uint count_in_wave = lane < 16u ? lds[at] : 0u;
+        uint prefix = WavePrefixSum(count_in_wave);
+        if (lane < 16u) lds[at] = prefix;
+        if (lane == 0u)
         {
-            uint at = v + (c << 5u);
-            uint n = lds[at];
-            lds[at] = sum;
-            sum += n;
+            uint be = list_word(table1, 64u);
+            uint bs = view_shift(be);
+            RWByteAddressBuffer bv = ResourceDescriptorHeap[min(be, NULL_SLOT)];
+            uint off = group * 100u + (c << 2u);
+            uint off_s = off + bs;
+            lds[800u + c] = bv.Load(min(off_s < bs ? off : off_s, MAX_BYTE));
         }
-        uint be = list_word(table1, 64u);
-        uint bs = view_shift(be);
-        RWByteAddressBuffer bv = ResourceDescriptorHeap[min(be, NULL_SLOT)];
-        uint off = group * 100u + (c << 2u);
-        uint off_s = off + bs;
-        lds[800u + c] = bv.Load(min(off_s < bs ? off : off_s, MAX_BYTE));
     }
     GroupMemoryBarrierWithGroupSync();          // 0x105c
 

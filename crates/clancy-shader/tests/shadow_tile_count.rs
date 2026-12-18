@@ -6,13 +6,13 @@
 const COUNT: &str = include_str!("../../../shaders/replace/eae3498e6553afa8.compute.hlsl");
 const WRITE: &str = include_str!("../../../shaders/replace/b8f3f7979d6bbc50.compute.hlsl");
 
-/// The code from `uint mask` to the end of the class selection, without comments and
+/// The code from the live-tile condition to the end of the class selection, without comments and
 /// indentation.
 fn classes(source: &str) -> Vec<&str> {
     let lines = code(source);
     let start = lines
         .iter()
-        .position(|l| l.starts_with("uint mask = 0u;"))
+        .position(|l| *l == "if (live && (word & 1u) != 0u)")
         .expect("the class selection");
     let mut depth = 0i32;
     let mut end = start;
@@ -29,7 +29,24 @@ fn classes(source: &str) -> Vec<&str> {
 
 #[test]
 fn the_count_and_the_writer_classify_alike() {
-    assert_eq!(classes(COUNT), classes(WRITE));
+    // Normalize only the two emission statements. The guard, classes,
+    // destination indices and branch structure must still match exactly.
+    let writer = code(WRITE);
+    let start = find(&writer, &classes(WRITE)).unwrap();
+    assert_eq!(writer[start - 1], "uint mask = 0u;");
+    let expected: Vec<_> = classes(WRITE).into_iter().map(|stmt| match stmt {
+        "mask = 1u << c0;" => "InterlockedAdd(counts[c0], 1u);",
+        "mask |= 1u << c1;" => "InterlockedAdd(counts[c1], 1u);",
+        other => other,
+    }).collect();
+    assert_eq!(classes(COUNT), expected);
+    assert_eq!(line(&expected, "uint c1 ="), "uint c1 = (((word >> 6u) & 1u) | 18u) + (b13 ? 2u : 0u);");
+    assert!(expected.iter().any(|l| l.contains("c0 =")));
+    for l in expected.iter().filter(|l| l.contains("c0 =")) {
+        for n in l.split_once("c0 =").unwrap().1.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()) {
+            assert!(n.parse::<u32>().unwrap() < 16, "overlapping classes in {l}");
+        }
+    }
 }
 
 #[test]
@@ -88,17 +105,8 @@ const CLEARED: &[&str] = &[
     "GroupMemoryBarrierWithGroupSync();",
 ];
 
-/// Right after the class selection: one added to the counter of each class in the tile's
-/// mask (empty for a tile that is not live), then every thread past all the adds.
-const ADDED: &[&str] = &[
-    "[unroll]",
-    "for (uint c = 0u; c < 25u; c += 1u)",
-    "{",
-    "if ((mask & (1u << c)) != 0u)",
-    "InterlockedAdd(counts[c], 1u);",
-    "}",
-    "GroupMemoryBarrierWithGroupSync();",
-];
+/// All direct additions must finish before any lane can read a total.
+const ADDED: &[&str] = &["GroupMemoryBarrierWithGroupSync();"];
 
 /// Right after the adds: threads 0-24 store the group's totals, class c at byte
 /// `group * 100 + 4 c` of table 1 +0x40, only when thread 0 is live; then the program ends.
@@ -137,7 +145,8 @@ fn the_count_adds_each_live_tile_to_its_classes_and_stores_the_totals() {
         cleared < tile_at,
         "the counters cleared before the tile is read"
     );
-    assert_eq!(find(&lines, ADDED), Some(class_end), "the adds");
+    assert_eq!(&lines[class_end..class_end + ADDED.len()], ADDED, "synchronize after the last add");
+    assert_eq!(lines.iter().filter(|s| **s == ADDED[0]).count(), 2, "one barrier after clear and one after counts");
     assert_eq!(
         find(&lines, STORED),
         Some(class_end + ADDED.len()),
@@ -159,14 +168,16 @@ fn the_count_adds_each_live_tile_to_its_classes_and_stores_the_totals() {
         [
             "groupshared uint counts[25];",
             "counts[t] = 0u;",
-            "InterlockedAdd(counts[c], 1u);",
+            "InterlockedAdd(counts[c0], 1u);",
+            "InterlockedAdd(counts[c1], 1u);",
             "bv.Store(min(off_s < bs ? off : off_s, MAX_BYTE), counts[t]);",
         ],
         "the counters are used only to clear, add and store"
     );
 
-    // The blocks can fail to match: the writer counts by waves, not with these adds.
-    assert_eq!(find(&code(WRITE), ADDED), None);
+    // The writer still counts by waves.
+    assert!(!WRITE.contains("InterlockedAdd(counts["));
+    assert!(WRITE.contains("WaveActiveCountBits(in_c)"));
 }
 
 /// The count and the writer must run on the same groups of the same tiles and read the same

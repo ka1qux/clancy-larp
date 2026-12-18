@@ -43,7 +43,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -61,7 +61,9 @@ pub(crate) struct Pending {
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
-    made: OnceLock<Option<HostPipeline>>,
+    made: RwLock<Option<Option<Arc<HostPipeline>>>>,
+    /// Only shared entries take part in eviction. Never keep ourselves alive.
+    table_entry: std::sync::Weak<Pending>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -90,6 +92,7 @@ pub(crate) struct Pending {
     /// The frame a draw or dispatch last asked for it in, 0 before any
     /// ([`use_counts`]).
     used: AtomicU64,
+    active_frames: AtomicU32,
     /// Queued in the first lane and not finished ([`FIRST_WAITING`]).
     first: AtomicBool,
     /// One of its shaders draws the title's shadows, by its name
@@ -142,7 +145,8 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made: RwLock::new(None),
+            table_entry: std::sync::Weak::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -152,6 +156,7 @@ impl Pending {
             dropped_in: AtomicU64::new(u64::MAX),
             base: None,
             used: AtomicU64::new(0),
+            active_frames: AtomicU32::new(0),
             first: AtomicBool::new(false),
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
@@ -167,7 +172,8 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made: RwLock::new(None),
+            table_entry: std::sync::Weak::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -177,10 +183,46 @@ impl Pending {
             dropped_in: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
             used: AtomicU64::new(0),
+            active_frames: AtomicU32::new(0),
             first: AtomicBool::new(false),
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
         }
+    }
+
+    /// Returns a cloned handle to the live resident host pipeline if made and kept.
+    fn made_clone(&self) -> Option<Arc<HostPipeline>> {
+        self.made
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .as_ref()
+            .cloned()
+    }
+
+    /// Whether a build attempt has settled (`Some(Some(_))` resident or `Some(None)` refused).
+    fn made_is_settled(&self) -> bool {
+        self.made.read().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Whether a live host pipeline is currently resident in memory.
+    #[cfg(test)]
+    fn made_is_resident(&self) -> bool {
+        matches!(self.made.read().unwrap_or_else(|e| e.into_inner()).as_ref(), Some(Some(_)))
+    }
+
+    /// Publishes a settled build outcome if not already settled (`true` when published).
+    fn set_made(&self, val: Option<Arc<HostPipeline>>) -> bool {
+        let mut guard = self.made.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return false;
+        }
+        if val.is_some() && let Some(entry) = self.table_entry.upgrade() {
+            // Serialised with eviction by this very slot's write guard.
+            track_resident(entry);
+        }
+        *guard = Some(val);
+        true
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -221,13 +263,13 @@ impl Pending {
         forget_described();
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let answered_now = self.made.set(None).is_ok();
+        let answered_now = self.set_made(None);
         done.notify_all();
         tracing::error!(pipeline = %self.key, shaders = ?self.shaders, answered_now, why, "pipeline: making it panicked; it stands as not made");
     }
 
     fn make_unguarded(&self) {
-        if self.made.get().is_some() {
+        if self.made_is_settled() {
             return;
         }
         // The driver's compiler crashed on this pipeline before: never made,
@@ -236,7 +278,7 @@ impl Pending {
         if is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (CLANCY_WARM_BAD=0: the list is unread)");
-            let _ = self.made.set(None);
+            let _ = self.set_made(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -244,7 +286,7 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
+            let _ = self.set_made(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -280,7 +322,14 @@ impl Pending {
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
-        let defer_compute = compute && *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
+        let defer_compute = should_defer_cached_compute(
+            compute,
+            *DEFER_COMPUTE,
+            HEARTBEAT.load(Ordering::Relaxed) != 0,
+            waits_for_all(),
+            compute && dispatched_list().contains(&self.key)
+                && !(crate::r15() && (crate::lowram::commit_tight() || crate::lowram::physical_tight())),
+        );
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // Loading draw history for the first time can publish a commit pause.
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
@@ -370,9 +419,11 @@ impl Pending {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let is_some = made.is_some();
+            if self.set_made(made.map(Arc::new)) && is_some {
+                let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+                kept.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -716,7 +767,8 @@ pub(crate) fn note_dropped(p: &Pending) {
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
-    match p.made.get() {
+    let guard = p.made.read().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
         Some(None) => {
@@ -1015,7 +1067,9 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key) && !drawn_card_full()
+    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+        && drawn_before(key) && !drawn_card_full()
+        && !(crate::r15() && (crate::lowram::commit_tight() || crate::lowram::physical_tight()))
 }
 
 /// The card's use, in tenths of its budget, past which the drawn pipelines
@@ -1175,10 +1229,11 @@ pub(crate) fn waiting() -> u64 {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     let frame = crate::frame::current();
-    if p.used.load(Ordering::Relaxed) != frame {
-        p.used.store(frame, Ordering::Relaxed);
+    if p.used.load(Ordering::Relaxed) != frame && p.used.swap(frame, Ordering::Release) != frame {
+        // One vote per active frame, independent of draws per frame. No I/O or locks here.
+        p.active_frames.fetch_add(1, Ordering::Relaxed);
     }
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -1195,15 +1250,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_drawn(&p.key);
         }
     }
-    if p.made.get().is_none() {
+    if let Some(made) = p.made_clone() {
+        return Some(made);
+    }
+    if !p.made_is_settled() {
         start(p, REQUESTED);
+        bump(p);
         // A worker making it below normal (the lowest for the rest after a
         // `drawn` hold) is raised before the wait is weighed ([`boost_maker`]).
         boost_maker(p);
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            dropped_before(p.dropped_in.load(Ordering::Relaxed), frame),
+            past_grace(p.dropped_in.load(Ordering::Relaxed), frame),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -1215,7 +1274,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
+                if !p.made_is_settled() {
                     // This pipeline has now lost a draw to the budget: the
                     // rest of this frame's draws with it are budgeted (and
                     // dropped) too, and the first ask of a later frame
@@ -1229,14 +1288,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     wait_for(p, frame);
                 } else {
                     wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                    if !p.made_is_settled() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
                         wait_lasting(p, frame);
                     }
                 }
             }
         }
     }
-    p.made.get()?.as_ref()
+    p.made_clone()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1244,6 +1303,29 @@ enum BudgetedWait {
     SkipQuadVariant,
     Wait(Duration),
     DefaultPath,
+}
+
+/// Frames a non-lasting pipeline stays on the normal `CLANCY_PIPELINE_WAIT_MS`
+/// budget before escalating to a still-bounded per-frame wait, giving background
+/// workers ~120 ms to finish blob loads without freezing gameplay or dropping draws
+/// across many consecutive frames.
+const NON_LASTING_GRACE_FRAMES: u64 = 3;
+const NON_LASTING_ESCALATE_MIN_MS: u64 = 12;
+const NON_LASTING_ESCALATE_MAX_MS: u64 = 24;
+
+/// Whether a non-lasting pipeline has exceeded its multi-frame grace window
+/// since `dropped_in` (`u64::MAX`: never dropped).
+fn past_grace(dropped_in: u64, frame: u64) -> bool {
+    dropped_in != u64::MAX && frame.saturating_sub(dropped_in) >= NON_LASTING_GRACE_FRAMES
+}
+
+/// Bounded per-frame wait budget once a non-lasting pipeline leaves its grace
+/// window, preventing multi-hundred-millisecond unbounded `wait_for` stalls.
+fn escalated_budget(budget: Duration) -> Duration {
+    budget.saturating_mul(4).clamp(
+        Duration::from_millis(NON_LASTING_ESCALATE_MIN_MS),
+        Duration::from_millis(NON_LASTING_ESCALATE_MAX_MS),
+    )
 }
 
 /// A quad mask variant that is not lasting is never waited for unless
@@ -1255,7 +1337,7 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_before: bool,
+    past_grace: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -1267,20 +1349,10 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_before => BudgetedWait::Wait(d),
+        Some(d) if !lasting && !past_grace => BudgetedWait::Wait(d),
+        Some(d) if !lasting => BudgetedWait::Wait(escalated_budget(d)),
         _ => BudgetedWait::DefaultPath,
     }
-}
-
-/// Whether a budgeted wait dropped a draw with a pipeline in a frame before
-/// `frame` (`dropped_in`, [`Pending`]'s; `u64::MAX`: never): its draws wait
-/// in full from then on ([`budgeted_wait`]). In the frame of the first drop
-/// they stay budgeted, so `CLANCY_PIPELINE_WAIT_MS` skips the pipeline's
-/// draws for that frame as it says, not only the first of them: with the
-/// first drop alone, the very next draw with it (a few microseconds later,
-/// the same frame) waited however long the pipeline took.
-fn dropped_before(dropped_in: u64, frame: u64) -> bool {
-    dropped_in != u64::MAX && dropped_in != frame
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -1409,9 +1481,23 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// waits for one draw add up; the scopes do not nest.
 static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 
+fn should_defer_cached_compute(
+    compute: bool,
+    defer_flag: bool,
+    heartbeat_live: bool,
+    waits_all: bool,
+    was_dispatched: bool,
+) -> bool {
+    compute && defer_flag && heartbeat_live && waits_all && !was_dispatched
+}
+
 /// [`BLOCKED_US`] in ms, for the log.
 fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
+}
+
+pub(crate) fn blocked_us_total() -> u64 {
+    BLOCKED_US.load(Ordering::Relaxed)
 }
 
 /// Waits for `p` until it is made: on this thread if no worker has taken
@@ -1462,7 +1548,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while !p.made_is_settled() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -1476,6 +1562,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    crate::hitch::note(&crate::hitch::PIPE_WAIT, waited);
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
@@ -1855,6 +1942,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         until_made(p, left);
     }
     let whole = started.elapsed();
+    crate::hitch::note(&crate::hitch::PIPE_WAIT, whole);
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
     let waited = whole.min(left);
     {
@@ -1866,7 +1954,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
             *banked = (*banked + (left - waited)).min(LASTING_BANK);
         }
     }
-    let kept = p.made.get().is_some();
+    let kept = p.made_is_settled();
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         tracing::debug!(
@@ -1899,7 +1987,7 @@ fn until_made(p: &Pending, left: Duration) {
     loop {
         boost_maker(p);
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.made.get().is_some() {
+        if p.made_is_settled() {
             break;
         }
         let rest = left.saturating_sub(started.elapsed());
@@ -1920,28 +2008,325 @@ fn quad_key(key: &str) -> String {
 /// the same.
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
-/// Graphics pipelines made and kept, and of them those a draw asked for
-/// in the last `frames` frames (for the metrics' lines: what releasing
-/// the long unused ones would give back). Walks every pipeline under the
-/// table's lock: seconds apart at most.
+// SHARED may hold tens of thousands of disk-only records. Never page them
+// back in just to collect metrics or select idle PSOs. The index only holds
+// published entries already owned by SHARED. Writers take slot -> index;
+// readers never take a slot/queue lock while holding the index.
+type ResidentMap = HashMap<usize, Arc<Pending>>;
+fn residents() -> &'static Mutex<ResidentMap> {
+    static INDEX: OnceLock<Mutex<ResidentMap>> = OnceLock::new();
+    INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Snapshot on the existing cache writer. Release the index before ranking or writing.
+pub(super) fn save_activity() {
+    if !crate::r15() || !PHASES_DONE.load(Ordering::Relaxed) || !keep_drawn_pipelines_enabled() {
+        return;
+    }
+    let Some(dir) = super::blobs::dir() else { return };
+    let Ok(index) = residents().try_lock() else { return };
+    let mut rows: Vec<_> = index.values().filter_map(|p| {
+        let count = p.active_frames.load(Ordering::Relaxed);
+        (count >= 2 && p.base.is_none()).then(|| (std::cmp::Reverse(count), Arc::clone(p)))
+    }).collect();
+    drop(index);
+    // Never replace a useful profile with a short visit to menus/loading.
+    if rows.len() < 64 { return; }
+    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
+    if let Err(error) = super::created::write_activity(dir, rows.iter().map(|(_, p)| p.key.as_str())) {
+        tracing::warn!(%error, "R15: could not refresh pipeline history");
+    }
+}
+
+fn track_resident(p: Arc<Pending>) {
+    residents().lock().unwrap_or_else(|e| e.into_inner()).insert(Arc::as_ptr(&p) as usize, p);
+}
+
+fn untrack_resident(p: &Pending) {
+    residents().lock().unwrap_or_else(|e| e.into_inner()).remove(&(std::ptr::from_ref(p) as usize));
+}
+
+/// Count live graphics only. Entries are published and removed under the slot lock.
 pub(crate) fn use_counts(frames: u64) -> [u64; 2] {
-    let since = crate::frame::current().saturating_sub(frames);
-    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(all) = shared.as_ref() else { return [0, 0] };
+    let since = crate::frame::current().saturating_sub(frames).max(1);
+    let index = residents().lock().unwrap_or_else(|e| e.into_inner());
     let mut counts = [0, 0];
-    for p in all.values() {
-        if !p.computes() && matches!(p.made.get(), Some(Some(_))) {
-            counts[0] += 1;
-            counts[1] += u64::from(p.used.load(Ordering::Relaxed) >= since.max(1));
-        }
+    for p in index.values().filter(|p| !p.computes()) {
+        counts[0] += 1;
+        counts[1] += u64::from(p.used.load(Ordering::Relaxed) >= since);
     }
     counts
+}
+
+fn cold_candidates(compute: bool, frame: u64, min_idle: u64, batch: usize) -> Vec<(u64, Arc<Pending>)> {
+    // Maintenance can wait for the next sweep when a builder is publishing.
+    let Ok(index) = residents().try_lock() else { return Vec::new() };
+    let mut candidates: Vec<_> = index.values().filter_map(|p| {
+        let last = p.used.load(Ordering::Relaxed);
+        (p.computes() == compute && p.maker.load(Ordering::Relaxed) == 0
+            && frame.saturating_sub(last) >= min_idle).then(|| (last, p.clone()))
+    }).collect();
+    drop(index);
+    if candidates.len() > batch {
+        candidates.select_nth_unstable_by_key(batch, |(last, _)| *last);
+        candidates.truncate(batch);
+    }
+    candidates.sort_unstable_by_key(|(last, _)| *last);
+    candidates
+}
+
+/// Runtime switch for LRU eviction of cold graphics pipelines under 8 GiB VRAM pressure
+/// (`CLANCY_PIPELINE_EVICT`, on under `CLANCY_SESSION_GUARD=1` unless explicitly set to `0`).
+fn pipeline_evict_on() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    if crate::host::host_if_initialized().is_none() {
+        return false;
+    }
+    let on = *ASKED.get_or_init(|| crate::cardmem::guard_switch("CLANCY_PIPELINE_EVICT"));
+    LOGGED.get_or_init(|| {
+        tracing::info!(on, "pipelines: LRU eviction of cold graphics pipelines under card pressure (CLANCY_PIPELINE_EVICT)");
+    });
+    on
+}
+
+static EVICTED_COLD: AtomicU64 = AtomicU64::new(0);
+static EVICTED_COLD_COMPUTE: AtomicU64 = AtomicU64::new(0);
+
+/// Runtime switch for conservative LRU eviction of cold compute pipelines
+/// (`CLANCY_COMPUTE_EVICT`, on by default when `CLANCY_PIPELINE_EVICT` is on
+/// unless explicitly set to `0`/`off`).
+fn compute_evict_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if crate::host::host_if_initialized().is_none() {
+        return false;
+    }
+    *ON.get_or_init(|| {
+        let on = parse_compute_evict_env(
+            std::env::var("CLANCY_COMPUTE_EVICT").ok().as_deref(),
+            pipeline_evict_on(),
+        );
+        tracing::info!(
+            on,
+            "pipelines: conservative LRU eviction of cold compute pipelines (CLANCY_COMPUTE_EVICT)"
+        );
+        on
+    })
+}
+
+fn parse_compute_evict_env(asked: Option<&str>, graphics_evict: bool) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => graphics_evict,
+    }
+}
+
+/// Evicts a single cold resident graphics pipeline if it has been idle for at least `min_idle`
+/// frames, resetting its queue state so a future draw can re-hydrate it from its disk blob.
+fn try_evict_cold(p: &Pending, frame: u64, min_idle: u64) -> Option<Arc<HostPipeline>> {
+    let arc = try_evict_slot(p, &p.made, frame, min_idle)?;
+    KEPT_FOR_DRAWS.fetch_sub(1, Ordering::Relaxed);
+    Some(arc)
+}
+
+/// Evicts a single cold resident compute pipeline if idle for at least `min_idle` frames,
+/// decrementing `KEPT_COMPUTE` so a future dispatch can re-hydrate it from its disk blob.
+fn try_evict_cold_compute(p: &Pending, frame: u64, min_idle: u64) -> Option<Arc<HostPipeline>> {
+    if !p.computes() {
+        return None;
+    }
+    let arc = try_evict_slot_kind(p, &p.made, frame, min_idle, true)?;
+    KEPT_COMPUTE.fetch_sub(1, Ordering::Relaxed);
+    Some(arc)
+}
+
+/// Evicts a single cold resident graphics slot (`try_evict_slot_kind(..., false)`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn try_evict_slot<T>(
+    p: &Pending,
+    slot: &RwLock<Option<Option<Arc<T>>>>,
+    frame: u64,
+    min_idle: u64,
+) -> Option<Arc<T>> {
+    try_evict_slot_kind(p, slot, frame, min_idle, false)
+}
+
+/// Evicts a single cold resident slot (`Some(Some(Arc<T>))`) if `p` is settled and idle
+/// (`maker == 0`, `queue_state == MAKING`), resetting `queue_state` to `NOT_QUEUED` under `QUEUE`.
+fn try_evict_slot_kind<T>(
+    p: &Pending,
+    slot: &RwLock<Option<Option<Arc<T>>>>,
+    frame: u64,
+    min_idle: u64,
+    allow_compute: bool,
+) -> Option<Arc<T>> {
+    if (!allow_compute && p.computes())
+        || p.maker.load(Ordering::Acquire) != 0
+        || frame.saturating_sub(p.used.load(Ordering::Relaxed)) < min_idle
+    {
+        return None;
+    }
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if (!allow_compute && p.computes())
+        || p.maker.load(Ordering::Acquire) != 0
+        || p.queue_state.load(Ordering::Acquire) != MAKING
+    {
+        return None;
+    }
+    let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+    // Re-check `used` after taking `slot.write()` so a concurrent `ready()` either stored `frame`
+    // before we acquired `slot.write()` or sees `None` when calling `made_clone()`.
+    if frame.saturating_sub(p.used.load(Ordering::Acquire)) < min_idle {
+        return None;
+    }
+    let arc = match guard.as_mut() {
+        Some(entry @ Some(_)) => entry.take()?,
+        _ => return None,
+    };
+    *guard = None;
+    untrack_resident(p);
+    p.warmed.store(true, Ordering::Relaxed);
+    p.queue_state.store(NOT_QUEUED, Ordering::Release);
+    Some(arc)
+}
+
+/// Evicts cold graphics pipelines from resident card/host memory when the 8 GiB session guard
+/// sees card pressure (`tight`, `elastic_tight` or `sustained_spill`), plus conservative cold compute eviction.
+pub(crate) fn evict_cold_graphics() {
+    let figures = crate::cardmem::figures();
+    let sustained = crate::cardmem::sustained_spill();
+    let tight = figures.is_some_and(|f| f.used >= f.target());
+    let elastic_tight = crate::cardmem::under_elastic_pressure();
+    evict_cold_graphics_inner(tight || elastic_tight, sustained);
+    evict_cold_compute(tight, sustained);
+}
+
+fn cold_graphics_evict_policy(sustained: bool) -> (u64, usize) {
+    if sustained { (1500, 64) } else { (3000, 32) }
+}
+
+fn cold_compute_evict_policy(sustained: bool) -> (u64, usize) {
+    if sustained { (4200, 32) } else { (6000, 16) }
+}
+
+fn evict_cold_graphics_inner(tight: bool, sustained: bool) {
+    const SWEEP_EVERY_MS: u64 = 5_000;
+    static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+    if !pipeline_evict_on() || (!tight && !sustained) {
+        return;
+    }
+    let frame = crate::frame::current();
+    let (min_idle, batch) = cold_graphics_evict_policy(sustained);
+    if frame < min_idle {
+        return;
+    }
+    if !sustained {
+        let now = crate::host::now_ms();
+        let last = LAST_SWEEP_MS.load(Ordering::Relaxed);
+        if last != 0 && now < last + SWEEP_EVERY_MS {
+            return;
+        }
+        if LAST_SWEEP_MS.compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+    }
+    let candidates = cold_candidates(false, frame, min_idle, batch);
+    if candidates.is_empty() {
+        return;
+    }
+    let mut evicted = Vec::with_capacity(candidates.len());
+    for (_, p) in candidates {
+        if let Some(arc) = try_evict_cold(&p, frame, min_idle) {
+            evicted.push(arc);
+        }
+    }
+    if evicted.is_empty() {
+        return;
+    }
+    let count = evicted.len() as u64;
+    let total = EVICTED_COLD.fetch_add(count, Ordering::Relaxed) + count;
+    for arc in evicted {
+        crate::host::retire(arc);
+    }
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST_LOG_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 15_000
+        && LAST_LOG_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        tracing::info!(
+            evicted = count,
+            total,
+            kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            sustained,
+            min_idle,
+            "pipelines: evicted cold graphics pipelines (CLANCY_PIPELINE_EVICT)"
+        );
+    }
+}
+
+/// Conservatively evicts cold compute pipelines that have gone unused for thousands of frames
+/// once phases are built, watchdog waits are full (`waits_for_all`), and a blob dir is open.
+fn evict_cold_compute(tight: bool, sustained: bool) {
+    const SWEEP_EVERY_MS: u64 = 15_000;
+    static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+    if !compute_evict_on()
+        || !PHASES_DONE.load(Ordering::Relaxed)
+        || HEARTBEAT.load(Ordering::Relaxed) == 0
+        || !waits_for_all()
+        || super::blobs::dir().is_none()
+        || (!tight && !sustained && !crate::lowram::on())
+    {
+        return;
+    }
+    let frame = crate::frame::current();
+    let (min_idle, batch) = cold_compute_evict_policy(sustained);
+    if frame < min_idle {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let last = LAST_SWEEP_MS.load(Ordering::Relaxed);
+    if last != 0 && now < last + SWEEP_EVERY_MS {
+        return;
+    }
+    if LAST_SWEEP_MS.compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let candidates = cold_candidates(true, frame, min_idle, batch);
+    if candidates.is_empty() {
+        return;
+    }
+    let mut evicted = Vec::with_capacity(candidates.len());
+    for (_, p) in candidates {
+        if let Some(arc) = try_evict_cold_compute(&p, frame, min_idle) {
+            evicted.push(arc);
+        }
+    }
+    if evicted.is_empty() {
+        return;
+    }
+    let count = evicted.len() as u64;
+    let total = EVICTED_COLD_COMPUTE.fetch_add(count, Ordering::Relaxed) + count;
+    for arc in evicted {
+        crate::host::retire(arc);
+    }
+    tracing::info!(
+        evicted = count,
+        total,
+        kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+        sustained,
+        min_idle,
+        "pipelines: evicted cold compute pipelines (CLANCY_COMPUTE_EVICT)"
+    );
 }
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| {
+        Arc::new_cyclic(|weak| Pending { table_entry: weak.clone(), ..p })
+    }).clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -2006,7 +2391,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && g.takes_quad_mask()
     {
         let q = shared(Pending::quad_of(&p));
-        if q.made.get().is_none() {
+        if !q.made_is_settled() {
             queue(&q);
             QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
         }
@@ -2055,6 +2440,10 @@ fn world_load_admits(p: &Pending) -> bool {
     }
     let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
+    if crate::r15() && (crate::lowram::commit_tight() || crate::lowram::physical_tight()
+        || crate::cardmem::figures().is_some_and(|f| f.budget > 0 && f.used >= f.target())) {
+        return false;
+    }
     if commit_check_due(marked, cap) {
         refresh_drawn_commit_guard();
     }
@@ -2125,6 +2514,7 @@ const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 fn note_hold_ended() {
     if keep_world_load() {
         let cap = world_load_cap(SystemCommit::sample().map(|c| c.headroom()));
+        let cap = if crate::r15() { cap.min(256) } else { cap };
         WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
@@ -2309,6 +2699,11 @@ const HOLD_STUCK: Duration = Duration::from_secs(180);
 /// The title's render phases are built ([`wait_until_all_made`] returned):
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title has finished building its world render phases.
+pub(crate) fn phases_done() -> bool {
+    PHASES_DONE.load(Ordering::Relaxed)
+}
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -2784,6 +3179,7 @@ fn run_with_frame_budget(
     let started = Instant::now();
     f(left);
     let whole = started.elapsed();
+    crate::hitch::note(&crate::hitch::PIPE_WAIT, whole);
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
     let waited = whole.min(left);
     {
@@ -3421,7 +3817,7 @@ fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOn
 /// Its maker is looked at again under the lock, so a worker that finished
 /// `p` or gave it up to another meanwhile is left as it is.
 fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: impl FnOnce(usize) -> bool) -> bool {
-    let target = || boost_target(p.maker.load(Ordering::SeqCst), p.made.get().is_some());
+    let target = || boost_target(p.maker.load(Ordering::SeqCst), p.made_is_settled());
     let Some(i) = target() else { return false };
     let (Some(lock), Some(mark)) = (locks.get(i), marks.get(i)) else { return false };
     raise_marked(lock, mark, || target() == Some(i), || raise(i))
@@ -4526,7 +4922,7 @@ fn lost(slot: usize) {
     if !known {
         note_bad_pipeline(&p.key, &format!("{:?}", p.shaders), Ended::Compiler);
     }
-    let _ = p.made.set(None);
+    let _ = p.set_made(None);
     std::sync::atomic::fence(Ordering::SeqCst);
     {
         let (lock, done) = &DONE;
@@ -4601,6 +4997,16 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defer_cached_compute_keeps_dispatched_and_defers_undispatched() {
+        assert!(!should_defer_cached_compute(true, true, true, true, true));
+        assert!(should_defer_cached_compute(true, true, true, true, false));
+        assert!(!should_defer_cached_compute(false, true, true, true, false));
+        assert!(!should_defer_cached_compute(true, false, true, true, false));
+        assert!(!should_defer_cached_compute(true, true, false, true, false));
+        assert!(!should_defer_cached_compute(true, true, true, false, false));
+    }
 
     #[test]
     fn workers_get_8_mib_of_stack_on_windows_and_64_under_wine() {
@@ -5066,11 +5472,11 @@ mod tests {
                 let held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 ready.send(()).unwrap();
                 let held = done
-                    .wait_timeout_while(held, Duration::from_secs(30), |_| p.made.get().is_none())
+                    .wait_timeout_while(held, Duration::from_secs(30), |_| !p.made_is_settled())
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
                 drop(held);
-                p.made.get().is_some()
+                p.made_is_settled()
             })
         };
         waiting.recv().unwrap();
@@ -5084,13 +5490,13 @@ mod tests {
         };
         assert!(waiter.join().unwrap(), "the waiter was not told");
         worker.join().expect("the worker's thread survives");
-        assert!(matches!(p.made.get(), Some(None)));
+        assert!(p.made_is_settled() && !p.made_is_resident());
         assert!(next_made.load(Ordering::Relaxed));
         // One answered before the panic keeps its answer.
         let answered = pending("compute", "answered, then panics");
-        let _ = answered.made.set(None);
+        let _ = answered.set_made(None);
         answered.guarded(|| panic!("late"));
-        assert!(matches!(answered.made.get(), Some(None)));
+        assert!(answered.made_is_settled() && !answered.made_is_resident());
     }
 
     #[test]
@@ -5434,29 +5840,42 @@ mod tests {
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
         assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
         assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        // Normal non-lasting pipelines spend budget in grace window, then escalate to bounded cap.
         assert_eq!(
             budgeted_wait(false, false, false, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(
+            budgeted_wait(false, false, true, b, true),
+            BudgetedWait::Wait(Duration::from_millis(24))
+        );
     }
 
     #[test]
-    fn a_budget_drop_skips_the_pipeline_for_its_frame_then_waits_in_full() {
-        let b = Some(Duration::from_millis(8));
+    fn a_budget_drop_skips_the_pipeline_for_its_frame_then_escalates_bounded_after_grace() {
+        let b = Some(Duration::from_millis(4));
         // Never dropped: budgeted.
-        assert!(!dropped_before(u64::MAX, 40));
-        // Dropped in this frame: the frame's later draws stay budgeted.
-        assert!(!dropped_before(40, 40));
+        assert!(!past_grace(u64::MAX, 40));
+        // Dropped in this frame or within grace window: stays at normal budget.
+        assert!(!past_grace(40, 40));
+        assert!(!past_grace(40, 42));
+        assert!(!past_grace(40, 39));
         assert_eq!(
-            budgeted_wait(false, false, dropped_before(40, 40), b, false),
-            BudgetedWait::Wait(Duration::from_millis(8))
+            budgeted_wait(false, false, past_grace(40, 40), b, false),
+            BudgetedWait::Wait(Duration::from_millis(4))
         );
-        // A later frame (or a thread still on an older one): waits in full.
-        assert!(dropped_before(40, 41));
-        assert!(dropped_before(40, 39));
-        assert_eq!(budgeted_wait(false, false, dropped_before(40, 41), b, false), BudgetedWait::DefaultPath);
+        assert_eq!(
+            budgeted_wait(false, false, past_grace(40, 42), b, false),
+            BudgetedWait::Wait(Duration::from_millis(4))
+        );
+        // Past grace window: escalates to bounded cap (4x clamped to 12..24 ms), never unbounded.
+        assert!(past_grace(40, 43));
+        assert_eq!(
+            budgeted_wait(false, false, past_grace(40, 43), b, false),
+            BudgetedWait::Wait(Duration::from_millis(16))
+        );
+        assert_eq!(escalated_budget(Duration::from_millis(1)), Duration::from_millis(12));
+        assert_eq!(escalated_budget(Duration::from_millis(10)), Duration::from_millis(24));
     }
 
     #[test]
@@ -5903,7 +6322,7 @@ mod tests {
                     let _making = Making::new(&p.maker, worker_id(2));
                     p.maker.store(worker_id(3), Ordering::Release);
                 } else {
-                    let _ = p.made.set(None);
+                    let _ = p.set_made(None);
                     drop(Making::new(&p.maker, worker_id(2)));
                 }
                 drop(held);
@@ -5920,7 +6339,7 @@ mod tests {
         // Made before the first look: nothing to raise.
         let p = pending("pixel", "made");
         p.maker.store(worker_id(1), Ordering::Release);
-        let _ = p.made.set(None);
+        let _ = p.set_made(None);
         assert!(!boost_maker_in(&p, &locks, &marks, |_| panic!("made already")));
         // Past the slots: never raised.
         let past = pending("pixel", "past the slots");
@@ -6109,6 +6528,123 @@ mod tests {
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
     }
+
+    #[test]
+    fn resident_index_skips_disk_only_and_removes_after_eviction() {
+        let p = shared(Pending::with_key(Vec::new(), None, "r10:index:roundtrip".into()));
+        let key = Arc::as_ptr(&p) as usize;
+        assert_eq!(p.table_entry.as_ptr(), Arc::as_ptr(&p));
+        assert!(!residents().lock().unwrap().contains_key(&key));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.used.store(100, Ordering::Relaxed);
+        let slot = RwLock::new(Some(Some(Arc::new(1u8))));
+        track_resident(p.clone());
+        assert!(residents().lock().unwrap().contains_key(&key));
+        assert!(try_evict_slot(&p, &slot, 200, 500).is_none());
+        assert!(residents().lock().unwrap().contains_key(&key));
+        assert!(try_evict_slot(&p, &slot, 800, 500).is_some());
+        assert!(!residents().lock().unwrap().contains_key(&key));
+        track_resident(p.clone());
+        assert!(residents().lock().unwrap().contains_key(&key));
+        untrack_resident(&p);
+    }
+
+    #[test]
+    fn cold_graphics_eviction_resets_queue_state_and_skips_recent_compute_or_failed() {
+        let mut queue = Queue::new();
+
+        // 1. Cold graphics pipeline -> evicted and re-queueable.
+        let cold = pending("pixel", "cold graphics");
+        cold.queue_state.store(MAKING, Ordering::Relaxed);
+        cold.used.store(100, Ordering::Relaxed);
+        let cold_slot = RwLock::new(Some(Some(Arc::new(1u8))));
+        let evicted = try_evict_slot(&cold, &cold_slot, 2000, 1800);
+        assert!(evicted.is_some());
+        assert!(cold_slot.read().unwrap().is_none());
+        assert!(cold.warmed.load(Ordering::Relaxed));
+        assert_eq!(cold.queue_state.load(Ordering::Acquire), NOT_QUEUED);
+        assert_eq!(queue.push(&cold, REQUESTED, false), Some(true));
+
+        // 2. Recent graphics pipeline -> kept.
+        let recent = pending("pixel", "recent graphics");
+        recent.queue_state.store(MAKING, Ordering::Relaxed);
+        recent.used.store(1900, Ordering::Relaxed);
+        let recent_slot = RwLock::new(Some(Some(Arc::new(2u8))));
+        assert!(try_evict_slot(&recent, &recent_slot, 2000, 1800).is_none());
+        assert!(recent_slot.read().unwrap().is_some());
+
+        // 3. Cold compute pipeline -> never evicted.
+        let compute = pending("compute", "cold compute");
+        compute.queue_state.store(MAKING, Ordering::Relaxed);
+        compute.used.store(100, Ordering::Relaxed);
+        let compute_slot = RwLock::new(Some(Some(Arc::new(3u8))));
+        assert!(try_evict_slot(&compute, &compute_slot, 5000, 1800).is_none());
+        assert!(compute_slot.read().unwrap().is_some());
+
+        // 4. Failed pipeline Some(None) -> skipped, stays settled as None.
+        let failed = pending("pixel", "failed graphics");
+        failed.queue_state.store(MAKING, Ordering::Relaxed);
+        failed.used.store(100, Ordering::Relaxed);
+        let failed_slot: RwLock<Option<Option<Arc<u8>>>> = RwLock::new(Some(None));
+        assert!(try_evict_slot(&failed, &failed_slot, 5000, 1800).is_none());
+        assert!(matches!(*failed_slot.read().unwrap(), Some(None)));
+
+        // 5. Pipeline with an active maker -> skipped.
+        let making = pending("pixel", "making graphics");
+        making.queue_state.store(MAKING, Ordering::Relaxed);
+        making.maker.store(worker_id(1), Ordering::Release);
+        making.used.store(100, Ordering::Relaxed);
+        let making_slot = RwLock::new(Some(Some(Arc::new(5u8))));
+        assert!(try_evict_slot(&making, &making_slot, 5000, 1800).is_none());
+        assert!(making_slot.read().unwrap().is_some());
+    }
+
+    #[test]
+    fn cold_compute_eviction_resets_queue_state_and_skips_recent_failed_or_making() {
+        let mut queue = Queue::new();
+
+        // 1. Cold compute pipeline with allow_compute=true -> evicted and re-queueable.
+        let cold = pending("compute", "cold compute");
+        cold.queue_state.store(MAKING, Ordering::Relaxed);
+        cold.used.store(100, Ordering::Relaxed);
+        let cold_slot = RwLock::new(Some(Some(Arc::new(1u8))));
+        assert!(super::try_evict_slot_kind(&cold, &cold_slot, 8000, 7200, true).is_some());
+        assert!(cold_slot.read().unwrap().is_none());
+        assert!(cold.warmed.load(Ordering::Relaxed));
+        assert_eq!(cold.queue_state.load(Ordering::Acquire), NOT_QUEUED);
+        assert_eq!(queue.push(&cold, REQUESTED, false), Some(true));
+
+        // 2. Recent compute pipeline -> kept.
+        let recent = pending("compute", "recent compute");
+        recent.queue_state.store(MAKING, Ordering::Relaxed);
+        recent.used.store(5000, Ordering::Relaxed);
+        let recent_slot = RwLock::new(Some(Some(Arc::new(2u8))));
+        assert!(super::try_evict_slot_kind(&recent, &recent_slot, 8000, 7200, true).is_none());
+        assert!(recent_slot.read().unwrap().is_some());
+
+        // 3. Failed compute pipeline Some(None) -> skipped, stays None.
+        let failed = pending("compute", "failed compute");
+        failed.queue_state.store(MAKING, Ordering::Relaxed);
+        failed.used.store(100, Ordering::Relaxed);
+        let failed_slot: RwLock<Option<Option<Arc<u8>>>> = RwLock::new(Some(None));
+        assert!(super::try_evict_slot_kind(&failed, &failed_slot, 8000, 7200, true).is_none());
+        assert!(matches!(*failed_slot.read().unwrap(), Some(None)));
+
+        // 4. Making compute pipeline -> skipped.
+        let making = pending("compute", "making compute");
+        making.queue_state.store(MAKING, Ordering::Relaxed);
+        making.maker.store(worker_id(1), Ordering::Release);
+        making.used.store(100, Ordering::Relaxed);
+        let making_slot = RwLock::new(Some(Some(Arc::new(4u8))));
+        assert!(super::try_evict_slot_kind(&making, &making_slot, 8000, 7200, true).is_none());
+        assert!(making_slot.read().unwrap().is_some());
+
+        // 5. Env parser respects explicit 0/1 and defaults to graphics_evict.
+        assert!(super::parse_compute_evict_env(None, true));
+        assert!(!super::parse_compute_evict_env(None, false));
+        assert!(!super::parse_compute_evict_env(Some("0"), true));
+        assert!(super::parse_compute_evict_env(Some("1"), false));
+    }
 }
 
 #[cfg(test)]
@@ -6134,5 +6670,13 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn cold_eviction_batches_stay_sliced_to_avoid_sweep_hitches() {
+        assert_eq!(super::cold_graphics_evict_policy(false), (3000, 32));
+        assert_eq!(super::cold_graphics_evict_policy(true), (1500, 64));
+        assert_eq!(super::cold_compute_evict_policy(false), (6000, 16));
+        assert_eq!(super::cold_compute_evict_policy(true), (4200, 32));
     }
 }

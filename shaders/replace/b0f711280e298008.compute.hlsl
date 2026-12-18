@@ -122,6 +122,7 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+static RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq_shared_0;
 void comp_main()
 {
     uint _70 = WaveReadLaneFirst(gl_LocalInvocationIndex);
@@ -1585,29 +1586,28 @@ void comp_main()
                         if ((site1_tmin <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
                         {
                             RayDesc site1_ray = {site1_origin, site1_tmin, site1_direction, site1_tmax};
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
-                            site1_q.TraceRayInline(scene0, _2699, 192u, ray_safe(site1_ray));
-                            while (site1_q.Proceed())
+                            rq_shared_0.TraceRayInline(scene0, _2699, 192u, ray_safe(site1_ray));
+                            while (rq_shared_0.Proceed())
                             {
                                 // The title's stop (console 0x1ac0 and 0x21cc count, 0x2594 compares): the walk goes on
                                 // while the count is below 0xffff.
                                 site1_count = site1_count + 1u;
                                 if (!(site1_count < 65535u))
                                 {
-                                    site1_q.Abort();
+                                    rq_shared_0.Abort();
                                     break;
                                 }
                                 // No candidate body: the walk commits a non-opaque triangle the culls keep as it commits an opaque one.
-                                if (site1_q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                if (rq_shared_0.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                                 {
-                                    site1_q.CommitNonOpaqueTriangleHit();
+                                    rq_shared_0.CommitNonOpaqueTriangleHit();
                                 }
                             }
-                            site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                            site1_hit = rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                             if (site1_hit)
                             {
-                                site1_contribution = site1_q.CommittedInstanceContributionToHitGroupIndex();
-                                site1_geometry = site1_q.CommittedGeometryIndex();
+                                site1_contribution = rq_shared_0.CommittedInstanceContributionToHitGroupIndex();
+                                site1_geometry = rq_shared_0.CommittedGeometryIndex();
                             }
                         }
                         // At X: v35 (triangle) and v36 (instance) 1 on a hit, else 0; v39 (the count) the loop's count,
@@ -1713,29 +1713,28 @@ void comp_main()
                                 if ((site2_tmin <= site2_tmax) && !any(isnan(site2_origin)) && !any(isnan(site2_direction)))
                                 {
                                     RayDesc site2_ray = {site2_origin, site2_tmin, site2_direction, site2_tmax};
-                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site2_q;
-                                    site2_q.TraceRayInline(scene1, _2699, 192u, ray_safe(site2_ray));
-                                    while (site2_q.Proceed())
+                                    rq_shared_0.TraceRayInline(scene1, _2699, 192u, ray_safe(site2_ray));
+                                    while (rq_shared_0.Proceed())
                                     {
                                         // The title's stop (console 0x2818 and 0x2f24 count, 0x32e4 compares): the walk
                                         // goes on while the count is below 0xffff.
                                         site2_count = site2_count + 1u;
                                         if (!(site2_count < 65535u))
                                         {
-                                            site2_q.Abort();
+                                            rq_shared_0.Abort();
                                             break;
                                         }
                                         // No candidate body: the walk commits a non-opaque triangle the culls keep as it commits an opaque one.
-                                        if (site2_q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                        if (rq_shared_0.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                                         {
-                                            site2_q.CommitNonOpaqueTriangleHit();
+                                            rq_shared_0.CommitNonOpaqueTriangleHit();
                                         }
                                     }
-                                    site2_hit = site2_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                    site2_hit = rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                     if (site2_hit)
                                     {
-                                        site2_contribution = site2_q.CommittedInstanceContributionToHitGroupIndex();
-                                        site2_geometry = site2_q.CommittedGeometryIndex();
+                                        site2_contribution = rq_shared_0.CommittedInstanceContributionToHitGroupIndex();
+                                        site2_geometry = rq_shared_0.CommittedGeometryIndex();
                                     }
                                 }
                                 // v77, v78 (the inverse direction's z and y, set before E) as they are at X.
@@ -2182,29 +2181,28 @@ void comp_main()
                                     if ((site3_tmin <= site3_tmax) && !any(isnan(site3_origin)) && !any(isnan(site3_direction)))
                                     {
                                         RayDesc site3_ray = {site3_origin, site3_tmin, site3_direction, site3_tmax};
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site3_q;
-                                        site3_q.TraceRayInline(scene0, _2699, 192u, ray_safe(site3_ray));
-                                        while (site3_q.Proceed())
+                                        rq_shared_0.TraceRayInline(scene0, _2699, 192u, ray_safe(site3_ray));
+                                        while (rq_shared_0.Proceed())
                                         {
                                             // The title's stop (console 0x3b08 and 0x421c count, 0x45dc compares): the
                                             // walk goes on while the count is below 0xffff.
                                             site3_count = site3_count + 1u;
                                             if (!(site3_count < 65535u))
                                             {
-                                                site3_q.Abort();
+                                                rq_shared_0.Abort();
                                                 break;
                                             }
                                             // No candidate body: the walk commits a non-opaque triangle the culls keep as it commits an opaque one.
-                                            if (site3_q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                            if (rq_shared_0.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                                             {
-                                                site3_q.CommitNonOpaqueTriangleHit();
+                                                rq_shared_0.CommitNonOpaqueTriangleHit();
                                             }
                                         }
-                                        site3_hit = site3_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                        site3_hit = rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                         if (site3_hit)
                                         {
-                                            site3_contribution = site3_q.CommittedInstanceContributionToHitGroupIndex();
-                                            site3_geometry = site3_q.CommittedGeometryIndex();
+                                            site3_contribution = rq_shared_0.CommittedInstanceContributionToHitGroupIndex();
+                                            site3_geometry = rq_shared_0.CommittedGeometryIndex();
                                         }
                                     }
                                     // At X: v19 (triangle) and v20 (instance) 1 on a hit, else 0; v36 (the count) the
@@ -2278,29 +2276,28 @@ void comp_main()
                                             if ((site4_tmin <= site4_tmax) && !any(isnan(site4_origin)) && !any(isnan(site4_direction)))
                                             {
                                                 RayDesc site4_ray = {site4_origin, site4_tmin, site4_direction, site4_tmax};
-                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site4_q;
-                                                site4_q.TraceRayInline(scene1, _2699, 192u, ray_safe(site4_ray));
-                                                while (site4_q.Proceed())
+                                                rq_shared_0.TraceRayInline(scene1, _2699, 192u, ray_safe(site4_ray));
+                                                while (rq_shared_0.Proceed())
                                                 {
                                                     // The title's stop (console 0x4838 and 0x4f4c count, 0x530c
                                                     // compares): the walk goes on while the count is below 0xffff.
                                                     site4_count = site4_count + 1u;
                                                     if (!(site4_count < 65535u))
                                                     {
-                                                        site4_q.Abort();
+                                                        rq_shared_0.Abort();
                                                         break;
                                                     }
                                                     // No candidate body: the walk commits a non-opaque triangle the culls keep as it commits an opaque one.
-                                                    if (site4_q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                                    if (rq_shared_0.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                                                     {
-                                                        site4_q.CommitNonOpaqueTriangleHit();
+                                                        rq_shared_0.CommitNonOpaqueTriangleHit();
                                                     }
                                                 }
-                                                site4_hit = site4_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                site4_hit = rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                                 if (site4_hit)
                                                 {
-                                                    site4_contribution = site4_q.CommittedInstanceContributionToHitGroupIndex();
-                                                    site4_geometry = site4_q.CommittedGeometryIndex();
+                                                    site4_contribution = rq_shared_0.CommittedInstanceContributionToHitGroupIndex();
+                                                    site4_geometry = rq_shared_0.CommittedGeometryIndex();
                                                 }
                                             }
                                             // At X: v19 (triangle) and v20 (instance) 1 on a hit, else 0; v35 (the

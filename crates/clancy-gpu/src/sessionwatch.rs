@@ -449,6 +449,29 @@ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
     if !enabled() {
         return;
     }
+    if crate::metrics::enabled() {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let t = crate::host::now_ms();
+        let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+        if t.saturating_sub(last) >= 5000 && LAST.compare_exchange(
+            last, t, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed
+        ).is_ok() {
+            // The actual sensors are sampled by the existing background thread.
+            let s = crate::overlay::sensors::latest().unwrap_or_default();
+            let [moves, bytes, _, refused] = crate::mips::compacted();
+            let [same_frame, no_destination, pinned] = crate::mips::planning_counts();
+            tracing::info!(
+                gpu_pct = ?s.gpu, gpu_mhz = ?s.gpu_mhz, vram_mhz = ?s.vram_mhz,
+                temp_c = ?s.gpu_celsius, hot = s.gpu_hot, power_pct = ?s.power, cpu_core = ?s.cpu_core,
+                moves, moved_mib = bytes >> 20, refused, backed_off = crate::mips::backed_off(),
+                compact_live = crate::shadow::COMPACT_LIVE[0].load(std::sync::atomic::Ordering::Relaxed),
+                padding_saved_kib = crate::shadow::COMPACT_LIVE[1].load(std::sync::atomic::Ordering::Relaxed) >> 10,
+                same_frame, no_destination, pinned,
+                early_tile_kib = crate::sparse::early_bytes() >> 10,
+                pressure = crate::cardmem::pressure_level(), "session sample"
+            );
+        }
+    }
     static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
     let lines = {
         let mut w = WATCH

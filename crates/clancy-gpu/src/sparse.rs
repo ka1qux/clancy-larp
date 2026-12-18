@@ -79,6 +79,59 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
+// Only join mappings that already have to be sent. No extra queue
+// synchronization is introduced to reclaim an idle chunk early.
+const EARLY_US: u64 = 500_000;
+const EARLY_BYTES: u64 = 32 << 20;
+static EARLY_UNMAP: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn early_bytes() -> u64 { EARLY_UNMAP.load(Ordering::Relaxed) }
+
+fn idle_ready(age: u64, join: bool, available: u64, len: u64) -> bool {
+    age >= IDLE_US || (join && age >= EARLY_US && len <= available)
+}
+
+fn early_join(
+    piggyback: bool,
+    spill: bool,
+    has_work: bool,
+    is_geometry: bool,
+    has_geometry_work: bool,
+) -> bool {
+    spill || (piggyback && has_work && (!is_geometry || has_geometry_work))
+}
+
+#[test]
+fn r11_early_join_piggybacks_safely_and_reclaims_proactively_on_spill() {
+    // Normal / idle queue: never joins early.
+    assert!(!early_join(false, false, false, false, false));
+    assert!(!early_join(false, false, true, true, true));
+    // Tight (not spilling): only joins when UpdateTileMappings already has work,
+    // and never forces a copy-queue wait onto a non-geometry batch.
+    assert!(!early_join(true, false, false, false, false));
+    assert!(!early_join(true, false, true, true, false));
+    assert!(early_join(true, false, true, false, false));
+    assert!(early_join(true, false, true, true, true));
+    // Sustained spill: reclaims proactively after EARLY_US even with empty maps/unmaps.
+    assert!(early_join(true, true, false, true, false));
+    assert!(early_join(false, true, false, false, false));
+}
+
+#[test]
+fn r4_idle_tiles_wait_for_matching_queue_work_and_have_a_limit() {
+    for join in [true,false] {
+        assert!(idle_ready(IDLE_US,join,0,4<<20));
+        assert!(!idle_ready(EARLY_US-1,join,EARLY_BYTES,TILE));
+    }
+    assert!(!idle_ready(IDLE_US-1,false,EARLY_BYTES,TILE));
+    assert!(!idle_ready(EARLY_US,true,TILE,4<<20));
+    let mut room = EARLY_BYTES;
+    for _ in 0..8 {
+        assert!(idle_ready(EARLY_US,true,room,4<<20));
+        room -= 4<<20;
+    }
+    assert!(!idle_ready(EARLY_US,true,room,TILE));
+}
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -497,6 +550,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
+    let guard = crate::cardmem::session_guard();
+    let spill = guard && crate::cardmem::sustained_spill();
+    let piggyback = guard && (spill || crate::cardmem::card_tight());
+    let mut remaining = EARLY_BYTES;
     // Whether a chunk of the pieces' buffers is among those mapped (module comment), or among
     // the idle ones unmapped from a buffer still alive: the copy queue goes on writing that
     // buffer's other chunks, and its writes after this are to wait for the unmapping as for a
@@ -529,15 +586,29 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            let age = now.saturating_sub(at);
+            let has_work = !unmaps.is_empty() || !maps.is_empty();
+            let can_early = remaining > 0 && (spill || (piggyback && has_work));
+            if age < EARLY_US || (age < IDLE_US && !can_early) {
                 break;
             }
-            idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
+            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else {
+                idle.pop_front();
+                continue;
+            };
             if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+                idle.pop_front();
                 continue;
             }
+            // When merely tight (not actively spilling), piggyback only on submissions
+            // that already carry tile work and never add a copy-queue wait to a submission
+            // that had no geometry work. Under active spill, proactively reclaim up to
+            // EARLY_BYTES after EARLY_US to relieve VRAM pressure 1.5 s faster.
+            let join = early_join(piggyback, spill, has_work, e.class == Class::Geometry, geometry);
+            if !idle_ready(age, join, remaining, e.chunk) { break; }
+            idle.pop_front();
             let Some(k) = e.chunks.remove(&c) else { continue };
+            if age < IDLE_US { remaining -= e.chunk; }
             geometry |= e.class == Class::Geometry;
             geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
@@ -574,6 +645,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     if geometry_any && (!unmaps.is_empty() || !maps.is_empty()) && tiles_after_copies() {
         host.tiles_behind_copies();
     }
+    if remaining != EARLY_BYTES { EARLY_UNMAP.fetch_add(EARLY_BYTES - remaining, Ordering::Relaxed); }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
@@ -596,21 +668,95 @@ fn tiles_after_copies() -> bool {
     *ON.get_or_init(|| std::env::var("CLANCY_TILES_AFTER_COPIES").map_or(true, |v| v.trim() != "0"))
 }
 
+type Regions<'a> = (
+    &'a mut [D3D12_TILED_RESOURCE_COORDINATE], &'a mut [D3D12_TILE_REGION_SIZE],
+    &'a mut [D3D12_TILE_RANGE_FLAGS], &'a mut [u32], &'a mut [u32],
+);
+
+fn put_region((coords, sizes, flags, offsets, counts): Regions<'_>, i: usize, tile: u32, tiles: u32, offset: u32, flag: D3D12_TILE_RANGE_FLAGS) {
+    coords[i] = D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 };
+    sizes[i] = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() };
+    flags[i] = flag;
+    offsets[i] = offset;
+    counts[i] = tiles;
+}
+
+#[derive(Default)]
+struct TileBatch {
+    coords: [D3D12_TILED_RESOURCE_COORDINATE; 16],
+    sizes: [D3D12_TILE_REGION_SIZE; 16],
+    flags: [D3D12_TILE_RANGE_FLAGS; 16],
+    offsets: [u32;16],
+    counts: [u32;16],
+}
+impl TileBatch {
+    fn slices(&mut self) -> Regions<'_> {
+        (&mut self.coords, &mut self.sizes, &mut self.flags, &mut self.offsets, &mut self.counts)
+    }
+}
+
+#[derive(Default)]
+struct TileScratch {
+    coords: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+    sizes: Vec<D3D12_TILE_REGION_SIZE>,
+    flags: Vec<D3D12_TILE_RANGE_FLAGS>,
+    offsets: Vec<u32>,
+    counts: Vec<u32>,
+}
+impl TileScratch {
+    fn slices(&mut self, len: usize) -> Regions<'_> {
+        if self.coords.len() < len {
+            self.coords.resize(len, Default::default());
+            self.sizes.resize(len, Default::default());
+            self.flags.resize(len, Default::default());
+            self.offsets.resize(len, 0);
+            self.counts.resize(len, 0);
+        }
+        (&mut self.coords, &mut self.sizes, &mut self.flags, &mut self.offsets, &mut self.counts)
+    }
+}
+
+#[test]
+fn r4_tile_scratch_preserves_regions_and_reuses_storage() {
+    let mut local = TileBatch::default();
+    let mut large = TileScratch::default();
+    let mut max = 0;
+    for n in [1,16,17,64,4096,32,1,17] {
+        let (a,b,c,d,e) = if n <= 16 { local.slices() } else { large.slices(n) };
+        for i in 0..n {
+            let flag = if i % 2 == 0 { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+            let x = (i*3) as u32;
+            put_region((a,b,c,d,e),i,x,3,2*x,flag);
+            assert_eq!((a[i].X,a[i].Y,a[i].Z,a[i].Subresource),(x,0,0,0));
+            assert_eq!((b[i].UseBox.as_bool(),b[i].NumTiles,c[i],d[i],e[i]),(false,3,flag,2*x,3));
+        }
+        if n>16 { max = max.max(n); }
+        assert_eq!(large.counts.len(),max);
+    }
+}
+
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
+    // Same resource/heap groups and stable order. Reuse the scratch
+    // arrays across every group in this send. Small groups fit on the
+    // stack and the driver still receives exactly one call per group.
+    let mut scratch = TileScratch::default();
+    let mut stack = TileBatch::default();
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
-            .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
-            .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
+        let (coords, sizes, flags, offsets, counts) = if group.len() <= 16 {
+            stack.slices()
+        } else {
+            scratch.slices(group.len())
+        };
+        for (i, op) in group.iter().enumerate() {
+            let (offset,flag) = match &op.heap {
+                Some((_,start)) => (*start,D3D12_TILE_RANGE_FLAG_NONE),
+                None => (0,D3D12_TILE_RANGE_FLAG_NULL),
+            };
+            put_region((coords,sizes,flags,offsets,counts), i, op.tile, op.tiles, offset, flag);
+        }
         let n = group.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).

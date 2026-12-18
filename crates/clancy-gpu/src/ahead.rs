@@ -12,7 +12,7 @@
 //!   normal priority ([`ask`]), which makes it and leaves it as the spare.
 //!   The reserve is bounded: at most one spare of each kind, and at most
 //!   [`MOST_HELD`] bytes made ahead and not used yet, all kinds together; none
-//!   while the PC's memory is tight (`crate::lowram`). The spare counts as
+//!   while Windows' commit headroom is tight (`crate::lowram::commit_tight`). The spare counts as
 //!   held until its first piece is cut or it goes ([`spent`]).
 //! - **One maker at a time.** One thread makes memory of a kind at a time
 //!   ([`turn`]): a thread that finds no room while another makes one waits
@@ -66,9 +66,9 @@ fn may_make_for(full: bool, spare: bool, held: u64, bytes: u64, tight: bool) -> 
     full && !spare && !tight && held.saturating_add(bytes) <= MOST_HELD
 }
 
-/// [`may_make_for`] with the switch, the reserve and the PC's memory now.
+/// [`may_make_for`] with the switch, the reserve and Windows' commit headroom now.
 pub(crate) fn may_make(full: bool, spare: bool, bytes: u64) -> bool {
-    on() && may_make_for(full, spare, HELD.load(Relaxed), bytes, crate::lowram::tight())
+    on() && may_make_for(full, spare, HELD.load(Relaxed), bytes, crate::lowram::commit_tight())
 }
 
 /// `bytes` were made ahead and wait as a spare.

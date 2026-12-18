@@ -140,6 +140,12 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+/// Runtime-only tuning. Does not change shader inputs or the graphics settings.
+pub(crate) fn r15() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| clancy_core::switch::on("CLANCY_R15"))
+}
+
 pub mod pipeline;
 mod primitive;
 pub mod query;

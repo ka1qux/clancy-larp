@@ -661,14 +661,13 @@ pub(crate) struct Read {
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
     textures: Vec<Texture>,
-    copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
-    /// What each of `textures` says of its texture to the list
-    /// (`crate::host::HostList::stated`): its place in `copies`, and
-    /// whether the entry goes to a layout the title writes it in.
-    says: Vec<(usize, bool)>,
+    /// One retained reference per barrier in recording order, its final
+    /// layout (after any zero fill) and whether it writes. Repeated
+    /// textures still have separate entries for their subresource ranges.
+    says: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32, bool)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
-    /// `copies`, its twin and the entry's subresource range. The twin is
+    /// `says`, its twin and the entry's subresource range. The twin is
     /// given what the depth texture holds behind the first kind, the depth
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
@@ -704,7 +703,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.widened = 0;
     read.any_access = 0;
     read.textures.clear();
-    read.copies.clear();
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
@@ -857,6 +855,7 @@ impl Read {
         // A texture of the pool's heap the title reads unwritten: zeros
         // given between this barrier, which takes it where they are given,
         // and a second to the layout the title named ([`zeroing`]).
+        let final_layout = after.0;
         let mut zeroed = false;
         if self.direct
             && r.layout[0] == LAYOUT_UNDEFINED
@@ -876,13 +875,7 @@ impl Read {
                 zeroed = true;
             }
         }
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy.clone());
-                self.copies.len() - 1
-            }
-        };
+        let at = self.says.len();
         if let Some(twin) = twin {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
@@ -904,7 +897,7 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, zeroed || written_layout(r.layout[1])));
+        self.says.push((copy, final_layout, zeroed || written_layout(r.layout[1])));
     }
 
     fn keep(&mut self, g: Global) {
@@ -1365,13 +1358,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (i, (texture, &(at, says))) in read.textures.iter().zip(&read.says).enumerate() {
-            // (One given zeros ends in the layout the title named.)
-            let layout = read.zeroing.iter().find(|z| z.0 == i).map_or(texture.layout[1], |z| z.2.0);
-            list.stated(&read.copies[at], texture.sub, layout, says);
-        }
+        debug_assert_eq!(read.textures.len(), read.says.len());
+        list.stated(read.textures.iter().zip(&read.says).map(|(t, (copy, layout, writes))|
+            (copy, t.sub, *layout, *writes)
+        ));
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+            list.twin_out(&read.says[*at].0, twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -1384,31 +1376,38 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             recorded(list, stats::SITE_TITLE);
         }
         if !read.zeroing.is_empty() {
-            let mut on = Vec::with_capacity(read.zeroing.len());
-            for &(i, how, title) in &read.zeroing {
-                let t = &read.textures[i];
-                give_zeros(list, &read.copies[read.says[i].0], t.sub, how);
+            // The first call has consumed the slice. Zeroing indices
+            // are appended in increasing order, so writing into the
+            // consumed prefix never clobbers a future input.
+            for (slot, &(i, how, title)) in read.zeroing.iter().enumerate() {
+                debug_assert!(slot <= i && (slot == 0 || read.zeroing[slot - 1].0 < i));
+                let t = read.textures[i];
+                give_zeros(list, &read.says[i].0, t.sub, how);
                 note_zeroed(how);
-                on.push(Texture {
-                    sync: [t.sync[1], title.2],
-                    access: [t.access[1], title.1],
-                    layout: [t.layout[1], title.0],
-                    resource: t.resource,
-                    sub: t.sub,
-                    flags: 0,
-                });
+                read.textures[slot] = after_zero(t, title);
             }
-            record(&list.list7, &[], &on);
+            record(&list.list7, &[], &read.textures[..read.zeroing.len()]);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
+            list.twin_in(&read.says[*at].0, twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
-        read.copies.clear();
+        read.says.clear();
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+fn after_zero(t: Texture, title: (u32,u32,u32)) -> Texture {
+    Texture {
+        sync: [t.sync[1], title.2],
+        access: [t.access[1], title.1],
+        layout: [t.layout[1], title.0],
+        resource: t.resource,
+        sub: t.sub,
+        flags: 0,
+    }
 }
 
 // ---- zeros for pooled textures the title reads unwritten ----
@@ -2191,6 +2190,27 @@ mod tests {
 
     fn shape(t: &[Texture]) -> Vec<(usize, [u32; 6])> {
         t.iter().map(|t| (t.resource as usize, t.sub)).collect()
+    }
+
+    #[test]
+    fn zero_barriers_in_place_preserve_order_and_each_subresource() {
+        let original: Vec<_> = (0..10).map(|i|ranged(i%3+1,[i as u32,1],[0,1])).collect();
+        for mask in 0..(1u32<<10) {
+            let mut on = original.clone();
+            let mut count = 0;
+            for (i,t) in original.iter().enumerate() {
+                if mask & (1<<i) == 0 {continue;}
+                let title = (111+i as u32,222,333);
+                on[count]=after_zero(on[i],title);
+                assert_eq!(on[count].resource,t.resource);
+                assert_eq!(on[count].sub,t.sub);
+                assert_eq!(on[count].layout,[t.layout[1],title.0]);
+                assert_eq!(on[count].sync,[t.sync[1],title.2]);
+                assert_eq!(on[count].access,[t.access[1],title.1]);
+                assert_eq!(on[count].flags,0);
+                count+=1;
+            }
+        }
     }
 
     #[test]

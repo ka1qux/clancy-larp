@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 /// One reading. A figure the system did not give is `None`.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub(super) struct Reading {
+pub(crate) struct Reading {
     /// The load of all the logical processors, in percent.
     pub cpu: Option<f32>,
     /// The busiest logical processor's load, in percent.
@@ -120,7 +120,7 @@ const COUNTERS_FOR: Duration = Duration::from_secs(20);
 static LATEST: Mutex<Option<Reading>> = Mutex::new(None);
 
 /// The latest reading, if there is one; starts the reading thread the first time.
-pub(super) fn latest() -> Option<Reading> {
+pub(crate) fn latest() -> Option<Reading> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("clancy-sensors".into()).spawn(run);
@@ -135,7 +135,7 @@ fn run() {
     let mut card_tried = false;
     loop {
         std::thread::sleep(EVERY);
-        if super::perf::size() != super::perf::Size::Medium {
+        if super::perf::size() != super::perf::Size::Medium && !crate::metrics::enabled() {
             // Nothing kept while the panel does not ask: the counters and the adapter let go.
             counters = None;
             card = None;

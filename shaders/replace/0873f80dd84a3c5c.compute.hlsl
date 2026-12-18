@@ -87,9 +87,8 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _50[512];
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> _1226;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1240;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1353;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq_shared_0;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq_shared_1;
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -421,13 +420,13 @@ void comp_main()
                     {
                         RayDesc _6ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
-                        _1353.TraceRayInline(_40, 21u, 64u, ray_safe(_6ident));
+                        rq_shared_1.TraceRayInline(_40, 21u, 64u, ray_safe(_6ident));
                         bool _1356;
                         do
                         {
-                            _1356 = _1353.Proceed();
+                            _1356 = rq_shared_1.Proceed();
                         } while (_1356);
-                        uint _1357 = _1353.CommittedStatus();
+                        uint _1357 = rq_shared_1.CommittedStatus();
                         _1359 = _1357 == 1u;
                     }
                     else
@@ -470,13 +469,13 @@ void comp_main()
                     {
                         RayDesc _7ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // Site 1 (console entry 0x6e0): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x80.
-                        _1226.TraceRayInline(_39, 5u, 128u, ray_safe(_7ident));
+                        rq_shared_0.TraceRayInline(_39, 5u, 128u, ray_safe(_7ident));
                         bool _1231;
                         do
                         {
-                            _1231 = _1226.Proceed();
+                            _1231 = rq_shared_0.Proceed();
                         } while (_1231);
-                        uint _1232 = _1226.CommittedStatus();
+                        uint _1232 = rq_shared_0.CommittedStatus();
                         _1234 = _1232 == 1u;
                     }
                     else
@@ -518,13 +517,13 @@ void comp_main()
                             {
                                 RayDesc _8ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                                 // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
-                                _1240.TraceRayInline(_40, 21u, 64u, ray_safe(_8ident));
+                                rq_shared_1.TraceRayInline(_40, 21u, 64u, ray_safe(_8ident));
                                 bool _1244;
                                 do
                                 {
-                                    _1244 = _1240.Proceed();
+                                    _1244 = rq_shared_1.Proceed();
                                 } while (_1244);
-                                uint _1245 = _1240.CommittedStatus();
+                                uint _1245 = rq_shared_1.CommittedStatus();
                                 _1247 = _1245 == 1u;
                             }
                             else

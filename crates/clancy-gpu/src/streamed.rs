@@ -151,9 +151,44 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
 /// and a later read finds zeros). What each did is counted
 /// (`crate::mips::given_up`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscardMode {
+    Auto,
+    Always,
+    Never,
+}
+
+fn parse_discard_mode(raw: Option<&str>) -> DiscardMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => DiscardMode::Never,
+        Some("1" | "on" | "true" | "yes") => DiscardMode::Always,
+        _ => DiscardMode::Auto,
+    }
+}
+
+fn discard_mode() -> DiscardMode {
+    static MODE: std::sync::OnceLock<DiscardMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_discard_mode(std::env::var("CLANCY_STREAMED_DISCARD").ok().as_deref());
+        tracing::info!(
+            ?mode,
+            "streamed memory: loaded-texture page discard policy (CLANCY_STREAMED_DISCARD=auto|1|0; auto discards only under physical RAM pressure)"
+        );
+        mode
+    })
+}
+
+fn should_discard_now(mode: DiscardMode, physical_tight: bool) -> bool {
+    match mode {
+        DiscardMode::Always => true,
+        DiscardMode::Never => false,
+        DiscardMode::Auto => physical_tight,
+    }
+}
+
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
-    if pages.is_empty() {
+    if pages.is_empty() || !should_discard_now(discard_mode(), crate::lowram::physical_tight()) {
         return;
     }
     let _zone = clancy_tracy::zone!("streamed: loaded textures' pages given up");
@@ -291,5 +326,25 @@ pub(crate) fn report(frames: f64) {
             ever(Class::Streamed, EVER_CHANGED),
             ever(Class::Streamed, EVER_UNREADABLE),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiscardMode, parse_discard_mode, should_discard_now};
+
+    #[test]
+    fn discard_mode_parses_auto_always_never_and_honors_physical_pressure() {
+        assert_eq!(parse_discard_mode(None), DiscardMode::Auto);
+        assert_eq!(parse_discard_mode(Some("auto")), DiscardMode::Auto);
+        assert_eq!(parse_discard_mode(Some("0")), DiscardMode::Never);
+        assert_eq!(parse_discard_mode(Some("OFF")), DiscardMode::Never);
+        assert_eq!(parse_discard_mode(Some("1")), DiscardMode::Always);
+        assert_eq!(parse_discard_mode(Some("true")), DiscardMode::Always);
+
+        assert!(!should_discard_now(DiscardMode::Auto, false));
+        assert!(should_discard_now(DiscardMode::Auto, true));
+        assert!(!should_discard_now(DiscardMode::Never, true));
+        assert!(should_discard_now(DiscardMode::Always, false));
     }
 }

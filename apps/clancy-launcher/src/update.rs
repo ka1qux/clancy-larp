@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::paths::{LAUNCHER_EXE, RELEASE_API, RELEASE_DOWNLOAD, RELEASE_LATEST, RELEASES_API, REPO_URL, Root};
-use crate::services::robocopy;
 
 /// A release's version as numbers (`v1.5.6` or `1.5.6`).
 pub fn version_of(text: &str) -> Option<(u32, u32, u32)> {
@@ -125,7 +124,7 @@ pub type Progress = std::sync::Arc<std::sync::Mutex<String>>;
 /// running launcher is renamed (`Clancy Launcher.exe.old`, deleted at the next start) so that
 /// the release's can take its place.
 pub fn install(root: &Root, release: &Release, progress: &Progress) -> anyhow::Result<()> {
-    use anyhow::{Context, bail};
+    use anyhow::bail;
     if crate::paths::game_running() {
         bail!("{}", "close the game first");
     }
@@ -134,9 +133,8 @@ pub fn install(root: &Root, release: &Release, progress: &Progress) -> anyhow::R
             *p = s;
         }
     };
-    let work = std::env::temp_dir().join(format!("clancy-update-{}", release.version_text()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
+    let work = std::env::temp_dir().join(format!("clancy-update-{}-{}", release.version_text(),std::process::id()));
+    std::fs::create_dir(&work)?;
     let result = (|| -> anyhow::Result<()> {
         let zip = work.join(release.name());
         clancy_net::download(&release.zip_url(), &zip, |done, total| {
@@ -162,38 +160,102 @@ pub fn install(root: &Root, release: &Release, progress: &Progress) -> anyhow::R
             bail!("the zip's VERSION is not the release's");
         }
         say("copy".into());
-        // The replacement shaders as the release has them (a shader dropped there must go).
-        let code = robocopy(&x.join("bin").join("shader-replace"), &root.dir.join("bin").join("shader-replace"), &["/MIR"]);
-        if code >= 8 {
-            bail!("robocopy {code} (shader-replace)");
-        }
-        // This launcher out of the way of the release's (a running executable can be renamed,
-        // not written over).
-        let me = std::env::current_exe().context("the launcher's own path")?;
-        let target = root.dir.join(LAUNCHER_EXE);
-        if x.join(LAUNCHER_EXE).is_file() && same_file(&me, &target) {
-            let old = old_path(&target);
-            let _ = std::fs::remove_file(&old);
-            std::fs::rename(&target, &old).context("renaming the running launcher")?;
-        }
-        // The rest copied over, adding and replacing only: data, cache, logs, launcher.ini and the
-        // downloaded DLLs are not in the zip and stay.
-        let shaders = x.join("bin").join("shader-replace");
-        let code = robocopy(&x, &root.dir, &["/E", "/XD", &shaders.display().to_string()]);
-        if code >= 8 {
-            bail!("robocopy {code}");
-        }
-        Ok(())
+        if crate::paths::game_running() { bail!("close the game first"); }
+        staged_install(&x, &root.dir)
     })();
     let _ = std::fs::remove_dir_all(&work);
     result
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
+/// Copy into a sibling tree on the destination volume. Keep the old
+/// shaders as a unit, even if installing a later file fails.
+fn staged_install(source: &Path, dest: &Path) -> anyhow::Result<()> {
+    use std::fs;
+    use anyhow::{ensure, bail};
+    fn files(dir: &Path, rel: &Path, paths: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+        for entry in std::fs::read_dir(dir.join(rel))? {
+            let e = entry?;
+            let path = rel.join(e.file_name());
+            let lower = path.to_string_lossy().to_lowercase();
+            anyhow::ensure!(!matches!(lower.split(['\\','/']).next(), Some("data"|"logs"|"cache"|"backups"|"launcher.ini"|"clancy launcher.exe.old")), "unexpected user data in update");
+            if e.file_type()?.is_dir() && path != Path::new("bin/shader-replace") { files(dir, &path, paths)?; }
+            else { paths.push(path); }
+        }
+        Ok(())
     }
+    let shaders = source.join("bin/shader-replace");
+    ensure!(shaders.is_dir() && fs::read_dir(&shaders)?.any(|f| f.is_ok_and(|f| f.path().extension().is_some_and(|x| x=="dxil"))), "incomplete shader set");
+    let temp = dest.join(format!(".clancy-update-{}",std::process::id()));
+    let new = temp.join("new");
+    let old = temp.join("old");
+    fs::create_dir(&temp)?;
+    let mut undo = Vec::<(PathBuf,PathBuf,bool)>::new();
+    let result = (|| -> anyhow::Result<()> {
+        crate::play::copy_tree(source,&new)?;
+        let mut paths = Vec::new();
+        files(&new, Path::new(""), &mut paths)?;
+        // The running launcher goes last. Nothing still needs changing once it is swapped.
+        paths.sort_by_key(|p| (p==Path::new(LAUNCHER_EXE),p.to_owned()));
+        for p in paths {
+            let live = dest.join(&p);
+            let saved = if p==Path::new(LAUNCHER_EXE) { old_path(&live) } else { old.join(&p) };
+            let exists = live.try_exists()?;
+            fs::create_dir_all(live.parent().unwrap())?;
+            ensure!(fs::canonicalize(live.parent().unwrap())?.starts_with(fs::canonicalize(dest)?), "unexpected update destination");
+            if exists {
+                ensure!(live.is_dir()==new.join(&p).is_dir(),"update type mismatch for {}", p.display());
+                ensure!(!saved.try_exists()?, "previous version still exists");
+                fs::create_dir_all(saved.parent().unwrap())?;
+                fs::rename(&live, &saved)?;
+            }
+            undo.push((p.clone(), saved, exists));
+            fs::rename(new.join(&p), live)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let mut incomplete = false;
+        for (p,saved,exists) in undo.into_iter().rev() {
+            let live = dest.join(&p);
+            let rollback = (|| -> std::io::Result<()> {
+                if live.try_exists()? { fs::rename(&live,new.join(&p))?; }
+                if exists { fs::rename(&saved, &live)?; }
+                Ok(())
+            })();
+            incomplete |= rollback.is_err();
+        }
+        if incomplete { bail!("{error:#}. Rollback incomplete, preserved files at {}",temp.display()); }
+        let _ = fs::remove_dir_all(&temp);
+        return Err(error);
+    }
+    let _ = fs::remove_dir_all(temp);
+    Ok(())
+}
+
+#[test]
+fn staged_update_rolls_back_after_shader_swap() {
+    use std::fs;
+    let root=std::env::temp_dir().join(format!("update-test-{}-{}",std::process::id(),crate::paths::stamp_now()));
+    let src=root.join("src");
+    let dst=root.join("dst");
+    for (d,content) in [(&src,"new"),(&dst,"old")] {
+        fs::create_dir_all(d.join("bin/shader-replace")).unwrap();
+        fs::write(d.join("bin/shader-replace").join(format!("{content}.dxil")),content).unwrap();
+        fs::write(d.join("bin/clancy.exe"),content).unwrap();
+    }
+    fs::write(dst.join("launcher.ini"),"keep").unwrap();
+    fs::write(src.join("z-block"),"new").unwrap();
+    fs::create_dir(dst.join("z-block")).unwrap();
+    assert!(staged_install(&src,&dst).is_err());
+    assert_eq!(fs::read(dst.join("bin/clancy.exe")).unwrap(),b"old");
+    assert!(dst.join("bin/shader-replace/old.dxil").is_file());
+    assert!(!dst.join("bin/shader-replace/new.dxil").exists());
+    fs::remove_dir(dst.join("z-block")).unwrap();
+    staged_install(&src,&dst).unwrap();
+    assert!(dst.join("bin/shader-replace/new.dxil").is_file());
+    assert!(!dst.join("bin/shader-replace/old.dxil").exists());
+    assert_eq!(fs::read(dst.join("launcher.ini")).unwrap(),b"keep");
+    fs::remove_dir_all(root).unwrap();
 }
 
 pub fn old_path(exe: &Path) -> PathBuf {

@@ -60,6 +60,9 @@ const LOOK_EVERY_MS: u64 = 5_000;
 /// asking for it, with the mode on, and while the commit headroom is tight.
 const IDLE_MS: u64 = 5_000;
 const TIGHT_IDLE_MS: u64 = 2_000;
+/// Above 2 GiB free physical RAM, keep host copies for the caller's full
+/// idle window so working-set pages aren't discarded and re-faulted constantly.
+const COMFORTABLE_RAM: u64 = 2 << 30;
 
 /// Why the mode is on or off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,9 +129,13 @@ pub(crate) fn on() -> bool {
 }
 
 /// Whether, with the mode on, Windows' commit headroom was under
-/// [`TIGHT_HEADROOM`] at the last look; when that look was (ms of
+/// [`TIGHT_HEADROOM`] or `TIGHT_LEFT_NOW` (`COMMIT_TIGHT`), or either that
+/// or free physical RAM was tight (`TIGHT`); when the last look ran (ms of
 /// `crate::host::now_ms`, 0: never); whether a tight look was said.
 static TIGHT: AtomicBool = AtomicBool::new(false);
+static COMMIT_TIGHT: AtomicBool = AtomicBool::new(false);
+static PHYSICAL_TIGHT: AtomicBool = AtomicBool::new(false);
+static CACHE_TIER: AtomicU8 = AtomicU8::new(4);
 static LOOKED: AtomicU64 = AtomicU64::new(0);
 static TIGHT_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -137,6 +144,10 @@ static TIGHT_SAID: AtomicBool = AtomicBool::new(false);
 /// left under today's limit, in bytes (`None`: not to be had).
 fn tight_for(on: bool, figures: Option<(u64, u64)>) -> bool {
     on && figures.is_some_and(|(headroom, left_now)| headroom < TIGHT_HEADROOM || left_now < TIGHT_LEFT_NOW)
+}
+
+fn physical_pressure(previous: bool, available: Option<u64>) -> bool {
+    available.is_some_and(|n| n < if previous { 2 << 30 } else { 1 << 30 })
 }
 
 /// From the host's sweep, once a second, before the holders are swept:
@@ -151,7 +162,9 @@ pub(crate) fn look() {
     }
     let now = crate::host::now_ms();
     let last = LOOKED.load(Relaxed);
-    if last != 0 && now < last + LOOK_EVERY_MS {
+    // The larger reuse cache must back off promptly during a world load.
+    let interval = if crate::r15() { 1_000 } else { LOOK_EVERY_MS };
+    if last != 0 && now < last + interval {
         return;
     }
     if LOOKED.compare_exchange(last, now.max(1), Relaxed, Relaxed).is_err() {
@@ -164,23 +177,37 @@ pub(crate) fn look() {
     if !mode {
         return;
     }
-    let tight = tight_for(true, commit.as_ref().map(|c| (c.headroom(), c.left_now())));
-    let was = TIGHT.swap(tight, Relaxed);
-    if tight && !was {
-        let headroom_mib = commit.as_ref().map_or(0, |c| c.headroom() >> 20);
-        let left_now_mib = commit.as_ref().map_or(0, |c| c.left_now() >> 20);
-        if !TIGHT_SAID.swap(true, Relaxed) {
-            tracing::info!(
-                headroom_mib,
-                left_now_mib,
-                floor_mib = TIGHT_HEADROOM >> 20,
-                left_now_floor_mib = TIGHT_LEFT_NOW >> 20,
-                "memory: Windows commit headroom is low (CLANCY_LOW_RAM); idle host copies of title memory let go after 2 s"
-            );
-        } else {
-            tracing::debug!(headroom_mib, left_now_mib, "memory: Windows commit headroom is low again (CLANCY_LOW_RAM)");
+    let tight = {
+        let available_all = crate::host::available_physical_ram();
+        let next_tier = next_cache_tier(CACHE_TIER.load(Relaxed), available_all);
+        CACHE_TIER.store(next_tier, Relaxed);
+        let available = crate::cardmem::session_guard().then_some(available_all).flatten();
+        let physical = physical_pressure(PHYSICAL_TIGHT.load(Relaxed), available);
+        PHYSICAL_TIGHT.store(physical, Relaxed);
+        let commit_tight = tight_for(true, commit.as_ref().map(|c| (c.headroom(), c.left_now())));
+        COMMIT_TIGHT.store(commit_tight, Relaxed);
+        let tight = physical || commit_tight;
+        let was = TIGHT.swap(tight, Relaxed);
+        if tight && !was {
+            let headroom_mib = commit.as_ref().map_or(0, |c| c.headroom() >> 20);
+            let left_now_mib = commit.as_ref().map_or(0, |c| c.left_now() >> 20);
+            if !TIGHT_SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    headroom_mib,
+                    left_now_mib,
+                    physical,
+                    available_mib = ?available.map(|v| v >> 20),
+                    floor_mib = TIGHT_HEADROOM >> 20,
+                    left_now_floor_mib = TIGHT_LEFT_NOW >> 20,
+                    "memory: available or commit headroom is low (CLANCY_LOW_RAM); idle host copies of title memory let go after 2 s"
+                );
+            } else {
+                tracing::debug!(headroom_mib, left_now_mib, "memory: available or commit headroom is low again (CLANCY_LOW_RAM)");
+            }
         }
-    }
+        tight
+    };
+    let _ = tight;
 }
 
 /// How long a host copy with a side in the PC's memory is kept with nothing
@@ -188,6 +215,7 @@ pub(crate) fn look() {
 /// (`crate::host::ram_idle_ms`): at most [`IDLE_MS`] with the mode on, at
 /// most [`TIGHT_IDLE_MS`] while the commit headroom is `tight`; `ms` with
 /// the mode off.
+#[cfg(test)]
 fn idle_ms_for(ms: u64, on: bool, tight: bool) -> u64 {
     match (on, tight) {
         (false, _) => ms,
@@ -196,16 +224,103 @@ fn idle_ms_for(ms: u64, on: bool, tight: bool) -> u64 {
     }
 }
 
-/// Whether, with the mode on, the last look found the commit headroom
-/// tight: no memory is made ahead then (`crate::ahead`).
-pub(crate) fn tight() -> bool {
-    on() && TIGHT.load(Relaxed)
+/// Whether, with the mode on, the last look found Windows' commit headroom
+/// itself tight (distinct from standby-compressed physical RAM): upload-ahead
+/// (`crate::ahead`) and PC-memory spare sweeps (`crate::heaps`) use this so
+/// low free physical RAM with tens of GiB of commit headroom does not kill
+/// background upload pre-allocation.
+pub(crate) fn commit_tight() -> bool {
+    on() && COMMIT_TIGHT.load(Relaxed)
+}
+
+/// Whether free physical RAM is under pressure (without conflating commit
+/// pressure), so working-set discards like `DiscardVirtualMemory` only run
+/// when physical RAM is actually tight.
+pub(crate) fn physical_tight() -> bool {
+    on() && PHYSICAL_TIGHT.load(Relaxed)
+}
+
+const CACHE_HALF_ENTER: u64 = 1536 << 20;    // enter 50% below 1.5 GiB
+const CACHE_HALF_LEAVE: u64 = 1792 << 20;    // return to 100% at >= 1.75 GiB
+const CACHE_QUARTER_ENTER: u64 = 1024 << 20; // enter 25% below 1.0 GiB
+const CACHE_QUARTER_LEAVE: u64 = 1280 << 20; // return to 50% at >= 1.25 GiB
+const CACHE_ZERO_ENTER: u64 = 768 << 20;     // enter 0% below 768 MiB
+const CACHE_ZERO_LEAVE: u64 = 1024 << 20;    // return to 25% at >= 1.0 GiB
+
+fn next_cache_tier(prev: u8, available: Option<u64>) -> u8 {
+    let Some(avail) = available else { return 4 };
+    match prev {
+        0 => {
+            if avail >= CACHE_HALF_LEAVE { 4 }
+            else if avail >= CACHE_QUARTER_LEAVE { 2 }
+            else if avail >= CACHE_ZERO_LEAVE { 1 }
+            else { 0 }
+        }
+        1 => {
+            if avail < CACHE_ZERO_ENTER { 0 }
+            else if avail >= CACHE_HALF_LEAVE { 4 }
+            else if avail >= CACHE_QUARTER_LEAVE { 2 }
+            else { 1 }
+        }
+        2 => {
+            if avail < CACHE_ZERO_ENTER { 0 }
+            else if avail < CACHE_QUARTER_ENTER { 1 }
+            else if avail >= CACHE_HALF_LEAVE { 4 }
+            else { 2 }
+        }
+        _ => {
+            if avail < CACHE_ZERO_ENTER { 0 }
+            else if avail < CACHE_QUARTER_ENTER { 1 }
+            else if avail < CACHE_HALF_ENTER { 2 }
+            else { 4 }
+        }
+    }
+}
+
+fn apply_cache_tier(base: u64, tier: u8, low_ram: bool, commit_tight: bool) -> u64 {
+    if commit_tight {
+        return 0;
+    }
+    if !low_ram {
+        return base;
+    }
+    match tier {
+        0 => 0,
+        1 => base / 4,
+        2 => base / 2,
+        _ => base,
+    }
+}
+
+/// Adaptive ceiling for R9/PF1 RAM reuse caches (`pager`, `mips`, `wcdemand`),
+/// keeping 100% through normal 1.5+ GiB driving and stepping down with hysteresis
+/// only under real physical or commit pressure on 16 GiB systems.
+pub(crate) fn ram_cache_cap(base: u64) -> u64 {
+    apply_cache_tier(base, CACHE_TIER.load(Relaxed), on(), commit_tight())
+}
+
+fn idle_ms_for_ram(ms: u64, on: bool, tight: bool, available: Option<u64>) -> u64 {
+    if !on {
+        return ms;
+    }
+    if tight {
+        return ms.min(TIGHT_IDLE_MS);
+    }
+    if available.is_some_and(|avail| avail >= COMFORTABLE_RAM) {
+        return ms;
+    }
+    ms.min(IDLE_MS)
 }
 
 /// [`idle_ms_for`] with the mode and the last look.
 pub(crate) fn idle_ms(ms: u64) -> u64 {
     let mode = on();
-    idle_ms_for(ms, mode, mode && TIGHT.load(Relaxed))
+    idle_ms_for_ram(
+        ms,
+        mode,
+        mode && TIGHT.load(Relaxed),
+        crate::host::available_physical_ram(),
+    )
 }
 
 /// The commit pressure: how little of Windows' commit headroom (memory and
@@ -487,5 +602,50 @@ mod tests {
         // What the PC's free memory already shortened stays as short.
         assert_eq!(idle_ms_for(2_000, true, false), 2_000);
         assert_eq!(idle_ms_for(5_000, true, true), 2_000);
+    }
+
+    #[test]
+    fn with_the_mode_on_idle_copies_keep_full_window_when_ram_is_comfortable() {
+        assert_eq!(idle_ms_for_ram(10_000, true, false, Some(2 << 30)), 10_000);
+        assert_eq!(idle_ms_for_ram(10_000, true, false, Some(1500 << 20)), 5_000);
+        assert_eq!(idle_ms_for_ram(10_000, true, false, None), 5_000);
+        assert_eq!(idle_ms_for_ram(10_000, true, true, Some(4 << 30)), 2_000);
+        assert_eq!(idle_ms_for_ram(10_000, false, true, Some(512 << 20)), 10_000);
+    }
+
+    #[test]
+    fn physical_pressure_has_hysteresis_and_releases_on_missing_data() {
+        assert!(physical_pressure(false, Some(512 << 20)));
+        assert!(!physical_pressure(false, Some(1500 << 20)));
+        assert!(physical_pressure(true, Some(1500 << 20)));
+        assert!(!physical_pressure(true, Some(2 << 30)));
+        assert!(!physical_pressure(true, None));
+    }
+
+    #[test]
+    fn ram_cache_cap_steps_down_smoothly_under_physical_and_commit_pressure() {
+        let base = 128 << 20;
+        // Normal driving (1.5-2.5 GiB free) stays at 100% (tier 4); missing telemetry stays at 4.
+        assert_eq!(next_cache_tier(4, None), 4);
+        assert_eq!(next_cache_tier(4, Some(2 << 30)), 4);
+        assert_eq!(next_cache_tier(4, Some(1536 << 20)), 4);
+        // Drops to tier 2 below 1.5 GiB, stays at tier 2 across 1.5-1.75 GiB band, recovers at >= 1.75 GiB.
+        assert_eq!(next_cache_tier(4, Some(1500 << 20)), 2);
+        assert_eq!(next_cache_tier(2, Some(1600 << 20)), 2);
+        assert_eq!(next_cache_tier(2, Some(1792 << 20)), 4);
+        // Steps down to 1 (< 1.0 GiB) and 0 (< 768 MiB), with hysteresis on recovery.
+        assert_eq!(next_cache_tier(2, Some(1000 << 20)), 1);
+        assert_eq!(next_cache_tier(1, Some(1100 << 20)), 1);
+        assert_eq!(next_cache_tier(1, Some(700 << 20)), 0);
+        assert_eq!(next_cache_tier(0, Some(900 << 20)), 0);
+        assert_eq!(next_cache_tier(0, Some(1024 << 20)), 1);
+
+        // Application honors low_ram and commit_tight.
+        assert_eq!(apply_cache_tier(base, 4, true, true), 0);
+        assert_eq!(apply_cache_tier(base, 0, false, false), base);
+        assert_eq!(apply_cache_tier(base, 4, true, false), base);
+        assert_eq!(apply_cache_tier(base, 2, true, false), base / 2);
+        assert_eq!(apply_cache_tier(base, 1, true, false), base / 4);
+        assert_eq!(apply_cache_tier(base, 0, true, false), 0);
     }
 }

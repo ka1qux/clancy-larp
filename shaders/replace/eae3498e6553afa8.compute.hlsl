@@ -65,7 +65,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     uint word = live ? words[min((count << 1u) + gid, MAX_ELEMENT)] : 0u;
 
     // 0x138-0x280: its classes, at most two, as a mask.
-    uint mask = 0u;
+    // R2: c0 belongs to 0..15 and c1 to 18..21. Since they are
+    // disjoint, incrementing the selected bins is identical to forming
+    // a bit mask and scanning all 25 bins. Neither atomic returns a value.
     if (live && (word & 1u) != 0u)
     {
         bool b10 = ((word >> 10u) & 1u) != 0u;
@@ -83,18 +85,12 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             if (b11) c0 = a ? (b10 ? 14u : 11u) : (b10 ? 13u : 9u);                       // 0x208-0x21c
             else c0 = a ? (b10 ? 5u : 2u) : (b10 ? 4u : 0u);                              // 0x228, 0x230
         }
-        mask = 1u << c0;                        // 0x25c, 0x270
+        InterlockedAdd(counts[c0], 1u);                        // 0x25c, 0x270
         if ((word & 0x2004u) != 0u)             // 0x190, 0x1b0, 0x240
         {
             uint c1 = (((word >> 6u) & 1u) | 18u) + (b13 ? 2u : 0u);                      // 0x244-0x254
-            mask |= 1u << c1;                   // 0x278, 0x280
+            InterlockedAdd(counts[c1], 1u);                   // 0x278, 0x280
         }
-    }
-    [unroll]
-    for (uint c = 0u; c < 25u; c += 1u)
-    {
-        if ((mask & (1u << c)) != 0u)
-            InterlockedAdd(counts[c], 1u);
     }
     GroupMemoryBarrierWithGroupSync();
 

@@ -432,9 +432,24 @@ struct Buffer {
 /// A transient buffer's bytes, freed with the last reference to them: the
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
+const MEMORY_POOL_CAP: usize = 160 << 20;
+const MEMORY_POOL_MAX_BUF: usize = 24 << 20;
+const MEMORY_POOL_IDLE_MS: u64 = 90_000;
+
+struct MemoryPool {
+    entries: Vec<(Vec<u8>, u64)>,
+    bytes: usize,
+}
+
+static MEMORY_POOL: Mutex<MemoryPool> = Mutex::new(MemoryPool { entries: Vec::new(), bytes: 0 });
+
+/// A transient buffer's bytes, recycled through `MEMORY_POOL` on drop so
+/// mip upgrades avoid repeated kernel allocations, zero-fill faults, and
+/// TLB shootdowns across requests.
 struct Memory {
     at: *mut u8,
     len: usize,
+    cap: usize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -444,10 +459,36 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` zeroed bytes.
+    /// Transient storage of at least `len` initialized bytes: hits `MEMORY_POOL`
+    /// without re-zeroing when a warm buffer fits, or allocates cold once.
     fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        if len == 0 {
+            return Arc::new(Memory { at: std::ptr::NonNull::<u8>::dangling().as_ptr(), len: 0, cap: 0 });
+        }
+        let max_fit = len.saturating_mul(4).max(512 << 10);
+        let reused = {
+            let mut pool = MEMORY_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = pool
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, (b, _))| b.len() >= len && b.len() <= max_fit)
+                .min_by_key(|(_, (b, _))| b.len())
+                .map(|(i, _)| i);
+            idx.map(|i| {
+                let (buf, _) = pool.entries.swap_remove(i);
+                pool.bytes = pool.bytes.saturating_sub(buf.capacity());
+                buf
+            })
+        };
+        let buf = reused.unwrap_or_else(|| {
+            crate::hitch::MIP_COLD.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+            vec![0u8; len].into_boxed_slice().into_vec()
+        });
+        debug_assert_eq!(buf.len(), buf.capacity());
+        let mut md = std::mem::ManuallyDrop::new(buf);
+        let (at, cap) = (md.as_mut_ptr(), md.capacity());
+        Arc::new(Memory { at, len, cap })
     }
 
     /// The bytes, to read.
@@ -461,11 +502,97 @@ impl Memory {
     }
 }
 
+fn memory_pool_cap() -> usize {
+    crate::lowram::ram_cache_cap(MEMORY_POOL_CAP as u64) as usize
+}
+
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        if self.cap == 0 {
+            return;
+        }
+        // SAFETY: `zeroed` guaranteed `len == cap` with `ManuallyDrop` ownership.
+        let buf = unsafe { Vec::from_raw_parts(self.at, self.cap, self.cap) };
+        let cap = memory_pool_cap();
+        if self.cap <= MEMORY_POOL_MAX_BUF && cap > 0 {
+            let evicted = {
+                let mut pool = MEMORY_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let mut evicted = Vec::new();
+                while pool.bytes + self.cap > cap && !pool.entries.is_empty() {
+                    let oldest = pool
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(i, _)| i)
+                        .unwrap();
+                    let (old, _) = pool.entries.swap_remove(oldest);
+                    pool.bytes = pool.bytes.saturating_sub(old.capacity());
+                    evicted.push(old);
+                }
+                if pool.bytes + self.cap <= cap {
+                    pool.bytes += self.cap;
+                    pool.entries.push((buf, crate::host::now_ms()));
+                } else {
+                    evicted.push(buf);
+                }
+                evicted
+            };
+            drop(evicted);
+        } else {
+            drop(buf);
+        }
     }
+}
+
+/// Drops pooled mip read buffers on commit/RAM pressure or after sitting idle
+/// longer than `MEMORY_POOL_IDLE_MS`. Called once a second from `host::sweep`.
+pub(crate) fn trim_memory_pool() {
+    let cap = memory_pool_cap();
+    let now = crate::host::now_ms();
+    let evicted = {
+        let mut pool = match MEMORY_POOL.try_lock() {
+            Ok(pool) => pool,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        if pool.entries.is_empty() {
+            return;
+        }
+        let mut evicted = Vec::new();
+        if cap == 0 {
+            evicted.extend(pool.entries.drain(..).map(|(b, _)| b));
+            pool.bytes = 0;
+        } else {
+            let mut i = 0;
+            let mut release_bytes = 0;
+            while i < pool.entries.len() && evicted.len() < 16 && release_bytes < (8 << 20) {
+                if now.saturating_sub(pool.entries[i].1) >= MEMORY_POOL_IDLE_MS {
+                    let (old, _) = pool.entries.swap_remove(i);
+                    release_bytes += old.capacity();
+                    pool.bytes = pool.bytes.saturating_sub(old.capacity());
+                    evicted.push(old);
+                } else {
+                    i += 1;
+                }
+            }
+            while pool.bytes > cap && !pool.entries.is_empty() && evicted.len() < 16 && release_bytes < (8 << 20) {
+                let oldest = pool
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(idx, _)| idx)
+                    .unwrap();
+                let (old, _) = pool.entries.swap_remove(oldest);
+                release_bytes += old.capacity();
+                pool.bytes = pool.bytes.saturating_sub(old.capacity());
+                evicted.push(old);
+            }
+        }
+        evicted
+    };
+    drop(evicted);
 }
 
 /// What a storage request whose destination lies in a transient buffer
@@ -500,6 +627,8 @@ struct Slot {
 
 #[derive(Default)]
 struct Mips {
+    retry: CompactRetry,
+    schedule: CompactSchedule,
     slots: Vec<Slot>,
     free: VecDeque<u32>,
     /// By the address of their bytes.
@@ -2099,6 +2228,148 @@ fn compact_on() -> bool {
     crate::cardmem::small_card_switch("CLANCY_TEXHEAP_COMPACT", &ON)
 }
 
+// Repeated relocation failures with exactly the same allocation and
+// pressure snapshot need not rescan every live handle. Always retry on
+// change or on a short deadline, including during a loading screen.
+#[derive(Default)]
+struct CompactRetry {
+    failed: Option<(u64, u64, bool)>,
+    frame: u64,
+    skipped: u32,
+    stalls: u8,
+}
+
+impl CompactRetry {
+    fn defer(&mut self, frame: u64, state: (u64, u64, bool)) -> bool {
+        let scale = 1_u32 << self.stalls.min(2);
+        let gap = if state.2 { 2 } else { 4 };
+        if self.failed == Some(state) {
+            if frame.wrapping_sub(self.frame) < gap * u64::from(scale) && self.skipped < 16 * scale {
+                self.skipped += 1;
+                return true;
+            }
+            self.failed = None;
+            self.stalls = self.stalls.saturating_add(1).min(2);
+        } else {
+            *self = Self::default();
+        }
+        false
+    }
+
+    fn no_progress(&mut self, frame: u64, state: (u64, u64, bool)) {
+        self.frame = frame;
+        self.skipped = 0;
+        self.failed = Some(state);
+    }
+}
+
+#[test]
+fn r3_stable_fragmentation_has_a_bounded_backoff_and_new_space_reopens_it() {
+    let state = (256, 220, true);
+    let mut retry = CompactRetry::default();
+    let mut attempts = 0;
+    for frame in 0..120 {
+        for _ in 0..4 {
+            if !retry.defer(frame, state) {
+                retry.no_progress(frame, state);
+                attempts += 1;
+            }
+        }
+    }
+    assert_eq!(attempts, 17);
+    assert!(!retry.defer(119, (256, 219, true)));
+    retry.no_progress(119, state);
+    assert!(!retry.defer(121, state));
+    retry.no_progress(121, state);
+    assert!(!retry.defer(121, (256, 220, false)));
+}
+
+static BACKED_OFF: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn backed_off() -> u64 { BACKED_OFF.load(Relaxed) }
+
+#[test]
+fn retry_on_progress_pressure_change_or_deadline() {
+    let normal = (100, 90, false);
+    let mut r = CompactRetry { failed: Some(normal), frame: 50, ..Default::default() };
+    assert!(r.defer(51, normal));
+    assert!(!r.defer(51, (100, 90, true)));
+    assert!(!r.defer(51, normal));
+    r = CompactRetry { failed: Some(normal), frame: 50, ..Default::default() };
+    assert!(!r.defer(54, normal));
+    r = CompactRetry { failed: Some(normal), frame: 50, ..Default::default() };
+    assert!(!r.defer(50, (100, 91, false)));
+    let high = (100, 90, true);
+    r = CompactRetry { failed: Some(high), frame: 1, ..Default::default() };
+    assert!(r.defer(2, high));
+    assert!(!r.defer(3, high));
+    r = CompactRetry { failed: Some(high), ..Default::default() };
+    for _ in 0..16 { assert!(r.defer(0, high)); }
+    assert!(!r.defer(0, high));
+}
+
+// A single frame can contain many command lists. The driver cannot
+// retire every old texture between them. Allow one regular inspection
+// per frame; loading screens still get one after 32 further submissions.
+#[derive(Default)]
+struct CompactSchedule {
+    last: Option<u64>,
+    deferred: u32,
+}
+impl CompactSchedule {
+    fn due(&mut self, frame: u64) -> bool {
+        if self.last == Some(frame) && self.deferred < 7 {
+            self.deferred += 1;
+            return false;
+        }
+        self.last = Some(frame);
+        self.deferred = 0;
+        true
+    }
+}
+
+static SAME_FRAME: AtomicU64 = AtomicU64::new(0);
+static NO_DESTINATION: AtomicU64 = AtomicU64::new(0);
+static PINNED: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn planning_counts() -> [u64;3] {
+    [SAME_FRAME.load(Relaxed), NO_DESTINATION.load(Relaxed), PINNED.load(Relaxed)]
+}
+
+#[test]
+fn r4_frame_gate_limits_scans_but_allows_progress_without_presents() {
+    let mut gate = CompactSchedule::default();
+    let mut scans = 0;
+    for f in 0..9000 {
+        assert!(gate.due(f));
+        scans += 1;
+        for _ in 0..7 { scans += usize::from(gate.due(f)); }
+    }
+    assert_eq!(scans,9000);
+    assert_eq!((0..80).filter(|_| gate.due(9000)).count(),10);
+    assert!(gate.due(0));
+}
+
+// A group usually has one handle. Store it inline to avoid allocating
+// thousands of one-element vectors on a hot submission.
+struct MoveHandles {
+    first: u64,
+    more: Vec<u64>,
+}
+impl MoveHandles {
+    fn len(&self) -> usize { 1 + self.more.len() }
+    fn iter(&self) -> impl Iterator<Item=u64> + '_ {
+        std::iter::once(self.first).chain(self.more.iter().copied())
+    }
+}
+
+#[test]
+fn r4_shared_texture_moves_all_its_handles() {
+    let mut handles = MoveHandles { first: 7, more: vec![] };
+    assert_eq!(handles.len(),1);
+    handles.more.extend([8,44]);
+    assert_eq!(handles.iter().collect::<Vec<_>>(),[7,8,44]);
+    assert_eq!(handles.len(),3);
+}
+
 /// One look of the compaction (comment above), under the handles' lock.
 fn compact(m: &mut Mips) {
     if !compact_on() {
@@ -2107,26 +2378,46 @@ fn compact(m: &mut Mips) {
     if !COMPACT_LOOKS.fetch_add(1, Relaxed).is_multiple_of(COMPACT_EVERY) {
         return;
     }
-    let (Some([_, pooled, all]), Some([_, taken_all])) = (crate::texheap::blocks(), crate::texheap::bytes()) else {
+    let frame = crate::frame::current();
+    let guard = crate::cardmem::session_guard();
+    if guard && !m.schedule.due(frame) {
+        SAME_FRAME.fetch_add(1, Relaxed);
         return;
-    };
+    }
+    let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     // The heaps of one texture each are full: what is taken in the pools.
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     // Past the card's target, the streaming pressure thins textures
     // (`crate::cardmem`): space stranded in the heaps is then worth moving
     // for even where it is a small share of them.
     let card_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+    if !crate::texheap::compaction_wanted_guarded(pooled, taken, crate::texheap::block(), card_over, guard) {
         return;
     }
-    let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
-    if sparse.is_empty() || free == 0 {
+    let state = (pooled, taken, card_over);
+    if guard && m.retry.defer(frame, state) {
+        BACKED_OFF.fetch_add(1, Relaxed);
+        return;
+    }
+    let plan = guard.then(|| crate::texheap::drain_plan(SPARSE_MILLI, COMPACT_HEAPS)).flatten();
+    let sparse = if let Some(plan) = plan {
+        NO_DESTINATION.fetch_add(plan.skipped, Relaxed);
+        plan.sources
+    } else {
+        // Incomplete snapshot or profile off: keep R3 selection and all
+        // driver checks. A zero live count disables occupancy filtering.
+        let Some((ids, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+        if free == 0 { Vec::new() } else {
+            ids.into_iter().map(|id| crate::texheap::Source { id, live: 0, largest: u64::MAX }).collect()
+        }
+    };
+    if sparse.is_empty() {
+        if guard { m.retry.no_progress(frame, state); }
         return;
     }
     let Some(host) = crate::host::host() else { return };
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let rank = |heap: u64| sparse.iter().position(|h| h.id == heap);
     // Kept textures there go first: nothing shows them.
-    let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
     COMPACTED[2].fetch_add(dropped, Relaxed);
     // The shown textures there, by texture: the handles showing each.
@@ -2134,7 +2425,8 @@ fn compact(m: &mut Mips) {
         rank: usize,
         hosted: Arc<Hosted>,
         name: Option<Name>,
-        handles: Vec<u64>,
+        handles: MoveHandles,
+        bytes: u64,
     }
     let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
     let mut blocked: HashSet<*const Hosted> = HashSet::new();
@@ -2151,11 +2443,14 @@ fn compact(m: &mut Mips) {
             continue;
         }
         let handle = handle_of(index as u32, slot.generation);
-        groups
-            .entry(key)
-            .or_insert_with(|| Group { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
-            .handles
-            .push(handle);
+        let bytes = hosted.bytes().unwrap_or_default();
+        if bytes > sparse[at].largest { continue; }
+        groups.entry(key)
+            .and_modify(|g| g.handles.more.push(handle))
+            .or_insert_with(|| Group {
+                rank: at, hosted: hosted.clone(), name: r.shown_name, bytes,
+                handles: MoveHandles { first: handle, more: Vec::new() },
+            });
     }
     let mut order: Vec<Group> = groups
         .into_iter()
@@ -2173,7 +2468,24 @@ fn compact(m: &mut Mips) {
         })
         .map(|(_, g)| g)
         .collect();
-    order.sort_by_key(|g| g.rank);
+    if guard {
+        // Moving the few eligible textures of a pinned block just
+        // consumes destination space. Keep all ownership, plane and
+        // readiness checks. Re-evaluate after the next retirement.
+        let mut movable = [0_u64; COMPACT_HEAPS];
+        for group in &order {
+            if single_plane_subresources(group.hosted.desc()).is_some() {
+                movable[group.rank] += group.bytes;
+            }
+        }
+        let before = order.len();
+        order.retain(|g| movable[g.rank] >= sparse[g.rank].live);
+        PINNED.fetch_add((before-order.len()) as u64, Relaxed);
+        // Fill large holes first, then pack the small pieces around them.
+        order.sort_unstable_by_key(|g| (g.rank,std::cmp::Reverse(g.bytes),g.handles.first));
+    } else {
+        order.sort_by_key(|g| g.rank);
+    }
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     for g in order {
         if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
@@ -2188,7 +2500,7 @@ fn compact(m: &mut Mips) {
         };
         let new = g.hosted.moved(texture, size);
         let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
-        for &handle in &g.handles {
+        for handle in g.handles.iter() {
             let Ok(r) = record_in(&mut m.slots, handle) else { continue };
             let Some((first, shape, _)) = r.shown.clone() else { continue };
             exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
@@ -2201,6 +2513,11 @@ fn compact(m: &mut Mips) {
         }
         moved += 1;
         bytes += size;
+    }
+    if guard && moved == 0 && dropped == 0 {
+        m.retry.no_progress(frame, state);
+    } else {
+        m.retry = CompactRetry::default();
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
@@ -3348,6 +3665,30 @@ mod make_ahead_tests {
         let live = Arc::new(3u32);
         assert!(make_ahead_of(&Arc::downgrade(&live), |v| *v != 3, |_| calls.set(calls.get() + 1)));
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn memory_pool_reuses_buffer_address_and_respects_bounds() {
+        let m1 = super::Memory::zeroed(128 << 10);
+        let ptr1 = m1.at;
+        assert_eq!(unsafe { m1.bytes().len() }, 128 << 10);
+        drop(m1);
+
+        let m2 = super::Memory::zeroed(120 << 10);
+        assert_eq!(m2.at, ptr1);
+        assert_eq!(unsafe { m2.bytes().len() }, 120 << 10);
+        drop(m2);
+
+        // Buffers up to 4x larger still reuse the warm pooled block without cold reallocation.
+        let m3 = super::Memory::zeroed(40 << 10);
+        assert_eq!(m3.at, ptr1);
+        assert_eq!(unsafe { m3.bytes().len() }, 40 << 10);
+        drop(m3);
+
+        // Drain pool so test leaves no state behind for concurrent tests.
+        let mut pool = super::MEMORY_POOL.lock().unwrap();
+        pool.entries.clear();
+        pool.bytes = 0;
     }
 
     #[test]

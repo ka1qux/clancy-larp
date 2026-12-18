@@ -50,8 +50,153 @@ struct LiveRange {
     eager_commit_credit: u64,
 }
 
-/// Live allocations by address.
-static LIVE: Mutex<BTreeMap<usize, LiveRange>> = Mutex::new(BTreeMap::new());
+const DEFERRED_CAP: usize = 32 << 20;
+const DEFERRED_IDLE_MS: u64 = 45_000;
+
+struct Deferred {
+    /// Disjoint page-aligned ranges `[start, end)` kept committed while warm:
+    /// `start -> (end, freed_at_ms)`.
+    ranges: BTreeMap<usize, (usize, u64)>,
+    bytes: usize,
+}
+
+impl Deferred {
+    const fn new() -> Self {
+        Self { ranges: BTreeMap::new(), bytes: 0 }
+    }
+
+    fn insert(&mut self, mut from: usize, mut to: usize, now: u64) {
+        if from >= to {
+            return;
+        }
+        if let Some((&prev_start, &(prev_end, _))) = self.ranges.range(..=from).next_back()
+            && prev_end >= from
+        {
+            self.ranges.remove(&prev_start);
+            self.bytes = self.bytes.saturating_sub(prev_end - prev_start);
+            from = from.min(prev_start);
+            to = to.max(prev_end);
+        }
+        let merge: Vec<(usize, usize)> = self
+            .ranges
+            .range(from..=to)
+            .map(|(&s, &(e, _))| (s, e))
+            .collect();
+        for (s, e) in merge {
+            self.ranges.remove(&s);
+            self.bytes = self.bytes.saturating_sub(e - s);
+            from = from.min(s);
+            to = to.max(e);
+        }
+        self.ranges.insert(from, (to, now));
+        self.bytes += to - from;
+    }
+
+    /// Removes `[from, to)` from deferred committed ranges and returns the sorted
+    /// uncovered sub-ranges `[a, b)` that still need `VirtualAlloc(MEM_COMMIT)`.
+    fn claim(&mut self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if from >= to {
+            return Vec::new();
+        }
+        let mut overlapping = Vec::new();
+        if let Some((&s, &(e, ts))) = self.ranges.range(..=from).next_back()
+            && e > from
+        {
+            overlapping.push((s, e, ts));
+        }
+        for (&s, &(e, ts)) in self
+            .ranges
+            .range((std::ops::Bound::Excluded(from), std::ops::Bound::Excluded(to)))
+        {
+            overlapping.push((s, e, ts));
+        }
+        if overlapping.is_empty() {
+            return vec![(from, to)];
+        }
+        let mut missing = Vec::new();
+        let mut cursor = from;
+        for (s, e, ts) in overlapping {
+            self.ranges.remove(&s);
+            self.bytes = self.bytes.saturating_sub(e - s);
+            if s < from {
+                self.ranges.insert(s, (from, ts));
+                self.bytes += from - s;
+            }
+            if e > to {
+                self.ranges.insert(to, (e, ts));
+                self.bytes += e - to;
+            }
+            let cov_start = s.max(from);
+            let cov_end = e.min(to);
+            if cov_start > cursor {
+                missing.push((cursor, cov_start));
+            }
+            cursor = cursor.max(cov_end);
+        }
+        if cursor < to {
+            missing.push((cursor, to));
+        }
+        missing
+    }
+
+    /// Drop only the excess at the high end of the coldest interval.
+    /// A small overflow must not discard a whole contiguous warm heap.
+    fn evict_excess(&mut self, cap: usize) -> Option<(usize, usize)> {
+        let excess = self.bytes.saturating_sub(cap);
+        if excess == 0 {
+            return None;
+        }
+        let (&start, _) = self.ranges.iter().min_by_key(|(_, (_, ts))| *ts)?;
+        let (end, ts) = self.ranges.remove(&start)?;
+        let cut = end - excess.min(end - start);
+        if cut > start {
+            self.ranges.insert(start, (cut, ts));
+        }
+        self.bytes -= end - cut;
+        Some((cut, end))
+    }
+
+    fn evict_expired(&mut self, now: u64, idle_ms: u64, cap: usize) -> Vec<(usize, usize)> {
+        let mut evicted = Vec::new();
+        if cap == 0 {
+            for (s, (e, _)) in std::mem::take(&mut self.ranges) {
+                evicted.push((s, e));
+            }
+            self.bytes = 0;
+            return evicted;
+        }
+        let expired_keys: Vec<usize> = self
+            .ranges
+            .iter()
+            .filter_map(|(&s, &(_, ts))| (now.saturating_sub(ts) >= idle_ms).then_some(s))
+            .collect();
+        for k in expired_keys {
+            if let Some((e, _)) = self.ranges.remove(&k) {
+                self.bytes = self.bytes.saturating_sub(e - k);
+                evicted.push((k, e));
+            }
+        }
+        while self.bytes > cap {
+            let Some(range) = self.evict_excess(cap) else { break };
+            evicted.push(range);
+        }
+        evicted
+    }
+}
+
+struct WcState {
+    live: BTreeMap<usize, LiveRange>,
+    deferred: Deferred,
+}
+
+impl WcState {
+    const fn new() -> Self {
+        Self { live: BTreeMap::new(), deferred: Deferred::new() }
+    }
+}
+
+/// Live allocations and warm deferred-decommit ranges.
+static LIVE: Mutex<WcState> = Mutex::new(WcState::new());
 /// Eager-commit credits for live ranges now and at most (a shared page may
 /// count once per range), pages committed by the handler, and commits the
 /// host refused; then, since [`figures`] last took them, the commits of
@@ -92,7 +237,7 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, LiveRange>> {
+fn live() -> std::sync::MutexGuard<'static, WcState> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -170,27 +315,33 @@ fn untrack_and_decommit_range(
 }
 
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
-/// are committed before the caller has the address.
+/// are committed (reusing warm deferred-decommit ranges when present) before the
+/// caller has the address.
 pub fn allocated(allocator: usize, at: usize, len: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let mut live = live();
-    let ok = commit_and_track(&mut live, &COUNTS[0], &COUNTS[1], at, len, |from, bytes| {
-        let started = std::time::Instant::now();
-        // SAFETY: pages of the heap's reservation; committing a committed page
-        // leaves it as it is.
-        let done = unsafe {
-            VirtualAlloc(
-                from as *const _,
-                bytes,
-                MEM_COMMIT,
-                PROTECT.load(Relaxed) as u32,
-            )
-        };
-        COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        COUNTS[COMMITS].fetch_add(1, Relaxed);
-        !done.is_null()
+    let mut state = live();
+    let WcState { live, deferred } = &mut *state;
+    let ok = commit_and_track(live, &COUNTS[0], &COUNTS[1], at, len, |from, bytes| {
+        let missing = deferred.claim(from, from + bytes);
+        if missing.is_empty() {
+            return true;
+        }
+        let protect = PROTECT.load(Relaxed) as u32;
+        for (a, b) in missing {
+            let started = std::time::Instant::now();
+            // SAFETY: pages of the heap's reservation; committing a committed page
+            // leaves it as it is.
+            let done = unsafe { VirtualAlloc(a as *const _, b - a, MEM_COMMIT, protect) };
+            COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            COUNTS[COMMITS].fetch_add(1, Relaxed);
+            if done.is_null() {
+                return false;
+            }
+            crate::hitch::WC_COMMIT.fetch_add((b - a) as u64, Relaxed);
+        }
+        true
     });
     if !ok {
         let error = std::io::Error::last_os_error();
@@ -199,22 +350,68 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     }
 }
 
+fn deferred_cap() -> usize {
+    crate::lowram::ram_cache_cap(DEFERRED_CAP as u64) as usize
+}
+
 /// The allocator object `allocator` is about to free the allocation at
-/// `at`: the pages no live neighbour shares are given back.
+/// `at`: the pages no live neighbour shares go into `deferred` (if within cap
+/// and not `commit_tight`) or are immediately decommitted.
 pub fn freeing(allocator: usize, at: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let mut live = live();
-    let Some((from, to)) = untrack_and_decommit_range(&mut live, &COUNTS[0], at) else {
+    let mut state = live();
+    let Some((from, to)) = untrack_and_decommit_range(&mut state.live, &COUNTS[0], at) else {
         return;
     };
-    if from < to {
+    if from >= to {
+        return;
+    }
+    let len = to - from;
+    let cap = deferred_cap();
+    if cap == 0 || len > cap {
         let started = std::time::Instant::now();
         // SAFETY: whole pages of the heap's reservation that no live
-        // allocation reaches; the allocator has not freed the range yet,
-        // so none is handed it meanwhile.
-        unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
+        // allocation reaches; held under `LIVE` so no concurrent `allocated` races it.
+        unsafe { VirtualFree(from as *mut _, len, MEM_DECOMMIT) };
+        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+        return;
+    }
+    state.deferred.insert(from, to, crate::host::now_ms());
+    while state.deferred.bytes > cap {
+        let Some((a, b)) = state.deferred.evict_excess(cap) else { break };
+        let started = std::time::Instant::now();
+        // SAFETY: whole pages of the heap's reservation held under `LIVE`.
+        unsafe { VirtualFree(a as *mut _, b - a, MEM_DECOMMIT) };
+        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+    }
+}
+
+/// Decommits expired or over-budget deferred write-combined heap ranges.
+/// Called once a second from `host::sweep`.
+pub(crate) fn trim_deferred() {
+    if RANGE[0].load(Relaxed) == 0 {
+        return;
+    }
+    let cap = deferred_cap();
+    let mut state = match LIVE.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::WouldBlock) => return,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    if state.deferred.bytes == 0 {
+        return;
+    }
+    let expired = state
+        .deferred
+        .evict_expired(crate::host::now_ms(), DEFERRED_IDLE_MS, cap);
+    for (a, b) in expired {
+        let started = std::time::Instant::now();
+        // SAFETY: whole pages of the heap's reservation held under `LIVE`.
+        unsafe { VirtualFree(a as *mut _, b - a, MEM_DECOMMIT) };
         COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         COUNTS[DECOMMITS].fetch_add(1, Relaxed);
     }
@@ -462,5 +659,46 @@ mod tests {
         assert!(live.is_empty());
         assert_eq!(committed.load(Relaxed), 0);
         assert_eq!(peak.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn one_page_over_the_cap_keeps_the_rest_reusable() {
+        let mut d = Deferred::new();
+        let start = 0x10000;
+        let end = start + DEFERRED_CAP;
+        d.insert(start, end, 1);
+        d.insert(end, end + PAGE, 2);
+        assert_eq!(d.evict_excess(DEFERRED_CAP), Some((end, end + PAGE)));
+        assert_eq!(d.bytes, DEFERRED_CAP);
+        assert_eq!(d.evict_excess(DEFERRED_CAP), None);
+        assert_eq!(d.claim(start, end + PAGE), vec![(end, end + PAGE)]);
+        assert_eq!(d.bytes, 0);
+    }
+
+    #[test]
+    fn deferred_coalesces_splits_on_claim_and_evicts_by_age_or_cap() {
+        let mut d = Deferred::new();
+        d.insert(0x2000, 0x4000, 100);
+        d.insert(0x4000, 0x6000, 200);
+        assert_eq!(d.bytes, 0x4000);
+        assert_eq!(d.ranges.len(), 1);
+
+        // Middle claim splits into [0x2000, 0x3000) and [0x5000, 0x6000) with zero missing.
+        assert!(d.claim(0x3000, 0x5000).is_empty());
+        assert_eq!(d.bytes, 0x2000);
+
+        // Spanning claim covers both ends and reports the uncovered middle gap.
+        let missing = d.claim(0x2800, 0x5800);
+        assert_eq!(missing, vec![(0x3000, 0x5000)]);
+        assert_eq!(d.bytes, 0x1000);
+
+        d.insert(0x8000, 0xA000, 50);
+        assert_eq!(d.evict_excess(0x1000), Some((0x8000, 0xA000)));
+        assert_eq!(d.bytes, 0x1000);
+
+        let expired = d.evict_expired(50_000, 45_000, 0x1000);
+        assert_eq!(expired, vec![(0x2000, 0x2800), (0x5800, 0x6000)]);
+        assert_eq!(d.bytes, 0);
+        assert!(d.ranges.is_empty());
     }
 }

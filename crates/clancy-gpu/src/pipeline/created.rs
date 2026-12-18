@@ -920,14 +920,79 @@ fn card_memory() -> Option<u64> {
     (memory != 0).then_some(memory)
 }
 
+const ACTIVITY: &str = "clancy-r15-active.txt";
+
+/// This is only a ranking. Never append to or rewrite the catalog or driver cache.
+pub(super) fn write_activity<'a>(dir: &Path, keys: impl Iterator<Item = &'a str>) -> io::Result<()> {
+    let mut data = String::new();
+    for key in keys.filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit())).take(4096) {
+        data.push_str(key);
+        data.push('\n');
+    }
+    if data.is_empty() { return Ok(()); }
+    let temp = dir.join(format!("{ACTIVITY}.{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
+    let result = file.write_all(data.as_bytes());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&temp, dir.join(ACTIVITY)));
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result
+}
+
+/// Intersect a previous run's frequent pipelines with the actual catalog.
+/// Seed a new profile with the beginning of the history (world entry) and the
+/// most recently discovered keys. Partial rows never become pipeline keys.
+fn selected(bytes: &[u8], ranked: &str, cap: usize) -> HashSet<String> {
+    let (valid, whole) = drawn_index(bytes);
+    let mut result = HashSet::new();
+    if cap == 0 { return result; }
+    let limit = cap.min(valid.len());
+    let early = limit.div_ceil(2);
+    for k in ranked.lines().map(str::trim) {
+        if result.len() >= limit { break; }
+        if valid.contains(k) { result.insert(k.to_owned()); }
+    }
+    let lines = bytes[..whole].split(|&b| b == b'\n')
+        .filter_map(|s| std::str::from_utf8(s).ok()).map(str::trim).filter(|s| !s.is_empty());
+    for k in lines.clone() {
+        if result.len() >= early { break; }
+        result.insert(k.to_owned());
+    }
+    for k in lines.rev() {
+        if result.len() >= limit { break; }
+        result.insert(k.to_owned());
+    }
+    result
+}
+
+fn active_history(bytes: &[u8], cap: usize, kind: &str) -> HashSet<String> {
+    let ranked = super::blobs::dir().and_then(|d| std::fs::read_to_string(d.join(ACTIVITY)).ok()).unwrap_or_default();
+    let result = selected(bytes, &ranked, cap);
+    tracing::info!(kind, cap, selected = result.len(), learned = !ranked.is_empty(), "R15: pipeline history");
+    result
+}
+
+#[test]
+fn r15_uses_known_active_keys_and_keeps_both_ends_of_a_fresh_history() {
+    let bytes = b"alpha\nbeta\ngamma\ndelta\nepsilon\n123a";
+    assert_eq!(selected(bytes, "", 2), HashSet::from(["alpha".to_owned(), "epsilon".to_owned()]));
+    assert_eq!(selected(bytes, "unknown\ngamma\ngamma\nbeta\nalpha\n", 2),
+        HashSet::from(["gamma".to_owned(), "beta".to_owned()]));
+    assert_eq!(selected(bytes, "123a\n", usize::MAX).len(), 5);
+    assert!(selected(bytes, "alpha", 0).is_empty());
+}
+
 /// The keys of the graphics pipelines draws of earlier runs asked for: the
-/// last [`DRAWN_CAP`] of the list, the ones first drawn most recently (the
+/// preferred by activity with R15, otherwise the last entries (the
 /// file is appended to in the order pipelines were first drawn).
 pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
         .map_or_else(HashSet::new, |bytes| {
             let cap = drawn_cap(std::env::var("CLANCY_DRAWN_CAP").ok().as_deref(), super::total_ram_gib(), card_memory());
+            if crate::r15() {
+                return active_history(&bytes, cap.min(768), "graphics");
+            }
             let latest = latest_drawn(&bytes, cap);
             if latest.len() < drawn_index(&bytes).0.len() {
                 tracing::info!(
@@ -991,6 +1056,10 @@ fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
 /// The keys of the compute pipelines a dispatch of some run asked for
 /// ([`DISPATCHED_FILE`]).
 pub(crate) fn dispatched() -> HashSet<String> {
+    if crate::r15() {
+        return super::blobs::dir().and_then(|dir| std::fs::read(dir.join(DISPATCHED_FILE)).ok())
+            .map_or_else(HashSet::new, |bytes| active_history(&bytes, 384, "compute"));
+    }
     super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, DISPATCHED_FILE))
 }
 
@@ -1415,6 +1484,25 @@ mod tests {
         }
         let limit: usize = std::env::var("CLANCY_LIST_BENCH_MAX_FAILED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
         assert!(failed.len() <= limit, "{} programs do not translate for a 64-lane host", failed.len());
+    }
+
+    #[test]
+    fn r15_activity_is_replaceable_and_does_not_modify_the_catalog() {
+        let dir = std::env::temp_dir().join(format!("clancy-r15-activity-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let a = "11111111111111111111111111111111";
+        let b = "22222222222222222222222222222222";
+        let catalog = format!("{a}\n{b}\n");
+        std::fs::write(dir.join(DRAWN_FILE), &catalog).unwrap();
+        write_activity(&dir, [a, "invalid"].into_iter()).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(ACTIVITY)).unwrap(), format!("{a}\n"));
+        write_activity(&dir, [b, a].into_iter()).unwrap();
+        let ranking = std::fs::read_to_string(dir.join(ACTIVITY)).unwrap();
+        assert_eq!(selected(catalog.as_bytes(), &ranking, 1), HashSet::from([b.to_owned()]));
+        assert_eq!(std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap(), catalog);
+        for f in [ACTIVITY, DRAWN_FILE] { std::fs::remove_file(dir.join(f)).unwrap(); }
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

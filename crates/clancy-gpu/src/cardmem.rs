@@ -227,6 +227,7 @@ fn look() -> (Option<Figures>, u64) {
         system,
         used,
     });
+    TIGHT.store(l.figures.is_some_and(|f| f.budget > 0 && f.used >= f.target()), Relaxed);
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     PLACED_SINCE.store(0, Relaxed);
@@ -240,12 +241,16 @@ fn look() -> (Option<Figures>, u64) {
     }
     let looked = (l.figures, l.heaps);
     drop(l);
+    if vram_reserve_on() {
+        let _ = host.refresh_vram_reservation(true);
+    }
     // Heaps given back with the look let go of: the other callers of this frame need not wait.
     if crate::texheap::keep_empty_on() {
         let block = crate::texheap::block();
-        let most = spare_bytes(looked.0, crate::texheap::empty_bytes(), block);
+        let floor = effective_spare_floor(block, session_guard() && sustained_spill());
+        let most = spare_bytes_with_floor(looked.0, crate::texheap::empty_bytes(), floor);
         // Little Windows commit headroom left: the floor (`crate::lowram::Commit`).
-        crate::texheap::keep_empty(crate::lowram::empty_heaps_under(most, spare_floor(block), crate::lowram::commit()));
+        crate::texheap::keep_empty(crate::lowram::empty_heaps_under(most, floor, crate::lowram::commit()));
     }
     looked
 }
@@ -262,6 +267,15 @@ fn spare_floor(block: u64) -> u64 {
     2 * block
 }
 
+fn effective_spare_floor(block: u64, sustained: bool) -> u64 {
+    if sustained { block } else { spare_floor(block) }
+}
+
+fn spare_bytes_with_floor(figures: Option<Figures>, kept: u64, least: u64) -> u64 {
+    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(kept)));
+    (room / 2).clamp(least, SPARE_MOST.max(least))
+}
+
 /// How many bytes of empty heaps the placed textures' pools keep together
 /// (`crate::texheap::keep_empty`), by the card's room: half of what the use
 /// other than the `kept` empty heaps leaves under the target, between two
@@ -269,10 +283,33 @@ fn spare_floor(block: u64) -> u64 {
 /// The kept heaps are left out of the use so that keeping them does not
 /// shrink their own allowance; held to half the room, they leave the other
 /// half to the textures to come.
+#[cfg(test)]
 fn spare_bytes(figures: Option<Figures>, kept: u64, block: u64) -> u64 {
-    let least = spare_floor(block);
-    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(kept)));
-    (room / 2).clamp(least, SPARE_MOST.max(least))
+    spare_bytes_with_floor(figures, kept, spare_floor(block))
+}
+
+pub(crate) fn vram_reserve_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&v) = ON.get() { return v; }
+    if crate::host::host_if_initialized().is_none() { return false; }
+    *ON.get_or_init(|| guard_switch("CLANCY_VRAM_RESERVE"))
+}
+
+/// Wait for the adapter. A configured budget cannot tell us its size.
+pub(crate) fn session_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&v) = ON.get() { return v; }
+    let Some(h) = crate::host::host_if_initialized() else { return false };
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_SESSION_GUARD")
+            && h.uma() == Some(false) && ((7_u64 << 30)..(9_u64 << 30)).contains(&h.adapter_memory());
+        tracing::info!(on, "session guard for discrete 8 GiB adapters");
+        on
+    })
+}
+
+pub(crate) fn guard_switch(key: &str) -> bool {
+    if std::env::var_os(key).is_some() { clancy_core::switch::on(key) } else { session_guard() }
 }
 
 /// `CLANCY_SPILL_GUARD` (off; `1` turns it on): on a card of 7 to 17 GiB, a
@@ -284,7 +321,7 @@ fn spare_bytes(figures: Option<Figures>, kept: u64, block: u64) -> u64 {
 /// PC's, a slow frame each time. Read once.
 fn spill_guard_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| clancy_core::switch::on("CLANCY_SPILL_GUARD"))
+    *ON.get_or_init(|| guard_switch("CLANCY_SPILL_GUARD"))
 }
 
 /// The cards the spill guard watches, by dedicated memory.
@@ -339,13 +376,24 @@ impl SpillGuard {
 }
 
 static SPILL_GUARD: Mutex<SpillGuard> = Mutex::new(SpillGuard::new());
+// Already sampled under LOOK. Queue submission must never call DXGI or
+// take the budget lock while holding the sparse registry lock.
+static SUSTAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn sustained_spill() -> bool { SUSTAINED.load(Relaxed) }
+pub(crate) fn card_tight() -> bool { TIGHT.load(Relaxed) }
 /// A trim the guard asked for, done at the host's next sweep ([`trim_spill`]).
 static SPILL_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The spill guard's look ([`spill_guard_on`]), under the look's lock: it
 /// only notes a trim, done outside every lock of the heaps ([`trim_spill`]).
 fn spill_look(dedicated: u64, figures: Option<Figures>) {
-    let action = SPILL_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(dedicated, figures);
+    let action = {
+        let mut guard = SPILL_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let action = guard.observe(dedicated, figures);
+        SUSTAINED.store(guard.over >= SPILL_LOOKS, Relaxed);
+        action
+    };
     if action.warn
         && let Some(f) = figures
     {
@@ -365,8 +413,14 @@ fn spill_look(dedicated: u64, figures: Option<Figures>) {
 /// From the host's sweep: the trim the spill guard asked for, if any.
 pub(crate) fn trim_spill() {
     if SPILL_TRIM.load(Relaxed) && SPILL_TRIM.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        if session_guard() && crate::texheap::keep_empty_on() {
+            crate::texheap::keep_empty(crate::texheap::block());
+        }
+        let idle = if session_guard() { crate::host::trim_idle_scratch() } else { 0 };
         let gone = crate::heaps::let_go_empty_card_spares();
-        tracing::info!(gone, "card memory: past the budget, empty spare card heaps let go (CLANCY_SPILL_GUARD)");
+        if gone != 0 || idle != 0 {
+            tracing::info!(gone, idle_card_kib = idle >> 10, "card memory: past the budget, empty spare card heaps let go (CLANCY_SPILL_GUARD)");
+        }
     }
 }
 
@@ -759,8 +813,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     // alone the pool reads as full for good and the level never comes back
     // down; and a refusal the budget rises for is no shortage, as long as the
     // budget does rise.
+    let guard = session_guard();
     let (grows, roof) = f
-        .and_then(|f| crate::pager::elastic_room(used, budget, f.used, texture_heap_room(), f.target()))
+        .and_then(|f| crate::pager::elastic_room(used, budget, f.used, texture_heap_room(), elastic_target(f, guard)))
         .unwrap_or((false, budget));
     let short = shortage(refused, for_budget, grows, rise.step(budget));
     let pool_milli = if roof == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(roof)) as u64 };
@@ -783,8 +838,29 @@ pub(crate) fn pressure_tick(frame: u64) {
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = pressure_figures(figures(), clancy_shader::emit::host_is_amd_now()) {
-        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        crate::pager::elastic_tick(f.used, texture_heap_room(), elastic_target(f, guard));
     }
+}
+
+/// Extra VRAM cushion reserved below `Figures::target()` before raising the elastic
+/// streaming budget on 8 GiB cards (`session_guard`), preventing dense city/Vice Beach
+/// RT + Geometry bursts from slamming into the DXGI budget ceiling without starving
+/// streamed textures (`Figures::target()` already keeps >= 215 MiB headroom).
+const GUARD_ELASTIC_MARGIN: u64 = 48 << 20;
+
+fn elastic_target(f: Figures, guard: bool) -> u64 {
+    let target = f.target();
+    if guard { target.saturating_sub(GUARD_ELASTIC_MARGIN) } else { target }
+}
+
+/// Whether the adapter is at or above the elastic streaming ceiling (or already
+/// experiencing streaming pressure), used to trigger proactive cold pipeline eviction.
+pub(crate) fn under_elastic_pressure() -> bool {
+    if pressure_level() >= 1 {
+        return true;
+    }
+    let guard = session_guard();
+    figures().is_some_and(|f| f.budget > 0 && f.used >= elastic_target(f, guard))
 }
 
 /// Free space in the texture heaps the pool's next textures are placed in,
@@ -806,9 +882,8 @@ const SUMMARY_FRAMES: u64 = 900;
 fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     let mb = |b: u64| b >> 20;
     let Some(f) = figures() else { return };
-    let (heaps, taken) = crate::texheap::blocks()
-        .zip(crate::texheap::bytes())
-        .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
+    let (heaps, taken) = crate::texheap::block_usage()
+        .map_or((0, 0), |[_, pooled, all, taken]| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
     let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
     let a = crate::hostmem::now();
     let pools = a
@@ -1803,4 +1878,58 @@ mod spare_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a discrete 8 GiB D3D12 device, CLANCY_SESSION_GUARD=1, CLANCY_METRICS path"]
+fn session_guard_on_real_adapter() {
+    let host = crate::host::host().expect("D3D12");
+    assert!(session_guard());
+    assert!(spill_guard_on());
+    assert!(small_card().unwrap());
+    assert!(crate::heaps::small_heaps());
+    assert!(crate::metrics::enabled());
+    eprintln!("adapter_mib={} budget_and_usage={:?}",host.adapter_memory()>>20, host.video_memory());
+    let _ = crate::overlay::sensors::latest();
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let _ = crate::overlay::sensors::latest();
+    assert!(!crate::mips::compacted().is_empty());
+    let mut path = std::env::temp_dir();
+    path.push(format!("clancy-r1-guard-{}.csv", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(test)]
+#[test]
+fn r5_sustained_spill_lowers_empty_heap_floor_to_one_block() {
+    let block = 32 << 20;
+    assert_eq!(effective_spare_floor(block, false), 64 << 20);
+    assert_eq!(effective_spare_floor(block, true), 32 << 20);
+    let over = Some(Figures { budget: 6 << 30, system: 6 << 30, used: 7 << 30 });
+    assert_eq!(spare_bytes_with_floor(over, 0, effective_spare_floor(block, true)), block);
+}
+
+#[cfg(test)]
+#[test]
+fn r12_elastic_target_reserves_guard_cushion() {
+    assert_eq!(GUARD_ELASTIC_MARGIN, 48 << 20);
+    let f = Figures { budget: 6900 << 20, system: 6900 << 20, used: 6000 << 20 };
+    assert_eq!(elastic_target(f, false), f.target());
+    assert_eq!(elastic_target(f, true), f.target() - GUARD_ELASTIC_MARGIN);
+    assert!(f.budget - elastic_target(f, true) >= (250 << 20));
+    let tiny = Figures { budget: 100 << 20, system: 100 << 20, used: 0 };
+    assert_eq!(elastic_target(tiny, true), 0);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a discrete 8 GiB D3D12 device and CLANCY_SESSION_GUARD=1"]
+fn r5_vram_reservation_on_real_adapter() {
+    let host = crate::host::host().expect("D3D12");
+    assert!(vram_reserve_on());
+    let [reserved, avail, budget] = host.refresh_vram_reservation(true).expect("SetVideoMemoryReservation");
+    eprintln!("R5 vram_reserve reserved_mb={} available_mb={} budget_mb={}", reserved >> 20, avail >> 20, budget >> 20);
+    assert!(reserved > 0 && reserved <= avail);
+    assert!(host.refresh_vram_reservation(false).is_some());
 }

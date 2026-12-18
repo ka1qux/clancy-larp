@@ -409,12 +409,15 @@ struct Order {
     serial: u64,
     /// The serials of the live lists.
     live: BTreeSet<u64>,
+    /// The serials of live lists not yet submitted to the card.
+    unsubmitted: BTreeSet<u64>,
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
     ended: VecDeque<(u64, Ended)>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> =
+    Mutex::new(Order { serial: 0, live: BTreeSet::new(), unsubmitted: BTreeSet::new(), ended: VecDeque::new() });
 
 impl Order {
     /// What may be given back now: what ended with a stamp below every
@@ -432,11 +435,19 @@ impl Order {
 }
 
 /// The last serial given and the oldest live list's serial (`u64::MAX`:
-/// none), read under one lock: for `crate::host::retire`, whose objects a
-/// list recorded but not run yet may name as a staged view's may be.
+/// none), read under one lock.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn list_watermark() -> (u64, u64) {
     let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
     (order.serial, order.live.first().copied().unwrap_or(u64::MAX))
+}
+
+/// The last serial given and the oldest unsubmitted live list's serial
+/// (`u64::MAX`: none), read under one lock: for `crate::host::retire_as`,
+/// whose retired GPU heaps/textures only unsubmitted lists can still reference.
+pub(crate) fn unsubmitted_watermark() -> (u64, u64) {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    (order.serial, order.unsubmitted.first().copied().unwrap_or(u64::MAX))
 }
 
 /// What ended and waits ([`retire`]): a kept view (its staged slot and host
@@ -555,8 +566,19 @@ impl Live {
             self.0 = order.serial;
             let serial = self.0;
             order.live.insert(serial);
+            order.unsubmitted.insert(serial);
         }
         self.0
+    }
+
+    /// Marks this live list as submitted to the card so [`unsubmitted_watermark`]
+    /// no longer waits for it while its staged views stay protected in `live`.
+    pub(crate) fn submitted(&mut self) {
+        if self.0 == 0 {
+            return;
+        }
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        order.unsubmitted.remove(&self.0);
     }
 
     /// Its serial, 0 if it is not live.
@@ -572,6 +594,7 @@ impl Live {
         let ready = {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.live.remove(&self.0);
+            order.unsubmitted.remove(&self.0);
             order.ready()
         };
         self.0 = 0;
@@ -2786,5 +2809,31 @@ mod tests {
         }
         // An unknown word is warned of and leaves it on.
         assert!(exit_return_for(Some(OsStr::new("later"))));
+    }
+
+    #[test]
+    fn unsubmitted_watermark_advances_on_submit_while_live_stays_pinned() {
+        let mut first = Live::default();
+        let mut second = Live::default();
+        let s1 = first.begin();
+        let s2 = second.begin();
+        assert!(s2 > s1);
+
+        let (stamp, live_oldest) = list_watermark();
+        let (u_stamp, u_oldest) = unsubmitted_watermark();
+        assert!(stamp >= s2 && u_stamp >= s2);
+        assert!(live_oldest <= s1 && u_oldest <= s1);
+
+        first.submitted();
+        assert!(list_watermark().1 <= s1, "staged view protection must keep live serial until end");
+        let (_, after_submit) = unsubmitted_watermark();
+        assert!(after_submit > s1, "submitted list must not pin unsubmitted_watermark");
+
+        second.submitted();
+        let (_, after_both) = unsubmitted_watermark();
+        assert!(after_both > s2);
+
+        drop(first);
+        drop(second);
     }
 }

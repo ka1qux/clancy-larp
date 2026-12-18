@@ -51,7 +51,16 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 155] = [
+const RUNTIME_ONLY: [&str; 169] = [
+    "CLANCY_R15",
+    "CLANCY_VRAM_RESERVE",
+    "CLANCY_TEXHEAP_MB",
+    "CLANCY_DEFER_CACHED_COMPUTE",
+    "CLANCY_PIPELINE_EVICT",
+    "CLANCY_SHADER_DXIL_TRIM",
+    "CLANCY_COMPUTE_EVICT",
+    "CLANCY_PIPELINE_WORKERS",
+    "CLANCY_SESSION_GUARD",
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_OPTION_SCRIPT",
@@ -399,8 +408,17 @@ const RUNTIME_ONLY: [&str; 155] = [
     // Whether a thread that ends gives back its unused staging slots
     // (`crate::descriptor::stage`): descriptor slots, not pipelines.
     "CLANCY_STAGED_EXIT_RETURN",
-    // The DirectStorage workers' thread priority: scheduling, not pipelines.
+    // The DirectStorage workers' count and thread priority: scheduling, not pipelines.
     "CLANCY_DSTORAGE_PRIORITY",
+    "CLANCY_DSTORAGE_WORKERS",
+    // Streamed pager committed-block cache ceiling and adaptive DiscardVirtualMemory switch:
+    // memory reuse only, never changes how a pipeline is made.
+    "CLANCY_PAGER_CACHE_MB",
+    "CLANCY_STREAMED_DISCARD",
+    // Residency cap on drawn pipelines and DirectStorage unbuffered large reads:
+    // startup residency / OS file-cache bypass only, never changes a pipeline blob.
+    "CLANCY_DRAWN_CAP",
+    "CLANCY_DSTORAGE_UNBUFFERED",
     // Whether the phone photo readers read an item's block at its row pitch
     // (`apps/clancy` `copyback`): CPU reads, not pipelines.
     "CLANCY_PHOTO_LAYOUT",
@@ -416,7 +434,9 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
 /// with its own rules). Not
 /// `CLANCY_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `CLANCY_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 13] = [
+    "CLANCY_METRICS",
+    "CLANCY_CARD_TIMES_CSV",
     "CLANCY_DATA_DIR",
     "CLANCY_CACHE_DIR",
     "CLANCY_CAPTURE",
@@ -1032,9 +1052,33 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for (key, value) in [
+            ("CLANCY_VRAM_RESERVE", "1"),
+            ("CLANCY_TEXHEAP_MB", "16"),
+            ("CLANCY_DEFER_CACHED_COMPUTE", "1"),
+            ("CLANCY_PIPELINE_EVICT", "1"),
+            ("CLANCY_SHADER_DXIL_TRIM", "1"),
+            ("CLANCY_COMPUTE_EVICT", "1"),
+            ("CLANCY_METRICS", "logs/metrics-20261217-153111.csv"),
+            ("CLANCY_METRICS", "logs/metrics-20261217-153222.csv"),
+            ("CLANCY_CARD_TIMES_CSV", "new-name.csv"),
+            ("CLANCY_SESSION_GUARD", "1"),
+            ("CLANCY_PIPELINE_WORKERS", "3"),
             ("CLANCY_TRACY_FINE", "1"),
             ("CLANCY_TRACY_WAIT", "10"),
             ("CLANCY_SUBRENDER_WORKERS", "6"),
+            ("CLANCY_DSTORAGE_WORKERS", "6"),
+            ("CLANCY_DSTORAGE_PRIORITY", "normal"),
+            ("CLANCY_FAST_BCPACK", "1"),
+            ("CLANCY_DESCRIPTOR_STRIPES", "1"),
+            ("CLANCY_BARRIER_BATCH", "1"),
+            ("CLANCY_SUBRENDER_BOOST", "highest"),
+            ("CLANCY_DS_HAPTICS", "0"),
+            ("CLANCY_PAGER_CACHE_MB", "128"),
+            ("CLANCY_STREAMED_DISCARD", "auto"),
+            ("CLANCY_DRAWN_CAP", "1800"),
+            ("CLANCY_R15", "1"),
+            ("CLANCY_DSTORAGE_UNBUFFERED", "auto"),
+            ("CLANCY_PIPELINE_WAIT_MS", "4"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

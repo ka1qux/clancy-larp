@@ -274,7 +274,7 @@ pub fn fullscreen_with_hdr(s: &Settings, ini: &str) -> bool {
 /// (false where the title's id is not known or the file is not there).
 pub fn fullscreen_with_hdr_in(s: &Settings, layer: &Layer) -> bool {
     let Some(id) = crate::paths::title_id(s.get("game_dir")) else { return false };
-    std::fs::read_to_string(layer.data.join(id).join("settings.ini")).is_ok_and(|t| fullscreen_with_hdr(s, &t))
+    fullscreen_with_hdr(s, &crate::options::read_text(&layer.data.join(id).join("settings.ini")))
 }
 
 /// The title's quality options that have an `ultra` level (settings.ini's [untested] page), as
@@ -436,7 +436,7 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
 pub fn f10_changes_of(layer: &Layer, game_dir: &str, dlss: bool) -> Vec<(&'static str, String)> {
     let Some(id) = crate::paths::title_id(game_dir) else { return Vec::new() };
     let data = layer.data.join(id);
-    let read = |name: &str| std::fs::read_to_string(data.join(name)).unwrap_or_default();
+    let read = |name: &str| crate::options::read_text(&data.join(name));
     let controls = crate::options::read_text(&crate::options::controls_path(layer));
     f10_changes(&read(WRITTEN), &read("settings.ini"), &read("menu_style.ini"), &controls, dlss)
 }
@@ -446,8 +446,8 @@ pub fn f10_changes_of(layer: &Layer, game_dir: &str, dlss: bool) -> Vec<(&'stati
 pub fn ultra_off(layer: &Layer, game_dir: &str) -> std::io::Result<()> {
     let Some(id) = crate::paths::title_id(game_dir) else { return Ok(()) };
     let ini = layer.data.join(id).join("settings.ini");
-    let now = match std::fs::read_to_string(&ini) {
-        Ok(t) => t,
+    let now = match std::fs::read(&ini) {
+        Ok(t) => crate::options::decode_strict(&t)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
@@ -537,15 +537,29 @@ pub fn backup_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result
 /// The title's saves (`saves` and `storage` of `data`) copied into `backups\saves-<stamp>`;
 /// nothing when there are none.
 fn copy_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
-    let parts: Vec<&str> = SAVE_PARTS.into_iter().filter(|p| data.join(p).is_dir()).collect();
-    if parts.is_empty() {
-        return Ok(None);
+    use std::fs;
+    if !SAVE_PARTS.iter().any(|p| data.join(p).is_dir()) { return Ok(None); }
+    if stamp.is_empty() || !stamp.bytes().all(|x| x == b'-' || x.is_ascii_digit()) {
+        return Err(std::io::Error::other("invalid backup name"));
     }
-    let to = backups.join(format!("saves-{stamp}"));
-    for p in &parts {
-        copy_tree(&data.join(p), &to.join(p))?;
+    fs::create_dir_all(backups)?;
+    let mut to = backups.join(format!("saves-{stamp}"));
+    for n in 1..=10000 {
+        if !to.try_exists()? { break; }
+        to = backups.join(format!("saves-{stamp}-{n:05}"));
     }
-    Ok(Some(to))
+    let temp = backups.join(format!(".saving-{}-{stamp}", std::process::id()));
+    fs::create_dir(&temp)?;
+    let result = (|| {
+        for p in SAVE_PARTS {
+            let part = data.join(p);
+            if part.try_exists()? { copy_tree(&part, &temp.join(p))?; }
+        }
+        fs::rename(&temp, &to)?;
+        Ok(Some(to))
+    })();
+    if result.is_err() { let _ = fs::remove_dir_all(&temp); }
+    result
 }
 
 /// The backups of the saves beyond [`SAVE_BACKUPS`], the oldest, removed.
@@ -553,7 +567,7 @@ fn prune_backups(backups: &Path) -> std::io::Result<()> {
     let mut kept: Vec<PathBuf> = std::fs::read_dir(backups)?
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("saves-")))
+        .filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().strip_prefix("saves-").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'-'))))
         .collect();
     kept.sort();
     while kept.len() > SAVE_BACKUPS {
@@ -584,39 +598,96 @@ pub fn saves_source(picked: &Path, title: &str) -> Option<PathBuf> {
 /// [`SAVE_BACKUPS`] are pruned after the import, since `from` may be one of them. The backup
 /// made, if there were saves to keep.
 pub fn replace_saves(from: &Path, data: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    use std::fs;
+    fs::create_dir_all(data)?;
+    recover_import(data)?;
+    if crate::paths::nested(&fs::canonicalize(from)?, &fs::canonicalize(data)?) || !from.join("saves").is_dir() {
+        return Err(std::io::Error::other("select a separate saves folder"));
+    }
     let kept = copy_saves(data, backups, stamp)?;
-    for p in SAVE_PARTS {
-        let source = from.join(p);
-        if !source.is_dir() {
-            continue;
+    let tx = data.join(IMPORT);
+    fs::create_dir(&tx)?;
+    let new = tx.join("new");
+    let old = tx.join("old");
+    let result = (|| -> std::io::Result<()> {
+        fs::create_dir(&new)?;
+        fs::create_dir(&old)?;
+        for p in SAVE_PARTS {
+            if !from.join(p).try_exists()? { continue; }
+            copy_tree(&from.join(p), &new.join(p))?;
+            if !data.join(p).try_exists()? { fs::File::create_new(tx.join(format!("absent-{p}")))?.sync_all()?; }
         }
-        let new = data.join(format!("{p}.import"));
-        if new.exists() {
-            std::fs::remove_dir_all(&new)?;
+        crate::options::atomic_write(&tx.join("ready"), b"v1")?;
+        for p in SAVE_PARTS {
+            if !new.join(p).try_exists()? { continue; }
+            if data.join(p).try_exists()? { fs::rename(data.join(p), old.join(p))?; }
+            fs::rename(new.join(p), data.join(p))?;
         }
-        copy_tree(&source, &new)?;
-        let to = data.join(p);
-        if to.exists() {
-            std::fs::remove_dir_all(&to)?;
-        }
-        std::fs::rename(&new, &to)?;
-    }
-    if kept.is_some() {
-        prune_backups(backups)?;
-    }
+        fs::rename(tx.join("ready"), tx.join("committed"))
+    })();
+    recover_import(data)?;
+    result?;
+    if kept.is_some() { prune_backups(backups)?; }
     Ok(kept)
 }
 
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let path = e.path();
-        if path.is_dir() {
-            copy_tree(&path, &to.join(e.file_name()))?;
-        } else {
-            std::fs::copy(&path, to.join(e.file_name()))?;
+const IMPORT: &str = ".clancy-save-import-v1";
+
+// Renames on the same volume. Re-entering after an interrupted rollback
+// must never put a partly imported pair into service.
+fn recover_import(data: &Path) -> std::io::Result<()> {
+    use std::fs;
+    let tx = data.join(IMPORT);
+    if !tx.try_exists()? { return Ok(()); }
+    check_plain(&tx)?;
+    let new = tx.join("new");
+    let old = tx.join("old");
+    if tx.join("ready").try_exists()? {
+        check_plain(&new)?;
+        check_plain(&old)?;
+        for p in SAVE_PARTS.into_iter().rev() {
+            let live = data.join(p);
+            let saved = old.join(p);
+            if saved.try_exists()? || tx.join(format!("absent-{p}")).try_exists()? {
+                if live.try_exists()? && !new.join(p).try_exists()? { fs::rename(&live, new.join(p))?; }
+                if saved.try_exists()? { fs::rename(saved, live)?; }
+            }
         }
+        fs::rename(tx.join("ready"), tx.join("rolled-back"))?;
+    }
+    // Before 'ready' the original is intact. Leave unknown contents alone.
+    if !tx.join("committed").try_exists()? && !tx.join("rolled-back").try_exists()? &&
+        old.try_exists()? && fs::read_dir(&old)?.next().is_some() {
+        return Err(std::io::Error::other("ambiguous import journal - old saves preserved"));
+    }
+    if fs::read_dir(&tx)?.filter_map(Result::ok).any(|e| !matches!(e.file_name().to_str(),
+        Some("new"|"old"|"committed"|"rolled-back"|"absent-saves"|"absent-storage"))) {
+        return Err(std::io::Error::other("unexpected import contents - preserved"));
+    }
+    fs::remove_dir_all(tx)
+}
+
+fn check_plain(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    if std::fs::symlink_metadata(path)?.file_attributes() & 0x400 != 0 {
+        return Err(std::io::Error::other("unexpected link in data"));
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    check_plain(from)?;
+    std::fs::create_dir_all(to)?;
+    if crate::paths::nested(&std::fs::canonicalize(from)?, &std::fs::canonicalize(to)?) {
+        return Err(std::io::Error::other("nested data folders"));
+    }
+    for entry in std::fs::read_dir(from)? {
+        let e = entry?;
+        let path = e.path();
+        check_plain(&path)?;
+        let dest = to.join(e.file_name());
+        if e.file_type()?.is_dir() { copy_tree(&path, &dest)?; }
+        else { std::fs::copy(&path, dest)?; }
     }
     Ok(())
 }
@@ -635,31 +706,7 @@ pub fn frame_rate(value: &str) -> u32 {
 /// replaced (case ignored), a key with none appended. UTF-8 with no byte-order mark. A file
 /// that would not change is not written (one made read-only by hand stays as it is).
 pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
-    if values.is_empty() {
-        return Ok(());
-    }
-    let old = std::fs::read_to_string(path).ok();
-    let mut lines: Vec<String> = old.as_deref().map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default();
-    for (k, v) in values {
-        let line = format!("{k} = {v}");
-        let at = lines.iter().rposition(|l| {
-            let t = l.trim_start();
-            t.len() >= k.len() && t[..k.len()].eq_ignore_ascii_case(k) && t[k.len()..].trim_start().starts_with('=')
-        });
-        match at {
-            Some(i) => lines[i] = line,
-            None => lines.push(line),
-        }
-    }
-    let mut text = lines.join("\r\n");
-    text.push_str("\r\n");
-    if old.as_deref() == Some(text.as_str()) {
-        return Ok(());
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, text)
+    crate::options::set_values(path, values)
 }
 
 /// The environment `clancy.exe` starts with, in order (a later name replaces an earlier one, the
@@ -851,7 +898,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     for piece in s.get("extra").split(';') {
         let Some((name, value)) = piece.split_once('=') else { continue };
         let name = name.trim();
-        let ok = name.len() > 7
+        let ok = name.is_ascii() && name.len() > 7
             && name[..7].eq_ignore_ascii_case("CLANCY_")
             && name[7..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
         if ok {
@@ -914,7 +961,7 @@ pub fn native_keys_active(s: &Settings) -> bool {
     s.on("native_keys") && !game.is_empty() && crate::nativekeys::installed(Path::new(game))
 }
 
-fn launch(s: &Settings, layer: &Layer, preload: bool) -> anyhow::Result<(Vec<String>, std::process::Child)> {
+pub(crate) fn launch(s: &Settings, layer: &Layer, preload: bool) -> anyhow::Result<(Vec<String>, std::process::Child)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut unwritten = Vec::new();
@@ -926,6 +973,7 @@ fn launch(s: &Settings, layer: &Layer, preload: bool) -> anyhow::Result<(Vec<Str
     if let Some(id) = &id {
         let (file, menu) = menu_choices(s, Some(layer));
         let data = layer.data.join(id);
+        recover_import(&data)?;
         // The saves as they are before this start (a save cut short, a script gone wrong).
         if s.on("save_backup")
             && let Err(e) = backup_saves(&data, &layer.home.join("backups"), &crate::paths::stamp_now())
@@ -944,7 +992,7 @@ fn launch(s: &Settings, layer: &Layer, preload: bool) -> anyhow::Result<(Vec<Str
         let menu_ini = data.join("menu_style.ini");
         let kept = data.join(WRITTEN);
         let before = std::fs::read_to_string(&kept).unwrap_or_default();
-        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        let read = crate::options::read_text;
         // The mouse as F10 keeps it, in controls.ini (a variable would fix F10's rows).
         let controls_ini = crate::options::controls_path(layer);
         let controls = controls_choices(s);
@@ -965,7 +1013,7 @@ fn launch(s: &Settings, layer: &Layer, preload: bool) -> anyhow::Result<(Vec<Str
             }
         }
         if unwritten.is_empty() {
-            std::fs::write(&kept, written_text(&file, &menu, &controls))?;
+            crate::options::atomic_write(&kept, written_text(&file, &menu, &controls))?;
         }
     }
     let mut env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
@@ -1231,6 +1279,38 @@ mod tests {
     }
 
     #[test]
+    fn import_failure_and_interruption_keep_both_parts() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        let d = scratch("recovery");
+        let data = d.join("live");
+        let from = d.join("from");
+        let backups = d.join("backups");
+        for p in SAVE_PARTS {
+            for (root, value) in [(&data,"ours"), (&from,"theirs")] {
+                fs::create_dir_all(root.join(p)).unwrap();
+                fs::write(root.join(p).join("value"), value).unwrap();
+            }
+        }
+        let blocked = fs::OpenOptions::new().read(true).share_mode(0).open(from.join("storage/value")).unwrap();
+        assert!(replace_saves(&from, &data, &backups, "111").is_err());
+        drop(blocked);
+        for p in SAVE_PARTS { assert_eq!(fs::read(data.join(p).join("value")).unwrap(), b"ours"); }
+        let tx = data.join(IMPORT);
+        fs::create_dir_all(tx.join("new")).unwrap();
+        fs::create_dir(tx.join("old")).unwrap();
+        fs::write(tx.join("ready"), "v1").unwrap();
+        fs::rename(data.join("saves"), tx.join("old/saves")).unwrap();
+        fs::rename(from.join("saves"), data.join("saves")).unwrap();
+        fs::rename(data.join("storage"), tx.join("old/storage")).unwrap();
+        recover_import(&data).unwrap();
+        recover_import(&data).unwrap();
+        for p in SAVE_PARTS { assert_eq!(fs::read(data.join(p).join("value")).unwrap(), b"ours"); }
+        let name = backup_saves(&data, &backups, "111").unwrap().unwrap();
+        assert!(name.ends_with("saves-111-00001"));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn saves_are_backed_up_and_only_the_newest_five_kept() {
         let d = scratch("backup");
         let data = d.join("data");
@@ -1476,12 +1556,32 @@ mod tests {
     }
 
     #[test]
+    fn ini_keeps_unicode_and_refuses_truncated_data() {
+        let d = scratch("unicode");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("settings.ini");
+        let ini = "áç漢字 = on\r\nhdr = off\r\n";
+        let change = vec![("hdr", "on".to_string())];
+        for text in [ini.as_bytes().to_vec(), format!("\u{feff}{ini}").encode_utf16().flat_map(u16::to_le_bytes).collect(), format!("\u{feff}{ini}").encode_utf16().flat_map(u16::to_be_bytes).collect()] {
+            std::fs::write(&p, &text).unwrap();
+            set_ini_values(&p, &change).unwrap();
+            assert_eq!(crate::options::read_text(&p), ini.replace("off", "on"));
+            assert!(std::fs::read(&p).unwrap().starts_with(&text[..2]));
+        }
+        let bad = [255,254,1];
+        std::fs::write(&p, bad).unwrap();
+        assert!(set_ini_values(&p,&change).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), bad);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn extra_variables_come_last_and_replace_earlier_ones() {
         let d = scratch("env");
         let mut s = Settings::default();
         s.set("game_dir", "D:\\G");
         s.set("audio_lock", "off");
-        s.set("extra", "clancy_audio_lock=1; CLANCY_X = y ;bad=1; CLANCY_=z");
+        s.set("extra", "clancy_audio_lock=1; CLANCY_X = y ;bad=1; CLANCY_=z; CLANCYÁ=1");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("CLANCY_GAME_DIR"), Some("D:\\G"));

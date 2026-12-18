@@ -207,6 +207,8 @@ uint candidate_decision(uint _6495, uint _6598, uint _6677, float _6434, float _
     return _6911;
 }
 
+static RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq_shared_0;
+static RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq_shared_1;
 void comp_main()
 {
     uint4 _73 = asuint(_52_m0[1u]);
@@ -626,16 +628,15 @@ void comp_main()
                     float rq1_t = 20.0f;
                     if (!any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                     {
-                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq1;
                         RayDesc rq1_ray = { rq1_origin, 0.0f, rq1_direction, 20.0f };
-                        rq1.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE, 0x10u, ray_safe(rq1_ray));
-                        while (rq1.Proceed())
+                        rq_shared_0.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE, 0x10u, ray_safe(rq1_ray));
+                        while (rq_shared_0.Proceed())
                         {
                         }
-                        if (rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                        if (rq_shared_0.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                         {
                             rq1_hit = true;
-                            rq1_t = rq1.CommittedRayT();
+                            rq1_t = rq_shared_0.CommittedRayT();
                         }
                     }
                     _3822 = rq1_hit ? 1u : 0u;
@@ -792,35 +793,34 @@ void comp_main()
                         if ((rq2_tmin < rq2_tmax) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                         {
                             uint rq2_count = 0u;
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
                             RayDesc rq2_ray = { rq2_origin, rq2_tmin, rq2_direction, rq2_tmax };
-                            rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, ray_safe(rq2_ray));
-                            while (rq2.Proceed())
+                            rq_shared_1.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, ray_safe(rq2_ray));
+                            while (rq_shared_1.Proceed())
                             {
                                 // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
                                 // !(0xFFFF > count) (0x2404); this loop counts its candidates and stops at the same test.
                                 rq2_count += 1u;
                                 if (!(65535u > rq2_count))
                                 {
-                                    rq2.Abort();
+                                    rq_shared_1.Abort();
                                     break;
                                 }
-                                if ((rq2.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-                                    && (candidate_decision(rq2.CandidateInstanceContributionToHitGroupIndex(), rq2.CandidateGeometryIndex(),
-                                            rq2.CandidateInstanceID(), rq2.CandidateTriangleRayT(), _3971, _3968, _3965, _716, _625, _628,
+                                if ((rq_shared_1.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                    && (candidate_decision(rq_shared_1.CandidateInstanceContributionToHitGroupIndex(), rq_shared_1.CandidateGeometryIndex(),
+                                            rq_shared_1.CandidateInstanceID(), rq_shared_1.CandidateTriangleRayT(), _3971, _3968, _3965, _716, _625, _628,
                                             _3844, _3848, _3853) == 4294967295u))
                                 {
                                     // The body's commit ends the lane's walk (action 0, as accept-first does).
-                                    rq2.CommitNonOpaqueTriangleHit();
-                                    rq2.Abort();
+                                    rq_shared_1.CommitNonOpaqueTriangleHit();
+                                    rq_shared_1.Abort();
                                 }
                             }
-                            if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                            if (rq_shared_1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                             {
                                 rq2_hit = true;
-                                rq2_t = rq2.CommittedRayT();
-                                rq2_contribution = rq2.CommittedInstanceContributionToHitGroupIndex();
-                                rq2_geometry = rq2.CommittedGeometryIndex();
+                                rq2_t = rq_shared_1.CommittedRayT();
+                                rq2_contribution = rq_shared_1.CommittedInstanceContributionToHitGroupIndex();
+                                rq2_geometry = rq_shared_1.CommittedGeometryIndex();
                             }
                         }
                         _7135 = rq2_hit ? 1u : 0u;
@@ -939,33 +939,32 @@ void comp_main()
                                 if ((rq3_tmin < rq3_tmax) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                 {
                                     uint rq3_count = 0u;
-                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq3;
                                     RayDesc rq3_ray = { rq3_origin, rq3_tmin, rq3_direction, rq3_tmax };
-                                    rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, ray_safe(rq3_ray));
-                                    while (rq3.Proceed())
+                                    rq_shared_1.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, ray_safe(rq3_ray));
+                                    while (rq_shared_1.Proceed())
                                     {
                                         // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
                                         // !(0xFFFF > count) (0x348C); this loop counts its candidates and stops at the same test.
                                         rq3_count += 1u;
                                         if (!(65535u > rq3_count))
                                         {
-                                            rq3.Abort();
+                                            rq_shared_1.Abort();
                                             break;
                                         }
-                                        if ((rq3.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-                                            && (candidate_decision(rq3.CandidateInstanceContributionToHitGroupIndex(), rq3.CandidateGeometryIndex(),
-                                                    rq3.CandidateInstanceID(), rq3.CandidateTriangleRayT(), _3971, _3968, _3965, _716, _625, _628,
+                                        if ((rq_shared_1.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                            && (candidate_decision(rq_shared_1.CandidateInstanceContributionToHitGroupIndex(), rq_shared_1.CandidateGeometryIndex(),
+                                                    rq_shared_1.CandidateInstanceID(), rq_shared_1.CandidateTriangleRayT(), _3971, _3968, _3965, _716, _625, _628,
                                                     _3844, _3848, _3853) == 4294967295u))
                                         {
                                             // The body's commit ends the lane's walk (action 0, as accept-first does).
-                                            rq3.CommitNonOpaqueTriangleHit();
-                                            rq3.Abort();
+                                            rq_shared_1.CommitNonOpaqueTriangleHit();
+                                            rq_shared_1.Abort();
                                         }
                                     }
-                                    if (rq3.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                    if (rq_shared_1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                     {
                                         rq3_hit = true;
-                                        rq3_t = rq3.CommittedRayT();
+                                        rq3_t = rq_shared_1.CommittedRayT();
                                     }
                                 }
                                 _10559 = rq3_hit ? asuint(rq3_t) : _7388;
@@ -1401,35 +1400,34 @@ void comp_main()
                                         if ((rq4_tmin < rq4_tmax) && !any(isnan(rq4_origin)) && !any(isnan(rq4_direction)))
                                         {
                                             uint rq4_count = 0u;
-                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq4;
                                             RayDesc rq4_ray = { rq4_origin, rq4_tmin, rq4_direction, rq4_tmax };
-                                            rq4.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, ray_safe(rq4_ray));
-                                            while (rq4.Proceed())
+                                            rq_shared_1.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, ray_safe(rq4_ray));
+                                            while (rq_shared_1.Proceed())
                                             {
                                                 // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when
                                                 // !(0xFFFF > count) (0x47FC); this loop counts its candidates and stops at the same test.
                                                 rq4_count += 1u;
                                                 if (!(65535u > rq4_count))
                                                 {
-                                                    rq4.Abort();
+                                                    rq_shared_1.Abort();
                                                     break;
                                                 }
-                                                if ((rq4.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-                                                    && (candidate_decision(rq4.CandidateInstanceContributionToHitGroupIndex(), rq4.CandidateGeometryIndex(),
-                                                            rq4.CandidateInstanceID(), rq4.CandidateTriangleRayT(), _11148, _11146, _11144, _716, _625, _628,
+                                                if ((rq_shared_1.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                                    && (candidate_decision(rq_shared_1.CandidateInstanceContributionToHitGroupIndex(), rq_shared_1.CandidateGeometryIndex(),
+                                                            rq_shared_1.CandidateInstanceID(), rq_shared_1.CandidateTriangleRayT(), _11148, _11146, _11144, _716, _625, _628,
                                                             _3844, _3848, _3853) == 4294967295u))
                                                 {
                                                     // The body's commit ends the lane's walk (action 0, as accept-first does).
-                                                    rq4.CommitNonOpaqueTriangleHit();
-                                                    rq4.Abort();
+                                                    rq_shared_1.CommitNonOpaqueTriangleHit();
+                                                    rq_shared_1.Abort();
                                                 }
                                             }
-                                            if (rq4.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                            if (rq_shared_1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                             {
                                                 rq4_hit = true;
-                                                rq4_t = rq4.CommittedRayT();
-                                                rq4_contribution = rq4.CommittedInstanceContributionToHitGroupIndex();
-                                                rq4_geometry = rq4.CommittedGeometryIndex();
+                                                rq4_t = rq_shared_1.CommittedRayT();
+                                                rq4_contribution = rq_shared_1.CommittedInstanceContributionToHitGroupIndex();
+                                                rq4_geometry = rq_shared_1.CommittedGeometryIndex();
                                             }
                                         }
                                         _14295 = rq4_hit ? 1u : 0u;
@@ -1548,33 +1546,32 @@ void comp_main()
                                                 if ((rq5_tmin < rq5_tmax) && !any(isnan(rq5_origin)) && !any(isnan(rq5_direction)))
                                                 {
                                                     uint rq5_count = 0u;
-                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq5;
                                                     RayDesc rq5_ray = { rq5_origin, rq5_tmin, rq5_direction, rq5_tmax };
-                                                    rq5.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, ray_safe(rq5_ray));
-                                                    while (rq5.Proceed())
+                                                    rq_shared_1.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, ray_safe(rq5_ray));
+                                                    while (rq_shared_1.Proceed())
                                                     {
                                                         // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when
                                                         // !(0xFFFF > count) (0x587C); this loop counts its candidates and stops at the same test.
                                                         rq5_count += 1u;
                                                         if (!(65535u > rq5_count))
                                                         {
-                                                            rq5.Abort();
+                                                            rq_shared_1.Abort();
                                                             break;
                                                         }
-                                                        if ((rq5.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-                                                            && (candidate_decision(rq5.CandidateInstanceContributionToHitGroupIndex(), rq5.CandidateGeometryIndex(),
-                                                                    rq5.CandidateInstanceID(), rq5.CandidateTriangleRayT(), _11148, _11146, _11144, _716, _625, _628,
+                                                        if ((rq_shared_1.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                                            && (candidate_decision(rq_shared_1.CandidateInstanceContributionToHitGroupIndex(), rq_shared_1.CandidateGeometryIndex(),
+                                                                    rq_shared_1.CandidateInstanceID(), rq_shared_1.CandidateTriangleRayT(), _11148, _11146, _11144, _716, _625, _628,
                                                                     _3844, _3848, _3853) == 4294967295u))
                                                         {
                                                             // The body's commit ends the lane's walk (action 0, as accept-first does).
-                                                            rq5.CommitNonOpaqueTriangleHit();
-                                                            rq5.Abort();
+                                                            rq_shared_1.CommitNonOpaqueTriangleHit();
+                                                            rq_shared_1.Abort();
                                                         }
                                                     }
-                                                    if (rq5.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                    if (rq_shared_1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq5_hit = true;
-                                                        rq5_t = rq5.CommittedRayT();
+                                                        rq5_t = rq_shared_1.CommittedRayT();
                                                     }
                                                 }
                                                 _17716 = rq5_hit ? asuint(rq5_t) : _14545;

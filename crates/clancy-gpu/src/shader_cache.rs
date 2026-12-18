@@ -43,6 +43,11 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
+/// Whether an on-disk shader cache is open and able to reload trimmed DXIL.
+pub(crate) fn is_open() -> bool {
+    CACHE.get().is_some()
+}
+
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
@@ -199,21 +204,80 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// Canonical digest of a pixel `ISG1` signature key (`pixel_signature_key`)
+/// used to key linked mesh shader disk cache entries.
+fn signature_digest(sig: Option<&[(String, u32, u8)]>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"clancy mesh link sig v1\0");
+    match sig {
+        Some(entries) if !entries.is_empty() => {
+            hash.update(&[1]);
+            hash.update(&(entries.len() as u32).to_le_bytes());
+            for (name, index, mask) in entries {
+                hash.update(&(name.len() as u32).to_le_bytes());
+                hash.update(name.as_bytes());
+                hash.update(&index.to_le_bytes());
+                hash.update(&[*mask]);
+            }
+        }
+        _ => {
+            hash.update(&[0]);
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// Linked pixel shader translation (`link_pixel` / `link_pixel_quad_masked`),
+/// cached on disk under a dedicated converter id so unlinked entries remain untouched.
+pub(crate) fn host_shader_linked_pixel(container: &[u8], quad_masked: bool) -> Result<HostShader, String> {
+    if quad_masked {
+        translation(container, "shader-linked-pixel-quad.dxil", |c| {
+            clancy_shader::emit::link_pixel_quad_masked(c).map_err(|e| e.to_string())
+        })
+    } else {
+        translation(container, "shader-linked-pixel.dxil", |c| {
+            clancy_shader::emit::link_pixel(c).map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// Linked mesh shader translation pruned against `sig`, cached on disk by
+/// `(translator, wave32, diagnostics, rules, sig_hash, container)`.
+pub(crate) fn host_shader_linked_mesh(
+    container: &[u8],
+    sig: Option<&[(String, u32, u8)]>,
+) -> Result<HostShader, String> {
+    let sig_hash = signature_digest(sig);
+    translation_extra(container, "shader-linked-mesh.dxil", &sig_hash, |c| {
+        clancy_shader::emit::link_mesh_for_signature(c, sig).map_err(|e| e.to_string())
+    })
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    translation_extra(container, id, &[], translate)
+}
+
+fn translation_extra(
+    container: &[u8],
+    id: &'static str,
+    extra: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
     match CACHE.get() {
         Some(cache) => {
             let (translator, rules) = translator_key(container);
-            cached(
+            cached_with_extra(
                 cache,
                 id,
                 &translator,
                 clancy_shader::emit::host_uses_wave32(),
                 clancy_shader::emit::differs_by_diagnostics(container),
                 &rules,
+                extra,
                 container,
                 translate,
             )
@@ -223,11 +287,12 @@ fn translation(
 }
 
 /// The cache entry's converter: the translator's key, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
+/// rules and container in ([`KEYED`] + `extra` bytes before the container), the encoded
 /// translation out. `ran` tells a miss from a hit.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
+    offset: usize,
     translate: F,
     ran: AtomicBool,
 }
@@ -242,7 +307,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(&input[self.offset..]).map_err(anyhow::Error::msg)?;
         let _zone = clancy_tracy::zone!("shader cache: encode");
         Ok(encode(&shader))
     }
@@ -259,6 +324,7 @@ const KEYED: usize = 32 + 1 + 1 + 32;
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`clancy_shader::emit::rules_for`).
 // Every input of the cache key, as the callers hold them.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn cached(
     cache: &Cache,
@@ -270,10 +336,26 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&translator[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
+    cached_with_extra(cache, id, translator, wave32, diagnostics, rules, &[], container, translate)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_with_extra(
+    cache: &Cache,
+    id: &'static str,
+    translator: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    extra: &[u8],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    let input = [&translator[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], extra, container].concat();
+    debug_assert_eq!(input.len(), KEYED + extra.len() + container.len());
     let converter = Translate {
         id,
+        offset: KEYED + extra.len(),
         translate,
         ran: AtomicBool::new(false),
     };
@@ -720,6 +802,89 @@ mod tests {
         // No run yet, or a damaged manifest.
         assert_eq!(base_for(&Manifest::default(), "", ""), None);
         assert_eq!(base_for(&Manifest::parse("format 1\nsources s1\nbogus line\n"), "s1", "sig-amd"), None);
+    }
+
+    #[test]
+    fn linked_signature_digest_distinguishes_masks_and_separates_cache_entries() {
+        let none = super::signature_digest(None);
+        let empty = super::signature_digest(Some(&[]));
+        assert_eq!(none, empty);
+
+        let sig_a = vec![("texcoord".to_owned(), 0, 0b0011)];
+        let sig_b = vec![("texcoord".to_owned(), 0, 0b0111)];
+        assert_ne!(super::signature_digest(Some(&sig_a)), none);
+        assert_ne!(
+            super::signature_digest(Some(&sig_a)),
+            super::signature_digest(Some(&sig_b))
+        );
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("clancy-shader-linked-{}-{unique}", std::process::id()));
+        let cache = clancy_pipeline::Cache::open(&dir).expect("open linked cache");
+        let build = [1u8; 32];
+        let rules = [2u8; 32];
+        let container = b"fake-ms-container";
+        let make_stub = |tag: u8| clancy_shader::emit::HostShader {
+            stage: clancy_shader::HwStage::Ms,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let extra_a = super::signature_digest(Some(&sig_a));
+        let extra_b = super::signature_digest(Some(&sig_b));
+        let out_a = super::cached_with_extra(
+            &cache,
+            "shader-linked-mesh.dxil",
+            &build,
+            false,
+            false,
+            &rules,
+            &extra_a,
+            container,
+            |_| Ok(make_stub(1)),
+        )
+        .unwrap();
+        let out_b = super::cached_with_extra(
+            &cache,
+            "shader-linked-mesh.dxil",
+            &build,
+            false,
+            false,
+            &rules,
+            &extra_b,
+            container,
+            |_| Ok(make_stub(2)),
+        )
+        .unwrap();
+        assert_eq!(out_a.dxil[4], 1);
+        assert_eq!(out_b.dxil[4], 2);
+        let warm_a = super::cached_with_extra(
+            &cache,
+            "shader-linked-mesh.dxil",
+            &build,
+            false,
+            false,
+            &rules,
+            &extra_a,
+            container,
+            |_| panic!("warm linked entry must come from disk"),
+        )
+        .unwrap();
+        assert_eq!(warm_a.dxil[4], 1);
+        std::fs::remove_dir_all(dir).expect("remove test linked cache");
     }
 
     #[test]

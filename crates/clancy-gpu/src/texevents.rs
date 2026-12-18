@@ -107,7 +107,13 @@ const BUFFER: u32 = 1;
 const BOUND: u64 = 256 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
-const ARENA: u64 = 32 << 20;
+const ARENA_DEFAULT: u64 = 32 << 20;
+const ARENA_LOW_RAM: u64 = 16 << 20;
+
+#[inline]
+fn arena_bytes() -> u64 {
+    if crate::lowram::on() { ARENA_LOW_RAM } else { ARENA_DEFAULT }
+}
 const OWN_UPLOAD: u64 = 8 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
@@ -1192,6 +1198,7 @@ struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    size: u64,
 }
 
 #[derive(Default)]
@@ -1239,10 +1246,10 @@ const ARENA_GATE: &str = "texture events' upload arenas";
 
 /// An arena made on the host, named; `None` where the host made no upload
 /// memory.
-fn make_arena(host: &crate::host::Host) -> Option<Arena> {
-    let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+fn make_arena(host: &crate::host::Host, size: u64) -> Option<Arena> {
+    let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, size)?;
     crate::host::name(&buffer, || "texture events' upload memory".into());
-    Some(Arena { buffer, data, used: 0 })
+    Some(Arena { buffer, data, used: 0, size })
 }
 
 /// The job of `crate::ahead`'s thread: where the queue still wants one
@@ -1255,13 +1262,14 @@ fn arena_ahead() {
         return;
     }
     let Some(ticket) = crate::ahead::try_ticket(ARENA_GATE) else { return };
-    let Some(arena) = make_arena(host) else { return };
+    let size = arena_bytes();
+    let Some(arena) = make_arena(host, size) else { return };
     crate::ahead::made(crate::ahead::What::Arena, true);
     let spare = with_queue(|q| {
         if q.next.is_some() {
             return Some(arena);
         }
-        crate::ahead::held(ARENA);
+        crate::ahead::held(arena.size);
         q.next = Some(arena);
         None
     });
@@ -1289,7 +1297,7 @@ fn make_upload(want: Want) -> Option<Made> {
                 crate::ahead::Turn::Make(ticket) => ticket,
                 crate::ahead::Turn::Again => return Some(Made::Again),
             };
-            let arena = make_arena(host)?;
+            let arena = make_arena(host, arena_bytes())?;
             crate::ahead::made(crate::ahead::What::Arena, false);
             Made::Arena(arena, ticket)
         }
@@ -1312,12 +1320,12 @@ impl Queue {
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > a.size) {
             let a = match made {
                 Some(Made::Arena(a, _ticket)) => a,
                 _ => match self.next.take() {
                     Some(a) => {
-                        crate::ahead::spent(ARENA);
+                        crate::ahead::spent(a.size);
                         a
                     }
                     None => return Err(Want::Arena),
@@ -1330,7 +1338,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping (`a.size` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 
@@ -1338,9 +1346,10 @@ impl Queue {
     /// arena is past three quarters cut, none is made ahead yet, and the
     /// reserve allows one.
     fn wants_ahead(&self) -> bool {
+        let next_size = arena_bytes();
         self.next.is_none()
-            && self.arena.as_ref().is_some_and(|a| crate::ahead::past(a.used, ARENA))
-            && crate::ahead::may_make(true, false, ARENA)
+            && self.arena.as_ref().is_some_and(|a| crate::ahead::past(a.used, a.size))
+            && crate::ahead::may_make(true, false, next_size)
     }
 }
 

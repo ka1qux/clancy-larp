@@ -475,6 +475,16 @@ const UPLOAD_MAPPED_MOST: u64 = 1024 << 20;
 /// made, copies made as before for room or for want of such memory.
 pub(crate) static UPLOAD_MAPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Live tightly placed copies and padding avoided compared with 64 KiB.
+/// This measures logical buffer space. DXGI counts entire resident heaps.
+pub(crate) static COMPACT_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn copy_width(len: u64, counted: u64) -> u64 {
+    let rounded = len.next_multiple_of(1 << 16);
+    // A committed copy can be charged more than its resource width.
+    if counted != 0 && counted < rounded { counted } else { rounded }
+}
+
 /// The card memory a committed copy of `size` bytes (on 64 KiB) takes, as
 /// counted against [`UPLOAD_MAPPED_MOST`]: at least an AMD driver's
 /// allocation of a committed buffer ([`crate::copyheaps::SLAB`]).
@@ -487,22 +497,34 @@ fn upload_mapped_bytes(size: u64) -> u64 {
 /// ([`upload_mapped`], [`UPLOAD_MAPPED_MOST`], the card's room by the
 /// layer's budget): the buffer, its mapping and the bytes counted for it.
 /// The caller sets the copy's `written_in` and `written_counted`.
-fn upload_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+fn upload_mapped_for(len: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
     if !upload_mapped() {
         return None;
     }
     let host = host()?;
-    // Packed with other copies where it fits one of their heaps.
+    let size = len.next_multiple_of(1 << 16);
+    let map = |buffer: ID3D12Resource| {
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        let range = windows::Win32::Graphics::Direct3D12::D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: CPU-visible resource kept alive for the entire mapping.
+        let ok = unsafe { buffer.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null();
+        ok.then_some((buffer, data.cast::<u8>()))
+    };
+    if let Some(width) = crate::copyheaps::compact_width(&host.device, len)
+        && upload_mapped_reserve(width)
+    {
+        if let Some((buffer, data)) = crate::copyheaps::compact_mapped(width).and_then(map) {
+            UPLOAD_MAPPED[1].fetch_add(1, Ordering::Relaxed);
+            COMPACT_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            COMPACT_LIVE[1].fetch_add(size - width, Ordering::Relaxed);
+            return Some((buffer, data, width));
+        }
+        UPLOAD_MAPPED[0].fetch_sub(width, Ordering::Relaxed);
+    }
+    // On all failures take the original path with its own reservation.
     if upload_mapped_reserve(size) {
         let placed = crate::copyheaps::mapped_buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
-        let mapped = placed.and_then(|buffer| {
-            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-            let range = windows::Win32::Graphics::Direct3D12::D3D12_RANGE { Begin: 0, End: 0 };
-            // SAFETY: a buffer placed in a CPU-visible heap; mapped for its
-            // life (no range read).
-            let ok = unsafe { buffer.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null();
-            ok.then_some((buffer, data.cast::<u8>()))
-        });
+        let mapped = placed.and_then(map);
         if let Some((buffer, data)) = mapped {
             UPLOAD_MAPPED[1].fetch_add(1, Ordering::Relaxed);
             return Some((buffer, data, size));
@@ -1639,22 +1661,29 @@ impl Drop for Shadow {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
         }
         if self.written_counted != 0 {
-            UPLOAD_MAPPED[0].fetch_sub(self.written_counted, Ordering::Relaxed);
+            let rounded = self.len.next_multiple_of(1 << 16);
+            if self.written_counted < rounded {
+                COMPACT_LIVE[0].fetch_sub(1, Ordering::Relaxed);
+                COMPACT_LIVE[1].fetch_sub(rounded - self.written_counted, Ordering::Relaxed);
+            }
+            if self.written_in != 0 {
+                UPLOAD_MAPPED[0].fetch_sub(self.written_counted, Ordering::Relaxed);
+            }
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(copy_width(self.len, self.written_counted), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(copy_width(self.len, self.written_counted), Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(copy_width(self.len, self.written_counted), Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -1871,6 +1900,11 @@ pub(crate) fn memory_line() {
     );
     if upload_mapped() {
         tracing::info!(
+            compact_live = COMPACT_LIVE[0].load(Ordering::Relaxed),
+            padding_saved_kib = COMPACT_LIVE[1].load(Ordering::Relaxed) >> 10,
+            "R3 compact copies"
+        );
+        tracing::info!(
             "  buffer objects' and taken buffers' copies written by the CPU in the card's memory (CLANCY_BUFOBJ_MAPPED): \
              {} MB alive, {} made so far, {} made as before (room or no such memory)",
             UPLOAD_MAPPED[0].load(Ordering::Relaxed) >> 20,
@@ -1971,11 +2005,11 @@ impl Shadow {
     }
 
     /// Bytes from a title address to the end of the host buffer: a copy in
-    /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
+    /// the card's memory is padded to at least 256 bytes ([`Shadow::owned_copy`],
     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
     /// has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.owned { copy_width(self.len, self.written_counted) } else { self.len };
         (self.start + width).saturating_sub(address)
     }
 
@@ -2225,7 +2259,7 @@ impl Shadow {
         // A taken buffer that is no readback object: in card memory the CPU
         // maps where asked (`CLANCY_BUFOBJ_MAPPED`, [`upload_mapped_for`]).
         let mapped = if taken && crate::copyback::readbacks::of(start as usize, len as usize).is_none() {
-            upload_mapped_for(size)
+            upload_mapped_for(len)
         } else {
             None
         };
@@ -2283,13 +2317,13 @@ impl Shadow {
             shadow.written_counted = counted;
         }
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(copy_width(len, shadow.written_counted), Ordering::Relaxed);
         if window {
             OWNED_LIVE[2].fetch_add(1, Ordering::Relaxed);
         }
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(copy_width(len, shadow.written_counted), Ordering::Relaxed);
             shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
         }
         tracing::trace!(
@@ -2457,17 +2491,25 @@ impl Shadow {
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
+    /// object's size rounded up, made zeroed and optionally mapped; counted
     /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         // In card memory the CPU maps where asked (`CLANCY_BUFOBJ_MAPPED`).
-        let mapped = upload_mapped_for(size);
+        let mapped = upload_mapped_for(len);
+        let mut compact = 0;
         let buffer = match &mapped {
             Some((buffer, ..)) => buffer.clone(),
-            None => crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
-                .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
+            None => {
+                if let Some((buffer, width)) = crate::copyheaps::compact_staged(len) {
+                    compact = width;
+                    buffer
+                } else {
+                    crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+                        .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?
+                }
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2476,12 +2518,19 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        if compact != 0 {
+            // The GPU receives exactly len bytes from staging. No CPU
+            // mapping was reserved and this object must not release one.
+            shadow.written_counted = compact;
+            COMPACT_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            COMPACT_LIVE[1].fetch_add(size - compact, Ordering::Relaxed);
+        }
         if let Some((_, data, counted)) = mapped {
             shadow.written_in = data as usize;
             shadow.written_counted = counted;
         }
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(copy_width(len, shadow.written_counted), Ordering::Relaxed);
         Some(shadow)
     }
 
@@ -4248,7 +4297,7 @@ fn owned_upload_mapped(_sends: std::sync::MutexGuard<'static, Sends>, shadow: &A
     let Some(data) = shadow.writes_in() else {
         return;
     };
-    // SAFETY: the copy's mapping, of its size on 64 KiB (`len` bytes at
+    // SAFETY: the copy's mapped storage (`len` bytes at
     // least), alive with the copy; written under the lock alone.
     let into = unsafe { std::slice::from_raw_parts_mut(data, shadow.len as usize) };
     write_up(into, shadow, why);
@@ -5879,5 +5928,19 @@ mod retire_tests {
         assert!(!dropped.load(Ordering::SeqCst), "replaced shadow must not drop inline under BUFFERS.write()");
         drop(stale);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod r3_shadow_test {
+    use super::copy_width;
+    #[test]
+    fn views_do_not_see_another_copy_or_committed_allocation_padding() {
+        assert_eq!(copy_width(4001, 4096), 4096);
+        assert_eq!(copy_width(4097, 8192), 8192);
+        assert_eq!(copy_width(65537, 69632), 69632);
+        assert_eq!(copy_width(4001, 0), 65536);
+        assert_eq!(copy_width(4001, 65536), 65536);
+        assert_eq!(copy_width(4001, 262144), 65536);
     }
 }

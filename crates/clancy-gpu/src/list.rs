@@ -397,6 +397,13 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    /// Marks the detached recording state as submitted to the GPU.
+    pub(crate) fn mark_submitted(&mut self) {
+        if let Some(state) = &mut self._state {
+            state.mark_submitted();
+        }
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
@@ -428,6 +435,18 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// running packets 8% of the time; under vkd3d-proton they are pieces of
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
+/// Lower cap on 16 GiB PCs (`crate::lowram::on`): still 3x above the 128-list
+/// threshold where native Windows started recreating lists per frame, while
+/// cutting idle upload-buffer retention from 256 MiB to 96 MiB.
+const IDLE_MOST_LOW_RAM: (usize, u64) = (384, 96 << 20);
+
+fn idle_most_for(low_ram: bool) -> (usize, u64) {
+    if low_ram { IDLE_MOST_LOW_RAM } else { IDLE_MOST }
+}
+
+fn idle_most() -> (usize, u64) {
+    idle_most_for(crate::lowram::on())
+}
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
@@ -560,6 +579,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     // `CLANCY_COMMAND_MEMORY` (`crate::arc`): every host list is given back to be used again,
     // one its submission did not run and one past the idle lists' caps too: none is released.
     let keep_all = crate::arc::keep_command_memory();
+    let (max_lists, max_bytes) = idle_most();
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -576,7 +596,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
             }
-            if !keep_all && projected >= IDLE_MOST.0 {
+            if !keep_all && projected >= max_lists {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
@@ -589,7 +609,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             for state in states {
-                if spare.len() < IDLE_MOST.0 {
+                if spare.len() < max_lists {
                     spare.push(state);
                 } else {
                     break;
@@ -599,7 +619,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (host, bytes) in to_idle {
-                if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
+                if keep_all || (idle.0.len() < max_lists && idle.1 + bytes <= max_bytes) {
                     idle.0.push(Idle(host, bytes));
                     idle.1 += bytes;
                 } else {
@@ -616,7 +636,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if let Some(mut state) = _state {
             state.clear();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
+            if spare.len() < max_lists {
                 spare.push(state);
             }
         }
@@ -626,7 +646,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if !keep_all && IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !keep_all && IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= max_lists {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -636,7 +656,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.release();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
+        if keep_all || (idle.0.len() < max_lists && idle.1 + bytes <= max_bytes) {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         } else {
@@ -4081,5 +4101,13 @@ mod guard_tests {
         assert_eq!(indirect_address(0x1000, 64, 48, 32), None);
         assert_eq!(indirect_address(u64::MAX - 8, 64, 16, 16), None);
         assert_eq!(indirect_address(0x1000, 64, u64::MAX, 4), None);
+    }
+
+    #[test]
+    fn idle_list_cap_shrinks_under_low_ram_without_going_below_windows_floor() {
+        assert_eq!(super::idle_most_for(false), super::IDLE_MOST);
+        assert_eq!(super::idle_most_for(true), super::IDLE_MOST_LOW_RAM);
+        assert!(super::IDLE_MOST_LOW_RAM.0 >= 128);
+        assert!(super::IDLE_MOST_LOW_RAM.1 < super::IDLE_MOST.1);
     }
 }

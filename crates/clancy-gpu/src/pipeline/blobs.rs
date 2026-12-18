@@ -1292,6 +1292,7 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 
 /// What the writer is given.
 enum Job {
+    Activity,
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
     Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
@@ -1372,8 +1373,10 @@ fn send(job: Job) -> bool {
                         write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
                     }
+                    Job::Activity => super::make::save_activity(),
                     Job::Created => {
                         save_created();
+                        super::make::save_activity();
                         say("a save of the list");
                     }
                 }
@@ -1440,6 +1443,14 @@ pub(crate) fn save_soon() {
     }
     let written = COUNTS.written.load(Relaxed);
     if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+        if crate::r15() {
+            static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
+            let last = LAST_ACTIVITY.load(Relaxed);
+            if now.saturating_sub(last) >= 20_000
+                && LAST_ACTIVITY.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+                send(Job::Activity);
+            }
+        }
         return;
     }
     LAST.store(now, Relaxed);
