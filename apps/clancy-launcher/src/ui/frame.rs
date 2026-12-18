@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// The button of the changed options beside the search on the side bar (a glyph and a count), and
+/// the space between.
+pub(super) const CHANGED_W: f32 = 40.0;
+pub(super) const CHANGED_GAP: f32 = 6.0;
+
 impl App {
     pub(super) fn toggle_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) {
         self.toggle_card_off(ui, key, title, note, if enabled { None } else { Some(("", None)) });
@@ -109,6 +114,15 @@ impl App {
         }
     }
 
+    /// The side bar's width: 224, or what the pages' names need. The search and the changed options'
+    /// button do not widen it: where the search's key (Ctrl+K) does not fit beside its word it is
+    /// left out (the tip and the button's name still have it).
+    pub(super) fn nav_width(&self, ctx: &egui::Context) -> f32 {
+        let width = |s: &str, font: FontId| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font, c::TEXT).size().x);
+        let widest = PAGES.iter().map(|p| width(self.t(p.1), head_font(12.5))).fold(0.0, f32::max);
+        (12.0 + 44.0 + widest + 24.0).max(224.0)
+    }
+
     pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         // The mark and the name, the version under them.
@@ -116,8 +130,13 @@ impl App {
         super::brand::paint_mark(ui.painter(), mark);
         let name = paint_text(ui, pos2(mark.right() + 12.0, mark.center().y - 3.0), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
         paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
-        // The search, under the mark: a field's look, its word and its key (Ctrl+K opens the same box).
-        let search = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 22.0), vec2(rect.width() - 26.0, 36.0));
+        // The search, under the mark: a field's look, its word and its key (Ctrl+K opens the same box),
+        // and beside it the button of the options changed from their default.
+        let ctx = ui.ctx().clone();
+        self.refresh_changed(&ctx);
+        let line = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 22.0), vec2(rect.width() - 26.0, 36.0));
+        let search = Rect::from_min_max(line.min, pos2(line.right() - CHANGED_W - CHANGED_GAP, line.bottom()));
+        let changed = Rect::from_min_max(pos2(line.right() - CHANGED_W, line.top()), line.max);
         let resp = ui.interact(search, ui.scope_id().with("search"), Sense::click()).on_hover_text(self.t("search_tip"));
         let word = self.t("search_open");
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{word}, Ctrl+K")));
@@ -135,8 +154,31 @@ impl App {
             paint_text(ui, key.center(), Align2::CENTER_CENTER, "Ctrl+K", small(), c::SUB);
         }
         if resp.clicked() {
-            let ctx = ui.ctx().clone();
             self.open_search(&ctx);
+        }
+        // The options changed: a filter's glyph and how many, in the field's look; a click lists them.
+        let count = self.changed_count();
+        let name = fmt(self.t("chg_title"), &[&count.to_string()]);
+        let resp = ui.interact(changed, ui.scope_id().with("changed"), Sense::click()).on_hover_text(self.t("chg_tip"));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+        ui.painter().rect(changed, CornerRadius::same(9), if resp.hovered() { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
+        if resp.has_focus() {
+            focus_ring(ui, changed, 9);
+        }
+        if count > 0 {
+            // The glyph and the count side by side, centred in the button. Past 99 only that is said
+            // (the button is narrow); the button's name has the number.
+            let shown = if count > 99 { "99+".to_owned() } else { count.to_string() };
+            let (glyph, gap) = (11.0, 4.0);
+            let number = ui.fonts_mut(|f| f.layout_no_wrap(shown.clone(), small(), c::TEXT).size().x);
+            let left = changed.center().x - (glyph + gap + number) / 2.0;
+            paint_text(ui, pos2(left + glyph / 2.0, changed.center().y), Align2::CENTER_CENTER, "\u{E71C}", icon(11.0), c::TEXT);
+            paint_text(ui, pos2(left + glyph + gap, changed.center().y), Align2::LEFT_CENTER, &shown, small(), c::TEXT);
+        } else {
+            paint_text(ui, changed.center(), Align2::CENTER_CENTER, "\u{E71C}", icon(11.0), c::SUB);
+        }
+        if resp.clicked() {
+            self.open_changed_panel(&ctx);
         }
         let top = search.bottom() + 16.0;
         const ROW: f32 = 42.0;

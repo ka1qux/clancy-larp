@@ -101,6 +101,11 @@ pub const RESET_KEEPS: &[&str] = &[
     "ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version", "notes_seen", "prev_version",
 ];
 
+/// The default of `key`; `None` for a key the launcher does not keep.
+pub fn default_of(key: &str) -> Option<&'static str> {
+    DEFAULTS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     values: Vec<(&'static str, String)>,
@@ -266,6 +271,17 @@ mod tests {
         assert!(s.on("priority") && s.on("mmcss"));
         s.set("priority", "off");
         assert!(!Settings::parse(&s.text()).on("priority"));
+    }
+
+    #[test]
+    fn a_keys_default_is_found_by_its_name() {
+        assert_eq!(default_of("upscaler"), Some("fsr native"));
+        assert_eq!(default_of("priority"), Some("on"));
+        assert_eq!(default_of("game_dir"), Some(""));
+        assert_eq!(default_of("bogus"), None);
+        for (k, v) in DEFAULTS {
+            assert_eq!(default_of(k), Some(*v));
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ impl App {
     pub(super) fn page_display(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("grp_window"), true);
         self.picker_card(ui, "window_mode", "window", "window_note", true);
-        if system::displays().len() > 1 || self.s.get("monitor") != "primary" {
+        if self.displays_now().len() > 1 || self.s.get("monitor") != "primary" {
             self.picker_card(ui, "monitor", "monitor", "monitor_note", true);
         }
         self.picker_card(ui, "resolution", "resolution", "resolution_note", true);

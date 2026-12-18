@@ -251,7 +251,7 @@ impl App {
     }
 
     pub(super) fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_report", "b_reset", "b_import", "b_tdr_raise", "b_tdr_reset", "b_donate", "donate_kofi", "b_pix_copy"];
+        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_report", "b_reset", "b_import", "b_set_export", "b_set_import", "b_tdr_raise", "b_tdr_reset", "b_donate", "donate_kofi", "b_pix_copy"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
         // The game's last crash, with what to try for its kind and the report.
@@ -346,11 +346,34 @@ impl App {
         });
         self.cache_folder_card(ui, bw);
         self.tdr_card(ui, bw);
+        // The choices as a `.ini` to share: written out, or read in (what changes is asked first).
+        head(ui, self.t("grp_settings"), false);
+        card_help(ui, self.t("t_share"), self.help_of("t_share_note", None), None, |ui| {
+            // The controls run from the right edge: Import, then Export. A screen reader hears what each is of.
+            let import = button(ui, self.t("b_set_import"), false, bw, 32.0);
+            import.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.t("set_import_name")));
+            if import.clicked() {
+                act = "set_import";
+            }
+            let export = button(ui, self.t("b_set_export"), false, bw, 32.0);
+            export.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.t("set_export_name")));
+            if export.clicked() {
+                act = "set_export";
+            }
+        });
         head(ui, self.t("grp_launcher"), false);
         self.toggle_card(ui, "close_on_play", "close_on_play", "", true);
         card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
             if button(ui, self.t("b_reset"), false, bw, 32.0).clicked() {
                 act = "reset";
+            }
+        });
+        // F10's own options back to their default (the game closed): the launcher's choices stay.
+        card(ui, self.t("t_reset_game"), self.t("t_reset_game_note"), true, |ui| {
+            let reset = button(ui, self.t("b_reset"), false, bw, 32.0);
+            reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.t("t_reset_game")));
+            if reset.clicked() {
+                act = "reset_game";
             }
         });
         card(ui, self.t("t_page"), self.t("t_page_note"), true, |ui| {
@@ -421,7 +444,7 @@ impl App {
                 if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
                 } else if let Some((layer, _)) = self.title_data()
-                    && self.folder_rx.is_none()
+                    && !self.picking()
                 {
                     let backups = layer.home.join("backups");
                     let start = if backups.is_dir() { backups } else { self.root.dir.clone() };
@@ -434,6 +457,9 @@ impl App {
                 }
             }
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
+            "reset_game" => self.ask_reset_game(),
+            "set_export" => self.pick_settings_file(true),
+            "set_import" => self.pick_settings_file(false),
             "page" => paths::open(paths::REPO_URL),
             "donate" => paths::open(paths::DONATE_URL),
             "kofi" => paths::open(paths::KOFI_URL),

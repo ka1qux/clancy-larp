@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{cachesize, clean, keymap, nativekeys, deps, donors, mods, optiscaler, options, play, services};
+use crate::{cachesize, clean, keymap, nativekeys, deps, donors, mods, optiscaler, options, play, services, transfer};
 
 mod brand;
 mod theme;
@@ -31,10 +31,12 @@ mod page_mods;
 mod page_tools;
 mod pages;
 mod search;
+mod share;
 
 use theme::*;
 pub use theme::{fonts, style, window_icon};
 use search::Search;
+use search::changed::ChangedView;
 use widgets::*;
 
 /// The pages: id, text key, glyph.
@@ -147,6 +149,10 @@ enum Then {
     /// The shader cache's contents moved to the folder just chosen.
     MoveCache(PathBuf, PathBuf),
     Reset,
+    /// Every game option (F10) back to its default (Support).
+    ResetGame,
+    /// The changes of an import of settings applied ([`share`]).
+    ImportSettings(share::Import),
     /// The new launcher opened, this one closed (after an update).
     Relaunch,
     /// The clean install or update cancelled before its swap (its download's folder deleted), and
@@ -174,6 +180,13 @@ struct Dialog {
     /// Lines with a box each, shown where [`PICKS`] stands in `text` (1.9): the changes of a
     /// suggestion or a profile, an unticked one left as it is. Empty: a plain question.
     picks: Vec<(String, bool)>,
+    /// A question that Enter does not say yes to ([`App::ask_careful`]): its No has the keyboard at
+    /// first, Enter and Esc answer no, and the arrows and Page keys scroll its detail.
+    careful: bool,
+    /// The keyboard was given to its No (once, as it was shown).
+    focused: bool,
+    /// How far its detail is scrolled (a careful one keeps it, for the keys).
+    scroll: f32,
 }
 
 /// Where a dialog's boxes go in its text.
@@ -244,6 +257,11 @@ pub struct App {
     /// The folder picker's answer, while it is open (on a thread of its own).
     /// A folder dialog's answer, and the setting it is for (`game_dir`, `cache_dir`).
     folder_rx: Option<(Receiver<Option<PathBuf>>, &'static str)>,
+    /// The file dialog of Support's Settings, while it is open (it reads a file it was given for an
+    /// import on its own thread too), and what it came back with.
+    settings_rx: Option<Receiver<Option<share::Picked>>>,
+    /// The monitors as Windows lists them, asked again after a few seconds ([`App::displays_now`]).
+    displays: std::cell::RefCell<Option<(std::time::Instant, Vec<system::Display>)>>,
     /// When the power state was last read, and why Windows holds the PC back (`power_r_*`).
     power: (Option<std::time::Instant>, Option<&'static str>),
     /// When RivaTuner was last looked for, and whether it runs beside OptiScaler's frame generation.
@@ -299,6 +317,12 @@ pub struct App {
     visit: (usize, Vec<&'static str>),
     /// The search box (Ctrl+K): its words, its results, what it gives the keyboard back to.
     search: Search,
+    /// The options changed from their default, kept as a list (the side bar's "Changed (N)"), and
+    /// whether its panel is open.
+    changed: ChangedView,
+    /// Downloads and installs that a choice asked for (an import, the list of changed options) while
+    /// another was under way: the window runs one task at a time, these start in their turn.
+    queued: VecDeque<Work>,
     /// Support's list of the published versions.
     versions: VersionsView,
     /// The clean install's or the update's control (cancel, swap begun) and its download's folder,
@@ -481,6 +505,8 @@ impl App {
             lang_arg,
             dialogs: VecDeque::new(),
             folder_rx: None,
+            settings_rx: None,
+            displays: std::cell::RefCell::new(None),
             power: (None, None),
             rtss: (None, false),
             mods_view: None,
@@ -505,6 +531,8 @@ impl App {
             motion,
             visit: (page, Vec::new()),
             search: Search::default(),
+            changed: ChangedView::default(),
+            queued: VecDeque::new(),
             versions: VersionsView::default(),
             control: None,
             closing: false,
@@ -514,10 +542,36 @@ impl App {
         }
     }
 
+    /// The monitors of the desktop, asked of Windows again only after a few seconds (the pages and the
+    /// list of the changed options ask many times a frame).
+    fn displays_now(&self) -> Vec<system::Display> {
+        let mut slot = self.displays.borrow_mut();
+        if slot.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(5)) {
+            *slot = Some((std::time::Instant::now(), system::displays()));
+        }
+        slot.as_ref().map(|(_, all)| all.clone()).unwrap_or_default()
+    }
+
     /// This folder's game running (only its own: a game started from another folder uses its
     /// own files, see [`paths::game_processes_of`]).
     fn game_running_here(&self) -> bool {
         self.root.layer.as_ref().is_some_and(|l| !paths::game_processes_of(&l.exe).is_empty())
+    }
+
+    /// What waited in line put away (the window closes, or an update or a clean install ended: it
+    /// was for the files that were). A take-out of the native controls that never ran leaves them
+    /// in the game folder, so their switch goes back to on: it must not say off over files that are
+    /// still there.
+    fn drop_queued(&mut self) {
+        if self.queued.iter().any(|w| matches!(w, Work::NativeKeys(false, _))) {
+            self.s.set("native_keys", "on");
+        }
+        self.queued.clear();
+    }
+
+    /// A folder or a file dialog is open (on a thread of its own): only one at a time.
+    fn picking(&self) -> bool {
+        self.folder_rx.is_some() || self.settings_rx.is_some()
     }
 
     /// The DLLs this folder is offered at once ([`deps_bundle`]).
@@ -545,7 +599,7 @@ impl App {
 
     /// The folder picker for the game's folder, on a thread of its own (its answer read by `poll`).
     fn browse_game_dir(&mut self) {
-        if self.folder_rx.is_some() {
+        if self.picking() {
             return;
         }
         let (tx, rx) = channel();
@@ -627,7 +681,7 @@ impl App {
     }
 
     fn say_then(&mut self, text: impl Into<String>, kind: Kind, then: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing, picks: Vec::new() });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing, picks: Vec::new(), careful: false, focused: false, scroll: 0.0 });
     }
 
     /// A question: `yes` follows a Yes, nothing a No.
@@ -636,7 +690,7 @@ impl App {
     }
 
     fn ask_or(&mut self, text: impl Into<String>, kind: Kind, yes: Then, no: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::YesNo, yes, no, picks: Vec::new() });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::YesNo, yes, no, picks: Vec::new(), careful: false, focused: false, scroll: 0.0 });
     }
 
     /// A question with its technical `detail` in small words under it.
@@ -647,11 +701,21 @@ impl App {
         }
     }
 
+    /// A question for what changes many things at once (an import, the game's options put back):
+    /// Enter does not say yes to it. Its Yes wants a click (or Tab and Space), its No is where the
+    /// keyboard starts, and the arrows and Page keys scroll the changes in its `detail`.
+    fn ask_careful(&mut self, text: impl Into<String>, detail: impl Into<String>, kind: Kind, yes: Then) {
+        self.ask_detail(text, detail, kind, yes);
+        if let Some(d) = self.dialogs.back_mut() {
+            d.careful = true;
+        }
+    }
+
     /// A question whose `lines` each have a box, all ticked; `yes` gets only the ticked ones
     /// (a [`Then::Reco`] or [`Then::Profile`], its changes in the lines' order).
     fn ask_picks(&mut self, text: impl Into<String>, lines: Vec<String>, yes: Then) {
         let picks = lines.into_iter().map(|l| (l, true)).collect();
-        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind: Kind::Question, ask: Ask::YesNo, yes, no: Then::Nothing, picks });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind: Kind::Question, ask: Ask::YesNo, yes, no: Then::Nothing, picks, careful: false, focused: false, scroll: 0.0 });
     }
 
     /// The first dialog waiting, over the window (which takes nothing else meanwhile); what
@@ -664,6 +728,13 @@ impl App {
         };
         let d = self.dialogs.front_mut()?;
         let ok_only = d.ask == Ask::Ok;
+        let careful = d.careful;
+        // A careful question's changes scroll by the keys (taken before the buttons see the arrows).
+        if careful {
+            let none = egui::Modifiers::NONE;
+            let (down, up, page_down, page_up) = ctx.input_mut(|i| (i.consume_key(none, egui::Key::ArrowDown), i.consume_key(none, egui::Key::ArrowUp), i.consume_key(none, egui::Key::PageDown), i.consume_key(none, egui::Key::PageUp)));
+            d.scroll = (d.scroll + 40.0 * (f32::from(down) - f32::from(up)) + 240.0 * (f32::from(page_down) - f32::from(page_up))).max(0.0);
+        }
         // Its kind as a Segoe glyph on a disc of the kind's colour, faint (the tokens').
         let (glyph, tone) = match d.kind {
             Kind::Info => ("\u{E946}", c::SUB),
@@ -701,7 +772,17 @@ impl App {
                     }
                     if !d.detail.is_empty() {
                         ui.add_space(SP_SM);
-                        ui.add(egui::Label::new(RichText::new(&d.detail).font(desc()).color(c::SUB)).wrap());
+                        // A long detail (the changes of an import) scrolls: the box stays inside the window.
+                        let mut area = egui::ScrollArea::vertical().id_salt("detail").max_height((ctx.content_rect().height() - 300.0).max(120.0)).auto_shrink([false, true]);
+                        if careful {
+                            area = area.vertical_scroll_offset(d.scroll);
+                        }
+                        let scrolled = area.show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&d.detail).font(desc()).color(c::SUB)).wrap());
+                        });
+                        if careful {
+                            d.scroll = scrolled.state.clamped_offset().y;
+                        }
                     }
                     if !d.picks.is_empty() {
                         ui.add_space(SP_SM);
@@ -723,10 +804,16 @@ impl App {
             ui.add_space(SP_LG);
             // As tall as the buttons (a layout of its own would take the height left).
             ui.allocate_ui_with_layout(vec2(ui.available_width(), CTL_H), Layout::right_to_left(Align::Center), |ui| {
-                if let Some(no) = &no_label
-                    && button(ui, no, false, 96.0, CTL_H).clicked()
-                {
-                    answer = Some(false);
+                if let Some(no) = &no_label {
+                    let r = button(ui, no, false, 96.0, CTL_H);
+                    // A careful question starts on its No: Enter there is a no.
+                    if careful && !d.focused {
+                        r.request_focus();
+                        d.focused = true;
+                    }
+                    if r.clicked() {
+                        answer = Some(false);
+                    }
                 }
                 ui.add_space(SP_SM);
                 if button(ui, &yes_label, true, 96.0, CTL_H).clicked() {
@@ -737,7 +824,8 @@ impl App {
         if answer.is_none() {
             let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if enter {
-                answer = Some(true);
+                // Not for a careful question: its Yes is a click, or Tab and Space or Enter on it.
+                answer = (!careful).then_some(true);
             } else if shown.should_close() && !shown.backdrop_response.clicked() {
                 // Escape (a click beside the box does not answer it).
                 answer = Some(ok_only);
@@ -888,6 +976,8 @@ impl App {
                 let dir = self.s.get("game_dir").to_owned();
                 self.s.reset(&dir);
             }
+            Then::ResetGame => self.reset_game_options(),
+            Then::ImportSettings(import) => self.apply_import(import),
             Then::VirtualMemory => {
                 let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
             }
@@ -1403,7 +1493,7 @@ impl App {
             // The monitors of the desktop: the primary first (Windows' own choice), then each by
             // its number, size and name.
             "monitor" => {
-                let all = system::displays();
+                let all = self.displays_now();
                 let mut v = vec![("primary".to_owned(), t("v_mon_primary"))];
                 for (i, d) in all.iter().enumerate() {
                     let mut label = fmt(&t("v_mon_n"), &[&(i + 1).to_string(), &d.width.to_string(), &d.height.to_string(), &d.hz.to_string()]);
@@ -1436,7 +1526,7 @@ impl App {
                 }
                 // The monitor's own size, whatever it is (2560x1600, 5120x2160), where the game
                 // takes it: always full screen.
-                let monitor = system::monitor_resolution(self.s.get("monitor"))
+                let monitor = system::monitor_resolution_of(&self.displays_now(), self.s.get("monitor"))
                     .map(|m| ("monitor".to_owned(), fmt(&t("v_res_monitor"), &[&m.replace('x', " × ")])));
                 std::iter::once(("default".to_owned(), t("v_res_default")))
                     .chain(monitor)
@@ -1924,6 +2014,10 @@ impl App {
         let finished = self.task.as_ref().and_then(|t| t.done.try_recv().ok());
         if let Some(result) = finished {
             let task = self.task.take();
+            // An update or a clean install leaves nothing waiting: it was for the files that were.
+            if matches!(task.as_ref().map(|t| &t.work), Some(Work::Update(_) | Work::Clean(..))) {
+                self.drop_queued();
+            }
             self.control = None;
             self.close_tries = 0;
             match (task.map(|t| t.work), result) {
@@ -1988,18 +2082,38 @@ impl App {
             }
             self.close_after = false;
         }
-        self.poll_versions();
-        if let Some((rx, key)) = &self.folder_rx
-            && let Ok(picked) = rx.try_recv()
+        // The window closing leaves nothing waiting.
+        if self.closing || self.close_after {
+            self.drop_queued();
+        }
+        // A download or an install asked for while another was under way starts in its turn (it stays
+        // in line while another launcher's clean install holds the folder).
+        if self.task.is_none()
+            && !self.queued.is_empty()
+            && !clean::locked(&self.root.dir)
+            && let Some(work) = self.queued.pop_front()
         {
-            let key = *key;
-            self.folder_rx = None;
-            match (picked, key) {
-                (Some(p), "cache_dir") => self.cache_folder_chosen(p),
-                (Some(p), "data_dir") => self.data_folder_chosen(p),
-                (Some(p), "import") => self.import_picked(&p),
-                (Some(p), _) => self.s.set("game_dir", p.display().to_string().trim_end_matches('\\')),
-                (None, _) => {}
+            self.start_task(work);
+        }
+        self.poll_versions();
+        self.poll_settings_pick();
+        // The folder dialog's answer; a thread that ended without one (it panicked) frees the dialog.
+        if let Some((rx, key)) = &self.folder_rx {
+            let answer = match rx.try_recv() {
+                Ok(picked) => Some(picked),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            };
+            if let Some(picked) = answer {
+                let key = *key;
+                self.folder_rx = None;
+                match (picked, key) {
+                    (Some(p), "cache_dir") => self.cache_folder_chosen(p),
+                    (Some(p), "data_dir") => self.data_folder_chosen(p),
+                    (Some(p), "import") => self.import_picked(&p),
+                    (Some(p), _) => self.s.set("game_dir", p.display().to_string().trim_end_matches('\\')),
+                    (None, _) => {}
+                }
             }
         }
         if let Some(rx) = &self.tdr.1
@@ -2026,7 +2140,7 @@ impl App {
             self.start_check(false);
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        if self.task.is_some() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
+        if self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -2221,6 +2335,7 @@ impl App {
             self.open_search(ctx);
             self.search.text = text;
         }
+        self.open_changed_when_free(ctx);
         // Ctrl+K and Ctrl+F open the search (taken here, before a text field can use them).
         let (k, f) = ctx.input_mut(|i| {
             if i.modifiers.alt {
@@ -2233,7 +2348,7 @@ impl App {
         }
         let play = enter_plays(ctx);
         // Over the search the page keys are not taken (nor Enter: it is the box's).
-        let searching = self.search.open;
+        let searching = self.search.open || self.changed.open;
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt && !searching {
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
@@ -2250,7 +2365,7 @@ impl App {
                 }
             }
         });
-        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
+        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && !self.picking()
     }
 }
 
@@ -2263,10 +2378,7 @@ impl eframe::App for App {
         self.poll(&ctx);
         self.hold_close(&ctx);
         let enter = self.keys(&ctx);
-        let nav_w = {
-            let widest = PAGES.iter().map(|p| ctx.fonts_mut(|f| f.layout_no_wrap(self.t(p.1).to_owned(), head_font(12.5), c::TEXT).size().x)).fold(0.0, f32::max);
-            (12.0 + 44.0 + widest + 24.0).max(224.0)
-        };
+        let nav_w = self.nav_width(&ctx);
         // The side bar the window's full height (the mark at its top, the pages, the supporters),
         // then the footer (the status and PLAY) under the page.
         egui::Panel::left("nav").exact_size(nav_w).resizable(false).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.nav(ui));
@@ -2311,6 +2423,7 @@ impl eframe::App for App {
             self.play(&ctx, 0);
         }
         self.show_search(&ctx);
+        self.show_changed(&ctx);
         if let Some(then) = self.show_dialog(&ctx) {
             self.run(then, &ctx);
             ctx.request_repaint();
@@ -2489,6 +2602,63 @@ mod tests {
             }
             assert!(app.dialogs.is_empty(), "kind {n} left a dialog");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Enter is never a yes to a careful question (an import, the game's options put back): its No
+    /// has the keyboard, so Enter there is a no; its Yes is a click, or Tab and then Enter; and its
+    /// changes scroll by the arrows and the Page keys, whatever the window's size.
+    #[test]
+    fn a_careful_question_is_not_answered_yes_by_enter_and_its_changes_scroll_by_the_keys() {
+        let (dir, mut app) = folder("careful");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        let detail = (0..200).map(|n| format!("Option {n}: Off  ->  On")).collect::<Vec<_>>().join("\n");
+        let key = |key: egui::Key| {
+            let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            vec![event(true), event(false)]
+        };
+        // A frame of the window's questions with `events`: what the question led to, if it was answered.
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events, ..Default::default() };
+            let mut led = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                if let Some(then) = app.show_dialog(ui.ctx()) {
+                    led = Some(then);
+                }
+            });
+            out.textures_delta.clear();
+            led
+        };
+        app.ask_careful("Apply these? Some change.", detail.clone(), Kind::Question, Then::Reset);
+        assert!(frame(&mut app, Vec::new()).is_none() && frame(&mut app, Vec::new()).is_none());
+        assert!(app.dialogs.front().is_some_and(|d| d.careful && d.focused));
+        // The arrows and the Page keys scroll the changes.
+        for _ in 0..3 {
+            assert!(frame(&mut app, key(egui::Key::ArrowDown)).is_none());
+        }
+        let after_arrows = app.dialogs.front().unwrap().scroll;
+        assert!(after_arrows >= 119.0, "{after_arrows}");
+        assert!(frame(&mut app, key(egui::Key::PageDown)).is_none());
+        assert!(app.dialogs.front().unwrap().scroll > after_arrows);
+        assert!(frame(&mut app, key(egui::Key::ArrowUp)).is_none());
+        // Enter is a no, not a yes.
+        let led = frame(&mut app, key(egui::Key::Enter));
+        assert!(matches!(led, Some(Then::Nothing)), "Enter answered yes");
+        assert!(app.dialogs.is_empty());
+        // Tab to its Yes, then Enter: yes.
+        app.ask_careful("Apply these? Some change.", detail, Kind::Question, Then::Reset);
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert!(frame(&mut app, key(egui::Key::Tab)).is_none());
+        let led = frame(&mut app, key(egui::Key::Enter));
+        assert!(matches!(led, Some(Then::Reset)), "Tab and Enter did not say yes");
+        // An ordinary question keeps its Enter as a yes.
+        app.ask("Plain question?", Kind::Question, Then::Reset);
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert!(matches!(frame(&mut app, key(egui::Key::Enter)), Some(Then::Reset)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

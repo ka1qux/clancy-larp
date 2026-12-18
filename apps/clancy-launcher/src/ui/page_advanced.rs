@@ -105,7 +105,7 @@ impl App {
         {
             self.cache_folder_chosen(t);
         }
-        if browse && self.folder_rx.is_none() {
+        if browse && !self.picking() {
             let (tx, rx) = channel();
             let (title, start) = (self.t("cache_folder_note").to_owned(), dir.clone());
             std::thread::spawn(move || {
@@ -147,7 +147,7 @@ impl App {
         {
             self.data_folder_chosen(t);
         }
-        if browse && self.folder_rx.is_none() {
+        if browse && !self.picking() {
             let (tx, rx) = channel();
             let (title, start) = (self.t("data_folder_note").to_owned(), dir.clone());
             std::thread::spawn(move || {

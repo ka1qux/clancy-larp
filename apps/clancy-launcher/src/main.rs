@@ -3,6 +3,7 @@
 //!
 //! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..4` (the
 //! page it opens on); `--search <words>` (the search box open, with those words typed, for a
+//! picture of it); `--changed` (the list of the options changed from their default open, for a
 //! picture of it); `--versions` (Support's list of the published versions open, with `--page 4`);
 //! `--dry-run` (no window: prints what PLAY would write and start, to the
 //! console it was started from); `--update` (no window: what the update button does, told
@@ -26,6 +27,7 @@ mod services;
 mod settings;
 mod system;
 mod texts;
+mod transfer;
 mod ui;
 mod update;
 
@@ -49,6 +51,7 @@ fn main() -> eframe::Result<()> {
     let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<usize>().ok());
     let search = args.iter().position(|a| a == "--search").and_then(|i| args.get(i + 1)).cloned();
     let versions = args.iter().any(|a| a == "--versions");
+    let changed = args.iter().any(|a| a == "--changed");
     // A clean install cut short (the launcher killed in its swap) put right first: the folder may
     // lack `bin\clancy.exe` meanwhile, and would not be taken for a release folder.
     let here = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
@@ -109,6 +112,9 @@ fn main() -> eframe::Result<()> {
             }
             if versions {
                 app.open_versions();
+            }
+            if changed {
+                app.open_changed();
             }
             ui::fonts(&cc.egui_ctx, app.chinese());
             ui::style(&cc.egui_ctx);

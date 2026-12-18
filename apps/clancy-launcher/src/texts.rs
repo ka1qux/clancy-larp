@@ -261,6 +261,22 @@ mod tests {
         }
     }
 
+    /// Support's Settings (export and import), the list of the changed options and the reset of the
+    /// game's own options are written in every language, not borrowed from English.
+    #[test]
+    fn the_settings_texts_are_in_every_language() {
+        let keys = [
+            "b_close", "b_set_export", "b_set_import", "chg_back", "chg_back_named", "chg_go", "chg_go_named", "chg_none", "chg_note", "chg_tip", "chg_title", "chg_values", "grp_settings", "m_reset_game",
+            "m_reset_game_done", "m_reset_game_none", "set_export_failed", "set_export_name", "set_exported", "set_exported_no_game", "set_import_ask", "set_import_bad", "set_import_big", "set_import_done",
+            "set_import_name", "set_import_read", "set_import_same", "set_not_text", "t_reset_game", "t_reset_game_note", "t_share", "t_share_note", "t_share_note_more",
+        ];
+        for lang in Lang::ALL {
+            for key in keys {
+                assert!(table(lang).get(key).is_some_and(|t| !t.trim().is_empty()), "{}: {key}", lang.code());
+            }
+        }
+    }
+
     #[test]
     fn every_backslash_is_an_escape() {
         // A lone backslash is eaten (`logs\prepare.log` showed as `logsprepare.log`): a path's

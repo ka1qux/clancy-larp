@@ -317,8 +317,13 @@ pub fn rtx_series(gpu: &str) -> Option<u32> {
 /// [`displays`] lists them) as an output size the game takes (`<w>x<h>`, even sides, from
 /// 1280x720 to 7680x4320: the layer's own bounds), or `None`: the launcher's "the monitor's own".
 pub fn monitor_resolution(monitor: &str) -> Option<String> {
-    let (w, h) = displays()
-        .into_iter()
+    monitor_resolution_of(&displays(), monitor)
+}
+
+/// [`monitor_resolution`] over the monitors already listed (`all`, as [`displays`] gave them).
+pub fn monitor_resolution_of(all: &[Display], monitor: &str) -> Option<String> {
+    let (w, h) = all
+        .iter()
         .find(|d| if monitor == "primary" { d.primary } else { d.device.eq_ignore_ascii_case(monitor) })
         .map_or_else(|| { let (w, h, _) = screen(); (w, h) }, |d| (d.width, d.height));
     fits_output(w, h).then(|| format!("{w}x{h}"))

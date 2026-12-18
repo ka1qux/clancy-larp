@@ -630,6 +630,54 @@ pub fn pick_folder(title: &str, start: &str, new_folder: bool) -> Option<PathBuf
     }
 }
 
+/// The Windows file dialog, to open a file or (`save`) to name one: the path chosen, `None` where
+/// it was cancelled. `start` is the folder it opens on (where it exists; none: Windows' own choice)
+/// and `name` the file name it offers; only `.ini` files are listed, with the others one choice
+/// away. Like [`pick_folder`] it has no owner and is made to run on a thread of its own.
+pub fn pick_file(title: &str, start: &str, name: &str, save: bool) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use std::os::windows::ffi::OsStringExt;
+    let title = wide(title);
+    // No folder, or one that is not there: null, so that Windows opens where it did last.
+    let start = Path::new(start.trim()).is_dir().then(|| wide(start.trim()));
+    // The extension a name typed without one gets, only where a name is given.
+    let extension = wide("ini");
+    // Pairs of a name and its pattern, ended by an empty one.
+    let filter: Vec<u16> = "INI (*.ini)\0*.ini\0*.*\0*.*\0\0".encode_utf16().collect();
+    // A path may be long: room for 32 K characters, the most Windows names.
+    let mut file = vec![0u16; 32 * 1024];
+    for (slot, unit) in file.iter_mut().zip(name.encode_utf16().take(1024)) {
+        *slot = unit;
+    }
+    // SAFETY: COM for this thread; the structure's strings and the buffer outlive the call, and
+    // `nMaxFile` is the buffer's length.
+    unsafe {
+        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: filter.as_ptr(),
+            nFilterIndex: 1,
+            lpstrFile: file.as_mut_ptr(),
+            nMaxFile: file.len() as u32,
+            lpstrInitialDir: start.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            lpstrTitle: title.as_ptr(),
+            lpstrDefExt: if save { extension.as_ptr() } else { std::ptr::null() },
+            Flags: OFN_EXPLORER | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST },
+            ..Default::default()
+        };
+        let chosen = if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) };
+        if chosen == 0 {
+            return None;
+        }
+    }
+    let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    // The name as Windows has it, not through UTF-8 (a lone surrogate in a name is kept).
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&file[..len])))
+}
+
 /// A Unix time as the user's short date and time (as .NET's `g` format gives it).
 pub fn local_time(unix: i64) -> String {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
