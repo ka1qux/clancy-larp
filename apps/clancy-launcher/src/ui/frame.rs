@@ -22,7 +22,7 @@ impl App {
         card(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, enabled, |ui| {
             changed = match &steps {
                 Some(steps) => step_slider(ui, &values, &labels, steps, &mut cur, default_word),
-                None => picker(ui, key, &values, &labels, &mut cur, 250.0),
+                None => picker(ui, key, &values, &labels, &mut cur, CTL_W),
             };
         });
         if changed || !values.contains(&cur) {
@@ -42,7 +42,7 @@ impl App {
         let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
         let mut changed = false;
         card(ui, self.t("lang_title"), self.t("lang_tip"), true, |ui| {
-            changed = picker(ui, "ui_language", &langs, &names, &mut lang_value, 220.0);
+            changed = picker(ui, "ui_language", &langs, &names, &mut lang_value, CTL_W);
         });
         if changed {
             self.s.set("ui_language", lang_value.as_str());
@@ -237,7 +237,7 @@ impl App {
         // The status on the left: ready, or what is missing (a click shows Home's status).
         let ok = self.ok();
         let status = if ok { self.t("ready") } else { self.t("missing") };
-        let sr = paint_text(ui, pos2(rect.left() + 32.0 + 16.0, rect.center().y), Align2::LEFT_CENTER, status, strong(), if ok { c::TEXT } else { c::ACCENT });
+        let sr = paint_text(ui, pos2(rect.left() + 32.0 + 16.0, rect.center().y), Align2::LEFT_CENTER, status, strong(), if ok { c::TEXT } else { c::ACCENT_TEXT });
         ui.painter().circle_filled(pos2(rect.left() + 32.0 + 4.0, rect.center().y), 4.5, if ok { c::GOOD } else { c::ACCENT });
         let sresp = ui.interact(sr.expand(6.0), ui.scope_id().with("status"), Sense::click());
         if !ok && sresp.on_hover_text(self.t("missing_tip")).clicked() {

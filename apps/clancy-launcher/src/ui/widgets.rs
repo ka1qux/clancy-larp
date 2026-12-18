@@ -1,7 +1,6 @@
 //! The controls every page draws with: headings, cards, switches, lists, buttons, bars.
 
 use super::*;
-use eframe::egui::FontFamily;
 
 /// A time taken as minutes and seconds (`3:07`).
 pub(super) fn clock(d: std::time::Duration) -> String {
@@ -13,46 +12,61 @@ pub(super) fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str
     ui.painter().text(pos, anchor, s, font, color)
 }
 
-/// A section heading: its name in bold, with air above.
+/// The width of `s` on one line in `font`.
+fn text_width(ui: &egui::Ui, s: &str, font: FontId) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font, c::TEXT).size().x)
+}
+
+/// The keyboard's focus on a control drawn here (`rect`, its corner `radius`): 2 points of
+/// FOCUS around it, the corner following. egui's own controls show it by `active.bg_stroke`.
+pub(super) fn focus_ring(ui: &egui::Ui, rect: Rect, radius: u8) {
+    ui.painter().rect_stroke(rect.expand(2.0), CornerRadius::same(radius.saturating_add(2)), Stroke::new(2.0, c::FOCUS), StrokeKind::Inside);
+}
+
+/// A section heading: its name in spaced capitals, with air above.
 pub(super) fn head(ui: &mut egui::Ui, s: &str, first: bool) {
-    ui.add_space(if first { 4.0 } else { 28.0 });
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(3.0, 13.0), Sense::hover());
-        ui.painter().rect_filled(r, CornerRadius::same(1), c::ACCENT);
-        ui.add_space(3.0);
-        ui.label(RichText::new(s.to_uppercase()).font(FontId::new(pt(10.0), FontFamily::Name("cond".into()))).color(c::SUB));
-    });
-    ui.add_space(2.0);
+    ui.add_space(if first { SP_XS } else { SP_XXL });
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&s.to_uppercase(), 0.0, egui::TextFormat { font_id: cond(10.0), color: c::SUB, extra_letter_spacing: 0.6, ..Default::default() });
+    ui.label(job);
+    ui.add_space(SP_SM);
 }
 
 /// A page's title and what it is for, at its top.
 pub(super) fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
-    ui.label(RichText::new(title).font(FontId::new(pt(22.0), FontFamily::Name("cond".into()))).color(c::TEXT));
+    ui.label(RichText::new(title).font(cond(22.0)).color(c::TEXT));
     if !sub.is_empty() {
         ui.label(RichText::new(sub).font(desc()).color(c::SUB));
     }
-    ui.add_space(14.0);
+    ui.add_space(SP_LG);
 }
 
-/// A card: the title and its note on the left, the control on the right.
+/// A card: the title and its note on the left, the control on the right. Off (`enabled`
+/// false), all of it in the dimmed colours.
 pub(super) fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
+    let (title_color, note_color) = if enabled { (c::TEXT, c::SUB) } else { (c::DIM, c::DIM) };
     // A row of the page: no box, a hairline under it.
     let r = egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(2, 13))
+        .inner_margin(egui::Margin::symmetric(0, SP_MD as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Sides::new().shrink_left().spacing(28.0).show(
+            egui::Sides::new().shrink_left().spacing(SP_XL).show(
                 ui,
                 |ui| {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new(title).font(title_font()).color(if enabled { c::TEXT } else { c::DIM }));
+                        // A note in lines short enough to read, however wide the window.
+                        ui.set_max_width(NOTE_W);
+                        ui.spacing_mut().item_spacing.y = SP_XS;
+                        ui.label(RichText::new(title).font(title_font()).color(title_color));
                         if !note.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::SUB)).wrap());
+                            ui.add(egui::Label::new(RichText::new(note).font(desc()).color(note_color)).wrap());
                         }
                     });
                 },
                 |ui| {
+                    if !enabled {
+                        disabled_look(ui.visuals_mut());
+                    }
                     ui.add_enabled_ui(enabled, control);
                 },
             );
@@ -62,41 +76,53 @@ pub(super) fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, co
     ui.add_space(1.0);
 }
 
-/// An on/off switch (42 x 22) with "On"/"Off" beside it; true when it changed.
+/// A control that is off in its own colours (FIELD_OFF, DIM), in place of egui's fade of the
+/// live ones, which would leave it half seen through.
+fn disabled_look(v: &mut egui::Visuals) {
+    v.disabled_alpha = 1.0;
+    v.override_text_color = Some(c::DIM);
+    v.selection.bg_fill = c::OFF;
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+        w.weak_bg_fill = c::FIELD_OFF;
+        w.bg_fill = c::FIELD_OFF;
+        w.bg_stroke = Stroke::new(1.0, c::LINE);
+        w.fg_stroke.color = c::DIM;
+    }
+}
+
+/// An on/off switch (44 x 24) whose knob slides over in the theme's animation time; true when
+/// it changed. `on` and `off` name its state to screen readers.
 pub(super) fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> bool {
-    let _ = (on, off);
     let enabled = ui.is_enabled();
-    let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(48.0, CTL_H), Sense::click());
     let mut changed = false;
     if resp.clicked() {
         *value = !*value;
         changed = true;
     }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, *value, if *value { on } else { off }));
+    let t = ui.ctx().animate_bool_with_time(resp.id, *value, ui.style().animation_time);
     let sw = Rect::from_center_size(rect.center(), vec2(44.0, 24.0));
     let hover = resp.hovered();
     let p = ui.painter();
     let track = if !enabled {
         c::FIELD_OFF
-    } else if *value {
-        if hover { c::ACCENT_HOVER } else { c::ACCENT }
     } else if hover {
-        c::FIELD_HOVER
+        c::FIELD_HOVER.lerp_to_gamma(c::ACCENT_HOVER, t)
     } else {
-        c::FIELD
+        c::FIELD.lerp_to_gamma(c::ACCENT, t)
     };
     p.rect_filled(sw, CornerRadius::same(12), track);
+    // Off, the track's edge, as a field's.
+    if enabled && t < 1.0 {
+        p.rect_stroke(sw, CornerRadius::same(12), Stroke::new(1.0, c::FIELD_LINE.gamma_multiply(1.0 - t)), StrokeKind::Inside);
+    }
     let d = 18.0;
-    let x = if *value { sw.right() - 3.0 - d / 2.0 } else { sw.left() + 3.0 + d / 2.0 };
-    let knob = if !enabled {
-        c::DIM
-    } else if *value {
-        c::WHITE
-    } else {
-        c::SUB
-    };
+    let x = egui::lerp(sw.left() + 3.0 + d / 2.0..=sw.right() - 3.0 - d / 2.0, t);
+    let knob = if enabled { c::SUB.lerp_to_gamma(c::WHITE, t) } else { c::DIM };
     p.circle_filled(pos2(x, sw.center().y), d / 2.0, knob);
     if resp.has_focus() {
-        ui.painter().rect_stroke(sw.expand(2.0), CornerRadius::same(14), Stroke::new(1.0, c::FOCUS), StrokeKind::Outside);
+        focus_ring(ui, sw, 12);
     }
     changed
 }
@@ -123,21 +149,49 @@ fn step_number(value: &str) -> Option<f64> {
 
 /// A slider over the steps `steps` of `values` (from [`slider_steps`]) with the step's label
 /// beside it, and a Default button where the list has a value that is no number; true when
-/// `current` changed.
+/// `current` changed. The label and the slider together are CTL_W wide, the button left of them.
 pub(super) fn step_slider(ui: &mut egui::Ui, values: &[String], labels: &[String], steps: &[usize], current: &mut String, default_word: &str) -> bool {
+    const DASH: &str = "\u{2014}";
     let default = values.iter().position(|v| step_number(v).is_none());
     let at = steps.iter().position(|&i| values[i] == *current);
+    let enabled = ui.is_enabled();
     let mut changed = false;
-    // The row's right side runs right to left: the value, the slider, then Default.
+    // The label's room: its widest, so that the slider stays put as the label changes.
+    let font = value_font();
+    let label_w = steps.iter().map(|&i| labels[i].as_str()).chain([default_word, DASH]).map(|l| text_width(ui, l, font.clone())).fold(0.0, f32::max).ceil();
+    let rail_w = (CTL_W - label_w - ui.spacing().item_spacing.x).max(96.0);
+    let default_font = small();
+    let default_w = (text_width(ui, default_word, default_font.clone()) + 2.0 * SP_MD).max(64.0).ceil();
+    // The row's right side runs right to left: the label, the slider, then Default.
     ui.horizontal(|ui| {
         // At the list's default (no number): the word, not a step.
-        let label = at.map_or_else(|| if default.is_some() { default_word.to_owned() } else { "\u{2014}".to_owned() }, |a| labels[steps[a]].clone());
-        ui.add_sized(vec2(64.0, 30.0), egui::Label::new(RichText::new(label).font(strong()).color(if at.is_some() { c::TEXT } else { c::SUB })));
+        let label = at.map_or_else(|| if default.is_some() { default_word.to_owned() } else { DASH.to_owned() }, |a| labels[steps[a]].clone());
+        let color = if !enabled {
+            c::DIM
+        } else if at.is_some() {
+            c::TEXT
+        } else {
+            c::SUB
+        };
+        ui.allocate_ui_with_layout(vec2(label_w, CTL_H), Layout::right_to_left(Align::Center), |ui| {
+            ui.set_min_size(vec2(label_w, CTL_H));
+            ui.add(egui::Label::new(RichText::new(label).font(font.clone()).color(color)).wrap_mode(egui::TextWrapMode::Extend));
+        });
         let mut idx = at.unwrap_or(steps.len() / 2);
-        let r = ui.add_sized(
-            vec2(200.0, 30.0),
-            egui::Slider::new(&mut idx, 0..=steps.len() - 1).show_value(false).handle_shape(egui::style::HandleShape::Circle).trailing_fill(at.is_some()),
-        );
+        let r = ui
+            .scope(|ui| {
+                slider_look(ui.visuals_mut(), enabled);
+                ui.spacing_mut().slider_rail_height = 6.0;
+                // egui's knob is 2/5 of the slider's height: 18 points across, as the switch's.
+                ui.add_sized(
+                    vec2(rail_w, 18.0 * 2.5 / 2.0),
+                    egui::Slider::new(&mut idx, 0..=steps.len() - 1).show_value(false).handle_shape(egui::style::HandleShape::Circle).trailing_fill(at.is_some()),
+                )
+            })
+            .inner;
+        if r.has_focus() {
+            focus_ring(ui, r.rect, R_MD);
+        }
         if r.changed() && values[steps[idx]] != *current {
             *current = values[steps[idx]].clone();
             changed = true;
@@ -146,24 +200,41 @@ pub(super) fn step_slider(ui: &mut egui::Ui, values: &[String], labels: &[String
         // so that the slider does not move.
         if let Some(d) = default {
             if at.is_some() {
-                let b = egui::Button::new(RichText::new(default_word).font(small()).color(c::SUB))
-                    .fill(c::FIELD)
+                let b = egui::Button::new(RichText::new(default_word).font(default_font).color(if enabled { c::SUB } else { c::DIM }))
+                    .fill(if enabled { c::FIELD } else { c::FIELD_OFF })
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(vec2(64.0, 26.0));
-                if ui.add(b).clicked() {
+                    .corner_radius(CornerRadius::same(R_MD))
+                    .min_size(vec2(default_w, CTL_H_SM));
+                let b = ui.add(b);
+                if b.has_focus() {
+                    focus_ring(ui, b.rect, R_MD);
+                }
+                if b.clicked() {
                     *current = values[d].clone();
                     changed = true;
                 }
             } else {
-                ui.add_space(64.0);
+                ui.add_space(default_w);
             }
         }
     });
     changed
 }
 
-/// A list of choices (250 wide); true when it changed.
+/// A slider in the theme's colours: a FIELD_LINE rail, red up to the knob, the knob ringed in
+/// TEXT at rest and filled under the pointer (egui paints the rail and the resting knob both
+/// in `inactive.bg_fill`).
+fn slider_look(v: &mut egui::Visuals, enabled: bool) {
+    v.widgets.inactive.bg_fill = if enabled { c::FIELD_LINE } else { c::FIELD_OFF };
+    v.widgets.inactive.fg_stroke = Stroke::new(2.0, if enabled { c::TEXT } else { c::DIM });
+    v.widgets.hovered.bg_fill = c::TEXT;
+    v.widgets.hovered.fg_stroke = Stroke::new(2.0, c::TEXT);
+    v.widgets.active.bg_fill = c::WHITE;
+    v.widgets.active.fg_stroke = Stroke::new(2.0, c::WHITE);
+    v.selection.bg_fill = if enabled { c::ACCENT } else { c::OFF };
+}
+
+/// A list of choices, CTL_W wide (or `width`, if wider); true when it changed.
 pub(super) fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], current: &mut String, width: f32) -> bool {
     // Two or three short choices: a segmented control, every choice in sight.
     if (2..=3).contains(&labels.len()) && labels.iter().all(|l| l.chars().count() <= 16) {
@@ -172,11 +243,22 @@ pub(super) fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[S
     let index = values.iter().position(|v| v == current).unwrap_or(0);
     let shown = labels.get(index).cloned().unwrap_or_default();
     let mut picked = index;
-    egui::ComboBox::from_id_salt(id).width(width).height(400.0).selected_text(RichText::new(shown).font(body())).show_ui(ui, |ui| {
-        for (i, l) in labels.iter().enumerate() {
-            ui.selectable_value(&mut picked, i, RichText::new(l).font(body()));
-        }
-    });
+    egui::ComboBox::from_id_salt(id)
+        .width(width.max(CTL_W))
+        .height(400.0)
+        .icon(|ui, rect, visuals, open| chevron(ui, rect, visuals.fg_stroke.color, open))
+        .selected_text(RichText::new(shown).font(body()))
+        .show_ui(ui, |ui| {
+            list_look(ui.visuals_mut());
+            for (i, l) in labels.iter().enumerate() {
+                let r = ui.selectable_value(&mut picked, i, RichText::new(l).font(body()));
+                // The chosen one: a red mark at its left.
+                if picked == i {
+                    let mark = Rect::from_min_size(pos2(r.rect.left(), r.rect.top() + 6.0), vec2(2.0, r.rect.height() - 12.0));
+                    ui.painter().rect_filled(mark, CornerRadius::same(1), c::ACCENT);
+                }
+            }
+        });
     if (picked != index || values.get(index) != Some(current)) && picked < values.len() {
         *current = values[picked].clone();
         return true;
@@ -184,29 +266,63 @@ pub(super) fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[S
     false
 }
 
-/// Choices side by side in one pill, the chosen one in the accent; true when it changed.
+/// A list's arrow: a chevron down, up while the list is open.
+fn chevron(ui: &egui::Ui, rect: Rect, color: Color32, open: bool) {
+    let m = rect.center();
+    let (w, h) = (rect.width() * 0.3, rect.width() * 0.15);
+    let h = if open { -h } else { h };
+    ui.painter().add(egui::Shape::line(vec![pos2(m.x - w, m.y - h), pos2(m.x, m.y + h), pos2(m.x + w, m.y - h)], Stroke::new(1.5, color)));
+}
+
+/// A list's choices: the chosen one on FIELD_HOVER (its red mark drawn by [`picker`]), not on
+/// the accent; no outline but the keyboard's focus; small corners.
+fn list_look(v: &mut egui::Visuals) {
+    v.selection.bg_fill = c::FIELD_HOVER;
+    v.selection.stroke = Stroke::new(1.0, c::TEXT);
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    v.widgets.hovered.bg_stroke = Stroke::NONE;
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+        w.corner_radius = CornerRadius::same(R_SM);
+    }
+}
+
+/// Choices side by side in one pill, the chosen one in red; true when it changed.
 /// `id` is the row's own on its page: the rows of a page share a scope, and of two controls with
 /// the same id a click on one is a click on both.
 fn segmented(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], current: &mut String) -> bool {
+    // The pill CTL_H tall, its choices CTL_H_SM, as much space around them.
+    const INSET: f32 = (CTL_H - CTL_H_SM) / 2.0;
     let font = strong();
-    let widths: Vec<f32> = labels.iter().map(|l| ui.fonts_mut(|f| f.layout_no_wrap(l.clone(), font.clone(), c::TEXT).size().x) + 26.0).collect();
-    let total: f32 = widths.iter().sum::<f32>() + 8.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(total, 36.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(9), c::FIELD);
-    let mut x = rect.left() + 4.0;
+    let enabled = ui.is_enabled();
+    let widths: Vec<f32> = labels.iter().map(|l| text_width(ui, l, font.clone()) + SP_XL).collect();
+    let total: f32 = widths.iter().sum::<f32>() + 2.0 * INSET;
+    let (rect, _) = ui.allocate_exact_size(vec2(total, CTL_H), Sense::hover());
+    let (fill, edge) = if enabled { (c::FIELD, c::FIELD_LINE) } else { (c::FIELD_OFF, c::LINE) };
+    ui.painter().rect(rect, CornerRadius::same(R_MD), fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+    let mut x = rect.left() + INSET;
     let mut changed = false;
     for (i, (label, w)) in labels.iter().zip(&widths).enumerate() {
-        let r = Rect::from_min_size(pos2(x, rect.top() + 4.0), vec2(*w, 28.0));
+        let r = Rect::from_min_size(pos2(x, rect.top() + INSET), vec2(*w, CTL_H_SM));
         let resp = ui.interact(r, ui.scope_id().with(("seg", id, i)), Sense::click());
         let sel = values.get(i) == Some(current);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, sel, label));
         if sel {
-            ui.painter().rect_filled(r, CornerRadius::same(7), c::ACCENT);
-        } else if resp.hovered() && ui.is_enabled() {
-            ui.painter().rect_filled(r, CornerRadius::same(7), c::FIELD_HOVER);
+            ui.painter().rect_filled(r, CornerRadius::same(R_SM), if enabled { c::ACCENT_SMALL } else { c::OFF });
+        } else if resp.hovered() && enabled {
+            ui.painter().rect_filled(r, CornerRadius::same(R_SM), c::FIELD_HOVER);
         }
-        let color = if !ui.is_enabled() { c::DIM } else if sel { c::WHITE } else { c::SUB };
+        let color = if !enabled {
+            c::DIM
+        } else if sel {
+            c::WHITE
+        } else {
+            c::SUB
+        };
         paint_text(ui, r.center(), Align2::CENTER_CENTER, label, font.clone(), color);
-        if resp.clicked() && !sel && ui.is_enabled() {
+        if resp.has_focus() {
+            focus_ring(ui, r, R_SM);
+        }
+        if resp.clicked() && !sel && enabled {
             *current = values[i].clone();
             changed = true;
         }
@@ -215,33 +331,39 @@ fn segmented(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], 
     changed
 }
 
-/// A button: the accent's (`primary`) or the fields' colours.
+/// A button: the accent's (`primary`) or the fields' colours, words in the same font either
+/// way. Its height is one of the two controls' heights: CTL_H_SM for a `height` up to it,
+/// CTL_H for any taller.
 pub(super) fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
-    let (fill, stroke, color) = if primary {
-        (if enabled { c::ACCENT } else { c::OFF }, Stroke::NONE, if enabled { c::WHITE } else { c::DIM })
-    } else {
-        (if enabled { c::FIELD } else { c::FIELD_OFF }, Stroke::NONE, if enabled { c::TEXT } else { c::DIM })
+    let height = if height <= CTL_H_SM { CTL_H_SM } else { CTL_H };
+    let (fill, color) = match (primary, enabled) {
+        (true, true) => (c::ACCENT_SMALL, c::WHITE),
+        (true, false) => (c::OFF, c::DIM),
+        (false, true) => (c::FIELD, c::TEXT),
+        (false, false) => (c::FIELD_OFF, c::DIM),
     };
-    let b = egui::Button::new(RichText::new(s).color(color).font(if primary { cond(15.0) } else { strong() }))
+    let b = egui::Button::new(RichText::new(s).color(color).font(strong()))
         .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(R_MD))
         .min_size(vec2(min_width, height));
     let r = ui.add(b);
     if primary && enabled && r.hovered() {
-        ui.painter().rect_filled(r.rect, CornerRadius::same(8), Color32::from_white_alpha(14));
+        ui.painter().rect_filled(r.rect, CornerRadius::same(R_MD), c::SHEEN);
+    }
+    if r.has_focus() {
+        focus_ring(ui, r.rect, R_MD);
     }
     r
 }
 
-/// An information bar (`warn`: the warning's colour and glyph).
 /// The medal of the `n`th supporter (from 0): gold, silver, bronze, then the plain field.
 pub(super) fn medal_colour(n: usize) -> Color32 {
     match n {
-        0 => Color32::from_rgb(0xE8, 0xB9, 0x31),
-        1 => Color32::from_rgb(0xB8, 0xC0, 0xCC),
-        2 => Color32::from_rgb(0xC9, 0x81, 0x4A),
+        0 => c::MEDAL_GOLD,
+        1 => c::MEDAL_SILVER,
+        2 => c::MEDAL_BRONZE,
         _ => c::FIELD_HOVER,
     }
 }
@@ -249,31 +371,44 @@ pub(super) fn medal_colour(n: usize) -> Color32 {
 /// A key cap (a key's name on a rounded key), clicked to change it; `waiting` lights it.
 pub(super) fn keycap(ui: &mut egui::Ui, s: &str, waiting: bool, known: bool) -> egui::Response {
     let font = strong();
-    let w = ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), c::TEXT).size().x).max(30.0) + 22.0;
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    let w = text_width(ui, s, font.clone()).max(30.0) + 22.0;
+    let (r, resp) = ui.allocate_exact_size(vec2(w, CTL_H_SM), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), s));
     let p = ui.painter();
     let fill = if resp.hovered() { c::FIELD_HOVER } else { c::FIELD };
-    p.rect_filled(r, CornerRadius::same(7), fill);
+    p.rect_filled(r, CornerRadius::same(R_SM), fill);
     // The key's lower edge, as on a real key.
     p.hline(r.left() + 4.0..=r.right() - 4.0, r.bottom() - 0.5, Stroke::new(1.0, c::FIELD_LINE));
     if waiting {
-        p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.5, c::ACCENT), StrokeKind::Inside);
+        p.rect_stroke(r, CornerRadius::same(R_SM), Stroke::new(1.5, c::ACCENT), StrokeKind::Inside);
     }
     paint_text(ui, r.center(), Align2::CENTER_CENTER, s, font, if known { c::TEXT } else { c::DIM });
+    if resp.has_focus() {
+        focus_ring(ui, r, R_SM);
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A bar of words with a glyph: a warning (`warn`) on WARN's tint with a WARN edge at its
+/// left, or information on the field's colour.
 pub(super) fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
-    egui::Frame::new().fill(c::FIELD).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin { left: 44, right: 16, top: 12, bottom: 12 }).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::BANNER_TEXT)).wrap());
-        let r = ui.min_rect();
-        let outer = r.expand2(vec2(0.0, 11.0));
-        let left = outer.left() - 44.0;
-        let _ = outer;
-        paint_text(ui, pos2(left + 24.0, outer.center().y), Align2::CENTER_CENTER, if warn { "\u{E7BA}" } else { "\u{E946}" }, icon(11.0), if warn { c::WARN } else { c::SUB });
-    });
-    ui.add_space(6.0);
+    let r = egui::Frame::new()
+        .fill(if warn { c::WARN_BG } else { c::FIELD })
+        .corner_radius(CornerRadius::same(R_MD))
+        .inner_margin(egui::Margin { left: 44, right: SP_LG as i8, top: SP_MD as i8, bottom: SP_MD as i8 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::BANNER_TEXT)).wrap());
+        })
+        .response
+        .rect;
+    if warn {
+        // The bar's own rounded shape cut to its first 3 points, so that the edge follows the corners.
+        let edge = Rect::from_min_max(r.min, pos2(r.left() + 3.0, r.bottom()));
+        ui.painter().with_clip_rect(edge).rect_filled(r, CornerRadius::same(R_MD), c::WARN);
+    }
+    paint_text(ui, pos2(r.left() + 24.0, r.center().y), Align2::CENTER_CENTER, if warn { "\u{E7BA}" } else { "\u{E946}" }, icon(11.0), if warn { c::WARN } else { c::SUB });
+    ui.add_space(SP_SM);
 }
 
 #[cfg(test)]
