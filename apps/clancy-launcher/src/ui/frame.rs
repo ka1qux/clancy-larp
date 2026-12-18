@@ -160,7 +160,7 @@ impl App {
             }
             // A new version: a red dot on Home, where its update row is (and its block says it).
             let p = ui.painter();
-            if PAGES[n].0 == "home" && matches!(self.check, Check::New(_)) {
+            if PAGES[n].0 == "home" && self.check.release().is_some() {
                 p.circle_filled(pos2(r.right() - 16.0, r.center().y), 4.0, c::ACCENT);
             }
             paint_text(ui, pos2(r.left() + 22.0, r.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), if sel { c::ACCENT } else { c::SUB });

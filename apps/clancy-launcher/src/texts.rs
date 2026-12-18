@@ -255,7 +255,7 @@ mod tests {
                     assert!(".!?。！？".contains(last), "{}: {note} ends in {last:?}: {each}", lang.code());
                 }
             }
-            for key in ["jump_to", "os_na", "m_deps_first_detail"] {
+            for key in ["jump_to", "os_na", "m_deps_first_detail", "upd_idle", "upd_installed", "upd_checked_now", "upd_checked_min", "upd_checked_hour"] {
                 assert!(table(lang).contains_key(key), "{}: {key}", lang.code());
             }
         }

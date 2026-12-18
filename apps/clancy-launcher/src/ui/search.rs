@@ -73,6 +73,7 @@ const SECTIONS: &[(usize, &str, Need)] = &[
     (MODS, "grp_fg_tools", Need::Always),
     (MODS, "grp_native_keys", Need::Always),
     (MODS, "grp_mods", Need::Always),
+    (SUPPORT, "t_update", Need::Always),
     (SUPPORT, "grp_launcher_lang", Need::Always),
     (SUPPORT, "grp_files", Need::Always),
     (SUPPORT, "grp_cache", Need::Always),
@@ -146,7 +147,9 @@ const ROWS: &[Row] = &[
     row(MODS, "grp_native_keys", "native_keys", "native_keys_note"),
     row(MODS, "grp_mods", "mods_load", "mods_load_note"),
     row(MODS, "grp_mods", "mods_folders", "mods_folders_note"),
-    // Support, with the advanced options.
+    // Support, with the advanced options: the version and its updates first.
+    row(SUPPORT, "t_update", "upd_installed", ""),
+    row(SUPPORT, "t_update", "upd_tests", "upd_tests_note"),
     row(SUPPORT, "grp_launcher_lang", "lang_title", "lang_tip"),
     row(SUPPORT, "grp_files", "save_backup", "save_backup_note"),
     row(SUPPORT, "grp_files", "data_folder", "data_folder_note"),
@@ -162,8 +165,6 @@ const ROWS: &[Row] = &[
     row(SUPPORT, "grp_launcher", "t_reset", "t_reset_note"),
     row(SUPPORT, "grp_launcher", "t_page", "t_page_note"),
     row(SUPPORT, "grp_launcher", "t_donate", "t_donate_note"),
-    row(SUPPORT, "grp_launcher", "t_update", ""),
-    row(SUPPORT, "grp_launcher", "upd_tests", "upd_tests_note"),
     row(SUPPORT, "grp_debug", "perf", "perf_note"),
     row(SUPPORT, "grp_debug", "metrics", "metrics_note"),
     row(SUPPORT, "grp_audio", "audio_lock", "audio_lock_note"),

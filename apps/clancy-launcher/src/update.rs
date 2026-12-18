@@ -2,6 +2,7 @@
 //! none: it answers 60 requests an hour per address), and the update installed over this folder.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::paths::{LAUNCHER_EXE, RELEASE_API, RELEASE_DOWNLOAD, RELEASE_LATEST, RELEASES_API, REPO_URL, Root};
 use crate::services::robocopy;
@@ -215,9 +216,104 @@ pub fn tidy(root: &Root) {
     }
 }
 
+/// How long a launcher left open waits to look for a newer version again.
+pub const RECHECK_EVERY: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// A window brought back to the front looks again when the last look is this old. It is also the
+/// least there is between two looks: the test channel asks GitHub's API, which answers 60
+/// requests an hour per address (a look every 30 minutes is two of them).
+pub const RECHECK_ON_FOCUS: Duration = Duration::from_secs(30 * 60);
+
+/// What decides whether the open launcher looks for a newer version now ([`Recheck::due`]). All
+/// of it is given, the time too, so that the answer is a function of these and nothing else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Recheck {
+    /// The check is on (`update_check` in `launcher.ini`).
+    pub on: bool,
+    /// A packaged launcher: a source tree has nothing to update.
+    pub packaged: bool,
+    /// A download or a look is under way.
+    pub busy: bool,
+    /// A newer version is known already: it stays on the pages (a look for a still newer one
+    /// keeps it shown, and a failed one gives it back), and no look of the launcher's own is made.
+    pub known: bool,
+    /// This folder's game is running.
+    pub game_running: bool,
+    /// The window just came back to the front.
+    pub focus_gained: bool,
+    /// How long ago the last look ended, whether it found, found nothing or failed (a failed
+    /// look counts: else an offline PC would ask again at every frame); `None`: no look yet (the
+    /// first is the start's).
+    pub since: Option<Duration>,
+}
+
+impl Recheck {
+    /// Whether to look now: every [`RECHECK_EVERY`], and at the window's return to the front once
+    /// the last look is [`RECHECK_ON_FOCUS`] old; never while it is off, a download or a look
+    /// is under way, a newer version is known or the game runs.
+    pub fn due(&self) -> bool {
+        if !self.on || !self.packaged || self.busy || self.known || self.game_running {
+            return false;
+        }
+        self.since.is_some_and(|since| since >= RECHECK_EVERY || (self.focus_gained && since >= RECHECK_ON_FOCUS))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    /// A launcher that may look: on, packaged, idle, the last look `minutes` ago.
+    fn open(minutes: u32) -> Recheck {
+        Recheck { on: true, packaged: true, since: Some(MIN * minutes), ..Recheck::default() }
+    }
+
+    /// L3: every three hours on its own, and at the window's return after 30 minutes; never
+    /// before, and nothing with no look yet (the start's own comes first).
+    #[test]
+    fn an_open_launcher_looks_every_three_hours_and_at_the_windows_return() {
+        assert!(RECHECK_ON_FOCUS >= 30 * MIN && RECHECK_EVERY >= RECHECK_ON_FOCUS);
+        assert!(!open(179).due());
+        assert!(open(180).due());
+        assert!(open(24 * 60).due());
+        // The return to the front: only once the last look is half an hour old.
+        let back = |minutes| Recheck { focus_gained: true, ..open(minutes) };
+        assert!(!back(0).due());
+        assert!(!back(29).due());
+        assert!(back(30).due());
+        assert!(back(90).due());
+        // Without the return, half an hour is nothing.
+        assert!(!open(30).due() && !open(150).due());
+        // No look yet: nobody asks (the first look is the start's).
+        assert!(!Recheck { since: None, focus_gained: true, ..open(0) }.due());
+    }
+
+    /// The test channel's GitHub API allows 60 requests an hour: a failed look is a look (it is
+    /// stamped as one), so an offline PC does not ask again at each frame or each click on the window.
+    #[test]
+    fn a_look_that_failed_waits_as_long_as_one_that_found_nothing() {
+        // A failure ended a minute ago: not due by the timer, nor by the window's return.
+        assert!(!open(1).due());
+        assert!(!Recheck { focus_gained: true, ..open(1) }.due());
+        // And the shortest wait between two looks is the half hour, whatever came before.
+        assert!((0..30).all(|m| !Recheck { focus_gained: true, ..open(m) }.due()));
+    }
+
+    /// Nothing starts a look while it is off, in a source tree, with a download or a look under way,
+    /// a newer version known, or the game running; and it is due again as soon as that is over.
+    #[test]
+    fn nothing_looks_while_something_is_in_the_way() {
+        let due = || Recheck { focus_gained: true, ..open(4 * 60) };
+        assert!(due().due());
+        assert!(!Recheck { on: false, ..due() }.due(), "the check is off");
+        assert!(!Recheck { packaged: false, ..due() }.due(), "a source tree");
+        assert!(!Recheck { busy: true, ..due() }.due(), "a task or a look under way");
+        assert!(!Recheck { known: true, ..due() }.due(), "a newer version known");
+        assert!(!Recheck { game_running: true, ..due() }.due(), "the game runs");
+        assert!(Recheck { game_running: false, busy: false, ..due() }.due());
+    }
 
     #[test]
     fn versions_and_tags() {

@@ -4,7 +4,7 @@ use super::*;
 
 impl App {
     pub(super) fn page_game(&mut self, ui: &mut egui::Ui) {
-        if let Check::New(r) = &self.check {
+        if let Some(r) = self.check.release() {
             let mut title = fmt(self.t("home_upd"), &[&r.version_text()]);
             if r.is_test() {
                 title = format!("{title} ({})", self.t("upd_tests"));

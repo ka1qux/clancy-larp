@@ -1,7 +1,7 @@
 //! The five pages the side bar shows, made of the older pages' parts: Home (the game folder,
 //! the suggestion, updates and the status), Graphics (the window and the picture), Controls,
-//! Mods (since 1.9; F10's own options are at the end of Graphics and Controls) and Support (logs, saves, the cache,
-//! the GPU timeout, the launcher, and the advanced options behind a switch).
+//! Mods (since 1.9; F10's own options are at the end of Graphics and Controls) and Support (the version and its
+//! updates, logs, saves, the cache, the GPU timeout, the launcher, and the advanced options behind a switch).
 
 use super::*;
 
@@ -33,9 +33,9 @@ impl App {
             let ok = self.ok();
             let title = if ok { self.t("hero_ready") } else { self.t("hero_missing") };
             ui.label(RichText::new(title.to_uppercase()).font(cond(24.0)).color(c::TEXT));
-            match &self.check {
+            match self.check.release() {
                 // A new version: a link to its row on this page (the red dot on Home says it too).
-                Check::New(r) => {
+                Some(r) => {
                     let link = ui.add(egui::Link::new(RichText::new(fmt(self.t("upd_banner"), &[&r.version_text()])).font(desc()).color(c::ACCENT_TEXT)));
                     if link.has_focus() {
                         focus_ring(ui, link.rect, R_SM);
@@ -44,7 +44,7 @@ impl App {
                         self.upd_scroll = true;
                     }
                 }
-                _ => {
+                None => {
                     ui.label(RichText::new(fmt(self.t("hero_sub"), &[&self.root.version])).font(desc()).color(c::SUB));
                 }
             }
@@ -196,7 +196,10 @@ impl App {
     }
 
     pub(super) fn page_support(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_launcher_lang"), true);
+        // The version and its updates first: where a player comes to see which one this is, and
+        // to look for a newer one.
+        self.update_section(ui);
+        head(ui, self.t("grp_launcher_lang"), false);
         self.language_row(ui);
         ui.add_space(12.0);
         self.page_tools(ui);

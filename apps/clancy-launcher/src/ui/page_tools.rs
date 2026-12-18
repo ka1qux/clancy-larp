@@ -37,8 +37,96 @@ impl App {
         }
     }
 
+    /// Support's top: the version installed, what the last look for a newer one found and when,
+    /// and the button to look now (with a new one found, its notes and its update), then the test
+    /// channel's switch. It shows the state and the action; Home keeps its own card for a new
+    /// version, and the red dot of the side bar leads there.
+    pub(super) fn update_section(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("t_update"), true);
+        let title = self.t("upd_installed");
+        let version = format!("v{}", self.root.version);
+        // What the last look found, in the colour of its weight; a new one's words are bold.
+        let (state, ink) = match &self.check {
+            Check::Idle => (self.t("upd_idle").to_owned(), c::SUB),
+            Check::Checking { .. } => (self.t("upd_checking").to_owned(), c::SUB),
+            Check::Latest => (self.t("upd_latest").to_owned(), c::GOOD),
+            Check::New(r) if r.is_test() => (format!("{} ({})", fmt(self.t("home_upd"), &[&r.version_text()]), self.t("upd_tests")), c::ACCENT_TEXT),
+            Check::New(r) => (fmt(self.t("home_upd"), &[&r.version_text()]), c::ACCENT_TEXT),
+            Check::Failed(e) => (fmt(self.t("upd_failed"), &[e]), c::WARN),
+            Check::Dev => (self.t("upd_dev").to_owned(), c::SUB),
+        };
+        // When the last look that got an answer was: said with what it found, not with a failure
+        // (which got none), nor while a look is under way, nor in a source tree.
+        let ago = match (&self.check, self.looked) {
+            (Check::Latest | Check::New(_), Some(at)) => {
+                let (key, n) = ago_words(at.elapsed());
+                Some(fmt(self.t(key), &[&n.to_string()]))
+            }
+            _ => None,
+        };
+        // A new version's buttons stay while a look for a still newer one is under way.
+        let new = self.check.release().map(|r| (fmt(self.t("b_update"), &[&r.version_text()]), r.notes_url()));
+        let can = !matches!(self.check, Check::Dev | Check::Checking { .. }) && self.task.is_none();
+        let (mut check, mut update, mut notes) = (false, false, false);
+        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_LG)).inner_margin(egui::Margin::symmetric(SP_LG as i8, SP_MD as i8));
+        let card = frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Sides::new().shrink_left().spacing(SP_XL).show(
+                ui,
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = SP_XS;
+                        // Lines of their own height (a row is a control's, CTL_H, at the least).
+                        ui.spacing_mut().interact_size.y = 0.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = SP_SM;
+                            ui.label(RichText::new(title).font(desc()).color(c::SUB));
+                            ui.label(RichText::new(&version).font(cond(18.0)).color(c::TEXT));
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = SP_MD;
+                            let font = if matches!(self.check, Check::New(_)) { strong() } else { desc() };
+                            ui.add(egui::Label::new(RichText::new(&state).font(font).color(ink)).wrap());
+                            if let Some(ago) = &ago {
+                                ui.add(egui::Label::new(RichText::new(ago).font(desc()).color(c::SUB)).wrap());
+                            }
+                        });
+                    });
+                },
+                |ui| {
+                    check = ui.add_enabled_ui(can, |ui| button(ui, self.t("b_check"), false, 120.0, CTL_H)).inner.clicked();
+                },
+            );
+            // A new version: what to do about it, under the words.
+            if let Some((label, _)) = &new {
+                ui.add_space(SP_MD);
+                // Wrapping: in a narrow window, or a language with long words, the second button goes under.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = SP_SM;
+                    update = ui.add_enabled_ui(self.task.is_none(), |ui| button(ui, label, true, 120.0, CTL_H)).inner.on_hover_text(self.t("home_upd_note")).clicked();
+                    notes = button(ui, self.t("b_notes"), false, 120.0, CTL_H).clicked();
+                });
+            }
+        });
+        seek(ui, title, card.response.rect, false);
+        ui.add_space(SP_XS);
+        // The test channel: test builds (pre-releases) offered as updates too; a look again when
+        // it changes.
+        let tests_were = self.s.on("update_tests");
+        self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
+        if (tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev)) || check {
+            self.start_check(true);
+        }
+        if update {
+            self.on_update();
+        }
+        if notes && let Some((_, url)) = &new {
+            paths::open(url);
+        }
+    }
+
     pub(super) fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_report", "b_reset", "b_check", "b_import", "b_tdr_raise", "b_tdr_reset", "b_donate", "donate_kofi", "b_pix_copy"];
+        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_report", "b_reset", "b_import", "b_tdr_raise", "b_tdr_reset", "b_donate", "donate_kofi", "b_pix_copy"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
         let layer = self.root.layer.clone();
         // The game's last crash, with what to try for its kind and the report.
@@ -157,43 +245,7 @@ impl App {
                 act = "kofi";
             }
         });
-        let note = format!(
-            "{}{}",
-            fmt(self.t("upd_current"), &[&self.root.version]),
-            match &self.check {
-                Check::Idle => String::new(),
-                Check::Checking(_) => self.t("upd_checking").to_owned(),
-                Check::Latest => self.t("upd_latest").to_owned(),
-                Check::New(r) => fmt(self.t("upd_new"), &[&r.version_text()]),
-                Check::Failed(e) => fmt(self.t("upd_failed"), &[e]),
-                Check::Dev => self.t("upd_dev").to_owned(),
-            }
-        );
-        let upd_label = match &self.check {
-            Check::New(r) => fmt(self.t("b_update"), &[&r.version_text()]),
-            _ => self.t("b_check").to_owned(),
-        };
-        let can = !matches!(self.check, Check::Dev | Check::Checking(_)) && self.task.is_none();
-        card(ui, self.t("t_update"), &note, true, |ui| {
-            ui.add_enabled_ui(can, |ui| {
-                if button(ui, &upd_label, false, bw, 32.0).clicked() {
-                    act = "update";
-                }
-            });
-            if let Check::New(r) = &self.check
-                && button(ui, self.t("b_notes"), false, bw, 32.0).clicked()
-            {
-                paths::open(&r.notes_url());
-            }
-        });
-        // The test channel: test builds (pre-releases) offered as updates too; a check again
-        // when it changes.
-        let tests_were = self.s.on("update_tests");
-        self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
-        if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
-            self.start_check();
-        }
-        // The update's progress is in the footer, whatever the page.
+        // The update's progress is in the footer, whatever the page (the updates are Support's top).
         if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
@@ -265,8 +317,256 @@ impl App {
                 ui.ctx().copy_text(paths::PIX_CODE.to_owned());
                 self.say(self.t("m_pix_copied"), Kind::Info);
             }
-            "update" => self.on_update(),
             _ => {}
         }
+    }
+}
+
+/// How long ago a look ended, as the text key of its words and the number they hold: just now
+/// under a minute, minutes under an hour, then hours.
+fn ago_words(since: std::time::Duration) -> (&'static str, u64) {
+    let minutes = since.as_secs() / 60;
+    match minutes {
+        0 => ("upd_checked_now", 0),
+        1..=59 => ("upd_checked_min", minutes),
+        _ => ("upd_checked_hour", minutes / 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::super::tests::folder;
+    use super::*;
+
+    #[test]
+    fn a_look_is_told_in_minutes_then_hours() {
+        let at = |secs| ago_words(Duration::from_secs(secs));
+        assert_eq!(at(0), ("upd_checked_now", 0));
+        assert_eq!(at(59), ("upd_checked_now", 0));
+        assert_eq!(at(60), ("upd_checked_min", 1));
+        assert_eq!(at(5 * 60 + 30), ("upd_checked_min", 5));
+        assert_eq!(at(59 * 60 + 59), ("upd_checked_min", 59));
+        assert_eq!(at(60 * 60), ("upd_checked_hour", 1));
+        assert_eq!(at(3 * 60 * 60 + 59 * 60), ("upd_checked_hour", 3));
+        assert_eq!(at(50 * 60 * 60), ("upd_checked_hour", 50));
+    }
+
+    /// A frame's texts, each with where it lies, and its filled rectangles (the cards, the buttons) with their fill.
+    type Painted = (Vec<(String, Rect)>, Vec<(Color32, Rect)>);
+
+    /// The words of every text shape of a frame and every filled rectangle.
+    fn words(out: &egui::FullOutput) -> Painted {
+        fn walk(shape: &egui::epaint::Shape, texts: &mut Vec<(String, Rect)>, rects: &mut Vec<(Color32, Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => texts.push((t.galley.job.text.clone(), t.visual_bounding_rect())),
+                egui::epaint::Shape::Rect(r) => rects.push((r.fill, r.rect)),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, texts, rects)),
+                _ => {}
+            }
+        }
+        let (mut texts, mut rects) = (Vec::new(), Vec::new());
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut texts, &mut rects));
+        (texts, rects)
+    }
+
+    /// The section drawn once: what it said, the rows it noted for the search and where it lay.
+    struct Drawn {
+        said: Vec<String>,
+        /// Its texts and where each was painted, and its filled rectangles.
+        placed: Vec<(String, Rect)>,
+        rects: Vec<(Color32, Rect)>,
+        rows: Vec<(bool, String)>,
+        area: Rect,
+    }
+
+    impl Drawn {
+        fn has(&self, text: &str) -> bool {
+            self.said.iter().any(|w| w == text)
+        }
+    }
+
+    /// The section drawn once in `width`.
+    fn draw(app: &mut App, ctx: &egui::Context, width: f32) -> Drawn {
+        ctx.data_mut(|d| d.remove_temp::<Vec<(bool, String)>>(drawn_id()));
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))), ..Default::default() };
+        let mut area = Rect::NOTHING;
+        let mut out = ctx.run_ui(input, |ui| {
+            area = ui
+                .scope(|ui| {
+                    ui.set_max_width(width);
+                    app.update_section(ui);
+                })
+                .response
+                .rect;
+        });
+        let (placed, rects) = words(&out);
+        out.textures_delta.clear();
+        Drawn {
+            said: placed.iter().map(|(w, _)| w.clone()).collect(),
+            placed,
+            rects,
+            rows: ctx.data(|d| d.get_temp::<Vec<(bool, String)>>(drawn_id())).unwrap_or_default(),
+            area,
+        }
+    }
+
+    /// L4: the card at the top of Support is drawn in each state, at the narrowest and the widest
+    /// the page runs: the version in it, the state in words, when it was (only after an answer),
+    /// the button to look now, a new version's two buttons only where there is one (and while a
+    /// look for a newer is under way); the rows noted for the search are the same in all.
+    #[test]
+    fn the_update_card_is_drawn_in_every_state() {
+        let (dir, mut app) = folder("update-card");
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        app.root.version = "1.9.9".to_owned();
+        let new = update::release_of_tag("v1.9.10").unwrap();
+        let test = update::release_of_tag("v1.9.10-test.1").unwrap();
+        let t = |app: &App, key: &str| app.t(key).to_owned();
+        let error = "error sending request for url (https://github.com/releases/latest)";
+        let mut heights = std::collections::HashMap::new();
+        let states = ["idle", "checking", "latest", "new", "test", "failed", "dev", "rechecking"];
+        for width in [360.0, CONTENT_W] {
+            for state in states {
+                let (_tx, rx) = channel();
+                let checking = |before: Check| Check::Checking { rx, asked: true, before: Box::new(before) };
+                app.check = match state {
+                    "idle" => Check::Idle,
+                    "checking" => checking(Check::Latest),
+                    "rechecking" => checking(Check::New(new.clone())),
+                    "latest" => Check::Latest,
+                    "new" => Check::New(new.clone()),
+                    "test" => Check::New(test.clone()),
+                    "failed" => Check::Failed(error.to_owned()),
+                    _ => Check::Dev,
+                };
+                // A look that got an answer ended just now (the failed one got none).
+                app.checked = Some(Instant::now());
+                app.looked = matches!(state, "latest" | "new" | "test").then(Instant::now);
+                let drawn = draw(&mut app, &ctx, width);
+                let at = format!("{state} at {width}");
+                assert!(drawn.area.width() <= width + 0.5, "{at}: {} wide", drawn.area.width());
+                assert!(drawn.has("v1.9.9"), "{at}: the version: {:?}", drawn.said);
+                assert!(drawn.has(&t(&app, "b_check")), "{at}: Check now: {:?}", drawn.said);
+                assert!(drawn.has(&t(&app, "t_update").to_uppercase()), "{at}: its heading: {:?}", drawn.said);
+                // What it noted for the search: the heading, the card, the switch of the test builds.
+                let rows: Vec<_> = drawn.rows.iter().map(|(heading, title)| (*heading, title.as_str())).collect();
+                assert_eq!(rows, [(true, app.t("t_update")), (false, app.t("upd_installed")), (false, app.t("upd_tests"))], "{at}");
+                let state_words = match state {
+                    "idle" => t(&app, "upd_idle"),
+                    "checking" | "rechecking" => t(&app, "upd_checking"),
+                    "latest" => t(&app, "upd_latest"),
+                    "new" => fmt(app.t("home_upd"), &["1.9.10"]),
+                    "test" => format!("{} ({})", fmt(app.t("home_upd"), &["1.9.10-test.1"]), app.t("upd_tests")),
+                    "failed" => fmt(app.t("upd_failed"), &[error]),
+                    _ => t(&app, "upd_dev"),
+                };
+                assert!(drawn.has(&state_words), "{at}: {state_words}: {:?}", drawn.said);
+                // When: after an answer, not after a failure, not while a look is under way, not in a source tree.
+                let ago = drawn.has(app.t("upd_checked_now"));
+                assert_eq!(ago, matches!(state, "latest" | "new" | "test"), "{at}: when");
+                assert!(!drawn.said.iter().any(|w| w.starts_with("Checked ") && state == "failed"), "{at}: a failure is not a look");
+                // A new version's two buttons, and no others.
+                let label = fmt(app.t("b_update"), &[&new.version_text()]);
+                let label_test = fmt(app.t("b_update"), &[&test.version_text()]);
+                let offered = matches!(state, "new" | "test" | "rechecking");
+                assert_eq!(drawn.has(&label) || drawn.has(&label_test), offered, "{at}: Update");
+                assert_eq!(drawn.has(&t(&app, "b_notes")), offered, "{at}: Release notes");
+                heights.insert((width as u32, state), drawn.area.height());
+            }
+        }
+        // The section less its heading and the switch of the test builds under the card: the card.
+        for width in [360, CONTENT_W as u32] {
+            let around = {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))), ..Default::default() };
+                let mut h = 0.0;
+                let mut out = ctx.run_ui(input, |ui| {
+                    h = ui
+                        .scope(|ui| {
+                            ui.set_max_width(width as f32);
+                            head(ui, "Updates", true);
+                            app.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
+                            ui.add_space(SP_XS);
+                        })
+                        .response
+                        .rect
+                        .height();
+                });
+                out.textures_delta.clear();
+                h
+            };
+            let card = |state| heights[&(width, state)] - around;
+            // One line for the version, one for its state, the button beside them.
+            assert!(card("latest") < 100.0 && card("idle") < 80.0 && card("checking") <= card("latest"), "{width}: {} and {}", card("latest"), card("idle"));
+            // A new version has its buttons under the words: taller by a row of buttons; a look for a newer one keeps them.
+            let more = card("new") - card("latest");
+            assert!((30.0..80.0).contains(&more), "{width}: {} and {}", card("new"), card("latest"));
+            assert!(card("rechecking") > card("checking") + 30.0, "{width}: the buttons stay while it looks");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N4: a new test build's two buttons in the narrowest card, in each language (the longest
+    /// words in German and French): nothing runs out of the card, the second button goes under the first.
+    #[test]
+    fn a_new_versions_buttons_wrap_in_the_narrowest_card() {
+        let (dir, mut app) = folder("update-wrap");
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        app.root.version = "1.9.9".to_owned();
+        let test = update::release_of_tag("v1.9.10-test.1").unwrap();
+        app.check = Check::New(test.clone());
+        app.checked = Some(Instant::now());
+        app.looked = Some(Instant::now());
+        let width = 360.0;
+        for lang in Lang::ALL {
+            app.lang = lang;
+            let drawn = draw(&mut app, &ctx, width);
+            let at = lang.code();
+            let (update, notes) = (fmt(app.t("b_update"), &[&test.version_text()]), app.t("b_notes"));
+            assert!(drawn.has(&update) && drawn.has(notes), "{at}: both buttons: {:?}", drawn.said);
+            // The card is the rectangle of the card's fill; its buttons (and what else is filled in it)
+            // lie inside its margin, on the page's width (an area grows to what overflows it).
+            let card = drawn.rects.iter().find(|(fill, _)| *fill == c::CARD).map(|(_, r)| *r).expect("the card");
+            assert!(card.right() <= drawn.area.left() + width + 0.5, "{at}: the card is {card:?}");
+            let inner = card.shrink(SP_LG + 1.0);
+            for (_, rect) in drawn.rects.iter().filter(|(fill, r)| *fill != c::CARD && card.contains_rect(*r) && *r != card) {
+                assert!(inner.x_range().contains(rect.left() + 0.5) && rect.right() <= inner.right() + 0.5, "{at}: a button runs out of the card's margin: {rect:?} in {inner:?}");
+            }
+            // The wide ones go one under the other; where both fit in a line they may stay in it.
+            let place = |text: &str| drawn.placed.iter().find(|(w, _)| w == text).map(|(_, r)| *r).unwrap();
+            let (a, b) = (place(&update), place(notes));
+            assert!(a.right() <= b.left() || b.right() <= a.left() || a.bottom() <= b.top() || b.bottom() <= a.top(), "{at}: the buttons' words overlap");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L4: the old entry lower on the page is gone: the page has one place to look for a new
+    /// version and one switch for the test builds.
+    #[test]
+    fn support_has_one_update_entry_and_it_is_the_first_thing_on_the_page() {
+        let (dir, mut app) = folder("update-once");
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        app.check = Check::Latest;
+        ctx.data_mut(|d| d.remove_temp::<Vec<(bool, String)>>(drawn_id()));
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| app.page_support(ui));
+        });
+        let said: Vec<String> = words(&out).0.into_iter().map(|(w, _)| w).collect();
+        out.textures_delta.clear();
+        let drawn = ctx.data(|d| d.get_temp::<Vec<(bool, String)>>(drawn_id())).unwrap_or_default();
+        assert_eq!(drawn.first(), Some(&(true, app.t("t_update").to_owned())), "the updates come first");
+        assert_eq!(drawn.iter().filter(|(_, t)| t == app.t("upd_tests")).count(), 1);
+        assert_eq!(drawn.iter().filter(|(_, t)| t == app.t("upd_installed")).count(), 1);
+        assert_eq!(said.iter().filter(|w| *w == app.t("b_check")).count(), 1, "one button to look now");
+        assert_eq!(said.iter().filter(|w| *w == app.t("upd_latest")).count(), 1, "one state line");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,11 +48,41 @@ const PAGES: [(&str, &str, char); 5] = [
 
 enum Check {
     Idle,
-    Checking(Receiver<Result<Option<Release>, String>>),
+    /// A look under way: its answer, whether the player asked for it (the button, the test
+    /// channel's switch) or the launcher did by itself (the start, the clock, the window's
+    /// return), and what the pages showed before it.
+    Checking {
+        rx: Receiver<Result<Option<Release>, String>>,
+        asked: bool,
+        before: Box<Check>,
+    },
     Latest,
     New(Release),
     Failed(String),
     Dev,
+}
+
+impl Check {
+    /// The newer version known, also while a look for a still newer one is under way: the pages
+    /// keep it (the dot, the block, Home's card, Support's buttons) until that look answers.
+    fn release(&self) -> Option<&Release> {
+        match self {
+            Check::New(r) => Some(r),
+            Check::Checking { before, .. } => before.release(),
+            _ => None,
+        }
+    }
+}
+
+/// What the pages show once a look has failed. A newer version known stays, whoever asked: a look
+/// that could not reach GitHub says nothing against it. Else the player's look says it failed; a look of
+/// the launcher's own is not worth a word (an offline PC at every start), and what was shown stays.
+fn after_failed_look(asked: bool, before: Check, error: String) -> Check {
+    match before {
+        Check::New(_) => before,
+        _ if asked => Check::Failed(error),
+        _ => before,
+    }
 }
 
 enum Work {
@@ -170,6 +200,13 @@ pub struct App {
     page: usize,
     frames: u32,
     check: Check,
+    /// When the last look for a newer version ended, whatever it found (or that it failed): the
+    /// open launcher looks again from it ([`update::Recheck`]).
+    checked: Option<std::time::Instant>,
+    /// When the last look that got an answer ended: what Support says "checked ... ago" of.
+    looked: Option<std::time::Instant>,
+    /// The window had the keyboard's focus at the last frame (its return to the front starts a look).
+    focused: bool,
     task: Option<Task>,
     lang_arg: Option<String>,
     /// The questions and notes waiting, the first one shown.
@@ -385,6 +422,9 @@ impl App {
             page,
             frames: 0,
             check,
+            checked: None,
+            looked: None,
+            focused: true,
             task: None,
             lang_arg,
             dialogs: VecDeque::new(),
@@ -818,7 +858,8 @@ impl App {
         layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok
     }
 
-    fn start_check(&mut self) {
+    /// A look for a newer version, on a thread of its own; `asked`: the player asked for it.
+    fn start_check(&mut self, asked: bool) {
         if !self.root.packaged {
             self.check = Check::Dev;
             return;
@@ -829,7 +870,62 @@ impl App {
             let r = if tests { update::latest_with_tests() } else { update::latest() };
             let _ = tx.send(r.map_err(|e| e.to_string()));
         });
-        self.check = Check::Checking(rx);
+        self.begin_check(asked, rx);
+    }
+
+    /// A look under way, its answer to come on `rx`. What the pages showed stays what it was
+    /// before it (a look started over one under way keeps that, and has been asked for if either was).
+    fn begin_check(&mut self, asked: bool, rx: Receiver<Result<Option<Release>, String>>) {
+        let (before, asked) = match std::mem::replace(&mut self.check, Check::Idle) {
+            Check::Checking { before, asked: was, .. } => (before, asked || was),
+            other => (Box::new(other), asked),
+        };
+        self.check = Check::Checking { rx, asked, before };
+    }
+
+    /// The answer of the look under way: a newer version, none, or a failure ([`after_failed_look`]).
+    /// Any answer stamps the look's time, so that a failure waits like the rest.
+    fn end_check(&mut self, answer: Result<Option<Release>, String>) {
+        let now = std::time::Instant::now();
+        self.checked = Some(now);
+        if !matches!(self.check, Check::Checking { .. }) {
+            return;
+        }
+        let Check::Checking { asked, mut before, .. } = std::mem::replace(&mut self.check, Check::Idle) else { return };
+        // A test build known is not kept once the test channel is off (it was turned off, and
+        // this look could not say what the channel without tests has).
+        if matches!(&*before, Check::New(r) if r.is_test()) && !self.s.on("update_tests") {
+            *before = Check::Idle;
+        }
+        let mine = update::order_of(&self.root.version);
+        self.check = match answer {
+            Ok(Some(rel)) if mine.is_some_and(|m| rel.order > m) => {
+                self.looked = Some(now);
+                Check::New(rel)
+            }
+            Ok(_) => {
+                self.looked = Some(now);
+                Check::Latest
+            }
+            Err(e) => after_failed_look(asked, *before, e),
+        };
+    }
+
+    /// What the look for a newer version asks of this frame ([`update::Recheck`]), at `now`, the
+    /// window `focused` or not (both given, so that a test can say them). The game is looked for
+    /// by `poll` once a second ([`Self::game_running_here`] lists the processes at each call).
+    fn recheck_at(&mut self, now: std::time::Instant, focused: bool) -> update::Recheck {
+        let gained = focused && !self.focused;
+        self.focused = focused;
+        update::Recheck {
+            on: self.s.on("update_check"),
+            packaged: self.root.packaged,
+            busy: self.task.is_some() || matches!(self.check, Check::Checking { .. }),
+            known: self.check.release().is_some(),
+            game_running: !self.running.1.is_empty(),
+            focus_gained: gained,
+            since: self.checked.map(|at| now.saturating_duration_since(at)),
+        }
     }
 
     /// The work of the first frames: the window's title bar, the saves of a folder beside, the
@@ -847,7 +943,7 @@ impl App {
         self.offer_saves();
         self.offer_crash();
         if self.s.get("update_check") == "on" {
-            self.start_check();
+            self.start_check(false);
             let (tx, rx) = channel();
             std::thread::spawn(move || {
                 let _ = tx.send(donors::fetch().unwrap_or_default());
@@ -1699,15 +1795,16 @@ impl App {
                 self.s.set("pipelines_all", "off");
             }
         }
-        if let Check::Checking(rx) = &self.check
-            && let Ok(r) = rx.try_recv()
-        {
-            let mine = update::order_of(&self.root.version);
-            self.check = match r {
-                Ok(Some(rel)) if mine.is_some_and(|m| rel.order > m) => Check::New(rel),
-                Ok(_) => Check::Latest,
-                Err(e) => Check::Failed(e),
+        if let Check::Checking { rx, .. } = &self.check {
+            // A thread that ended without an answer (it panicked) is a failed look.
+            let answer = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("the look ended without an answer".to_owned())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
             };
+            if let Some(r) = answer {
+                self.end_check(r);
+            }
         }
         let finished = self.task.as_ref().and_then(|t| t.done.try_recv().ok());
         if let Some(result) = finished {
@@ -1788,18 +1885,23 @@ impl App {
         {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
+        // Left open, the launcher looks for a newer version again (every few hours, and when the
+        // window comes back to the front): on a thread of its own, like the first look.
+        let look = self.recheck_at(std::time::Instant::now(), ctx.input(|i| i.focused));
+        if look.due() {
+            self.start_check(false);
+        }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
+        if self.task.is_some() || matches!(self.check, Check::Checking { .. }) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
 
     fn on_update(&mut self) {
-        let Check::New(rel) = &self.check else {
-            self.start_check();
+        let Some(rel) = self.check.release().cloned() else {
+            self.start_check(true);
             return;
         };
-        let rel = rel.clone();
         let bytes = clancy_net::size(&rel.zip_url()).unwrap_or(18 << 20);
         let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
         let ask = fmt(self.t("m_update"), &[&self.root.version, &rel.version_text(), &format!("{mb:.0}")]);
@@ -2136,6 +2238,168 @@ mod tests {
         app.visit = (2, Vec::new());
         draw(&mut app);
         assert!(app.visit.1.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L3: each frame the window asks [`update::Recheck`] of its own state: the clock of the last
+    /// look, the focus coming back, a task or a look under way, a version known, the game running.
+    #[test]
+    fn the_frame_asks_for_a_look_by_its_clock_and_its_focus() {
+        use std::time::{Duration, Instant};
+        let (dir, mut app) = folder("recheck");
+        let now = Instant::now();
+        let later = |minutes: u64| now + Duration::from_secs(minutes * 60);
+        app.s.set("update_check", "on");
+        assert!(app.root.packaged);
+        // No look yet (the start's own comes first): never, whatever the time.
+        assert!(!app.recheck_at(later(600), true).due());
+        app.checked = Some(now);
+        assert!(!app.recheck_at(later(179), true).due());
+        assert!(app.recheck_at(later(180), true).due());
+        // The window comes back to the front: a look after half an hour, not at 29 minutes; the
+        // frames after it, with the focus held, are not a return.
+        app.recheck_at(later(29), false);
+        let back = app.recheck_at(later(29), true);
+        assert!(back.focus_gained && !back.due());
+        app.recheck_at(later(40), false);
+        let back = app.recheck_at(later(40), true);
+        assert!(back.focus_gained && back.due());
+        assert!(!app.recheck_at(later(41), true).due(), "a held focus is not a return");
+        // A look ended just now is no reason for another, at the return or at any time.
+        app.checked = Some(later(41));
+        app.recheck_at(later(42), false);
+        assert!(!app.recheck_at(later(43), true).due());
+        // Off, or the game running, or a look or a download under way, or a version known.
+        app.checked = Some(now);
+        let late = |app: &mut App| {
+            app.recheck_at(later(300), false);
+            app.recheck_at(later(300), true).due()
+        };
+        assert!(late(&mut app));
+        app.s.set("update_check", "off");
+        assert!(!late(&mut app), "the check is off");
+        app.s.set("update_check", "on");
+        app.running = (Some(now), vec![4242]);
+        assert!(!late(&mut app), "the game runs");
+        app.running = (Some(now), Vec::new());
+        assert!(late(&mut app));
+        let (_tx, rx) = channel();
+        app.check = Check::Checking { rx, asked: false, before: Box::new(Check::Latest) };
+        assert!(!late(&mut app), "a look is under way");
+        app.check = Check::New(update::release_of_tag("v9.9.9").unwrap());
+        assert!(!late(&mut app), "a newer version is known");
+        app.check = Check::Latest;
+        assert!(late(&mut app));
+        let (_done, rx) = channel();
+        app.task = Some(Task { work: Work::Deps(Vec::new()), progress: Arc::new(Mutex::new(String::new())), done: rx });
+        assert!(!late(&mut app), "a download is under way");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A look under way as `app` has it, its thread's answer sent at once (`None`: the thread ended
+    /// without one), and what the window does with it in a frame.
+    fn answered(app: &mut App, ctx: &egui::Context, asked: bool, answer: Option<Result<Option<Release>, String>>) {
+        let (tx, rx) = channel();
+        if let Some(answer) = answer {
+            tx.send(answer).unwrap();
+        }
+        drop(tx);
+        app.begin_check(asked, rx);
+        assert!(matches!(app.check, Check::Checking { .. }));
+        app.poll(ctx);
+    }
+
+    /// R1: a look that cannot reach GitHub gives back the newer version known (the dot, the block,
+    /// Home's card stay; Support's buttons too), however it was asked for; and its time is stamped.
+    #[test]
+    fn a_failed_look_gives_back_the_new_version_known() {
+        use std::time::{Duration, Instant};
+        let (dir, mut app) = folder("recheck-keeps-new");
+        let ctx = egui::Context::default();
+        app.s.set("update_check", "on");
+        let new = update::release_of_tag("v9.9.9").unwrap();
+        let found = Instant::now();
+        for asked in [true, false] {
+            app.check = Check::New(new.clone());
+            app.looked = Some(found);
+            app.checked = None;
+            // While it looks, the pages keep the version shown (the dot on Home, the block).
+            let (tx, rx) = channel();
+            app.begin_check(asked, rx);
+            assert!(matches!(app.check, Check::Checking { .. }));
+            assert_eq!(app.check.release(), Some(&new), "the version is on the pages while it looks");
+            tx.send(Err("offline".to_owned())).unwrap();
+            app.poll(&ctx);
+            assert!(matches!(&app.check, Check::New(r) if *r == new), "asked {asked}: the version is gone");
+            assert!(app.checked.is_some(), "asked {asked}: a failure is stamped");
+            assert_eq!(app.looked, Some(found), "asked {asked}: a failure got no answer");
+            // The same when the thread ends without saying anything.
+            app.check = Check::New(new.clone());
+            answered(&mut app, &ctx, asked, None);
+            assert!(matches!(&app.check, Check::New(r) if *r == new), "asked {asked}: a thread that ended");
+            // A look that finds a still newer one shows that; one that finds the same, the same.
+            let newer = update::release_of_tag("v9.9.10").unwrap();
+            answered(&mut app, &ctx, asked, Some(Ok(Some(newer.clone()))));
+            assert!(matches!(&app.check, Check::New(r) if *r == newer));
+            answered(&mut app, &ctx, asked, Some(Ok(Some(newer.clone()))));
+            assert!(matches!(&app.check, Check::New(r) if *r == newer));
+            assert!(app.looked.is_some_and(|at| at > found), "an answer is the last look");
+        }
+        // And no look of its own follows a minute after the failure.
+        assert!(!app.recheck_at(Instant::now() + Duration::from_secs(60), true).due());
+        // A test build known is dropped when the look that failed was the channel turned off.
+        let test = update::release_of_tag("v9.9.11-test.1").unwrap();
+        app.s.set("update_tests", "on");
+        app.check = Check::New(test.clone());
+        answered(&mut app, &ctx, true, Some(Err("offline".to_owned())));
+        assert!(matches!(&app.check, Check::New(r) if *r == test), "the channel is on: it stays");
+        app.s.set("update_tests", "off");
+        answered(&mut app, &ctx, true, Some(Err("offline".to_owned())));
+        assert!(app.check.release().is_none(), "the channel is off: no test build is offered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R1, N3 and N5: what a failed look leaves is told by who asked. The player's look says it
+    /// failed; the launcher's own (the start, the clock, the window's return) leaves what was
+    /// shown (the newest version said, or nothing said yet), whether its thread answered or not;
+    /// a failure waits its time like any look.
+    #[test]
+    fn only_a_look_the_player_asked_for_says_that_it_failed() {
+        use std::time::{Duration, Instant};
+        let (dir, mut app) = folder("recheck-failed");
+        let ctx = egui::Context::default();
+        app.s.set("update_check", "on");
+        assert!(app.checked.is_none());
+        let failed = |app: &App| matches!(&app.check, Check::Failed(_));
+        for answer in [Some(Err("offline".to_owned())), None] {
+            for (asked, before) in [(true, "latest"), (true, "idle"), (false, "latest"), (false, "idle")] {
+                app.checked = None;
+                app.check = if before == "latest" { Check::Latest } else { Check::Idle };
+                answered(&mut app, &ctx, asked, answer.clone());
+                assert!(app.checked.is_some(), "{asked} {before}: a failure is stamped");
+                assert_eq!(failed(&app), asked, "{asked} {before}: failed said or not");
+                if !asked {
+                    assert_eq!(matches!(app.check, Check::Latest), before == "latest", "{before}: what was shown stays");
+                    assert_eq!(matches!(app.check, Check::Idle), before == "idle", "{before}: what was shown stays");
+                }
+                // Not due a minute after, at the window's return or on the clock; due after the whole interval.
+                app.recheck_at(Instant::now(), false);
+                assert!(!app.recheck_at(Instant::now() + Duration::from_secs(60), true).due());
+                assert!(app.recheck_at(Instant::now() + update::RECHECK_EVERY + Duration::from_secs(5), true).due());
+            }
+        }
+        // A thread that ended is told as it is: "failed" with its words.
+        app.check = Check::Latest;
+        answered(&mut app, &ctx, true, None);
+        assert!(matches!(&app.check, Check::Failed(e) if !e.is_empty()));
+        // A look started over one under way keeps what was shown before that one, and is asked
+        // for if either was.
+        app.check = Check::Latest;
+        let (_a, rx) = channel();
+        app.begin_check(false, rx);
+        let (_b, rx) = channel();
+        app.begin_check(true, rx);
+        assert!(matches!(&app.check, Check::Checking { asked: true, before, .. } if matches!(**before, Check::Latest)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
