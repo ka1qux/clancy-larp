@@ -2,7 +2,8 @@
 //! no script behind it.
 //!
 //! Arguments: `--lang en|pt` (the launcher's language, over `launcher.ini`); `--page 0..4` (the
-//! page it opens on); `--dry-run` (no window: prints what PLAY would write and start, to the
+//! page it opens on); `--search <words>` (the search box open, with those words typed, for a
+//! picture of it); `--dry-run` (no window: prints what PLAY would write and start, to the
 //! console it was started from); `--update` (no window: what the update button does, told
 //! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
 #![windows_subsystem = "windows"]
@@ -44,6 +45,7 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let lang = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1)).cloned();
     let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<usize>().ok());
+    let search = args.iter().position(|a| a == "--search").and_then(|i| args.get(i + 1)).cloned();
     let root = paths::Root::find();
     note_panics(&root.dir.join("logs"));
     if args.iter().any(|a| a == "--dry-run") {
@@ -68,7 +70,10 @@ fn main() -> eframe::Result<()> {
         "Clancy",
         options,
         Box::new(move |cc| {
-            let app = ui::App::new(root, lang, page);
+            let mut app = ui::App::new(root, lang, page);
+            if let Some(words) = &search {
+                app.search_on_start(words);
+            }
             ui::fonts(&cc.egui_ctx, app.chinese());
             ui::style(&cc.egui_ctx);
             Ok(Box::new(app))

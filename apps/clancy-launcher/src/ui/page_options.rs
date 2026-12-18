@@ -2,14 +2,21 @@
 
 use super::*;
 
+/// The tab of F10's catalogue that holds the controls (shown on the Controls page).
+pub(super) const CONTROLS_TAB: &str = "look.tab.controls";
+
+/// Whether an option of F10 is a row of the game options (not one the launcher's own pages choose,
+/// `managed`, nor the distances and the crowd, which Graphics draws as rows of their own).
+pub(super) fn shown_in_f10(managed: &[&str], o: &options::Opt) -> bool {
+    !managed.contains(&o.key.as_str()) && !options::DISTANCES.contains(&o.key.as_str()) && !options::POPULATION.contains(&o.key.as_str())
+}
+
 impl App {
-    /// GAME OPTIONS: the options of the menu over the game (F10) that the other pages do not
-    /// choose, by F10's tabs; a change written to F10's file at once ([`options`]).
-    /// The game options' catalog (in the launcher's language, loaded on a thread) and the files
-    /// they are in, their values read again each second; `Err` with the text to show instead
-    /// (`None` while it loads).
-    fn options_ready(&mut self, ui: &egui::Ui) -> Result<(options::Catalog, options::Files), Option<&'static str>> {
-        let Some(layer) = self.root.layer.clone() else { return Err(Some("opt_no_layer")) };
+    /// F10's catalogue, asked of `clancy.exe` once a language (in the launcher's language, on a
+    /// thread of its own) and taken when it comes: the pages that show it ask for it as they are
+    /// drawn, and the search as it opens, so that its options are found before those pages were.
+    pub(super) fn load_catalog(&mut self) {
+        let Some(layer) = self.root.layer.clone() else { return };
         let lang = self.lang;
         let o = &mut self.opts;
         if let Some((l, rx)) = &o.rx
@@ -22,12 +29,24 @@ impl App {
         if o.cat.as_ref().is_none_or(|(l, _)| *l != lang) && o.rx.as_ref().is_none_or(|(l, _)| *l != lang) {
             let (tx, rx) = channel();
             let code = lang.code();
-            let asked = layer.clone();
+            let asked = layer;
             std::thread::spawn(move || {
                 let _ = tx.send(options::load(&asked, code));
             });
             o.rx = Some((lang, rx));
         }
+    }
+
+    /// GAME OPTIONS: the options of the menu over the game (F10) that the other pages do not
+    /// choose, by F10's tabs; a change written to F10's file at once ([`options`]).
+    /// The game options' catalog (in the launcher's language, loaded on a thread) and the files
+    /// they are in, their values read again each second; `Err` with the text to show instead
+    /// (`None` while it loads).
+    fn options_ready(&mut self, ui: &egui::Ui) -> Result<(options::Catalog, options::Files), Option<&'static str>> {
+        let Some(layer) = self.root.layer.clone() else { return Err(Some("opt_no_layer")) };
+        let lang = self.lang;
+        self.load_catalog();
+        let o = &mut self.opts;
         let cat = match &o.cat {
             Some((l, Some(cat))) if *l == lang => cat.clone(),
             Some((l, None)) if *l == lang => return Err(Some("opt_unavailable")),
@@ -91,11 +110,11 @@ impl App {
             Err(None) => return,
         };
         let not_written = self.t("opt_not_written");
-        let is_controls = |t: &options::Tab| t.id == "look.tab.controls";
+        let is_controls = |t: &options::Tab| t.id == CONTROLS_TAB;
         let mine: Vec<usize> = (0..cat.tabs.len()).filter(|&n| is_controls(&cat.tabs[n]) == controls).collect();
         let Some(&first_tab) = mine.first() else { return };
         let managed = options::managed(&self.s);
-        let shows = |o: &options::Opt| !managed.contains(&o.key.as_str()) && !options::DISTANCES.contains(&o.key.as_str()) && !options::POPULATION.contains(&o.key.as_str());
+        let shows = |o: &options::Opt| shown_in_f10(&managed, o);
         // Controls: one tab, no buttons; a tab with nothing left to show is not offered.
         let mine: Vec<usize> = mine.into_iter().filter(|&n| cat.tabs[n].sections.iter().any(|s| s.opts.iter().any(&shows))).collect();
         if mine.is_empty() {

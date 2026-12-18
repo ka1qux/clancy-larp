@@ -80,7 +80,8 @@ impl App {
         let by = if self.has_nvidia && play::has_dlss(self.root.layer.as_ref()) { "dlss" } else { "fsr" };
         ui.horizontal(|ui| {
             ui.add_space(0.0);
-            ui.label(RichText::new(self.t("grp_aa").to_uppercase()).font(cond(11.5)).color(c::SUB));
+            let label = ui.label(RichText::new(self.t("grp_aa").to_uppercase()).font(cond(11.5)).color(c::SUB));
+            seek(ui, self.t("grp_aa"), label.rect, true);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (key, mode) in [("pre_fps", "performance"), ("pre_balanced", "quality"), ("pre_best", "native")] {
                     let value = format!("{by} {mode}");

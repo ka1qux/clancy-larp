@@ -30,6 +30,7 @@ pub(super) fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     let mut job = egui::text::LayoutJob::default();
     job.append(&s.to_uppercase(), 0.0, egui::TextFormat { font_id: cond(10.0), color: c::SUB, extra_letter_spacing: 0.6, ..Default::default() });
     let r = ui.label(job);
+    seek(ui, s, r.rect, true);
     let ctx = ui.ctx();
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<String>>(sections_now()).push(s.to_owned()));
     if ctx.data(|d| d.get_temp::<String>(jump_asked()).is_some_and(|asked| asked == s)) {
@@ -116,6 +117,115 @@ pub(super) fn jump_bar(ui: &mut egui::Ui, label: &str) -> Vec<Rect> {
     places
 }
 
+/// Where the search sent the player ([`super::search`]): the row (or heading) to scroll to and
+/// light as the page draws it, kept until it has been seen and its light is out.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Goto {
+    /// The row's title, or the heading's words.
+    pub(super) title: String,
+    pub(super) heading: bool,
+    /// The heading to go to where the row is not drawn (off on this PC, or hidden).
+    pub(super) fallback: Option<String>,
+    /// When it was first drawn: the scroll and the light began (the window's clock).
+    pub(super) since: Option<f64>,
+    /// The frames it was looked for in vain.
+    pub(super) misses: u8,
+    /// The light fades out (Windows shows animations); else it stays until a key or a click.
+    pub(super) fades: bool,
+}
+
+pub(super) fn goto_id() -> egui::Id {
+    egui::Id::unique("goto")
+}
+
+pub(super) fn set_goto(ctx: &egui::Context, goto: Goto) {
+    ctx.data_mut(|d| d.insert_temp(goto_id(), goto));
+}
+
+pub(super) fn clear_goto(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<Goto>(goto_id()));
+}
+
+/// How long the light on a row the search went to lasts: whole for [`FLASH_HOLD`], then out.
+const FLASH_SECS: f32 = 1.2;
+const FLASH_HOLD: f32 = 0.8;
+
+/// The rows and headings drawn since a test cleared this, in order (a heading, its words).
+#[cfg(test)]
+pub(super) fn drawn_id() -> egui::Id {
+    egui::Id::unique("drawn")
+}
+
+/// A row (or a heading, `heading`) just drawn in `rect`: where the search asked for it
+/// ([`Goto`]), the page scrolls to it and a ring of FOCUS lies on it, for 1.2 seconds, fading out
+/// (with Windows' animations off: no fade, and the ring stays until a key or a click).
+pub(super) fn seek(ui: &egui::Ui, title: &str, rect: Rect, heading: bool) {
+    let ctx = ui.ctx();
+    #[cfg(test)]
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<(bool, String)>>(drawn_id()).push((heading, title.to_owned())));
+    let Some(mut goto) = ctx.data(|d| d.get_temp::<Goto>(goto_id())) else { return };
+    if goto.heading != heading || goto.title != title {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    if goto.since.is_none() {
+        goto.since = Some(now);
+        goto.fades = ui.style().animation_time > 0.0;
+        // A heading a little below the top edge, a row in the middle of the page.
+        let (target, align) = if heading { (rect.with_min_y(rect.top() - SP_LG), Align::Min) } else { (rect.expand2(vec2(0.0, SP_SM)), Align::Center) };
+        if goto.fades {
+            ui.scroll_to_rect(target, Some(align));
+        } else {
+            ui.scroll_to_rect_animation(target, Some(align), egui::style::ScrollAnimation::none());
+        }
+        set_goto(ctx, goto.clone());
+        ctx.request_repaint();
+    }
+    let age = (now - goto.since.unwrap_or(now)) as f32;
+    let alpha = if goto.fades { flash_alpha(age) } else { 1.0 };
+    if alpha > 0.0 {
+        let ring = rect.expand2(vec2(SP_SM, if heading { SP_XS } else { 0.0 }));
+        ui.painter().rect_stroke(ring, CornerRadius::same(R_MD), Stroke::new(2.0, c::FOCUS.gamma_multiply(alpha)), StrokeKind::Inside);
+    }
+}
+
+/// The ring's strength `age` seconds in: whole, then fading out to nothing at [`FLASH_SECS`].
+fn flash_alpha(age: f32) -> f32 {
+    if age < FLASH_HOLD { 1.0 } else { ((FLASH_SECS - age) / (FLASH_SECS - FLASH_HOLD)).clamp(0.0, 1.0) }
+}
+
+/// What the window does after drawing a page for the search's [`Goto`]: a row not found after a
+/// few frames (a page needs one to know its headings) is looked for as the heading above it, a
+/// heading not found is given up; a ring that has faded out is taken away, and a still one at the
+/// next key or click.
+pub(super) fn after_page(ctx: &egui::Context) {
+    let Some(mut goto) = ctx.data(|d| d.get_temp::<Goto>(goto_id())) else { return };
+    let Some(since) = goto.since else {
+        goto.misses += 1;
+        if goto.misses < 3 {
+            set_goto(ctx, goto);
+        } else if let Some(head) = goto.fallback.take() {
+            set_goto(ctx, Goto { title: head, heading: true, misses: 0, ..goto });
+        } else {
+            clear_goto(ctx);
+        }
+        ctx.request_repaint();
+        return;
+    };
+    let age = ctx.input(|i| i.time) - since;
+    let over = if goto.fades {
+        age >= f64::from(FLASH_SECS)
+    } else {
+        // Not at the frame it began at, nor at the key or click that went there.
+        age > 0.0 && ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, repeat: false, .. })))
+    };
+    if over {
+        clear_goto(ctx);
+    } else if goto.fades {
+        ctx.request_repaint();
+    }
+}
+
 /// A page's title and what it is for, at its top.
 pub(super) fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.label(RichText::new(title).font(cond(22.0)).color(c::TEXT));
@@ -186,6 +296,7 @@ pub(super) fn na_row(ui: &mut egui::Ui, title: &str, why: &str) {
     let rect = r.response.rect;
     ui.painter().hline(rect.x_range(), rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
     ui.add_space(1.0);
+    seek(ui, title, rect, false);
 }
 
 /// The width of a tip's text.
@@ -359,6 +470,7 @@ fn row(ui: &mut egui::Ui, title: &str, help: Help, why: Option<Why>, below: bool
     let rect = r.response.rect;
     ui.painter().hline(rect.x_range(), rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
     ui.add_space(1.0);
+    seek(ui, title, rect, false);
     fixed
 }
 

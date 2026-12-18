@@ -83,6 +83,7 @@ impl App {
         });
         ui.painter().hline(folder.response.rect.x_range(), folder.response.rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
         ui.add_space(1.0);
+        seek(ui, self.t("game_folder"), folder.response.rect, false);
         self.s.set("game_dir", dir.trim_end_matches('\\'));
         if browse {
             self.browse_game_dir();
@@ -250,6 +251,7 @@ impl App {
                 resp
             })
             .inner;
+        seek(ui, self.t("grp_status"), head_resp.rect, true);
         if head_resp.clicked() {
             self.status_open = !self.status_open;
         }
@@ -301,6 +303,7 @@ impl App {
                         }
                     });
                 });
+                seek(ui, self.t(row.key), line.response.rect, false);
                 if n + 1 < rows.len() {
                     let r = line.response.rect;
                     ui.painter().hline(r.x_range(), r.bottom() + 0.5, Stroke::new(1.0, c::LINE));

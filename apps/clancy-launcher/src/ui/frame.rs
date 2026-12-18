@@ -116,7 +116,29 @@ impl App {
         super::brand::paint_mark(ui.painter(), mark);
         let name = paint_text(ui, pos2(mark.right() + 12.0, mark.center().y - 3.0), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
         paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
-        let top = mark.bottom() + 30.0;
+        // The search, under the mark: a field's look, its word and its key (Ctrl+K opens the same box).
+        let search = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 22.0), vec2(rect.width() - 26.0, 36.0));
+        let resp = ui.interact(search, ui.scope_id().with("search"), Sense::click()).on_hover_text(self.t("search_tip"));
+        let word = self.t("search_open");
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{word}, Ctrl+K")));
+        let lit = resp.hovered();
+        ui.painter().rect(search, CornerRadius::same(9), if lit { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
+        if resp.has_focus() {
+            focus_ring(ui, search, 9);
+        }
+        paint_text(ui, pos2(search.left() + 22.0, search.center().y), Align2::CENTER_CENTER, "\u{E721}", icon(11.0), c::SUB);
+        let label = paint_text(ui, pos2(search.left() + 44.0, search.center().y), Align2::LEFT_CENTER, word, strong(), if lit { c::TEXT } else { c::NAV_TEXT });
+        let kw = ui.fonts_mut(|f| f.layout_no_wrap("Ctrl+K".to_owned(), small(), c::SUB).size().x) + 16.0;
+        let key = Rect::from_center_size(pos2(search.right() - 12.0 - kw / 2.0, search.center().y), vec2(kw, 22.0));
+        if key.left() > label.right() + SP_SM {
+            ui.painter().rect_stroke(key, CornerRadius::same(R_SM), Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
+            paint_text(ui, key.center(), Align2::CENTER_CENTER, "Ctrl+K", small(), c::SUB);
+        }
+        if resp.clicked() {
+            let ctx = ui.ctx().clone();
+            self.open_search(&ctx);
+        }
+        let top = search.bottom() + 16.0;
         const ROW: f32 = 42.0;
         for (n, (_, key, glyph)) in PAGES.iter().enumerate() {
             let r = Rect::from_min_size(pos2(rect.left() + 14.0, top + (ROW + 4.0) * n as f32), vec2(rect.width() - 26.0, ROW));

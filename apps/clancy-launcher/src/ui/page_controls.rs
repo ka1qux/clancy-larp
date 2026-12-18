@@ -87,6 +87,7 @@ impl App {
                     });
                     let rect = r.response.rect;
                     ui.painter().hline(rect.left()..=rect.right() - 10.0, rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
+                    seek(ui, self.t(&format!("kb_{}", f.id)), rect, false);
                 }
             }
         });

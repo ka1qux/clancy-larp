@@ -40,7 +40,7 @@ impl App {
         self.toggle_card(ui, "store_vice_city", "store_vice_city", "store_vice_city_note", true);
         let mut store_owned = self.s.get("store_owned").to_owned();
         let mut store_focused = false;
-        egui::Frame::new()
+        let owned = egui::Frame::new()
             .fill(c::CARD)
             .corner_radius(CornerRadius::ZERO)
             .inner_margin(egui::Margin::symmetric(16, 10))
@@ -59,17 +59,19 @@ impl App {
                 );
                 store_focused = resp.has_focus();
             });
+        seek(ui, self.t("store_owned_title"), owned.response.rect, false);
         ui.add_space(4.0);
         self.s.set("store_owned", if store_focused { store_owned.as_str() } else { store_owned.trim() });
         head(ui, self.t("grp_extra"), false);
         let mut extra = self.s.get("extra").to_owned();
-        egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        let more = egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(self.t("extra_title")).font(title_font()));
             ui.add(egui::Label::new(RichText::new(self.t("extra")).font(desc()).color(c::SUB)).wrap());
             ui.add_space(6.0);
             ui.add_sized(vec2(ui.available_width(), 32.0), egui::TextEdit::singleline(&mut extra).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
         });
+        seek(ui, self.t("extra_title"), more.response.rect, false);
         self.s.set("extra", extra.trim());
     }
 
@@ -79,7 +81,7 @@ impl App {
         let Some(layer) = self.root.layer.clone() else { return };
         let mut dir = paths::cache_dir(&layer.home, self.s.get("cache_dir")).display().to_string();
         let (mut browse, mut default, mut typed) = (false, false, None);
-        egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        let folder_row = egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             title_line(ui, RichText::new(self.t("cache_folder")).font(title_font()), self.more_of("cache_folder_note"));
             ui.add(egui::Label::new(RichText::new(self.t("cache_folder_note")).font(desc()).color(c::SUB)).wrap());
@@ -96,6 +98,7 @@ impl App {
                 }
             });
         });
+        seek(ui, self.t("cache_folder"), folder_row.response.rect, false);
         ui.add_space(4.0);
         if let Some(t) = typed
             && t != paths::cache_dir(&layer.home, self.s.get("cache_dir"))
@@ -122,7 +125,7 @@ impl App {
         let Some(layer) = self.root.layer.clone() else { return };
         let mut dir = layer.data.display().to_string();
         let (mut browse, mut default, mut typed) = (false, false, None);
-        egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        let folder_row = egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             title_line(ui, RichText::new(self.t("data_folder")).font(title_font()), self.more_of("data_folder_note"));
             ui.add(egui::Label::new(RichText::new(self.t("data_folder_note")).font(desc()).color(c::SUB)).wrap());
@@ -137,6 +140,7 @@ impl App {
                 }
             });
         });
+        seek(ui, self.t("data_folder"), folder_row.response.rect, false);
         ui.add_space(4.0);
         if let Some(t) = typed
             && t != layer.data

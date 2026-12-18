@@ -30,9 +30,11 @@ mod page_advanced;
 mod page_mods;
 mod page_tools;
 mod pages;
+mod search;
 
 use theme::*;
 pub use theme::{fonts, style, window_icon};
+use search::Search;
 use widgets::*;
 
 /// The pages: id, text key, glyph.
@@ -228,6 +230,8 @@ pub struct App {
     /// The page of this visit, and the notes shown in a box on it because it is their first
     /// (kept in `notes_seen` at once, still boxed until the page is left).
     visit: (usize, Vec<&'static str>),
+    /// The search box (Ctrl+K): its words, its results, what it gives the keyboard back to.
+    search: Search,
 }
 
 /// What mends a row that is off: the link after its reason, or a Home block's button.
@@ -316,7 +320,12 @@ fn first_missing(layer: bool, agility: bool, game: bool) -> Option<&'static str>
 /// (a text field being typed in, whose Enter ends the typing; a control reached by Tab, which
 /// Enter presses).
 fn enter_plays(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any()) && !ctx.egui_wants_keyboard_input()
+    // A fresh press only: an Enter held on after it chose a search result (or a folder) repeats,
+    // and a repeat must not start the game.
+    let pressed = |i: &egui::InputState| {
+        i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }))
+    };
+    ctx.input(|i| pressed(i) && !i.modifiers.any()) && !ctx.egui_wants_keyboard_input()
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -403,6 +412,7 @@ impl App {
             rate_other: false,
             motion,
             visit: (page, Vec::new()),
+            search: Search::default(),
             root,
         }
     }
@@ -1797,9 +1807,29 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context) -> bool {
+        // `--search`: the box opens with its words as soon as nothing else is being asked.
+        if self.search.start.is_some()
+            && self.dialogs.is_empty()
+            && let Some(text) = self.search.start.take()
+        {
+            self.open_search(ctx);
+            self.search.text = text;
+        }
+        // Ctrl+K and Ctrl+F open the search (taken here, before a text field can use them).
+        let (k, f) = ctx.input_mut(|i| {
+            if i.modifiers.alt {
+                return (false, false);
+            }
+            (i.consume_key(egui::Modifiers::CTRL, egui::Key::K), i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
+        });
+        if k || f {
+            self.open_search(ctx);
+        }
         let play = enter_plays(ctx);
+        // Over the search the page keys are not taken (nor Enter: it is the box's).
+        let searching = self.search.open;
         ctx.input(|i| {
-            if i.modifiers.ctrl && !i.modifiers.alt {
+            if i.modifiers.ctrl && !i.modifiers.alt && !searching {
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
                 for (n, k) in keys.iter().enumerate() {
                     if i.key_pressed(*k) {
@@ -1814,7 +1844,7 @@ impl App {
                 }
             }
         });
-        play && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
+        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
     }
 }
 
@@ -1863,6 +1893,8 @@ impl eframe::App for App {
             });
             });
         });
+        // What the search asked of the page: its light, or its search for the row, goes on.
+        after_page(&ctx);
         self.s.set("last_tab", PAGES[self.page].0);
         // The mods folders read again when the Mods page is next shown.
         if PAGES[self.page].0 != "game_mods" {
@@ -1871,6 +1903,7 @@ impl eframe::App for App {
         if enter && self.root.layer.is_some() {
             self.play(&ctx, 0);
         }
+        self.show_search(&ctx);
         if let Some(then) = self.show_dialog(&ctx) {
             self.run(then, &ctx);
             ctx.request_repaint();
@@ -1905,7 +1938,13 @@ mod tests {
 
     /// Enter pressed with `modifiers` held (said first, as the window says them).
     fn enter(modifiers: egui::Modifiers) -> Vec<egui::Event> {
-        vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers }]
+        // Let go again in the frame, as a keyboard does: egui takes a press of a key still down for a repeat.
+        let key = egui::Key::Enter;
+        vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+            egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+        ]
     }
 
     /// UX-8: Enter in the game folder's field (or the typed frame rate) ends the typing, it does
@@ -1924,6 +1963,12 @@ mod tests {
         frame(&ctx, Vec::new(), false);
         assert!(frame(&ctx, enter(none), false));
         assert!(!frame(&ctx, enter(egui::Modifiers::CTRL), false));
+        // An Enter held on (after it chose a search result) repeats: that does not play.
+        let ctx = egui::Context::default();
+        frame(&ctx, Vec::new(), false);
+        let down = || vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: none }];
+        assert!(frame(&ctx, down(), false));
+        assert!(!frame(&ctx, down(), false));
     }
 
     #[test]
@@ -1940,7 +1985,7 @@ mod tests {
 
     /// A launcher folder of its own in the temp folder: `bin\clancy.exe` (an empty file, never
     /// run here) and a game folder that passes PLAY's first checks, without the Agility SDK.
-    fn folder(name: &str) -> (PathBuf, App) {
+    pub(super) fn folder(name: &str) -> (PathBuf, App) {
         let dir = std::env::temp_dir().join(format!("clancy-launcher-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let game = dir.join("game");
