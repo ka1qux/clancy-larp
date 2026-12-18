@@ -123,6 +123,8 @@ enum Then {
 /// never leaves) while it held the window, so that nothing took a click.
 struct Dialog {
     text: String,
+    /// What is technical about it, small under the text (none: empty).
+    detail: String,
     kind: Kind,
     ask: Ask,
     yes: Then,
@@ -463,7 +465,7 @@ impl App {
         if self.visit.1.contains(&name) {
             banner(ui, self.t(key), false);
         } else {
-            foot_note(ui, self.t(key));
+            self.foot(ui, key);
         }
     }
 
@@ -518,7 +520,7 @@ impl App {
     }
 
     fn say_then(&mut self, text: impl Into<String>, kind: Kind, then: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing, picks: Vec::new() });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing, picks: Vec::new() });
     }
 
     /// A question: `yes` follows a Yes, nothing a No.
@@ -527,14 +529,22 @@ impl App {
     }
 
     fn ask_or(&mut self, text: impl Into<String>, kind: Kind, yes: Then, no: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::YesNo, yes, no, picks: Vec::new() });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::YesNo, yes, no, picks: Vec::new() });
+    }
+
+    /// A question with its technical `detail` in small words under it.
+    fn ask_detail(&mut self, text: impl Into<String>, detail: impl Into<String>, kind: Kind, yes: Then) {
+        self.ask(text, kind, yes);
+        if let Some(d) = self.dialogs.back_mut() {
+            d.detail = detail.into();
+        }
     }
 
     /// A question whose `lines` each have a box, all ticked; `yes` gets only the ticked ones
     /// (a [`Then::Reco`] or [`Then::Profile`], its changes in the lines' order).
     fn ask_picks(&mut self, text: impl Into<String>, lines: Vec<String>, yes: Then) {
         let picks = lines.into_iter().map(|l| (l, true)).collect();
-        self.dialogs.push_back(Dialog { text: text.into(), kind: Kind::Question, ask: Ask::YesNo, yes, no: Then::Nothing, picks });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind: Kind::Question, ask: Ask::YesNo, yes, no: Then::Nothing, picks });
     }
 
     /// The first dialog waiting, over the window (which takes nothing else meanwhile); what
@@ -547,50 +557,72 @@ impl App {
         };
         let d = self.dialogs.front_mut()?;
         let ok_only = d.ask == Ask::Ok;
-        let (mark, color) = match d.kind {
-            Kind::Info => ("i", c::SUB),
-            Kind::Question => ("?", c::SUB),
-            Kind::Warning => ("!", Color32::from_rgb(232, 170, 60)),
-            Kind::Error => ("!", c::ACCENT_TEXT),
+        // Its kind as a Segoe glyph on a disc of the kind's colour, faint (the tokens').
+        let (glyph, tone) = match d.kind {
+            Kind::Info => ("\u{E946}", c::SUB),
+            Kind::Question => ("\u{E897}", c::SUB),
+            Kind::Warning => ("\u{E7BA}", c::WARN),
+            Kind::Error => ("\u{E7BA}", c::ACCENT_TEXT),
         };
         let mut answer = None;
-        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(20));
-        let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(150)).show(ctx, |ui| {
+        let frame = egui::Frame::new()
+            .fill(c::CARD)
+            .stroke(Stroke::new(1.0, c::CARD_LINE))
+            .corner_radius(CornerRadius::same(R_MD))
+            .inner_margin(egui::Margin::same(SP_XL as i8))
+            .shadow(shadow_dialog());
+        let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(c::BACKDROP).show(ctx, |ui| {
             let w = (ctx.content_rect().width() - 120.0).clamp(280.0, 560.0);
             ui.set_width(w);
             let (before, after) = d.text.split_once(PICKS).unwrap_or((&d.text, ""));
             ui.horizontal_top(|ui| {
-                ui.label(RichText::new(mark).font(head_font(22.0)).color(color));
-                ui.add_space(10.0);
+                let (badge, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                ui.painter().circle_filled(badge.center(), 16.0, tone.gamma_multiply(0.16));
+                paint_text(ui, badge.center(), Align2::CENTER_CENTER, glyph, icon(12.0), tone);
+                ui.add_space(SP_MD);
                 ui.vertical(|ui| {
-                    ui.add(egui::Label::new(RichText::new(before.trim_end()).font(body()).color(c::TEXT)).wrap());
+                    // The first sentence is the title, in bold, where there is more under it.
+                    let (title, rest) = first_sentence(before);
+                    if !title.is_empty() && title.chars().count() <= 140 && (!rest.is_empty() || title.chars().count() <= 90) {
+                        ui.add(egui::Label::new(RichText::new(title).font(title_font()).color(c::TEXT)).wrap());
+                        if !rest.is_empty() {
+                            ui.add_space(SP_XS);
+                            ui.add(egui::Label::new(RichText::new(rest).font(body()).color(c::TEXT)).wrap());
+                        }
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(before.trim_end()).font(body()).color(c::TEXT)).wrap());
+                    }
+                    if !d.detail.is_empty() {
+                        ui.add_space(SP_SM);
+                        ui.add(egui::Label::new(RichText::new(&d.detail).font(desc()).color(c::SUB)).wrap());
+                    }
                     if !d.picks.is_empty() {
-                        ui.add_space(8.0);
+                        ui.add_space(SP_SM);
                         // Long lists scroll: the box stays inside the window.
                         egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 300.0).max(120.0)).show(ui, |ui| {
                             for (line, on) in &mut d.picks {
                                 ui.checkbox(on, RichText::new(line.as_str()).font(body()).color(if *on { c::TEXT } else { c::SUB }));
                             }
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SP_XS);
                         ui.label(RichText::new(&untick).font(desc()).color(c::SUB));
-                        ui.add_space(8.0);
+                        ui.add_space(SP_SM);
                     }
                     if !after.trim().is_empty() {
                         ui.add(egui::Label::new(RichText::new(after.trim_start()).font(body()).color(c::TEXT)).wrap());
                     }
                 });
             });
-            ui.add_space(16.0);
+            ui.add_space(SP_LG);
             // As tall as the buttons (a layout of its own would take the height left).
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), CTL_H), Layout::right_to_left(Align::Center), |ui| {
                 if let Some(no) = &no_label
-                    && button(ui, no, false, 96.0, 32.0).clicked()
+                    && button(ui, no, false, 96.0, CTL_H).clicked()
                 {
                     answer = Some(false);
                 }
-                ui.add_space(8.0);
-                if button(ui, &yes_label, true, 96.0, 32.0).clicked() {
+                ui.add_space(SP_SM);
+                if button(ui, &yes_label, true, 96.0, CTL_H).clicked() {
                     answer = Some(true);
                 }
             });
@@ -1380,7 +1412,7 @@ impl App {
             self.page = 0;
             self.status_open = true;
             let sets = self.missing_sets();
-            self.ask(self.t("m_deps_first"), Kind::Question, Then::Deps(sets));
+            self.ask_detail(self.t("m_deps_first"), self.t("m_deps_first_detail"), Kind::Question, Then::Deps(sets));
             return;
         }
         // This folder's game only: one started from another folder runs on its own files, and
@@ -1805,7 +1837,9 @@ impl eframe::App for App {
         // A page left ends its visit: its first-visit boxes are plain notes from then on.
         if self.visit.0 != self.page {
             self.visit = (self.page, Vec::new());
+            forget_sections(&ctx);
         }
+        next_sections(&ctx);
         // The page on a rounded panel of its own, lifted off the window's ground.
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
             egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
@@ -1958,6 +1992,79 @@ mod tests {
         assert!(d.text.starts_with(app.t("m_deps_done").split('{').next().unwrap()));
         assert!(matches!(d.yes, Then::Nothing));
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UX-2: the downloads' question is its title, then its size, and the technical words small
+    /// under them.
+    #[test]
+    fn the_downloads_question_is_a_title_with_its_size_under_it() {
+        for lang in Lang::ALL {
+            let (title, rest) = first_sentence(text(lang, "m_deps_first"));
+            assert!(!title.is_empty() && title.chars().count() <= 140, "{}: {title}", lang.code());
+            assert!(rest.contains("120") && rest.contains("240"), "{}: its size: {rest}", lang.code());
+            assert!(text(lang, "m_deps_first_detail").contains("SHA-256"), "{}", lang.code());
+            assert!(!text(lang, "m_deps_first").contains("SHA-256"), "{}", lang.code());
+        }
+    }
+
+    /// 3.2: a dialog of every kind is drawn (a glyph on a disc, its title in bold, its detail), and
+    /// answered by Enter.
+    #[test]
+    fn every_kind_of_dialog_is_drawn_and_answered() {
+        let (dir, mut app) = folder("dialogs");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        for (n, kind) in [Kind::Info, Kind::Question, Kind::Warning, Kind::Error].into_iter().enumerate() {
+            app.ask_detail("Is this a title? Then the rest of it, longer.", "The technical words.", kind, Then::Nothing);
+            app.say("One sentence only.", kind);
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    assert!(app.show_dialog(ui.ctx()).is_none());
+                });
+                out.textures_delta.clear();
+            }
+            // Enter answers the first, then the second.
+            for _ in 0..2 {
+                let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events: vec![enter], ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.show_dialog(ui.ctx());
+                });
+                out.textures_delta.clear();
+            }
+            assert!(app.dialogs.is_empty(), "kind {n} left a dialog");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UX-10: OptiScaler on a card that is not NVIDIA's, and not installed, is one line (and the
+    /// MFG Unlocker which stands on it the same); on an NVIDIA card both are rows.
+    #[test]
+    fn what_does_not_apply_here_is_one_line() {
+        let (dir, mut app) = folder("na-rows");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        let layer = app.root.layer.clone().unwrap();
+        let height = |app: &mut App| {
+            let mut h = 0.0;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let top = ui.cursor().top();
+                app.optiscaler_cards(ui, &layer, &optiscaler::State::default());
+                h = ui.cursor().top() - top;
+            });
+            out.textures_delta.clear();
+            h
+        };
+        app.has_nvidia = false;
+        let na = height(&mut app);
+        app.has_nvidia = true;
+        let rows = height(&mut app);
+        assert!(na < rows * 0.6, "{na} against {rows}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

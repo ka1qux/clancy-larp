@@ -30,7 +30,7 @@ impl App {
         let folders: Vec<String> = view.dirs.iter().map(|d| d.display().to_string()).collect();
         let note = fmt(self.t("mods_folders_note"), &[&folders.join("\n")]);
         let mut act = "";
-        card(ui, self.t("mods_folders"), &note, true, |ui| {
+        card_help(ui, self.t("mods_folders"), Help { note: &note, more: self.more_of("mods_folders_note"), link: None }, None, |ui| {
             if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
                 act = "open";
             }
@@ -39,7 +39,7 @@ impl App {
             }
         });
         // A standing word, not a state: the section's note (D3).
-        foot_note(ui, self.t("mods_trust"));
+        self.foot(ui, "mods_trust");
         if view.list.is_empty() {
             banner(ui, self.t("mods_none"), false);
         }
@@ -103,40 +103,52 @@ impl App {
         if installed && !play::has_streamline(Some(layer)) {
             state = format!("{state}. {}", self.t("os_no_streamline"));
         }
-        // Off on a card that is not NVIDIA's (unless installed: it can always be removed), the
-        // reason its note's; or while a download works.
+        // Not for a card that is not NVIDIA's (unless installed: it can always be removed), and
+        // then one line saying so; off while a download works.
         let usable = self.has_nvidia || installed;
-        let note = if usable { format!("{}\n{state}", self.t("os_note")) } else { state };
-        let why = if !usable {
-            Some(Why { text: self.t("os_note_other"), fix: None })
-        } else {
-            busy.then(|| Why { text: self.t("why_busy"), fix: None })
-        };
         let mut os_on = installed;
         let mut click: Option<(Part, bool)> = None;
-        card_why(ui, self.t("os_title"), &note, why, |ui| {
-            if toggle(ui, &mut os_on, on_word, off_word) {
-                click = Some((Part::OptiScaler, os_on));
-            }
-        });
+        if usable {
+            let note = format!("{}\n{state}", self.t("os_note"));
+            let why = busy.then(|| Why { text: self.t("why_busy"), fix: None });
+            card_help(ui, self.t("os_title"), Help { note: &note, more: self.more_of("os_note"), link: None }, why, |ui| {
+                if toggle(ui, &mut os_on, on_word, off_word) {
+                    click = Some((Part::OptiScaler, os_on));
+                }
+            });
+        } else if st.foreign.is_empty() {
+            na_row(ui, self.t("os_title"), self.t("os_na"));
+        } else {
+            // Files of another OptiScaler are here: what was found is still said, the row off.
+            let why = Some(Why { text: self.t("os_na"), fix: None });
+            card_help(ui, self.t("os_title"), Help::note(&state), why, |ui| {
+                toggle(ui, &mut os_on, on_word, off_word);
+            });
+        }
         let unlocker = st.manifest.unlocker.is_some();
         let mfg_state = match &st.manifest.unlocker {
             Some(v) => fmt(self.t("mfg_state_on"), &[v]),
             None if !st.foreign_unlocker.is_empty() => self.t("mfg_state_foreign").to_owned(),
             None => self.t("os_state_none").to_owned(),
         };
-        let mfg_note = format!("{}\n{mfg_state}", fmt(self.t("mfg_note"), &[optiscaler::UNLOCKER_VERSION]));
+        let mfg_note = format!("{}\n{mfg_state}", self.t("mfg_note"));
+        let mfg_more = fmt(self.t("mfg_note_more"), &[optiscaler::UNLOCKER_VERSION]);
         let mut mfg_on = unlocker;
-        let why = if !(installed || unlocker) {
-            Some(Why { text: self.t("why_needs_os"), fix: None })
+        if !usable && !unlocker && st.foreign_unlocker.is_empty() {
+            // It stands on OptiScaler: the same card, the same line.
+            na_row(ui, self.t("mfg_title"), self.t("os_na"));
         } else {
-            busy.then(|| Why { text: self.t("why_busy"), fix: None })
-        };
-        card_why(ui, self.t("mfg_title"), &mfg_note, why, |ui| {
-            if toggle(ui, &mut mfg_on, on_word, off_word) {
-                click = Some((Part::Unlocker, mfg_on));
-            }
-        });
+            let why = if !(installed || unlocker) {
+                Some(Why { text: self.t("why_needs_os"), fix: None })
+            } else {
+                busy.then(|| Why { text: self.t("why_busy"), fix: None })
+            };
+            card_help(ui, self.t("mfg_title"), Help { note: &mfg_note, more: &mfg_more, link: None }, why, |ui| {
+                if toggle(ui, &mut mfg_on, on_word, off_word) {
+                    click = Some((Part::Unlocker, mfg_on));
+                }
+            });
+        }
         // A download's progress is in the footer, whatever the page.
         let Some((part, on)) = click else { return };
         if self.game_running_here() {
@@ -186,14 +198,12 @@ impl App {
         } else {
             None
         };
-        self.toggle_card_off(ui, "native_keys", "native_keys", "native_keys_note", off);
+        // The library's credit at the end of the note.
+        let credit = format!("truekeys {} (GPL-3.0)", nativekeys::VERSION);
+        self.toggle_card_link(ui, "native_keys", "native_keys", "native_keys_note", off, Some((&credit, nativekeys::PAGE)));
         if was != self.s.on("native_keys") && self.task.is_none() {
             self.keys_tried = true;
             self.start_task(Work::NativeKeys(self.s.on("native_keys"), false));
         }
-        ui.horizontal(|ui| {
-            ui.add_space(2.0);
-            ui.hyperlink_to(RichText::new(format!("truekeys {} (GPL-3.0)", nativekeys::VERSION)).font(small()).color(c::SUB), nativekeys::PAGE);
-        });
     }
 }

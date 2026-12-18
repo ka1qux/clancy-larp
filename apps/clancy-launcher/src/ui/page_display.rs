@@ -18,7 +18,7 @@ impl App {
         let labels = ["30", "60", self.t("rate_other")];
         let sel = if other { Some(2) } else { RATE_CHOICES.iter().position(|&v| v == rate) };
         let mut picked = None;
-        card(ui, self.t("rate"), self.t("rate_note"), true, |ui| {
+        card_help(ui, self.t("rate"), Help { note: self.t("rate_note"), more: self.more_of("rate_note"), link: None }, None, |ui| {
             // From the right: the choices, then (on Other) the number between its steps.
             picked = segments(ui, "frame_rate", &labels, sel, f32::INFINITY);
             if other {
@@ -61,7 +61,7 @@ impl App {
         let v = f64::from(tenths) / 10.0;
         self.s.set("exposure", if tenths == 0 { "0".to_owned() } else { format!("{v:.1}") });
         // A standing word, not a state: the section's note (D3).
-        foot_note(ui, self.t("live_note"));
+        self.foot(ui, "live_note");
     }
 }
 

@@ -15,10 +15,7 @@ impl App {
         // A card the layer uses no micromaps on: the switch grey and off, saying why; what was
         // chosen stays saved. Not told without the Agility SDK, whose runtime reports the tier.
         if self.hw.as_ref().is_some_and(|h| h.omm == Some(false)) && play::has_agility(self.root.layer.as_ref()) {
-            let (on, off) = (self.t("on"), self.t("off"));
-            card_why(ui, self.t("rt_omm"), "", Some(Why { text: self.t("rt_omm_no"), fix: None }), |ui| {
-                toggle(ui, &mut false, on, off);
-            });
+            na_row(ui, self.t("rt_omm"), self.t("rt_omm_no"));
         } else {
             self.toggle_card(ui, "rt_omm", "rt_omm", "rt_omm_note", true);
         }
@@ -28,8 +25,12 @@ impl App {
         if small {
             self.s.set("pipelines_all", "off");
         }
-        // Why it is off, under its words (a box beside it before).
-        self.toggle_card_off(ui, "pipelines_all", "all_pipes", "all_pipes_note", small.then_some(("all_pipes_small", None)));
+        // Not for this card: one line saying why.
+        if small {
+            na_row(ui, self.t("all_pipes"), self.t("all_pipes_small"));
+        } else {
+            self.toggle_card(ui, "pipelines_all", "all_pipes", "all_pipes_note", true);
+        }
         self.picker_card(ui, "pipeline_wait", "wait", "wait_note", true);
         head(ui, self.t("grp_cpu"), false);
         self.toggle_card(ui, "priority", "prio", "prio_note", true);
@@ -80,7 +81,7 @@ impl App {
         let (mut browse, mut default, mut typed) = (false, false, None);
         egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(self.t("cache_folder")).font(title_font()));
+            title_line(ui, RichText::new(self.t("cache_folder")).font(title_font()), self.more_of("cache_folder_note"));
             ui.add(egui::Label::new(RichText::new(self.t("cache_folder_note")).font(desc()).color(c::SUB)).wrap());
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -123,7 +124,7 @@ impl App {
         let (mut browse, mut default, mut typed) = (false, false, None);
         egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(self.t("data_folder")).font(title_font()));
+            title_line(ui, RichText::new(self.t("data_folder")).font(title_font()), self.more_of("data_folder_note"));
             ui.add(egui::Label::new(RichText::new(self.t("data_folder_note")).font(desc()).color(c::SUB)).wrap());
             ui.add_space(6.0);
             ui.horizontal(|ui| {

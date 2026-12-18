@@ -153,13 +153,15 @@ fn table(lang: Lang) -> &'static std::collections::HashMap<&'static str, &'stati
     })
 }
 
+/// The text of `key` in `lang`, else in English; `None` where there is none (a note's longer
+/// help, `<note>_more`, is kept only for the notes that have one).
+pub fn find(lang: Lang, key: &str) -> Option<&'static str> {
+    table(lang).get(key).or_else(|| table(Lang::En).get(key)).copied()
+}
+
 /// The text of `key` in `lang`, else in English, else the key itself (so that a missing one shows).
 pub fn text(lang: Lang, key: &str) -> &'static str {
-    table(lang)
-        .get(key)
-        .or_else(|| table(Lang::En).get(key))
-        .copied()
-        .unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
+    find(lang, key).unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
 }
 
 /// `template` with `{n}` (and `{n:...}`) replaced by `args[n]`, already formatted by the caller.
@@ -218,6 +220,44 @@ mod tests {
         for lang in Lang::ALL {
             let keys: Vec<&str> = file(lang).lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| l.split(" = ").next().unwrap_or("")).collect();
             assert!(keys.windows(2).all(|w| w[0] < w[1]), "{}: sorted, once each", lang.code());
+        }
+    }
+
+    /// A note with a tip (`<note>_more`, behind an "i") is a line of its own: the tip is there in
+    /// every language, and the note is one line wide (about 90 characters; Chinese is wider).
+    #[test]
+    fn a_note_with_a_tip_is_a_line() {
+        let tips = |lang: Lang| {
+            let mut keys: Vec<&str> = table(lang).keys().copied().filter(|k| k.ends_with("_more")).collect();
+            keys.sort_unstable();
+            keys
+        };
+        let english = tips(Lang::En);
+        assert!(english.len() > 30, "{}", english.len());
+        for lang in Lang::ALL {
+            assert_eq!(tips(lang), english, "{}: its tips", lang.code());
+            let limit = if matches!(lang, Lang::ZhCn | Lang::ZhTw) { 60 } else { 115 };
+            for key in &english {
+                let note = key.strip_suffix("_more").unwrap_or(key);
+                let (line, more) = (table(lang)[note], table(lang)[key]);
+                assert!(!more.trim().is_empty() && line.trim() != more.trim(), "{}: {key}", lang.code());
+                // A note is a line; under it a second, in sight (a risk, a cost) or the mods' folders,
+                // of two lines at most.
+                let mut lines = line.lines();
+                let first = lines.next().unwrap_or(line);
+                assert!(first.chars().count() <= limit, "{}: {note} is {} characters: {first}", lang.code(), first.chars().count());
+                for second in lines.filter(|l| !l.starts_with('{')) {
+                    assert!(second.chars().count() <= 2 * limit, "{}: {note}'s second line is {} characters: {second}", lang.code(), second.chars().count());
+                }
+                // And every sentence in them is closed.
+                for each in line.lines().filter(|l| !l.starts_with('{')) {
+                    let last = each.trim_end().chars().last().unwrap_or('.');
+                    assert!(".!?。！？".contains(last), "{}: {note} ends in {last:?}: {each}", lang.code());
+                }
+            }
+            for key in ["jump_to", "os_na", "m_deps_first_detail"] {
+                assert!(table(lang).contains_key(key), "{}: {key}", lang.code());
+            }
         }
     }
 

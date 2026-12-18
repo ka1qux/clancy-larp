@@ -21,12 +21,35 @@ impl App {
         })
     }
 
+    /// The rest of a note's words (`<note>_more`, the tip behind its "i"), empty where it has none.
+    pub(super) fn more_of(&self, note: &str) -> &'static str {
+        if note.is_empty() { "" } else { crate::texts::find(self.lang, &format!("{note}_more")).unwrap_or("") }
+    }
+
+    /// A page's standing note (a text key), with its "i" where it has more to say.
+    pub(super) fn foot(&self, ui: &mut egui::Ui, note: &str) {
+        foot_note_more(ui, self.t(note), self.more_of(note));
+    }
+
+    /// A row's note (a text key, none where empty) and the rest of it in a tip.
+    pub(super) fn help_of<'a>(&self, note: &str, link: Option<(&'a str, &'a str)>) -> Help<'a> {
+        if note.is_empty() {
+            return Help { link, ..Help::default() };
+        }
+        Help { note: self.t(note), more: self.more_of(note), link }
+    }
+
     /// A switch's row, off (and saying why) when `off` is given.
     pub(super) fn toggle_card_off(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, off: Off) {
+        self.toggle_card_link(ui, key, title, note, off, None);
+    }
+
+    /// [`Self::toggle_card_off`] with a credit's link (its words and address) at the end of the note.
+    pub(super) fn toggle_card_link(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, off: Off, link: Option<(&str, &str)>) {
         let (on, off_word) = (self.t("on"), self.t("off"));
         let mut v = self.s.on(key);
         let why = self.why(off);
-        let fixed = card_why(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, why, |ui| {
+        let fixed = card_help(ui, self.t(title), self.help_of(note, link), why, |ui| {
             toggle(ui, &mut v, on, off_word);
         });
         self.s.set(key, if v { "on" } else { "off" });
@@ -48,7 +71,7 @@ impl App {
         let steps = slider_steps(&values);
         let default_word = self.t("b_default");
         let why = self.why(off);
-        let fixed = card_why(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, why, |ui| {
+        let fixed = card_help(ui, self.t(title), self.help_of(note, None), why, |ui| {
             changed = match &steps {
                 Some(steps) => step_slider(ui, &values, &labels, steps, &mut cur, default_word),
                 None => picker(ui, key, &values, &labels, &mut cur, CTL_W),
@@ -273,6 +296,11 @@ impl App {
                 // mark's C arms, PLAY's alone in the window.
                 let edge = if ending { Stroke::new(1.0, c::BAD) } else { Stroke::NONE };
                 ui.painter().add(egui::Shape::convex_polygon(play_shape(r, PLAY_CUT), fill, edge));
+                // A point of light along its top edge, as if lit from above. Still: it moves
+                // with nothing, so there is nothing for Windows' animations setting to turn off.
+                if on && !ending {
+                    ui.painter().hline(r.left() + PLAY_CUT..=r.right(), r.top() + 0.5, Stroke::new(1.0, c::PLAY_GLOW));
+                }
                 if resp.has_focus() {
                     // The keyboard's focus 3 points outside, its cuts parallel to the button's.
                     const GAP: f32 = 3.0;

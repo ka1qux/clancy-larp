@@ -13,8 +13,7 @@ impl App {
         // The native controls' keys, while that mod (Mods) is on.
         if native {
             head(ui, self.t("grp_keys"), false);
-            ui.add(egui::Label::new(RichText::new(self.t("keys_note")).font(desc()).color(c::SUB)).wrap());
-            ui.add_space(8.0);
+            self.foot(ui, "keys_note");
             self.key_editor(ui);
         } else {
             self.key_wait = None;

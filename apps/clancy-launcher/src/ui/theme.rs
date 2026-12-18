@@ -41,6 +41,13 @@ pub(super) mod ui_colors {
     /// WARN at 8% over whatever is under it: a warning's box.
     pub const WARN_BG: Color32 = Color32::from_rgba_premultiplied(18, 14, 0, 20);
     pub const BAD: Color32 = Color32::from_rgb(0xE1, 0x26, 0x2F);
+    /// What lies under a popup, a tip or a dialog: black, 47% (a popup's) and 63% (a dialog's).
+    pub const SHADOW: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 120);
+    pub const SHADOW_DEEP: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 160);
+    /// The window under a dialog: black at 59%.
+    pub const BACKDROP: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 150);
+    /// The 1 point of light on PLAY's top edge: WHITE at 28% over its red.
+    pub const PLAY_GLOW: Color32 = Color32::from_rgba_premultiplied(71, 70, 67, 71);
     pub const NAV_HOVER: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
     pub const NAV_SEL: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x20);
     pub const NAV_TEXT: Color32 = Color32::from_rgb(0xBD, 0xB6, 0xAC);
@@ -82,6 +89,14 @@ pub(super) const NOTE_W: f32 = 600.0;
 pub(super) const CONTENT_W: f32 = 820.0;
 /// The slant of PLAY's cut corners: the mark's C arms' own, rising 163 over 247 (about 33°).
 pub(super) const BRAND_SLOPE: f32 = 163.0 / 247.0;
+/// The shadow under a list's popup and a tip: close and soft.
+pub(super) fn shadow_popup() -> egui::Shadow {
+    egui::Shadow { offset: [0, 6], blur: 16, spread: 0, color: c::SHADOW }
+}
+/// The shadow under a dialog: further down and wider, as it stands higher.
+pub(super) fn shadow_dialog() -> egui::Shadow {
+    egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: c::SHADOW_DEEP }
+}
 /// How long a control takes to change (a switch sliding): egui's `animation_time`, the one
 /// place to make it 0.
 const ANIM: f32 = 0.12;
@@ -204,7 +219,7 @@ pub fn style(ctx: &egui::Context) {
         v.window_stroke = Stroke::new(1.0, c::CARD_LINE);
         v.window_corner_radius = CornerRadius::same(R_LG);
         v.menu_corner_radius = CornerRadius::same(R_MD);
-        v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 16, spread: 0, color: egui::Color32::from_black_alpha(120) };
+        v.popup_shadow = shadow_popup();
         s.spacing.item_spacing = vec2(SP_SM, SP_XS);
         s.spacing.button_padding = vec2(SP_MD, 6.0);
         s.spacing.interact_size = vec2(40.0, CTL_H);

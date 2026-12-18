@@ -14,7 +14,7 @@ impl App {
             let (mut go, mut notes) = (false, false);
             let why = self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None });
             let top = ui.cursor().top();
-            card_why(ui, &title, self.t("home_upd_note"), why, |ui| {
+            card_help(ui, &title, Help { note: self.t("home_upd_note"), more: self.more_of("home_upd_note"), link: None }, why, |ui| {
                 go = button(ui, &b, false, 120.0, 32.0).clicked();
                 notes = button(ui, self.t("b_notes"), false, 120.0, 32.0).clicked();
             });

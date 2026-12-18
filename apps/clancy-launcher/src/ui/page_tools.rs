@@ -11,7 +11,7 @@ impl App {
         let note = fmt(self.t("t_tdr_note"), &[&now.unwrap_or(2).to_string()]);
         let busy = self.tdr.1.is_some();
         let mut run: Option<&'static str> = None;
-        card(ui, self.t("t_tdr"), &note, true, |ui| {
+        card_help(ui, self.t("t_tdr"), Help { note: &note, more: self.more_of("t_tdr_note"), link: None }, None, |ui| {
             ui.add_enabled_ui(!busy && now.is_none_or(|s| s < 10), |ui| {
                 if button(ui, self.t("b_tdr_raise"), false, bw, 32.0).clicked() {
                     run = Some("tdr --delay 10");
@@ -80,7 +80,7 @@ impl App {
                 act = "zip";
             }
         });
-        card(ui, self.t("t_saves"), self.t("t_saves_note"), true, |ui| {
+        card_help(ui, self.t("t_saves"), self.help_of("t_saves_note", None), None, |ui| {
             if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
                 act = "saves";
             }
@@ -113,7 +113,8 @@ impl App {
             let big: Vec<_> = z.drivers.iter().filter(|(_, _, mb)| *mb >= 100).collect();
             let shown = if big.is_empty() { z.drivers.iter().collect() } else { big };
             let list = shown.iter().map(|(name, _, mb)| format!("{name} {} GB", cachesize::gb(*mb, comma))).collect::<Vec<_>>().join(" · ");
-            card(ui, self.t("t_driver_cache"), &format!("{list}. {}", self.t("t_driver_cache_note")), true, |ui| {
+            let note = format!("{list}. {}", self.t("t_driver_cache_note"));
+            card_help(ui, self.t("t_driver_cache"), Help { note: &note, more: self.more_of("t_driver_cache_note"), link: None }, None, |ui| {
                 if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
                     act = "driver_cache";
                 }
@@ -125,7 +126,7 @@ impl App {
             Some(text) => Some(Why { text, fix: None }),
             None => self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None }),
         };
-        card_why(ui, self.t("t_prepare"), self.t("t_prepare_note"), why, |ui| {
+        card_help(ui, self.t("t_prepare"), self.help_of("t_prepare_note", None), why, |ui| {
             if button(ui, self.t("b_prepare"), false, bw, 32.0).clicked() {
                 act = "prepare";
             }
@@ -144,7 +145,7 @@ impl App {
                 act = "page";
             }
         });
-        card(ui, self.t("t_donate"), self.t("t_donate_note"), true, |ui| {
+        card_help(ui, self.t("t_donate"), self.help_of("t_donate_note", None), None, |ui| {
             // The controls run from the right edge: PIX's page, the PIX code, then Ko-fi's.
             if button(ui, self.t("b_donate"), false, bw, 32.0).on_hover_text(self.t("donate_tip")).clicked() {
                 act = "donate";

@@ -76,11 +76,10 @@ impl App {
                 {
                     self.start_task(Work::Deps(sets));
                 }
-                if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("t_prepare"), false, 0.0, CTL_H)).inner.on_hover_text(self.t("t_prepare_note")).clicked() {
+                // The one thing to do here besides playing: Support is in the side bar.
+                let tip = if self.more_of("t_prepare_note").is_empty() { self.t("t_prepare_note") } else { self.more_of("t_prepare_note") };
+                if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("t_prepare"), false, 0.0, CTL_H)).inner.on_hover_text(tip).clicked() {
                     self.prepare_shaders();
-                }
-                if button(ui, self.t("tab_support"), false, 0.0, CTL_H).clicked() {
-                    self.page = PAGES.iter().position(|p| p.0 == "support").unwrap_or(0);
                 }
             });
         });
@@ -145,32 +144,44 @@ impl App {
         clicked
     }
 
-    /// The PC's facts, a line of them each behind a dot.
+    /// The PC's facts in one line, a "·" between them; a dot only where there is a state to
+    /// show (the driver: fine, or old).
     fn facts(&mut self, ui: &mut egui::Ui) {
-        let mut facts: Vec<(Color32, String)> = Vec::new();
+        let mut facts: Vec<(String, Option<Color32>)> = Vec::new();
         if let Some(hw) = &self.hw {
-            facts.push((c::GOOD, format!("{}  \u{00B7}  {:.0} GB", hw.gpu, hw.vram_gb)));
-            facts.push((c::GOOD, format!("{:.0} GB RAM", hw.ram_gb)));
-            facts.push((c::SUB, format!("{}x{}  {} Hz", hw.screen_w, hw.screen_h, hw.hz)));
+            facts.push((hw.gpu.clone(), None));
+            if hw.vram_gb > 0.0 {
+                facts.push((format!("{:.0} GB VRAM", hw.vram_gb), None));
+            }
+            facts.push((format!("{:.0} GB RAM", hw.ram_gb), None));
+            facts.push((format!("{}x{}  {} Hz", hw.screen_w, hw.screen_h, hw.hz), None));
             if let Some(d) = &hw.driver {
                 let old = d.age_days() > system::DRIVER_OLD_DAYS;
-                facts.push((if old { c::WARN } else { c::GOOD }, format!("{} {}", self.t("hero_driver"), d.month_year())));
+                facts.push((format!("{} {}", self.t("hero_driver"), d.month_year()), Some(if old { c::WARN } else { c::GOOD })));
             }
         }
-        facts.push((c::SUB, self.label_of("console", self.s.get("console"))));
-        // One wrapping line: each fact a coloured dot and its words, kept together.
+        facts.push((self.label_of("console", self.s.get("console")), None));
+        // One wrapping line, each fact kept together.
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = ui.available_width();
-        for (n, (dot, f)) in facts.iter().enumerate() {
-            let gap = if n == 0 { "" } else { "      " };
-            job.append(&format!("{gap}\u{25CF} "), 0.0, egui::TextFormat { font_id: small(), color: *dot, ..Default::default() });
-            job.append(&f.replace(' ', "\u{00A0}"), 0.0, egui::TextFormat { font_id: small(), color: c::SUB, ..Default::default() });
+        let text = |color| egui::TextFormat { font_id: small(), color, ..Default::default() };
+        for (n, (f, dot)) in facts.iter().enumerate() {
+            if n > 0 {
+                // A line breaks after a "·", not before it.
+                job.append("\u{00A0}\u{00B7} ", 0.0, text(c::DIM));
+            }
+            if let Some(dot) = dot {
+                job.append("\u{25CF}\u{00A0}", 0.0, text(*dot));
+            }
+            job.append(&f.replace(' ', "\u{00A0}"), 0.0, text(c::SUB));
         }
         ui.label(job);
         ui.add_space(10.0);
     }
 
     pub(super) fn page_graphics(&mut self, ui: &mut egui::Ui) {
+        // A long page: its sections one click away, under its title.
+        jump_bar(ui, self.t("jump_to"));
         self.profile_card(ui);
         self.page_display(ui);
         ui.add_space(12.0);
@@ -193,7 +204,7 @@ impl App {
         // supporters, whose whole list is long.
         head(ui, self.t("tab_advanced"), false);
         // A standing word, not a state: under the heading as a note (D3).
-        foot_note(ui, self.t("adv_show_note"));
+        self.foot(ui, "adv_show_note");
         self.page_advanced(ui);
         ui.add_space(12.0);
         self.donors_section(ui);
