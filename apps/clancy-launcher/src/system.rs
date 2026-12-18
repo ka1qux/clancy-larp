@@ -255,6 +255,16 @@ fn adapters() -> Vec<(String, String, u64)> {
         .collect()
 }
 
+/// Whether Windows shows animations (Settings, Accessibility, Visual effects, "Animation
+/// effects"): turned off, the launcher moves nothing by itself. On where it cannot be read.
+pub fn animations_on() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut on: windows_sys::core::BOOL = 1;
+    // SAFETY: a BOOL's room for the answer, as SPI_GETCLIENTAREAANIMATION wants.
+    let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    read == 0 || on != 0
+}
+
 /// An NVIDIA card in this PC (`CLANCY_LAUNCHER_NVIDIA=1` says yes, for testing).
 pub fn has_nvidia() -> bool {
     std::env::var("CLANCY_LAUNCHER_NVIDIA").is_ok_and(|v| v.trim() == "1")
@@ -428,7 +438,7 @@ type AdapterLine = (String, f64, Option<bool>, Option<bool>, bool, bool, Option<
 /// What `clancy.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`).
 fn layer_adapter(layer: &Layer) -> Option<AdapterLine> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000).output().ok()?;
+    let out = crate::paths::helper_output(std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000)).ok()?;
     adapter_line(&String::from_utf8_lossy(&out.stdout))
 }
 

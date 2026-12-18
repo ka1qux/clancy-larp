@@ -126,7 +126,8 @@ pub type Progress = std::sync::Arc<std::sync::Mutex<String>>;
 /// the release's can take its place.
 pub fn install(root: &Root, release: &Release, progress: &Progress) -> anyhow::Result<()> {
     use anyhow::{Context, bail};
-    if crate::paths::game_running() {
+    // This folder's game only: another folder's runs from its own files.
+    if root.layer.as_ref().is_some_and(|l| !crate::paths::game_processes_of(&l.exe).is_empty()) {
         bail!("{}", "close the game first");
     }
     let say = |s: String| {

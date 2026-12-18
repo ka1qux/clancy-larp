@@ -41,39 +41,102 @@ pub(super) fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.add_space(SP_LG);
 }
 
+/// Why a row is off, in words (a text, not a key), and the words of the link that mends it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Why<'a> {
+    pub text: &'a str,
+    pub fix: Option<&'a str>,
+}
+
 /// A card: the title and its note on the left, the control on the right. Off (`enabled`
 /// false), all of it in the dimmed colours.
 pub(super) fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
+    card_why(ui, title, note, (!enabled).then(Why::default), control);
+}
+
+/// A card that is off when `why` is given: its title and note dimmed, and under them why, a
+/// lock before it, with the link that mends it where there is one. True when that link was clicked.
+pub(super) fn card_why(ui: &mut egui::Ui, title: &str, note: &str, why: Option<Why>, control: impl FnOnce(&mut egui::Ui)) -> bool {
+    row(ui, title, note, why, false, control)
+}
+
+/// A card whose control goes under its words, as wide as the row (choices too many for the
+/// right column, as the Graphics profiles).
+pub(super) fn card_below(ui: &mut egui::Ui, title: &str, note: &str, why: Option<Why>, control: impl FnOnce(&mut egui::Ui)) -> bool {
+    row(ui, title, note, why, true, control)
+}
+
+fn row(ui: &mut egui::Ui, title: &str, note: &str, why: Option<Why>, below: bool, control: impl FnOnce(&mut egui::Ui)) -> bool {
+    let enabled = why.is_none();
     let (title_color, note_color) = if enabled { (c::TEXT, c::SUB) } else { (c::DIM, c::DIM) };
+    let mut fixed = false;
+    let words = |ui: &mut egui::Ui, fixed: &mut bool| {
+        ui.vertical(|ui| {
+            // A note in lines short enough to read, however wide the window.
+            ui.set_max_width(NOTE_W);
+            ui.spacing_mut().item_spacing.y = SP_XS;
+            ui.label(RichText::new(title).font(title_font()).color(title_color));
+            if !note.is_empty() {
+                ui.add(egui::Label::new(RichText::new(note).font(desc()).color(note_color)).wrap());
+            }
+            if let Some(w) = why.filter(|w| !w.text.is_empty()) {
+                *fixed = why_line(ui, w);
+            }
+        });
+    };
+    let off = |ui: &mut egui::Ui| {
+        if !enabled {
+            disabled_look(ui.visuals_mut());
+        }
+        ui.add_enabled_ui(enabled, control);
+    };
     // A row of the page: no box, a hairline under it.
     let r = egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(0, SP_MD as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Sides::new().shrink_left().spacing(SP_XL).show(
-                ui,
-                |ui| {
-                    ui.vertical(|ui| {
-                        // A note in lines short enough to read, however wide the window.
-                        ui.set_max_width(NOTE_W);
-                        ui.spacing_mut().item_spacing.y = SP_XS;
-                        ui.label(RichText::new(title).font(title_font()).color(title_color));
-                        if !note.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(note).font(desc()).color(note_color)).wrap());
-                        }
-                    });
-                },
-                |ui| {
-                    if !enabled {
-                        disabled_look(ui.visuals_mut());
-                    }
-                    ui.add_enabled_ui(enabled, control);
-                },
-            );
+            if below {
+                words(ui, &mut fixed);
+                ui.add_space(SP_SM);
+                ui.horizontal(off);
+            } else {
+                egui::Sides::new().shrink_left().spacing(SP_XL).show(ui, |ui| words(ui, &mut fixed), off);
+            }
         });
     let rect = r.response.rect;
     ui.painter().hline(rect.x_range(), rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
     ui.add_space(1.0);
+    fixed
+}
+
+/// Why a row is off: a lock, the words in SUB (they are read, not dimmed), and the link that
+/// mends it; true when the link was clicked.
+fn why_line(ui: &mut egui::Ui, why: Why) -> bool {
+    let mut clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = SP_XS;
+        ui.label(RichText::new("\u{E72E}").font(icon(8.5)).color(c::SUB));
+        ui.add(egui::Label::new(RichText::new(why.text).font(desc()).color(c::SUB)).wrap());
+        if let Some(fix) = why.fix {
+            let r = ui.add(egui::Link::new(RichText::new(fix).font(desc()).color(c::ACCENT_TEXT)));
+            if r.has_focus() {
+                focus_ring(ui, r.rect, R_SM);
+            }
+            clicked = r.clicked();
+        }
+    });
+    clicked
+}
+
+/// A page's standing note (how something works, what to keep in mind): plain words under the
+/// rows it is about, no box, which is kept for what is true now.
+pub(super) fn foot_note(ui: &mut egui::Ui, s: &str) {
+    ui.add_space(SP_SM);
+    ui.scope(|ui| {
+        ui.set_max_width(NOTE_W);
+        ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::SUB)).wrap());
+    });
+    ui.add_space(SP_SM);
 }
 
 /// A control that is off in its own colours (FIELD_OFF, DIM), in place of egui's fade of the
@@ -190,7 +253,12 @@ pub(super) fn step_slider(ui: &mut egui::Ui, values: &[String], labels: &[String
             })
             .inner;
         if r.has_focus() {
-            focus_ring(ui, r.rect, R_MD);
+            // Around the knob, the part the arrow keys move (egui's knob: a radius of 2/5 of the
+            // height, its centre running between the rail's ends less that radius).
+            let radius = r.rect.height() / 2.5;
+            let t = if steps.len() > 1 { idx as f32 / (steps.len() - 1) as f32 } else { 0.0 };
+            let x = egui::lerp(r.rect.left() + radius..=r.rect.right() - radius, t);
+            ui.painter().circle_stroke(pos2(x, r.rect.center().y), radius + 3.0, Stroke::new(2.0, c::FOCUS));
         }
         if r.changed() && values[steps[idx]] != *current {
             *current = values[steps[idx]].clone();
@@ -267,7 +335,7 @@ pub(super) fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[S
 }
 
 /// A list's arrow: a chevron down, up while the list is open.
-fn chevron(ui: &egui::Ui, rect: Rect, color: Color32, open: bool) {
+pub(super) fn chevron(ui: &egui::Ui, rect: Rect, color: Color32, open: bool) {
     let m = rect.center();
     let (w, h) = (rect.width() * 0.3, rect.width() * 0.15);
     let h = if open { -h } else { h };
@@ -290,45 +358,86 @@ fn list_look(v: &mut egui::Visuals) {
 /// `id` is the row's own on its page: the rows of a page share a scope, and of two controls with
 /// the same id a click on one is a click on both.
 fn segmented(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], current: &mut String) -> bool {
-    // The pill CTL_H tall, its choices CTL_H_SM, as much space around them.
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let sel = values.iter().position(|v| v == current);
+    match segments(ui, id, &labels, sel, f32::INFINITY) {
+        Some(i) if i < values.len() => {
+            *current = values[i].clone();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The rows `widths` (each choice's) fall into, at most `max_w` wide (a pill's inset counted):
+/// each row the choices' range. A choice wider than `max_w` has a row of its own.
+pub(super) fn segment_rows(widths: &[f32], inset: f32, max_w: f32) -> Vec<std::ops::Range<usize>> {
+    let mut rows = Vec::new();
+    let (mut start, mut w) = (0, 2.0 * inset);
+    for (i, &each) in widths.iter().enumerate() {
+        if i > start && w + each > max_w {
+            rows.push(start..i);
+            (start, w) = (i, 2.0 * inset);
+        }
+        w += each;
+    }
+    if start < widths.len() {
+        rows.push(start..widths.len());
+    }
+    rows
+}
+
+/// Any number of choices in pills, side by side while they fit in `max_w` and on more rows
+/// beyond: the chosen one (`sel`, maybe none) in red, the others in the field's colours. The
+/// choice clicked, if it is not the chosen one.
+pub(super) fn segments(ui: &mut egui::Ui, id: &str, labels: &[&str], sel: Option<usize>, max_w: f32) -> Option<usize> {
+    // A pill CTL_H tall, its choices CTL_H_SM, as much space around them.
     const INSET: f32 = (CTL_H - CTL_H_SM) / 2.0;
     let font = strong();
     let enabled = ui.is_enabled();
     let widths: Vec<f32> = labels.iter().map(|l| text_width(ui, l, font.clone()) + SP_XL).collect();
-    let total: f32 = widths.iter().sum::<f32>() + 2.0 * INSET;
-    let (rect, _) = ui.allocate_exact_size(vec2(total, CTL_H), Sense::hover());
+    // A finite width is also kept inside the room there is (never under CTL_W).
+    let limit = if max_w.is_finite() { max_w.min(ui.available_width().max(CTL_W)) } else { max_w };
+    let rows = segment_rows(&widths, INSET, limit);
+    let row_w = |r: &std::ops::Range<usize>| widths[r.clone()].iter().sum::<f32>() + 2.0 * INSET;
+    let total = vec2(rows.iter().map(row_w).fold(0.0, f32::max), rows.len() as f32 * CTL_H + rows.len().saturating_sub(1) as f32 * SP_XS);
+    let (rect, _) = ui.allocate_exact_size(total, Sense::hover());
     let (fill, edge) = if enabled { (c::FIELD, c::FIELD_LINE) } else { (c::FIELD_OFF, c::LINE) };
-    ui.painter().rect(rect, CornerRadius::same(R_MD), fill, Stroke::new(1.0, edge), StrokeKind::Inside);
-    let mut x = rect.left() + INSET;
-    let mut changed = false;
-    for (i, (label, w)) in labels.iter().zip(&widths).enumerate() {
-        let r = Rect::from_min_size(pos2(x, rect.top() + INSET), vec2(*w, CTL_H_SM));
-        let resp = ui.interact(r, ui.scope_id().with(("seg", id, i)), Sense::click());
-        let sel = values.get(i) == Some(current);
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, sel, label));
-        if sel {
-            ui.painter().rect_filled(r, CornerRadius::same(R_SM), if enabled { c::ACCENT_SMALL } else { c::OFF });
-        } else if resp.hovered() && enabled {
-            ui.painter().rect_filled(r, CornerRadius::same(R_SM), c::FIELD_HOVER);
+    let mut clicked = None;
+    for (n, range) in rows.iter().enumerate() {
+        let top = rect.top() + n as f32 * (CTL_H + SP_XS);
+        let pill = Rect::from_min_size(pos2(rect.left(), top), vec2(row_w(range), CTL_H));
+        ui.painter().rect(pill, CornerRadius::same(R_MD), fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let mut x = pill.left() + INSET;
+        for i in range.clone() {
+            let (label, w) = (labels[i], widths[i]);
+            let r = Rect::from_min_size(pos2(x, top + INSET), vec2(w, CTL_H_SM));
+            let resp = ui.interact(r, ui.scope_id().with(("seg", id, i)), Sense::click());
+            let on = sel == Some(i);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, label));
+            if on {
+                ui.painter().rect_filled(r, CornerRadius::same(R_SM), if enabled { c::ACCENT_SMALL } else { c::OFF });
+            } else if resp.hovered() && enabled {
+                ui.painter().rect_filled(r, CornerRadius::same(R_SM), c::FIELD_HOVER);
+            }
+            let color = if !enabled {
+                c::DIM
+            } else if on {
+                c::WHITE
+            } else {
+                c::SUB
+            };
+            paint_text(ui, r.center(), Align2::CENTER_CENTER, label, font.clone(), color);
+            if resp.has_focus() {
+                focus_ring(ui, r, R_SM);
+            }
+            if resp.clicked() && !on && enabled {
+                clicked = Some(i);
+            }
+            x += w;
         }
-        let color = if !enabled {
-            c::DIM
-        } else if sel {
-            c::WHITE
-        } else {
-            c::SUB
-        };
-        paint_text(ui, r.center(), Align2::CENTER_CENTER, label, font.clone(), color);
-        if resp.has_focus() {
-            focus_ring(ui, r, R_SM);
-        }
-        if resp.clicked() && !sel && enabled {
-            *current = values[i].clone();
-            changed = true;
-        }
-        x += w;
     }
-    changed
+    clicked
 }
 
 /// A button: the accent's (`primary`) or the fields' colours, words in the same font either
@@ -337,25 +446,52 @@ fn segmented(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], 
 pub(super) fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let height = if height <= CTL_H_SM { CTL_H_SM } else { CTL_H };
+    let font = strong();
+    let width = (text_width(ui, s, font.clone()) + 2.0 * ui.spacing().button_padding.x).max(min_width).ceil();
+    // Drawn here, so that its colour follows the pointer before it is painted: under it a red
+    // button goes darker, keeping its words' contrast.
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, s));
+    let (down, hover) = (resp.is_pointer_button_down_on(), resp.hovered());
     let (fill, color) = match (primary, enabled) {
+        (true, true) if down => (c::ACCENT_DOWN, c::WHITE),
+        (true, true) if hover => (c::ACCENT_SMALL_HOVER, c::WHITE),
         (true, true) => (c::ACCENT_SMALL, c::WHITE),
         (true, false) => (c::OFF, c::DIM),
+        (false, true) if down => (c::FIELD_DOWN, c::TEXT),
+        (false, true) if hover => (c::FIELD_HOVER, c::TEXT),
         (false, true) => (c::FIELD, c::TEXT),
         (false, false) => (c::FIELD_OFF, c::DIM),
     };
-    let b = egui::Button::new(RichText::new(s).color(color).font(strong()))
-        .fill(fill)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(R_MD))
-        .min_size(vec2(min_width, height));
-    let r = ui.add(b);
-    if primary && enabled && r.hovered() {
-        ui.painter().rect_filled(r.rect, CornerRadius::same(R_MD), c::SHEEN);
+    ui.painter().rect_filled(rect, CornerRadius::same(R_MD), fill);
+    paint_text(ui, rect.center(), Align2::CENTER_CENTER, s, font, color);
+    if resp.has_focus() {
+        focus_ring(ui, rect, R_MD);
     }
-    if r.has_focus() {
-        focus_ring(ui, r.rect, R_MD);
-    }
-    r
+    resp
+}
+
+/// PLAY's outline in `rect`: its top left and bottom right corners cut at the slant of the
+/// mark's C arms ([`BRAND_SLOPE`]), `cut` points across; clockwise from the top edge's start.
+pub(super) fn play_shape(rect: Rect, cut: f32) -> Vec<egui::Pos2> {
+    let rise = cut * BRAND_SLOPE;
+    vec![
+        pos2(rect.left() + cut, rect.top()),
+        pos2(rect.right(), rect.top()),
+        pos2(rect.right(), rect.bottom() - rise),
+        pos2(rect.right() - cut, rect.bottom()),
+        pos2(rect.left(), rect.bottom()),
+        pos2(rect.left(), rect.top() + rise),
+    ]
+}
+
+/// How far a task is, from its progress words: `12 / 80 MB` gives 0.15; `None` without both
+/// numbers (the bar then waits).
+pub(super) fn progress_fraction(s: &str) -> Option<f32> {
+    let (before, after) = s.rsplit_once(" / ")?;
+    let done: f32 = before.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    let total: f32 = after.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    (total > 0.0).then(|| (done / total).clamp(0.0, 1.0))
 }
 
 /// The medal of the `n`th supporter (from 0): gold, silver, bronze, then the plain field.
@@ -414,6 +550,50 @@ pub(super) fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D2: PLAY's corners are cut at the mark's own slant (the C's arms, about 33°), and its
+    /// outline stays convex (one polygon, no repaint).
+    #[test]
+    fn plays_corners_are_cut_at_the_marks_slant() {
+        let r = Rect::from_min_size(pos2(100.0, 50.0), vec2(180.0, 46.0));
+        let p = play_shape(r, 16.0);
+        assert_eq!(p.len(), 6);
+        let angle = |a: egui::Pos2, b: egui::Pos2| ((b.y - a.y).abs() / (b.x - a.x).abs()).atan().to_degrees();
+        // The top left cut, rising to the right as the C's top arm (163 up over 247 across).
+        assert!((angle(p[5], p[0]) - 33.42).abs() < 0.05, "{}", angle(p[5], p[0]));
+        assert!((angle(p[2], p[3]) - angle(p[5], p[0])).abs() < 1e-3);
+        assert!((BRAND_SLOPE.atan().to_degrees() - (163.0f32 / 247.0).atan().to_degrees()).abs() < 1e-4);
+        // The other two corners square, inside the button's rect.
+        assert_eq!(p[1], r.right_top());
+        assert_eq!(p[4], r.left_bottom());
+        assert!(p.iter().all(|q| r.expand(0.01).contains(*q)));
+        // Convex, clockwise (y down): every turn the same way.
+        let turns: Vec<f32> = (0..6).map(|i| {
+            let (a, b, c) = (p[i], p[(i + 1) % 6], p[(i + 2) % 6]);
+            (b - a).x * (c - b).y - (b - a).y * (c - b).x
+        }).collect();
+        assert!(turns.iter().all(|t| *t > 0.0), "{turns:?}");
+    }
+
+    #[test]
+    fn many_choices_fall_into_rows_that_fit() {
+        // Five profiles of 80: two rows in 300 (with the pill's 2 + 2), one in a wide room.
+        assert_eq!(segment_rows(&[80.0; 5], 2.0, 300.0), vec![0..3, 3..5]);
+        assert_eq!(segment_rows(&[80.0; 5], 2.0, f32::INFINITY), vec![0..5]);
+        // A choice wider than the room: a row of its own, never an empty one.
+        assert_eq!(segment_rows(&[400.0, 50.0], 2.0, 300.0), vec![0..1, 1..2]);
+        assert!(segment_rows(&[], 2.0, 300.0).is_empty());
+    }
+
+    #[test]
+    fn a_tasks_progress_words_give_its_bar() {
+        assert_eq!(progress_fraction("Agility SDK: 20 / 80 MB"), Some(0.25));
+        assert_eq!(progress_fraction("DLSS: 80 / 80 MB"), Some(1.0));
+        // No total (a download of unknown size) or none at all: no bar to fill.
+        assert_eq!(progress_fraction("FSR: 12 MB"), None);
+        assert_eq!(progress_fraction(""), None);
+        assert_eq!(progress_fraction("x: 1 / 0 MB"), None);
+    }
 
     /// A click on one row's choice is that row's alone, though the other rows of the page have
     /// the same choices.

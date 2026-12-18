@@ -6,18 +6,17 @@ impl App {
     /// The profiles at the top of Graphics: the whole picture at once, light, balanced or high,
     /// or the recommendation for this PC; each lists its changes before they are applied.
     pub(super) fn profile_card(&mut self, ui: &mut egui::Ui) {
-        let has_hw = self.hw.is_some();
         let mut picked = None;
         let names = [self.t("prof_light"), self.t("prof_balanced"), self.t("prof_high"), self.t("prof_ps5pro"), self.t("prof_reco")];
         let last_id = ui.scope_id().with("profile_last_picked");
         let last = ui.ctx().data(|d| d.get_temp::<usize>(last_id));
         let active = self.active_profile(last);
-        card(ui, self.t("prof_title"), self.t("prof_note"), has_hw, |ui| {
-            for (n, name) in names.iter().enumerate().rev() {
-                if button(ui, name, active == Some(n), 0.0, 32.0).clicked() {
-                    picked = Some(n);
-                }
-            }
+        // The profile the settings are on, chosen in one set of choices under the words (five
+        // do not fit the right column); a click lists its changes before they are applied.
+        // Off, saying so, while the PC is being read.
+        let why = self.hw.is_none().then(|| Why { text: self.t("reco_wait"), fix: None });
+        card_below(ui, self.t("prof_title"), self.t("prof_note"), why, |ui| {
+            picked = segments(ui, "profile", &names, active, ui.available_width());
         });
         if let Some(n) = picked {
             ui.ctx().data_mut(|d| d.insert_temp(last_id, n));
@@ -115,12 +114,27 @@ impl App {
         let dlss = play::has_dlss(self.root.layer.as_ref());
         let chosen = self.s.get("upscaler").to_owned();
         let upscaled = if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr };
-        self.picker_card(ui, "fsr_version", "fsr_version", "fsr_version_note", uses_fsr);
+        // Each row that is off says why, with the download that mends it where one does.
+        let fsr_off: Off = if uses_fsr {
+            None
+        } else if !fsr {
+            Some(("why_no_fsr", Some(Fix::Get(deps::Set::Fsr))))
+        } else {
+            Some(("why_fsr_only", None))
+        };
+        self.picker_card_off(ui, "fsr_version", "fsr_version", "fsr_version_note", fsr_off);
         // The DLSS upscaler's version, where DLSS is here and asked for; an older one is fetched
         // when picked.
         if dlss {
             let was = self.s.get("dlss_version").to_owned();
-            self.picker_card(ui, "dlss_version", "dlss_version", "dlss_version_note", chosen.starts_with("dlss ") && self.task.is_none());
+            let dlss_off: Off = if !chosen.starts_with("dlss ") {
+                Some(("why_dlss_only", None))
+            } else if self.task.is_some() {
+                Some(("why_busy", None))
+            } else {
+                None
+            };
+            self.picker_card_off(ui, "dlss_version", "dlss_version", "dlss_version_note", dlss_off);
             let now = self.s.get("dlss_version").to_owned();
             if now != was
                 && let Some(n) = deps::DLSS_OLDER.iter().position(|(v, _)| *v == now)
@@ -129,21 +143,30 @@ impl App {
             {
                 self.start_task(Work::Deps(vec![deps::Set::DlssOlder(n)]));
             }
-            if let Some(task) = &self.task
-                && let Work::Deps(sets) = &task.work
-                && sets.iter().any(|s| matches!(s, deps::Set::DlssOlder(_)))
-            {
-                let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-                banner(ui, &format!("… {p}"), false);
-            }
         }
-        self.picker_card(ui, "sharpening", "sharpening", "sharpening_note", upscaled);
-        self.picker_card(ui, "frame_generation", "framegen", "framegen_note", upscaled);
+        // Sharpening and frame generation come with Clancy's upscaler: none in this folder (the
+        // card's own one offered: DLSS on NVIDIA, FSR elsewhere), or the game's own chosen.
+        let up_off: Off = if upscaled {
+            None
+        } else if !fsr && !dlss {
+            Some(("why_no_upscaler", Some(Fix::Get(if self.has_nvidia { deps::Set::Dlss } else { deps::Set::Fsr }))))
+        } else {
+            Some(("why_upscaler_off", None))
+        };
+        self.picker_card_off(ui, "sharpening", "sharpening", "sharpening_note", up_off);
+        self.picker_card_off(ui, "frame_generation", "framegen", "framegen_note", up_off);
         // DLSS frame generation's backend: Streamline only on an NVIDIA card with it fetched and
         // DLSS's frames asked for; otherwise the picker is off and Clancy's own is used.
         if self.has_nvidia {
             let usable = play::streamline_usable(&self.s, self.root.layer.as_ref());
-            self.picker_card(ui, "fg_backend", "fg_backend", "fg_backend_note", usable);
+            let off: Off = if usable {
+                None
+            } else if !play::has_streamline(self.root.layer.as_ref()) {
+                Some(("why_no_streamline", Some(Fix::Get(deps::Set::Streamline))))
+            } else {
+                Some(("why_dlss_fg_only", None))
+            };
+            self.picker_card_off(ui, "fg_backend", "fg_backend", "fg_backend_note", off);
         }
         let up = self.s.get("upscaler");
         if !fsr && !dlss {

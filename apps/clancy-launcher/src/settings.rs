@@ -77,6 +77,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("driver_dismissed", ""),
     ("shaders_seen", ""),
     ("rebar_seen", ""),
+    // The notes shown once in a box (the first visit of their page), then as a page's note:
+    // their names, comma separated.
+    ("notes_seen", ""),
     ("save_backup", "on"),
     ("memory_check", "on"),
     ("close_on_play", "off"),
@@ -93,7 +96,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller); the language of the launcher and the hidden keys are not touched.
 pub const RESET_KEEPS: &[&str] =
-    &["ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version"];
+    &["ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version", "notes_seen"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {

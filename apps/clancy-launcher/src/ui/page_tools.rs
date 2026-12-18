@@ -119,15 +119,17 @@ impl App {
                 }
             });
         }
-        let preparing = self.preparing.as_ref().map(|(_, began)| clock(began.elapsed()));
-        card(ui, self.t("t_prepare"), self.t("t_prepare_note"), self.preparing.is_none() && self.task.is_none(), |ui| {
+        // Off while it runs (its time as the reason) or while a download works.
+        let preparing = self.preparing.as_ref().map(|(_, began)| fmt(self.t("m_preparing"), &[&clock(began.elapsed())]));
+        let why = match &preparing {
+            Some(text) => Some(Why { text, fix: None }),
+            None => self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None }),
+        };
+        card_why(ui, self.t("t_prepare"), self.t("t_prepare_note"), why, |ui| {
             if button(ui, self.t("b_prepare"), false, bw, 32.0).clicked() {
                 act = "prepare";
             }
         });
-        if let Some(took) = preparing {
-            banner(ui, &fmt(self.t("m_preparing"), &[&took]), false);
-        }
         self.cache_folder_card(ui, bw);
         self.tdr_card(ui, bw);
         head(ui, self.t("grp_launcher"), false);
@@ -190,12 +192,7 @@ impl App {
         if tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev) {
             self.start_check();
         }
-        if let Some(task) = &self.task
-            && let Work::Update(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
-        }
+        // The update's progress is in the footer, whatever the page.
         if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
@@ -230,7 +227,7 @@ impl App {
             }
             "cache" => {
                 if let Some(l) = layer {
-                    if paths::game_running() {
+                    if self.game_running_here() {
                         self.say(self.t("m_close_game"), Kind::Warning);
                     } else {
                         let dir = paths::cache_dir(&l.home, self.s.get("cache_dir"));
@@ -243,7 +240,7 @@ impl App {
             }
             "import" => {
                 // A backup is the likeliest pick: the dialog opens on the backups folder.
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
                 } else if let Some((layer, _)) = self.title_data()
                     && self.folder_rx.is_none()

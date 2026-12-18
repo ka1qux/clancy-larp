@@ -31,6 +31,9 @@ pub(super) mod ui_colors {
     /// The red under small white words (buttons, a chosen segment): WHITE on it 4.97:1 (4.47 on
     /// the accent). PLAY's words are large and keep the accent.
     pub const ACCENT_SMALL: Color32 = Color32::from_rgb(0xD4, 0x22, 0x2B);
+    /// ACCENT_SMALL under the pointer: darker, not lighter, so that its words keep their
+    /// contrast (WHITE on it 5.65:1; a light veil took it to 4.35).
+    pub const ACCENT_SMALL_HOVER: Color32 = Color32::from_rgb(0xC4, 0x1F, 0x28);
     pub const OFF: Color32 = Color32::from_rgb(0x3A, 0x38, 0x3A);
     pub const FOCUS: Color32 = Color32::from_rgb(0xF0, 0x5A, 0x62);
     pub const GOOD: Color32 = Color32::from_rgb(102, 187, 106);
@@ -42,8 +45,13 @@ pub(super) mod ui_colors {
     pub const NAV_SEL: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x20);
     pub const NAV_TEXT: Color32 = Color32::from_rgb(0xBD, 0xB6, 0xAC);
     pub const BANNER_TEXT: Color32 = Color32::from_rgb(0xD8, 0xD1, 0xC6);
-    /// A light veil over a red button under the pointer.
-    pub const SHEEN: Color32 = Color32::from_rgba_premultiplied(14, 14, 14, 14);
+    /// Home's block: charcoal at its right going into deep red at its left.
+    pub const HERO_RED: Color32 = Color32::from_rgb(0x34, 0x10, 0x14);
+    pub const HERO_DARK: Color32 = Color32::from_rgb(0x1A, 0x18, 0x1B);
+    /// Discord's own blue (its button's glyph and edge under the pointer).
+    pub const DISCORD: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
+    /// The words on a medal (dark on gold, silver and bronze).
+    pub const MEDAL_INK: Color32 = Color32::from_rgb(0x1A, 0x18, 0x1B);
     /// The top supporters' medals: gold, silver, bronze.
     pub const MEDAL_GOLD: Color32 = Color32::from_rgb(0xE8, 0xB9, 0x31);
     pub const MEDAL_SILVER: Color32 = Color32::from_rgb(0xB8, 0xC0, 0xCC);
@@ -69,6 +77,11 @@ pub(super) const R_MD: u8 = 8;
 pub(super) const R_LG: u8 = 14;
 /// The widest a row's note runs (about 90 characters), however wide the window.
 pub(super) const NOTE_W: f32 = 600.0;
+/// The widest a page runs (left aligned), so that a row's title and its control stay in one
+/// glance on a wide window.
+pub(super) const CONTENT_W: f32 = 820.0;
+/// The slant of PLAY's cut corners: the mark's C arms' own, rising 163 over 247 (about 33°).
+pub(super) const BRAND_SLOPE: f32 = 163.0 / 247.0;
 /// How long a control takes to change (a switch sliding): egui's `animation_time`, the one
 /// place to make it 0.
 const ANIM: f32 = 0.12;
@@ -214,7 +227,10 @@ pub fn style(ctx: &egui::Context) {
             fade: egui::style::ScrollFadeStyle { strength: 0.8, size: SP_XL },
             ..egui::style::ScrollStyle::solid()
         };
-        s.animation_time = ANIM;
+        // Windows' animations off: nothing slides (a switch jumps to its place).
+        s.animation_time = if crate::system::animations_on() { ANIM } else { 0.0 };
+        // Links (a row's way to mend what keeps it off) in the red that reads as words.
+        v.hyperlink_color = c::ACCENT_TEXT;
         s.text_styles.insert(egui::TextStyle::Body, body());
         s.text_styles.insert(egui::TextStyle::Button, body());
         s.text_styles.insert(egui::TextStyle::Small, small());

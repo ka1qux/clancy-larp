@@ -302,12 +302,13 @@ pub fn report_url(crash: &Crash, gpu: &str, vram_gb: f64, ram_gb: f64, stack: &S
 /// The logs' zip (`clancy.exe zip-logs`), the newest in `logs`; shown in Explorer.
 pub fn log_zip(layer: &Layer) -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new(&layer.exe)
-        .arg("zip-logs")
-        .current_dir(&layer.home)
-        .env("CLANCY_DATA_DIR", &layer.data)
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    let _ = crate::paths::helper_status(
+        std::process::Command::new(&layer.exe)
+            .arg("zip-logs")
+            .current_dir(&layer.home)
+            .env("CLANCY_DATA_DIR", &layer.data)
+            .creation_flags(CREATE_NO_WINDOW),
+    );
     let zip = std::fs::read_dir(layer.home.join("logs"))
         .ok()?
         .flatten()
@@ -406,7 +407,7 @@ pub fn clear_cache(dir: &Path) {
 /// driver's, where no profile sets it); `None` where it cannot be asked.
 pub fn nv_heap_mb(layer: &Layer) -> Option<u32> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(&layer.exe).arg("nv-profile").creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    let out = crate::paths::helper_output(std::process::Command::new(&layer.exe).arg("nv-profile").creation_flags(CREATE_NO_WINDOW)).ok()?;
     if !out.status.success() {
         return None;
     }

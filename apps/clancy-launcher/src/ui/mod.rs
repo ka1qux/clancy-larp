@@ -135,6 +135,16 @@ struct Dialog {
 /// Where a dialog's boxes go in its text.
 const PICKS: &str = "\u{1}";
 
+/// The suggestion for this PC against the choices now: a line a change (the launcher's, then
+/// the game's own options), the PC as named in the question, and a note on its memory.
+struct Reco {
+    lines: Vec<String>,
+    changes: Vec<(&'static str, String)>,
+    game: Vec<(&'static str, String)>,
+    pc: String,
+    ram: String,
+}
+
 /// The changes `ours` (the launcher's) then `game` (the game's own) that `keep` leaves ticked:
 /// the boxes stand in that order.
 fn picked<A, B>(ours: Vec<A>, game: Vec<B>, keep: &[bool]) -> (Vec<A>, Vec<B>) {
@@ -157,7 +167,6 @@ pub struct App {
     frames: u32,
     check: Check,
     task: Option<Task>,
-    reco_pending_first: bool,
     lang_arg: Option<String>,
     /// The questions and notes waiting, the first one shown.
     dialogs: VecDeque<Dialog>,
@@ -202,6 +211,110 @@ pub struct App {
     key_wait: Option<(usize, bool)>,
     /// What the key editor's last change did.
     key_note: String,
+    /// The suggestion for this PC waiting on Home's block (D1: offered there, not asked at the
+    /// start): how many of its lines would change something.
+    reco_offer: Option<usize>,
+    /// Home's Status group open, and to be scrolled to once (the footer's "Missing" clicked).
+    status_open: bool,
+    status_scroll: bool,
+    /// Home's update row to be scrolled to once (the block's "is out" clicked).
+    upd_scroll: bool,
+    /// The frame rate's "Other" chosen: its number field shown, whatever the number.
+    rate_other: bool,
+    /// Windows shows animations: the supporters' list may move.
+    motion: bool,
+    /// The page of this visit, and the notes shown in a box on it because it is their first
+    /// (kept in `notes_seen` at once, still boxed until the page is left).
+    visit: (usize, Vec<&'static str>),
+}
+
+/// What mends a row that is off: the link after its reason, or a Home block's button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fix {
+    /// These DLLs fetched (Home's status row's Get it).
+    Get(deps::Set),
+    /// The game folder picked.
+    Browse,
+    /// Home's Status group, open.
+    Home,
+}
+
+/// Why a row is off (a text key) and what mends it.
+type Off = Option<(&'static str, Option<Fix>)>;
+
+/// A status row's state: fine, worth a look, or in the way of the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dot {
+    Good,
+    Warn,
+    Bad,
+}
+
+impl Dot {
+    fn color(self) -> Color32 {
+        match self {
+            Dot::Good => c::GOOD,
+            Dot::Warn => c::WARN,
+            Dot::Bad => c::BAD,
+        }
+    }
+
+    /// The word of its pill (a text key).
+    fn pill(self) -> &'static str {
+        match self {
+            Dot::Good => "st_pill_ok",
+            Dot::Warn => "st_pill_warn",
+            Dot::Bad => "st_pill_bad",
+        }
+    }
+}
+
+/// A line of Home's status: its name (a text key), its state, what was found (the path or the
+/// detail in its tip) and what mends it.
+#[derive(Clone, Debug)]
+struct StatusRow {
+    key: &'static str,
+    dot: Dot,
+    value: String,
+    tip: String,
+    fix: Option<Fix>,
+}
+
+/// The DLLs a folder without the Agility SDK is offered at once (Home's block, PLAY): the SDK,
+/// FSR and, on an NVIDIA card, DLSS, each where it is not here yet.
+fn deps_bundle(agility: bool, fsr: bool, dlss_all: bool, nvidia: bool) -> Vec<deps::Set> {
+    let mut sets = Vec::new();
+    if !agility {
+        sets.push(deps::Set::Agility);
+    }
+    if !fsr {
+        sets.push(deps::Set::Fsr);
+    }
+    if nvidia && !dlss_all {
+        sets.push(deps::Set::Dlss);
+    }
+    sets
+}
+
+/// The first of what PLAY needs that is missing (its status row's key), as the footer names it:
+/// the layer, the Agility SDK, the game's folder.
+fn first_missing(layer: bool, agility: bool, game: bool) -> Option<&'static str> {
+    if !layer {
+        Some("st_layer")
+    } else if !agility {
+        Some("st_agility")
+    } else if !game {
+        Some("st_game")
+    } else {
+        None
+    }
+}
+
+/// Enter pressed (no modifier) for PLAY: not while egui has a widget in the keyboard's focus
+/// (a text field being typed in, whose Enter ends the typing; a control reached by Tab, which
+/// Enter presses).
+fn enter_plays(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any()) && !ctx.egui_wants_keyboard_input()
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -230,33 +343,38 @@ struct ModsView {
 }
 
 impl App {
-    pub fn new(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
-        let first_open = !root.ini().is_file();
+    pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
+        let layer = root.layer.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(system::hardware(layer.as_ref()));
+        });
+        let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg(), system::animations_on());
+        app.take_f10_changes();
+        app
+    }
+
+    /// The window's state for `root`, the hardware coming from `hw_rx`.
+    fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool, motion: bool) -> App {
         let s = Settings::load(&root.ini());
         root.with_data(s.get("data_dir"));
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
         let last = s.get("last_tab");
         let last = pages::page_of_old(last).unwrap_or(last);
         let page = page_arg.filter(|&p| p < PAGES.len()).unwrap_or_else(|| PAGES.iter().position(|p| p.0 == last).unwrap_or(0));
-        let layer = root.layer.clone();
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(system::hardware(layer.as_ref()));
-        });
         let check = if !root.packaged { Check::Dev } else { Check::Idle };
-        let mut app = App {
+        App {
             saved: s.clone(),
             s,
             lang,
-            has_nvidia: system::has_nvidia(),
-            has_intel_mfg: system::has_intel_mfg(),
+            has_nvidia,
+            has_intel_mfg,
             hw: None,
-            hw_rx: Some(rx),
+            hw_rx,
             page,
             frames: 0,
             check,
             task: None,
-            reco_pending_first: first_open,
             lang_arg,
             dialogs: VecDeque::new(),
             folder_rx: None,
@@ -276,10 +394,77 @@ impl App {
             old_offered: false,
             key_wait: None,
             key_note: String::new(),
+            reco_offer: None,
+            status_open: false,
+            status_scroll: false,
+            upd_scroll: false,
+            rate_other: false,
+            motion,
+            visit: (page, Vec::new()),
             root,
-        };
-        app.take_f10_changes();
-        app
+        }
+    }
+
+    /// This folder's game running (only its own: a game started from another folder uses its
+    /// own files, see [`paths::game_processes_of`]).
+    fn game_running_here(&self) -> bool {
+        self.root.layer.as_ref().is_some_and(|l| !paths::game_processes_of(&l.exe).is_empty())
+    }
+
+    /// The DLLs this folder is offered at once ([`deps_bundle`]).
+    fn missing_sets(&self) -> Vec<deps::Set> {
+        let l = self.root.layer.as_ref();
+        deps_bundle(play::has_agility(l), play::has_fsr(l), play::has_dlss_all(l), self.has_nvidia)
+    }
+
+    /// A row's or a block's fix, done.
+    fn apply_fix(&mut self, fix: Fix) {
+        match fix {
+            Fix::Get(set) => {
+                if self.task.is_none() && self.root.layer.is_some() {
+                    self.start_task(Work::Deps(vec![set]));
+                }
+            }
+            Fix::Browse => self.browse_game_dir(),
+            Fix::Home => {
+                self.page = 0;
+                self.status_open = true;
+                self.status_scroll = true;
+            }
+        }
+    }
+
+    /// The folder picker for the game's folder, on a thread of its own (its answer read by `poll`).
+    fn browse_game_dir(&mut self) {
+        if self.folder_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (title, start) = (self.t("browse_desc"), self.s.get("game_dir").to_owned());
+        std::thread::spawn(move || {
+            let _ = tx.send(paths::pick_folder(title, &start, false));
+        });
+        self.folder_rx = Some((rx, "game_dir"));
+    }
+
+    /// A standing note of the page (`name` in `notes_seen`, `key` its text) that came from
+    /// players' questions: in a box at its first visit, then a plain note.
+    fn first_visit_note(&mut self, ui: &mut egui::Ui, name: &'static str, key: &str) {
+        let seen: Vec<&str> = self.s.get("notes_seen").split(',').filter(|n| !n.is_empty()).collect();
+        if !seen.contains(&name) {
+            let mut all = seen.join(",");
+            if !all.is_empty() {
+                all.push(',');
+            }
+            all.push_str(name);
+            self.s.set("notes_seen", all);
+            self.visit.1.push(name);
+        }
+        if self.visit.1.contains(&name) {
+            banner(ui, self.t(key), false);
+        } else {
+            foot_note(ui, self.t(key));
+        }
     }
 
     /// The launcher's choices that F10 changed since the last Play ([`play::f10_changes`]), taken
@@ -366,7 +551,7 @@ impl App {
             Kind::Info => ("i", c::SUB),
             Kind::Question => ("?", c::SUB),
             Kind::Warning => ("!", Color32::from_rgb(232, 170, 60)),
-            Kind::Error => ("!", c::ACCENT),
+            Kind::Error => ("!", c::ACCENT_TEXT),
         };
         let mut answer = None;
         let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(20));
@@ -512,7 +697,7 @@ impl App {
                 self.play(ctx, 5);
             }
             Then::Update(rel) => {
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(fmt(self.t("m_update_bad"), &[self.t("m_close_game")]), Kind::Warning);
                 } else {
                     self.start_task(Work::Update(rel));
@@ -523,7 +708,7 @@ impl App {
                 self.cache_sizes = None;
             }
             Then::RemoveOld(dirs) => {
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
                 } else {
                     let freed = self.cache_sizes.as_ref().map_or(0, |s| s.old_mb);
@@ -538,7 +723,7 @@ impl App {
             }
             Then::DeclineOld(mb) => self.s.set("cache_old_seen", mb.to_string()),
             Then::ClearDriver(dirs) => {
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
                 } else {
                     let stayed: usize = dirs.iter().map(|d| cachesize::empty(d)).sum();
@@ -547,7 +732,7 @@ impl App {
                 }
             }
             Then::MoveCache(from, to) => {
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
                 } else {
                     self.start_task(Work::MoveCache(from, to));
@@ -561,7 +746,7 @@ impl App {
                 let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
             }
             Then::OptiScaler(part) => {
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
                 } else {
                     // OptiScaler takes DLSS frame generation's inputs through Streamline: fetched with it.
@@ -606,7 +791,8 @@ impl App {
     }
 
     /// The work of the first frames: the window's title bar, the saves of a folder beside, the
-    /// last crash, the update check.
+    /// last crash, the update check. The DLLs a new folder lacks are not asked about here (D1):
+    /// Home's block offers them, and PLAY asks for them only when they are missing.
     fn first_frames(&mut self, ctx: &egui::Context) {
         self.frames += 1;
         if self.frames == 2 {
@@ -616,7 +802,6 @@ impl App {
         if self.frames != 3 {
             return;
         }
-        self.offer_deps();
         self.offer_saves();
         self.offer_crash();
         if self.s.get("update_check") == "on" {
@@ -630,22 +815,6 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// No Agility SDK in this folder (a new one): the DLLs from their sources, all at once.
-    fn offer_deps(&mut self) {
-        let layer = self.root.layer.as_ref();
-        if layer.is_none() || play::has_agility(layer) {
-            return;
-        }
-        let mut sets = vec![deps::Set::Agility];
-        if !play::has_fsr(layer) {
-            sets.push(deps::Set::Fsr);
-        }
-        if self.has_nvidia && !play::has_dlss_all(layer) {
-            sets.push(deps::Set::Dlss);
-        }
-        self.ask(self.t("m_deps_first"), Kind::Question, Then::Deps(sets));
-    }
-
     fn offer_saves(&mut self) {
         if self.s.get("saves_import") != "ask" {
             return;
@@ -656,7 +825,7 @@ impl App {
     }
 
     fn import_saves(&mut self, folder: &std::path::Path) {
-        if paths::game_running() {
+        if self.game_running_here() {
             self.say(self.t("m_close_game"), Kind::Warning);
             return;
         }
@@ -672,7 +841,7 @@ impl App {
 
     /// The title's data of the folder used before copied into the one now chosen ([`Then::CopyData`]).
     fn copy_data(&mut self, from: &std::path::Path, to: &std::path::Path) {
-        if paths::game_running() {
+        if self.game_running_here() {
             self.say(self.t("m_close_game"), Kind::Warning);
             return;
         }
@@ -720,7 +889,7 @@ impl App {
 
     /// The saves of `from` in place of these, which go to the backups first.
     fn replace_saves(&mut self, from: &std::path::Path) {
-        if paths::game_running() {
+        if self.game_running_here() {
             self.say(self.t("m_close_game"), Kind::Warning);
             return;
         }
@@ -770,13 +939,31 @@ impl App {
         paths::open(&url);
     }
 
-    /// The suggestion against the choices now; applied if the player says so. `first`: the
-    /// folder's first open (asked once, and only when something would change).
-    /// Offers the suggestion for this PC: `first` at the first start and when the suggestion
-    /// changed since the one this launcher's settings saw (`again`), asked from the Game page
-    /// otherwise. Only the first and the asked one say when nothing would change.
-    fn recommend(&mut self, first: bool, again: bool) {
-        let Some(hw) = self.hw.clone() else { return };
+    /// Home's block offers the suggestion for this PC (D1, not a question at the start): once
+    /// the hardware is read, at the folder's first start or when the suggestion changed since
+    /// the one this launcher's settings saw; where it would change nothing it is taken as seen.
+    fn offer_reco(&mut self) {
+        if self.s.get("reco_version") == system::RECO_VERSION {
+            return;
+        }
+        match self.reco().map_or(0, |r| r.lines.len()) {
+            0 => self.s.set("reco_version", system::RECO_VERSION),
+            n => self.reco_offer = Some(n),
+        }
+    }
+
+    /// Home's block's suggestion opened: asked now (its boxes), and seen.
+    fn open_reco(&mut self) {
+        // Never seen one (a first start): the first's words; else the one seen has changed.
+        let again = !self.s.get("reco_version").is_empty();
+        self.reco_offer = None;
+        self.s.set("reco_version", system::RECO_VERSION);
+        self.recommend(!again, again);
+    }
+
+    /// The suggestion for this PC against the choices now (`None` before the hardware is read).
+    fn reco(&self) -> Option<Reco> {
+        let hw = self.hw.clone()?;
         let mut lines = Vec::new();
         let mut changes = Vec::new();
         for (key, want) in system::recommendation(&hw) {
@@ -851,6 +1038,15 @@ impl App {
         if hw.ram_gb > 0.0 {
             pc.push_str(&format!(", {}", fmt(self.t("pc_ram"), &[&format!("{:.0}", hw.ram_gb)])));
         }
+        Some(Reco { lines, changes, game, pc, ram })
+    }
+
+    /// The suggestion against the choices now; applied if the player says so. `first`: the
+    /// folder's first start, `again`: the suggestion changed since the one this launcher's
+    /// settings saw (both offered from Home's block, D1), asked from the Game page otherwise.
+    /// Only the asked one says when nothing would change.
+    fn recommend(&mut self, first: bool, again: bool) {
+        let Some(Reco { lines, changes, game, pc, ram }) = self.reco() else { return };
         if changes.is_empty() && game.is_empty() {
             if !first && !again {
                 self.say(fmt(self.t("m_reco_same"), &[&pc]), Kind::Info);
@@ -1125,7 +1321,7 @@ impl App {
     // ---- PLAY ----
 
     /// PLAY from its check `from` on: 0 the game's file, 1 the memory, 2 the Agility SDK, 3
-    /// a game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
+    /// this folder's game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         let Some(layer) = self.root.layer.clone() else { return };
@@ -1177,19 +1373,22 @@ impl App {
             }
             return;
         }
+        // No Agility SDK: the game cannot make its device. The one question about the DLLs
+        // (D1): they are downloaded from a Yes (with FSR, and DLSS on an NVIDIA card, where
+        // missing), and PLAY is pressed again once they are here.
         if from <= 2 && !play::has_agility(Some(&layer)) {
             self.page = 0;
-            self.ask(self.t("m_agility"), Kind::Warning, Then::Play(3));
+            self.status_open = true;
+            let sets = self.missing_sets();
+            self.ask(self.t("m_deps_first"), Kind::Question, Then::Deps(sets));
             return;
         }
+        // This folder's game only: one started from another folder runs on its own files, and
+        // asking about it (any clancy.exe of the PC) stopped a start that would have worked.
         if from <= 3 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
                 self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
-                return;
-            }
-            if paths::game_running() {
-                self.ask(self.t("m_running"), Kind::Warning, Then::Play(4));
                 return;
             }
         }
@@ -1253,7 +1452,7 @@ impl App {
             self.say(self.t("m_folder"), Kind::Warning);
             return;
         }
-        if !paths::game_processes_of(&layer.exe).is_empty() || paths::game_running() {
+        if !paths::game_processes_of(&layer.exe).is_empty() {
             self.say(self.t("m_close_game"), Kind::Warning);
             return;
         }
@@ -1406,7 +1605,7 @@ impl App {
         {
             self.cache_sizes_rx = None;
             let seen = self.s.get("cache_old_seen").parse::<u64>().unwrap_or(0);
-            if !self.old_offered && sizes.old_mb >= 3072 && sizes.old_mb >= seen + 2048 && !paths::game_running() {
+            if !self.old_offered && sizes.old_mb >= 3072 && sizes.old_mb >= seen + 2048 && !self.game_running_here() {
                 self.old_offered = true;
                 let text = fmt(self.t("m_cache_old_offer"), &[&cachesize::gb(sizes.old_mb, self.comma())]);
                 self.ask_or(text, Kind::Question, Then::RemoveOld(sizes.old.clone()), Then::DeclineOld(sizes.old_mb));
@@ -1449,15 +1648,9 @@ impl App {
         {
             self.hw = Some(hw);
             self.hw_rx = None;
-            if self.reco_pending_first {
-                self.reco_pending_first = false;
-                self.s.set("reco_version", system::RECO_VERSION);
-                self.recommend(true, false);
-            } else if self.s.get("reco_version") != system::RECO_VERSION {
-                // A launcher updated past a change of the suggestion: offered once again.
-                self.s.set("reco_version", system::RECO_VERSION);
-                self.recommend(false, true);
-            }
+            // The suggestion of a first start, or of a launcher updated past a change of it:
+            // offered on Home's block (D1), not asked over the window.
+            self.offer_reco();
             // Every pipeline held does not fit a card under 10 GB: off there, and not offered
             // (Advanced shows it greyed out).
             if self.hw.as_ref().is_some_and(system::holds_few_pipelines) {
@@ -1572,7 +1765,7 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context) -> bool {
-        let mut play = false;
+        let play = enter_plays(ctx);
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt {
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
@@ -1587,8 +1780,6 @@ impl App {
                 if i.key_pressed(egui::Key::PageUp) {
                     self.page = (self.page + PAGES.len() - 1) % PAGES.len();
                 }
-            } else if i.key_pressed(egui::Key::Enter) && !i.modifiers.any() {
-                play = true;
             }
         });
         play && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
@@ -1610,14 +1801,19 @@ impl eframe::App for App {
         // The side bar the window's full height (the mark at its top, the pages, the supporters),
         // then the footer (the status and PLAY) under the page.
         egui::Panel::left("nav").exact_size(nav_w).resizable(false).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.nav(ui));
-        egui::Panel::bottom("footer").exact_size(76.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx, 0.0));
+        egui::Panel::bottom("footer").exact_size(76.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx));
+        // A page left ends its visit: its first-visit boxes are plain notes from then on.
+        if self.visit.0 != self.page {
+            self.visit = (self.page, Vec::new());
+        }
         // The page on a rounded panel of its own, lifted off the window's ground.
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
             egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 22, top: 0, bottom: 20 }).show(ui, |ui| {
-                    ui.set_width((ui.available_width()).max(360.0));
+                    // No wider than CONTENT_W, at the left: a row's title and its control in one glance.
+                    ui.set_width(ui.available_width().clamp(360.0, CONTENT_W));
                     let id = PAGES[self.page].0;
                     if id != "home" {
                         page_title(ui, self.t(PAGES[self.page].1), self.t(&format!("sub_{id}")));
@@ -1648,5 +1844,146 @@ impl eframe::App for App {
         if self.s != self.saved {
             self.save_choices();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame of `ctx` with `events`, a text field drawn (put in the keyboard's focus at
+    /// `focus`): whether Enter played, as `keys` reads it before the page.
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, focus: bool) -> bool {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events, ..Default::default() };
+        let mut plays = false;
+        let mut text = String::from("D:\\Games\\GTA");
+        let mut out = ctx.run_ui(input, |ui| {
+            plays = enter_plays(ui.ctx());
+            let r = ui.add(egui::TextEdit::singleline(&mut text));
+            if focus {
+                r.request_focus();
+            }
+        });
+        // No window to draw it in.
+        out.textures_delta.clear();
+        plays
+    }
+
+    /// Enter pressed with `modifiers` held (said first, as the window says them).
+    fn enter(modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers }]
+    }
+
+    /// UX-8: Enter in the game folder's field (or the typed frame rate) ends the typing, it does
+    /// not start the game; with no field in focus it is PLAY, as before.
+    #[test]
+    fn enter_does_not_play_while_a_text_field_has_the_keyboard() {
+        let none = egui::Modifiers::NONE;
+        // Typing in the field: its Enter is the field's.
+        let ctx = egui::Context::default();
+        frame(&ctx, Vec::new(), true);
+        frame(&ctx, Vec::new(), false);
+        assert!(ctx.text_edit_focused());
+        assert!(!frame(&ctx, enter(none), false));
+        // No field in focus: Enter plays; with a modifier it does not.
+        let ctx = egui::Context::default();
+        frame(&ctx, Vec::new(), false);
+        assert!(frame(&ctx, enter(none), false));
+        assert!(!frame(&ctx, enter(egui::Modifiers::CTRL), false));
+    }
+
+    #[test]
+    fn a_new_folder_is_offered_the_agility_sdk_with_fsr_and_dlss_on_nvidia_only() {
+        use deps::Set::*;
+        assert_eq!(deps_bundle(false, false, false, false), vec![Agility, Fsr]);
+        assert_eq!(deps_bundle(false, false, false, true), vec![Agility, Fsr, Dlss]);
+        assert_eq!(deps_bundle(false, true, true, true), vec![Agility]);
+        assert_eq!(deps_bundle(true, false, true, true), vec![Fsr]);
+        assert!(deps_bundle(true, true, true, true).is_empty());
+        // No DLSS for a card that is not NVIDIA's, whatever is here.
+        assert!(!deps_bundle(false, false, false, false).contains(&Dlss));
+    }
+
+    /// A launcher folder of its own in the temp folder: `bin\clancy.exe` (an empty file, never
+    /// run here) and a game folder that passes PLAY's first checks, without the Agility SDK.
+    fn folder(name: &str) -> (PathBuf, App) {
+        let dir = std::env::temp_dir().join(format!("clancy-launcher-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(dir.join("bin").join("clancy.exe"), b"").unwrap();
+        // Big enough to be no placeholder (1 MB), with the package the game opens first.
+        std::fs::File::create(game.join(paths::GAME_EXE)).unwrap().set_len(2 << 20).unwrap();
+        std::fs::write(game.join("appdata0.rpf"), b"RPF").unwrap();
+        // No hardware thread (it would run clancy.exe), no NVIDIA, no animations.
+        let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false, false, false);
+        app.s.set("game_dir", game.display().to_string());
+        app.s.set("memory_check", "off");
+        app.s.set("update_check", "off");
+        app.s.set("saves_import", "done");
+        (dir, app)
+    }
+
+    /// D1: no question about the DLLs when the window opens; PLAY with the Agility SDK missing
+    /// asks to download it (and FSR), shows Home's status, and starts nothing; the download
+    /// done is said, and the game is not started by itself.
+    #[test]
+    fn the_dlls_are_asked_for_at_play_not_at_the_start() {
+        let (dir, mut app) = folder("play-deps");
+        assert!(app.root.layer.is_some() && !app.ok());
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            app.first_frames(&ctx);
+        }
+        assert!(app.dialogs.is_empty(), "a question at the start");
+        app.play(&ctx, 0);
+        assert_eq!(app.dialogs.len(), 1);
+        let d = app.dialogs.front().unwrap();
+        assert_eq!(d.text, app.t("m_deps_first"));
+        assert!(d.ask == Ask::YesNo);
+        assert!(matches!(&d.yes, Then::Deps(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr]));
+        assert!(matches!(d.no, Then::Nothing));
+        assert_eq!(app.page, 0);
+        assert!(app.status_open);
+        // The download (as its thread would end it): said, and PLAY waits for the player.
+        app.dialogs.clear();
+        let (tx, rx) = channel();
+        tx.send(Ok(vec!["D3D12Core.dll".to_owned()])).unwrap();
+        app.task = Some(Task { work: Work::Deps(vec![deps::Set::Agility]), progress: Arc::new(Mutex::new(String::new())), done: rx });
+        app.poll(&ctx);
+        assert!(app.task.is_none());
+        assert_eq!(app.dialogs.len(), 1);
+        let d = app.dialogs.front().unwrap();
+        assert!(d.text.starts_with(app.t("m_deps_done").split('{').next().unwrap()));
+        assert!(matches!(d.yes, Then::Nothing));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D3: a note that came from support is a box at its page's first visit only.
+    #[test]
+    fn a_support_note_is_a_box_at_the_first_visit_only() {
+        let (dir, mut app) = folder("notes");
+        let ctx = egui::Context::default();
+        // The banner's glyph is in the icons' font.
+        super::theme::fonts(&ctx, false);
+        let draw = |app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.first_visit_note(ui, "pad", "pad_note"));
+            out.textures_delta.clear();
+        };
+        draw(&mut app);
+        assert_eq!(app.s.get("notes_seen"), "pad");
+        assert_eq!(app.visit.1, vec!["pad"]);
+        // Still this visit: still the box; seen once only.
+        draw(&mut app);
+        assert_eq!(app.s.get("notes_seen"), "pad");
+        assert_eq!(app.visit.1, vec!["pad"]);
+        // Another visit: a plain note.
+        app.visit = (2, Vec::new());
+        draw(&mut app);
+        assert!(app.visit.1.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

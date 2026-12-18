@@ -472,7 +472,7 @@ pub struct ShaderKey {
 /// executable).
 pub fn shader_key(layer: &Layer) -> Option<ShaderKey> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(&layer.exe).arg("shader-key").creation_flags(0x0800_0000).output().ok()?;
+    let out = crate::paths::helper_output(std::process::Command::new(&layer.exe).arg("shader-key").creation_flags(0x0800_0000)).ok()?;
     if !out.status.success() {
         return None;
     }

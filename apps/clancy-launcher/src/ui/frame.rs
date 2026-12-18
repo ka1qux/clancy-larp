@@ -4,27 +4,59 @@ use super::*;
 
 impl App {
     pub(super) fn toggle_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) {
-        let (on, off) = (self.t("on"), self.t("off"));
+        self.toggle_card_off(ui, key, title, note, if enabled { None } else { Some(("", None)) });
+    }
+
+    /// A row's reason to be off ([`Off`], a text key) as its words, with its fix's.
+    pub(super) fn why(&self, off: Off) -> Option<Why<'static>> {
+        off.map(|(key, fix)| Why { text: if key.is_empty() { "" } else { self.t(key) }, fix: fix.map(|f| self.fix_label(f)) })
+    }
+
+    /// The words of a fix's link.
+    pub(super) fn fix_label(&self, fix: Fix) -> &'static str {
+        self.t(match fix {
+            Fix::Get(_) => "get_it",
+            Fix::Browse => "browse",
+            Fix::Home => "tab_home",
+        })
+    }
+
+    /// A switch's row, off (and saying why) when `off` is given.
+    pub(super) fn toggle_card_off(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, off: Off) {
+        let (on, off_word) = (self.t("on"), self.t("off"));
         let mut v = self.s.on(key);
-        card(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, enabled, |ui| {
-            if toggle(ui, &mut v, on, off) {}
+        let why = self.why(off);
+        let fixed = card_why(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, why, |ui| {
+            toggle(ui, &mut v, on, off_word);
         });
         self.s.set(key, if v { "on" } else { "off" });
+        if fixed && let Some((_, Some(fix))) = off {
+            self.apply_fix(fix);
+        }
     }
 
     pub(super) fn picker_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) -> bool {
+        self.picker_card_off(ui, key, title, note, if enabled { None } else { Some(("", None)) })
+    }
+
+    /// A list's row, off (and saying why) when `off` is given; true when its choice changed.
+    pub(super) fn picker_card_off(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, off: Off) -> bool {
         let (values, labels) = self.choices(key);
         let mut cur = self.s.get(key).to_owned();
         let mut changed = false;
         // Steps of one number (sensitivity, a budget, sharpening) are a slider.
         let steps = slider_steps(&values);
         let default_word = self.t("b_default");
-        card(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, enabled, |ui| {
+        let why = self.why(off);
+        let fixed = card_why(ui, self.t(title), if note.is_empty() { "" } else { self.t(note) }, why, |ui| {
             changed = match &steps {
                 Some(steps) => step_slider(ui, &values, &labels, steps, &mut cur, default_word),
                 None => picker(ui, key, &values, &labels, &mut cur, CTL_W),
             };
         });
+        if fixed && let Some((_, Some(fix))) = off {
+            self.apply_fix(fix);
+        }
         if changed || !values.contains(&cur) {
             // An unknown value (an older one, a DLSS choice on another card) is the first.
             if !values.contains(&cur) && !values.is_empty() {
@@ -66,10 +98,11 @@ impl App {
         for (n, (_, key, glyph)) in PAGES.iter().enumerate() {
             let r = Rect::from_min_size(pos2(rect.left() + 14.0, top + (ROW + 4.0) * n as f32), vec2(rect.width() - 26.0, ROW));
             let resp = ui.interact(r, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
+            let sel = self.page == n;
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, self.t(key)));
             if resp.clicked() {
                 self.page = n;
             }
-            let sel = self.page == n;
             let p = ui.painter();
             if sel {
                 p.rect_filled(r, CornerRadius::same(9), c::NAV_SEL);
@@ -77,8 +110,12 @@ impl App {
             } else if resp.hovered() {
                 p.rect_filled(r, CornerRadius::same(9), c::NAV_HOVER);
             }
-            // A new version: a red dot on Support, where the update is.
-            if PAGES[n].0 == "support" && matches!(self.check, Check::New(_)) {
+            if resp.has_focus() {
+                focus_ring(ui, r, 9);
+            }
+            // A new version: a red dot on Home, where its update row is (and its block says it).
+            let p = ui.painter();
+            if PAGES[n].0 == "home" && matches!(self.check, Check::New(_)) {
                 p.circle_filled(pos2(r.right() - 16.0, r.center().y), 4.0, c::ACCENT);
             }
             paint_text(ui, pos2(r.left() + 22.0, r.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), if sel { c::ACCENT } else { c::SUB });
@@ -92,13 +129,16 @@ impl App {
         let card = discord.translate(vec2(0.0, -48.0));
         if discord.top() >= below {
             let resp = ui.interact(discord, ui.scope_id().with("discord"), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, "Discord"));
             let p = ui.painter();
             if resp.hovered() {
                 p.rect_filled(discord, CornerRadius::same(9), c::NAV_HOVER);
             }
-            // Discord's own blue.
-            let blue = Color32::from_rgb(0x58, 0x65, 0xF2);
+            let blue = c::DISCORD;
             p.rect_stroke(discord, CornerRadius::same(9), Stroke::new(1.0, if resp.hovered() { blue } else { c::FIELD_LINE }), StrokeKind::Inside);
+            if resp.has_focus() {
+                focus_ring(ui, discord, 9);
+            }
             let label = "Discord";
             let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x);
             let x = discord.center().x - (20.0 + lw) / 2.0;
@@ -123,11 +163,15 @@ impl App {
             ];
             for (part, id, label, tip, url) in ways {
                 let resp = ui.interact(part, ui.scope_id().with(id), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, label));
                 let p = ui.painter();
                 if resp.hovered() {
                     p.rect_filled(part, CornerRadius::same(9), c::NAV_HOVER);
                 }
                 p.rect_stroke(part, CornerRadius::same(9), Stroke::new(1.0, if resp.hovered() { c::ACCENT } else { c::FIELD_LINE }), StrokeKind::Inside);
+                if resp.has_focus() {
+                    focus_ring(ui, part, 9);
+                }
                 let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x);
                 let x = part.center().x - (18.0 + lw) / 2.0;
                 paint_text(ui, pos2(x + 6.0, part.center().y), Align2::CENTER_CENTER, "\u{EB51}", icon(11.0), c::ACCENT);
@@ -145,8 +189,9 @@ impl App {
             const ROW_H: f32 = 24.0;
             let all = self.donors.0.len();
             let rows = Rect::from_min_max(pos2(podium.left(), podium.top() + 26.0), pos2(podium.right(), podium.bottom() - 2.0));
-            // More than fit: about 10 points a second, the list followed by itself.
-            let shift = if all > shown && !resp.hovered() { (ui.ctx().input(|i| i.time) as f32 * 10.0) % (ROW_H * all as f32) } else { 0.0 };
+            // More than fit: a name up every few seconds, the list followed by itself; still
+            // with Windows' animations off.
+            let (shift, next) = podium_shift(ui.ctx().input(|i| i.time), all, shown, self.motion, resp.hovered(), ROW_H);
             let first = (shift / ROW_H) as usize;
             for k in 0..=shown {
                 let n = (first + k) % all;
@@ -159,15 +204,22 @@ impl App {
                 let medal = pos2(podium.left() + 21.0, y);
                 clip.circle_filled(medal, 8.0, medal_colour(n));
                 let number = FontId::new(pt(7.5), eframe::egui::FontFamily::Name("cond".into()));
-                clip.text(medal, Align2::CENTER_CENTER, (n + 1).to_string(), number, if n < 3 { Color32::from_rgb(0x1A, 0x18, 0x1B) } else { c::TEXT });
+                clip.text(medal, Align2::CENTER_CENTER, (n + 1).to_string(), number, if n < 3 { c::MEDAL_INK } else { c::TEXT });
                 let amount = clip.text(pos2(podium.right() - 12.0, y), Align2::RIGHT_CENTER, donors::reais(d.cents), small(), c::SUB);
                 let room = (amount.left() - 8.0) - (medal.x + 14.0);
                 let name = ui.fonts_mut(|f| f.layout(d.name.clone(), strong(), c::TEXT, f32::INFINITY));
                 let names = clip.with_clip_rect(Rect::from_min_max(pos2(medal.x + 14.0, rows.top()), pos2(medal.x + 14.0 + room, rows.bottom())).intersect(rows));
                 names.galley(pos2(medal.x + 14.0, y - name.size().y / 2.0), name, c::TEXT);
             }
-            if all > shown && ui.ctx().input(|i| i.focused) {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            // Drawn again only while a name slides, and when the next one is due.
+            if let Some(next) = next
+                && ui.ctx().input(|i| i.focused)
+            {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(next));
+            }
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, self.t("donors_top")));
+            if resp.has_focus() {
+                focus_ring(ui, podium, 10);
             }
             if resp.on_hover_text(self.t("donors_tip")).clicked() {
                 self.page = PAGES.iter().position(|p| p.0 == "support").unwrap_or(self.page);
@@ -176,20 +228,29 @@ impl App {
         }
     }
 
-    pub(super) fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, nav_w: f32) {
+    pub(super) fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let rect = ui.max_rect();
         ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c::LINE));
-        // While this folder's game runs, PLAY ends it instead (after a question).
+        // While this folder's game runs, PLAY ends it instead (after a question); while a
+        // download or an install works, it waits (its progress at the left).
         let ending = !self.running.1.is_empty();
-        let play_label = if ending { self.t("end_game") } else { self.t("play") };
-        let play_w = (ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), cond(17.0), c::TEXT).size().x) + 90.0).max(180.0);
+        let play_label = if ending {
+            self.t("end_game")
+        } else if self.task.is_some() {
+            self.t("play_wait")
+        } else {
+            self.t("play")
+        };
+        let play_font = cond(17.0);
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), play_font.clone(), c::TEXT).size().x);
+        let play_w = (tw + 90.0).max(180.0);
         let play_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - play_w, rect.center().y - 23.0), vec2(play_w, 46.0));
         let enabled = self.root.layer.is_some() && self.task.is_none();
         let mut clicked = false;
-        let home = false;
-        if !home { ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
                 let (r, resp) = ui.allocate_exact_size(vec2(play_w, 46.0), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, play_label));
                 let on = ui.is_enabled();
                 let fill = if !on {
                     c::OFF
@@ -208,14 +269,16 @@ impl App {
                 } else {
                     c::ACCENT
                 };
-                ui.painter().rect_filled(r, CornerRadius::same(10), fill);
-                if ending {
-                    ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, c::BAD), StrokeKind::Inside);
-                }
+                // The brand's cut (D2): the top left and bottom right corners slanted as the
+                // mark's C arms, PLAY's alone in the window.
+                let edge = if ending { Stroke::new(1.0, c::BAD) } else { Stroke::NONE };
+                ui.painter().add(egui::Shape::convex_polygon(play_shape(r, PLAY_CUT), fill, edge));
                 if resp.has_focus() {
-                    ui.painter().rect_stroke(r.shrink(3.0), CornerRadius::same(4), Stroke::new(1.5, c::WHITE), StrokeKind::Inside);
+                    // The keyboard's focus 3 points outside, its cuts parallel to the button's.
+                    const GAP: f32 = 3.0;
+                    let cut = PLAY_CUT + GAP * (1.0 + BRAND_SLOPE - (1.0 + BRAND_SLOPE * BRAND_SLOPE).sqrt()) / BRAND_SLOPE;
+                    ui.painter().add(egui::Shape::closed_line(play_shape(r.expand(GAP), cut), Stroke::new(2.0, c::FOCUS)));
                 }
-                let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), cond(17.0), c::TEXT).size().x);
                 let left = r.center().x - (13.0 + 12.0 + tw) / 2.0;
                 let cy = r.center().y;
                 let h = 13.0 * 0.58;
@@ -226,38 +289,127 @@ impl App {
                 } else {
                     ui.painter().add(egui::Shape::convex_polygon(vec![pos2(left, cy - h), pos2(left + 13.0, cy), pos2(left, cy + h)], color, Stroke::NONE));
                 }
-                paint_text(ui, pos2(left + 25.0, cy), Align2::LEFT_CENTER, play_label, cond(17.0), color);
-                let r = resp;
-                clicked = r.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
+                paint_text(ui, pos2(left + 25.0, cy), Align2::LEFT_CENTER, play_label, play_font.clone(), color);
+                clicked = resp.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
             });
-        }); }
+        });
         // The Enter keycap left of PLAY.
         let kw = ui.fonts_mut(|f| f.layout_no_wrap("Enter".to_owned(), small(), c::SUB).size().x) + 16.0;
         let key = Rect::from_min_size(pos2(play_rect.left() - 12.0 - kw, rect.center().y - 11.0), vec2(kw, 22.0));
-        // The status on the left: ready, or what is missing (a click shows Home's status).
-        let ok = self.ok();
-        let status = if ok { self.t("ready") } else { self.t("missing") };
-        let sr = paint_text(ui, pos2(rect.left() + 32.0 + 16.0, rect.center().y), Align2::LEFT_CENTER, status, strong(), if ok { c::TEXT } else { c::ACCENT_TEXT });
-        ui.painter().circle_filled(pos2(rect.left() + 32.0 + 4.0, rect.center().y), 4.5, if ok { c::GOOD } else { c::ACCENT });
-        let sresp = ui.interact(sr.expand(6.0), ui.scope_id().with("status"), Sense::click());
-        if !ok && sresp.on_hover_text(self.t("missing_tip")).clicked() {
-            self.page = 0;
-        }
+        let left = rect.left() + 32.0;
+        let sr = if let Some(task) = &self.task {
+            // A download or an install: its words and a thin bar under them, whatever the page.
+            let words = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            let room = (key.left() - 24.0 - left).max(120.0);
+            let mut job = egui::text::LayoutJob::simple_singleline(format!("\u{2026} {words}"), strong(), c::TEXT);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+            let galley = ui.painter().layout_job(job);
+            let at = pos2(left, rect.center().y - 4.0 - galley.size().y / 2.0);
+            let sr = Rect::from_min_size(at, galley.size());
+            ui.painter().galley(at, galley, c::TEXT);
+            let bar = Rect::from_min_size(pos2(left, sr.bottom() + 6.0), vec2(room.min(320.0), 4.0));
+            ui.painter().rect_filled(bar, CornerRadius::same(2), c::FIELD);
+            if let Some(done) = progress_fraction(&words) {
+                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done, bar.height())), CornerRadius::same(2), c::ACCENT);
+            }
+            sr
+        } else {
+            // Ready, or the first thing PLAY lacks, named (a click opens Home's status at it).
+            let l = self.root.layer.as_ref();
+            let missing = first_missing(l.is_some(), play::has_agility(l), self.game_state() == GameExe::Ok);
+            let status = match missing {
+                None => self.t("ready").to_owned(),
+                Some(k) => fmt(self.t("missing_item"), &[self.t(k)]),
+            };
+            let ok = missing.is_none();
+            let sr = paint_text(ui, pos2(left + 16.0, rect.center().y), Align2::LEFT_CENTER, &status, strong(), if ok { c::TEXT } else { c::ACCENT_TEXT });
+            ui.painter().circle_filled(pos2(left + 4.0, rect.center().y), 4.5, if ok { c::GOOD } else { c::ACCENT });
+            if !ok {
+                let sresp = ui.interact(sr.expand(6.0), ui.scope_id().with("status"), Sense::click());
+                sresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &status));
+                if sresp.has_focus() {
+                    focus_ring(ui, sr.expand(6.0), R_SM);
+                }
+                if sresp.on_hover_text(self.t("missing_tip")).clicked() {
+                    self.apply_fix(Fix::Home);
+                }
+            }
+            sr
+        };
         // The Enter keycap beside PLAY, where it fits right of the status.
         if key.left() > sr.right() + 24.0 {
             let p = ui.painter();
-            p.rect_stroke(key, CornerRadius::same(5), Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
+            p.rect_stroke(key, CornerRadius::same(R_SM), Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
             paint_text(ui, key.center(), Align2::CENTER_CENTER, "Enter", small(), c::SUB);
         }
-        let _ = key;
-        let _ = nav_w;
         if clicked && ending {
             self.ask(self.t("m_end_game"), Kind::Question, Then::EndOnly(self.running.1.clone()));
         } else if clicked {
             self.play(ctx, 0);
         }
     }
+}
 
-    // ---- pages ----
+/// How far PLAY's corners are cut (across; up by [`BRAND_SLOPE`] of it).
+const PLAY_CUT: f32 = 16.0;
 
+/// The supporters' list's place: one name further every [`PODIUM_STEP`] seconds, sliding over
+/// [`PODIUM_SLIDE`] (`t` the window's clock), the list followed by itself; still with Windows'
+/// animations off (`motion` false) or with fewer names than rows. Held under the pointer. With
+/// it, how long until it has to be drawn again (none: still).
+pub(super) fn podium_shift(t: f64, all: usize, shown: usize, motion: bool, hovered: bool, row_h: f32) -> (f32, Option<f64>) {
+    if !motion || all <= shown {
+        return (0.0, None);
+    }
+    let step = (t / PODIUM_STEP).floor();
+    let into = t - step * PODIUM_STEP;
+    let total = row_h * all as f32;
+    let settled = (step as f32 * row_h).rem_euclid(total);
+    if hovered {
+        return (settled, None);
+    }
+    if into < PODIUM_SLIDE {
+        // Eased out: fast at first, settling into place.
+        let x = (into / PODIUM_SLIDE) as f32;
+        let eased = 1.0 - (1.0 - x) * (1.0 - x);
+        ((settled - row_h + eased * row_h).rem_euclid(total), Some(0.0))
+    } else {
+        (settled, Some(PODIUM_STEP - into))
+    }
+}
+
+const PODIUM_STEP: f64 = 4.0;
+const PODIUM_SLIDE: f64 = 0.4;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_supporters_move_a_name_at_a_time_and_not_at_all_without_animations() {
+        const H: f32 = 24.0;
+        // Still: animations off, or every name in sight.
+        assert_eq!(podium_shift(9.0, 10, 3, false, false, H), (0.0, None));
+        assert_eq!(podium_shift(9.0, 3, 3, true, false, H), (0.0, None));
+        // Between steps: a whole row, drawn again when the next is due (not 30 times a second).
+        let (shift, next) = podium_shift(9.0, 10, 3, true, false, H);
+        assert_eq!(shift, 2.0 * H);
+        assert!((next.unwrap() - 3.0).abs() < 1e-9);
+        // Sliding: between two rows, drawn again at once.
+        let (shift, next) = podium_shift(8.2, 10, 3, true, false, H);
+        assert!(shift > H && shift < 2.0 * H, "{shift}");
+        assert_eq!(next, Some(0.0));
+        // Past the last name: the first again.
+        assert_eq!(podium_shift(40.5, 10, 3, true, false, H).0, 0.0);
+        // Under the pointer: held, nothing to draw.
+        assert_eq!(podium_shift(8.2, 10, 3, true, true, H), (2.0 * H, None));
+    }
+
+    #[test]
+    fn the_status_names_the_first_thing_play_lacks() {
+        assert_eq!(first_missing(false, false, false), Some("st_layer"));
+        assert_eq!(first_missing(true, false, false), Some("st_agility"));
+        assert_eq!(first_missing(true, true, false), Some("st_game"));
+        assert_eq!(first_missing(true, true, true), None);
+    }
 }

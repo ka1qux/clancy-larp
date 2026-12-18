@@ -26,7 +26,7 @@ pub const SDL_PAGE: &str = "https://github.com/libsdl-org/SDL/releases/tag/relea
 pub const XESS_PAGE: &str = "https://github.com/intel/xess/releases/tag/v3.0.2";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 /// The launcher's own file name in a packaged folder (not `clancy.exe`: a process of that name
-/// is the game to [`game_running`]).
+/// is the game to [`game_processes_of`]).
 pub const LAUNCHER_EXE: &str = "Clancy Launcher.exe";
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -238,11 +238,6 @@ pub fn folder_mb(dir: &Path) -> u64 {
     (walk(dir) + (1 << 19)) >> 20
 }
 
-/// Whether a process named `clancy.exe` (the game) runs.
-pub fn game_running() -> bool {
-    process_running(&["clancy.exe"])
-}
-
 /// Whether RivaTuner Statistics Server (MSI Afterburner's overlay) runs.
 pub fn rtss_running() -> bool {
     process_running(&["RTSS.exe"])
@@ -279,14 +274,99 @@ fn process_running(names: &[&str]) -> bool {
 
 /// The process ids of the running `clancy.exe` processes whose program is `exe` (this folder's
 /// game): a session that did not close keeps its files open, and a second game started over it
-/// fails (the files in use).
+/// fails (the files in use). A game of another folder is not this one's: its files, its data
+/// and its `bin` are its own.
 pub fn game_processes_of(exe: &Path) -> Vec<u32> {
+    // The lock first, held over the snapshot: a helper is registered under it when started and
+    // taken out under it when it ends, so none can end (and leave the list) between the snapshot
+    // and the filter, and none in the snapshot is missing from the list.
+    let helpers = helpers();
+    let found = processes_of(exe, &clancy_processes());
+    not_helpers(found, &helpers)
+}
+
+/// The ids of `found` that are not among `helpers` (the launcher's own runs of `clancy.exe`).
+fn not_helpers(mut found: Vec<u32>, helpers: &[u32]) -> Vec<u32> {
+    found.retain(|id| !helpers.contains(id));
+    found
+}
+
+/// The process ids of the programs the launcher runs for itself (`clancy.exe adapter`,
+/// `settings-catalog`, `shader-key`, `nv-profile`, `zip-logs`, `tdr`) while they run: not the
+/// game, so not this folder's running game to [`game_processes_of`] (its END GAME, its "close the
+/// game first", the update's wait). The game started by Play is not one.
+static HELPERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn helpers() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    HELPERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A helper's id, kept among [`HELPERS`] until this is dropped (once the helper is waited for).
+struct Helper(u32);
+
+impl Helper {
+    /// Registers `pid` in `set` (the lock already held).
+    fn register(set: &mut Vec<u32>, pid: u32) -> Helper {
+        set.push(pid);
+        Helper(pid)
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let mut set = helpers();
+        if let Some(i) = set.iter().position(|&id| id == self.0) {
+            set.swap_remove(i);
+        }
+    }
+}
+
+/// Starts `cmd` (the launcher's own run of `clancy.exe`) as a helper: out of
+/// [`game_processes_of`] from its start until it is waited for.
+fn spawn_helper(cmd: &mut std::process::Command) -> std::io::Result<(std::process::Child, Helper)> {
+    let mut set = helpers();
+    let child = cmd.spawn()?;
+    let helper = Helper::register(&mut set, child.id());
+    Ok((child, helper))
+}
+
+/// [`std::process::Command::output`] for a helper (see [`spawn_helper`]): its output captured,
+/// no input.
+pub fn helper_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (child, _helper) = spawn_helper(cmd)?;
+    child.wait_with_output()
+}
+
+/// [`std::process::Command::status`] for a helper (see [`spawn_helper`]).
+pub fn helper_status(cmd: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+    let (mut child, _helper) = spawn_helper(cmd)?;
+    child.wait()
+}
+
+/// The ids among `procs` (an id and its program) whose program is `exe`.
+pub fn processes_of(exe: &Path, procs: &[(u32, PathBuf)]) -> Vec<u32> {
+    let want = program_key(exe);
+    procs.iter().filter(|(_, path)| program_key(path) == want).map(|(id, _)| *id).collect()
+}
+
+/// A program's path as compared: its full name where it is found, without the `\\?\` that
+/// `canonicalize` puts before it, in lower case (Windows' names are not cased).
+fn program_key(path: &Path) -> String {
+    let full = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let s = full.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).replace('/', "\\").to_lowercase()
+}
+
+/// The running processes named `clancy.exe`, each with its program's path (those Windows lets
+/// be asked).
+fn clancy_processes() -> Vec<(u32, PathBuf)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-    let want = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
     let mut found = Vec::new();
     // SAFETY: a snapshot of our own, walked with a sized entry; each process opened for a query
     // only and closed; all handles closed at the end.
@@ -305,10 +385,7 @@ pub fn game_processes_of(exe: &Path) -> Vec<u32> {
                     let mut buf = [0u16; 1024];
                     let mut n = buf.len() as u32;
                     if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) != 0 {
-                        let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
-                        if path.canonicalize().unwrap_or(path) == want {
-                            found.push(entry.th32ProcessID);
-                        }
+                        found.push((entry.th32ProcessID, PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]))));
                     }
                     CloseHandle(h);
                 }
@@ -359,10 +436,11 @@ pub fn tdr_delay() -> Option<u32> {
 }
 
 /// Runs `exe` with `args` as Administrator (Windows asks the user), with no window, and waits for
-/// it: its exit code, or `None` where it did not run (the question declined, or no program).
+/// it: its exit code, or `None` where it did not run (the question declined, or no program). A
+/// helper while it runs (see [`spawn_helper`]): `clancy.exe tdr` is not the game.
 pub fn run_elevated(exe: &Path, args: &str) -> Option<u32> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessId, INFINITE, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
     let (verb, file, params) = (wide("runas"), wide(&exe.display().to_string()), wide(args));
@@ -383,9 +461,13 @@ pub fn run_elevated(exe: &Path, args: &str) -> Option<u32> {
         if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
             return None;
         }
+        // Not under the lock while Windows asks the user: registered as soon as it is started.
+        let helper = Helper::register(&mut helpers(), GetProcessId(info.hProcess));
         WaitForSingleObject(info.hProcess, INFINITE);
         let mut code = 1u32;
         GetExitCodeProcess(info.hProcess, &mut code);
+        // Its id is let go while the handle still holds it (no other process has it yet).
+        drop(helper);
         CloseHandle(info.hProcess);
         Some(code)
     }
@@ -589,6 +671,55 @@ pub fn stamp_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A game running from another folder is not this folder's (its END GAME, its "close the
+    /// game first"); the same program however Windows spells its path is.
+    #[test]
+    fn only_this_folders_game_is_running_here() {
+        let here = Path::new(r"C:\Games\Clancy\bin\clancy.exe");
+        let procs = [
+            (10, PathBuf::from(r"D:\Other\Clancy\bin\clancy.exe")),
+            (11, PathBuf::from(r"c:\games\CLANCY\Bin\clancy.exe")),
+            (12, PathBuf::from(r"\\?\C:\Games\Clancy\bin\clancy.exe")),
+            (13, PathBuf::from(r"C:\Games\Clancy\clancy.exe")),
+            (14, PathBuf::from(r"C:\Games\Clancy 2\bin\clancy.exe")),
+        ];
+        assert_eq!(processes_of(here, &procs), vec![11, 12]);
+        assert!(processes_of(here, &procs[..1]).is_empty());
+        assert!(processes_of(here, &[]).is_empty());
+        // A real folder: its canonical name (with `\\?\`) matches the plain one.
+        let dir = std::env::temp_dir().join(format!("clancy-launcher-procs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("clancy.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let canonical = exe.canonicalize().unwrap();
+        assert_eq!(processes_of(&exe, &[(1, canonical), (2, dir.join("other").join("clancy.exe"))]), vec![1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The launcher's own runs of `clancy.exe` (`adapter`, `settings-catalog`...) are not the
+    /// game: their ids are left out; any other id of this folder's program counts.
+    #[test]
+    fn the_launchers_helpers_are_not_the_game() {
+        assert_eq!(not_helpers(vec![11, 12, 13], &[12]), vec![11, 13]);
+        assert_eq!(not_helpers(vec![11], &[]), vec![11]);
+        assert!(not_helpers(vec![12], &[12, 99]).is_empty());
+        assert!(not_helpers(Vec::new(), &[12]).is_empty());
+    }
+
+    /// A helper is among [`HELPERS`] while it is kept, and not once it is let go (ids no process
+    /// has, so the other tests' are not touched).
+    #[test]
+    fn a_helper_is_registered_until_it_ends() {
+        let (a, b) = (u32::MAX - 7, u32::MAX - 8);
+        let first = Helper::register(&mut helpers(), a);
+        let second = Helper::register(&mut helpers(), b);
+        assert_eq!(not_helpers(vec![a, b, 5], &helpers()), vec![5]);
+        drop(first);
+        assert_eq!(not_helpers(vec![a, b, 5], &helpers()), vec![a, 5]);
+        drop(second);
+        assert_eq!(not_helpers(vec![a, b, 5], &helpers()), vec![a, b, 5]);
+    }
 
     #[test]
     fn bytes_and_thousands() {

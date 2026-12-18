@@ -109,11 +109,12 @@ impl App {
             mine.first().copied().unwrap_or(first_tab)
         };
         head(ui, self.t(if controls { "grp_game_controls" } else { "grp_game_options" }), false);
-        banner(ui, self.t("opt_intro"), false);
+        // Standing words, not states: the section's notes (D3; boxes are for what is true now).
+        foot_note(ui, self.t("opt_intro"));
         if !controls {
             // The game's own graphics options are tuned by it for the console; a change can show
             // wrong pictures on the PC.
-            banner(ui, self.t("opt_keep_default"), true);
+            foot_note(ui, self.t("opt_keep_default"));
             self.opts.tab = at;
         }
         // F10's tabs, as buttons that wrap.
@@ -124,7 +125,8 @@ impl App {
                     let tab = &cat.tabs[n];
                     let sel = self.opts.tab == n;
                     let b = egui::Button::new(RichText::new(&tab.name).font(strong()).color(if sel { c::WHITE } else { c::SUB }))
-                        .fill(if sel { c::ACCENT } else { c::FIELD })
+                        // Small white words: the red that keeps them readable (4.97:1).
+                        .fill(if sel { c::ACCENT_SMALL } else { c::FIELD })
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(8))
                         .min_size(vec2(0.0, 30.0));

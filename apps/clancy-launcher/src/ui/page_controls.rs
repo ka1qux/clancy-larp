@@ -6,7 +6,9 @@ impl App {
     pub(super) fn page_controls(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("grp_input"), true);
         let native = play::native_keys_active(&self.s);
-        self.picker_card(ui, "input", "input", if native { "input_native" } else { "input_note" }, !native);
+        // Off while the native controls (Mods) are on, saying so.
+        let off: Off = native.then_some(("input_native", None));
+        self.picker_card_off(ui, "input", "input", if native { "" } else { "input_note" }, off);
         self.toggle_card(ui, "first_person", "first_person", "first_person_note", true);
         // The native controls' keys, while that mod (Mods) is on.
         if native {
@@ -23,20 +25,17 @@ impl App {
         head(ui, self.t("grp_pad"), false);
         // Under SDL the DualSense's trigger effects and light bar are not sent: the switch is off there.
         let sdl = self.s.on("sdl_pads");
-        self.toggle_card(ui, "ds_triggers", "triggers", if sdl { "triggers_sdl" } else { "triggers_note" }, !sdl);
+        self.toggle_card_off(ui, "ds_triggers", "triggers", if sdl { "" } else { "triggers_note" }, sdl.then_some(("triggers_sdl", None)));
         let was = self.s.on("sdl_pads");
         self.toggle_card(ui, "sdl_pads", "sdl", "sdl_note", true);
         // Turned on with SDL3 not here: fetched at once (as the status row's Get would).
         if !was && self.s.on("sdl_pads") && !play::has_sdl(self.root.layer.as_ref()) && self.task.is_none() && self.root.layer.is_some() {
             self.start_task(Work::Deps(vec![deps::Set::Sdl]));
         }
-        if let Some(task) = &self.task
-            && let Work::Deps(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
-        }
-        banner(ui, self.t("pad_note"), false);
+        // Steam and DS4Windows taking a PlayStation pad: a question players brought to support,
+        // in a box at the page's first visit, a note after (D3). The download's progress is in
+        // the footer.
+        self.first_visit_note(ui, "pad", "pad_note");
         self.game_options(ui, true);
     }
 
@@ -107,7 +106,7 @@ impl App {
             }
             ui.add_space(10.0);
             let note = if waiting.is_some() { self.t("keys_waiting").to_owned() } else { self.key_note.clone() };
-            ui.label(RichText::new(note).font(desc()).color(if waiting.is_some() { c::ACCENT } else { c::SUB }));
+            ui.label(RichText::new(note).font(desc()).color(if waiting.is_some() { c::ACCENT_TEXT } else { c::SUB }));
         });
     }
 

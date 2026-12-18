@@ -16,7 +16,7 @@ impl App {
         // chosen stays saved. Not told without the Agility SDK, whose runtime reports the tier.
         if self.hw.as_ref().is_some_and(|h| h.omm == Some(false)) && play::has_agility(self.root.layer.as_ref()) {
             let (on, off) = (self.t("on"), self.t("off"));
-            card(ui, self.t("rt_omm"), self.t("rt_omm_no"), false, |ui| {
+            card_why(ui, self.t("rt_omm"), "", Some(Why { text: self.t("rt_omm_no"), fix: None }), |ui| {
                 toggle(ui, &mut false, on, off);
             });
         } else {
@@ -28,10 +28,8 @@ impl App {
         if small {
             self.s.set("pipelines_all", "off");
         }
-        self.toggle_card(ui, "pipelines_all", "all_pipes", "all_pipes_note", !small);
-        if small {
-            banner(ui, self.t("all_pipes_small"), false);
-        }
+        // Why it is off, under its words (a box beside it before).
+        self.toggle_card_off(ui, "pipelines_all", "all_pipes", "all_pipes_note", small.then_some(("all_pipes_small", None)));
         self.picker_card(ui, "pipeline_wait", "wait", "wait_note", true);
         head(ui, self.t("grp_cpu"), false);
         self.toggle_card(ui, "priority", "prio", "prio_note", true);
@@ -162,7 +160,7 @@ impl App {
     /// it has none and these do, copying these there is offered (nothing is moved or deleted).
     pub(super) fn data_folder_chosen(&mut self, picked: PathBuf) {
         let Some(layer) = self.root.layer.clone() else { return };
-        if paths::game_running() {
+        if self.game_running_here() {
             self.say(self.t("m_close_game"), Kind::Warning);
             return;
         }
