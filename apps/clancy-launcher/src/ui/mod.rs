@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{cachesize, keymap, nativekeys, deps, donors, mods, optiscaler, options, play, services};
+use crate::{cachesize, clean, keymap, nativekeys, deps, donors, mods, optiscaler, options, play, services};
 
 mod brand;
 mod theme;
@@ -88,6 +88,9 @@ fn after_failed_look(asked: bool, before: Check, error: String) -> Check {
 enum Work {
     Deps(Vec<deps::Set>),
     Update(Release),
+    /// A clean install of this release (an older one, or the one here again), this version's
+    /// files moved to the backup folder given ([`clean`]).
+    Clean(Release, PathBuf),
     /// The shader cache's contents moved from the first folder into the second.
     MoveCache(PathBuf, PathBuf),
     /// OptiScaler (or MFG Unlocker) installed in `bin`; NVIDIA Streamline fetched first (`true`).
@@ -131,6 +134,8 @@ enum Then {
     /// NVIDIA's shader heap: its file shown (true) or declined; then PLAY goes on.
     NvHeap(bool),
     Update(Release),
+    /// A clean install of this release, into the backup folder named in the question.
+    Clean(Release, PathBuf),
     /// The shader cache's folder emptied.
     ClearCache(PathBuf),
     /// The pipeline folders of other drivers or cards removed.
@@ -144,6 +149,11 @@ enum Then {
     Reset,
     /// The new launcher opened, this one closed (after an update).
     Relaunch,
+    /// The clean install or update cancelled before its swap (its download's folder deleted), and
+    /// the window closed.
+    CancelClose,
+    /// The window closed in the middle of a swap (the next start puts the folder right).
+    ForceClose,
     /// Windows' Performance Options opened (its Advanced tab has the page file).
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
@@ -186,6 +196,26 @@ fn picked<A, B>(ours: Vec<A>, game: Vec<B>, keep: &[bool]) -> (Vec<A>, Vec<B>) {
     let ours = ours.into_iter().enumerate().filter(|(i, _)| keep.get(*i).copied().unwrap_or(true)).map(|(_, x)| x).collect();
     let game = game.into_iter().enumerate().filter(|(i, _)| keep.get(n + *i).copied().unwrap_or(true)).map(|(_, x)| x).collect();
     (ours, game)
+}
+
+/// A clean install's failure in the player's words: `words` are the texts of a source tree, a
+/// running game, a launcher in the game's folder, a link, too little room, files left in the
+/// backup, a folder put back as it was, a folder kept that mixes with Clancy's files, and another
+/// clean install under way (taken before the thread, which has no window).
+fn clean_words(f: clean::Failure, words: [&str; 9]) -> String {
+    let [dev, game, in_game, link, space, stranded, undone, keep, busy] = words;
+    match f {
+        clean::Failure::Refused(clean::Refusal::Keep(p)) => fmt(keep, &[&p.display().to_string()]),
+        clean::Failure::Refused(clean::Refusal::Busy) => busy.to_owned(),
+        clean::Failure::Refused(clean::Refusal::NotPackaged) => dev.to_owned(),
+        clean::Failure::Refused(clean::Refusal::GameRunning) => game.to_owned(),
+        clean::Failure::Refused(clean::Refusal::GameFolder) => in_game.to_owned(),
+        clean::Failure::Refused(clean::Refusal::Path(p)) => fmt(link, &[&p.display().to_string()]),
+        clean::Failure::Refused(clean::Refusal::Space(bytes, at)) => fmt(space, &[&(bytes.div_ceil(1 << 20)).to_string(), &at.display().to_string()]),
+        clean::Failure::Undone(e) => format!("{e}\n\n{undone}"),
+        clean::Failure::Stranded(e, backup) => fmt(stranded, &[&e, &backup.display().to_string()]),
+        clean::Failure::Cancelled => undone.to_owned(),
+    }
 }
 
 pub struct App {
@@ -269,6 +299,16 @@ pub struct App {
     visit: (usize, Vec<&'static str>),
     /// The search box (Ctrl+K): its words, its results, what it gives the keyboard back to.
     search: Search,
+    /// Support's list of the published versions.
+    versions: VersionsView,
+    /// The clean install's or the update's control (cancel, swap begun) and its download's folder,
+    /// while it works; the window's close let through (asked and confirmed); the closes asked for
+    /// during the swap.
+    control: Option<(clean::Control, PathBuf)>,
+    closing: bool,
+    close_tries: u32,
+    /// The close asked for during an update's copy: the window closes once it is done.
+    close_after: bool,
 }
 
 /// What mends a row that is off: the link after its reason, or a Home block's button.
@@ -379,6 +419,18 @@ struct OptionsView {
     error: Option<String>,
 }
 
+/// Support's "Other versions": open or not, the published versions read (and when: kept
+/// [`update::LIST_FRESH`]), the read under way, what it failed with, and a version asked for
+/// before the list came (the card's "Back to").
+#[derive(Default)]
+struct VersionsView {
+    open: bool,
+    list: Option<(std::time::Instant, Vec<update::Listed>)>,
+    rx: Option<Receiver<Result<Vec<update::Listed>, String>>>,
+    error: Option<String>,
+    want: Option<String>,
+}
+
 /// What the Mods page shows of the mods folders.
 #[derive(Clone, Default)]
 struct ModsView {
@@ -453,6 +505,11 @@ impl App {
             motion,
             visit: (page, Vec::new()),
             search: Search::default(),
+            versions: VersionsView::default(),
+            control: None,
+            closing: false,
+            close_tries: 0,
+            close_after: false,
             root,
         }
     }
@@ -785,6 +842,13 @@ impl App {
                     self.start_task(Work::Update(rel));
                 }
             }
+            Then::Clean(rel, backup) => {
+                if self.game_running_here() {
+                    self.say(fmt(self.t("m_clean_bad"), &[&rel.version_text(), self.t("m_close_game")]), Kind::Warning);
+                } else {
+                    self.start_task(Work::Clean(rel, backup));
+                }
+            }
             Then::ClearCache(dir) => {
                 services::clear_cache(&dir);
                 self.cache_sizes = None;
@@ -835,6 +899,24 @@ impl App {
                     let streamline = part == optiscaler::Part::OptiScaler && !play::has_streamline(self.root.layer.as_ref());
                     self.start_task(Work::OptiScaler(part, streamline));
                 }
+            }
+            Then::CancelClose => {
+                if let Some((control, work)) = &self.control {
+                    control.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if control.is_swapping() {
+                        // Too late: the swap began meanwhile.
+                        self.say(self.t("m_clean_wait"), Kind::Warning);
+                        return;
+                    }
+                    // Only the download's folder in %TEMP%: nothing of the launcher's folder.
+                    let _ = std::fs::remove_dir_all(work);
+                }
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Then::ForceClose => {
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Then::Relaunch => {
                 let _ = self.s.save(&self.root.ini());
@@ -1463,6 +1545,11 @@ impl App {
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         let Some(layer) = self.root.layer.clone() else { return };
+        // A clean install of this folder under way (another launcher's): its files are moving.
+        if from == 0 && clean::locked(&self.root.dir) {
+            self.say(self.t("m_clean_busy"), Kind::Warning);
+            return;
+        }
         // A card without what the game's pipelines need: said plainly, rather than the game
         // closing at once with no word.
         if from == 0 && self.hw.as_ref().is_some_and(|h| h.unsupported) {
@@ -1649,6 +1736,11 @@ impl App {
         if self.task.is_some() {
             return;
         }
+        // Another launcher's clean install of this folder: nothing starts until it ends.
+        if clean::locked(&self.root.dir) {
+            self.say(self.t("m_clean_busy"), Kind::Warning);
+            return;
+        }
         let Some(layer) = self.root.layer.clone() else { return };
         let progress: Progress = Arc::new(Mutex::new(String::new()));
         let (tx, rx) = channel();
@@ -1677,8 +1769,31 @@ impl App {
             }
             Work::Update(release) => {
                 let release = release.clone();
+                let control = clean::Control::default();
+                self.control = Some((control.clone(), update::work_dir(&release)));
                 std::thread::spawn(move || {
-                    let _ = tx.send(update::install(&root, &release, &p).map(|()| Vec::new()).map_err(told));
+                    let _ = tx.send(update::install(&root, &release, &p, &control).map(|()| Vec::new()).map_err(told));
+                });
+            }
+            Work::Clean(release, backup) => {
+                let (release, backup) = (release.clone(), backup.clone());
+                // What stays where it is inside the folder: the data, the cache and the game
+                // folders chosen (their default places are kept anyway).
+                let game = PathBuf::from(self.s.get("game_dir").trim());
+                let keep = vec![layer.data.clone(), paths::cache_dir(&layer.home, self.s.get("cache_dir")), game.clone()];
+                let words = ["upd_dev", "m_close_game", "m_clean_in_game", "m_clean_link", "m_clean_space", "m_clean_stranded", "m_clean_undone", "m_clean_keep", "m_clean_busy"].map(|k| self.t(k));
+                let control = clean::Control::default();
+                self.control = Some((control.clone(), clean::work_dir(&release)));
+                std::thread::spawn(move || {
+                    let exe = layer.exe.clone();
+                    let running = move || !paths::game_processes_of(&exe).is_empty();
+                    let checks = clean::Checks { game_running: &running, free: &clean::free_bytes, same_drive: &clean::same_drive };
+                    let work = clean::work_dir(&release);
+                    let size = clancy_net::size(&release.zip_url()).ok();
+                    let game = (!game.as_os_str().is_empty()).then_some(game.as_path());
+                    let result = clean::install(&root, &release, &backup, &keep, game, &update::GitHub, &work, &checks, size, &p, &control);
+                    // The backup's name (`-2` where one of that name was there) for the note.
+                    let _ = tx.send(result.map(|done| vec![done.backup.display().to_string()]).map_err(|f| clean_words(f, words)));
                 });
             }
             Work::MoveCache(from, to) => {
@@ -1809,9 +1924,26 @@ impl App {
         let finished = self.task.as_ref().and_then(|t| t.done.try_recv().ok());
         if let Some(result) = finished {
             let task = self.task.take();
+            self.control = None;
+            self.close_tries = 0;
             match (task.map(|t| t.work), result) {
                 (Some(Work::Update(rel)), Ok(_)) => {
-                    self.say_then(fmt(self.t("m_update_done"), &[&rel.version_text()]), Kind::Info, Then::Relaunch);
+                    self.installed(&rel);
+                    if self.close_after {
+                        // Asked to close while it copied: closed now (the next start is the new version).
+                        self.closing = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.say_then(fmt(self.t("m_update_done"), &[&rel.version_text()]), Kind::Info, Then::Relaunch);
+                    }
+                }
+                (Some(Work::Clean(rel, backup)), Ok(lines)) => {
+                    self.installed(&rel);
+                    let backup = lines.first().cloned().unwrap_or_else(|| backup.display().to_string());
+                    self.say_then(fmt(self.t("m_clean_done"), &[&rel.version_text(), &backup]), Kind::Info, Then::Relaunch);
+                }
+                (Some(Work::Clean(rel, _)), Err(e)) => {
+                    self.say(fmt(self.t("m_clean_bad"), &[&rel.version_text(), &e]), Kind::Warning);
                 }
                 (Some(Work::Update(_)), Err(e)) => {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
@@ -1854,7 +1986,9 @@ impl App {
                 }
                 _ => {}
             }
+            self.close_after = false;
         }
+        self.poll_versions();
         if let Some((rx, key)) = &self.folder_rx
             && let Ok(picked) = rx.try_recv()
         {
@@ -1892,8 +2026,178 @@ impl App {
             self.start_check(false);
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        if self.task.is_some() || matches!(self.check, Check::Checking { .. }) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
+        if self.task.is_some() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+
+    /// An install that worked: the version it replaced kept for Support's "Back to", written at
+    /// once (the relaunch writes the choices again, this with them).
+    fn installed(&mut self, rel: &Release) {
+        // The same version again (Reinstall): there is no version of before.
+        if update::order_of(&self.root.version) == Some(rel.order) {
+            return;
+        }
+        self.s.set("prev_version", self.root.version.as_str());
+        self.save_choices();
+    }
+
+    /// What the start found of a clean install cut short ([`clean::recover`]), said.
+    pub fn recovered(&mut self, list: &[clean::Recovered]) {
+        for r in list {
+            let at = r.backup.display().to_string();
+            match r.outcome {
+                clean::Outcome::Undone => self.say(self.t("m_clean_cut"), Kind::Warning),
+                clean::Outcome::Finished => self.say(self.t("m_clean_cut_done"), Kind::Info),
+                clean::Outcome::Stranded => self.say(fmt(self.t("m_clean_stranded"), &[self.t("m_clean_cut_left"), &at]), Kind::Error),
+                clean::Outcome::Left => self.say(fmt(self.t("m_clean_left"), &[&at]), Kind::Error),
+                clean::Outcome::Retry => self.say(fmt(self.t("m_clean_retry"), &[&at]), Kind::Warning),
+                clean::Outcome::Busy => self.say(self.t("m_clean_busy"), Kind::Warning),
+                clean::Outcome::Reopen => self.say(self.t("m_clean_reopen"), Kind::Warning),
+            }
+        }
+        // `finish` may have written the version of before.
+        let prev = Settings::load(&self.root.ini()).get("prev_version").to_owned();
+        if !prev.is_empty() {
+            self.s.set("prev_version", prev);
+        }
+    }
+
+    /// The window's close held while a clean install or an update works (a launcher closed in the
+    /// middle would leave the folder half swapped), with a word why, once.
+    fn hold_close(&mut self, ctx: &egui::Context) {
+        if self.closing || self.task.is_none() || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let Some((control, _)) = &self.control else { return };
+        let swapping = control.is_swapping();
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // An update's copy has no undoing: held, and closed by itself once it is done.
+        if swapping && matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Update(_))) {
+            self.close_after = true;
+            if !self.dialogs.iter().any(|d| d.text == self.t("m_update_wait")) {
+                self.say(self.t("m_update_wait"), Kind::Info);
+            }
+            return;
+        }
+        let queued = |app: &App, key: &str| app.dialogs.iter().any(|d| d.text == app.t(key));
+        if !swapping {
+            // The download: cancelled and closed, if the player wants (nothing of the folder touched).
+            if !queued(self, "m_clean_cancel") {
+                self.ask(self.t("m_clean_cancel"), Kind::Question, Then::CancelClose);
+            }
+        } else if self.close_tries == 0 {
+            // The swap, which takes seconds: wait for it.
+            self.close_tries += 1;
+            if !queued(self, "m_clean_wait") {
+                self.say(self.t("m_clean_wait"), Kind::Warning);
+            }
+        } else if !queued(self, "m_clean_force") {
+            // Asked again: closed if confirmed (the next start puts the folder right).
+            self.ask(self.t("m_clean_force"), Kind::Warning, Then::ForceClose);
+        }
+    }
+
+    /// Support's list of the published versions open as the window shows (`--versions`, for a picture).
+    pub fn open_versions(&mut self) {
+        self.versions.open = true;
+    }
+
+    /// The version installed before this one, where there is one to go back to.
+    pub(super) fn prev_version(&self) -> Option<String> {
+        let prev = self.s.get("prev_version").trim();
+        (self.root.packaged && update::order_of(prev).is_some() && update::order_of(prev) != update::order_of(&self.root.version)).then(|| prev.to_owned())
+    }
+
+    /// The list of the published versions read, on a thread of its own, unless the one read is
+    /// fresh ([`update::list_fresh`]) or a read is under way.
+    pub(super) fn load_versions(&mut self) {
+        let fresh = self.versions.list.as_ref().is_some_and(|(at, _)| update::list_fresh(*at, std::time::Instant::now()));
+        if fresh || self.versions.rx.is_some() || !self.root.packaged {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::releases().map_err(|e| format!("{e:#}")));
+        });
+        self.versions.error = None;
+        self.versions.rx = Some(rx);
+    }
+
+    /// The list's answer; a version asked for meanwhile (the card's "Back to") asked about.
+    fn poll_versions(&mut self) {
+        let Some(rx) = &self.versions.rx else { return };
+        let answer = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the read ended without an answer".to_owned()),
+        };
+        self.end_versions(answer, std::time::Instant::now());
+    }
+
+    fn end_versions(&mut self, answer: Result<Vec<update::Listed>, String>, now: std::time::Instant) {
+        self.versions.rx = None;
+        match answer {
+            Ok(list) => {
+                self.versions.list = Some((now, list));
+                self.versions.error = None;
+                if let Some(want) = self.versions.want.take() {
+                    self.go_to_version(&want);
+                }
+            }
+            Err(e) => {
+                if self.versions.want.take().is_some() {
+                    self.say(fmt(self.t("upd_list_failed"), &[&e]), Kind::Warning);
+                }
+                self.versions.error = Some(e);
+            }
+        }
+    }
+
+    /// The card's "Back to": the version of before, found in the published list (read first if
+    /// it is not fresh), then asked about as its row would.
+    pub(super) fn back_to(&mut self, version: String) {
+        let fresh = self.versions.list.as_ref().is_some_and(|(at, _)| update::list_fresh(*at, std::time::Instant::now()));
+        if fresh {
+            self.go_to_version(&version);
+        } else {
+            self.versions.want = Some(version);
+            self.load_versions();
+        }
+    }
+
+    fn go_to_version(&mut self, version: &str) {
+        let found = self.versions.list.as_ref().and_then(|(_, list)| list.iter().find(|l| l.release.version_text() == version).cloned());
+        match found {
+            Some(l) => self.ask_version(&l),
+            None => self.say(fmt(self.t("m_back_missing"), &[version]), Kind::Warning),
+        }
+    }
+
+    /// The question for a version of the list: the update for a newer one; for an older one or
+    /// this one again, a clean install, with what stays, the backup's folder and, going back,
+    /// the risk of an older version reading newer files.
+    pub(super) fn ask_version(&mut self, l: &update::Listed) {
+        if self.task.is_some() {
+            return;
+        }
+        let rel = l.release.clone();
+        let mb = (l.size.unwrap_or(18 << 20) as f64 / f64::from(1u32 << 20)).round().max(1.0);
+        let (from, to) = (self.root.version.clone(), rel.version_text());
+        match update::act_of(&from, &rel) {
+            update::Act::Update => {
+                let ask = fmt(self.t("m_update"), &[&from, &to, &format!("{mb:.0}")]);
+                self.ask(ask, Kind::Question, Then::Update(rel));
+            }
+            act => {
+                let backup = clean::backup_dir(&self.root.dir, &from, &paths::stamp_now());
+                let mut ask = if act == update::Act::Reinstall { fmt(self.t("m_reinstall"), &[&to, &format!("{mb:.0}")]) } else { fmt(self.t("m_clean"), &[&from, &to, &format!("{mb:.0}")]) };
+                if act == update::Act::Back {
+                    ask = format!("{ask}\n\n{}", self.t("m_clean_older"));
+                }
+                let detail = fmt(self.t("m_clean_detail"), &[&backup.display().to_string()]);
+                self.ask_detail(ask, detail, if act == update::Act::Back { Kind::Warning } else { Kind::Question }, Then::Clean(rel, backup));
+            }
         }
     }
 
@@ -1957,6 +2261,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.first_frames(&ctx);
         self.poll(&ctx);
+        self.hold_close(&ctx);
         let enter = self.keys(&ctx);
         let nav_w = {
             let widest = PAGES.iter().map(|p| ctx.fonts_mut(|f| f.layout_no_wrap(self.t(p.1).to_owned(), head_font(12.5), c::TEXT).size().x)).fold(0.0, f32::max);
@@ -2400,6 +2705,226 @@ mod tests {
         let (_b, rx) = channel();
         app.begin_check(true, rx);
         assert!(matches!(&app.check, Check::Checking { asked: true, before, .. } if matches!(**before, Check::Latest)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An install that worked keeps the version it replaced (`prev_version`), in `launcher.ini` at
+    /// once and in the choices the relaunch writes; a clean install says where the old files went.
+    /// A failed one keeps nothing.
+    #[test]
+    fn the_version_of_before_is_kept_after_an_install_that_worked() {
+        let (dir, mut app) = folder("prev-version");
+        let ctx = egui::Context::default();
+        app.root.version = "1.9.9".to_owned();
+        let ini = app.root.ini();
+        let done = |app: &mut App, work: Work, result: Result<Vec<String>, String>| {
+            let (tx, rx) = channel();
+            tx.send(result).unwrap();
+            app.task = Some(Task { work, progress: Arc::new(Mutex::new(String::new())), done: rx });
+            app.dialogs.clear();
+            app.poll(&ctx);
+            assert!(app.task.is_none());
+        };
+        let older = update::release_of_tag("v1.9.8").unwrap();
+        let backup = clean::backup_dir(&dir, "1.9.9", "20261218-120000");
+        done(&mut app, Work::Clean(older.clone(), backup.clone()), Err("disk full".to_owned()));
+        assert_eq!(app.s.get("prev_version"), "");
+        assert!(matches!(app.dialogs.front(), Some(d) if d.text.contains("disk full") && matches!(d.yes, Then::Nothing)));
+        done(&mut app, Work::Clean(older.clone(), backup.clone()), Ok(Vec::new()));
+        assert_eq!(app.s.get("prev_version"), "1.9.9");
+        assert_eq!(Settings::load(&ini).get("prev_version"), "1.9.9", "written at once");
+        let d = app.dialogs.front().unwrap();
+        assert_eq!(d.text, fmt(app.t("m_clean_done"), &["1.9.8", &backup.display().to_string()]));
+        assert!(matches!(d.yes, Then::Relaunch));
+        // The update over the folder keeps it as well.
+        app.root.version = "1.9.8".to_owned();
+        done(&mut app, Work::Update(update::release_of_tag("v1.9.10").unwrap()), Ok(Vec::new()));
+        assert_eq!(Settings::load(&ini).get("prev_version"), "1.9.8");
+        assert!(matches!(app.dialogs.front(), Some(d) if matches!(d.yes, Then::Relaunch)));
+        // Shown only in a release folder, for a version that is not this one.
+        app.root.version = "1.9.10".to_owned();
+        assert_eq!(app.prev_version().as_deref(), Some("1.9.8"));
+        app.s.set("prev_version", "1.9.10");
+        assert_eq!(app.prev_version(), None);
+        app.s.set("prev_version", "garbage");
+        assert_eq!(app.prev_version(), None);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The question for each version: the update for a newer one; a clean install for an older
+    /// one (with the line on older versions and a warning's look) or this one again; what stays,
+    /// and the backup's folder in the small words under it.
+    #[test]
+    fn each_version_is_asked_about_as_it_should() {
+        let (dir, mut app) = folder("ask-version");
+        app.root.version = "1.9.9".to_owned();
+        let listed = |tag: &str| update::Listed { release: update::release_of_tag(tag).unwrap(), date: "2026-12-01".into(), size: Some(19 << 20) };
+        app.ask_version(&listed("v1.9.10"));
+        let d = app.dialogs.pop_front().unwrap();
+        assert_eq!(d.text, fmt(app.t("m_update"), &["1.9.9", "1.9.10", "19"]));
+        assert!(matches!(&d.yes, Then::Update(r) if r.version_text() == "1.9.10"));
+        for (tag, older) in [("v1.9.8", true), ("v1.9.9", false)] {
+            app.ask_version(&listed(tag));
+            let d = app.dialogs.pop_front().unwrap();
+            let Then::Clean(r, backup) = &d.yes else { panic!("{tag}: a clean install") };
+            assert_eq!(r.tag, tag);
+            assert_eq!(backup.parent(), Some(dir.join("backups").as_path()));
+            assert!(backup.file_name().unwrap().to_string_lossy().starts_with("before-1.9.9-"), "{}", backup.display());
+            assert_eq!(d.detail, fmt(app.t("m_clean_detail"), &[&backup.display().to_string()]));
+            assert_eq!(d.text.contains(app.t("m_clean_older")), older, "{tag}");
+            assert!(d.text.contains("19 MB"), "{}", d.text);
+            assert!(d.kind == if older { Kind::Warning } else { Kind::Question }, "{tag}");
+        }
+        // Portuguese says what stays in the owner's words.
+        assert!(text(Lang::Pt, "m_clean").contains("Saves, configurações, cache, mods e DLLs baixadas ficam"));
+        assert!(text(Lang::Pt, "m_clean_older").starts_with("Versões mais antigas podem não ler o que a nova gravou; se algo der errado, reinstale a nova"));
+        // Nothing is asked while a task runs.
+        let (_tx, rx) = channel();
+        app.task = Some(Task { work: Work::Deps(Vec::new()), progress: Arc::new(Mutex::new(String::new())), done: rx });
+        app.ask_version(&listed("v1.9.8"));
+        assert!(app.dialogs.is_empty());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The card's "Back to": with the list read less than ten minutes ago, it is asked about at
+    /// once from that list (no new read); a version no longer published is said so.
+    #[test]
+    fn back_to_uses_the_list_kept_and_names_a_version_gone() {
+        let (dir, mut app) = folder("back-to");
+        app.root.version = "1.9.9".to_owned();
+        let listed = |tag: &str| update::Listed { release: update::release_of_tag(tag).unwrap(), date: String::new(), size: None };
+        app.versions.list = Some((std::time::Instant::now(), vec![listed("v1.9.9"), listed("v1.9.8")]));
+        app.back_to("1.9.8".to_owned());
+        assert!(app.versions.rx.is_none(), "the list kept: no read");
+        assert!(matches!(app.dialogs.pop_front(), Some(Dialog { yes: Then::Clean(r, _), .. }) if r.tag == "v1.9.8"));
+        app.back_to("1.9.5".to_owned());
+        assert!(app.versions.rx.is_none());
+        assert_eq!(app.dialogs.pop_front().map(|d| d.text), Some(fmt(app.t("m_back_missing"), &["1.9.5"])));
+        // A list that came while "Back to" waited: asked about then; a failed read says so.
+        app.versions.list = None;
+        app.versions.want = Some("1.9.8".to_owned());
+        app.end_versions(Ok(vec![listed("v1.9.8")]), std::time::Instant::now());
+        assert!(matches!(app.dialogs.pop_front(), Some(Dialog { yes: Then::Clean(..), .. })));
+        app.versions.want = Some("1.9.8".to_owned());
+        app.end_versions(Err("rate limited".to_owned()), std::time::Instant::now());
+        assert!(app.dialogs.pop_front().is_some_and(|d| d.text.contains("rate limited")));
+        assert_eq!(app.versions.error.as_deref(), Some("rate limited"));
+        assert!(app.versions.want.is_none());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clean install's failures in the player's words: each refusal its text, a folder put back
+    /// says so, files left in the backup name it.
+    #[test]
+    fn a_clean_installs_failures_are_told() {
+        let words = ["dev", "game", "in game", "link {0}", "{0} MB on {1}", "{0} / left in {1}", "as it was", "keep {0}", "busy"];
+        let say = |f| clean_words(f, words);
+        assert_eq!(say(clean::Failure::Refused(clean::Refusal::GameRunning)), "game");
+        assert_eq!(say(clean::Failure::Refused(clean::Refusal::Space((1 << 20) + 1, PathBuf::from("D:\\")))), "2 MB on D:\\");
+        assert_eq!(say(clean::Failure::Refused(clean::Refusal::Path(PathBuf::from("C:\\x")))), "link C:\\x");
+        assert_eq!(say(clean::Failure::Undone("disk full".into())), "disk full\n\nas it was");
+        assert_eq!(say(clean::Failure::Stranded("disk full".into(), PathBuf::from("C:\\b"))), "disk full / left in C:\\b");
+        assert_eq!(say(clean::Failure::Refused(clean::Refusal::Keep(PathBuf::from("C:\\g")))), "keep C:\\g");
+        assert_eq!(say(clean::Failure::Refused(clean::Refusal::Busy)), "busy");
+    }
+
+    /// While a clean install works the window's close is held (said once), the same version
+    /// installed again keeps no version of before, another launcher's install holds PLAY and the
+    /// downloads, and what the start put right is said.
+    #[test]
+    fn a_clean_install_holds_the_window_and_the_folder() {
+        let (dir, mut app) = folder("hold");
+        let ctx = egui::Context::default();
+        app.root.version = "1.9.9".to_owned();
+        let same = update::release_of_tag("v1.9.9").unwrap();
+        let backup = clean::backup_dir(&dir, "1.9.9", "20261218-120000");
+        let task = |work: Work, result: Option<Result<Vec<String>, String>>| {
+            let (tx, rx) = channel();
+            if let Some(r) = result {
+                tx.send(r).unwrap();
+            } else {
+                std::mem::forget(tx);
+            }
+            Task { work, progress: Arc::new(Mutex::new(String::new())), done: rx }
+        };
+        // Reinstall: the version of before stays what it was.
+        app.s.set("prev_version", "1.9.7");
+        app.task = Some(task(Work::Clean(same.clone(), backup.clone()), Some(Ok(vec![backup.display().to_string()]))));
+        app.poll(&ctx);
+        assert_eq!(app.s.get("prev_version"), "1.9.7");
+        // The close asked for while it downloads: asked whether to cancel and close.
+        app.dialogs.clear();
+        app.task = Some(task(Work::Clean(same.clone(), backup.clone()), None));
+        let control = clean::Control::default();
+        app.control = Some((control.clone(), dir.join("work")));
+        let close = || egui::RawInput {
+            viewports: std::iter::once((egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() })).collect(),
+            ..Default::default()
+        };
+        let held = |out: &egui::FullOutput| out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose));
+        let frame = |app: &mut App| {
+            let mut out = ctx.run_ui(close(), |ui| app.hold_close(ui.ctx()));
+            let h = held(&out);
+            out.textures_delta.clear();
+            h
+        };
+        assert!(frame(&mut app) && frame(&mut app));
+        assert_eq!(app.dialogs.len(), 1);
+        assert!(matches!(app.dialogs.front(), Some(d) if d.text == app.t("m_clean_cancel") && matches!(d.yes, Then::CancelClose)));
+        // The swap: wait (said once), then, asked again, closed only if confirmed.
+        app.dialogs.clear();
+        control.swapping.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(frame(&mut app) && frame(&mut app) && frame(&mut app));
+        let said: Vec<&str> = app.dialogs.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(said, [app.t("m_clean_wait"), app.t("m_clean_force")]);
+        assert!(matches!(app.dialogs.back(), Some(d) if matches!(d.yes, Then::ForceClose)));
+        app.dialogs.clear();
+        // An update's copy: held with its own words, never forced, and closed by itself at its end.
+        app.task = Some(task(Work::Update(update::release_of_tag("v1.9.10").unwrap()), None));
+        app.close_tries = 0;
+        assert!(frame(&mut app) && frame(&mut app) && frame(&mut app));
+        assert_eq!(app.dialogs.iter().map(|d| d.text.as_str()).collect::<Vec<_>>(), [app.t("m_update_wait")]);
+        assert!(app.close_after);
+        app.dialogs.clear();
+        app.task = Some(task(Work::Update(update::release_of_tag("v1.9.10").unwrap()), Some(Ok(Vec::new()))));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.poll(ui.ctx()));
+        let closed = out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close));
+        out.textures_delta.clear();
+        assert!(closed && app.closing && !app.close_after && app.dialogs.is_empty());
+        app.closing = false;
+        app.task = None;
+        assert!(!frame(&mut app), "nothing working: it closes");
+        // Another launcher's clean install of this folder (its lock held here).
+        let lock = clean::Lock::take(&dir).unwrap();
+        app.dialogs.clear();
+        app.start_task(Work::Deps(Vec::new()));
+        assert!(app.task.is_none());
+        assert_eq!(app.dialogs.pop_front().map(|d| d.text), Some(app.t("m_clean_busy").to_owned()));
+        app.play(&ctx, 0);
+        assert_eq!(app.dialogs.pop_front().map(|d| d.text), Some(app.t("m_clean_busy").to_owned()));
+        drop(lock);
+        assert!(!clean::locked(&dir));
+        // What the start put right, said.
+        let r = |outcome| clean::Recovered { backup: backup.clone(), outcome, relaunch: false };
+        let all = [clean::Outcome::Undone, clean::Outcome::Finished, clean::Outcome::Stranded, clean::Outcome::Left, clean::Outcome::Busy, clean::Outcome::Reopen];
+        app.recovered(&all.map(r));
+        let said: Vec<String> = app.dialogs.drain(..).map(|d| d.text).collect();
+        let at = backup.display().to_string();
+        assert_eq!(
+            said,
+            [
+                app.t("m_clean_cut").to_owned(),
+                app.t("m_clean_cut_done").to_owned(),
+                fmt(app.t("m_clean_stranded"), &[app.t("m_clean_cut_left"), &at]),
+                fmt(app.t("m_clean_left"), &[&at]),
+                app.t("m_clean_busy").to_owned(),
+                app.t("m_clean_reopen").to_owned(),
+            ]
+        );
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,6 +37,8 @@ enum Need {
     Sdl,
     /// The PC read.
     Hw,
+    /// A version installed before this one, to go back to.
+    Prev,
 }
 
 /// A row of a page: where it is (the page and the heading above it, a text key, none before the
@@ -149,6 +151,8 @@ const ROWS: &[Row] = &[
     row(MODS, "grp_mods", "mods_folders", "mods_folders_note"),
     // Support, with the advanced options: the version and its updates first.
     row(SUPPORT, "t_update", "upd_installed", ""),
+    row(SUPPORT, "t_update", "upd_versions", "upd_versions_note"),
+    row_if(SUPPORT, "t_update", "upd_back", "upd_back_note", Need::Prev),
     row(SUPPORT, "t_update", "upd_tests", "upd_tests_note"),
     row(SUPPORT, "grp_launcher_lang", "lang_title", "lang_tip"),
     row(SUPPORT, "grp_files", "save_backup", "save_backup_note"),
@@ -414,6 +418,7 @@ impl App {
             Need::Native => play::native_keys_active(&self.s),
             Need::Sdl => self.s.on("sdl_pads"),
             Need::Hw => self.hw.is_some(),
+            Need::Prev => self.prev_version().is_some(),
         }
     }
 
@@ -1043,6 +1048,21 @@ mod tests {
                 assert!(rows.iter().any(|(s, t)| *t == item.title && *s == item.section), "page {page}: \"{}\" is in the index and not drawn", item.title);
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Support's "Other versions" is always in the index; "Back to the previous version" only with
+    /// a version of before to go back to (as the card draws it).
+    #[test]
+    fn the_back_row_is_in_the_index_only_with_a_version_of_before() {
+        let (dir, mut app, _ctx) = window("back-row");
+        app.root.version = "1.9.9".to_owned();
+        let has = |app: &App, key: &str| app.search_items().iter().any(|i| i.kind == Target::Row && i.page == SUPPORT && i.title == app.t(key));
+        assert!(has(&app, "upd_versions") && !has(&app, "upd_back"));
+        app.s.set("prev_version", "1.9.8");
+        assert!(has(&app, "upd_back"));
+        app.s.set("prev_version", "1.9.9");
+        assert!(!has(&app, "upd_back"), "the version here is no version of before");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

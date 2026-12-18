@@ -576,7 +576,8 @@ pub fn move_cache(from: &Path, to: &Path, progress: &crate::update::Progress) ->
 
 /// Whether one folder is the other or inside it (a cache moved into itself).
 pub fn nested(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().to_lowercase().trim_end_matches('\\').replace('/', "\\") + "\\";
+    // A canonical name (`\\?\C:\...`) and a plain one compare alike.
+    let norm = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase().trim_end_matches('\\').replace('/', "\\") + "\\";
     let (a, b) = (norm(a), norm(b));
     a.starts_with(&b) || b.starts_with(&a)
 }

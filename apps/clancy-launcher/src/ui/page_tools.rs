@@ -68,6 +68,10 @@ impl App {
         let new = self.check.release().map(|r| (fmt(self.t("b_update"), &[&r.version_text()]), r.notes_url()));
         let can = !matches!(self.check, Check::Dev | Check::Checking { .. }) && self.task.is_none();
         let (mut check, mut update, mut notes) = (false, false, false);
+        // The other versions (a list under the card) and the one of before, when there is one.
+        let prev = self.prev_version();
+        let ready = self.root.packaged && self.task.is_none() && self.running.1.is_empty();
+        let (mut others, mut back): (Option<egui::Response>, Option<egui::Response>) = (None, None);
         let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_LG)).inner_margin(egui::Margin::symmetric(SP_LG as i8, SP_MD as i8));
         let card = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -107,8 +111,34 @@ impl App {
                     notes = button(ui, self.t("b_notes"), false, 120.0, CTL_H).clicked();
                 });
             }
+            ui.add_space(SP_SM);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = SP_SM;
+                let label = self.t(if self.versions.open { "b_versions_hide" } else { "b_versions" });
+                others = Some(ui.add_enabled_ui(self.root.packaged, |ui| button(ui, label, false, 120.0, CTL_H_SM)).inner.on_hover_text(self.t("upd_versions_note")));
+                if let Some(v) = &prev {
+                    back = Some(ui.add_enabled_ui(ready, |ui| button(ui, &fmt(self.t("b_back_to"), &[v]), false, 120.0, CTL_H_SM)).inner.on_hover_text(self.t("upd_back_note")));
+                }
+            });
         });
         seek(ui, title, card.response.rect, false);
+        if let Some(r) = &others {
+            seek(ui, self.t("upd_versions"), r.rect, false);
+        }
+        if let Some(r) = &back {
+            seek(ui, self.t("upd_back"), r.rect, false);
+        }
+        if others.is_some_and(|r| r.clicked()) {
+            self.versions.open = !self.versions.open;
+        }
+        if back.is_some_and(|r| r.clicked())
+            && let Some(v) = prev
+        {
+            self.back_to(v);
+        }
+        if self.versions.open {
+            self.versions_panel(ui);
+        }
         ui.add_space(SP_XS);
         // The test channel: test builds (pre-releases) offered as updates too; a look again when
         // it changes.
@@ -122,6 +152,101 @@ impl App {
         }
         if notes && let Some((_, url)) = &new {
             paths::open(url);
+        }
+    }
+
+    /// Support's "Other versions", under the version card: the published versions, newest first,
+    /// each with its day, "test" for a test build and the one installed marked, and what it offers
+    /// (the update, going back to it, installing it again). Test builds show with the test channel
+    /// on. The list is read when it opens and kept ten minutes (GitHub's API allows few reads).
+    pub(super) fn versions_panel(&mut self, ui: &mut egui::Ui) {
+        // Read when it opens, and again once older than its time; not again by itself after a failure.
+        if self.versions.error.is_none() {
+            self.load_versions();
+        }
+        let ready = self.root.packaged && self.task.is_none() && self.running.1.is_empty();
+        let rows = self.versions.list.as_ref().map(|(_, list)| update::shown(list, &self.root.version, self.s.on("update_tests")));
+        let (mut pick, mut retry) = (None, false);
+        ui.add_space(SP_XS);
+        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_LG)).inner_margin(egui::Margin::symmetric(SP_LG as i8, SP_MD as i8));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = SP_XS;
+            ui.label(RichText::new(self.t("upd_versions")).font(title_font()).color(c::TEXT));
+            ui.add(egui::Label::new(RichText::new(self.t("upd_versions_note")).font(desc()).color(c::SUB)).wrap());
+            ui.add_space(SP_SM);
+            let line = |ui: &mut egui::Ui, s: &str, ink: Color32| {
+                ui.add(egui::Label::new(RichText::new(s).font(desc()).color(ink)).wrap());
+            };
+            match (&rows, &self.versions.error) {
+                (None, Some(e)) => {
+                    line(ui, &fmt(self.t("upd_list_failed"), &[e]), c::WARN);
+                    retry = button(ui, self.t("b_retry"), false, 120.0, CTL_H_SM).clicked();
+                }
+                (None, None) if !self.root.packaged => line(ui, self.t("upd_dev"), c::SUB),
+                (None, None) => line(ui, self.t("upd_list_loading"), c::SUB),
+                (Some(rows), _) if rows.is_empty() => line(ui, self.t("upd_list_empty"), c::SUB),
+                (Some(rows), error) => {
+                    // A list kept while a new read failed: the failure said, and the button to try again.
+                    if let Some(e) = error {
+                        line(ui, &fmt(self.t("upd_list_failed"), &[e]), c::WARN);
+                        retry = button(ui, self.t("b_retry"), false, 120.0, CTL_H_SM).clicked();
+                        ui.add_space(SP_XS);
+                    }
+                    // A compact list that scrolls past a few rows; Tab goes through its buttons.
+                    egui::ScrollArea::vertical().id_salt("versions").max_height(5.0 * (CTL_H + SP_SM)).auto_shrink([false, true]).show(ui, |ui| {
+                        for (n, (l, act)) in rows.iter().enumerate() {
+                            if n > 0 {
+                                let x = ui.max_rect().x_range();
+                                let y = ui.cursor().top();
+                                ui.painter().hline(x, y, Stroke::new(1.0, c::LINE));
+                                ui.add_space(1.0);
+                            }
+                            // The button's words, and what a screen reader says of it (with the version).
+                            let (key, primary, spoken) = match act {
+                                update::Act::Update => ("b_ver_update", true, "b_update"),
+                                update::Act::Back => ("b_ver_back", false, "b_back_to"),
+                                update::Act::Reinstall => ("b_ver_reinstall", false, "b_ver_reinstall_v"),
+                            };
+                            let spoken = fmt(self.t(spoken), &[&l.release.version_text()]);
+                            let version = format!("v{}", l.release.version_text());
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<(String, &'static str)>>(versions_drawn_id()).push((version.clone(), key)));
+                            egui::Sides::new().shrink_left().spacing(SP_MD).show(
+                                ui,
+                                |ui| {
+                                    ui.set_min_height(CTL_H);
+                                    ui.spacing_mut().item_spacing.x = SP_SM;
+                                    ui.label(RichText::new(&version).font(strong()).color(c::TEXT));
+                                    if !l.date.is_empty() {
+                                        ui.label(RichText::new(&l.date).font(desc()).color(c::SUB));
+                                    }
+                                    if l.release.is_test() {
+                                        ui.label(RichText::new(self.t("upd_tag_test")).font(small()).color(c::WARN));
+                                    }
+                                    if *act == update::Act::Reinstall {
+                                        ui.label(RichText::new(self.t("upd_tag_installed")).font(small()).color(c::GOOD));
+                                    }
+                                },
+                                |ui| {
+                                    let r = ui.add_enabled_ui(ready, |ui| button(ui, self.t(key), primary, 110.0, CTL_H_SM)).inner;
+                                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, &spoken));
+                                    if r.clicked() {
+                                        pick = Some(l.clone());
+                                    }
+                                },
+                            );
+                        }
+                    });
+                }
+            }
+        });
+        if retry {
+            self.versions.error = None;
+            self.load_versions();
+        }
+        if let Some(l) = pick {
+            self.ask_version(&l);
         }
     }
 
@@ -333,6 +458,12 @@ fn ago_words(since: std::time::Duration) -> (&'static str, u64) {
     }
 }
 
+/// The versions the list drew, with what each offered (a text key), in order: for a test.
+#[cfg(test)]
+pub(super) fn versions_drawn_id() -> egui::Id {
+    egui::Id::unique("versions_drawn")
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -452,9 +583,10 @@ mod tests {
                 assert!(drawn.has("v1.9.9"), "{at}: the version: {:?}", drawn.said);
                 assert!(drawn.has(&t(&app, "b_check")), "{at}: Check now: {:?}", drawn.said);
                 assert!(drawn.has(&t(&app, "t_update").to_uppercase()), "{at}: its heading: {:?}", drawn.said);
-                // What it noted for the search: the heading, the card, the switch of the test builds.
+                // What it noted for the search: the heading, the card, its "Other versions", the
+                // switch of the test builds.
                 let rows: Vec<_> = drawn.rows.iter().map(|(heading, title)| (*heading, title.as_str())).collect();
-                assert_eq!(rows, [(true, app.t("t_update")), (false, app.t("upd_installed")), (false, app.t("upd_tests"))], "{at}");
+                assert_eq!(rows, [(true, app.t("t_update")), (false, app.t("upd_installed")), (false, app.t("upd_versions")), (false, app.t("upd_tests"))], "{at}");
                 let state_words = match state {
                     "idle" => t(&app, "upd_idle"),
                     "checking" | "rechecking" => t(&app, "upd_checking"),
@@ -499,8 +631,10 @@ mod tests {
                 h
             };
             let card = |state| heights[&(width, state)] - around;
-            // One line for the version, one for its state, the button beside them.
-            assert!(card("latest") < 100.0 && card("idle") < 80.0 && card("checking") <= card("latest"), "{width}: {} and {}", card("latest"), card("idle"));
+            // One line for the version, one for its state, the button beside them; under them the
+            // row of "Other versions" (a small button, the space above it and the line's spacing).
+            let others = CTL_H_SM + 2.0 * SP_SM;
+            assert!(card("latest") < 100.0 + others && card("idle") < 80.0 + others && card("checking") <= card("latest"), "{width}: {} and {}", card("latest"), card("idle"));
             // A new version has its buttons under the words: taller by a row of buttons; a look for a newer one keeps them.
             let more = card("new") - card("latest");
             assert!((30.0..80.0).contains(&more), "{width}: {} and {}", card("new"), card("latest"));
@@ -567,6 +701,67 @@ mod tests {
         assert_eq!(drawn.iter().filter(|(_, t)| t == app.t("upd_installed")).count(), 1);
         assert_eq!(said.iter().filter(|w| *w == app.t("b_check")).count(), 1, "one button to look now");
         assert_eq!(said.iter().filter(|w| *w == app.t("upd_latest")).count(), 1, "one state line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Support's list of versions, drawn from a list read: each version once with its day, the
+    /// action that fits it (update, back to it, reinstall), test builds only with the channel on
+    /// but the one installed; the card's "Other versions" and "Back to" are noted for the search.
+    #[test]
+    fn the_versions_list_offers_the_right_action_on_each_row() {
+        let (dir, mut app) = folder("versions-list");
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        app.root.version = "1.9.8".to_owned();
+        app.check = Check::Latest;
+        let listed = |tag: &str, date: &str| update::Listed { release: update::release_of_tag(tag).unwrap(), date: date.to_owned(), size: Some(19 << 20) };
+        let list = vec![listed("v1.9.10", "2026-12-15"), listed("v1.9.9-test.1", "2026-12-10"), listed("v1.9.8", "2026-12-02"), listed("v1.9.7", "2026-11-20")];
+        // Read just now: the panel asks for nothing.
+        app.versions.list = Some((Instant::now(), list));
+        app.versions.open = true;
+        let rows = |app: &mut App| {
+            ctx.data_mut(|d| d.remove_temp::<Vec<(String, &'static str)>>(versions_drawn_id()));
+            let drawn = draw(app, &ctx, CONTENT_W);
+            assert!(app.versions.rx.is_none(), "a fresh list is not read again");
+            (ctx.data(|d| d.get_temp::<Vec<(String, &'static str)>>(versions_drawn_id())).unwrap_or_default(), drawn)
+        };
+        let (got, drawn) = rows(&mut app);
+        assert_eq!(got, [("v1.9.10".to_owned(), "b_ver_update"), ("v1.9.8".to_owned(), "b_ver_reinstall"), ("v1.9.7".to_owned(), "b_ver_back")]);
+        for w in ["2026-12-15", "2026-11-20", app.t("upd_tag_installed"), app.t("b_ver_update"), app.t("b_ver_back"), app.t("b_ver_reinstall"), app.t("upd_versions"), app.t("b_versions_hide")] {
+            assert!(drawn.has(w), "{w}: {:?}", drawn.said);
+        }
+        assert!(!drawn.has(app.t("upd_tag_test")));
+        // No version of before: no "Back to"; the search knows "Other versions" under Updates.
+        let titles: Vec<&str> = drawn.rows.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(titles, [app.t("t_update"), app.t("upd_installed"), app.t("upd_versions"), app.t("upd_tests")]);
+        // The test channel on: the test build too, as an update.
+        app.s.set("update_tests", "on");
+        let (got, drawn) = rows(&mut app);
+        assert_eq!(got.iter().map(|(v, a)| (v.as_str(), *a)).collect::<Vec<_>>(), [("v1.9.10", "b_ver_update"), ("v1.9.9-test.1", "b_ver_update"), ("v1.9.8", "b_ver_reinstall"), ("v1.9.7", "b_ver_back")]);
+        assert!(drawn.has(app.t("upd_tag_test")));
+        // A version of before: the card's "Back to" with it, noted for the search, as the index has it.
+        app.s.set("prev_version", "1.9.7");
+        let (_, drawn) = rows(&mut app);
+        assert!(drawn.has(&fmt(app.t("b_back_to"), &["1.9.7"])), "{:?}", drawn.said);
+        assert!(drawn.rows.iter().any(|(h, t)| !h && t == app.t("upd_back")));
+        // Closed: the card's button only.
+        app.versions.open = false;
+        let (got, drawn) = rows(&mut app);
+        assert!(got.is_empty() && drawn.has(app.t("b_versions")));
+        // A list kept and a new read that failed: the rows, its words and the button to try again.
+        app.versions.open = true;
+        app.versions.error = Some("rate limited".to_owned());
+        let (got, drawn) = rows(&mut app);
+        assert_eq!(got.len(), 4);
+        assert!(drawn.has(&fmt(app.t("upd_list_failed"), &["rate limited"])) && drawn.has(app.t("b_retry")));
+        // A failed read: its words and the button to try again, no rows.
+        app.versions.open = true;
+        app.versions.list = None;
+        app.versions.error = Some("rate limited".to_owned());
+        let (got, drawn) = rows(&mut app);
+        assert!(got.is_empty());
+        assert!(drawn.has(&fmt(app.t("upd_list_failed"), &["rate limited"])) && drawn.has(app.t("b_retry")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
