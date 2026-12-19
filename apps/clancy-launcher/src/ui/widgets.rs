@@ -935,6 +935,12 @@ pub(super) fn keycap(ui: &mut egui::Ui, s: &str, waiting: bool, known: bool) -> 
 /// A bar of words with a glyph: a warning (`warn`) on WARN's tint with a WARN edge at its
 /// left, or information on the field's colour.
 pub(super) fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
+    banner_action(ui, s, warn, None);
+}
+
+/// [`banner`] with a button under its words, `action` its label: whether it was clicked.
+pub(super) fn banner_action(ui: &mut egui::Ui, s: &str, warn: bool, action: Option<&str>) -> bool {
+    let mut clicked = false;
     let r = egui::Frame::new()
         .fill(if warn { c::WARN_BG } else { c::FIELD })
         .corner_radius(CornerRadius::same(R_MD))
@@ -942,6 +948,10 @@ pub(super) fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::BANNER_TEXT)).wrap());
+            if let Some(label) = action {
+                ui.add_space(SP_SM);
+                clicked = button(ui, label, false, 120.0, CTL_H).clicked();
+            }
         })
         .response
         .rect;
@@ -952,6 +962,7 @@ pub(super) fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
     }
     paint_text(ui, pos2(r.left() + 24.0, r.center().y), Align2::CENTER_CENTER, if warn { "\u{E7BA}" } else { "\u{E946}" }, icon(11.0), if warn { c::WARN } else { c::SUB });
     ui.add_space(SP_SM);
+    clicked
 }
 
 #[cfg(test)]

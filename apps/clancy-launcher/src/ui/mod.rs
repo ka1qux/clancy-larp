@@ -193,13 +193,14 @@ struct Dialog {
 const PICKS: &str = "\u{1}";
 
 /// The suggestion for this PC against the choices now: a line a change (the launcher's, then
-/// the game's own options), the PC as named in the question, and a note on its memory.
+/// the game's own options), the PC as named in the question, and its notes (a card under 10 GB,
+/// little RAM), each a paragraph of its own with the blank line after it.
 struct Reco {
     lines: Vec<String>,
     changes: Vec<(&'static str, String)>,
     game: Vec<(&'static str, String)>,
     pc: String,
-    ram: String,
+    notes: String,
 }
 
 /// The changes `ours` (the launcher's) then `game` (the game's own) that `keep` leaves ticked:
@@ -864,8 +865,19 @@ impl App {
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
             Then::Reco(changes, game) => {
+                // The one line of the options put back to the title's own stands for each.
+                let game = system::expand_back_to_default(game);
+                // Ultra turned off puts the game's options back, as its switch does.
+                let was_ultra = self.s.on("quality_ultra");
                 for (k, v) in changes {
                     self.s.set(k, v);
+                }
+                if was_ultra
+                    && !self.s.on("quality_ultra")
+                    && let Some(layer) = &self.root.layer
+                    && let Err(e) = play::ultra_off(layer, self.s.get("game_dir"))
+                {
+                    self.say(format!("{}: {e}", self.t("opt_not_written")), Kind::Warning);
                 }
                 self.write_game_options(&game);
             }
@@ -1253,11 +1265,16 @@ impl App {
     /// the hardware is read, at the folder's first start or when the suggestion changed since
     /// the one this launcher's settings saw; where it would change nothing it is taken as seen.
     fn offer_reco(&mut self) {
-        if self.s.get("reco_version") == system::RECO_VERSION {
+        // By the class of this PC's card (2.0: a card under 10 GB has a version of its own, the
+        // others' did not change); a PC not read, or a card whose memory is not known, is of the
+        // others' class and offered nothing it has seen.
+        let Some(hw) = self.hw.as_ref() else { return };
+        if system::reco_seen(self.s.get("reco_version"), hw) {
             return;
         }
+        let version = system::reco_version(hw);
         match self.reco().map_or(0, |r| r.lines.len()) {
-            0 => self.s.set("reco_version", system::RECO_VERSION),
+            0 => self.s.set("reco_version", version),
             n => self.reco_offer = Some(n),
         }
     }
@@ -1267,7 +1284,8 @@ impl App {
         // Never seen one (a first start): the first's words; else the one seen has changed.
         let again = !self.s.get("reco_version").is_empty();
         self.reco_offer = None;
-        self.s.set("reco_version", system::RECO_VERSION);
+        let version = self.hw.as_ref().map_or(system::RECO_VERSION, system::reco_version);
+        self.s.set("reco_version", version);
         self.recommend(!again, again);
     }
 
@@ -1293,9 +1311,10 @@ impl App {
                     "sharpening" => self.t("sharpening"),
                     "anisotropy" => self.t("aniso"),
                     "amd_texture_distance" => self.t("tex_distance"),
+                    "quality_ultra" => self.t("ultra"),
                     _ => self.t("texture"),
                 };
-                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "anisotropy" | "amd_texture_distance") {
+                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "anisotropy" | "amd_texture_distance" | "quality_ultra") {
                     let word = |v: &str| self.t(if v == "on" { "on" } else { "off" }).to_owned();
                     (word(&now), word(&want))
                 } else {
@@ -1308,7 +1327,17 @@ impl App {
         // The game's own options: the crowd and traffic by the processor, the distances on
         // small cards.
         let mut game = Vec::new();
+        // Under 10 GB (2.0) the options the PS5 Pro profile and ultra quality raise go back to the
+        // title's own: those that may be above it in the file now, said in one line with one box (as
+        // the PS5 Pro profile's), not one line each.
+        let mut back: Vec<&'static str> = Vec::new();
         for (key, want) in system::recommendation_game(&hw) {
+            if system::back_to_default(key) {
+                if system::may_exceed_default(key, &self.game_option(key, "default")) {
+                    back.push(key);
+                }
+                continue;
+            }
             let switch = key == "motion_blur";
             let default = if key.ends_with("_density") {
                 "100%"
@@ -1337,8 +1366,18 @@ impl App {
                 game.push((key, want));
             }
         }
-        // A note, not a change: it goes above the boxes.
-        let ram = if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 { format!("{}\n\n", self.t("reco_ram")) } else { String::new() };
+        if !back.is_empty() {
+            lines.push(fmt(self.t("reco_game_default"), &[&back.len().to_string()]));
+            game.push((system::BACK_TO_DEFAULT_KEY, back.join(",")));
+        }
+        // Notes, not changes: they go above the boxes.
+        let mut notes = String::new();
+        if system::under_10_gb(&hw) {
+            notes.push_str(&format!("{}\n\n", self.t("reco_small")));
+        }
+        if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
+            notes.push_str(&format!("{}\n\n", self.t("reco_ram")));
+        }
         // The card's memory and the PC's named as such: a bare "8 GB" beside the card was
         // read as the PC's RAM.
         let mut pc = format!("{} ({})", hw.gpu, fmt(self.t("pc_vram"), &[&format!("{:.0}", hw.vram_gb)]));
@@ -1348,7 +1387,7 @@ impl App {
         if hw.ram_gb > 0.0 {
             pc.push_str(&format!(", {}", fmt(self.t("pc_ram"), &[&format!("{:.0}", hw.ram_gb)])));
         }
-        Some(Reco { lines, changes, game, pc, ram })
+        Some(Reco { lines, changes, game, pc, notes })
     }
 
     /// The suggestion against the choices now; applied if the player says so. `first`: the
@@ -1356,7 +1395,7 @@ impl App {
     /// settings saw (both offered from Home's block, D1), asked from the Game page otherwise.
     /// Only the asked one says when nothing would change.
     fn recommend(&mut self, first: bool, again: bool) {
-        let Some(Reco { lines, changes, game, pc, ram }) = self.reco() else { return };
+        let Some(Reco { lines, changes, game, pc, notes }) = self.reco() else { return };
         if changes.is_empty() && game.is_empty() {
             if !first && !again {
                 self.say(fmt(self.t("m_reco_same"), &[&pc]), Kind::Info);
@@ -1370,7 +1409,7 @@ impl App {
         } else {
             "m_reco"
         };
-        self.ask_picks(fmt(self.t(key), &[&pc, &format!("{ram}{PICKS}")]), lines, Then::Reco(changes, game));
+        self.ask_picks(fmt(self.t(key), &[&pc, &format!("{notes}{PICKS}")]), lines, Then::Reco(changes, game));
     }
 
     /// The game's own options `values` written into its `settings.ini` (live while it runs).
@@ -3100,6 +3139,295 @@ mod tests {
                 app.t("m_clean_reopen").to_owned(),
             ]
         );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PC for a test: a card of `vram` GB on a `w` x `h` screen, with nothing read of its driver.
+    fn card(gpu: &str, vram: f64, w: u32, h: u32) -> Hardware {
+        Hardware {
+            gpu: gpu.into(),
+            cpu: String::new(),
+            threads: 0,
+            vram_gb: vram,
+            screen_w: w,
+            screen_h: h,
+            hz: 60,
+            ram_gb: 32.0,
+            driver: None,
+            rebar: None,
+            bar: None,
+            bar_none: false,
+            unsupported: false,
+            gtx: false,
+            refusal: system::Refusal::default(),
+            omm: None,
+            spoofed: None,
+            hdr: None,
+        }
+    }
+
+    /// A launcher folder whose game folder has a title id, so that the game's own options have a
+    /// file: its `settings.ini` with `text` in it.
+    fn folder_with_options(name: &str, text: &str) -> (PathBuf, App, PathBuf) {
+        let (dir, app) = folder(name);
+        std::fs::write(Path::new(app.s.get("game_dir")).join("MicrosoftGame.config"), "<Config><TitleId>7952987A</TitleId></Config>").unwrap();
+        let settings = dir.join("data").join("7952987A").join("settings.ini");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, text).unwrap();
+        (dir, app, settings)
+    }
+
+    /// 2.0: the suggestion for a card under 10 GB says why (one note above the boxes) and lists a
+    /// 1080p output, Balanced, frame generation off, HDR off (Windows' on), and the game's options
+    /// raised back to the title's own in one line; applied, it leaves nothing more to suggest; a
+    /// card of 12 GB gets no note and no such line.
+    #[test]
+    fn the_suggestion_for_a_card_under_10_gb_says_why_and_lists_its_changes() {
+        // The preset of the game is raised in the file.
+        let (dir, mut app, settings) = folder_with_options("reco-under-10", "graphics_quality_preset = 3\r\n");
+        // The player's choices: 1440p, native, frame generation and HDR on.
+        for (key, value) in [("resolution", "2560x1440"), ("upscaler", "dlss native"), ("frame_generation", "dlss 2x"), ("hdr", "on")] {
+            app.s.set(key, value);
+        }
+        let mut pc = card("NVIDIA GeForce RTX 4060", 8.0, 2560, 1440);
+        pc.hdr = Some(true);
+        app.hw = Some(pc);
+        let reco = app.reco().unwrap();
+        let change = |k: &str| reco.changes.iter().find(|c| c.0 == k).map(|c| c.1.as_str());
+        assert_eq!(change("resolution"), Some("1920x1080"));
+        assert_eq!(change("upscaler"), Some("dlss balanced"));
+        assert_eq!(change("frame_generation"), Some("off"));
+        assert_eq!(change("hdr"), Some("off"));
+        // One line and one box for the game's raised options: here the preset alone.
+        let back: Vec<_> = reco.game.iter().filter(|g| g.0 == system::BACK_TO_DEFAULT_KEY).collect();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].1, "graphics_quality_preset");
+        assert_eq!(reco.lines.iter().filter(|l| **l == fmt(app.t("reco_game_default"), &["1"])).count(), 1);
+        assert_eq!(reco.lines.len(), reco.changes.len() + reco.game.len(), "a line for each box");
+        // The reason, once, above the boxes.
+        assert_eq!(reco.notes.matches(app.t("reco_small")).count(), 1);
+        // Applied: the preset is the title's own in the file, and there is nothing left to suggest.
+        let Reco { changes, game, .. } = reco;
+        app.run(Then::Reco(changes, game), &egui::Context::default());
+        let written = std::fs::read_to_string(&settings).unwrap();
+        assert!(written.contains("graphics_quality_preset = default"), "{written}");
+        assert!(!written.contains("graphics_quality_preset = 3"), "{written}");
+        let again = app.reco().unwrap();
+        assert!(again.changes.is_empty() && again.game.is_empty(), "{:?} {:?}", again.changes, again.game);
+        // A card of 12 GB: no note about its memory, no line for the options.
+        app.hw = Some(card("NVIDIA GeForce RTX 4070", 12.0, 2560, 1440));
+        let big = app.reco().unwrap();
+        assert!(!big.notes.contains(app.t("reco_small")));
+        assert!(big.game.iter().all(|g| g.0 != system::BACK_TO_DEFAULT_KEY));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.0: the PS5 Pro profile's options written in the file go back to `default` on a card under
+    /// 10 GB when they are at the top of their scale; a `medium`, a 2 of 0 to 8, the lowest levels,
+    /// motion blur (the suggestion sets it itself) and the options that are not a picture's level
+    /// stay; a card of 12 GB is given none of it, and its file is not touched.
+    #[test]
+    fn the_options_the_ps5_pro_wrote_go_back_to_default_on_a_card_under_10_gb_only() {
+        let ps5: String = system::PS5_PRO.iter().map(|(k, v)| format!("{k} = {v}\r\n")).collect();
+        let (dir, mut app, settings) = folder_with_options("reco-ps5-pro", &ps5);
+        // What stays: the lowest levels (and motion blur off), the `medium`s, the 2 of the
+        // vehicles in high detail and of the sun's screen-space shadows (their scales go to 8 and
+        // 3), and what is not a picture's level (the frame's pace, the game's own features).
+        let stay = [
+            "motion_blur",
+            "rt_directional_shadows",
+            "local_shadow_quality",
+            "shadow_soft_shadows",
+            "directional_shadow_quality",
+            "volumetrics_quality",
+            "texture_streaming_quality",
+            "volumetrics_lighting_quality",
+            "weapon_texture_limit",
+            "timecycle_quality",
+            "vehicle_hd_count",
+            "directional_screen_space_shadow_quality",
+            "desired_fps",
+            "async_compute_enabled",
+            "vrs_enabled",
+            "damage_models_enabled",
+        ];
+        assert!(stay.iter().all(|k| system::PS5_PRO.iter().any(|(p, _)| p == k)));
+        let n = system::PS5_PRO.len() - stay.len();
+        // 12 GB: nothing of these.
+        app.hw = Some(card("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080));
+        let big = app.reco().unwrap();
+        assert!(big.game.is_empty(), "{:?}", big.game);
+        assert!(!big.lines.iter().any(|l| l.starts_with(app.t("reco_game_default").split('{').next().unwrap())));
+        let Reco { changes, game, .. } = big;
+        app.run(Then::Reco(changes, game), &egui::Context::default());
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), ps5);
+        // 8 GB: all in one line, each at `default` when applied.
+        app.hw = Some(card("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080));
+        let reco = app.reco().unwrap();
+        let back = reco.game.iter().find(|g| g.0 == system::BACK_TO_DEFAULT_KEY).expect("the line of the options put back");
+        assert_eq!(back.1.split(',').count(), n);
+        for (key, _) in system::PS5_PRO {
+            assert_eq!(back.1.split(',').any(|b| b == *key), !stay.contains(key), "{key}");
+        }
+        assert_eq!(reco.lines.iter().filter(|l| **l == fmt(app.t("reco_game_default"), &[&n.to_string()])).count(), 1);
+        let Reco { changes, game, .. } = reco;
+        app.run(Then::Reco(changes, game), &egui::Context::default());
+        let written = std::fs::read_to_string(&settings).unwrap();
+        for (key, value) in system::PS5_PRO {
+            let want = if stay.contains(key) { *value } else { "default" };
+            assert_eq!(options::value_in(&written, key).as_deref(), Some(want), "{key}");
+        }
+        // Nothing of them left to suggest.
+        let again = app.reco().unwrap();
+        assert!(again.game.iter().all(|g| g.0 != system::BACK_TO_DEFAULT_KEY), "{:?}", again.game);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.0: the experimental ultra quality on, with its options at ultra in the file: on a card under
+    /// 10 GB the suggestion turns it off and puts each option back to `default`; on a card of 12 GB
+    /// it leaves both as they are.
+    #[test]
+    fn ultra_quality_is_turned_off_and_its_options_put_back_on_a_card_under_10_gb_only() {
+        let ultra: String = play::ULTRA_KEYS.iter().map(|k| format!("{k} = ultra\r\n")).collect();
+        let (dir, mut app, settings) = folder_with_options("reco-ultra", &ultra);
+        app.s.set("quality_ultra", "on");
+        app.hw = Some(card("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080));
+        let big = app.reco().unwrap();
+        assert!(big.changes.iter().all(|c| c.0 != "quality_ultra"));
+        assert!(big.game.iter().all(|g| g.0 != system::BACK_TO_DEFAULT_KEY));
+        app.hw = Some(card("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080));
+        let reco = app.reco().unwrap();
+        assert!(reco.changes.iter().any(|c| c.0 == "quality_ultra" && c.1 == "off"));
+        let back = reco.game.iter().find(|g| g.0 == system::BACK_TO_DEFAULT_KEY).expect("the line of the options put back");
+        assert_eq!(back.1.split(',').count(), play::ULTRA_KEYS.len());
+        let Reco { changes, game, .. } = reco;
+        app.run(Then::Reco(changes, game), &egui::Context::default());
+        assert_eq!(app.s.get("quality_ultra"), "off");
+        let written = std::fs::read_to_string(&settings).unwrap();
+        for key in play::ULTRA_KEYS {
+            assert_eq!(options::value_in(&written, key).as_deref(), Some("default"), "{key}");
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.0: the new suggestion is offered again only to a card under 10 GB: a launcher that saw 7 is
+    /// offered it once on 8 GB (asked, and kept as 8), and nothing on 12 GB or a PC not read.
+    #[test]
+    fn the_new_suggestion_is_offered_again_only_to_cards_under_10_gb() {
+        let (dir, mut app) = folder("reco-version");
+        app.s.set("reco_version", "7");
+        // The PC not read yet: nothing, and nothing kept.
+        app.offer_reco();
+        assert_eq!((app.reco_offer, app.s.get("reco_version")), (None, "7"));
+        // 12 GB, and a card whose memory is not known: the 7 is theirs.
+        for pc in [card("NVIDIA GeForce RTX 4070", 12.0, 2560, 1440), card("?", 0.0, 2560, 1440)] {
+            app.hw = Some(pc);
+            app.offer_reco();
+            assert_eq!((app.reco_offer, app.s.get("reco_version")), (None, "7"));
+        }
+        // 8 GB: offered, and the version is kept only once it is seen.
+        app.hw = Some(card("NVIDIA GeForce RTX 4060", 8.0, 2560, 1440));
+        app.offer_reco();
+        assert!(app.reco_offer.is_some());
+        assert_eq!(app.s.get("reco_version"), "7");
+        app.open_reco();
+        assert_eq!(app.reco_offer, None);
+        assert_eq!(app.s.get("reco_version"), "8");
+        assert_eq!(app.dialogs.len(), 1);
+        assert_eq!(app.dialogs.front().map(|d| d.text.starts_with(app.t("m_reco_new").split('{').next().unwrap())), Some(true), "the changed suggestion's words");
+        // Once: seen, it is not offered again, on this card or a larger one.
+        app.dialogs.clear();
+        app.offer_reco();
+        assert_eq!(app.reco_offer, None);
+        app.hw = Some(card("NVIDIA GeForce RTX 4070", 12.0, 2560, 1440));
+        app.offer_reco();
+        assert_eq!((app.reco_offer, app.s.get("reco_version")), (None, "8"));
+        // A folder that never saw one: offered on a card of any size, as before.
+        app.s.set("reco_version", "");
+        app.offer_reco();
+        assert!(app.reco_offer.is_some());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.0: the Graphics page warns of frame generation on a card under 10 GB wherever its row is
+    /// on (FSR or DLSS here, and chosen): with the button above Performance, without it at
+    /// Performance or lower; the button sets Performance in the upscaler's own family, and the
+    /// page, with each warning on, is drawn.
+    #[test]
+    fn the_frame_generation_warning_is_always_shown_on_a_card_under_10_gb_where_its_row_is_on() {
+        use system::FgWarning;
+        let (dir, mut app) = folder("fg-under-10");
+        app.s.set("frame_generation", "mvfg 2x");
+        app.s.set("upscaler", "fsr quality");
+        // The PC not read yet: nothing to say.
+        assert_eq!(app.spare_upscaler(), None);
+        assert_eq!(app.fg_warning(), None);
+        app.hw = Some(card("AMD Radeon RX 7600", 8.0, 1920, 1080));
+        // Neither FSR nor DLSS in this folder: the layer turns frame generation off, so there is
+        // nothing to warn of.
+        assert!(!app.upscaled());
+        assert_eq!(app.fg_warning(), None);
+        let fsr = dir.join("bin").join("fsr");
+        std::fs::create_dir_all(&fsr).unwrap();
+        std::fs::write(fsr.join("amd_fidelityfx_loader_dx12.dll"), b"").unwrap();
+        assert!(app.upscaled());
+        assert_eq!(app.fg_warning(), Some(FgWarning::Spare("fsr performance".to_owned())));
+        // The page with the warning and its button on is drawn, and nothing is changed by it.
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        let draw = |app: &mut App| {
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| app.page_quality(ui));
+                });
+                out.textures_delta.clear();
+            }
+        };
+        draw(&mut app);
+        assert_eq!((app.s.get("upscaler"), app.s.get("frame_generation")), ("fsr quality", "mvfg 2x"));
+        // At Performance or lower: the warning alone; the game's own anti-aliasing: none (its row is off).
+        for chosen in ["fsr performance", "fsr ultra performance"] {
+            app.s.set("upscaler", chosen);
+            assert_eq!(app.fg_warning(), Some(FgWarning::Plain), "{chosen}");
+            assert_eq!(app.spare_upscaler(), None, "{chosen}");
+            draw(&mut app);
+            assert_eq!((app.s.get("upscaler"), app.s.get("frame_generation")), (chosen, "mvfg 2x"));
+        }
+        app.s.set("upscaler", "game taa");
+        assert_eq!(app.fg_warning(), None);
+        // DLSS chosen on an NVIDIA card, with only FSR's files here: the layer runs the same mode by FSR.
+        app.hw = Some(card("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080));
+        app.s.set("upscaler", "dlss quality");
+        assert!(app.upscaled());
+        assert_eq!(app.fg_warning(), Some(FgWarning::Spare("dlss performance".to_owned())));
+        // Frame generation off: nothing to say, whatever the upscaler.
+        app.s.set("frame_generation", "off");
+        assert_eq!(app.fg_warning(), None);
+        // On a card of 10 GB or more: nothing to say, and the button does nothing.
+        app.s.set("frame_generation", "xess 2x");
+        app.hw = Some(card("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080));
+        assert_eq!(app.fg_warning(), None);
+        app.use_performance();
+        assert_eq!(app.s.get("upscaler"), "dlss quality", "the button does nothing where there is no warning");
+        // The card under 10 GB: the button sets Performance, in the family chosen, and the button is gone.
+        app.hw = Some(card("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080));
+        app.use_performance();
+        assert_eq!(app.s.get("upscaler"), "dlss performance");
+        assert_eq!(app.spare_upscaler(), None);
+        assert_eq!(app.fg_warning(), Some(FgWarning::Plain));
+        // An AMD card is never given DLSS: Performance in FSR's family.
+        app.hw = Some(card("AMD Radeon RX 7600", 8.0, 1920, 1080));
+        app.s.set("upscaler", "fsr balanced");
+        assert_eq!(app.spare_upscaler().as_deref(), Some("fsr performance"));
+        app.use_performance();
+        assert_eq!(app.s.get("upscaler"), "fsr performance");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

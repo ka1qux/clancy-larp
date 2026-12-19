@@ -289,6 +289,37 @@ mod tests {
         }
     }
 
+    /// The suggestion's reason for a card under 10 GB and its one line for the game's options put
+    /// back to the default, and the warnings of frame generation on one (with the button of the
+    /// first) are written in every language, not borrowed from English; the notes are a line that
+    /// ends in a stop, and no text gives a number of MB. The memory is in GB in every language, as
+    /// the table's other texts have it.
+    #[test]
+    fn the_small_card_texts_are_in_every_language() {
+        for lang in Lang::ALL {
+            let limit = if matches!(lang, Lang::ZhCn | Lang::ZhTw) { 60 } else { 115 };
+            for key in ["fg_few_gb", "fg_few_gb_low", "fg_few_gb_use", "reco_game_default", "reco_small"] {
+                let t = table(lang).get(key).copied().unwrap_or("");
+                assert!(!t.trim().is_empty() && !t.contains("MB"), "{}: {key}", lang.code());
+                if lang != Lang::En {
+                    assert_ne!(t, table(Lang::En)[key], "{}: {key} is English's", lang.code());
+                }
+            }
+            for key in ["fg_few_gb", "fg_few_gb_low", "reco_small"] {
+                let note = table(lang)[key];
+                assert!(note.chars().count() <= limit, "{}: {key} is {} characters", lang.code(), note.chars().count());
+                assert!(".!?。！？".contains(note.trim_end().chars().last().unwrap_or(' ')), "{}: {key} ends in a stop", lang.code());
+                assert!(!note.contains('\n'), "{}: {key} is one line", lang.code());
+                assert!(!note.contains(" Go") && !note.contains("ГБ"), "{}: {key} says GB", lang.code());
+            }
+            // The count of options in the dialog's line.
+            assert!(table(lang)["reco_game_default"].contains("{0}"), "{}: the count", lang.code());
+        }
+        // The old warning (8 GB or less, any upscaler) and the preset's own label (its options are one
+        // line now) are gone.
+        assert!(table(Lang::En).get("fg_small_card").is_none() && table(Lang::En).get("game_preset").is_none());
+    }
+
     #[test]
     fn every_backslash_is_an_escape() {
         // A lone backslash is eaten (`logs\prepare.log` showed as `logsprepare.log`): a path's

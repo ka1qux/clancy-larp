@@ -51,6 +51,10 @@ impl App {
             text.is_none() || list.iter().all(|(k, v)| {
                 if *k == system::PS5_PRO_KEY {
                     system::PS5_PRO.iter().all(|(k, v)| game(k, "default") == *v)
+                } else if system::back_to_default(k) {
+                    // Under 10 GB (2.0): the title's own, which a file without the key means, or no
+                    // more than its lowest level; never above it.
+                    !system::may_exceed_default(k, &game(k, "default"))
                 } else if *k == "motion_blur" {
                     game(k, "default") == *v
                 } else {
@@ -71,6 +75,37 @@ impl App {
             return Some(n);
         }
         [3, 2, 1, 0, 4].into_iter().find(|&n| on(n))
+    }
+
+    /// The upscaler at Performance (in the family now chosen) to offer where frame generation is on
+    /// for a card under 10 GB and the upscaler is above Performance ([`system::spare_upscaler`]);
+    /// `None` where the page has nothing to warn of, or the PC is not read yet.
+    pub(super) fn spare_upscaler(&self) -> Option<String> {
+        system::spare_upscaler(self.hw.as_ref()?, self.s.get("frame_generation"), self.s.get("upscaler"))
+    }
+
+    /// Whether the layer runs the upscaler chosen, from what is in this folder ([`upscaler_runs`]).
+    pub(super) fn upscaled(&self) -> bool {
+        let layer = self.root.layer.as_ref();
+        upscaler_runs(self.s.get("upscaler"), play::has_fsr(layer), play::has_dlss(layer))
+    }
+
+    /// What the page says of frame generation on a card under 10 GB ([`system::fg_warning`]):
+    /// only where its row is on, as the layer turns frame generation off without an upscaler (FSR
+    /// or DLSS here, and chosen); `None` where there is nothing to say, or the PC is not read yet.
+    pub(super) fn fg_warning(&self) -> Option<system::FgWarning> {
+        if !self.upscaled() {
+            return None;
+        }
+        system::fg_warning(self.hw.as_ref()?, self.s.get("frame_generation"), self.s.get("upscaler"))
+    }
+
+    /// The warning's button: the upscaler at Performance, set as the picker sets it (the choices
+    /// are saved at the end of the frame).
+    pub(super) fn use_performance(&mut self) {
+        if let Some(value) = self.spare_upscaler() {
+            self.s.set("upscaler", value);
+        }
     }
 
     pub(super) fn page_quality(&mut self, ui: &mut egui::Ui) {
@@ -114,7 +149,7 @@ impl App {
         // come with the upscaler's dispatch. DLSS alone is enough (1.7.7: it asked for FSR).
         let dlss = play::has_dlss(self.root.layer.as_ref());
         let chosen = self.s.get("upscaler").to_owned();
-        let upscaled = if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr };
+        let upscaled = upscaler_runs(&chosen, fsr, dlss);
         // Each row that is off says why, with the download that mends it where one does.
         let fsr_off: Off = if uses_fsr {
             None
@@ -180,10 +215,19 @@ impl App {
         } else if !up.ends_with(" native") && up != "game taa" {
             banner(ui, self.t("upscaling_note"), false);
         }
-        // Frame generation on a card of 8 GB or less: its own frames take memory the card has
-        // little of (players' 8 GB cards that lost the device were at or past their budget).
-        if self.s.get("frame_generation") != "off" && self.hw.as_ref().is_some_and(|h| h.vram_gb > 0.0 && h.vram_gb < 9.0) {
-            banner(ui, self.t("fg_small_card"), true);
+        // Frame generation on a card under 10 GB, whenever its row is on (2.0; the warning was for
+        // cards of 8 GB or less before): its own frames take memory the card has little of (players'
+        // 8 GB cards that lost the device were at or past their budget). With the upscaler above
+        // Performance, a button sets its Performance, as the picker above does; at Performance or
+        // lower the warning stands alone.
+        match self.fg_warning() {
+            Some(system::FgWarning::Spare(_)) => {
+                if banner_action(ui, self.t("fg_few_gb"), true, Some(self.t("fg_few_gb_use"))) {
+                    self.use_performance();
+                }
+            }
+            Some(system::FgWarning::Plain) => banner(ui, self.t("fg_few_gb_low"), true),
+            None => {}
         }
         // Off by default, each a little of the card's time (`play::environment`'s variables).
         self.toggle_card(ui, "anisotropy", "aniso", "aniso_note", true);
@@ -207,4 +251,12 @@ impl App {
         }
     }
 
+}
+
+/// Whether the layer runs the upscaler `chosen` (`<family> <mode>`), given FSR's files (`fsr`) and
+/// DLSS's (`dlss`) in the folder: DLSS asked runs by DLSS, or by FSR in the same mode; FSR asked
+/// by FSR; the game's own anti-aliasing never. Without one the layer has nothing to take frame
+/// generation's inputs from, and turns it off.
+pub(super) fn upscaler_runs(chosen: &str, fsr: bool, dlss: bool) -> bool {
+    if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr }
 }
