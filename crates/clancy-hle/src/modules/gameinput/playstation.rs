@@ -1074,7 +1074,7 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{hid_paths, kind_for_id, pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1124,6 +1124,25 @@ pub(crate) fn touchpad_map_enabled() -> bool {
     }
 }
 
+/// Which PlayStation pad (DualSense or DualShock 4) is connected, read from the
+/// HID device paths alone, without opening one.
+/// None with `CLANCY_DUALSENSE=0`, which reads no PlayStation pad.
+#[cfg(windows)]
+pub(super) fn present_kind() -> Option<Sony> {
+    if mode() == Mode::Off {
+        return None;
+    }
+    let mut found = None;
+    for path in hid_paths() {
+        match in_path(&String::from_utf16_lossy(&path)) {
+            Some(Sony::DualSense) => return Some(Sony::DualSense),
+            Some(Sony::DualShock4) => found = Some(Sony::DualShock4),
+            None => {}
+        }
+    }
+    found
+}
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
 /// connected, read from the HID device paths alone, without opening one:
 /// the runner draws PlayStation prompts at the start when it is (unless
@@ -1131,7 +1150,7 @@ pub(crate) fn touchpad_map_enabled() -> bool {
 /// None with `CLANCY_DUALSENSE=0`, which reads no PlayStation pad.
 #[cfg(windows)]
 pub(super) fn present() -> bool {
-    mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
+    present_kind().is_some()
 }
 
 /// The PlayStation pad a HID device path names by its vendor and product
@@ -1334,6 +1353,13 @@ mod host {
         LazyLock::force(&STARTED);
         let pads = lock();
         fill_states(&pads, out)
+    }
+
+    /// Returns the Sony pad family for an open connection id `id`.
+    pub(in super::super) fn kind_for_id(id: u64) -> Option<Sony> {
+        let pads = lock();
+        let pad = pads.iter().find(|pad| pad.id == id)?;
+        super::in_path(&String::from_utf16_lossy(&pad.path))
     }
 
     /// Asks pad `id` (a connection id from [`pads_into`]) to run its motors at

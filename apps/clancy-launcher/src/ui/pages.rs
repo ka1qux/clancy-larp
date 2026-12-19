@@ -43,6 +43,7 @@ impl App {
                 if button(ui, self.t("tab_support"), false, 0.0, 34.0).clicked() {
                     self.page = PAGES.iter().position(|p| p.0 == "support").unwrap_or(0);
                 }
+                self.modified_pill(ui);
             });
         });
         // Behind what was laid out: the block and the mark.
@@ -109,7 +110,9 @@ impl App {
     }
 
     pub(super) fn page_support(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_launcher_lang"), true);
+        self.update_highlight(ui);
+        ui.add_space(12.0);
+        head(ui, self.t("grp_launcher_lang"), false);
         self.language_row(ui);
         ui.add_space(12.0);
         self.page_tools(ui);

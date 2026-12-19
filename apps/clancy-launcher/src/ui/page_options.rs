@@ -8,7 +8,7 @@ impl App {
     /// The game options' catalog (in the launcher's language, loaded on a thread) and the files
     /// they are in, their values read again each second; `Err` with the text to show instead
     /// (`None` while it loads).
-    fn options_ready(&mut self, ui: &egui::Ui) -> Result<(options::Catalog, options::Files), Option<&'static str>> {
+    pub(super) fn options_ready(&mut self, ui: &egui::Ui) -> Result<(options::Catalog, options::Files), Option<&'static str>> {
         let Some(layer) = self.root.layer.clone() else { return Err(Some("opt_no_layer")) };
         let lang = self.lang;
         let o = &mut self.opts;

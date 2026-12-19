@@ -28,6 +28,7 @@ mod page_controls;
 mod page_options;
 mod page_advanced;
 mod page_mods;
+mod page_modified;
 mod page_tools;
 mod pages;
 
@@ -56,6 +57,7 @@ enum Check {
 enum Work {
     Deps(Vec<deps::Set>),
     Update(Release),
+    Rollback(String),
     /// The shader cache's contents moved from the first folder into the second.
     MoveCache(PathBuf, PathBuf),
     /// OptiScaler (or MFG Unlocker) installed in `bin`; NVIDIA Streamline fetched first (`true`).
@@ -88,8 +90,8 @@ enum Then {
     Report(services::Crash, String),
     /// The suggestion's changes, applied: the launcher's, then the game's own options.
     Reco(Vec<(&'static str, String)>, Vec<(&'static str, String)>),
-    /// A Graphics profile: the launcher's changes, and the game's own options.
-    Profile(Vec<(&'static str, String)>, Vec<(&'static str, String)>),
+    /// A Graphics profile: the launcher's changes, the game's own options, and the profile's text key.
+    Profile(Vec<(&'static str, String)>, Vec<(&'static str, String)>, &'static str),
     /// PLAY again from its check number `n` (see [`App::play`]).
     Play(u8),
     /// This folder's game left running (`pids`), ended; then PLAY goes on.
@@ -99,6 +101,7 @@ enum Then {
     /// NVIDIA's shader heap: its file shown (true) or declined; then PLAY goes on.
     NvHeap(bool),
     Update(Release),
+    Rollback(String),
     /// The shader cache's folder emptied.
     ClearCache(PathBuf),
     /// The pipeline folders of other drivers or cards removed.
@@ -110,8 +113,8 @@ enum Then {
     /// The shader cache's contents moved to the folder just chosen.
     MoveCache(PathBuf, PathBuf),
     Reset,
-    /// The new launcher opened, this one closed (after an update).
-    Relaunch,
+    /// The new launcher opened, this one closed (after an update or rollback; `false` skips re-saving `launcher.ini`).
+    Relaunch(bool),
     /// Windows' Performance Options opened (its Advanced tab has the page file).
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
@@ -202,6 +205,13 @@ pub struct App {
     key_wait: Option<(usize, bool)>,
     /// What the key editor's last change did.
     key_note: String,
+    /// Cached preview textures for the controller style selector.
+    controller_art: crate::controller_art::Cache,
+    /// Last applied profile/preset baseline for filtering modified settings.
+    preset_baseline: Option<crate::baseline::PresetBaseline>,
+    show_modified: bool,
+    modified_use_preset: bool,
+    modified_filter: String,
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -244,6 +254,8 @@ impl App {
             let _ = tx.send(system::hardware(layer.as_ref()));
         });
         let check = if !root.packaged { Check::Dev } else { Check::Idle };
+        let preset_baseline = crate::baseline::PresetBaseline::load(&crate::baseline::path(&root));
+        let modified_use_preset = preset_baseline.is_some();
         let mut app = App {
             saved: s.clone(),
             s,
@@ -276,6 +288,11 @@ impl App {
             old_offered: false,
             key_wait: None,
             key_note: String::new(),
+            controller_art: crate::controller_art::Cache::default(),
+            preset_baseline,
+            show_modified: false,
+            modified_use_preset,
+            modified_filter: String::new(),
             root,
         };
         app.take_f10_changes();
@@ -433,9 +450,9 @@ impl App {
                 let (ours, game) = picked(ours, game, &keep);
                 Then::Reco(ours, game)
             }
-            Then::Profile(ours, game) => {
+            Then::Profile(ours, game, name_key) => {
                 let (ours, game) = picked(ours, game, &keep);
-                Then::Profile(ours, game)
+                Then::Profile(ours, game, name_key)
             }
             other => other,
         })
@@ -456,8 +473,9 @@ impl App {
                     self.s.set(k, v);
                 }
                 self.write_game_options(&game);
+                self.record_preset_baseline("prof_reco");
             }
-            Then::Profile(changes, game) => {
+            Then::Profile(changes, game, name_key) => {
                 // The PS5 Pro profile's one line stands for all its options.
                 let game: Vec<(&'static str, String)> = game
                     .into_iter()
@@ -482,6 +500,7 @@ impl App {
                     self.say(format!("{}: {e}", self.t("opt_not_written")), Kind::Warning);
                 }
                 self.write_game_options(&game);
+                self.record_preset_baseline(name_key);
             }
             Then::Play(n) => self.play(ctx, n),
             Then::EndGame(pids) => {
@@ -516,6 +535,13 @@ impl App {
                     self.say(fmt(self.t("m_update_bad"), &[self.t("m_close_game")]), Kind::Warning);
                 } else {
                     self.start_task(Work::Update(rel));
+                }
+            }
+            Then::Rollback(ver) => {
+                if paths::game_running() {
+                    self.say(fmt(self.t("m_rollback_bad"), &[self.t("m_close_game")]), Kind::Warning);
+                } else {
+                    self.start_task(Work::Rollback(ver));
                 }
             }
             Then::ClearCache(dir) => {
@@ -556,6 +582,9 @@ impl App {
             Then::Reset => {
                 let dir = self.s.get("game_dir").to_owned();
                 self.s.reset(&dir);
+                self.preset_baseline = None;
+                self.modified_use_preset = false;
+                crate::baseline::PresetBaseline::remove(&crate::baseline::path(&self.root));
             }
             Then::VirtualMemory => {
                 let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
@@ -569,9 +598,11 @@ impl App {
                     self.start_task(Work::OptiScaler(part, streamline));
                 }
             }
-            Then::Relaunch => {
-                let _ = self.s.save(&self.root.ini());
-                self.saved = self.s.clone();
+            Then::Relaunch(save_ini) => {
+                if save_ini {
+                    let _ = self.s.save(&self.root.ini());
+                    self.saved = self.s.clone();
+                }
                 let _ = std::process::Command::new(self.root.dir.join(paths::LAUNCHER_EXE)).current_dir(&self.root.dir).spawn();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -943,17 +974,17 @@ impl App {
                 options.push((key, want));
             }
         }
-        let name = self.t(match which {
-            system::Profile::Light => "prof_light",
-            system::Profile::Balanced => "prof_balanced",
-            system::Profile::High => "prof_high",
-            system::Profile::Ps5Pro => "prof_ps5pro",
-        });
+        let (name_key, name) = match which {
+            system::Profile::Light => ("prof_light", self.t("prof_light")),
+            system::Profile::Balanced => ("prof_balanced", self.t("prof_balanced")),
+            system::Profile::High => ("prof_high", self.t("prof_high")),
+            system::Profile::Ps5Pro => ("prof_ps5pro", self.t("prof_ps5pro")),
+        };
         if lines.is_empty() {
             self.say(fmt(self.t("m_profile_same"), &[name]), Kind::Info);
             return;
         }
-        self.ask_picks(fmt(self.t("m_profile"), &[name, PICKS]), lines, Then::Profile(changes, options));
+        self.ask_picks(fmt(self.t("m_profile"), &[name, PICKS]), lines, Then::Profile(changes, options, name_key));
     }
 
     /// The label a picker shows for `value` of `key`.
@@ -982,7 +1013,16 @@ impl App {
             .into_iter()
             .map(|(v, l)| (v.to_owned(), l))
             .collect(),
-            "prompts" => vec![("auto".into(), t("v_prompts_auto")), ("xbox".into(), t("v_xbox")), ("playstation".into(), t("v_playstation")), ("nintendo".into(), t("v_nintendo")), ("keys".into(), t("v_keys"))],
+            "prompts" => vec![
+                ("auto".into(), t("v_prompts_auto")),
+                ("xbox".into(), t("v_xbox_series")),
+                ("xbox360".into(), t("v_xbox360")),
+                ("ps5".into(), t("v_ps5")),
+                ("ps4".into(), t("v_ps4")),
+                ("nintendo".into(), t("v_nintendo")),
+                ("steamdeck".into(), t("v_steamdeck")),
+                ("keys".into(), t("v_keys")),
+            ],
             "window_mode" => vec![("borderless".into(), t("v_borderless")), ("fullscreen".into(), t("v_fullscreen")), ("windowed".into(), t("v_windowed"))],
             // The monitors of the desktop: the primary first (Windows' own choice), then each by
             // its number, size and name.
@@ -1344,6 +1384,11 @@ impl App {
                     let _ = tx.send(update::install(&root, &release, &p).map(|()| Vec::new()).map_err(told));
                 });
             }
+            Work::Rollback(_) => {
+                std::thread::spawn(move || {
+                    let _ = tx.send(update::restore_previous(&root, &p).map(|_| Vec::new()).map_err(told));
+                });
+            }
             Work::MoveCache(from, to) => {
                 let (from, to) = (from.clone(), to.clone());
                 std::thread::spawn(move || {
@@ -1479,10 +1524,20 @@ impl App {
             let task = self.task.take();
             match (task.map(|t| t.work), result) {
                 (Some(Work::Update(rel)), Ok(_)) => {
-                    self.say_then(fmt(self.t("m_update_done"), &[&rel.version_text()]), Kind::Info, Then::Relaunch);
+                    self.say_then(fmt(self.t("m_update_done"), &[&rel.version_text()]), Kind::Info, Then::Relaunch(true));
                 }
                 (Some(Work::Update(_)), Err(e)) => {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
+                }
+                (Some(Work::Rollback(ver)), Ok(_)) => {
+                    self.s = Settings::load(&self.root.ini());
+                    self.saved = self.s.clone();
+                    self.preset_baseline = crate::baseline::PresetBaseline::load(&crate::baseline::path(&self.root));
+                    self.modified_use_preset = self.preset_baseline.is_some();
+                    self.say_then(fmt(self.t("m_rollback_done"), &[&ver]), Kind::Info, Then::Relaunch(false));
+                }
+                (Some(Work::Rollback(_)), Err(e)) => {
+                    self.say(fmt(self.t("m_rollback_bad"), &[&e]), Kind::Warning);
                 }
                 (Some(Work::Deps(_)), Err(e)) => {
                     self.say(e, Kind::Warning);
@@ -1579,13 +1634,16 @@ impl App {
                 for (n, k) in keys.iter().enumerate() {
                     if i.key_pressed(*k) {
                         self.page = n;
+                        self.show_modified = false;
                     }
                 }
                 if i.key_pressed(egui::Key::PageDown) {
                     self.page = (self.page + 1) % PAGES.len();
+                    self.show_modified = false;
                 }
                 if i.key_pressed(egui::Key::PageUp) {
                     self.page = (self.page + PAGES.len() - 1) % PAGES.len();
+                    self.show_modified = false;
                 }
             } else if i.key_pressed(egui::Key::Enter) && !i.modifiers.any() {
                 play = true;
@@ -1619,15 +1677,25 @@ impl eframe::App for App {
                 egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 22, top: 0, bottom: 20 }).show(ui, |ui| {
                     ui.set_width((ui.available_width()).max(360.0));
                     let id = PAGES[self.page].0;
-                    if id != "home" {
-                        page_title(ui, self.t(PAGES[self.page].1), self.t(&format!("sub_{id}")));
-                    }
-                    match self.page {
-                        0 => self.page_home(ui),
-                        1 => self.page_graphics(ui),
-                        2 => self.page_controls(ui),
-                        3 => self.page_game_mods(ui),
-                        _ => self.page_support(ui),
+                    if self.show_modified {
+                        self.page_modified(ui);
+                    } else {
+                        if id != "home" {
+                            let title = self.t(PAGES[self.page].1);
+                            let sub = self.t(&format!("sub_{id}"));
+                            egui::Sides::new().shrink_left().spacing(16.0).show(
+                                ui,
+                                |ui| page_title(ui, title, sub),
+                                |ui| self.modified_pill(ui),
+                            );
+                        }
+                        match self.page {
+                            0 => self.page_home(ui),
+                            1 => self.page_graphics(ui),
+                            2 => self.page_controls(ui),
+                            3 => self.page_game_mods(ui),
+                            _ => self.page_support(ui),
+                        }
                     }
                 });
             });
