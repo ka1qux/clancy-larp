@@ -1880,6 +1880,14 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
     memory("right after the frame generation feature is made");
     let of = of?;
     FEATURES[made.generator.index()].fetch_add(1, Relaxed);
+    crate::sessionwatch::made(
+        crate::sessionwatch::Made::FrameGeneration,
+        match &of {
+            Of::Ngx(_) => 0,
+            Of::Fsr(context) => context.memory,
+            Of::Mvfg(context) => context.memory,
+        },
+    );
     match &of {
         Of::Ngx(_) => tracing::info!(
             picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),

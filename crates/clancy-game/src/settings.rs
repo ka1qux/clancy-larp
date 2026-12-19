@@ -94,6 +94,9 @@ pub enum Target {
     /// The title's depth of field (`clancy_hle::screenfx`): 0 left out, 1 as
     /// the title draws it.
     DepthOfField,
+    /// The title's heat haze (`clancy_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    HeatHaze,
     /// V-Sync (`clancy_gpu::host::set_vsync`): 0 frames go to the screen when made
     /// (tearing allowed where the system has it), 1 each waits for the screen's refresh.
     VSync,
@@ -145,7 +148,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::WeatherFix => Some("off"),
             Target::Vignette => Some("off"),
-            Target::FilmGrain | Target::LensFlares | Target::DepthOfField => Some("on"),
+            Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::VSync => Some("off"),
             Target::Fov(_) => Some("the title's own"),
             Target::Crowd | Target::Traffic => Some("100%"),
@@ -182,6 +185,7 @@ impl Target {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::DepthOfField
+            | Target::HeatHaze
             | Target::VSync
             | Target::Fov(_)
             | Target::Crowd
@@ -222,6 +226,14 @@ pub fn size_of(v: f64) -> (u32, u32) {
 /// call of the same callback, in one of our reports. The other options
 /// that take a frame reset were changed live in reports without a crash.
 pub const UPSCALER_AT_START: &str = "the title's frame reset for a change while it runs crashed it";
+
+/// Why a change of the upscaler to or from the title's own waits for the
+/// next start where the layer changes DLSS, FSR and DittoSR among
+/// themselves while the title runs (`clancy_gpu::dlss::changes_live`): the
+/// title's own takes another path of the title's, made again only by its
+/// frame reset ([`UPSCALER_AT_START`]). An upscaler this PC does not have
+/// is the title's own.
+pub const UPSCALER_OWN_AT_START: &str = "a change to or from the title's own upscaler (off, or one this PC does not have) takes the title's frame reset, which crashed it; DLSS, FSR and DittoSR change among themselves at once";
 
 /// Why the see-through tinted shadows, the long shadows and the particle
 /// shadows wait for the next start. Each frame the shadow pass (+0x7b4fc0)
@@ -786,6 +798,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Experimental: the shimmer of hot air over roads and in the distance on hot days. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -1015,6 +1037,7 @@ mod picture_effect_tests {
             ("film_grain", Target::FilmGrain),
             ("lens_flares", Target::LensFlares),
             ("depth_of_field", Target::DepthOfField),
+            ("heat_haze", Target::HeatHaze),
         ] {
             let s = option(key);
             assert_eq!(s.target, target);

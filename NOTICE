@@ -388,6 +388,14 @@ code came from:
   CLANCY_SMALL_HEAPS); and neighbouring texture barriers of a call joined
   (60e4ffd, its 0.7.2, which names frizzynero's Whiskey v0.1.1 for it;
   crates/clancy-gpu/src/barriers.rs, CLANCY_BARRIER_BATCH).
+- Ideas read in jaxe (https://git.gtahub.st/MrEikka/jaxe, by MrEikka,
+  commit a3f6f5c: 8 GB cards held at 88% of the budget) and mandy
+  (https://git.gtahub.st/github/clearfieldswimming.com--leonida--mandy,
+  commit 9d7838bcb by underlight3d, after Darner's small_card_headroom: 512 MB
+  off the budget of cards under 9,000 MiB before planning), both
+  GPL-3.0-or-later, written anew here in 1.10, no code taken: a small card's
+  margin comes off its budget before the layer's target, off unless asked for
+  (crates/clancy-gpu/src/cardmem.rs, CLANCY_VRAM_MARGIN_MB).
 - M-Jardim (Marco, https://github.com/Jardiim, the NVIDIA side of this
   project): in 1.9.3, the lock-order deadlock between the retired objects and
   the retired lists found and fixed (2ac0241), the card wait's 60 s watchdog
@@ -563,6 +571,54 @@ code came from:
   own picture shown in place of the generated ones, behind
   CLANCY_FG_RESET_KEPT (crates/clancy-gpu/src/dlssfg.rs present,
   kept_at_reset).
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  1.10: from commit 5584e09db by Logan1h, the radar at the screen edge of a
+  native ultrawide output given the share of the interface's 16:9 stage a
+  16:9 part of the output takes, so it keeps its shape instead of being
+  stretched across the output (crates/clancy-gpu/src/hud_layout.rs
+  viewport_rect); from commit 3297eaff0 by Logan1h, the radar group of the
+  HUD layout closed at the health heart's round badge, so the badge and the
+  heart stay with the health bar (crates/clancy-gpu/src/draw.rs hud_viewport,
+  next_hud_radar_group, health_badge_colour); in
+  1.10 also, the shader translator's batch for AMD cards, on AMD hosts only: from
+  commit 5f05d69bf by gamingwithhomie (#4694), v_med3_f32 ordering NaNs by
+  the MODE.IEEE bit the program writes, the bit followed through the IR and
+  its control flow (crates/clancy-shader/src/ir.rs Reg::ModeIeee, gfx10/mod.rs
+  mode_bits, emit/lower.rs FloatMode, IeeeUses, med3_ieee, emit/mod.rs
+  choose_form); from commit 196630efe by ExzoTikStyle (#221), a pixel
+  program's helper lanes taking a wave reduction over their own value only
+  in a proven minimum waterfall, behind CLANCY_AMD_HELPER_NARROW, off
+  (emit/lower.rs waterfall_minimum, shape); from commit 4a7c61ec5 by Logan
+  (#169), a loop that a lane mask a counted compare clears ends counted as
+  ending at that pass, without the iteration limit (emit/counted.rs
+  mask_terminated_passes, MaskEval); from commit 0e1f86490 by Sergey
+  Aksenov and commit 06d3fbab8 by gamingwithhomie (#6847), a raw view's
+  bytes 4, 8 or 12 bytes into a unit of the heap view named by their place in
+  the table word and read so by the translation, in place of a view made at
+  each bind, not on RDNA 2, behind CLANCY_HEAP_BYTES_PLACE (emit/shader.rs
+  BYTES_PLACE, emit/lower.rs heap_bytes, listed_shift; crates/clancy-gpu/
+  src/descriptor/host.rs heap_bytes, heap_offset, placed_units; draw.rs
+  bytes_word, bytes_placed).
+- devGiancarloP (Giancarlo Pereira, https://github.com/devGiancarloP), pull
+  request #1403 of this repository (https://github.com/ka1qux/clancy-larp),
+  in 1.10: from commit eac186e1, the card's own memory reserved for the
+  process through SetVideoMemoryReservation, at most what the system can
+  reserve and set again when it moves by 32 MB, on by default on cards under
+  10 GiB of their own memory or of --card-budget, behind CLANCY_VRAM_RESERVE
+  (crates/clancy-gpu/src/cardmem.rs reserve_look, reserve_target,
+  reserve_due; src/host.rs reserve_video_memory). The rest of that request's
+  8 GB guard was not taken.
+- LeoTux (https://github.com/dankxylese/LeoTux), by Vladyslav Kashtelyanov
+  (dankxylese), GPL-3.0, in 1.10: from commit 87b930b, the seven ray-walk
+  replacements (0873f80dd84a3c5c, 32ed072b9f845048, 3592426e3e9142d8,
+  36f04a4ed0ad1d9b, b58eb3ca6ee46427, f22a76fcb967ee59, f607780aa8e502d0)
+  left out so those programs run their translations' own ray queries, here
+  the default on AMD cards, with CLANCY_RT_WALK_REPLACE to use them again
+  (crates/clancy-gpu/src/shader_replace.rs RAY_WALKS, ray_walk_left_out,
+  apply, identity); from commit c39ad91, the candidate loop of site 7 of
+  3592426e3e9142d8 stopped at 4096 passes
+  (shaders/replace/3592426e3e9142d8.compute.hlsl). The commits keep the
+  original author line.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

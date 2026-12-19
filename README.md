@@ -193,8 +193,14 @@ repository.
   the full one also the CPU's and the graphics card's load and clocks, the
   card's temperature, fan and power draw (as far as the driver reports them)
   and the video memory.
-- The upscaler and its mode chosen in F10 take effect at the next start:
-  changing them while playing crashed the game. The game's own graphics
+- In F10, the upscaler and its mode take effect at once. A change between
+  DLSS, FSR and DittoSR needs nothing of the game's made again; the mode, and
+  a change to or from the game's own upscaler (off), take the game's frame
+  reset, which Clancy asks for only while the game is in play (not on a
+  loading screen) and steady, and whose pass that crashed the game before is
+  skipped when what it reads is not there. `CLANCY_UPSCALER_LIVE=upscalers`
+  leaves the mode and off to the next start, `0` every change of the
+  upscaler. The game's own graphics
   options in F10 (global illumination, reflections, mirrors...) are still
   untested: changing them while playing
   can spoil the picture or the frame rate; restart the game after one.

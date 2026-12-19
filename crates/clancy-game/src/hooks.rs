@@ -405,6 +405,41 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// The title's state around its frame reset: said at each reset, and
+    /// read before the layer raises the request (only while it is steady).
+    pub reset_watch: ResetWatch,
+    /// The frame reset's pass callback (`+0x577d3c0`, the 40th callback,
+    /// `+0x335a6e0`, ends with a jump to it; the renderer's second init
+    /// calls it once): it takes nothing and its result is not used, and it
+    /// makes the pass's four states and one object from the render target
+    /// and the effect of [`ResetWatch`], reading through both. Guarded at
+    /// its entry (`clancy_gpu::dlss::pass_states_may_remake`).
+    pub pass_states: Function,
+}
+
+/// Offsets in the image of what the layer says at each of the title's
+/// frame resets (`clancy_gpu::dlss::ResetWatch`): the state the reset ran
+/// in and what its callback that remakes a pass's states
+/// (`+0x577d3c0`, the 40th of the loop at `+0x24735e1`) reads first. A
+/// change of the render size while the title ran crashed there reading
+/// through one of the two pointers: at `+0x577d579` the render target's
+/// (`[rax+0x13]`), at `+0x577d480` the effect's (`[rsi+0xc68]`).
+#[derive(Debug, Clone, Copy)]
+pub struct ResetWatch {
+    /// The reset loop's (`+0x2473560`) byte "running", set around its
+    /// callbacks, the byte that runs them without its lock, and its
+    /// blockers (a u32 the loop runs only at 0).
+    pub running: usize,
+    pub forced: usize,
+    pub blockers: usize,
+    /// The pass's render target (`+0x577d590` returns it), made at start
+    /// and again by the reset's 18th callback (`+0x25f35a0`), which ends
+    /// it and makes it again only when the byte `target_made` is 1.
+    pub target: usize,
+    pub target_made: usize,
+    /// The pass's effect, found by name once at the renderer's second
+    /// init (`+0x15ddc0f`) and never written again.
+    pub effect: usize,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -1953,6 +1988,24 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
+        // cmp byte [rip], 1 at +0x24735b6 (request), mov byte [rip], 1 at
+        // +0x24735a4, cmp byte [rip], 1 at +0x2473590, cmp dword [rip], 0
+        // at +0x2473587; mov rax, [rip] at +0x577d590; mov rsi, [rip] at
+        // +0x577d44d.
+        reset_watch: ResetWatch {
+            running: 0x75D_E421,
+            forced: 0x75D_E422,
+            blockers: 0x75D_E448,
+            target: 0x7B9_7610,
+            target_made: 0x7B9_77B0,
+            effect: 0x861_5FE8,
+        },
+        pass_states: Function {
+            rva: 0x577_D3C0,
+            // push r14, rsi, rdi, rbp.
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55],
+            rip_relative: &[],
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),

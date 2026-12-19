@@ -47,6 +47,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod phase_order;
+mod photodump;
 mod pieces;
 mod run;
 mod shader;

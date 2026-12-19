@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
-    ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    ID3D12DescriptorHeap, ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -128,6 +128,35 @@ pub(crate) fn alias_pool() -> bool {
         tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (CLANCY_RESIDENCY_ALIAS_POOL)");
         on
     })
+}
+
+/// Whether the shader-visible view and sampler heaps the layer makes are kept at
+/// [`Priority::Critical`] (`CLANCY_RESIDENCY_VIEW_HEAPS`, off unless `1`): a view heap of the
+/// host is 64 to 128 MB of the card's memory outside the pools, and every draw reads it, so on
+/// an 8 GB card whose memory Windows has to trim it should be the last thing paged out. Off
+/// until a player with such a card has run it (the effect needs a real card over its budget).
+pub(crate) fn view_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled() && view_heaps_for(std::env::var_os("CLANCY_RESIDENCY_VIEW_HEAPS").as_deref());
+        tracing::info!(on, "residency: the layer's shader-visible view and sampler heaps at the render targets' priority (CLANCY_RESIDENCY_VIEW_HEAPS)");
+        on
+    })
+}
+
+/// [`view_heaps`] for the switch's value: on only when set to a word that turns a switch on.
+fn view_heaps_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Sets the WDDM residency priority of a descriptor heap.
+pub(crate) fn set_descriptor_heap(device: &ID3D12Device, heap: &ID3D12DescriptorHeap, priority: Priority) {
+    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        set_pageable(device, &pageable, priority);
+    }
 }
 
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
@@ -607,5 +636,22 @@ mod tests {
         assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
         assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
+    }
+}
+
+#[cfg(test)]
+mod view_heap_tests {
+    use super::view_heaps_for;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_view_heaps_priority_is_off_unless_asked_for() {
+        assert!(!view_heaps_for(None));
+        for off in ["", "0", "off", "no", "junk"] {
+            assert!(!view_heaps_for(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", "on", " TRUE ", "yes"] {
+            assert!(view_heaps_for(Some(OsStr::new(on))), "{on:?}");
+        }
     }
 }

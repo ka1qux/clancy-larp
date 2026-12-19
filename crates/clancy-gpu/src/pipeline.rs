@@ -738,6 +738,14 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
+/// A draw or dispatch of `this` dropped for want of a host pipeline: the
+/// first of each pipeline that will never have one is said (`make::said_unmade`).
+pub(crate) fn note_unmade(this: This) {
+    if !this.is_null() {
+        make::said_unmade(&pipeline(this).host);
+    }
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(feature = "diagnostics")]

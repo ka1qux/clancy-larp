@@ -2026,13 +2026,15 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
 /// ([`Host::video_memory_groups`]), in the words of the memory account's
 /// line (`crate::hostmem`).
 fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
+    let reserved = own[3] >> 20;
     format!(
         "  card memory, the system's count: the card's own in use {} MB of a budget of {} MB, the PC's shared with the \
-         card in use {} MB of {} MB",
+         card in use {} MB of {} MB{}",
         own[1] >> 20,
         own[0] >> 20,
         shared[1] >> 20,
         shared[0] >> 20,
+        if reserved == 0 { String::new() } else { format!("; {reserved} MB of the card's own reserved") },
     )
 }
 
@@ -2353,6 +2355,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
                 text.push_str(&host.removal_data(&runs));
                 drop(runs);
                 drop(line);
+            } else if !text.contains(crate::rt::REMOVAL_NOTE) {
+                text.push_str(&crate::rt::removal_note());
             }
             log_removal_context();
         }
@@ -2385,6 +2389,61 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
+}
+
+/// How long [`fence_reads_removed`] asks for the removal reason before it reports without one.
+const REASON_WAIT_MS: u64 = 1_000;
+
+/// The card watch (`crate::stall`) saw the graphics queue's fence read `u64::MAX`, as a removed
+/// device's fences read, at the end of a stall of `stood_ms` it fed the watchdog through, with
+/// `sent` the last value signalled. The runtime says the device removed only seconds later: the
+/// report came 7.5 s (#1287, 01:07:35.9 to 01:07:43.4) and 1.8 s (#1291, 01:10:57.5 to
+/// 01:10:59.3) after the fence read so, the screen standing still meanwhile. Without
+/// device-removed data (`CLANCY_D3D12_DRED`), the reason is asked for up to [`REASON_WAIT_MS`]
+/// and the run is ended then, with the reason if it came. With it on, nothing is done here: the
+/// breadcrumbs and the fault address are given only once the runtime says the device removed, and
+/// the report that waits for that carries them.
+pub(crate) fn fence_reads_removed(stood_ms: u64, sent: u64) {
+    if !removal_by_fence_on(dred_on()) {
+        return;
+    }
+    let Some(host) = host_if_initialized() else { return };
+    let began = now_ms();
+    loop {
+        // Another thread found the removal first: its report ends the run.
+        if lost() || removal_seen() {
+            return;
+        }
+        if removed_reason(&host.device).is_err() {
+            fail(format_args!(
+                "host GPU device removed: the card stood still {stood_ms} ms, then the graphics queue's fence \
+                 read as reached (u64::MAX), as a removed device's fences do"
+            ));
+        }
+        if now_ms().saturating_sub(began) >= REASON_WAIT_MS {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    log_removal_context();
+    fail(format_args!(
+        "host GPU device removed: the card stood still {stood_ms} ms, then the graphics queue's fence read as reached \
+         (u64::MAX, {sent} signalled), as a removed device's fences do; Windows had not said the reason {} ms \
+         later, and the run is ended without waiting for it (CLANCY_D3D12_DRED=1 waits, for the breadcrumbs)",
+        REASON_WAIT_MS
+    ));
+}
+
+/// Whether [`fence_reads_removed`] ends the run: without device-removed data only.
+fn removal_by_fence_on(dred: bool) -> bool {
+    !dred
+}
+
+#[cfg(test)]
+#[test]
+fn a_fence_read_as_reached_ends_the_run_only_without_device_removed_data() {
+    assert!(removal_by_fence_on(false));
+    assert!(!removal_by_fence_on(true), "the breadcrumbs come only once the runtime says removed");
 }
 
 /// The removal reason by name, with what it means, for the failure text.
@@ -3663,7 +3722,14 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                tracing::info!("device-removed data on (CLANCY_D3D12_DRED): breadcrumbs and page faults");
+                if std::env::var_os("CLANCY_D3D12_DRED").is_some() {
+                    tracing::info!("device-removed data on (CLANCY_D3D12_DRED): breadcrumbs and page faults");
+                } else {
+                    tracing::info!(
+                        "device-removed data on by default on an Intel card: breadcrumbs and page faults \
+                         (CLANCY_D3D12_DRED=0 turns it off)"
+                    );
+                }
             } else {
                 tracing::warn!("device-removed data asked (CLANCY_D3D12_DRED) but this D3D12 gave no settings for it");
             }
@@ -5046,13 +5112,54 @@ fn record_twin_copy(
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 ///
-/// Off unless `CLANCY_D3D12_DRED=1`. It was on by default in the 1.9.9 work, and in 1.9.8 for
-/// three days after a run the card ended: a player's RX 6650 XT ran at 18 fps instead of 30 at
-/// every start of those days with it on (not measured apart from the rest), so a removal no
-/// longer turns it on by itself.
+/// A set `CLANCY_D3D12_DRED` wins (an empty value is off). Unset, it is on only when the card the
+/// layer will run on is an Intel one under Windows ([`dred_default`]) and off on every other card.
+/// It was on by default in the 1.9.9 work, and in 1.9.8 for three days after a run the card ended:
+/// a player's RX 6650 XT ran at 18 fps instead of 30 at every start of those days with it on (not
+/// measured apart from the rest), so a removal no longer turns it on by itself. On Intel Arc the
+/// cards of the 1.9.9 reports stopped with the workarounds of `crate::arc` on and no breadcrumbs
+/// to say where, and most of those players' runs end in a removal; there a report that names the
+/// stopped command is worth its cost.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| clancy_core::switch::on("CLANCY_D3D12_DRED"))
+    *ON.get_or_init(|| {
+        let set = std::env::var_os("CLANCY_D3D12_DRED").is_some();
+        dred_for(set, clancy_core::switch::on("CLANCY_D3D12_DRED"), dred_default)
+    })
+}
+
+/// [`dred_on`] of a variable that is `set` (and then reads `said`), with `intel` asked only when it
+/// is not.
+fn dred_for(set: bool, said: bool, intel: impl FnOnce() -> bool) -> bool {
+    if set { said } else { intel() }
+}
+
+/// Whether the card the layer will run on is an Intel one under native Windows: the first
+/// hardware adapter in the order [`select_host_adapter`] tries them (high performance first), by
+/// the card's own vendor id (`crate::realcard`). Asked before the device is made, as the
+/// device-removed data settings must be.
+fn dred_default() -> bool {
+    if on_wine() {
+        return false;
+    }
+    // SAFETY: plain DXGI enumeration; nothing is kept.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) =
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        {
+            idx += 1;
+            let Ok(desc) = crate::realcard::desc1(&adapter) else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            return desc.VendorId == 0x8086;
+        }
+    }
+    false
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -13387,11 +13494,14 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        // What ray tracing did to its structures' memory just before, DRED or not: the stops in
+        // its passes are read against it (`crate::rt::removal_note`).
+        let rt = crate::rt::removal_note();
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return if dred_on() { format!("{rt}; no device-removed data from this D3D12") } else { rt };
         };
-        let mut text = String::new();
+        let mut text = rt;
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
@@ -13988,8 +14098,9 @@ impl HostList {
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
-    /// for the diagnostics that read a texture inside the list.
-    #[cfg(feature = "diagnostics")]
+    /// for the diagnostics that read a texture inside the list, and for a
+    /// readback item's copy of a render target the console keeps linear
+    /// (`crate::list` `copy_into_block`).
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
@@ -14056,6 +14167,13 @@ impl HostList {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+    }
+
+    /// Whether a barrier entry of the title's read for this list so far
+    /// names `copy` ([`HostList::stated`]), any of its subresources.
+    pub(crate) fn states(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.iter().any(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy))
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -17932,6 +18050,12 @@ mod meter_tests {
             "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
              shared with the card in use 312 MB of 15000 MB"
         );
+        // With the card's memory reserved, the reservation after it.
+        assert_eq!(
+            card_memory_line([[mb(7_300), mb(6_900), mb(3_650), mb(7_178)], [mb(15_000), mb(312), 3, 4]]),
+            "  card memory, the system's count: the card's own in use 6900 MB of a budget of 7300 MB, the PC's \
+             shared with the card in use 312 MB of 15000 MB; 7178 MB of the card's own reserved"
+        );
     }
 
     #[test]
@@ -18167,6 +18291,7 @@ impl Host {
                         "swap chain: buffers made again for another size or format"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
+                    crate::sessionwatch::made(crate::sessionwatch::Made::SwapChain, 0);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
@@ -18579,6 +18704,7 @@ impl Host {
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
+            crate::sessionwatch::made(crate::sessionwatch::Made::SwapChain, 0);
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -18904,8 +19030,9 @@ impl Host {
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
         // the first world frame in seven runs, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // seconds later, was the first to show it, with nothing reserved
+        // and the swap chain made once, at the start. A small card now
+        // reserves its memory, `crate::cardmem` reserve_look.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -19048,7 +19175,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved (on a small card, `crate::cardmem` reserve_look).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -19066,6 +19193,17 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Asks the system to keep `bytes` of the card's own memory for this process
+    /// (`IDXGIAdapter3::SetVideoMemoryReservation`; `crate::cardmem` reserve_look): the least it
+    /// holds the process's budget at, and what it moves to the PC's memory last. 0 gives it back.
+    pub(crate) fn reserve_video_memory(&self, bytes: u64) -> windows::core::Result<()> {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return Err(windows::Win32::Foundation::E_NOINTERFACE.into());
+        };
+        // SAFETY: a live adapter, its first node and the card's own memory group.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
@@ -19703,6 +19841,70 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 
 fn is_breadcrumb_barrier(op: &D3D12_AUTO_BREADCRUMB_OP) -> bool {
     *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+}
+
+/// Of the lists the breadcrumbs name (`(done, count, op)`: the commands done, the list's commands,
+/// and the op of the command it stopped at, or -1 when it finished), the first the card stopped
+/// inside: some of its commands done and not all, and not standing at its beginning (op 46). The
+/// lists behind the one the card was running read `0/n` at op 46: not begun.
+fn stopped_part_way(lists: &[(u32, u32, i32)]) -> Option<(u32, u32, i32)> {
+    lists
+        .iter()
+        .copied()
+        .find(|&(done, count, op)| done > 0 && done < count && op != D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST.0)
+}
+
+/// With device-removed data on, once the device is removed: the list of ours the card stopped
+/// inside, by the runtime's breadcrumbs ([`stopped_part_way`]), in words ("command 124 of 179 (op
+/// 6)"). `None` without that data, when no list stopped part way (every list ran to its end or had
+/// not begun: the card was not inside one of ours), or when Windows says the driver itself failed
+/// (DRIVER_INTERNAL_ERROR, as after its compiler crashed on #1343's B580): then a pipeline the
+/// driver was making stays a suspect. For `crate::pipeline::removed_while_making`: a pipeline
+/// inside a creation call is in no list the card runs, so a card that stopped inside a list is
+/// no evidence against the pipelines in the making at that moment.
+pub(crate) fn card_stopped_in_a_list() -> Option<String> {
+    if !dred_on() {
+        return None;
+    }
+    let host = host_if_initialized()?;
+    // SAFETY: plain queries of our device after its removal; the breadcrumb nodes are walked as
+    // linked, each history read only below its own count.
+    unsafe {
+        match host.device.GetDeviceRemovedReason() {
+            Ok(()) => return None,
+            Err(e) if e.code() == DXGI_ERROR_DRIVER_INTERNAL_ERROR => return None,
+            Err(_) => {}
+        }
+        let dred = host.device.cast::<ID3D12DeviceRemovedExtendedData1>().ok()?;
+        let crumbs = dred.GetAutoBreadcrumbsOutput().ok()?;
+        let mut lists = Vec::new();
+        let mut node = crumbs.pHeadAutoBreadcrumbNode;
+        while let Some(p) = node.as_ref() {
+            let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+            let op = if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
+                (*p.pCommandHistory.add(done as usize)).0
+            } else {
+                -1
+            };
+            lists.push((done, p.BreadcrumbCount, op));
+            node = p.pNext;
+        }
+        stopped_part_way(&lists).map(|(done, count, op)| format!("command {done} of {count} (op {op})"))
+    }
+}
+
+#[test]
+fn only_a_list_stopped_part_way_is_the_card_stopped_inside_one() {
+    // #1389 (Arc B570): the lists before ran to their end, the one the card ran stopped at its
+    // 124th command (a dispatch), the ones behind it had not begun.
+    let b570 = [(6, 6, -1), (143, 143, -1), (124, 179, 6), (0, 95, 46), (0, 2, 46)];
+    assert_eq!(stopped_part_way(&b570), Some((124, 179, 6)));
+    // #1292/#1341: every list ran to its end; the card was not inside one of ours.
+    assert_eq!(stopped_part_way(&[(6, 6, -1), (2, 2, -1), (133, 133, -1)]), None);
+    // Lists not begun, alone or at their beginning, are not stops inside a list.
+    assert_eq!(stopped_part_way(&[(0, 95, 46), (0, 2, 46)]), None);
+    assert_eq!(stopped_part_way(&[(3, 9, 46)]), None);
+    assert_eq!(stopped_part_way(&[]), None);
 }
 
 fn marker_pixel_hash(marker: &str) -> Option<u64> {
@@ -21017,6 +21219,15 @@ pub(crate) mod wait_test_support;
 
 #[cfg(test)]
 mod switch_tests {
+    /// A set `CLANCY_D3D12_DRED` wins without asking for the card; unset, the card decides.
+    #[test]
+    fn dred_is_on_by_default_only_on_the_card_asked_for() {
+        assert!(!super::dred_for(true, false, || panic!("the card asked for a set value")));
+        assert!(super::dred_for(true, true, || panic!("the card asked for a set value")));
+        assert!(super::dred_for(false, false, || true));
+        assert!(!super::dred_for(false, false, || false));
+    }
+
     use std::sync::{Arc, Mutex};
 
     use tracing::span::{Attributes, Id, Record};

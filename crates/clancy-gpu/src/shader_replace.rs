@@ -34,6 +34,10 @@
 //! view heap by index, which the layer shows in their slots (`crate::rt`
 //! "heap slots").
 //!
+//! An AMD card leaves the seven ray-walk replacements ([`RAY_WALKS`]) to the
+//! translation, whose own host ray queries take the walks' place, unless
+//! `CLANCY_RT_WALK_REPLACE=1`; other cards use them.
+//!
 //! A program that does not translate has no interface to take. Its
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
@@ -189,6 +193,8 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    // Whether this card leaves the ray-walk replacements to the translation ([`ray_walk_left_out`]).
+    hash.update(&[u8::from(clancy_shader::emit::host_is_amd_now() && !walk_replace())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("CLANCY_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -947,6 +953,47 @@ fn amd_excluded(hash: &str, stage: &str, amd: bool, asked: Option<&str>) -> bool
     }
 }
 
+/// The seven replacements that walk structures with ray queries made from an earlier
+/// translation of their program (README "From a translation"): the lighting gathers, the
+/// irradiance cache's gather and shadow rays, the screen probes' rays and two traced shadows.
+/// The translator substitutes the same walks itself (`clancy_shader::emit::sites`' table lists
+/// all seven and nothing else), so without the file the program runs the translation's own host
+/// ray queries. The files differ from that translation in what was optimised by hand (fewer
+/// reads of the table lists, clamps the listing bounds taken out, waterfall loops made one read)
+/// and in their candidate loops, which stop at the console walk's caps (0xfffe or 0xffff
+/// candidates, 0xffffffff at one site) where the translation's stop at the translator's loop
+/// limit.
+const RAY_WALKS: [&str; 7] = [
+    "0873f80dd84a3c5c",
+    "32ed072b9f845048",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "b58eb3ca6ee46427",
+    "f22a76fcb967ee59",
+    "f607780aa8e502d0",
+];
+
+/// `CLANCY_RT_WALK_REPLACE`, read once: on, AMD cards use the [`RAY_WALKS`] replacements as
+/// other cards do. Off (unset), an AMD card runs those programs' translations.
+fn walk_replace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_RT_WALK_REPLACE");
+        if on {
+            tracing::info!("CLANCY_RT_WALK_REPLACE: AMD cards use the ray-walk replacements as other cards do");
+        }
+        on
+    })
+}
+
+/// Whether the replacement of program `hash` of `stage` is one of the [`RAY_WALKS`] an AMD card
+/// (`amd`, by the device's vendor id) leaves to the translation: every AMD generation, since the
+/// removals in these passes were seen on RX 6000, RX 7000 and RX 9000 cards alike, unless
+/// `CLANCY_RT_WALK_REPLACE` asks for them (`replace`). Other cards keep them.
+fn ray_walk_left_out(hash: &str, stage: &str, amd: bool, replace: bool) -> bool {
+    amd && !replace && stage == "compute" && RAY_WALKS.contains(&hash)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NvidiaShadowPolicy {
     UseO3,
@@ -1007,6 +1054,15 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             hash,
             stage,
             "shader replacement left out on this AMD card: the translation is used (CLANCY_AMD_REPLACE_EXCLUDE)"
+        );
+        return None;
+    }
+    if ray_walk_left_out(hash, stage, clancy_shader::emit::host_is_amd_now(), walk_replace()) {
+        tracing::info!(
+            hash,
+            stage,
+            "shader replacement left out on this AMD card: the translation's own ray queries are used \
+             (CLANCY_RT_WALK_REPLACE=1 uses the replacement)"
         );
         return None;
     }
@@ -1299,7 +1355,36 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, amd_excluded, nvidia_shadow_policy};
+    use super::{NvidiaShadowPolicy, RAY_WALKS, amd_excluded, nvidia_shadow_policy, ray_walk_left_out};
+
+    #[test]
+    fn the_ray_walks_are_left_to_the_translation_on_amd_unless_asked() {
+        for hash in RAY_WALKS {
+            assert!(ray_walk_left_out(hash, "compute", true, false), "{hash}");
+            assert!(!ray_walk_left_out(hash, "compute", true, true), "{hash} asked for");
+            assert!(!ray_walk_left_out(hash, "compute", false, false), "{hash} not on AMD");
+            assert!(!ray_walk_left_out(hash, "pixel", true, false), "{hash} of another stage");
+        }
+        // Other replacements stay, whatever the card.
+        assert!(!ray_walk_left_out("191ecaed66eea3b1", "compute", true, false));
+        assert!(!ray_walk_left_out("6d7fe7745ab9c6d8", "compute", true, false));
+        assert!(!ray_walk_left_out("a1b20bc47e3c9597", "compute", true, false));
+    }
+
+    /// Each one left out has its walks substituted by the translator: the program's entry in
+    /// the sites table. A program left out without one would run the console's own walk.
+    #[test]
+    fn the_ray_walks_are_the_programs_of_the_translators_sites_table() {
+        use clancy_shader::emit::sites::{listed, program_hash};
+        for hash in RAY_WALKS {
+            let h = u64::from_str_radix(hash, 16).expect("16 hex digits");
+            assert!(listed(h), "{hash} has no entry in the sites table");
+        }
+        let table: Vec<u64> = (0..).map_while(program_hash).collect();
+        let mut table: Vec<String> = table.iter().map(|h| format!("{h:016x}")).collect();
+        table.sort();
+        assert_eq!(table, RAY_WALKS);
+    }
 
     #[test]
     fn the_sort_of_ray_tiles_is_left_to_the_translation_on_amd_only() {
