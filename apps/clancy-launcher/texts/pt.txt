@@ -483,6 +483,7 @@ sdl = Controles Nintendo e outros
 sdl_missing = faltando (baixar)
 sdl_note = Para controles que o Windows não lê como de Xbox: Switch Pro, 8BitDo e outros.\nAo ligar, baixa na hora o SDL3 (cerca de 3 MB) da página oficial.
 sdl_note_more = Para controles que o Windows não lê como de Xbox: Switch Pro, Pro Controller do Switch 2 (só por cabo USB), 8BitDo e outros. Com isto ligado, o DualSense fica sem gatilhos adaptativos e sem barra de luz. Os botões valem pela posição: o botão de baixo é o A do jogo.
+search_count = Resultados: {0}
 search_hint = Buscar opções, por exemplo DLSS ou limite de FPS
 search_none = Nada encontrado
 search_open = Buscar

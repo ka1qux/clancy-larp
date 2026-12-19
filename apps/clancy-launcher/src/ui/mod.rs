@@ -2372,6 +2372,12 @@ impl App {
 use egui::Widget as _;
 
 impl eframe::App for App {
+    /// The pointer's buttons are left out for a moment after a result of the search was chosen with
+    /// the pointer, so that the second click of a double click does not land on the page it goes to.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.drop_held_clicks(raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.first_frames(&ctx);

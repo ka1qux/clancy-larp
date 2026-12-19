@@ -482,6 +482,7 @@ sdl = Manettes Nintendo et autres
 sdl_missing = manquant (à télécharger)
 sdl_note = Pour les manettes que Windows ne reconnaît pas comme des manettes Xbox : Switch Pro, 8BitDo et autres.\nEn l'activant, télécharge aussitôt SDL3 (environ 3 MB) depuis sa page officielle.
 sdl_note_more = Pour les manettes que Windows ne reconnaît pas comme des manettes Xbox : Switch Pro, Switch 2 Pro Controller (câble USB uniquement), 8BitDo et autres. Quand cette option est activée, une DualSense n'a ni gâchettes adaptatives ni barre lumineuse. Les boutons suivent leur position : le bouton du bas est le A du jeu.
+search_count = Résultats : {0}
 search_hint = Rechercher une option, par exemple DLSS ou limite d'IPS
 search_none = Aucun résultat
 search_open = Rechercher

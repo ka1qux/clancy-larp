@@ -277,6 +277,18 @@ mod tests {
         }
     }
 
+    /// The search box's words (its count of results too, said to a screen reader) are written in
+    /// every language, not borrowed from English.
+    #[test]
+    fn the_search_texts_are_in_every_language() {
+        for lang in Lang::ALL {
+            for key in ["search_count", "search_hint", "search_none", "search_open", "search_tip"] {
+                assert!(table(lang).get(key).is_some_and(|t| !t.trim().is_empty()), "{}: {key}", lang.code());
+            }
+            assert!(table(lang)["search_count"].contains("{0}"), "{}: the count", lang.code());
+        }
+    }
+
     #[test]
     fn every_backslash_is_an_escape() {
         // A lone backslash is eaten (`logs\prepare.log` showed as `logsprepare.log`): a path's

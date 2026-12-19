@@ -483,6 +483,7 @@ sdl = Nintendo and other controllers
 sdl_missing = missing (fetch it)
 sdl_note = For pads Windows does not read as Xbox pads: Switch Pro, 8BitDo and others.\nTurning it on fetches SDL3 (about 3 MB) from its official page at once.
 sdl_note_more = For pads Windows does not read as Xbox pads: Switch Pro, Switch 2 Pro Controller (USB cable only), 8BitDo and others. With it on, a DualSense gets no adaptive triggers or light bar. Buttons go by position: the bottom button is the game's A.
+search_count = Results: {0}
 search_hint = Search options, for example DLSS or frame rate
 search_none = Nothing found
 search_open = Search

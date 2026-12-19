@@ -268,6 +268,8 @@ impl App {
         let (go_word, back_word, go_named, back_named) = (self.t("chg_go"), self.t("chg_back"), self.t("chg_go_named"), self.t("chg_back_named"));
         // The row and whether it is Go (else Back to default), and Close.
         let mut act: Option<(usize, bool)> = None;
+        // Go chosen with the pointer (not Enter or Space): only then is a second click held back.
+        let mut by_pointer = false;
         let mut shut = false;
         // Where the keyboard goes when the panel opens: Close, so that a stray Enter shuts the panel
         // and puts nothing back; Tab goes to the rows' buttons.
@@ -334,6 +336,7 @@ impl App {
                             go.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, fmt(go_named, &[&each.item.title])));
                             if go.clicked() {
                                 act = Some((n, true));
+                                by_pointer = go.clicked_by(egui::PointerButton::Primary);
                             }
                         },
                     );
@@ -363,6 +366,10 @@ impl App {
                 let item = self.changed.list[n].item.clone();
                 self.close_changed(ctx, false);
                 self.go(ctx, &item);
+                // As with the search: the second click of a double click on Go is not for the page.
+                if by_pointer {
+                    self.hold_clicks(ctx);
+                }
             }
             Some((n, false)) => self.back_to_default(n),
             None if shut || shown.should_close() => self.close_changed(ctx, true),

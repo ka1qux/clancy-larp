@@ -482,6 +482,7 @@ sdl = Nintendo 及其他手把
 sdl_missing = 缺少（請取得）
 sdl_note = 適用於 Windows 不會辨識為 Xbox 手把的控制器：Switch Pro、8BitDo 等。\n開啟時會立即從官方頁面取得 SDL3（約 3 MB）。
 sdl_note_more = 適用於 Windows 不會辨識為 Xbox 手把的控制器：Switch Pro、Switch 2 Pro Controller（僅限 USB 有線）、8BitDo 等。開啟後，DualSense 沒有自適應扳機與燈條。按鈕依位置對應：下方按鈕即遊戲中的 A。
+search_count = 結果：{0}
 search_hint = 搜尋選項，例如 DLSS 或影格率上限
 search_none = 找不到任何內容
 search_open = 搜尋

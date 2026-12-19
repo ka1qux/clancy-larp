@@ -482,6 +482,7 @@ sdl = Nintendo ve diğer kumandalar
 sdl_missing = eksik (indirin)
 sdl_note = Windows'un Xbox kumandası olarak okumadığı kumandalar için: Switch Pro, 8BitDo ve diğerleri.\nAçıldığında SDL3'ü (yaklaşık 3 MB) resmî sayfasından hemen indirir.
 sdl_note_more = Windows'un Xbox kumandası olarak okumadığı kumandalar için: Switch Pro, Switch 2 Pro Controller (yalnızca USB kablosuyla), 8BitDo ve diğerleri. Açıkken DualSense'te uyarlanabilir tetikler ve ışık çubuğu çalışmaz. Düğmeler konuma göre eşlenir: alttaki düğme oyunun A düğmesidir.
+search_count = Sonuçlar: {0}
 search_hint = Seçenek ara, örneğin DLSS veya kare hızı sınırı
 search_none = Hiçbir şey bulunamadı
 search_open = Ara

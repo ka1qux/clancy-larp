@@ -482,6 +482,7 @@ sdl = Контроллеры Nintendo и другие
 sdl_missing = отсутствует (скачать)
 sdl_note = Для геймпадов, которые Windows не распознаёт как геймпады Xbox: Switch Pro, 8BitDo и другие.\nПри включении сразу скачивает SDL3 (около 3 MB) с официальной страницы.
 sdl_note_more = Для геймпадов, которые Windows не распознаёт как геймпады Xbox: Switch Pro, Switch 2 Pro Controller (только по USB-кабелю), 8BitDo и другие. Когда включено, у DualSense нет адаптивных курков и световой панели. Кнопки по положению: нижняя кнопка — это A в игре.
+search_count = Результаты: {0}
 search_hint = Поиск опций, например DLSS или лимит FPS
 search_none = Ничего не найдено
 search_open = Поиск

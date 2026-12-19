@@ -482,6 +482,7 @@ sdl = Nintendo- und andere Controller
 sdl_missing = fehlt (herunterladen)
 sdl_note = Für Controller, die Windows nicht als Xbox-Controller erkennt: Switch Pro, 8BitDo und andere.\nBeim Einschalten wird sofort SDL3 (etwa 3 MB) von der offiziellen Seite geladen.
 sdl_note_more = Für Controller, die Windows nicht als Xbox-Controller erkennt: Switch Pro, Switch 2 Pro Controller (nur per USB-Kabel), 8BitDo und andere. Wenn aktiv, hat ein DualSense keine adaptiven Trigger und keine Lichtleiste. Tasten gelten nach Position: Die untere Taste ist das A des Spiels.
+search_count = Ergebnisse: {0}
 search_hint = Optionen suchen, zum Beispiel DLSS oder FPS-Limit
 search_none = Nichts gefunden
 search_open = Suchen

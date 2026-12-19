@@ -6,6 +6,11 @@
 //! launcher's language and reaches pages not opened yet, with nothing drawn off screen), and F10's
 //! options from the catalogue once it is loaded. A test draws every page and checks the table
 //! against what they draw, so that a row added to a page and not here is caught.
+//!
+//! A row that is a list or a set of pills is found by the words of its choices as well (`borderless`
+//! reaches Window mode, `dlss` the Upscaler): the labels are the ones its page shows, asked of the
+//! same place ([`App::choices`], F10's catalogue), so that a choice the page does not offer on this
+//! PC (DLSS without an NVIDIA card) is not in the index either.
 
 use super::page_options::{CONTROLS_TAB, shown_in_f10};
 use super::*;
@@ -37,8 +42,10 @@ enum Need {
     Native,
     /// SDL3 for other controllers, on.
     Sdl,
-    /// The PC read.
-    Hw,
+    /// The card's Resizable BAR said (or that it has none): the status draws its row only then.
+    Rebar,
+    /// The card's driver read: the status draws its row only then.
+    Driver,
     /// A version installed before this one, to go back to.
     Prev,
 }
@@ -122,8 +129,8 @@ const ROWS: &[Row] = &[
     row(HOME, "grp_status", "st_xess", ""),
     row_if(HOME, "grp_status", "st_streamline", "", Need::Nvidia),
     row_if(HOME, "grp_status", "st_sdl", "", Need::Sdl),
-    row_if(HOME, "grp_status", "st_rebar", "", Need::Hw),
-    row_if(HOME, "grp_status", "st_driver", "", Need::Hw),
+    row_if(HOME, "grp_status", "st_rebar", "", Need::Rebar),
+    row_if(HOME, "grp_status", "st_driver", "", Need::Driver),
     row(HOME, "grp_status", "st_game", ""),
     row(HOME, "grp_status", "st_cache", ""),
     row(HOME, "grp_game", "game_folder", "browse_desc"),
@@ -259,11 +266,14 @@ pub(super) struct Item {
     kind: Target,
     open: Open,
     source: Source,
-    /// The title, the place, the note and the rest of the note, folded ([`hay`]).
+    /// The title, the place, the note and the rest of the note, folded ([`hay`]), and the labels of
+    /// the row's choices (a list or pills), folded the same way and run together (empty for a row
+    /// with none).
     t_n: String,
     s_n: String,
     n_n: String,
     m_n: String,
+    c_n: String,
 }
 
 impl Item {
@@ -280,7 +290,16 @@ impl Item {
             t_n: hay(title),
             n_n: hay(note),
             m_n: hay(more),
+            c_n: String::new(),
         }
+    }
+
+    /// The labels of the row's choices, as its page shows them ([`App::picks_of`], [`game_picks`]).
+    fn choosing(mut self, labels: &[String]) -> Item {
+        if !labels.is_empty() {
+            self.c_n = hay(&labels.join("\u{1}"));
+        }
+        self
     }
 
     fn under(mut self, section: &str) -> Item {
@@ -304,8 +323,9 @@ impl Item {
     }
 
     /// How well it answers `words` (folded): none if a word is nowhere in it. A word at the start of
-    /// a word of the title weighs most, then one inside the title, in its place (page and heading),
-    /// in its note, in the rest of its note; the whole title typed weighs more.
+    /// a word of the title weighs most, then one inside the title, in the words of its choices, in
+    /// its place (page and heading), in its note, in the rest of its note; the whole title typed
+    /// weighs more.
     fn score(&self, words: &[String], whole: &str) -> Option<u32> {
         let mut total = 0;
         for word in words {
@@ -314,6 +334,8 @@ impl Item {
                 10
             } else if self.t_n.contains(w) {
                 6
+            } else if self.c_n.contains(w) {
+                4
             } else if self.s_n.contains(w) {
                 3
             } else if self.n_n.contains(w) {
@@ -372,6 +394,8 @@ fn fold(ch: char) -> char {
         'ź' | 'ż' | 'ž' => 'z',
         'ё' => 'е',
         'й' => 'и',
+        // "3×" and "2560 × 1440" read as typed: "3x", "2560x1440".
+        '×' => 'x',
         other => other,
     }
 }
@@ -432,6 +456,36 @@ pub(super) struct Search {
     pub(super) start: Option<String>,
     /// The field, to let go of its focus when the box is shut.
     pub(super) field: Option<egui::Id>,
+    /// Until when (the window's clock) the page takes no click of the pointer: a result was chosen
+    /// with it, and the second click of a double click would fall on the page the search went to.
+    pub(super) held_until: Option<f64>,
+}
+
+/// How long, in seconds, the page ignores the pointer's buttons after a result chosen with the pointer.
+const CLICK_HOLD: f64 = 0.3;
+
+/// The labels of the choices of an option of F10's catalogue, as its row shows them.
+fn game_picks(opt: &options::Opt) -> Vec<String> {
+    let values: Vec<String> = opt.values.iter().map(|v| v.0.clone()).collect();
+    let labels: Vec<String> = opt.values.iter().map(|v| v.1.clone()).collect();
+    listed(&values, labels)
+}
+
+/// The labels of a row's choices where its page shows them as a list or as pills: steps of one
+/// number are a slider ([`slider_steps`], as the pages decide), with no words to find.
+fn listed(values: &[String], labels: Vec<String>) -> Vec<String> {
+    if slider_steps(values).is_some() { Vec::new() } else { labels }
+}
+
+/// `words` for a screen reader as the box shows them: a polite status in the accessibility tree,
+/// which takes `space` points of height as `add_space` does (the scope is followed by the item
+/// spacing, which is part of it).
+fn announce(ui: &mut egui::Ui, words: String, space: f32) {
+    let spacing = ui.spacing().item_spacing.y;
+    ui.scope_builder(egui::UiBuilder::new().accessibility_role(egui::Role::Status).accessibility_label(words), |ui| {
+        ui.ctx().accesskit_node_builder(ui.unique_id(), |node| node.set_live(egui::accesskit::Live::Polite));
+        ui.add_space((space - spacing).max(0.0));
+    });
 }
 
 /// The heading's own `Open` (Home's Status is a group that has to be opened).
@@ -455,7 +509,10 @@ impl App {
             Need::AmdTexture => system::offers_amd_texture_distance(self.hw.as_ref()),
             Need::Native => play::native_keys_active(&self.s),
             Need::Sdl => self.s.on("sdl_pads"),
-            Need::Hw => self.hw.is_some(),
+            // As `status_rows` pushes them: a row for the BAR where it was said (on or off) or the card
+            // has none, and for the driver where the registry gave one.
+            Need::Rebar => self.hw.as_ref().is_some_and(|h| h.bar_none || h.rebar.is_some()),
+            Need::Driver => self.hw.as_ref().is_some_and(|h| h.driver.is_some()),
             Need::Prev => self.prev_version().is_some(),
         }
     }
@@ -495,7 +552,7 @@ impl App {
             let note = if r.note.is_empty() { String::new() } else { plain(self.t(r.note)) };
             let more = plain(self.more_of(r.note));
             let source = if r.setting.is_empty() { Source::None } else { Source::Setting(r.setting) };
-            items.push(Item::new(r.page, self.t(r.title), path(r.page, section), &note, &more).under(section).opening(open_of(r.section)).of(source));
+            items.push(Item::new(r.page, self.t(r.title), path(r.page, section), &note, &more).under(section).opening(open_of(r.section)).of(source).choosing(&self.picks_of(r.setting)));
         }
         if needs(Need::Native) {
             let section = self.t("grp_keys");
@@ -520,7 +577,8 @@ impl App {
                         Item::new(page, &opt.name, sub.clone(), note, rest)
                             .under(head)
                             .opening(if controls { Open::Nothing } else { Open::Tab(n) })
-                            .of(Source::Game(opt.store, opt.key.clone())),
+                            .of(Source::Game(opt.store, opt.key.clone()))
+                            .choosing(&game_picks(opt)),
                     );
                 }
             }
@@ -540,10 +598,27 @@ impl App {
                     heads.push(section);
                     items.push(Item::new(GRAPHICS, head, page_name(GRAPHICS).to_owned(), "", "").of_kind(Target::Heading));
                 }
-                items.push(Item::new(GRAPHICS, self.t(title), path(GRAPHICS, head), &plain(self.t(note)), &plain(self.more_of(note))).under(head).of(Source::Game(opt.store, opt.key.clone())));
+                items.push(
+                    Item::new(GRAPHICS, self.t(title), path(GRAPHICS, head), &plain(self.t(note)), &plain(self.more_of(note)))
+                        .under(head)
+                        .of(Source::Game(opt.store, opt.key.clone()))
+                        .choosing(&game_picks(opt)),
+                );
             }
         }
         items
+    }
+
+    /// The labels of the choices of the row that sets `setting`, as its page shows them: what
+    /// [`App::choices`] gives it, in the window's language and for this PC (so DLSS is there only
+    /// on a card that has it, as on the page). None for a row that is no list: a switch, a slider
+    /// (steps of a number), and the frame rate, whose page draws its own pills (30, 60, Other).
+    fn picks_of(&self, setting: &str) -> Vec<String> {
+        if setting.is_empty() || setting == "frame_rate" {
+            return Vec::new();
+        }
+        let (values, labels) = self.choices(setting);
+        listed(&values, labels)
     }
 
     /// Opens the box, with the field in the keyboard's focus. Not over a question or a note, nor
@@ -557,6 +632,8 @@ impl App {
         self.search.open = true;
         self.search.text.clear();
         self.search.selected = 0;
+        // The box takes clicks as soon as it is opened, whatever was chosen a moment ago.
+        self.search.held_until = None;
         self.search.back = ctx.memory(|m| m.focused());
         // F10's catalogue asked for now (it is read once a language), so that its options are found
         // before the page that shows them was ever opened.
@@ -601,8 +678,39 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Goes to result `i` of the index and shuts the box. A result chosen with the pointer holds the
+    /// page's clicks for a moment ([`Self::hold_clicks`]).
+    fn choose(&mut self, ctx: &egui::Context, i: usize, by_pointer: bool) {
+        let item = self.search.index[i].clone();
+        self.go(ctx, &item);
+        self.close_search(ctx, false);
+        if by_pointer {
+            self.hold_clicks(ctx);
+        }
+    }
+
+    /// The page takes no click of the pointer for [`CLICK_HOLD`] seconds (what a double click on a
+    /// result or on Go would do to the page it goes to with its second click).
+    pub(super) fn hold_clicks(&mut self, ctx: &egui::Context) {
+        self.search.held_until = Some(ctx.input(|i| i.time) + CLICK_HOLD);
+    }
+
+    /// While the page is held ([`Self::hold_clicks`]) the pointer's buttons are taken out of what egui
+    /// is about to read (the window's `raw_input_hook`): the pointer's moves and the keys stay, so
+    /// that nothing under it looks different. The hold is over at the first input after its time.
+    pub(super) fn drop_held_clicks(&mut self, raw: &mut egui::RawInput) {
+        let (Some(until), Some(now)) = (self.search.held_until, raw.time) else { return };
+        if now >= until {
+            self.search.held_until = None;
+        } else {
+            raw.events.retain(|e| !matches!(e, egui::Event::PointerButton { .. }));
+        }
+    }
+
     /// The box, over the page: the field, then the results (the arrows choose, Enter goes, a click
     /// goes, Esc or a click outside shuts it). Over it nothing else takes a key: Enter is the box's.
+    /// The results are a list in the accessibility tree: its name says how many there are, each
+    /// result says whether it is the one chosen, and the field points at that one.
     pub(super) fn show_search(&mut self, ctx: &egui::Context) {
         if !self.search.open {
             return;
@@ -627,8 +735,9 @@ impl App {
         let none = egui::Modifiers::NONE;
         let (down, up, enter) = ctx.input_mut(|i| (i.consume_key(none, egui::Key::ArrowDown), i.consume_key(none, egui::Key::ArrowUp), i.consume_key(none, egui::Key::Enter)));
         let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
-        let (hint, nothing) = (self.t("search_hint"), self.t("search_none"));
-        let mut picked = None;
+        let (hint, nothing, count) = (self.t("search_hint"), self.t("search_none"), self.t("search_count"));
+        // The result chosen, and whether it was with the pointer (a click) or the keyboard (Enter).
+        let mut picked: Option<(usize, bool)> = None;
         let Search { text, selected, index, field: field_id, .. } = &mut self.search;
         let frame = egui::Frame::new()
             .fill(c::CARD)
@@ -673,42 +782,61 @@ impl App {
             }
             if hits.is_empty() {
                 if !text.trim().is_empty() {
-                    ui.add_space(SP_SM);
+                    // Said as it appears; the words are the visible ones.
+                    announce(ui, nothing.to_owned(), SP_SM);
                     ui.add_sized(vec2(w, 44.0), egui::Label::new(RichText::new(nothing).font(desc()).color(c::SUB)));
                 }
                 return;
             }
-            ui.add_space(SP_SM);
-            for (k, &i) in hits.iter().enumerate() {
-                let item = &index[i];
-                let (r, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::CLICK);
-                let label = format!("{}, {}", item.title, item.sub);
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, k == *selected, &label));
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                // The pointer chooses only by moving, so that it does not undo the arrows.
-                if resp.hovered() && moved {
-                    *selected = k;
+            // The count, said as the results change; then the list, named with it.
+            let counted = fmt(count, &[&n.to_string()]);
+            announce(ui, counted.clone(), SP_SM);
+            // The result the field points at for a screen reader: the one chosen (the keyboard stays
+            // in the field).
+            let mut active: Option<egui::Id> = None;
+            let list = egui::UiBuilder::new().accessibility_role(egui::Role::ListBox).accessibility_label(counted);
+            ui.scope_builder(list, |ui| {
+                ui.ctx().accesskit_node_builder(ui.unique_id(), |node| node.set_size_of_set(n));
+                for (k, &i) in hits.iter().enumerate() {
+                    let item = &index[i];
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::CLICK);
+                    // The pointer chooses only by moving, so that it does not undo the arrows.
+                    if resp.hovered() && moved {
+                        *selected = k;
+                    }
+                    let chosen = k == *selected;
+                    let label = format!("{}, {}", item.title, item.sub);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, true, &label));
+                    ui.ctx().accesskit_node_builder(resp.id, |node| {
+                        node.set_selected(chosen);
+                        node.set_position_in_set(k);
+                    });
+                    if chosen {
+                        active = Some(resp.id);
+                    }
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if chosen {
+                        let p = ui.painter();
+                        p.rect_filled(r, CornerRadius::same(R_SM), c::NAV_SEL);
+                        p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + 10.0), vec2(3.0, r.height() - 20.0)), CornerRadius::same(1), c::ACCENT);
+                    }
+                    let room = r.width() - 28.0;
+                    clipped(ui, pos2(r.left() + 14.0, r.top() + 8.0), room, &item.title, title_font(), c::TEXT);
+                    clipped(ui, pos2(r.left() + 14.0, r.top() + 29.0), room, &item.sub, desc(), c::SUB);
+                    if resp.clicked() {
+                        picked = Some((i, true));
+                    }
                 }
-                if k == *selected {
-                    let p = ui.painter();
-                    p.rect_filled(r, CornerRadius::same(R_SM), c::NAV_SEL);
-                    p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + 10.0), vec2(3.0, r.height() - 20.0)), CornerRadius::same(1), c::ACCENT);
-                }
-                let room = r.width() - 28.0;
-                clipped(ui, pos2(r.left() + 14.0, r.top() + 8.0), room, &item.title, title_font(), c::TEXT);
-                clipped(ui, pos2(r.left() + 14.0, r.top() + 29.0), room, &item.sub, desc(), c::SUB);
-                if resp.clicked() {
-                    picked = Some(i);
-                }
+            });
+            if let Some(option) = active {
+                ui.ctx().accesskit_node_builder(field.id, |node| node.set_active_descendant(option.accesskit_id()));
             }
             if enter && let Some(&i) = hits.get(*selected) {
-                picked = Some(i);
+                picked = Some((i, false));
             }
         });
-        if let Some(i) = picked {
-            let item = self.search.index[i].clone();
-            self.go(ctx, &item);
-            self.close_search(ctx, false);
+        if let Some((i, by_pointer)) = picked {
+            self.choose(ctx, i, by_pointer);
         } else if shown.should_close() {
             self.close_search(ctx, true);
         }
@@ -1165,9 +1293,300 @@ mod tests {
             assert!(english(&format!("kb_{}", f.id)), "{}", f.id);
         }
         for lang in Lang::ALL {
-            for key in ["search_hint", "search_none", "search_open", "search_tip"] {
+            for key in ["search_count", "search_hint", "search_none", "search_open", "search_tip"] {
                 assert!(crate::texts::find(lang, key).is_some_and(|t| !t.is_empty()), "{}: {key}", lang.code());
             }
         }
+    }
+
+    /// Whether a search for `words` finds the row called `title` among its results.
+    fn finds(app: &App, words: &str, title: &str) -> bool {
+        let items = app.search_items();
+        rank(&items, words, MAX_HITS).iter().any(|&i| items[i].kind == Target::Row && items[i].title == title)
+    }
+
+    /// The row of the index called `title`.
+    fn row_of<'a>(items: &'a [Item], title: &str) -> &'a Item {
+        items.iter().find(|i| i.kind == Target::Row && i.title == title).unwrap_or_else(|| panic!("no row called {title}"))
+    }
+
+    /// A PC read with nothing of a driver or of Resizable BAR (as an older `clancy.exe` leaves it).
+    fn pc() -> Hardware {
+        Hardware {
+            gpu: "NVIDIA GeForce RTX 4070".into(),
+            cpu: String::new(),
+            threads: 0,
+            vram_gb: 12.0,
+            screen_w: 1920,
+            screen_h: 1080,
+            hz: 60,
+            ram_gb: 32.0,
+            driver: None,
+            rebar: None,
+            bar: None,
+            bar_none: false,
+            unsupported: false,
+            gtx: false,
+            refusal: system::Refusal::default(),
+            omm: None,
+            spoofed: None,
+            hdr: None,
+        }
+    }
+
+    /// A frame as [`frame`] runs it, with the nodes of the accessibility tree egui made of it
+    /// (`ctx` has it on).
+    fn tree(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+        let input = egui::RawInput { screen_rect: Some(size()), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.keys(ui.ctx());
+            app.show_search(ui.ctx());
+        });
+        // No window to draw it in.
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default()
+    }
+
+    /// A row that is a list or pills is found by the words of its choices, as its page shows them:
+    /// `borderless` and `fullscreen` reach Window mode, `dlss` the Upscaler on an NVIDIA card and not
+    /// on another (its page has no DLSS there), in the window's language.
+    #[test]
+    fn a_row_is_found_by_the_words_of_its_choices() {
+        let (dir, mut app, _ctx) = window("choices");
+        for words in ["borderless", "fullscreen", "windowed"] {
+            assert!(finds(&app, words, app.t("window")), "{words}");
+        }
+        // HDR is a switch, and its own title: found first, as before.
+        let items = app.search_items();
+        let hdr = &items[rank(&items, "hdr", MAX_HITS)[0]];
+        assert_eq!((hdr.kind, hdr.title.as_str()), (Target::Row, app.t("hdr")));
+        // NVIDIA: DLSS is among the Upscaler's choices and the frame generation's; FSR too, as the page has it.
+        app.has_nvidia = true;
+        assert!(finds(&app, "dlss", app.t("upscaler")));
+        assert!(finds(&app, "dlss quality", app.t("upscaler")));
+        assert!(finds(&app, "dlss", app.t("framegen")));
+        assert!(finds(&app, "fsr", app.t("upscaler")));
+        // Another card: no DLSS in the page, so none in the search; FSR is.
+        app.has_nvidia = false;
+        assert!(!finds(&app, "dlss", app.t("upscaler")));
+        assert!(!finds(&app, "dlss quality", app.t("upscaler")));
+        assert!(!finds(&app, "dlss", app.t("framegen")));
+        assert!(finds(&app, "fsr", app.t("upscaler")));
+        assert!(finds(&app, "fsr balanced", app.t("upscaler")));
+        // The window's language: the words its labels have.
+        app.lang = Lang::Pt;
+        assert!(finds(&app, "sem bordas", app.t("window")));
+        assert!(finds(&app, "tela cheia", app.t("window")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The words of a choice weigh less than the title and more than the place and the note.
+    #[test]
+    fn the_words_of_a_choice_weigh_between_the_title_and_the_note() {
+        let by_title = entry("Borderless mode", "");
+        let by_choice = entry("Window mode", "").choosing(&["Borderless".to_owned(), "Windowed".to_owned()]);
+        let by_place = Item::new(GRAPHICS, "Other", "Graphics \u{203A} Borderless".to_owned(), "", "");
+        let by_note = entry("Another", "Borderless windows.");
+        let items = vec![by_note, by_place, by_choice, by_title];
+        assert_eq!(rank(&items, "borderless", 8), vec![3, 2, 1, 0]);
+        // Every word typed has to be somewhere, and the choices together are one place.
+        assert_eq!(rank(&items, "borderless windowed", 8), vec![2]);
+        assert!(rank(&items, "fullscreen", 8).is_empty());
+        // A row with no choice has no words of them.
+        assert!(entry("Window mode", "").choosing(&[]).c_n.is_empty());
+    }
+
+    /// The choices in the index are the ones the page offers (`choices`, which the page draws from)
+    /// and no others: a switch, a slider (steps of a number) and the frame rate have none.
+    #[test]
+    fn the_index_reads_the_choices_from_the_pages_own_list() {
+        let (dir, mut app, _ctx) = window("choices-page");
+        app.has_nvidia = true;
+        let all = app.items_with(&|_| true);
+        for key in ["vsync", "rate", "screen", "budget", "sens"] {
+            assert!(row_of(&all, app.t(key)).c_n.is_empty(), "{key} is no list");
+        }
+        let mut lists = 0;
+        for r in ROWS.iter().filter(|r| !r.setting.is_empty() && r.setting != "frame_rate") {
+            let (values, labels) = app.choices(r.setting);
+            let item = row_of(&all, app.t(r.title));
+            if labels.is_empty() || slider_steps(&values).is_some() {
+                assert!(item.c_n.is_empty(), "{} has choices in the index and none on its page", r.title);
+                continue;
+            }
+            lists += 1;
+            for label in &labels {
+                assert!(item.c_n.contains(&norm(label)), "{}: {label} is on the page and not in the index", r.title);
+            }
+        }
+        assert!(lists >= 10, "{lists}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rows of the status for Resizable BAR and the driver are in the index only where the page
+    /// draws them: with the PC read, but nothing of either, neither is.
+    #[test]
+    fn the_bar_and_the_driver_are_in_the_index_where_the_status_draws_them() {
+        let (dir, mut app, _ctx) = window("hw-rows");
+        // The status's row and the index's, for a key.
+        let both = |app: &App, key: &str| (app.status_rows().iter().any(|r| r.key == key), app.search_items().iter().any(|i| i.kind == Target::Row && i.title == app.t(key)));
+        // The PC not read yet.
+        assert_eq!(both(&app, "st_rebar"), (false, false));
+        assert_eq!(both(&app, "st_driver"), (false, false));
+        // Read, with nothing said of the BAR and no driver.
+        app.hw = Some(pc());
+        assert_eq!(both(&app, "st_rebar"), (false, false));
+        assert_eq!(both(&app, "st_driver"), (false, false));
+        // The BAR said off, said on, or none on the card.
+        for hw in [Hardware { rebar: Some(false), ..pc() }, Hardware { rebar: Some(true), bar: Some(true), ..pc() }, Hardware { bar_none: true, ..pc() }] {
+            app.hw = Some(hw);
+            assert_eq!(both(&app, "st_rebar"), (true, true));
+            assert_eq!(both(&app, "st_driver"), (false, false));
+        }
+        // A driver, and nothing of the BAR.
+        app.hw = Some(Hardware { driver: Some(system::Driver { version: "560.94".to_owned(), date: (2026, 11, 1), page: "https://example.test/driver" }), ..pc() });
+        assert_eq!(both(&app, "st_driver"), (true, true));
+        assert_eq!(both(&app, "st_rebar"), (false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A result chosen with the pointer holds the page's clicks for 0.3 seconds: the second click of a
+    /// double click is not read by egui (the pointer's moves and the keys are); the hold is over after
+    /// its time and when the box is opened again; a result chosen with Enter holds nothing.
+    #[test]
+    fn the_second_click_of_a_double_click_does_not_reach_the_page() {
+        let (dir, mut app, ctx) = window("double-click");
+        let at = pos2(300.0, 300.0);
+        let click = |time: f64| egui::RawInput {
+            screen_rect: Some(size()),
+            time: Some(time),
+            events: vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: NONE },
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: NONE },
+                egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: NONE },
+            ],
+            ..Default::default()
+        };
+        frame(&mut app, &ctx, press(egui::Key::K, egui::Modifiers::CTRL));
+        let vsync = app.search.index.iter().position(|i| i.kind == Target::Row && i.title == app.t("vsync")).expect("the V-Sync row");
+        let start = ctx.input(|i| i.time);
+        app.choose(&ctx, vsync, true);
+        assert!(!app.search.open);
+        assert_eq!(app.page, GRAPHICS);
+        assert_eq!(app.search.held_until, Some(start + CLICK_HOLD));
+        // Inside the hold: the buttons are taken out, the move and the key stay.
+        let mut held = click(start + 0.05);
+        app.drop_held_clicks(&mut held);
+        assert_eq!(held.events.len(), 2);
+        assert!(!held.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. })));
+        // egui reads a press from the same click when it is not held, and none from the held one.
+        let mut out = ctx.run_ui(click(start + 0.04), |_ui| {});
+        out.textures_delta.clear();
+        assert!(ctx.input(|i| i.pointer.any_pressed()), "the click as it comes");
+        let mut out = ctx.run_ui(held, |_ui| {});
+        out.textures_delta.clear();
+        assert!(!ctx.input(|i| i.pointer.any_pressed()), "the click held");
+        assert_eq!(app.search.held_until, Some(start + CLICK_HOLD), "still held");
+        // After it: the clicks are the page's, and the hold is gone.
+        let mut late = click(start + 0.5);
+        app.drop_held_clicks(&mut late);
+        assert_eq!(late.events.len(), 4);
+        assert_eq!(app.search.held_until, None);
+        // Enter holds nothing; opening the box ends a hold.
+        frame(&mut app, &ctx, press(egui::Key::K, egui::Modifiers::CTRL));
+        app.choose(&ctx, vsync, false);
+        assert_eq!(app.search.held_until, None);
+        frame(&mut app, &ctx, press(egui::Key::K, egui::Modifiers::CTRL));
+        app.choose(&ctx, vsync, true);
+        assert!(app.search.held_until.is_some());
+        frame(&mut app, &ctx, press(egui::Key::K, egui::Modifiers::CTRL));
+        assert!(app.search.open && app.search.held_until.is_none());
+        // Without a time in the input there is nothing to hold by.
+        app.hold_clicks(&ctx);
+        let mut timeless = egui::RawInput { events: click(0.0).events, ..Default::default() };
+        app.drop_held_clicks(&mut timeless);
+        assert_eq!(timeless.events.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A click on a result goes to it, shuts the box and holds the page's clicks (the result is
+    /// found where the accessibility tree says it is drawn).
+    #[test]
+    fn a_click_on_a_result_goes_to_it_and_holds_the_page() {
+        let (dir, mut app, ctx) = window("click");
+        ctx.enable_accesskit();
+        app.page = HOME;
+        frame(&mut app, &ctx, press(egui::Key::K, egui::Modifiers::CTRL));
+        app.search.text = "vsync".to_owned();
+        // The box measures itself in its first frames.
+        for _ in 0..3 {
+            tree(&mut app, &ctx, Vec::new());
+        }
+        let nodes = tree(&mut app, &ctx, Vec::new());
+        let first = nodes.iter().find(|(_, n)| n.role() == egui::Role::ListBoxOption && n.position_in_set() == Some(0)).expect("a result");
+        let b = first.1.bounds().expect("where it is drawn");
+        let at = pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: NONE };
+        tree(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        tree(&mut app, &ctx, vec![button(true)]);
+        assert!(app.search.open, "not by the press");
+        assert!(app.search.held_until.is_none());
+        tree(&mut app, &ctx, vec![button(false)]);
+        assert!(!app.search.open, "the click chose the result");
+        assert_eq!(app.page, GRAPHICS);
+        assert!(app.search.held_until.is_some(), "a choice with the pointer holds the page");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The results are a list in the accessibility tree: named with how many there are (said again
+    /// as they change), each with its place and whether it is the one chosen, and the field names the
+    /// chosen one as the one the keyboard is on, as the arrows move it.
+    #[test]
+    fn the_results_are_announced_as_a_list_with_the_one_chosen() {
+        let (dir, mut app, ctx) = window("announce");
+        ctx.enable_accesskit();
+        app.page = HOME;
+        frame(&mut app, &ctx, press(egui::Key::K, egui::Modifiers::CTRL));
+        app.search.text = "mods".to_owned();
+        for _ in 0..3 {
+            tree(&mut app, &ctx, Vec::new());
+        }
+        let nodes = tree(&mut app, &ctx, Vec::new());
+        let hits = rank(&app.search.index, "mods", MAX_HITS).len();
+        assert!(hits >= 2, "{hits}");
+        let count = fmt(app.t("search_count"), &[&hits.to_string()]);
+        let with = |role: egui::Role| nodes.iter().filter(move |(_, n)| n.role() == role).collect::<Vec<_>>();
+        let lists = with(egui::Role::ListBox);
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].1.label(), Some(count.as_str()));
+        assert_eq!(lists[0].1.size_of_set(), Some(hits));
+        assert!(with(egui::Role::Status).iter().any(|(_, n)| n.label() == Some(count.as_str()) && n.live() == Some(egui::accesskit::Live::Polite)));
+        // One result is the chosen one: the first; the others say they are not.
+        let options = with(egui::Role::ListBoxOption);
+        assert_eq!(options.len(), hits);
+        let chosen: Vec<_> = options.iter().filter(|(_, n)| n.is_selected() == Some(true)).collect();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].1.position_in_set(), Some(0));
+        assert!(options.iter().filter(|(_, n)| n.position_in_set() != Some(0)).all(|(_, n)| n.is_selected() == Some(false)));
+        // The field names it.
+        let field = with(egui::Role::TextInput);
+        assert_eq!(field.len(), 1);
+        assert_eq!(field[0].1.active_descendant(), Some(chosen[0].0));
+        // An arrow moves it, and the field follows.
+        let nodes = tree(&mut app, &ctx, press(egui::Key::ArrowDown, NONE));
+        let now = nodes.iter().find(|(_, n)| n.role() == egui::Role::ListBoxOption && n.is_selected() == Some(true)).expect("one chosen");
+        assert_eq!(now.1.position_in_set(), Some(1));
+        let field = nodes.iter().find(|(_, n)| n.role() == egui::Role::TextInput).expect("the field");
+        assert_eq!(field.1.active_descendant(), Some(now.0));
+        // Nothing found: said too, and there is no list.
+        app.search.text = "zzzzzz".to_owned();
+        for _ in 0..2 {
+            tree(&mut app, &ctx, Vec::new());
+        }
+        let nodes = tree(&mut app, &ctx, Vec::new());
+        assert!(!nodes.iter().any(|(_, n)| n.role() == egui::Role::ListBox));
+        assert!(nodes.iter().any(|(_, n)| n.role() == egui::Role::Status && n.label() == Some(app.t("search_none"))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

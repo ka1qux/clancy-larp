@@ -482,6 +482,7 @@ sdl = Controller Nintendo e altri
 sdl_missing = mancante (scaricalo)
 sdl_note = Per i controller che Windows non riconosce come Xbox: Switch Pro, 8BitDo e altri.\nAttivandolo, scarica subito SDL3 (circa 3 MB) dalla pagina ufficiale.
 sdl_note_more = Per i controller che Windows non riconosce come Xbox: Switch Pro, Switch 2 Pro Controller (solo via cavo USB), 8BitDo e altri. Con questa opzione attiva, un DualSense non ha grilletti adattivi né barra luminosa. I pulsanti vanno per posizione: il pulsante in basso è la A del gioco.
+search_count = Risultati: {0}
 search_hint = Cerca opzioni, per esempio DLSS o limite di frame rate
 search_none = Nessun risultato
 search_open = Cerca
