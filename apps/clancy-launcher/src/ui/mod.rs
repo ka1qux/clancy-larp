@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{cachesize, keymap, nativekeys, deps, donors, mods, optiscaler, options, play, services};
+use crate::{cachesize, clean, keymap, nativekeys, deps, donors, mods, optiscaler, options, play, services, transfer};
 
 mod brand;
 mod theme;
@@ -30,9 +30,13 @@ mod page_advanced;
 mod page_mods;
 mod page_tools;
 mod pages;
+mod search;
+mod share;
 
 use theme::*;
 pub use theme::{fonts, style, window_icon};
+use search::Search;
+use search::changed::ChangedView;
 use widgets::*;
 
 /// The pages: id, text key, glyph.
@@ -46,16 +50,49 @@ const PAGES: [(&str, &str, char); 5] = [
 
 enum Check {
     Idle,
-    Checking(Receiver<Result<Option<Release>, String>>),
+    /// A look under way: its answer, whether the player asked for it (the button, the test
+    /// channel's switch) or the launcher did by itself (the start, the clock, the window's
+    /// return), and what the pages showed before it.
+    Checking {
+        rx: Receiver<Result<Option<Release>, String>>,
+        asked: bool,
+        before: Box<Check>,
+    },
     Latest,
     New(Release),
     Failed(String),
     Dev,
 }
 
+impl Check {
+    /// The newer version known, also while a look for a still newer one is under way: the pages
+    /// keep it (the dot, the block, Home's card, Support's buttons) until that look answers.
+    fn release(&self) -> Option<&Release> {
+        match self {
+            Check::New(r) => Some(r),
+            Check::Checking { before, .. } => before.release(),
+            _ => None,
+        }
+    }
+}
+
+/// What the pages show once a look has failed. A newer version known stays, whoever asked: a look
+/// that could not reach GitHub says nothing against it. Else the player's look says it failed; a look of
+/// the launcher's own is not worth a word (an offline PC at every start), and what was shown stays.
+fn after_failed_look(asked: bool, before: Check, error: String) -> Check {
+    match before {
+        Check::New(_) => before,
+        _ if asked => Check::Failed(error),
+        _ => before,
+    }
+}
+
 enum Work {
     Deps(Vec<deps::Set>),
     Update(Release),
+    /// A clean install of this release (an older one, or the one here again), this version's
+    /// files moved to the backup folder given ([`clean`]).
+    Clean(Release, PathBuf),
     /// The shader cache's contents moved from the first folder into the second.
     MoveCache(PathBuf, PathBuf),
     /// OptiScaler (or MFG Unlocker) installed in `bin`; NVIDIA Streamline fetched first (`true`).
@@ -99,6 +136,8 @@ enum Then {
     /// NVIDIA's shader heap: its file shown (true) or declined; then PLAY goes on.
     NvHeap(bool),
     Update(Release),
+    /// A clean install of this release, into the backup folder named in the question.
+    Clean(Release, PathBuf),
     /// The shader cache's folder emptied.
     ClearCache(PathBuf),
     /// The pipeline folders of other drivers or cards removed.
@@ -110,8 +149,17 @@ enum Then {
     /// The shader cache's contents moved to the folder just chosen.
     MoveCache(PathBuf, PathBuf),
     Reset,
+    /// Every game option (F10) back to its default (Support).
+    ResetGame,
+    /// The changes of an import of settings applied ([`share`]).
+    ImportSettings(share::Import),
     /// The new launcher opened, this one closed (after an update).
     Relaunch,
+    /// The clean install or update cancelled before its swap (its download's folder deleted), and
+    /// the window closed.
+    CancelClose,
+    /// The window closed in the middle of a swap (the next start puts the folder right).
+    ForceClose,
     /// Windows' Performance Options opened (its Advanced tab has the page file).
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
@@ -123,6 +171,8 @@ enum Then {
 /// never leaves) while it held the window, so that nothing took a click.
 struct Dialog {
     text: String,
+    /// What is technical about it, small under the text (none: empty).
+    detail: String,
     kind: Kind,
     ask: Ask,
     yes: Then,
@@ -130,10 +180,28 @@ struct Dialog {
     /// Lines with a box each, shown where [`PICKS`] stands in `text` (1.9): the changes of a
     /// suggestion or a profile, an unticked one left as it is. Empty: a plain question.
     picks: Vec<(String, bool)>,
+    /// A question that Enter does not say yes to ([`App::ask_careful`]): its No has the keyboard at
+    /// first, Enter and Esc answer no, and the arrows and Page keys scroll its detail.
+    careful: bool,
+    /// The keyboard was given to its No (once, as it was shown).
+    focused: bool,
+    /// How far its detail is scrolled (a careful one keeps it, for the keys).
+    scroll: f32,
 }
 
 /// Where a dialog's boxes go in its text.
 const PICKS: &str = "\u{1}";
+
+/// The suggestion for this PC against the choices now: a line a change (the launcher's, then
+/// the game's own options), the PC as named in the question, and its notes (a card under 10 GB,
+/// little RAM), each a paragraph of its own with the blank line after it.
+struct Reco {
+    lines: Vec<String>,
+    changes: Vec<(&'static str, String)>,
+    game: Vec<(&'static str, String)>,
+    pc: String,
+    notes: String,
+}
 
 /// The changes `ours` (the launcher's) then `game` (the game's own) that `keep` leaves ticked:
 /// the boxes stand in that order.
@@ -142,6 +210,26 @@ fn picked<A, B>(ours: Vec<A>, game: Vec<B>, keep: &[bool]) -> (Vec<A>, Vec<B>) {
     let ours = ours.into_iter().enumerate().filter(|(i, _)| keep.get(*i).copied().unwrap_or(true)).map(|(_, x)| x).collect();
     let game = game.into_iter().enumerate().filter(|(i, _)| keep.get(n + *i).copied().unwrap_or(true)).map(|(_, x)| x).collect();
     (ours, game)
+}
+
+/// A clean install's failure in the player's words: `words` are the texts of a source tree, a
+/// running game, a launcher in the game's folder, a link, too little room, files left in the
+/// backup, a folder put back as it was, a folder kept that mixes with Clancy's files, and another
+/// clean install under way (taken before the thread, which has no window).
+fn clean_words(f: clean::Failure, words: [&str; 9]) -> String {
+    let [dev, game, in_game, link, space, stranded, undone, keep, busy] = words;
+    match f {
+        clean::Failure::Refused(clean::Refusal::Keep(p)) => fmt(keep, &[&p.display().to_string()]),
+        clean::Failure::Refused(clean::Refusal::Busy) => busy.to_owned(),
+        clean::Failure::Refused(clean::Refusal::NotPackaged) => dev.to_owned(),
+        clean::Failure::Refused(clean::Refusal::GameRunning) => game.to_owned(),
+        clean::Failure::Refused(clean::Refusal::GameFolder) => in_game.to_owned(),
+        clean::Failure::Refused(clean::Refusal::Path(p)) => fmt(link, &[&p.display().to_string()]),
+        clean::Failure::Refused(clean::Refusal::Space(bytes, at)) => fmt(space, &[&(bytes.div_ceil(1 << 20)).to_string(), &at.display().to_string()]),
+        clean::Failure::Undone(e) => format!("{e}\n\n{undone}"),
+        clean::Failure::Stranded(e, backup) => fmt(stranded, &[&e, &backup.display().to_string()]),
+        clean::Failure::Cancelled => undone.to_owned(),
+    }
 }
 
 pub struct App {
@@ -156,14 +244,25 @@ pub struct App {
     page: usize,
     frames: u32,
     check: Check,
+    /// When the last look for a newer version ended, whatever it found (or that it failed): the
+    /// open launcher looks again from it ([`update::Recheck`]).
+    checked: Option<std::time::Instant>,
+    /// When the last look that got an answer ended: what Support says "checked ... ago" of.
+    looked: Option<std::time::Instant>,
+    /// The window had the keyboard's focus at the last frame (its return to the front starts a look).
+    focused: bool,
     task: Option<Task>,
-    reco_pending_first: bool,
     lang_arg: Option<String>,
     /// The questions and notes waiting, the first one shown.
     dialogs: VecDeque<Dialog>,
     /// The folder picker's answer, while it is open (on a thread of its own).
     /// A folder dialog's answer, and the setting it is for (`game_dir`, `cache_dir`).
     folder_rx: Option<(Receiver<Option<PathBuf>>, &'static str)>,
+    /// The file dialog of Support's Settings, while it is open (it reads a file it was given for an
+    /// import on its own thread too), and what it came back with.
+    settings_rx: Option<Receiver<Option<share::Picked>>>,
+    /// The monitors as Windows lists them, asked again after a few seconds ([`App::displays_now`]).
+    displays: std::cell::RefCell<Option<(std::time::Instant, Vec<system::Display>)>>,
     /// When the power state was last read, and why Windows holds the PC back (`power_r_*`).
     power: (Option<std::time::Instant>, Option<&'static str>),
     /// When RivaTuner was last looked for, and whether it runs beside OptiScaler's frame generation.
@@ -202,6 +301,133 @@ pub struct App {
     key_wait: Option<(usize, bool)>,
     /// What the key editor's last change did.
     key_note: String,
+    /// The suggestion for this PC waiting on Home's block (D1: offered there, not asked at the
+    /// start): how many of its lines would change something.
+    reco_offer: Option<usize>,
+    /// Home's Status group open, and to be scrolled to once (the footer's "Missing" clicked).
+    status_open: bool,
+    status_scroll: bool,
+    /// Home's update row to be scrolled to once (the block's "is out" clicked).
+    upd_scroll: bool,
+    /// The frame rate's "Other" chosen: its number field shown, whatever the number.
+    rate_other: bool,
+    /// Windows shows animations: the supporters' list may move.
+    motion: bool,
+    /// The page of this visit, and the notes shown in a box on it because it is their first
+    /// (kept in `notes_seen` at once, still boxed until the page is left).
+    visit: (usize, Vec<&'static str>),
+    /// The search box (Ctrl+K): its words, its results, what it gives the keyboard back to.
+    search: Search,
+    /// The options changed from their default, kept as a list (the side bar's "Changed (N)"), and
+    /// whether its panel is open.
+    changed: ChangedView,
+    /// Downloads and installs that a choice asked for (an import, the list of changed options) while
+    /// another was under way: the window runs one task at a time, these start in their turn.
+    queued: VecDeque<Work>,
+    /// Support's list of the published versions.
+    versions: VersionsView,
+    /// The clean install's or the update's control (cancel, swap begun) and its download's folder,
+    /// while it works; the window's close let through (asked and confirmed); the closes asked for
+    /// during the swap.
+    control: Option<(clean::Control, PathBuf)>,
+    closing: bool,
+    close_tries: u32,
+    /// The close asked for during an update's copy: the window closes once it is done.
+    close_after: bool,
+}
+
+/// What mends a row that is off: the link after its reason, or a Home block's button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fix {
+    /// These DLLs fetched (Home's status row's Get it).
+    Get(deps::Set),
+    /// The game folder picked.
+    Browse,
+    /// Home's Status group, open.
+    Home,
+}
+
+/// Why a row is off (a text key) and what mends it.
+type Off = Option<(&'static str, Option<Fix>)>;
+
+/// A status row's state: fine, worth a look, or in the way of the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dot {
+    Good,
+    Warn,
+    Bad,
+}
+
+impl Dot {
+    fn color(self) -> Color32 {
+        match self {
+            Dot::Good => c::GOOD,
+            Dot::Warn => c::WARN,
+            Dot::Bad => c::BAD,
+        }
+    }
+
+    /// The word of its pill (a text key).
+    fn pill(self) -> &'static str {
+        match self {
+            Dot::Good => "st_pill_ok",
+            Dot::Warn => "st_pill_warn",
+            Dot::Bad => "st_pill_bad",
+        }
+    }
+}
+
+/// A line of Home's status: its name (a text key), its state, what was found (the path or the
+/// detail in its tip) and what mends it.
+#[derive(Clone, Debug)]
+struct StatusRow {
+    key: &'static str,
+    dot: Dot,
+    value: String,
+    tip: String,
+    fix: Option<Fix>,
+}
+
+/// The DLLs a folder without the Agility SDK is offered at once (Home's block, PLAY): the SDK,
+/// FSR and, on an NVIDIA card, DLSS, each where it is not here yet.
+fn deps_bundle(agility: bool, fsr: bool, dlss_all: bool, nvidia: bool) -> Vec<deps::Set> {
+    let mut sets = Vec::new();
+    if !agility {
+        sets.push(deps::Set::Agility);
+    }
+    if !fsr {
+        sets.push(deps::Set::Fsr);
+    }
+    if nvidia && !dlss_all {
+        sets.push(deps::Set::Dlss);
+    }
+    sets
+}
+
+/// The first of what PLAY needs that is missing (its status row's key), as the footer names it:
+/// the layer, the Agility SDK, the game's folder.
+fn first_missing(layer: bool, agility: bool, game: bool) -> Option<&'static str> {
+    if !layer {
+        Some("st_layer")
+    } else if !agility {
+        Some("st_agility")
+    } else if !game {
+        Some("st_game")
+    } else {
+        None
+    }
+}
+
+/// Enter pressed (no modifier) for PLAY: not while egui has a widget in the keyboard's focus
+/// (a text field being typed in, whose Enter ends the typing; a control reached by Tab, which
+/// Enter presses).
+fn enter_plays(ctx: &egui::Context) -> bool {
+    // A fresh press only: an Enter held on after it chose a search result (or a folder) repeats,
+    // and a repeat must not start the game.
+    let pressed = |i: &egui::InputState| {
+        i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }))
+    };
+    ctx.input(|i| pressed(i) && !i.modifiers.any()) && !ctx.egui_wants_keyboard_input()
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -218,6 +444,18 @@ struct OptionsView {
     error: Option<String>,
 }
 
+/// Support's "Other versions": open or not, the published versions read (and when: kept
+/// [`update::LIST_FRESH`]), the read under way, what it failed with, and a version asked for
+/// before the list came (the card's "Back to").
+#[derive(Default)]
+struct VersionsView {
+    open: bool,
+    list: Option<(std::time::Instant, Vec<update::Listed>)>,
+    rx: Option<Receiver<Result<Vec<update::Listed>, String>>>,
+    error: Option<String>,
+    want: Option<String>,
+}
+
 /// What the Mods page shows of the mods folders.
 #[derive(Clone, Default)]
 struct ModsView {
@@ -230,36 +468,46 @@ struct ModsView {
 }
 
 impl App {
-    pub fn new(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
-        let first_open = !root.ini().is_file();
+    pub fn new(root: Root, lang_arg: Option<String>, page_arg: Option<usize>) -> App {
+        let layer = root.layer.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(system::hardware(layer.as_ref()));
+        });
+        let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg(), system::animations_on());
+        app.take_f10_changes();
+        app
+    }
+
+    /// The window's state for `root`, the hardware coming from `hw_rx`.
+    fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool, motion: bool) -> App {
         let s = Settings::load(&root.ini());
         root.with_data(s.get("data_dir"));
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
         let last = s.get("last_tab");
         let last = pages::page_of_old(last).unwrap_or(last);
         let page = page_arg.filter(|&p| p < PAGES.len()).unwrap_or_else(|| PAGES.iter().position(|p| p.0 == last).unwrap_or(0));
-        let layer = root.layer.clone();
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(system::hardware(layer.as_ref()));
-        });
         let check = if !root.packaged { Check::Dev } else { Check::Idle };
-        let mut app = App {
+        App {
             saved: s.clone(),
             s,
             lang,
-            has_nvidia: system::has_nvidia(),
-            has_intel_mfg: system::has_intel_mfg(),
+            has_nvidia,
+            has_intel_mfg,
             hw: None,
-            hw_rx: Some(rx),
+            hw_rx,
             page,
             frames: 0,
             check,
+            checked: None,
+            looked: None,
+            focused: true,
             task: None,
-            reco_pending_first: first_open,
             lang_arg,
             dialogs: VecDeque::new(),
             folder_rx: None,
+            settings_rx: None,
+            displays: std::cell::RefCell::new(None),
             power: (None, None),
             rtss: (None, false),
             mods_view: None,
@@ -276,10 +524,111 @@ impl App {
             old_offered: false,
             key_wait: None,
             key_note: String::new(),
+            reco_offer: None,
+            status_open: false,
+            status_scroll: false,
+            upd_scroll: false,
+            rate_other: false,
+            motion,
+            visit: (page, Vec::new()),
+            search: Search::default(),
+            changed: ChangedView::default(),
+            queued: VecDeque::new(),
+            versions: VersionsView::default(),
+            control: None,
+            closing: false,
+            close_tries: 0,
+            close_after: false,
             root,
-        };
-        app.take_f10_changes();
-        app
+        }
+    }
+
+    /// The monitors of the desktop, asked of Windows again only after a few seconds (the pages and the
+    /// list of the changed options ask many times a frame).
+    fn displays_now(&self) -> Vec<system::Display> {
+        let mut slot = self.displays.borrow_mut();
+        if slot.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(5)) {
+            *slot = Some((std::time::Instant::now(), system::displays()));
+        }
+        slot.as_ref().map(|(_, all)| all.clone()).unwrap_or_default()
+    }
+
+    /// This folder's game running (only its own: a game started from another folder uses its
+    /// own files, see [`paths::game_processes_of`]).
+    fn game_running_here(&self) -> bool {
+        self.root.layer.as_ref().is_some_and(|l| !paths::game_processes_of(&l.exe).is_empty())
+    }
+
+    /// What waited in line put away (the window closes, or an update or a clean install ended: it
+    /// was for the files that were). A take-out of the native controls that never ran leaves them
+    /// in the game folder, so their switch goes back to on: it must not say off over files that are
+    /// still there.
+    fn drop_queued(&mut self) {
+        if self.queued.iter().any(|w| matches!(w, Work::NativeKeys(false, _))) {
+            self.s.set("native_keys", "on");
+        }
+        self.queued.clear();
+    }
+
+    /// A folder or a file dialog is open (on a thread of its own): only one at a time.
+    fn picking(&self) -> bool {
+        self.folder_rx.is_some() || self.settings_rx.is_some()
+    }
+
+    /// The DLLs this folder is offered at once ([`deps_bundle`]).
+    fn missing_sets(&self) -> Vec<deps::Set> {
+        let l = self.root.layer.as_ref();
+        deps_bundle(play::has_agility(l), play::has_fsr(l), play::has_dlss_all(l), self.has_nvidia)
+    }
+
+    /// A row's or a block's fix, done.
+    fn apply_fix(&mut self, fix: Fix) {
+        match fix {
+            Fix::Get(set) => {
+                if self.task.is_none() && self.root.layer.is_some() {
+                    self.start_task(Work::Deps(vec![set]));
+                }
+            }
+            Fix::Browse => self.browse_game_dir(),
+            Fix::Home => {
+                self.page = 0;
+                self.status_open = true;
+                self.status_scroll = true;
+            }
+        }
+    }
+
+    /// The folder picker for the game's folder, on a thread of its own (its answer read by `poll`).
+    fn browse_game_dir(&mut self) {
+        if self.picking() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (title, start) = (self.t("browse_desc"), self.s.get("game_dir").to_owned());
+        std::thread::spawn(move || {
+            let _ = tx.send(paths::pick_folder(title, &start, false));
+        });
+        self.folder_rx = Some((rx, "game_dir"));
+    }
+
+    /// A standing note of the page (`name` in `notes_seen`, `key` its text) that came from
+    /// players' questions: in a box at its first visit, then a plain note.
+    fn first_visit_note(&mut self, ui: &mut egui::Ui, name: &'static str, key: &str) {
+        let seen: Vec<&str> = self.s.get("notes_seen").split(',').filter(|n| !n.is_empty()).collect();
+        if !seen.contains(&name) {
+            let mut all = seen.join(",");
+            if !all.is_empty() {
+                all.push(',');
+            }
+            all.push_str(name);
+            self.s.set("notes_seen", all);
+            self.visit.1.push(name);
+        }
+        if self.visit.1.contains(&name) {
+            banner(ui, self.t(key), false);
+        } else {
+            self.foot(ui, key);
+        }
     }
 
     /// The launcher's choices that F10 changed since the last Play ([`play::f10_changes`]), taken
@@ -333,7 +682,7 @@ impl App {
     }
 
     fn say_then(&mut self, text: impl Into<String>, kind: Kind, then: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing, picks: Vec::new() });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing, picks: Vec::new(), careful: false, focused: false, scroll: 0.0 });
     }
 
     /// A question: `yes` follows a Yes, nothing a No.
@@ -342,14 +691,32 @@ impl App {
     }
 
     fn ask_or(&mut self, text: impl Into<String>, kind: Kind, yes: Then, no: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), kind, ask: Ask::YesNo, yes, no, picks: Vec::new() });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::YesNo, yes, no, picks: Vec::new(), careful: false, focused: false, scroll: 0.0 });
+    }
+
+    /// A question with its technical `detail` in small words under it.
+    fn ask_detail(&mut self, text: impl Into<String>, detail: impl Into<String>, kind: Kind, yes: Then) {
+        self.ask(text, kind, yes);
+        if let Some(d) = self.dialogs.back_mut() {
+            d.detail = detail.into();
+        }
+    }
+
+    /// A question for what changes many things at once (an import, the game's options put back):
+    /// Enter does not say yes to it. Its Yes wants a click (or Tab and Space), its No is where the
+    /// keyboard starts, and the arrows and Page keys scroll the changes in its `detail`.
+    fn ask_careful(&mut self, text: impl Into<String>, detail: impl Into<String>, kind: Kind, yes: Then) {
+        self.ask_detail(text, detail, kind, yes);
+        if let Some(d) = self.dialogs.back_mut() {
+            d.careful = true;
+        }
     }
 
     /// A question whose `lines` each have a box, all ticked; `yes` gets only the ticked ones
     /// (a [`Then::Reco`] or [`Then::Profile`], its changes in the lines' order).
     fn ask_picks(&mut self, text: impl Into<String>, lines: Vec<String>, yes: Then) {
         let picks = lines.into_iter().map(|l| (l, true)).collect();
-        self.dialogs.push_back(Dialog { text: text.into(), kind: Kind::Question, ask: Ask::YesNo, yes, no: Then::Nothing, picks });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind: Kind::Question, ask: Ask::YesNo, yes, no: Then::Nothing, picks, careful: false, focused: false, scroll: 0.0 });
     }
 
     /// The first dialog waiting, over the window (which takes nothing else meanwhile); what
@@ -362,50 +729,95 @@ impl App {
         };
         let d = self.dialogs.front_mut()?;
         let ok_only = d.ask == Ask::Ok;
-        let (mark, color) = match d.kind {
-            Kind::Info => ("i", c::SUB),
-            Kind::Question => ("?", c::SUB),
-            Kind::Warning => ("!", Color32::from_rgb(232, 170, 60)),
-            Kind::Error => ("!", c::ACCENT),
+        let careful = d.careful;
+        // A careful question's changes scroll by the keys (taken before the buttons see the arrows).
+        if careful {
+            let none = egui::Modifiers::NONE;
+            let (down, up, page_down, page_up) = ctx.input_mut(|i| (i.consume_key(none, egui::Key::ArrowDown), i.consume_key(none, egui::Key::ArrowUp), i.consume_key(none, egui::Key::PageDown), i.consume_key(none, egui::Key::PageUp)));
+            d.scroll = (d.scroll + 40.0 * (f32::from(down) - f32::from(up)) + 240.0 * (f32::from(page_down) - f32::from(page_up))).max(0.0);
+        }
+        // Its kind as a Segoe glyph on a disc of the kind's colour, faint (the tokens').
+        let (glyph, tone) = match d.kind {
+            Kind::Info => ("\u{E946}", c::SUB),
+            Kind::Question => ("\u{E897}", c::SUB),
+            Kind::Warning => ("\u{E7BA}", c::WARN),
+            Kind::Error => ("\u{E7BA}", c::ACCENT_TEXT),
         };
         let mut answer = None;
-        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(20));
-        let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(150)).show(ctx, |ui| {
+        let frame = egui::Frame::new()
+            .fill(c::CARD)
+            .stroke(Stroke::new(1.0, c::CARD_LINE))
+            .corner_radius(CornerRadius::same(R_MD))
+            .inner_margin(egui::Margin::same(SP_XL as i8))
+            .shadow(shadow_dialog());
+        let shown = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).backdrop_color(c::BACKDROP).show(ctx, |ui| {
             let w = (ctx.content_rect().width() - 120.0).clamp(280.0, 560.0);
             ui.set_width(w);
             let (before, after) = d.text.split_once(PICKS).unwrap_or((&d.text, ""));
             ui.horizontal_top(|ui| {
-                ui.label(RichText::new(mark).font(head_font(22.0)).color(color));
-                ui.add_space(10.0);
+                let (badge, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                ui.painter().circle_filled(badge.center(), 16.0, tone.gamma_multiply(0.16));
+                paint_text(ui, badge.center(), Align2::CENTER_CENTER, glyph, icon(12.0), tone);
+                ui.add_space(SP_MD);
                 ui.vertical(|ui| {
-                    ui.add(egui::Label::new(RichText::new(before.trim_end()).font(body()).color(c::TEXT)).wrap());
+                    // The first sentence is the title, in bold, where there is more under it.
+                    let (title, rest) = first_sentence(before);
+                    if !title.is_empty() && title.chars().count() <= 140 && (!rest.is_empty() || title.chars().count() <= 90) {
+                        ui.add(egui::Label::new(RichText::new(title).font(title_font()).color(c::TEXT)).wrap());
+                        if !rest.is_empty() {
+                            ui.add_space(SP_XS);
+                            ui.add(egui::Label::new(RichText::new(rest).font(body()).color(c::TEXT)).wrap());
+                        }
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(before.trim_end()).font(body()).color(c::TEXT)).wrap());
+                    }
+                    if !d.detail.is_empty() {
+                        ui.add_space(SP_SM);
+                        // A long detail (the changes of an import) scrolls: the box stays inside the window.
+                        let mut area = egui::ScrollArea::vertical().id_salt("detail").max_height((ctx.content_rect().height() - 300.0).max(120.0)).auto_shrink([false, true]);
+                        if careful {
+                            area = area.vertical_scroll_offset(d.scroll);
+                        }
+                        let scrolled = area.show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&d.detail).font(desc()).color(c::SUB)).wrap());
+                        });
+                        if careful {
+                            d.scroll = scrolled.state.clamped_offset().y;
+                        }
+                    }
                     if !d.picks.is_empty() {
-                        ui.add_space(8.0);
+                        ui.add_space(SP_SM);
                         // Long lists scroll: the box stays inside the window.
                         egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 300.0).max(120.0)).show(ui, |ui| {
                             for (line, on) in &mut d.picks {
                                 ui.checkbox(on, RichText::new(line.as_str()).font(body()).color(if *on { c::TEXT } else { c::SUB }));
                             }
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SP_XS);
                         ui.label(RichText::new(&untick).font(desc()).color(c::SUB));
-                        ui.add_space(8.0);
+                        ui.add_space(SP_SM);
                     }
                     if !after.trim().is_empty() {
                         ui.add(egui::Label::new(RichText::new(after.trim_start()).font(body()).color(c::TEXT)).wrap());
                     }
                 });
             });
-            ui.add_space(16.0);
+            ui.add_space(SP_LG);
             // As tall as the buttons (a layout of its own would take the height left).
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
-                if let Some(no) = &no_label
-                    && button(ui, no, false, 96.0, 32.0).clicked()
-                {
-                    answer = Some(false);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), CTL_H), Layout::right_to_left(Align::Center), |ui| {
+                if let Some(no) = &no_label {
+                    let r = button(ui, no, false, 96.0, CTL_H);
+                    // A careful question starts on its No: Enter there is a no.
+                    if careful && !d.focused {
+                        r.request_focus();
+                        d.focused = true;
+                    }
+                    if r.clicked() {
+                        answer = Some(false);
+                    }
                 }
-                ui.add_space(8.0);
-                if button(ui, &yes_label, true, 96.0, 32.0).clicked() {
+                ui.add_space(SP_SM);
+                if button(ui, &yes_label, true, 96.0, CTL_H).clicked() {
                     answer = Some(true);
                 }
             });
@@ -413,7 +825,8 @@ impl App {
         if answer.is_none() {
             let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if enter {
-                answer = Some(true);
+                // Not for a careful question: its Yes is a click, or Tab and Space or Enter on it.
+                answer = (!careful).then_some(true);
             } else if shown.should_close() && !shown.backdrop_response.clicked() {
                 // Escape (a click beside the box does not answer it).
                 answer = Some(ok_only);
@@ -452,8 +865,19 @@ impl App {
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
             Then::Reco(changes, game) => {
+                // The one line of the options put back to the title's own stands for each.
+                let game = system::expand_back_to_default(game);
+                // Ultra turned off puts the game's options back, as its switch does.
+                let was_ultra = self.s.on("quality_ultra");
                 for (k, v) in changes {
                     self.s.set(k, v);
+                }
+                if was_ultra
+                    && !self.s.on("quality_ultra")
+                    && let Some(layer) = &self.root.layer
+                    && let Err(e) = play::ultra_off(layer, self.s.get("game_dir"))
+                {
+                    self.say(format!("{}: {e}", self.t("opt_not_written")), Kind::Warning);
                 }
                 self.write_game_options(&game);
             }
@@ -512,10 +936,17 @@ impl App {
                 self.play(ctx, 5);
             }
             Then::Update(rel) => {
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(fmt(self.t("m_update_bad"), &[self.t("m_close_game")]), Kind::Warning);
                 } else {
                     self.start_task(Work::Update(rel));
+                }
+            }
+            Then::Clean(rel, backup) => {
+                if self.game_running_here() {
+                    self.say(fmt(self.t("m_clean_bad"), &[&rel.version_text(), self.t("m_close_game")]), Kind::Warning);
+                } else {
+                    self.start_task(Work::Clean(rel, backup));
                 }
             }
             Then::ClearCache(dir) => {
@@ -523,7 +954,7 @@ impl App {
                 self.cache_sizes = None;
             }
             Then::RemoveOld(dirs) => {
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
                 } else {
                     let freed = self.cache_sizes.as_ref().map_or(0, |s| s.old_mb);
@@ -538,7 +969,7 @@ impl App {
             }
             Then::DeclineOld(mb) => self.s.set("cache_old_seen", mb.to_string()),
             Then::ClearDriver(dirs) => {
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
                 } else {
                     let stayed: usize = dirs.iter().map(|d| cachesize::empty(d)).sum();
@@ -547,7 +978,7 @@ impl App {
                 }
             }
             Then::MoveCache(from, to) => {
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
                 } else {
                     self.start_task(Work::MoveCache(from, to));
@@ -557,17 +988,37 @@ impl App {
                 let dir = self.s.get("game_dir").to_owned();
                 self.s.reset(&dir);
             }
+            Then::ResetGame => self.reset_game_options(),
+            Then::ImportSettings(import) => self.apply_import(import),
             Then::VirtualMemory => {
                 let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
             }
             Then::OptiScaler(part) => {
-                if paths::game_running() {
+                if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
                 } else {
                     // OptiScaler takes DLSS frame generation's inputs through Streamline: fetched with it.
                     let streamline = part == optiscaler::Part::OptiScaler && !play::has_streamline(self.root.layer.as_ref());
                     self.start_task(Work::OptiScaler(part, streamline));
                 }
+            }
+            Then::CancelClose => {
+                if let Some((control, work)) = &self.control {
+                    control.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if control.is_swapping() {
+                        // Too late: the swap began meanwhile.
+                        self.say(self.t("m_clean_wait"), Kind::Warning);
+                        return;
+                    }
+                    // Only the download's folder in %TEMP%: nothing of the launcher's folder.
+                    let _ = std::fs::remove_dir_all(work);
+                }
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Then::ForceClose => {
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Then::Relaunch => {
                 let _ = self.s.save(&self.root.ini());
@@ -591,7 +1042,8 @@ impl App {
         layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok
     }
 
-    fn start_check(&mut self) {
+    /// A look for a newer version, on a thread of its own; `asked`: the player asked for it.
+    fn start_check(&mut self, asked: bool) {
         if !self.root.packaged {
             self.check = Check::Dev;
             return;
@@ -602,11 +1054,67 @@ impl App {
             let r = if tests { update::latest_with_tests() } else { update::latest() };
             let _ = tx.send(r.map_err(|e| e.to_string()));
         });
-        self.check = Check::Checking(rx);
+        self.begin_check(asked, rx);
+    }
+
+    /// A look under way, its answer to come on `rx`. What the pages showed stays what it was
+    /// before it (a look started over one under way keeps that, and has been asked for if either was).
+    fn begin_check(&mut self, asked: bool, rx: Receiver<Result<Option<Release>, String>>) {
+        let (before, asked) = match std::mem::replace(&mut self.check, Check::Idle) {
+            Check::Checking { before, asked: was, .. } => (before, asked || was),
+            other => (Box::new(other), asked),
+        };
+        self.check = Check::Checking { rx, asked, before };
+    }
+
+    /// The answer of the look under way: a newer version, none, or a failure ([`after_failed_look`]).
+    /// Any answer stamps the look's time, so that a failure waits like the rest.
+    fn end_check(&mut self, answer: Result<Option<Release>, String>) {
+        let now = std::time::Instant::now();
+        self.checked = Some(now);
+        if !matches!(self.check, Check::Checking { .. }) {
+            return;
+        }
+        let Check::Checking { asked, mut before, .. } = std::mem::replace(&mut self.check, Check::Idle) else { return };
+        // A test build known is not kept once the test channel is off (it was turned off, and
+        // this look could not say what the channel without tests has).
+        if matches!(&*before, Check::New(r) if r.is_test()) && !self.s.on("update_tests") {
+            *before = Check::Idle;
+        }
+        let mine = update::order_of(&self.root.version);
+        self.check = match answer {
+            Ok(Some(rel)) if mine.is_some_and(|m| rel.order > m) => {
+                self.looked = Some(now);
+                Check::New(rel)
+            }
+            Ok(_) => {
+                self.looked = Some(now);
+                Check::Latest
+            }
+            Err(e) => after_failed_look(asked, *before, e),
+        };
+    }
+
+    /// What the look for a newer version asks of this frame ([`update::Recheck`]), at `now`, the
+    /// window `focused` or not (both given, so that a test can say them). The game is looked for
+    /// by `poll` once a second ([`Self::game_running_here`] lists the processes at each call).
+    fn recheck_at(&mut self, now: std::time::Instant, focused: bool) -> update::Recheck {
+        let gained = focused && !self.focused;
+        self.focused = focused;
+        update::Recheck {
+            on: self.s.on("update_check"),
+            packaged: self.root.packaged,
+            busy: self.task.is_some() || matches!(self.check, Check::Checking { .. }),
+            known: self.check.release().is_some(),
+            game_running: !self.running.1.is_empty(),
+            focus_gained: gained,
+            since: self.checked.map(|at| now.saturating_duration_since(at)),
+        }
     }
 
     /// The work of the first frames: the window's title bar, the saves of a folder beside, the
-    /// last crash, the update check.
+    /// last crash, the update check. The DLLs a new folder lacks are not asked about here (D1):
+    /// Home's block offers them, and PLAY asks for them only when they are missing.
     fn first_frames(&mut self, ctx: &egui::Context) {
         self.frames += 1;
         if self.frames == 2 {
@@ -616,11 +1124,10 @@ impl App {
         if self.frames != 3 {
             return;
         }
-        self.offer_deps();
         self.offer_saves();
         self.offer_crash();
         if self.s.get("update_check") == "on" {
-            self.start_check();
+            self.start_check(false);
             let (tx, rx) = channel();
             std::thread::spawn(move || {
                 let _ = tx.send(donors::fetch().unwrap_or_default());
@@ -628,22 +1135,6 @@ impl App {
             self.donors.1 = Some(rx);
         }
         ctx.request_repaint();
-    }
-
-    /// No Agility SDK in this folder (a new one): the DLLs from their sources, all at once.
-    fn offer_deps(&mut self) {
-        let layer = self.root.layer.as_ref();
-        if layer.is_none() || play::has_agility(layer) {
-            return;
-        }
-        let mut sets = vec![deps::Set::Agility];
-        if !play::has_fsr(layer) {
-            sets.push(deps::Set::Fsr);
-        }
-        if self.has_nvidia && !play::has_dlss_all(layer) {
-            sets.push(deps::Set::Dlss);
-        }
-        self.ask(self.t("m_deps_first"), Kind::Question, Then::Deps(sets));
     }
 
     fn offer_saves(&mut self) {
@@ -656,7 +1147,7 @@ impl App {
     }
 
     fn import_saves(&mut self, folder: &std::path::Path) {
-        if paths::game_running() {
+        if self.game_running_here() {
             self.say(self.t("m_close_game"), Kind::Warning);
             return;
         }
@@ -672,7 +1163,7 @@ impl App {
 
     /// The title's data of the folder used before copied into the one now chosen ([`Then::CopyData`]).
     fn copy_data(&mut self, from: &std::path::Path, to: &std::path::Path) {
-        if paths::game_running() {
+        if self.game_running_here() {
             self.say(self.t("m_close_game"), Kind::Warning);
             return;
         }
@@ -720,7 +1211,7 @@ impl App {
 
     /// The saves of `from` in place of these, which go to the backups first.
     fn replace_saves(&mut self, from: &std::path::Path) {
-        if paths::game_running() {
+        if self.game_running_here() {
             self.say(self.t("m_close_game"), Kind::Warning);
             return;
         }
@@ -770,13 +1261,37 @@ impl App {
         paths::open(&url);
     }
 
-    /// The suggestion against the choices now; applied if the player says so. `first`: the
-    /// folder's first open (asked once, and only when something would change).
-    /// Offers the suggestion for this PC: `first` at the first start and when the suggestion
-    /// changed since the one this launcher's settings saw (`again`), asked from the Game page
-    /// otherwise. Only the first and the asked one say when nothing would change.
-    fn recommend(&mut self, first: bool, again: bool) {
-        let Some(hw) = self.hw.clone() else { return };
+    /// Home's block offers the suggestion for this PC (D1, not a question at the start): once
+    /// the hardware is read, at the folder's first start or when the suggestion changed since
+    /// the one this launcher's settings saw; where it would change nothing it is taken as seen.
+    fn offer_reco(&mut self) {
+        // By the class of this PC's card (2.0: a card under 10 GB has a version of its own, the
+        // others' did not change); a PC not read, or a card whose memory is not known, is of the
+        // others' class and offered nothing it has seen.
+        let Some(hw) = self.hw.as_ref() else { return };
+        if system::reco_seen(self.s.get("reco_version"), hw) {
+            return;
+        }
+        let version = system::reco_version(hw);
+        match self.reco().map_or(0, |r| r.lines.len()) {
+            0 => self.s.set("reco_version", version),
+            n => self.reco_offer = Some(n),
+        }
+    }
+
+    /// Home's block's suggestion opened: asked now (its boxes), and seen.
+    fn open_reco(&mut self) {
+        // Never seen one (a first start): the first's words; else the one seen has changed.
+        let again = !self.s.get("reco_version").is_empty();
+        self.reco_offer = None;
+        let version = self.hw.as_ref().map_or(system::RECO_VERSION, system::reco_version);
+        self.s.set("reco_version", version);
+        self.recommend(!again, again);
+    }
+
+    /// The suggestion for this PC against the choices now (`None` before the hardware is read).
+    fn reco(&self) -> Option<Reco> {
+        let hw = self.hw.clone()?;
         let mut lines = Vec::new();
         let mut changes = Vec::new();
         for (key, want) in system::recommendation(&hw) {
@@ -796,9 +1311,10 @@ impl App {
                     "sharpening" => self.t("sharpening"),
                     "anisotropy" => self.t("aniso"),
                     "amd_texture_distance" => self.t("tex_distance"),
+                    "quality_ultra" => self.t("ultra"),
                     _ => self.t("texture"),
                 };
-                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "anisotropy" | "amd_texture_distance") {
+                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "anisotropy" | "amd_texture_distance" | "quality_ultra") {
                     let word = |v: &str| self.t(if v == "on" { "on" } else { "off" }).to_owned();
                     (word(&now), word(&want))
                 } else {
@@ -811,7 +1327,17 @@ impl App {
         // The game's own options: the crowd and traffic by the processor, the distances on
         // small cards.
         let mut game = Vec::new();
+        // Under 10 GB (2.0) the options the PS5 Pro profile and ultra quality raise go back to the
+        // title's own: those that may be above it in the file now, said in one line with one box (as
+        // the PS5 Pro profile's), not one line each.
+        let mut back: Vec<&'static str> = Vec::new();
         for (key, want) in system::recommendation_game(&hw) {
+            if system::back_to_default(key) {
+                if system::may_exceed_default(key, &self.game_option(key, "default")) {
+                    back.push(key);
+                }
+                continue;
+            }
             let switch = key == "motion_blur";
             let default = if key.ends_with("_density") {
                 "100%"
@@ -840,8 +1366,18 @@ impl App {
                 game.push((key, want));
             }
         }
-        // A note, not a change: it goes above the boxes.
-        let ram = if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 { format!("{}\n\n", self.t("reco_ram")) } else { String::new() };
+        if !back.is_empty() {
+            lines.push(fmt(self.t("reco_game_default"), &[&back.len().to_string()]));
+            game.push((system::BACK_TO_DEFAULT_KEY, back.join(",")));
+        }
+        // Notes, not changes: they go above the boxes.
+        let mut notes = String::new();
+        if system::under_10_gb(&hw) {
+            notes.push_str(&format!("{}\n\n", self.t("reco_small")));
+        }
+        if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
+            notes.push_str(&format!("{}\n\n", self.t("reco_ram")));
+        }
         // The card's memory and the PC's named as such: a bare "8 GB" beside the card was
         // read as the PC's RAM.
         let mut pc = format!("{} ({})", hw.gpu, fmt(self.t("pc_vram"), &[&format!("{:.0}", hw.vram_gb)]));
@@ -851,6 +1387,15 @@ impl App {
         if hw.ram_gb > 0.0 {
             pc.push_str(&format!(", {}", fmt(self.t("pc_ram"), &[&format!("{:.0}", hw.ram_gb)])));
         }
+        Some(Reco { lines, changes, game, pc, notes })
+    }
+
+    /// The suggestion against the choices now; applied if the player says so. `first`: the
+    /// folder's first start, `again`: the suggestion changed since the one this launcher's
+    /// settings saw (both offered from Home's block, D1), asked from the Game page otherwise.
+    /// Only the asked one says when nothing would change.
+    fn recommend(&mut self, first: bool, again: bool) {
+        let Some(Reco { lines, changes, game, pc, notes }) = self.reco() else { return };
         if changes.is_empty() && game.is_empty() {
             if !first && !again {
                 self.say(fmt(self.t("m_reco_same"), &[&pc]), Kind::Info);
@@ -864,7 +1409,7 @@ impl App {
         } else {
             "m_reco"
         };
-        self.ask_picks(fmt(self.t(key), &[&pc, &format!("{ram}{PICKS}")]), lines, Then::Reco(changes, game));
+        self.ask_picks(fmt(self.t(key), &[&pc, &format!("{notes}{PICKS}")]), lines, Then::Reco(changes, game));
     }
 
     /// The game's own options `values` written into its `settings.ini` (live while it runs).
@@ -987,7 +1532,7 @@ impl App {
             // The monitors of the desktop: the primary first (Windows' own choice), then each by
             // its number, size and name.
             "monitor" => {
-                let all = system::displays();
+                let all = self.displays_now();
                 let mut v = vec![("primary".to_owned(), t("v_mon_primary"))];
                 for (i, d) in all.iter().enumerate() {
                     let mut label = fmt(&t("v_mon_n"), &[&(i + 1).to_string(), &d.width.to_string(), &d.height.to_string(), &d.hz.to_string()]);
@@ -1020,7 +1565,7 @@ impl App {
                 }
                 // The monitor's own size, whatever it is (2560x1600, 5120x2160), where the game
                 // takes it: always full screen.
-                let monitor = system::monitor_resolution(self.s.get("monitor"))
+                let monitor = system::monitor_resolution_of(&self.displays_now(), self.s.get("monitor"))
                     .map(|m| ("monitor".to_owned(), fmt(&t("v_res_monitor"), &[&m.replace('x', " × ")])));
                 std::iter::once(("default".to_owned(), t("v_res_default")))
                     .chain(monitor)
@@ -1125,10 +1670,15 @@ impl App {
     // ---- PLAY ----
 
     /// PLAY from its check `from` on: 0 the game's file, 1 the memory, 2 the Agility SDK, 3
-    /// a game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
+    /// this folder's game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         let Some(layer) = self.root.layer.clone() else { return };
+        // A clean install of this folder under way (another launcher's): its files are moving.
+        if from == 0 && clean::locked(&self.root.dir) {
+            self.say(self.t("m_clean_busy"), Kind::Warning);
+            return;
+        }
         // A card without what the game's pipelines need: said plainly, rather than the game
         // closing at once with no word.
         if from == 0 && self.hw.as_ref().is_some_and(|h| h.unsupported) {
@@ -1177,19 +1727,22 @@ impl App {
             }
             return;
         }
+        // No Agility SDK: the game cannot make its device. The one question about the DLLs
+        // (D1): they are downloaded from a Yes (with FSR, and DLSS on an NVIDIA card, where
+        // missing), and PLAY is pressed again once they are here.
         if from <= 2 && !play::has_agility(Some(&layer)) {
             self.page = 0;
-            self.ask(self.t("m_agility"), Kind::Warning, Then::Play(3));
+            self.status_open = true;
+            let sets = self.missing_sets();
+            self.ask_detail(self.t("m_deps_first"), self.t("m_deps_first_detail"), Kind::Question, Then::Deps(sets));
             return;
         }
+        // This folder's game only: one started from another folder runs on its own files, and
+        // asking about it (any clancy.exe of the PC) stopped a start that would have worked.
         if from <= 3 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
                 self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
-                return;
-            }
-            if paths::game_running() {
-                self.ask(self.t("m_running"), Kind::Warning, Then::Play(4));
                 return;
             }
         }
@@ -1253,7 +1806,7 @@ impl App {
             self.say(self.t("m_folder"), Kind::Warning);
             return;
         }
-        if !paths::game_processes_of(&layer.exe).is_empty() || paths::game_running() {
+        if !paths::game_processes_of(&layer.exe).is_empty() {
             self.say(self.t("m_close_game"), Kind::Warning);
             return;
         }
@@ -1312,6 +1865,11 @@ impl App {
         if self.task.is_some() {
             return;
         }
+        // Another launcher's clean install of this folder: nothing starts until it ends.
+        if clean::locked(&self.root.dir) {
+            self.say(self.t("m_clean_busy"), Kind::Warning);
+            return;
+        }
         let Some(layer) = self.root.layer.clone() else { return };
         let progress: Progress = Arc::new(Mutex::new(String::new()));
         let (tx, rx) = channel();
@@ -1340,8 +1898,31 @@ impl App {
             }
             Work::Update(release) => {
                 let release = release.clone();
+                let control = clean::Control::default();
+                self.control = Some((control.clone(), update::work_dir(&release)));
                 std::thread::spawn(move || {
-                    let _ = tx.send(update::install(&root, &release, &p).map(|()| Vec::new()).map_err(told));
+                    let _ = tx.send(update::install(&root, &release, &p, &control).map(|()| Vec::new()).map_err(told));
+                });
+            }
+            Work::Clean(release, backup) => {
+                let (release, backup) = (release.clone(), backup.clone());
+                // What stays where it is inside the folder: the data, the cache and the game
+                // folders chosen (their default places are kept anyway).
+                let game = PathBuf::from(self.s.get("game_dir").trim());
+                let keep = vec![layer.data.clone(), paths::cache_dir(&layer.home, self.s.get("cache_dir")), game.clone()];
+                let words = ["upd_dev", "m_close_game", "m_clean_in_game", "m_clean_link", "m_clean_space", "m_clean_stranded", "m_clean_undone", "m_clean_keep", "m_clean_busy"].map(|k| self.t(k));
+                let control = clean::Control::default();
+                self.control = Some((control.clone(), clean::work_dir(&release)));
+                std::thread::spawn(move || {
+                    let exe = layer.exe.clone();
+                    let running = move || !paths::game_processes_of(&exe).is_empty();
+                    let checks = clean::Checks { game_running: &running, free: &clean::free_bytes, same_drive: &clean::same_drive };
+                    let work = clean::work_dir(&release);
+                    let size = clancy_net::size(&release.zip_url()).ok();
+                    let game = (!game.as_os_str().is_empty()).then_some(game.as_path());
+                    let result = clean::install(&root, &release, &backup, &keep, game, &update::GitHub, &work, &checks, size, &p, &control);
+                    // The backup's name (`-2` where one of that name was there) for the note.
+                    let _ = tx.send(result.map(|done| vec![done.backup.display().to_string()]).map_err(|f| clean_words(f, words)));
                 });
             }
             Work::MoveCache(from, to) => {
@@ -1406,7 +1987,7 @@ impl App {
         {
             self.cache_sizes_rx = None;
             let seen = self.s.get("cache_old_seen").parse::<u64>().unwrap_or(0);
-            if !self.old_offered && sizes.old_mb >= 3072 && sizes.old_mb >= seen + 2048 && !paths::game_running() {
+            if !self.old_offered && sizes.old_mb >= 3072 && sizes.old_mb >= seen + 2048 && !self.game_running_here() {
                 self.old_offered = true;
                 let text = fmt(self.t("m_cache_old_offer"), &[&cachesize::gb(sizes.old_mb, self.comma())]);
                 self.ask_or(text, Kind::Question, Then::RemoveOld(sizes.old.clone()), Then::DeclineOld(sizes.old_mb));
@@ -1449,37 +2030,53 @@ impl App {
         {
             self.hw = Some(hw);
             self.hw_rx = None;
-            if self.reco_pending_first {
-                self.reco_pending_first = false;
-                self.s.set("reco_version", system::RECO_VERSION);
-                self.recommend(true, false);
-            } else if self.s.get("reco_version") != system::RECO_VERSION {
-                // A launcher updated past a change of the suggestion: offered once again.
-                self.s.set("reco_version", system::RECO_VERSION);
-                self.recommend(false, true);
-            }
+            // The suggestion of a first start, or of a launcher updated past a change of it:
+            // offered on Home's block (D1), not asked over the window.
+            self.offer_reco();
             // Every pipeline held does not fit a card under 10 GB: off there, and not offered
             // (Advanced shows it greyed out).
             if self.hw.as_ref().is_some_and(system::holds_few_pipelines) {
                 self.s.set("pipelines_all", "off");
             }
         }
-        if let Check::Checking(rx) = &self.check
-            && let Ok(r) = rx.try_recv()
-        {
-            let mine = update::order_of(&self.root.version);
-            self.check = match r {
-                Ok(Some(rel)) if mine.is_some_and(|m| rel.order > m) => Check::New(rel),
-                Ok(_) => Check::Latest,
-                Err(e) => Check::Failed(e),
+        if let Check::Checking { rx, .. } = &self.check {
+            // A thread that ended without an answer (it panicked) is a failed look.
+            let answer = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("the look ended without an answer".to_owned())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
             };
+            if let Some(r) = answer {
+                self.end_check(r);
+            }
         }
         let finished = self.task.as_ref().and_then(|t| t.done.try_recv().ok());
         if let Some(result) = finished {
             let task = self.task.take();
+            // An update or a clean install leaves nothing waiting: it was for the files that were.
+            if matches!(task.as_ref().map(|t| &t.work), Some(Work::Update(_) | Work::Clean(..))) {
+                self.drop_queued();
+            }
+            self.control = None;
+            self.close_tries = 0;
             match (task.map(|t| t.work), result) {
                 (Some(Work::Update(rel)), Ok(_)) => {
-                    self.say_then(fmt(self.t("m_update_done"), &[&rel.version_text()]), Kind::Info, Then::Relaunch);
+                    self.installed(&rel);
+                    if self.close_after {
+                        // Asked to close while it copied: closed now (the next start is the new version).
+                        self.closing = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.say_then(fmt(self.t("m_update_done"), &[&rel.version_text()]), Kind::Info, Then::Relaunch);
+                    }
+                }
+                (Some(Work::Clean(rel, backup)), Ok(lines)) => {
+                    self.installed(&rel);
+                    let backup = lines.first().cloned().unwrap_or_else(|| backup.display().to_string());
+                    self.say_then(fmt(self.t("m_clean_done"), &[&rel.version_text(), &backup]), Kind::Info, Then::Relaunch);
+                }
+                (Some(Work::Clean(rel, _)), Err(e)) => {
+                    self.say(fmt(self.t("m_clean_bad"), &[&rel.version_text(), &e]), Kind::Warning);
                 }
                 (Some(Work::Update(_)), Err(e)) => {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
@@ -1522,18 +2119,40 @@ impl App {
                 }
                 _ => {}
             }
+            self.close_after = false;
         }
-        if let Some((rx, key)) = &self.folder_rx
-            && let Ok(picked) = rx.try_recv()
+        // The window closing leaves nothing waiting.
+        if self.closing || self.close_after {
+            self.drop_queued();
+        }
+        // A download or an install asked for while another was under way starts in its turn (it stays
+        // in line while another launcher's clean install holds the folder).
+        if self.task.is_none()
+            && !self.queued.is_empty()
+            && !clean::locked(&self.root.dir)
+            && let Some(work) = self.queued.pop_front()
         {
-            let key = *key;
-            self.folder_rx = None;
-            match (picked, key) {
-                (Some(p), "cache_dir") => self.cache_folder_chosen(p),
-                (Some(p), "data_dir") => self.data_folder_chosen(p),
-                (Some(p), "import") => self.import_picked(&p),
-                (Some(p), _) => self.s.set("game_dir", p.display().to_string().trim_end_matches('\\')),
-                (None, _) => {}
+            self.start_task(work);
+        }
+        self.poll_versions();
+        self.poll_settings_pick();
+        // The folder dialog's answer; a thread that ended without one (it panicked) frees the dialog.
+        if let Some((rx, key)) = &self.folder_rx {
+            let answer = match rx.try_recv() {
+                Ok(picked) => Some(picked),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            };
+            if let Some(picked) = answer {
+                let key = *key;
+                self.folder_rx = None;
+                match (picked, key) {
+                    (Some(p), "cache_dir") => self.cache_folder_chosen(p),
+                    (Some(p), "data_dir") => self.data_folder_chosen(p),
+                    (Some(p), "import") => self.import_picked(&p),
+                    (Some(p), _) => self.s.set("game_dir", p.display().to_string().trim_end_matches('\\')),
+                    (None, _) => {}
+                }
             }
         }
         if let Some(rx) = &self.tdr.1
@@ -1553,18 +2172,193 @@ impl App {
         {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
+        // Left open, the launcher looks for a newer version again (every few hours, and when the
+        // window comes back to the front): on a thread of its own, like the first look.
+        let look = self.recheck_at(std::time::Instant::now(), ctx.input(|i| i.focused));
+        if look.due() {
+            self.start_check(false);
+        }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
+        if self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
 
+    /// An install that worked: the version it replaced kept for Support's "Back to", written at
+    /// once (the relaunch writes the choices again, this with them).
+    fn installed(&mut self, rel: &Release) {
+        // The same version again (Reinstall): there is no version of before.
+        if update::order_of(&self.root.version) == Some(rel.order) {
+            return;
+        }
+        self.s.set("prev_version", self.root.version.as_str());
+        self.save_choices();
+    }
+
+    /// What the start found of a clean install cut short ([`clean::recover`]), said.
+    pub fn recovered(&mut self, list: &[clean::Recovered]) {
+        for r in list {
+            let at = r.backup.display().to_string();
+            match r.outcome {
+                clean::Outcome::Undone => self.say(self.t("m_clean_cut"), Kind::Warning),
+                clean::Outcome::Finished => self.say(self.t("m_clean_cut_done"), Kind::Info),
+                clean::Outcome::Stranded => self.say(fmt(self.t("m_clean_stranded"), &[self.t("m_clean_cut_left"), &at]), Kind::Error),
+                clean::Outcome::Left => self.say(fmt(self.t("m_clean_left"), &[&at]), Kind::Error),
+                clean::Outcome::Retry => self.say(fmt(self.t("m_clean_retry"), &[&at]), Kind::Warning),
+                clean::Outcome::Busy => self.say(self.t("m_clean_busy"), Kind::Warning),
+                clean::Outcome::Reopen => self.say(self.t("m_clean_reopen"), Kind::Warning),
+            }
+        }
+        // `finish` may have written the version of before.
+        let prev = Settings::load(&self.root.ini()).get("prev_version").to_owned();
+        if !prev.is_empty() {
+            self.s.set("prev_version", prev);
+        }
+    }
+
+    /// The window's close held while a clean install or an update works (a launcher closed in the
+    /// middle would leave the folder half swapped), with a word why, once.
+    fn hold_close(&mut self, ctx: &egui::Context) {
+        if self.closing || self.task.is_none() || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let Some((control, _)) = &self.control else { return };
+        let swapping = control.is_swapping();
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // An update's copy has no undoing: held, and closed by itself once it is done.
+        if swapping && matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Update(_))) {
+            self.close_after = true;
+            if !self.dialogs.iter().any(|d| d.text == self.t("m_update_wait")) {
+                self.say(self.t("m_update_wait"), Kind::Info);
+            }
+            return;
+        }
+        let queued = |app: &App, key: &str| app.dialogs.iter().any(|d| d.text == app.t(key));
+        if !swapping {
+            // The download: cancelled and closed, if the player wants (nothing of the folder touched).
+            if !queued(self, "m_clean_cancel") {
+                self.ask(self.t("m_clean_cancel"), Kind::Question, Then::CancelClose);
+            }
+        } else if self.close_tries == 0 {
+            // The swap, which takes seconds: wait for it.
+            self.close_tries += 1;
+            if !queued(self, "m_clean_wait") {
+                self.say(self.t("m_clean_wait"), Kind::Warning);
+            }
+        } else if !queued(self, "m_clean_force") {
+            // Asked again: closed if confirmed (the next start puts the folder right).
+            self.ask(self.t("m_clean_force"), Kind::Warning, Then::ForceClose);
+        }
+    }
+
+    /// Support's list of the published versions open as the window shows (`--versions`, for a picture).
+    pub fn open_versions(&mut self) {
+        self.versions.open = true;
+    }
+
+    /// The version installed before this one, where there is one to go back to.
+    pub(super) fn prev_version(&self) -> Option<String> {
+        let prev = self.s.get("prev_version").trim();
+        (self.root.packaged && update::order_of(prev).is_some() && update::order_of(prev) != update::order_of(&self.root.version)).then(|| prev.to_owned())
+    }
+
+    /// The list of the published versions read, on a thread of its own, unless the one read is
+    /// fresh ([`update::list_fresh`]) or a read is under way.
+    pub(super) fn load_versions(&mut self) {
+        let fresh = self.versions.list.as_ref().is_some_and(|(at, _)| update::list_fresh(*at, std::time::Instant::now()));
+        if fresh || self.versions.rx.is_some() || !self.root.packaged {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::releases().map_err(|e| format!("{e:#}")));
+        });
+        self.versions.error = None;
+        self.versions.rx = Some(rx);
+    }
+
+    /// The list's answer; a version asked for meanwhile (the card's "Back to") asked about.
+    fn poll_versions(&mut self) {
+        let Some(rx) = &self.versions.rx else { return };
+        let answer = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the read ended without an answer".to_owned()),
+        };
+        self.end_versions(answer, std::time::Instant::now());
+    }
+
+    fn end_versions(&mut self, answer: Result<Vec<update::Listed>, String>, now: std::time::Instant) {
+        self.versions.rx = None;
+        match answer {
+            Ok(list) => {
+                self.versions.list = Some((now, list));
+                self.versions.error = None;
+                if let Some(want) = self.versions.want.take() {
+                    self.go_to_version(&want);
+                }
+            }
+            Err(e) => {
+                if self.versions.want.take().is_some() {
+                    self.say(fmt(self.t("upd_list_failed"), &[&e]), Kind::Warning);
+                }
+                self.versions.error = Some(e);
+            }
+        }
+    }
+
+    /// The card's "Back to": the version of before, found in the published list (read first if
+    /// it is not fresh), then asked about as its row would.
+    pub(super) fn back_to(&mut self, version: String) {
+        let fresh = self.versions.list.as_ref().is_some_and(|(at, _)| update::list_fresh(*at, std::time::Instant::now()));
+        if fresh {
+            self.go_to_version(&version);
+        } else {
+            self.versions.want = Some(version);
+            self.load_versions();
+        }
+    }
+
+    fn go_to_version(&mut self, version: &str) {
+        let found = self.versions.list.as_ref().and_then(|(_, list)| list.iter().find(|l| l.release.version_text() == version).cloned());
+        match found {
+            Some(l) => self.ask_version(&l),
+            None => self.say(fmt(self.t("m_back_missing"), &[version]), Kind::Warning),
+        }
+    }
+
+    /// The question for a version of the list: the update for a newer one; for an older one or
+    /// this one again, a clean install, with what stays, the backup's folder and, going back,
+    /// the risk of an older version reading newer files.
+    pub(super) fn ask_version(&mut self, l: &update::Listed) {
+        if self.task.is_some() {
+            return;
+        }
+        let rel = l.release.clone();
+        let mb = (l.size.unwrap_or(18 << 20) as f64 / f64::from(1u32 << 20)).round().max(1.0);
+        let (from, to) = (self.root.version.clone(), rel.version_text());
+        match update::act_of(&from, &rel) {
+            update::Act::Update => {
+                let ask = fmt(self.t("m_update"), &[&from, &to, &format!("{mb:.0}")]);
+                self.ask(ask, Kind::Question, Then::Update(rel));
+            }
+            act => {
+                let backup = clean::backup_dir(&self.root.dir, &from, &paths::stamp_now());
+                let mut ask = if act == update::Act::Reinstall { fmt(self.t("m_reinstall"), &[&to, &format!("{mb:.0}")]) } else { fmt(self.t("m_clean"), &[&from, &to, &format!("{mb:.0}")]) };
+                if act == update::Act::Back {
+                    ask = format!("{ask}\n\n{}", self.t("m_clean_older"));
+                }
+                let detail = fmt(self.t("m_clean_detail"), &[&backup.display().to_string()]);
+                self.ask_detail(ask, detail, if act == update::Act::Back { Kind::Warning } else { Kind::Question }, Then::Clean(rel, backup));
+            }
+        }
+    }
+
     fn on_update(&mut self) {
-        let Check::New(rel) = &self.check else {
-            self.start_check();
+        let Some(rel) = self.check.release().cloned() else {
+            self.start_check(true);
             return;
         };
-        let rel = rel.clone();
         let bytes = clancy_net::size(&rel.zip_url()).unwrap_or(18 << 20);
         let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
         let ask = fmt(self.t("m_update"), &[&self.root.version, &rel.version_text(), &format!("{mb:.0}")]);
@@ -1572,9 +2366,30 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context) -> bool {
-        let mut play = false;
+        // `--search`: the box opens with its words as soon as nothing else is being asked.
+        if self.search.start.is_some()
+            && self.dialogs.is_empty()
+            && let Some(text) = self.search.start.take()
+        {
+            self.open_search(ctx);
+            self.search.text = text;
+        }
+        self.open_changed_when_free(ctx);
+        // Ctrl+K and Ctrl+F open the search (taken here, before a text field can use them).
+        let (k, f) = ctx.input_mut(|i| {
+            if i.modifiers.alt {
+                return (false, false);
+            }
+            (i.consume_key(egui::Modifiers::CTRL, egui::Key::K), i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
+        });
+        if k || f {
+            self.open_search(ctx);
+        }
+        let play = enter_plays(ctx);
+        // Over the search the page keys are not taken (nor Enter: it is the box's).
+        let searching = self.search.open || self.changed.open;
         ctx.input(|i| {
-            if i.modifiers.ctrl && !i.modifiers.alt {
+            if i.modifiers.ctrl && !i.modifiers.alt && !searching {
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
                 for (n, k) in keys.iter().enumerate() {
                     if i.key_pressed(*k) {
@@ -1587,37 +2402,46 @@ impl App {
                 if i.key_pressed(egui::Key::PageUp) {
                     self.page = (self.page + PAGES.len() - 1) % PAGES.len();
                 }
-            } else if i.key_pressed(egui::Key::Enter) && !i.modifiers.any() {
-                play = true;
             }
         });
-        play && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
+        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && !self.picking()
     }
 }
 
 use egui::Widget as _;
 
 impl eframe::App for App {
+    /// The pointer's buttons are left out for a moment after a result of the search was chosen with
+    /// the pointer, so that the second click of a double click does not land on the page it goes to.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.drop_held_clicks(raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.first_frames(&ctx);
         self.poll(&ctx);
+        self.hold_close(&ctx);
         let enter = self.keys(&ctx);
-        let nav_w = {
-            let widest = PAGES.iter().map(|p| ctx.fonts_mut(|f| f.layout_no_wrap(self.t(p.1).to_owned(), head_font(12.5), c::TEXT).size().x)).fold(0.0, f32::max);
-            (12.0 + 44.0 + widest + 24.0).max(224.0)
-        };
+        let nav_w = self.nav_width(&ctx);
         // The side bar the window's full height (the mark at its top, the pages, the supporters),
         // then the footer (the status and PLAY) under the page.
         egui::Panel::left("nav").exact_size(nav_w).resizable(false).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.nav(ui));
-        egui::Panel::bottom("footer").exact_size(76.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx, 0.0));
+        egui::Panel::bottom("footer").exact_size(76.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx));
+        // A page left ends its visit: its first-visit boxes are plain notes from then on.
+        if self.visit.0 != self.page {
+            self.visit = (self.page, Vec::new());
+            forget_sections(&ctx);
+        }
+        next_sections(&ctx);
         // The page on a rounded panel of its own, lifted off the window's ground.
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
             egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 22, top: 0, bottom: 20 }).show(ui, |ui| {
-                    ui.set_width((ui.available_width()).max(360.0));
+                    // No wider than CONTENT_W, at the left: a row's title and its control in one glance.
+                    ui.set_width(ui.available_width().clamp(360.0, CONTENT_W));
                     let id = PAGES[self.page].0;
                     if id != "home" {
                         page_title(ui, self.t(PAGES[self.page].1), self.t(&format!("sub_{id}")));
@@ -1633,6 +2457,8 @@ impl eframe::App for App {
             });
             });
         });
+        // What the search asked of the page: its light, or its search for the row, goes on.
+        after_page(&ctx);
         self.s.set("last_tab", PAGES[self.page].0);
         // The mods folders read again when the Mods page is next shown.
         if PAGES[self.page].0 != "game_mods" {
@@ -1641,6 +2467,8 @@ impl eframe::App for App {
         if enter && self.root.layer.is_some() {
             self.play(&ctx, 0);
         }
+        self.show_search(&ctx);
+        self.show_changed(&ctx);
         if let Some(then) = self.show_dialog(&ctx) {
             self.run(then, &ctx);
             ctx.request_repaint();
@@ -1648,5 +2476,959 @@ impl eframe::App for App {
         if self.s != self.saved {
             self.save_choices();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame of `ctx` with `events`, a text field drawn (put in the keyboard's focus at
+    /// `focus`): whether Enter played, as `keys` reads it before the page.
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, focus: bool) -> bool {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events, ..Default::default() };
+        let mut plays = false;
+        let mut text = String::from("D:\\Games\\GTA");
+        let mut out = ctx.run_ui(input, |ui| {
+            plays = enter_plays(ui.ctx());
+            let r = ui.add(egui::TextEdit::singleline(&mut text));
+            if focus {
+                r.request_focus();
+            }
+        });
+        // No window to draw it in.
+        out.textures_delta.clear();
+        plays
+    }
+
+    /// Enter pressed with `modifiers` held (said first, as the window says them).
+    fn enter(modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        // Let go again in the frame, as a keyboard does: egui takes a press of a key still down for a repeat.
+        let key = egui::Key::Enter;
+        vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+            egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+        ]
+    }
+
+    /// UX-8: Enter in the game folder's field (or the typed frame rate) ends the typing, it does
+    /// not start the game; with no field in focus it is PLAY, as before.
+    #[test]
+    fn enter_does_not_play_while_a_text_field_has_the_keyboard() {
+        let none = egui::Modifiers::NONE;
+        // Typing in the field: its Enter is the field's.
+        let ctx = egui::Context::default();
+        frame(&ctx, Vec::new(), true);
+        frame(&ctx, Vec::new(), false);
+        assert!(ctx.text_edit_focused());
+        assert!(!frame(&ctx, enter(none), false));
+        // No field in focus: Enter plays; with a modifier it does not.
+        let ctx = egui::Context::default();
+        frame(&ctx, Vec::new(), false);
+        assert!(frame(&ctx, enter(none), false));
+        assert!(!frame(&ctx, enter(egui::Modifiers::CTRL), false));
+        // An Enter held on (after it chose a search result) repeats: that does not play.
+        let ctx = egui::Context::default();
+        frame(&ctx, Vec::new(), false);
+        let down = || vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: none }];
+        assert!(frame(&ctx, down(), false));
+        assert!(!frame(&ctx, down(), false));
+    }
+
+    #[test]
+    fn a_new_folder_is_offered_the_agility_sdk_with_fsr_and_dlss_on_nvidia_only() {
+        use deps::Set::*;
+        assert_eq!(deps_bundle(false, false, false, false), vec![Agility, Fsr]);
+        assert_eq!(deps_bundle(false, false, false, true), vec![Agility, Fsr, Dlss]);
+        assert_eq!(deps_bundle(false, true, true, true), vec![Agility]);
+        assert_eq!(deps_bundle(true, false, true, true), vec![Fsr]);
+        assert!(deps_bundle(true, true, true, true).is_empty());
+        // No DLSS for a card that is not NVIDIA's, whatever is here.
+        assert!(!deps_bundle(false, false, false, false).contains(&Dlss));
+    }
+
+    /// A launcher folder of its own in the temp folder: `bin\clancy.exe` (an empty file, never
+    /// run here) and a game folder that passes PLAY's first checks, without the Agility SDK.
+    pub(super) fn folder(name: &str) -> (PathBuf, App) {
+        let dir = std::env::temp_dir().join(format!("clancy-launcher-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(dir.join("bin").join("clancy.exe"), b"").unwrap();
+        // Big enough to be no placeholder (1 MB), with the package the game opens first.
+        std::fs::File::create(game.join(paths::GAME_EXE)).unwrap().set_len(2 << 20).unwrap();
+        std::fs::write(game.join("appdata0.rpf"), b"RPF").unwrap();
+        // No hardware thread (it would run clancy.exe), no NVIDIA, no animations.
+        let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false, false, false);
+        app.s.set("game_dir", game.display().to_string());
+        app.s.set("memory_check", "off");
+        app.s.set("update_check", "off");
+        app.s.set("saves_import", "done");
+        (dir, app)
+    }
+
+    /// D1: no question about the DLLs when the window opens; PLAY with the Agility SDK missing
+    /// asks to download it (and FSR), shows Home's status, and starts nothing; the download
+    /// done is said, and the game is not started by itself.
+    #[test]
+    fn the_dlls_are_asked_for_at_play_not_at_the_start() {
+        let (dir, mut app) = folder("play-deps");
+        assert!(app.root.layer.is_some() && !app.ok());
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            app.first_frames(&ctx);
+        }
+        assert!(app.dialogs.is_empty(), "a question at the start");
+        app.play(&ctx, 0);
+        assert_eq!(app.dialogs.len(), 1);
+        let d = app.dialogs.front().unwrap();
+        assert_eq!(d.text, app.t("m_deps_first"));
+        assert!(d.ask == Ask::YesNo);
+        assert!(matches!(&d.yes, Then::Deps(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr]));
+        assert!(matches!(d.no, Then::Nothing));
+        assert_eq!(app.page, 0);
+        assert!(app.status_open);
+        // The download (as its thread would end it): said, and PLAY waits for the player.
+        app.dialogs.clear();
+        let (tx, rx) = channel();
+        tx.send(Ok(vec!["D3D12Core.dll".to_owned()])).unwrap();
+        app.task = Some(Task { work: Work::Deps(vec![deps::Set::Agility]), progress: Arc::new(Mutex::new(String::new())), done: rx });
+        app.poll(&ctx);
+        assert!(app.task.is_none());
+        assert_eq!(app.dialogs.len(), 1);
+        let d = app.dialogs.front().unwrap();
+        assert!(d.text.starts_with(app.t("m_deps_done").split('{').next().unwrap()));
+        assert!(matches!(d.yes, Then::Nothing));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UX-2: the downloads' question is its title, then its size, and the technical words small
+    /// under them.
+    #[test]
+    fn the_downloads_question_is_a_title_with_its_size_under_it() {
+        for lang in Lang::ALL {
+            let (title, rest) = first_sentence(text(lang, "m_deps_first"));
+            assert!(!title.is_empty() && title.chars().count() <= 140, "{}: {title}", lang.code());
+            assert!(rest.contains("120") && rest.contains("240"), "{}: its size: {rest}", lang.code());
+            assert!(text(lang, "m_deps_first_detail").contains("SHA-256"), "{}", lang.code());
+            assert!(!text(lang, "m_deps_first").contains("SHA-256"), "{}", lang.code());
+        }
+    }
+
+    /// 3.2: a dialog of every kind is drawn (a glyph on a disc, its title in bold, its detail), and
+    /// answered by Enter.
+    #[test]
+    fn every_kind_of_dialog_is_drawn_and_answered() {
+        let (dir, mut app) = folder("dialogs");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        for (n, kind) in [Kind::Info, Kind::Question, Kind::Warning, Kind::Error].into_iter().enumerate() {
+            app.ask_detail("Is this a title? Then the rest of it, longer.", "The technical words.", kind, Then::Nothing);
+            app.say("One sentence only.", kind);
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    assert!(app.show_dialog(ui.ctx()).is_none());
+                });
+                out.textures_delta.clear();
+            }
+            // Enter answers the first, then the second.
+            for _ in 0..2 {
+                let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events: vec![enter], ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.show_dialog(ui.ctx());
+                });
+                out.textures_delta.clear();
+            }
+            assert!(app.dialogs.is_empty(), "kind {n} left a dialog");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Enter is never a yes to a careful question (an import, the game's options put back): its No
+    /// has the keyboard, so Enter there is a no; its Yes is a click, or Tab and then Enter; and its
+    /// changes scroll by the arrows and the Page keys, whatever the window's size.
+    #[test]
+    fn a_careful_question_is_not_answered_yes_by_enter_and_its_changes_scroll_by_the_keys() {
+        let (dir, mut app) = folder("careful");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        let detail = (0..200).map(|n| format!("Option {n}: Off  ->  On")).collect::<Vec<_>>().join("\n");
+        let key = |key: egui::Key| {
+            let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            vec![event(true), event(false)]
+        };
+        // A frame of the window's questions with `events`: what the question led to, if it was answered.
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events, ..Default::default() };
+            let mut led = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                if let Some(then) = app.show_dialog(ui.ctx()) {
+                    led = Some(then);
+                }
+            });
+            out.textures_delta.clear();
+            led
+        };
+        app.ask_careful("Apply these? Some change.", detail.clone(), Kind::Question, Then::Reset);
+        assert!(frame(&mut app, Vec::new()).is_none() && frame(&mut app, Vec::new()).is_none());
+        assert!(app.dialogs.front().is_some_and(|d| d.careful && d.focused));
+        // The arrows and the Page keys scroll the changes.
+        for _ in 0..3 {
+            assert!(frame(&mut app, key(egui::Key::ArrowDown)).is_none());
+        }
+        let after_arrows = app.dialogs.front().unwrap().scroll;
+        assert!(after_arrows >= 119.0, "{after_arrows}");
+        assert!(frame(&mut app, key(egui::Key::PageDown)).is_none());
+        assert!(app.dialogs.front().unwrap().scroll > after_arrows);
+        assert!(frame(&mut app, key(egui::Key::ArrowUp)).is_none());
+        // Enter is a no, not a yes.
+        let led = frame(&mut app, key(egui::Key::Enter));
+        assert!(matches!(led, Some(Then::Nothing)), "Enter answered yes");
+        assert!(app.dialogs.is_empty());
+        // Tab to its Yes, then Enter: yes.
+        app.ask_careful("Apply these? Some change.", detail, Kind::Question, Then::Reset);
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert!(frame(&mut app, key(egui::Key::Tab)).is_none());
+        let led = frame(&mut app, key(egui::Key::Enter));
+        assert!(matches!(led, Some(Then::Reset)), "Tab and Enter did not say yes");
+        // An ordinary question keeps its Enter as a yes.
+        app.ask("Plain question?", Kind::Question, Then::Reset);
+        frame(&mut app, Vec::new());
+        frame(&mut app, Vec::new());
+        assert!(matches!(frame(&mut app, key(egui::Key::Enter)), Some(Then::Reset)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UX-10: OptiScaler on a card that is not NVIDIA's, and not installed, is one line (and the
+    /// MFG Unlocker which stands on it the same); on an NVIDIA card both are rows.
+    #[test]
+    fn what_does_not_apply_here_is_one_line() {
+        let (dir, mut app) = folder("na-rows");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        let layer = app.root.layer.clone().unwrap();
+        let height = |app: &mut App| {
+            let mut h = 0.0;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let top = ui.cursor().top();
+                app.optiscaler_cards(ui, &layer, &optiscaler::State::default());
+                h = ui.cursor().top() - top;
+            });
+            out.textures_delta.clear();
+            h
+        };
+        app.has_nvidia = false;
+        let na = height(&mut app);
+        app.has_nvidia = true;
+        let rows = height(&mut app);
+        assert!(na < rows * 0.6, "{na} against {rows}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D3: a note that came from support is a box at its page's first visit only.
+    #[test]
+    fn a_support_note_is_a_box_at_the_first_visit_only() {
+        let (dir, mut app) = folder("notes");
+        let ctx = egui::Context::default();
+        // The banner's glyph is in the icons' font.
+        super::theme::fonts(&ctx, false);
+        let draw = |app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.first_visit_note(ui, "pad", "pad_note"));
+            out.textures_delta.clear();
+        };
+        draw(&mut app);
+        assert_eq!(app.s.get("notes_seen"), "pad");
+        assert_eq!(app.visit.1, vec!["pad"]);
+        // Still this visit: still the box; seen once only.
+        draw(&mut app);
+        assert_eq!(app.s.get("notes_seen"), "pad");
+        assert_eq!(app.visit.1, vec!["pad"]);
+        // Another visit: a plain note.
+        app.visit = (2, Vec::new());
+        draw(&mut app);
+        assert!(app.visit.1.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L3: each frame the window asks [`update::Recheck`] of its own state: the clock of the last
+    /// look, the focus coming back, a task or a look under way, a version known, the game running.
+    #[test]
+    fn the_frame_asks_for_a_look_by_its_clock_and_its_focus() {
+        use std::time::{Duration, Instant};
+        let (dir, mut app) = folder("recheck");
+        let now = Instant::now();
+        let later = |minutes: u64| now + Duration::from_secs(minutes * 60);
+        app.s.set("update_check", "on");
+        assert!(app.root.packaged);
+        // No look yet (the start's own comes first): never, whatever the time.
+        assert!(!app.recheck_at(later(600), true).due());
+        app.checked = Some(now);
+        assert!(!app.recheck_at(later(179), true).due());
+        assert!(app.recheck_at(later(180), true).due());
+        // The window comes back to the front: a look after half an hour, not at 29 minutes; the
+        // frames after it, with the focus held, are not a return.
+        app.recheck_at(later(29), false);
+        let back = app.recheck_at(later(29), true);
+        assert!(back.focus_gained && !back.due());
+        app.recheck_at(later(40), false);
+        let back = app.recheck_at(later(40), true);
+        assert!(back.focus_gained && back.due());
+        assert!(!app.recheck_at(later(41), true).due(), "a held focus is not a return");
+        // A look ended just now is no reason for another, at the return or at any time.
+        app.checked = Some(later(41));
+        app.recheck_at(later(42), false);
+        assert!(!app.recheck_at(later(43), true).due());
+        // Off, or the game running, or a look or a download under way, or a version known.
+        app.checked = Some(now);
+        let late = |app: &mut App| {
+            app.recheck_at(later(300), false);
+            app.recheck_at(later(300), true).due()
+        };
+        assert!(late(&mut app));
+        app.s.set("update_check", "off");
+        assert!(!late(&mut app), "the check is off");
+        app.s.set("update_check", "on");
+        app.running = (Some(now), vec![4242]);
+        assert!(!late(&mut app), "the game runs");
+        app.running = (Some(now), Vec::new());
+        assert!(late(&mut app));
+        let (_tx, rx) = channel();
+        app.check = Check::Checking { rx, asked: false, before: Box::new(Check::Latest) };
+        assert!(!late(&mut app), "a look is under way");
+        app.check = Check::New(update::release_of_tag("v9.9.9").unwrap());
+        assert!(!late(&mut app), "a newer version is known");
+        app.check = Check::Latest;
+        assert!(late(&mut app));
+        let (_done, rx) = channel();
+        app.task = Some(Task { work: Work::Deps(Vec::new()), progress: Arc::new(Mutex::new(String::new())), done: rx });
+        assert!(!late(&mut app), "a download is under way");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A look under way as `app` has it, its thread's answer sent at once (`None`: the thread ended
+    /// without one), and what the window does with it in a frame.
+    fn answered(app: &mut App, ctx: &egui::Context, asked: bool, answer: Option<Result<Option<Release>, String>>) {
+        let (tx, rx) = channel();
+        if let Some(answer) = answer {
+            tx.send(answer).unwrap();
+        }
+        drop(tx);
+        app.begin_check(asked, rx);
+        assert!(matches!(app.check, Check::Checking { .. }));
+        app.poll(ctx);
+    }
+
+    /// R1: a look that cannot reach GitHub gives back the newer version known (the dot, the block,
+    /// Home's card stay; Support's buttons too), however it was asked for; and its time is stamped.
+    #[test]
+    fn a_failed_look_gives_back_the_new_version_known() {
+        use std::time::{Duration, Instant};
+        let (dir, mut app) = folder("recheck-keeps-new");
+        let ctx = egui::Context::default();
+        app.s.set("update_check", "on");
+        let new = update::release_of_tag("v9.9.9").unwrap();
+        let found = Instant::now();
+        for asked in [true, false] {
+            app.check = Check::New(new.clone());
+            app.looked = Some(found);
+            app.checked = None;
+            // While it looks, the pages keep the version shown (the dot on Home, the block).
+            let (tx, rx) = channel();
+            app.begin_check(asked, rx);
+            assert!(matches!(app.check, Check::Checking { .. }));
+            assert_eq!(app.check.release(), Some(&new), "the version is on the pages while it looks");
+            tx.send(Err("offline".to_owned())).unwrap();
+            app.poll(&ctx);
+            assert!(matches!(&app.check, Check::New(r) if *r == new), "asked {asked}: the version is gone");
+            assert!(app.checked.is_some(), "asked {asked}: a failure is stamped");
+            assert_eq!(app.looked, Some(found), "asked {asked}: a failure got no answer");
+            // The same when the thread ends without saying anything.
+            app.check = Check::New(new.clone());
+            answered(&mut app, &ctx, asked, None);
+            assert!(matches!(&app.check, Check::New(r) if *r == new), "asked {asked}: a thread that ended");
+            // A look that finds a still newer one shows that; one that finds the same, the same.
+            let newer = update::release_of_tag("v9.9.10").unwrap();
+            answered(&mut app, &ctx, asked, Some(Ok(Some(newer.clone()))));
+            assert!(matches!(&app.check, Check::New(r) if *r == newer));
+            answered(&mut app, &ctx, asked, Some(Ok(Some(newer.clone()))));
+            assert!(matches!(&app.check, Check::New(r) if *r == newer));
+            assert!(app.looked.is_some_and(|at| at > found), "an answer is the last look");
+        }
+        // And no look of its own follows a minute after the failure.
+        assert!(!app.recheck_at(Instant::now() + Duration::from_secs(60), true).due());
+        // A test build known is dropped when the look that failed was the channel turned off.
+        let test = update::release_of_tag("v9.9.11-test.1").unwrap();
+        app.s.set("update_tests", "on");
+        app.check = Check::New(test.clone());
+        answered(&mut app, &ctx, true, Some(Err("offline".to_owned())));
+        assert!(matches!(&app.check, Check::New(r) if *r == test), "the channel is on: it stays");
+        app.s.set("update_tests", "off");
+        answered(&mut app, &ctx, true, Some(Err("offline".to_owned())));
+        assert!(app.check.release().is_none(), "the channel is off: no test build is offered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R1, N3 and N5: what a failed look leaves is told by who asked. The player's look says it
+    /// failed; the launcher's own (the start, the clock, the window's return) leaves what was
+    /// shown (the newest version said, or nothing said yet), whether its thread answered or not;
+    /// a failure waits its time like any look.
+    #[test]
+    fn only_a_look_the_player_asked_for_says_that_it_failed() {
+        use std::time::{Duration, Instant};
+        let (dir, mut app) = folder("recheck-failed");
+        let ctx = egui::Context::default();
+        app.s.set("update_check", "on");
+        assert!(app.checked.is_none());
+        let failed = |app: &App| matches!(&app.check, Check::Failed(_));
+        for answer in [Some(Err("offline".to_owned())), None] {
+            for (asked, before) in [(true, "latest"), (true, "idle"), (false, "latest"), (false, "idle")] {
+                app.checked = None;
+                app.check = if before == "latest" { Check::Latest } else { Check::Idle };
+                answered(&mut app, &ctx, asked, answer.clone());
+                assert!(app.checked.is_some(), "{asked} {before}: a failure is stamped");
+                assert_eq!(failed(&app), asked, "{asked} {before}: failed said or not");
+                if !asked {
+                    assert_eq!(matches!(app.check, Check::Latest), before == "latest", "{before}: what was shown stays");
+                    assert_eq!(matches!(app.check, Check::Idle), before == "idle", "{before}: what was shown stays");
+                }
+                // Not due a minute after, at the window's return or on the clock; due after the whole interval.
+                app.recheck_at(Instant::now(), false);
+                assert!(!app.recheck_at(Instant::now() + Duration::from_secs(60), true).due());
+                assert!(app.recheck_at(Instant::now() + update::RECHECK_EVERY + Duration::from_secs(5), true).due());
+            }
+        }
+        // A thread that ended is told as it is: "failed" with its words.
+        app.check = Check::Latest;
+        answered(&mut app, &ctx, true, None);
+        assert!(matches!(&app.check, Check::Failed(e) if !e.is_empty()));
+        // A look started over one under way keeps what was shown before that one, and is asked
+        // for if either was.
+        app.check = Check::Latest;
+        let (_a, rx) = channel();
+        app.begin_check(false, rx);
+        let (_b, rx) = channel();
+        app.begin_check(true, rx);
+        assert!(matches!(&app.check, Check::Checking { asked: true, before, .. } if matches!(**before, Check::Latest)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An install that worked keeps the version it replaced (`prev_version`), in `launcher.ini` at
+    /// once and in the choices the relaunch writes; a clean install says where the old files went.
+    /// A failed one keeps nothing.
+    #[test]
+    fn the_version_of_before_is_kept_after_an_install_that_worked() {
+        let (dir, mut app) = folder("prev-version");
+        let ctx = egui::Context::default();
+        app.root.version = "1.9.9".to_owned();
+        let ini = app.root.ini();
+        let done = |app: &mut App, work: Work, result: Result<Vec<String>, String>| {
+            let (tx, rx) = channel();
+            tx.send(result).unwrap();
+            app.task = Some(Task { work, progress: Arc::new(Mutex::new(String::new())), done: rx });
+            app.dialogs.clear();
+            app.poll(&ctx);
+            assert!(app.task.is_none());
+        };
+        let older = update::release_of_tag("v1.9.8").unwrap();
+        let backup = clean::backup_dir(&dir, "1.9.9", "20261218-120000");
+        done(&mut app, Work::Clean(older.clone(), backup.clone()), Err("disk full".to_owned()));
+        assert_eq!(app.s.get("prev_version"), "");
+        assert!(matches!(app.dialogs.front(), Some(d) if d.text.contains("disk full") && matches!(d.yes, Then::Nothing)));
+        done(&mut app, Work::Clean(older.clone(), backup.clone()), Ok(Vec::new()));
+        assert_eq!(app.s.get("prev_version"), "1.9.9");
+        assert_eq!(Settings::load(&ini).get("prev_version"), "1.9.9", "written at once");
+        let d = app.dialogs.front().unwrap();
+        assert_eq!(d.text, fmt(app.t("m_clean_done"), &["1.9.8", &backup.display().to_string()]));
+        assert!(matches!(d.yes, Then::Relaunch));
+        // The update over the folder keeps it as well.
+        app.root.version = "1.9.8".to_owned();
+        done(&mut app, Work::Update(update::release_of_tag("v1.9.10").unwrap()), Ok(Vec::new()));
+        assert_eq!(Settings::load(&ini).get("prev_version"), "1.9.8");
+        assert!(matches!(app.dialogs.front(), Some(d) if matches!(d.yes, Then::Relaunch)));
+        // Shown only in a release folder, for a version that is not this one.
+        app.root.version = "1.9.10".to_owned();
+        assert_eq!(app.prev_version().as_deref(), Some("1.9.8"));
+        app.s.set("prev_version", "1.9.10");
+        assert_eq!(app.prev_version(), None);
+        app.s.set("prev_version", "garbage");
+        assert_eq!(app.prev_version(), None);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The question for each version: the update for a newer one; a clean install for an older
+    /// one (with the line on older versions and a warning's look) or this one again; what stays,
+    /// and the backup's folder in the small words under it.
+    #[test]
+    fn each_version_is_asked_about_as_it_should() {
+        let (dir, mut app) = folder("ask-version");
+        app.root.version = "1.9.9".to_owned();
+        let listed = |tag: &str| update::Listed { release: update::release_of_tag(tag).unwrap(), date: "2026-12-01".into(), size: Some(19 << 20) };
+        app.ask_version(&listed("v1.9.10"));
+        let d = app.dialogs.pop_front().unwrap();
+        assert_eq!(d.text, fmt(app.t("m_update"), &["1.9.9", "1.9.10", "19"]));
+        assert!(matches!(&d.yes, Then::Update(r) if r.version_text() == "1.9.10"));
+        for (tag, older) in [("v1.9.8", true), ("v1.9.9", false)] {
+            app.ask_version(&listed(tag));
+            let d = app.dialogs.pop_front().unwrap();
+            let Then::Clean(r, backup) = &d.yes else { panic!("{tag}: a clean install") };
+            assert_eq!(r.tag, tag);
+            assert_eq!(backup.parent(), Some(dir.join("backups").as_path()));
+            assert!(backup.file_name().unwrap().to_string_lossy().starts_with("before-1.9.9-"), "{}", backup.display());
+            assert_eq!(d.detail, fmt(app.t("m_clean_detail"), &[&backup.display().to_string()]));
+            assert_eq!(d.text.contains(app.t("m_clean_older")), older, "{tag}");
+            assert!(d.text.contains("19 MB"), "{}", d.text);
+            assert!(d.kind == if older { Kind::Warning } else { Kind::Question }, "{tag}");
+        }
+        // Portuguese says what stays in the owner's words.
+        assert!(text(Lang::Pt, "m_clean").contains("Saves, configurações, cache, mods e DLLs baixadas ficam"));
+        assert!(text(Lang::Pt, "m_clean_older").starts_with("Versões mais antigas podem não ler o que a nova gravou; se algo der errado, reinstale a nova"));
+        // Nothing is asked while a task runs.
+        let (_tx, rx) = channel();
+        app.task = Some(Task { work: Work::Deps(Vec::new()), progress: Arc::new(Mutex::new(String::new())), done: rx });
+        app.ask_version(&listed("v1.9.8"));
+        assert!(app.dialogs.is_empty());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The card's "Back to": with the list read less than ten minutes ago, it is asked about at
+    /// once from that list (no new read); a version no longer published is said so.
+    #[test]
+    fn back_to_uses_the_list_kept_and_names_a_version_gone() {
+        let (dir, mut app) = folder("back-to");
+        app.root.version = "1.9.9".to_owned();
+        let listed = |tag: &str| update::Listed { release: update::release_of_tag(tag).unwrap(), date: String::new(), size: None };
+        app.versions.list = Some((std::time::Instant::now(), vec![listed("v1.9.9"), listed("v1.9.8")]));
+        app.back_to("1.9.8".to_owned());
+        assert!(app.versions.rx.is_none(), "the list kept: no read");
+        assert!(matches!(app.dialogs.pop_front(), Some(Dialog { yes: Then::Clean(r, _), .. }) if r.tag == "v1.9.8"));
+        app.back_to("1.9.5".to_owned());
+        assert!(app.versions.rx.is_none());
+        assert_eq!(app.dialogs.pop_front().map(|d| d.text), Some(fmt(app.t("m_back_missing"), &["1.9.5"])));
+        // A list that came while "Back to" waited: asked about then; a failed read says so.
+        app.versions.list = None;
+        app.versions.want = Some("1.9.8".to_owned());
+        app.end_versions(Ok(vec![listed("v1.9.8")]), std::time::Instant::now());
+        assert!(matches!(app.dialogs.pop_front(), Some(Dialog { yes: Then::Clean(..), .. })));
+        app.versions.want = Some("1.9.8".to_owned());
+        app.end_versions(Err("rate limited".to_owned()), std::time::Instant::now());
+        assert!(app.dialogs.pop_front().is_some_and(|d| d.text.contains("rate limited")));
+        assert_eq!(app.versions.error.as_deref(), Some("rate limited"));
+        assert!(app.versions.want.is_none());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clean install's failures in the player's words: each refusal its text, a folder put back
+    /// says so, files left in the backup name it.
+    #[test]
+    fn a_clean_installs_failures_are_told() {
+        let words = ["dev", "game", "in game", "link {0}", "{0} MB on {1}", "{0} / left in {1}", "as it was", "keep {0}", "busy"];
+        let say = |f| clean_words(f, words);
+        assert_eq!(say(clean::Failure::Refused(clean::Refusal::GameRunning)), "game");
+        assert_eq!(say(clean::Failure::Refused(clean::Refusal::Space((1 << 20) + 1, PathBuf::from("D:\\")))), "2 MB on D:\\");
+        assert_eq!(say(clean::Failure::Refused(clean::Refusal::Path(PathBuf::from("C:\\x")))), "link C:\\x");
+        assert_eq!(say(clean::Failure::Undone("disk full".into())), "disk full\n\nas it was");
+        assert_eq!(say(clean::Failure::Stranded("disk full".into(), PathBuf::from("C:\\b"))), "disk full / left in C:\\b");
+        assert_eq!(say(clean::Failure::Refused(clean::Refusal::Keep(PathBuf::from("C:\\g")))), "keep C:\\g");
+        assert_eq!(say(clean::Failure::Refused(clean::Refusal::Busy)), "busy");
+    }
+
+    /// While a clean install works the window's close is held (said once), the same version
+    /// installed again keeps no version of before, another launcher's install holds PLAY and the
+    /// downloads, and what the start put right is said.
+    #[test]
+    fn a_clean_install_holds_the_window_and_the_folder() {
+        let (dir, mut app) = folder("hold");
+        let ctx = egui::Context::default();
+        app.root.version = "1.9.9".to_owned();
+        let same = update::release_of_tag("v1.9.9").unwrap();
+        let backup = clean::backup_dir(&dir, "1.9.9", "20261218-120000");
+        let task = |work: Work, result: Option<Result<Vec<String>, String>>| {
+            let (tx, rx) = channel();
+            if let Some(r) = result {
+                tx.send(r).unwrap();
+            } else {
+                std::mem::forget(tx);
+            }
+            Task { work, progress: Arc::new(Mutex::new(String::new())), done: rx }
+        };
+        // Reinstall: the version of before stays what it was.
+        app.s.set("prev_version", "1.9.7");
+        app.task = Some(task(Work::Clean(same.clone(), backup.clone()), Some(Ok(vec![backup.display().to_string()]))));
+        app.poll(&ctx);
+        assert_eq!(app.s.get("prev_version"), "1.9.7");
+        // The close asked for while it downloads: asked whether to cancel and close.
+        app.dialogs.clear();
+        app.task = Some(task(Work::Clean(same.clone(), backup.clone()), None));
+        let control = clean::Control::default();
+        app.control = Some((control.clone(), dir.join("work")));
+        let close = || egui::RawInput {
+            viewports: std::iter::once((egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() })).collect(),
+            ..Default::default()
+        };
+        let held = |out: &egui::FullOutput| out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose));
+        let frame = |app: &mut App| {
+            let mut out = ctx.run_ui(close(), |ui| app.hold_close(ui.ctx()));
+            let h = held(&out);
+            out.textures_delta.clear();
+            h
+        };
+        assert!(frame(&mut app) && frame(&mut app));
+        assert_eq!(app.dialogs.len(), 1);
+        assert!(matches!(app.dialogs.front(), Some(d) if d.text == app.t("m_clean_cancel") && matches!(d.yes, Then::CancelClose)));
+        // The swap: wait (said once), then, asked again, closed only if confirmed.
+        app.dialogs.clear();
+        control.swapping.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(frame(&mut app) && frame(&mut app) && frame(&mut app));
+        let said: Vec<&str> = app.dialogs.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(said, [app.t("m_clean_wait"), app.t("m_clean_force")]);
+        assert!(matches!(app.dialogs.back(), Some(d) if matches!(d.yes, Then::ForceClose)));
+        app.dialogs.clear();
+        // An update's copy: held with its own words, never forced, and closed by itself at its end.
+        app.task = Some(task(Work::Update(update::release_of_tag("v1.9.10").unwrap()), None));
+        app.close_tries = 0;
+        assert!(frame(&mut app) && frame(&mut app) && frame(&mut app));
+        assert_eq!(app.dialogs.iter().map(|d| d.text.as_str()).collect::<Vec<_>>(), [app.t("m_update_wait")]);
+        assert!(app.close_after);
+        app.dialogs.clear();
+        app.task = Some(task(Work::Update(update::release_of_tag("v1.9.10").unwrap()), Some(Ok(Vec::new()))));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.poll(ui.ctx()));
+        let closed = out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close));
+        out.textures_delta.clear();
+        assert!(closed && app.closing && !app.close_after && app.dialogs.is_empty());
+        app.closing = false;
+        app.task = None;
+        assert!(!frame(&mut app), "nothing working: it closes");
+        // Another launcher's clean install of this folder (its lock held here).
+        let lock = clean::Lock::take(&dir).unwrap();
+        app.dialogs.clear();
+        app.start_task(Work::Deps(Vec::new()));
+        assert!(app.task.is_none());
+        assert_eq!(app.dialogs.pop_front().map(|d| d.text), Some(app.t("m_clean_busy").to_owned()));
+        app.play(&ctx, 0);
+        assert_eq!(app.dialogs.pop_front().map(|d| d.text), Some(app.t("m_clean_busy").to_owned()));
+        drop(lock);
+        assert!(!clean::locked(&dir));
+        // What the start put right, said.
+        let r = |outcome| clean::Recovered { backup: backup.clone(), outcome, relaunch: false };
+        let all = [clean::Outcome::Undone, clean::Outcome::Finished, clean::Outcome::Stranded, clean::Outcome::Left, clean::Outcome::Busy, clean::Outcome::Reopen];
+        app.recovered(&all.map(r));
+        let said: Vec<String> = app.dialogs.drain(..).map(|d| d.text).collect();
+        let at = backup.display().to_string();
+        assert_eq!(
+            said,
+            [
+                app.t("m_clean_cut").to_owned(),
+                app.t("m_clean_cut_done").to_owned(),
+                fmt(app.t("m_clean_stranded"), &[app.t("m_clean_cut_left"), &at]),
+                fmt(app.t("m_clean_left"), &[&at]),
+                app.t("m_clean_busy").to_owned(),
+                app.t("m_clean_reopen").to_owned(),
+            ]
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PC for a test: a card of `vram` GB on a `w` x `h` screen, with nothing read of its driver.
+    fn card(gpu: &str, vram: f64, w: u32, h: u32) -> Hardware {
+        Hardware {
+            gpu: gpu.into(),
+            cpu: String::new(),
+            threads: 0,
+            vram_gb: vram,
+            screen_w: w,
+            screen_h: h,
+            hz: 60,
+            ram_gb: 32.0,
+            driver: None,
+            rebar: None,
+            bar: None,
+            bar_none: false,
+            unsupported: false,
+            gtx: false,
+            refusal: system::Refusal::default(),
+            omm: None,
+            spoofed: None,
+            hdr: None,
+        }
+    }
+
+    /// A launcher folder whose game folder has a title id, so that the game's own options have a
+    /// file: its `settings.ini` with `text` in it.
+    fn folder_with_options(name: &str, text: &str) -> (PathBuf, App, PathBuf) {
+        let (dir, app) = folder(name);
+        std::fs::write(Path::new(app.s.get("game_dir")).join("MicrosoftGame.config"), "<Config><TitleId>7952987A</TitleId></Config>").unwrap();
+        let settings = dir.join("data").join("7952987A").join("settings.ini");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, text).unwrap();
+        (dir, app, settings)
+    }
+
+    /// 2.0: the suggestion for a card under 10 GB says why (one note above the boxes) and lists a
+    /// 1080p output, Balanced, frame generation off, HDR off (Windows' on), and the game's options
+    /// raised back to the title's own in one line; applied, it leaves nothing more to suggest; a
+    /// card of 12 GB gets no note and no such line.
+    #[test]
+    fn the_suggestion_for_a_card_under_10_gb_says_why_and_lists_its_changes() {
+        // The preset of the game is raised in the file.
+        let (dir, mut app, settings) = folder_with_options("reco-under-10", "graphics_quality_preset = 3\r\n");
+        // The player's choices: 1440p, native, frame generation and HDR on.
+        for (key, value) in [("resolution", "2560x1440"), ("upscaler", "dlss native"), ("frame_generation", "dlss 2x"), ("hdr", "on")] {
+            app.s.set(key, value);
+        }
+        let mut pc = card("NVIDIA GeForce RTX 4060", 8.0, 2560, 1440);
+        pc.hdr = Some(true);
+        app.hw = Some(pc);
+        let reco = app.reco().unwrap();
+        let change = |k: &str| reco.changes.iter().find(|c| c.0 == k).map(|c| c.1.as_str());
+        assert_eq!(change("resolution"), Some("1920x1080"));
+        assert_eq!(change("upscaler"), Some("dlss balanced"));
+        assert_eq!(change("frame_generation"), Some("off"));
+        assert_eq!(change("hdr"), Some("off"));
+        // One line and one box for the game's raised options: here the preset alone.
+        let back: Vec<_> = reco.game.iter().filter(|g| g.0 == system::BACK_TO_DEFAULT_KEY).collect();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].1, "graphics_quality_preset");
+        assert_eq!(reco.lines.iter().filter(|l| **l == fmt(app.t("reco_game_default"), &["1"])).count(), 1);
+        assert_eq!(reco.lines.len(), reco.changes.len() + reco.game.len(), "a line for each box");
+        // The reason, once, above the boxes.
+        assert_eq!(reco.notes.matches(app.t("reco_small")).count(), 1);
+        // Applied: the preset is the title's own in the file, and there is nothing left to suggest.
+        let Reco { changes, game, .. } = reco;
+        app.run(Then::Reco(changes, game), &egui::Context::default());
+        let written = std::fs::read_to_string(&settings).unwrap();
+        assert!(written.contains("graphics_quality_preset = default"), "{written}");
+        assert!(!written.contains("graphics_quality_preset = 3"), "{written}");
+        let again = app.reco().unwrap();
+        assert!(again.changes.is_empty() && again.game.is_empty(), "{:?} {:?}", again.changes, again.game);
+        // A card of 12 GB: no note about its memory, no line for the options.
+        app.hw = Some(card("NVIDIA GeForce RTX 4070", 12.0, 2560, 1440));
+        let big = app.reco().unwrap();
+        assert!(!big.notes.contains(app.t("reco_small")));
+        assert!(big.game.iter().all(|g| g.0 != system::BACK_TO_DEFAULT_KEY));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.0: the PS5 Pro profile's options written in the file go back to `default` on a card under
+    /// 10 GB when they are at the top of their scale; a `medium`, a 2 of 0 to 8, the lowest levels,
+    /// motion blur (the suggestion sets it itself) and the options that are not a picture's level
+    /// stay; a card of 12 GB is given none of it, and its file is not touched.
+    #[test]
+    fn the_options_the_ps5_pro_wrote_go_back_to_default_on_a_card_under_10_gb_only() {
+        let ps5: String = system::PS5_PRO.iter().map(|(k, v)| format!("{k} = {v}\r\n")).collect();
+        let (dir, mut app, settings) = folder_with_options("reco-ps5-pro", &ps5);
+        // What stays: the lowest levels (and motion blur off), the `medium`s, the 2 of the
+        // vehicles in high detail and of the sun's screen-space shadows (their scales go to 8 and
+        // 3), and what is not a picture's level (the frame's pace, the game's own features).
+        let stay = [
+            "motion_blur",
+            "rt_directional_shadows",
+            "local_shadow_quality",
+            "shadow_soft_shadows",
+            "directional_shadow_quality",
+            "volumetrics_quality",
+            "texture_streaming_quality",
+            "volumetrics_lighting_quality",
+            "weapon_texture_limit",
+            "timecycle_quality",
+            "vehicle_hd_count",
+            "directional_screen_space_shadow_quality",
+            "desired_fps",
+            "async_compute_enabled",
+            "vrs_enabled",
+            "damage_models_enabled",
+        ];
+        assert!(stay.iter().all(|k| system::PS5_PRO.iter().any(|(p, _)| p == k)));
+        let n = system::PS5_PRO.len() - stay.len();
+        // 12 GB: nothing of these.
+        app.hw = Some(card("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080));
+        let big = app.reco().unwrap();
+        assert!(big.game.is_empty(), "{:?}", big.game);
+        assert!(!big.lines.iter().any(|l| l.starts_with(app.t("reco_game_default").split('{').next().unwrap())));
+        let Reco { changes, game, .. } = big;
+        app.run(Then::Reco(changes, game), &egui::Context::default());
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), ps5);
+        // 8 GB: all in one line, each at `default` when applied.
+        app.hw = Some(card("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080));
+        let reco = app.reco().unwrap();
+        let back = reco.game.iter().find(|g| g.0 == system::BACK_TO_DEFAULT_KEY).expect("the line of the options put back");
+        assert_eq!(back.1.split(',').count(), n);
+        for (key, _) in system::PS5_PRO {
+            assert_eq!(back.1.split(',').any(|b| b == *key), !stay.contains(key), "{key}");
+        }
+        assert_eq!(reco.lines.iter().filter(|l| **l == fmt(app.t("reco_game_default"), &[&n.to_string()])).count(), 1);
+        let Reco { changes, game, .. } = reco;
+        app.run(Then::Reco(changes, game), &egui::Context::default());
+        let written = std::fs::read_to_string(&settings).unwrap();
+        for (key, value) in system::PS5_PRO {
+            let want = if stay.contains(key) { *value } else { "default" };
+            assert_eq!(options::value_in(&written, key).as_deref(), Some(want), "{key}");
+        }
+        // Nothing of them left to suggest.
+        let again = app.reco().unwrap();
+        assert!(again.game.iter().all(|g| g.0 != system::BACK_TO_DEFAULT_KEY), "{:?}", again.game);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.0: the experimental ultra quality on, with its options at ultra in the file: on a card under
+    /// 10 GB the suggestion turns it off and puts each option back to `default`; on a card of 12 GB
+    /// it leaves both as they are.
+    #[test]
+    fn ultra_quality_is_turned_off_and_its_options_put_back_on_a_card_under_10_gb_only() {
+        let ultra: String = play::ULTRA_KEYS.iter().map(|k| format!("{k} = ultra\r\n")).collect();
+        let (dir, mut app, settings) = folder_with_options("reco-ultra", &ultra);
+        app.s.set("quality_ultra", "on");
+        app.hw = Some(card("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080));
+        let big = app.reco().unwrap();
+        assert!(big.changes.iter().all(|c| c.0 != "quality_ultra"));
+        assert!(big.game.iter().all(|g| g.0 != system::BACK_TO_DEFAULT_KEY));
+        app.hw = Some(card("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080));
+        let reco = app.reco().unwrap();
+        assert!(reco.changes.iter().any(|c| c.0 == "quality_ultra" && c.1 == "off"));
+        let back = reco.game.iter().find(|g| g.0 == system::BACK_TO_DEFAULT_KEY).expect("the line of the options put back");
+        assert_eq!(back.1.split(',').count(), play::ULTRA_KEYS.len());
+        let Reco { changes, game, .. } = reco;
+        app.run(Then::Reco(changes, game), &egui::Context::default());
+        assert_eq!(app.s.get("quality_ultra"), "off");
+        let written = std::fs::read_to_string(&settings).unwrap();
+        for key in play::ULTRA_KEYS {
+            assert_eq!(options::value_in(&written, key).as_deref(), Some("default"), "{key}");
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.0: the new suggestion is offered again only to a card under 10 GB: a launcher that saw 7 is
+    /// offered it once on 8 GB (asked, and kept as 8), and nothing on 12 GB or a PC not read.
+    #[test]
+    fn the_new_suggestion_is_offered_again_only_to_cards_under_10_gb() {
+        let (dir, mut app) = folder("reco-version");
+        app.s.set("reco_version", "7");
+        // The PC not read yet: nothing, and nothing kept.
+        app.offer_reco();
+        assert_eq!((app.reco_offer, app.s.get("reco_version")), (None, "7"));
+        // 12 GB, and a card whose memory is not known: the 7 is theirs.
+        for pc in [card("NVIDIA GeForce RTX 4070", 12.0, 2560, 1440), card("?", 0.0, 2560, 1440)] {
+            app.hw = Some(pc);
+            app.offer_reco();
+            assert_eq!((app.reco_offer, app.s.get("reco_version")), (None, "7"));
+        }
+        // 8 GB: offered, and the version is kept only once it is seen.
+        app.hw = Some(card("NVIDIA GeForce RTX 4060", 8.0, 2560, 1440));
+        app.offer_reco();
+        assert!(app.reco_offer.is_some());
+        assert_eq!(app.s.get("reco_version"), "7");
+        app.open_reco();
+        assert_eq!(app.reco_offer, None);
+        assert_eq!(app.s.get("reco_version"), "8");
+        assert_eq!(app.dialogs.len(), 1);
+        assert_eq!(app.dialogs.front().map(|d| d.text.starts_with(app.t("m_reco_new").split('{').next().unwrap())), Some(true), "the changed suggestion's words");
+        // Once: seen, it is not offered again, on this card or a larger one.
+        app.dialogs.clear();
+        app.offer_reco();
+        assert_eq!(app.reco_offer, None);
+        app.hw = Some(card("NVIDIA GeForce RTX 4070", 12.0, 2560, 1440));
+        app.offer_reco();
+        assert_eq!((app.reco_offer, app.s.get("reco_version")), (None, "8"));
+        // A folder that never saw one: offered on a card of any size, as before.
+        app.s.set("reco_version", "");
+        app.offer_reco();
+        assert!(app.reco_offer.is_some());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.0: the Graphics page warns of frame generation on a card under 10 GB wherever its row is
+    /// on (FSR or DLSS here, and chosen): with the button above Performance, without it at
+    /// Performance or lower; the button sets Performance in the upscaler's own family, and the
+    /// page, with each warning on, is drawn.
+    #[test]
+    fn the_frame_generation_warning_is_always_shown_on_a_card_under_10_gb_where_its_row_is_on() {
+        use system::FgWarning;
+        let (dir, mut app) = folder("fg-under-10");
+        app.s.set("frame_generation", "mvfg 2x");
+        app.s.set("upscaler", "fsr quality");
+        // The PC not read yet: nothing to say.
+        assert_eq!(app.spare_upscaler(), None);
+        assert_eq!(app.fg_warning(), None);
+        app.hw = Some(card("AMD Radeon RX 7600", 8.0, 1920, 1080));
+        // Neither FSR nor DLSS in this folder: the layer turns frame generation off, so there is
+        // nothing to warn of.
+        assert!(!app.upscaled());
+        assert_eq!(app.fg_warning(), None);
+        let fsr = dir.join("bin").join("fsr");
+        std::fs::create_dir_all(&fsr).unwrap();
+        std::fs::write(fsr.join("amd_fidelityfx_loader_dx12.dll"), b"").unwrap();
+        assert!(app.upscaled());
+        assert_eq!(app.fg_warning(), Some(FgWarning::Spare("fsr performance".to_owned())));
+        // The page with the warning and its button on is drawn, and nothing is changed by it.
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        let draw = |app: &mut App| {
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| app.page_quality(ui));
+                });
+                out.textures_delta.clear();
+            }
+        };
+        draw(&mut app);
+        assert_eq!((app.s.get("upscaler"), app.s.get("frame_generation")), ("fsr quality", "mvfg 2x"));
+        // At Performance or lower: the warning alone; the game's own anti-aliasing: none (its row is off).
+        for chosen in ["fsr performance", "fsr ultra performance"] {
+            app.s.set("upscaler", chosen);
+            assert_eq!(app.fg_warning(), Some(FgWarning::Plain), "{chosen}");
+            assert_eq!(app.spare_upscaler(), None, "{chosen}");
+            draw(&mut app);
+            assert_eq!((app.s.get("upscaler"), app.s.get("frame_generation")), (chosen, "mvfg 2x"));
+        }
+        app.s.set("upscaler", "game taa");
+        assert_eq!(app.fg_warning(), None);
+        // DLSS chosen on an NVIDIA card, with only FSR's files here: the layer runs the same mode by FSR.
+        app.hw = Some(card("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080));
+        app.s.set("upscaler", "dlss quality");
+        assert!(app.upscaled());
+        assert_eq!(app.fg_warning(), Some(FgWarning::Spare("dlss performance".to_owned())));
+        // Frame generation off: nothing to say, whatever the upscaler.
+        app.s.set("frame_generation", "off");
+        assert_eq!(app.fg_warning(), None);
+        // On a card of 10 GB or more: nothing to say, and the button does nothing.
+        app.s.set("frame_generation", "xess 2x");
+        app.hw = Some(card("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080));
+        assert_eq!(app.fg_warning(), None);
+        app.use_performance();
+        assert_eq!(app.s.get("upscaler"), "dlss quality", "the button does nothing where there is no warning");
+        // The card under 10 GB: the button sets Performance, in the family chosen, and the button is gone.
+        app.hw = Some(card("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080));
+        app.use_performance();
+        assert_eq!(app.s.get("upscaler"), "dlss performance");
+        assert_eq!(app.spare_upscaler(), None);
+        assert_eq!(app.fg_warning(), Some(FgWarning::Plain));
+        // An AMD card is never given DLSS: Performance in FSR's family.
+        app.hw = Some(card("AMD Radeon RX 7600", 8.0, 1920, 1080));
+        app.s.set("upscaler", "fsr balanced");
+        assert_eq!(app.spare_upscaler().as_deref(), Some("fsr performance"));
+        app.use_performance();
+        assert_eq!(app.s.get("upscaler"), "fsr performance");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

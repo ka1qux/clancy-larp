@@ -153,13 +153,15 @@ fn table(lang: Lang) -> &'static std::collections::HashMap<&'static str, &'stati
     })
 }
 
+/// The text of `key` in `lang`, else in English; `None` where there is none (a note's longer
+/// help, `<note>_more`, is kept only for the notes that have one).
+pub fn find(lang: Lang, key: &str) -> Option<&'static str> {
+    table(lang).get(key).or_else(|| table(Lang::En).get(key)).copied()
+}
+
 /// The text of `key` in `lang`, else in English, else the key itself (so that a missing one shows).
 pub fn text(lang: Lang, key: &str) -> &'static str {
-    table(lang)
-        .get(key)
-        .or_else(|| table(Lang::En).get(key))
-        .copied()
-        .unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
+    find(lang, key).unwrap_or_else(|| Box::leak(key.to_owned().into_boxed_str()))
 }
 
 /// `template` with `{n}` (and `{n:...}`) replaced by `args[n]`, already formatted by the caller.
@@ -219,6 +221,103 @@ mod tests {
             let keys: Vec<&str> = file(lang).lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| l.split(" = ").next().unwrap_or("")).collect();
             assert!(keys.windows(2).all(|w| w[0] < w[1]), "{}: sorted, once each", lang.code());
         }
+    }
+
+    /// A note with a tip (`<note>_more`, behind an "i") is a line of its own: the tip is there in
+    /// every language, and the note is one line wide (about 90 characters; Chinese is wider).
+    #[test]
+    fn a_note_with_a_tip_is_a_line() {
+        let tips = |lang: Lang| {
+            let mut keys: Vec<&str> = table(lang).keys().copied().filter(|k| k.ends_with("_more")).collect();
+            keys.sort_unstable();
+            keys
+        };
+        let english = tips(Lang::En);
+        assert!(english.len() > 30, "{}", english.len());
+        for lang in Lang::ALL {
+            assert_eq!(tips(lang), english, "{}: its tips", lang.code());
+            let limit = if matches!(lang, Lang::ZhCn | Lang::ZhTw) { 60 } else { 115 };
+            for key in &english {
+                let note = key.strip_suffix("_more").unwrap_or(key);
+                let (line, more) = (table(lang)[note], table(lang)[key]);
+                assert!(!more.trim().is_empty() && line.trim() != more.trim(), "{}: {key}", lang.code());
+                // A note is a line; under it a second, in sight (a risk, a cost) or the mods' folders,
+                // of two lines at most.
+                let mut lines = line.lines();
+                let first = lines.next().unwrap_or(line);
+                assert!(first.chars().count() <= limit, "{}: {note} is {} characters: {first}", lang.code(), first.chars().count());
+                for second in lines.filter(|l| !l.starts_with('{')) {
+                    assert!(second.chars().count() <= 2 * limit, "{}: {note}'s second line is {} characters: {second}", lang.code(), second.chars().count());
+                }
+                // And every sentence in them is closed.
+                for each in line.lines().filter(|l| !l.starts_with('{')) {
+                    let last = each.trim_end().chars().last().unwrap_or('.');
+                    assert!(".!?。！？".contains(last), "{}: {note} ends in {last:?}: {each}", lang.code());
+                }
+            }
+            for key in ["jump_to", "os_na", "m_deps_first_detail", "upd_idle", "upd_installed", "upd_checked_now", "upd_checked_min", "upd_checked_hour"] {
+                assert!(table(lang).contains_key(key), "{}: {key}", lang.code());
+            }
+        }
+    }
+
+    /// Support's Settings (export and import), the list of the changed options and the reset of the
+    /// game's own options are written in every language, not borrowed from English.
+    #[test]
+    fn the_settings_texts_are_in_every_language() {
+        let keys = [
+            "b_close", "b_set_export", "b_set_import", "chg_back", "chg_back_named", "chg_go", "chg_go_named", "chg_none", "chg_note", "chg_tip", "chg_title", "chg_values", "grp_settings", "m_reset_game",
+            "m_reset_game_done", "m_reset_game_none", "set_export_failed", "set_export_name", "set_exported", "set_exported_no_game", "set_import_ask", "set_import_bad", "set_import_big", "set_import_done",
+            "set_import_name", "set_import_read", "set_import_same", "set_not_text", "t_reset_game", "t_reset_game_note", "t_share", "t_share_note", "t_share_note_more",
+        ];
+        for lang in Lang::ALL {
+            for key in keys {
+                assert!(table(lang).get(key).is_some_and(|t| !t.trim().is_empty()), "{}: {key}", lang.code());
+            }
+        }
+    }
+
+    /// The search box's words (its count of results too, said to a screen reader) are written in
+    /// every language, not borrowed from English.
+    #[test]
+    fn the_search_texts_are_in_every_language() {
+        for lang in Lang::ALL {
+            for key in ["search_count", "search_hint", "search_none", "search_open", "search_tip"] {
+                assert!(table(lang).get(key).is_some_and(|t| !t.trim().is_empty()), "{}: {key}", lang.code());
+            }
+            assert!(table(lang)["search_count"].contains("{0}"), "{}: the count", lang.code());
+        }
+    }
+
+    /// The suggestion's reason for a card under 10 GB and its one line for the game's options put
+    /// back to the default, and the warnings of frame generation on one (with the button of the
+    /// first) are written in every language, not borrowed from English; the notes are a line that
+    /// ends in a stop, and no text gives a number of MB. The memory is in GB in every language, as
+    /// the table's other texts have it.
+    #[test]
+    fn the_small_card_texts_are_in_every_language() {
+        for lang in Lang::ALL {
+            let limit = if matches!(lang, Lang::ZhCn | Lang::ZhTw) { 60 } else { 115 };
+            for key in ["fg_few_gb", "fg_few_gb_low", "fg_few_gb_use", "reco_game_default", "reco_small"] {
+                let t = table(lang).get(key).copied().unwrap_or("");
+                assert!(!t.trim().is_empty() && !t.contains("MB"), "{}: {key}", lang.code());
+                if lang != Lang::En {
+                    assert_ne!(t, table(Lang::En)[key], "{}: {key} is English's", lang.code());
+                }
+            }
+            for key in ["fg_few_gb", "fg_few_gb_low", "reco_small"] {
+                let note = table(lang)[key];
+                assert!(note.chars().count() <= limit, "{}: {key} is {} characters", lang.code(), note.chars().count());
+                assert!(".!?。！？".contains(note.trim_end().chars().last().unwrap_or(' ')), "{}: {key} ends in a stop", lang.code());
+                assert!(!note.contains('\n'), "{}: {key} is one line", lang.code());
+                assert!(!note.contains(" Go") && !note.contains("ГБ"), "{}: {key} says GB", lang.code());
+            }
+            // The count of options in the dialog's line.
+            assert!(table(lang)["reco_game_default"].contains("{0}"), "{}: the count", lang.code());
+        }
+        // The old warning (8 GB or less, any upscaler) and the preset's own label (its options are one
+        // line now) are gone.
+        assert!(table(Lang::En).get("fg_small_card").is_none() && table(Lang::En).get("game_preset").is_none());
     }
 
     #[test]

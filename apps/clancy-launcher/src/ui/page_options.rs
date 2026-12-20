@@ -2,14 +2,21 @@
 
 use super::*;
 
+/// The tab of F10's catalogue that holds the controls (shown on the Controls page).
+pub(super) const CONTROLS_TAB: &str = "look.tab.controls";
+
+/// Whether an option of F10 is a row of the game options (not one the launcher's own pages choose,
+/// `managed`, nor the distances and the crowd, which Graphics draws as rows of their own).
+pub(super) fn shown_in_f10(managed: &[&str], o: &options::Opt) -> bool {
+    !managed.contains(&o.key.as_str()) && !options::DISTANCES.contains(&o.key.as_str()) && !options::POPULATION.contains(&o.key.as_str())
+}
+
 impl App {
-    /// GAME OPTIONS: the options of the menu over the game (F10) that the other pages do not
-    /// choose, by F10's tabs; a change written to F10's file at once ([`options`]).
-    /// The game options' catalog (in the launcher's language, loaded on a thread) and the files
-    /// they are in, their values read again each second; `Err` with the text to show instead
-    /// (`None` while it loads).
-    fn options_ready(&mut self, ui: &egui::Ui) -> Result<(options::Catalog, options::Files), Option<&'static str>> {
-        let Some(layer) = self.root.layer.clone() else { return Err(Some("opt_no_layer")) };
+    /// F10's catalogue, asked of `clancy.exe` once a language (in the launcher's language, on a
+    /// thread of its own) and taken when it comes: the pages that show it ask for it as they are
+    /// drawn, and the search as it opens, so that its options are found before those pages were.
+    pub(super) fn load_catalog(&mut self) {
+        let Some(layer) = self.root.layer.clone() else { return };
         let lang = self.lang;
         let o = &mut self.opts;
         if let Some((l, rx)) = &o.rx
@@ -22,12 +29,24 @@ impl App {
         if o.cat.as_ref().is_none_or(|(l, _)| *l != lang) && o.rx.as_ref().is_none_or(|(l, _)| *l != lang) {
             let (tx, rx) = channel();
             let code = lang.code();
-            let asked = layer.clone();
+            let asked = layer;
             std::thread::spawn(move || {
                 let _ = tx.send(options::load(&asked, code));
             });
             o.rx = Some((lang, rx));
         }
+    }
+
+    /// GAME OPTIONS: the options of the menu over the game (F10) that the other pages do not
+    /// choose, by F10's tabs; a change written to F10's file at once ([`options`]).
+    /// The game options' catalog (in the launcher's language, loaded on a thread) and the files
+    /// they are in, their values read again each second; `Err` with the text to show instead
+    /// (`None` while it loads).
+    fn options_ready(&mut self, ui: &egui::Ui) -> Result<(options::Catalog, options::Files), Option<&'static str>> {
+        let Some(layer) = self.root.layer.clone() else { return Err(Some("opt_no_layer")) };
+        let lang = self.lang;
+        self.load_catalog();
+        let o = &mut self.opts;
         let cat = match &o.cat {
             Some((l, Some(cat))) if *l == lang => cat.clone(),
             Some((l, None)) if *l == lang => return Err(Some("opt_unavailable")),
@@ -48,21 +67,21 @@ impl App {
     }
 
     /// One game option as a row: a slider for steps of a number, else a list; written at once.
-    /// `title` and `note` in place of the catalog's own where given.
-    fn option_row(&mut self, ui: &mut egui::Ui, files: &options::Files, opt: &options::Opt, title: Option<&str>, note: Option<&str>) {
+    /// `title` and `note` (a line, and the rest of it for the tip) in place of the catalog's own
+    /// where given. The catalogue's help is shown by its first sentence, the whole in the tip.
+    fn option_row(&mut self, ui: &mut egui::Ui, files: &options::Files, opt: &options::Opt, title: Option<&str>, note: Option<(&str, &str)>) {
         let values: Vec<String> = opt.values.iter().map(|v| v.0.clone()).collect();
         let labels: Vec<String> = opt.values.iter().map(|v| v.1.clone()).collect();
         let mut cur = self.opts.values.get(opt).to_owned();
-        let note = match note {
-            Some(n) => n.to_owned(),
-            None if opt.when == options::When::Start => format!("{} {}", opt.help, self.t("opt_next_start")),
-            None => opt.help.clone(),
+        let (note, more) = match note {
+            Some((note, more)) => (note.to_owned(), more.to_owned()),
+            None => option_note(&opt.help, (opt.when == options::When::Start).then(|| self.t("opt_next_start"))),
         };
         let mut changed = false;
         // A list that is steps of one number (a field of view, a scale, a budget) is a slider.
         let steps = slider_steps(&values);
         let default_word = self.t("b_default");
-        card(ui, title.unwrap_or(&opt.name), &note, true, |ui| {
+        card_help(ui, title.unwrap_or(&opt.name), Help { note: &note, more: &more, link: None }, None, |ui| {
             changed = match &steps {
                 Some(steps) => step_slider(ui, &values, &labels, steps, &mut cur, default_word),
                 None => picker(ui, &format!("opt_{}", opt.key), &values, &labels, &mut cur, 250.0),
@@ -91,11 +110,11 @@ impl App {
             Err(None) => return,
         };
         let not_written = self.t("opt_not_written");
-        let is_controls = |t: &options::Tab| t.id == "look.tab.controls";
+        let is_controls = |t: &options::Tab| t.id == CONTROLS_TAB;
         let mine: Vec<usize> = (0..cat.tabs.len()).filter(|&n| is_controls(&cat.tabs[n]) == controls).collect();
         let Some(&first_tab) = mine.first() else { return };
         let managed = options::managed(&self.s);
-        let shows = |o: &options::Opt| !managed.contains(&o.key.as_str()) && !options::DISTANCES.contains(&o.key.as_str()) && !options::POPULATION.contains(&o.key.as_str());
+        let shows = |o: &options::Opt| shown_in_f10(&managed, o);
         // Controls: one tab, no buttons; a tab with nothing left to show is not offered.
         let mine: Vec<usize> = mine.into_iter().filter(|&n| cat.tabs[n].sections.iter().any(|s| s.opts.iter().any(&shows))).collect();
         if mine.is_empty() {
@@ -109,11 +128,12 @@ impl App {
             mine.first().copied().unwrap_or(first_tab)
         };
         head(ui, self.t(if controls { "grp_game_controls" } else { "grp_game_options" }), false);
-        banner(ui, self.t("opt_intro"), false);
+        // Standing words, not states: the section's notes (D3; boxes are for what is true now).
+        self.foot(ui, "opt_intro");
         if !controls {
             // The game's own graphics options are tuned by it for the console; a change can show
             // wrong pictures on the PC.
-            banner(ui, self.t("opt_keep_default"), true);
+            self.foot(ui, "opt_keep_default");
             self.opts.tab = at;
         }
         // F10's tabs, as buttons that wrap.
@@ -124,7 +144,8 @@ impl App {
                     let tab = &cat.tabs[n];
                     let sel = self.opts.tab == n;
                     let b = egui::Button::new(RichText::new(&tab.name).font(strong()).color(if sel { c::WHITE } else { c::SUB }))
-                        .fill(if sel { c::ACCENT } else { c::FIELD })
+                        // Small white words: the red that keeps them readable (4.97:1).
+                        .fill(if sel { c::ACCENT_SMALL } else { c::FIELD })
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(8))
                         .min_size(vec2(0.0, 30.0));
@@ -187,22 +208,23 @@ impl App {
         head(ui, self.t("grp_distance"), false);
         for opt in found {
             let (title, note) = match opt.key.as_str() {
-                "object_detail_distance" => (Some(self.t("dist_render").to_owned()), Some(self.t("dist_render_note").to_owned())),
-                "grass_lod" => (Some(self.t("dist_grass").to_owned()), Some(self.t("dist_grass_note").to_owned())),
-                "texture_distance_all" => (Some(self.t("dist_textures").to_owned()), Some(self.t("dist_textures_note").to_owned())),
+                "object_detail_distance" => (Some("dist_render"), Some("dist_render_note")),
+                "grass_lod" => (Some("dist_grass"), Some("dist_grass_note")),
+                "texture_distance_all" => (Some("dist_textures"), Some("dist_textures_note")),
                 _ => (None, None),
             };
-            self.option_row(ui, &files, opt, title.as_deref(), note.as_deref());
+            let note = note.map(|k| (self.t(k), self.more_of(k)));
+            self.option_row(ui, &files, opt, title.map(|k| self.t(k)), note);
         }
         // The crowd and traffic (the layer's own options, live while the game runs).
         if !people.is_empty() {
             head(ui, self.t("grp_population"), false);
             for opt in people {
                 let (title, note) = match opt.key.as_str() {
-                    "crowd_density" => (self.t("dens_crowd").to_owned(), self.t("dens_crowd_note").to_owned()),
-                    _ => (self.t("dens_traffic").to_owned(), self.t("dens_traffic_note").to_owned()),
+                    "crowd_density" => ("dens_crowd", "dens_crowd_note"),
+                    _ => ("dens_traffic", "dens_traffic_note"),
                 };
-                self.option_row(ui, &files, opt, Some(&title), Some(&note));
+                self.option_row(ui, &files, opt, Some(self.t(title)), Some((self.t(note), self.more_of(note))));
             }
         }
         if let Some(e) = &self.opts.error {

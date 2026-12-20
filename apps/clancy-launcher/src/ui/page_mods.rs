@@ -30,7 +30,7 @@ impl App {
         let folders: Vec<String> = view.dirs.iter().map(|d| d.display().to_string()).collect();
         let note = fmt(self.t("mods_folders_note"), &[&folders.join("\n")]);
         let mut act = "";
-        card(ui, self.t("mods_folders"), &note, true, |ui| {
+        card_help(ui, self.t("mods_folders"), Help { note: &note, more: self.more_of("mods_folders_note"), link: None }, None, |ui| {
             if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
                 act = "open";
             }
@@ -38,7 +38,8 @@ impl App {
                 act = "refresh";
             }
         });
-        banner(ui, self.t("mods_trust"), true);
+        // A standing word, not a state: the section's note (D3).
+        self.foot(ui, "mods_trust");
         if view.list.is_empty() {
             banner(ui, self.t("mods_none"), false);
         }
@@ -74,7 +75,7 @@ impl App {
         if let Some((i, on)) = flip
             && let Some(m) = view.list.get(i)
         {
-            if paths::game_running() {
+            if self.game_running_here() {
                 self.say(self.t("m_close_game"), Kind::Warning);
             } else if let Err(e) = mods::set_on(m, on) {
                 self.say(fmt(self.t("m_mod_rename"), &[&m.path().display().to_string(), &e.to_string()]), Kind::Warning);
@@ -102,35 +103,55 @@ impl App {
         if installed && !play::has_streamline(Some(layer)) {
             state = format!("{state}. {}", self.t("os_no_streamline"));
         }
-        let note = format!("{}\n{state}", self.t(if self.has_nvidia { "os_note" } else { "os_note_other" }));
+        // Not for a card that is not NVIDIA's (unless installed: it can always be removed), and
+        // then one line saying so; off while a download works.
+        let usable = self.has_nvidia || installed;
         let mut os_on = installed;
         let mut click: Option<(Part, bool)> = None;
-        card(ui, self.t("os_title"), &note, (self.has_nvidia || installed) && !busy, |ui| {
-            if toggle(ui, &mut os_on, on_word, off_word) {
-                click = Some((Part::OptiScaler, os_on));
-            }
-        });
+        if usable {
+            let note = format!("{}\n{state}", self.t("os_note"));
+            let why = busy.then(|| Why { text: self.t("why_busy"), fix: None });
+            card_help(ui, self.t("os_title"), Help { note: &note, more: self.more_of("os_note"), link: None }, why, |ui| {
+                if toggle(ui, &mut os_on, on_word, off_word) {
+                    click = Some((Part::OptiScaler, os_on));
+                }
+            });
+        } else if st.foreign.is_empty() {
+            na_row(ui, self.t("os_title"), self.t("os_na"));
+        } else {
+            // Files of another OptiScaler are here: what was found is still said, the row off.
+            let why = Some(Why { text: self.t("os_na"), fix: None });
+            card_help(ui, self.t("os_title"), Help::note(&state), why, |ui| {
+                toggle(ui, &mut os_on, on_word, off_word);
+            });
+        }
         let unlocker = st.manifest.unlocker.is_some();
         let mfg_state = match &st.manifest.unlocker {
             Some(v) => fmt(self.t("mfg_state_on"), &[v]),
             None if !st.foreign_unlocker.is_empty() => self.t("mfg_state_foreign").to_owned(),
             None => self.t("os_state_none").to_owned(),
         };
-        let mfg_note = format!("{}\n{mfg_state}", fmt(self.t("mfg_note"), &[optiscaler::UNLOCKER_VERSION]));
+        let mfg_note = format!("{}\n{mfg_state}", self.t("mfg_note"));
+        let mfg_more = fmt(self.t("mfg_note_more"), &[optiscaler::UNLOCKER_VERSION]);
         let mut mfg_on = unlocker;
-        card(ui, self.t("mfg_title"), &mfg_note, (installed || unlocker) && !busy, |ui| {
-            if toggle(ui, &mut mfg_on, on_word, off_word) {
-                click = Some((Part::Unlocker, mfg_on));
-            }
-        });
-        if let Some(task) = &self.task
-            && let Work::OptiScaler(..) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
+        if !usable && !unlocker && st.foreign_unlocker.is_empty() {
+            // It stands on OptiScaler: the same card, the same line.
+            na_row(ui, self.t("mfg_title"), self.t("os_na"));
+        } else {
+            let why = if !(installed || unlocker) {
+                Some(Why { text: self.t("why_needs_os"), fix: None })
+            } else {
+                busy.then(|| Why { text: self.t("why_busy"), fix: None })
+            };
+            card_help(ui, self.t("mfg_title"), Help { note: &mfg_note, more: &mfg_more, link: None }, why, |ui| {
+                if toggle(ui, &mut mfg_on, on_word, off_word) {
+                    click = Some((Part::Unlocker, mfg_on));
+                }
+            });
         }
+        // A download's progress is in the footer, whatever the page.
         let Some((part, on)) = click else { return };
-        if paths::game_running() {
+        if self.game_running_here() {
             self.say(self.t("m_close_game"), Kind::Warning);
             return;
         }
@@ -169,20 +190,20 @@ impl App {
     fn native_keys_card(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("grp_native_keys"), false);
         let was = self.s.on("native_keys");
-        self.toggle_card(ui, "native_keys", "native_keys", "native_keys_note", self.task.is_none() && self.ok());
+        // Off while PLAY lacks something (Home's status, linked) or a download works.
+        let off: Off = if !self.ok() {
+            Some(("why_missing", Some(Fix::Home)))
+        } else if self.task.is_some() {
+            Some(("why_busy", None))
+        } else {
+            None
+        };
+        // The library's credit at the end of the note.
+        let credit = format!("truekeys {} (GPL-3.0)", nativekeys::VERSION);
+        self.toggle_card_link(ui, "native_keys", "native_keys", "native_keys_note", off, Some((&credit, nativekeys::PAGE)));
         if was != self.s.on("native_keys") && self.task.is_none() {
             self.keys_tried = true;
             self.start_task(Work::NativeKeys(self.s.on("native_keys"), false));
-        }
-        ui.horizontal(|ui| {
-            ui.add_space(2.0);
-            ui.hyperlink_to(RichText::new(format!("truekeys {} (GPL-3.0)", nativekeys::VERSION)).font(small()).color(c::SUB), nativekeys::PAGE);
-        });
-        if let Some(task) = &self.task
-            && let Work::NativeKeys(..) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
         }
     }
 }

@@ -6,18 +6,17 @@ impl App {
     /// The profiles at the top of Graphics: the whole picture at once, light, balanced or high,
     /// or the recommendation for this PC; each lists its changes before they are applied.
     pub(super) fn profile_card(&mut self, ui: &mut egui::Ui) {
-        let has_hw = self.hw.is_some();
         let mut picked = None;
         let names = [self.t("prof_light"), self.t("prof_balanced"), self.t("prof_high"), self.t("prof_ps5pro"), self.t("prof_reco")];
         let last_id = ui.scope_id().with("profile_last_picked");
         let last = ui.ctx().data(|d| d.get_temp::<usize>(last_id));
         let active = self.active_profile(last);
-        card(ui, self.t("prof_title"), self.t("prof_note"), has_hw, |ui| {
-            for (n, name) in names.iter().enumerate().rev() {
-                if button(ui, name, active == Some(n), 0.0, 32.0).clicked() {
-                    picked = Some(n);
-                }
-            }
+        // The profile the settings are on, chosen in one set of choices under the words (five
+        // do not fit the right column); a click lists its changes before they are applied.
+        // Off, saying so, while the PC is being read.
+        let why = self.hw.is_none().then(|| Why { text: self.t("reco_wait"), fix: None });
+        card_below(ui, self.t("prof_title"), self.t("prof_note"), why, |ui| {
+            picked = segments(ui, "profile", &names, active, ui.available_width());
         });
         if let Some(n) = picked {
             ui.ctx().data_mut(|d| d.insert_temp(last_id, n));
@@ -52,6 +51,10 @@ impl App {
             text.is_none() || list.iter().all(|(k, v)| {
                 if *k == system::PS5_PRO_KEY {
                     system::PS5_PRO.iter().all(|(k, v)| game(k, "default") == *v)
+                } else if system::back_to_default(k) {
+                    // Under 10 GB (2.0): the title's own, which a file without the key means, or no
+                    // more than its lowest level; never above it.
+                    !system::may_exceed_default(k, &game(k, "default"))
                 } else if *k == "motion_blur" {
                     game(k, "default") == *v
                 } else {
@@ -74,6 +77,37 @@ impl App {
         [3, 2, 1, 0, 4].into_iter().find(|&n| on(n))
     }
 
+    /// The upscaler at Performance (in the family now chosen) to offer where frame generation is on
+    /// for a card under 10 GB and the upscaler is above Performance ([`system::spare_upscaler`]);
+    /// `None` where the page has nothing to warn of, or the PC is not read yet.
+    pub(super) fn spare_upscaler(&self) -> Option<String> {
+        system::spare_upscaler(self.hw.as_ref()?, self.s.get("frame_generation"), self.s.get("upscaler"))
+    }
+
+    /// Whether the layer runs the upscaler chosen, from what is in this folder ([`upscaler_runs`]).
+    pub(super) fn upscaled(&self) -> bool {
+        let layer = self.root.layer.as_ref();
+        upscaler_runs(self.s.get("upscaler"), play::has_fsr(layer), play::has_dlss(layer))
+    }
+
+    /// What the page says of frame generation on a card under 10 GB ([`system::fg_warning`]):
+    /// only where its row is on, as the layer turns frame generation off without an upscaler (FSR
+    /// or DLSS here, and chosen); `None` where there is nothing to say, or the PC is not read yet.
+    pub(super) fn fg_warning(&self) -> Option<system::FgWarning> {
+        if !self.upscaled() {
+            return None;
+        }
+        system::fg_warning(self.hw.as_ref()?, self.s.get("frame_generation"), self.s.get("upscaler"))
+    }
+
+    /// The warning's button: the upscaler at Performance, set as the picker sets it (the choices
+    /// are saved at the end of the frame).
+    pub(super) fn use_performance(&mut self) {
+        if let Some(value) = self.spare_upscaler() {
+            self.s.set("upscaler", value);
+        }
+    }
+
     pub(super) fn page_quality(&mut self, ui: &mut egui::Ui) {
         let fsr = play::has_fsr(self.root.layer.as_ref());
         // The shortcuts take DLSS on an NVIDIA card that has it here (as the profiles and the
@@ -81,7 +115,8 @@ impl App {
         let by = if self.has_nvidia && play::has_dlss(self.root.layer.as_ref()) { "dlss" } else { "fsr" };
         ui.horizontal(|ui| {
             ui.add_space(0.0);
-            ui.label(RichText::new(self.t("grp_aa").to_uppercase()).font(cond(11.5)).color(c::SUB));
+            let label = ui.label(RichText::new(self.t("grp_aa").to_uppercase()).font(cond(11.5)).color(c::SUB));
+            seek(ui, self.t("grp_aa"), label.rect, true);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (key, mode) in [("pre_fps", "performance"), ("pre_balanced", "quality"), ("pre_best", "native")] {
                     let value = format!("{by} {mode}");
@@ -114,13 +149,28 @@ impl App {
         // come with the upscaler's dispatch. DLSS alone is enough (1.7.7: it asked for FSR).
         let dlss = play::has_dlss(self.root.layer.as_ref());
         let chosen = self.s.get("upscaler").to_owned();
-        let upscaled = if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr };
-        self.picker_card(ui, "fsr_version", "fsr_version", "fsr_version_note", uses_fsr);
+        let upscaled = upscaler_runs(&chosen, fsr, dlss);
+        // Each row that is off says why, with the download that mends it where one does.
+        let fsr_off: Off = if uses_fsr {
+            None
+        } else if !fsr {
+            Some(("why_no_fsr", Some(Fix::Get(deps::Set::Fsr))))
+        } else {
+            Some(("why_fsr_only", None))
+        };
+        self.picker_card_off(ui, "fsr_version", "fsr_version", "fsr_version_note", fsr_off);
         // The DLSS upscaler's version, where DLSS is here and asked for; an older one is fetched
         // when picked.
         if dlss {
             let was = self.s.get("dlss_version").to_owned();
-            self.picker_card(ui, "dlss_version", "dlss_version", "dlss_version_note", chosen.starts_with("dlss ") && self.task.is_none());
+            let dlss_off: Off = if !chosen.starts_with("dlss ") {
+                Some(("why_dlss_only", None))
+            } else if self.task.is_some() {
+                Some(("why_busy", None))
+            } else {
+                None
+            };
+            self.picker_card_off(ui, "dlss_version", "dlss_version", "dlss_version_note", dlss_off);
             let now = self.s.get("dlss_version").to_owned();
             if now != was
                 && let Some(n) = deps::DLSS_OLDER.iter().position(|(v, _)| *v == now)
@@ -129,21 +179,30 @@ impl App {
             {
                 self.start_task(Work::Deps(vec![deps::Set::DlssOlder(n)]));
             }
-            if let Some(task) = &self.task
-                && let Work::Deps(sets) = &task.work
-                && sets.iter().any(|s| matches!(s, deps::Set::DlssOlder(_)))
-            {
-                let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-                banner(ui, &format!("… {p}"), false);
-            }
         }
-        self.picker_card(ui, "sharpening", "sharpening", "sharpening_note", upscaled);
-        self.picker_card(ui, "frame_generation", "framegen", "framegen_note", upscaled);
+        // Sharpening and frame generation come with Clancy's upscaler: none in this folder (the
+        // card's own one offered: DLSS on NVIDIA, FSR elsewhere), or the game's own chosen.
+        let up_off: Off = if upscaled {
+            None
+        } else if !fsr && !dlss {
+            Some(("why_no_upscaler", Some(Fix::Get(if self.has_nvidia { deps::Set::Dlss } else { deps::Set::Fsr }))))
+        } else {
+            Some(("why_upscaler_off", None))
+        };
+        self.picker_card_off(ui, "sharpening", "sharpening", "sharpening_note", up_off);
+        self.picker_card_off(ui, "frame_generation", "framegen", "framegen_note", up_off);
         // DLSS frame generation's backend: Streamline only on an NVIDIA card with it fetched and
         // DLSS's frames asked for; otherwise the picker is off and Clancy's own is used.
         if self.has_nvidia {
             let usable = play::streamline_usable(&self.s, self.root.layer.as_ref());
-            self.picker_card(ui, "fg_backend", "fg_backend", "fg_backend_note", usable);
+            let off: Off = if usable {
+                None
+            } else if !play::has_streamline(self.root.layer.as_ref()) {
+                Some(("why_no_streamline", Some(Fix::Get(deps::Set::Streamline))))
+            } else {
+                Some(("why_dlss_fg_only", None))
+            };
+            self.picker_card_off(ui, "fg_backend", "fg_backend", "fg_backend_note", off);
         }
         let up = self.s.get("upscaler");
         if !fsr && !dlss {
@@ -156,10 +215,19 @@ impl App {
         } else if !up.ends_with(" native") && up != "game taa" {
             banner(ui, self.t("upscaling_note"), false);
         }
-        // Frame generation on a card of 8 GB or less: its own frames take memory the card has
-        // little of (players' 8 GB cards that lost the device were at or past their budget).
-        if self.s.get("frame_generation") != "off" && self.hw.as_ref().is_some_and(|h| h.vram_gb > 0.0 && h.vram_gb < 9.0) {
-            banner(ui, self.t("fg_small_card"), true);
+        // Frame generation on a card under 10 GB, whenever its row is on (2.0; the warning was for
+        // cards of 8 GB or less before): its own frames take memory the card has little of (players'
+        // 8 GB cards that lost the device were at or past their budget). With the upscaler above
+        // Performance, a button sets its Performance, as the picker above does; at Performance or
+        // lower the warning stands alone.
+        match self.fg_warning() {
+            Some(system::FgWarning::Spare(_)) => {
+                if banner_action(ui, self.t("fg_few_gb"), true, Some(self.t("fg_few_gb_use"))) {
+                    self.use_performance();
+                }
+            }
+            Some(system::FgWarning::Plain) => banner(ui, self.t("fg_few_gb_low"), true),
+            None => {}
         }
         // Off by default, each a little of the card's time (`play::environment`'s variables).
         self.toggle_card(ui, "anisotropy", "aniso", "aniso_note", true);
@@ -183,4 +251,12 @@ impl App {
         }
     }
 
+}
+
+/// Whether the layer runs the upscaler `chosen` (`<family> <mode>`), given FSR's files (`fsr`) and
+/// DLSS's (`dlss`) in the folder: DLSS asked runs by DLSS, or by FSR in the same mode; FSR asked
+/// by FSR; the game's own anti-aliasing never. Without one the layer has nothing to take frame
+/// generation's inputs from, and turns it off.
+pub(super) fn upscaler_runs(chosen: &str, fsr: bool, dlss: bool) -> bool {
+    if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr }
 }

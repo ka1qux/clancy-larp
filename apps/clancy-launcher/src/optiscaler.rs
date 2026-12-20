@@ -39,7 +39,8 @@ struct Member {
 
 /// The folder of the licences, in `bin`.
 pub const LICENSE_DIR: &str = "optiscaler-licenses";
-const MANIFEST: &str = "optiscaler-installed.txt";
+/// What the launcher put in `bin` (a clean install of Clancy leaves it there).
+pub const MANIFEST: &str = "optiscaler-installed.txt";
 
 /// What frame generation through OptiScaler takes from its archive (the guide's list; its
 /// upscalers, FSR, Vulkan, fakenvapi and Agility SDK files are not needed for it).

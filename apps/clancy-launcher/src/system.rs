@@ -9,6 +9,10 @@ use crate::texts::{Lang, fmt, text};
 pub const RES_SIZES: [&str; 12] =
     ["3840x2160", "2560x1440", "1920x1080", "1664x936", "1600x900", "1280x720", "5120x2160", "3840x1600", "3440x1440", "2560x1080", "5120x1440", "3840x1080"];
 
+/// The most pixels of the output a card under 10 GB is suggested for a screen taller than 1080
+/// lines: 2560x1080's.
+const ULTRAWIDE_PIXELS: u64 = 2560 * 1080;
+
 #[derive(Clone, Debug)]
 pub struct Hardware {
     pub gpu: String,
@@ -255,6 +259,16 @@ fn adapters() -> Vec<(String, String, u64)> {
         .collect()
 }
 
+/// Whether Windows shows animations (Settings, Accessibility, Visual effects, "Animation
+/// effects"): turned off, the launcher moves nothing by itself. On where it cannot be read.
+pub fn animations_on() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut on: windows_sys::core::BOOL = 1;
+    // SAFETY: a BOOL's room for the answer, as SPI_GETCLIENTAREAANIMATION wants.
+    let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    read == 0 || on != 0
+}
+
 /// An NVIDIA card in this PC (`CLANCY_LAUNCHER_NVIDIA=1` says yes, for testing).
 pub fn has_nvidia() -> bool {
     std::env::var("CLANCY_LAUNCHER_NVIDIA").is_ok_and(|v| v.trim() == "1")
@@ -307,8 +321,13 @@ pub fn rtx_series(gpu: &str) -> Option<u32> {
 /// [`displays`] lists them) as an output size the game takes (`<w>x<h>`, even sides, from
 /// 1280x720 to 7680x4320: the layer's own bounds), or `None`: the launcher's "the monitor's own".
 pub fn monitor_resolution(monitor: &str) -> Option<String> {
-    let (w, h) = displays()
-        .into_iter()
+    monitor_resolution_of(&displays(), monitor)
+}
+
+/// [`monitor_resolution`] over the monitors already listed (`all`, as [`displays`] gave them).
+pub fn monitor_resolution_of(all: &[Display], monitor: &str) -> Option<String> {
+    let (w, h) = all
+        .iter()
         .find(|d| if monitor == "primary" { d.primary } else { d.device.eq_ignore_ascii_case(monitor) })
         .map_or_else(|| { let (w, h, _) = screen(); (w, h) }, |d| (d.width, d.height));
     fits_output(w, h).then(|| format!("{w}x{h}"))
@@ -428,7 +447,7 @@ type AdapterLine = (String, f64, Option<bool>, Option<bool>, bool, bool, Option<
 /// What `clancy.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`).
 fn layer_adapter(layer: &Layer) -> Option<AdapterLine> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000).output().ok()?;
+    let out = crate::paths::helper_output(std::process::Command::new(&layer.exe).arg("adapter").creation_flags(0x0800_0000)).ok()?;
     adapter_line(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -640,18 +659,106 @@ pub fn gpu_tier(gpu: &str) -> Tier {
 /// The game's own options the suggestion sets for `hw` (in its `settings.ini`): the crowd and
 /// traffic by the processor and, on cards under 7 GB or of the two lowest [`Tier`]s (1.9), the
 /// distances of the Light profile (the detail kept farther away takes the card's memory the
-/// textures need, and its drawing the card's time). Motion blur off on every card (7).
+/// textures need, and its drawing the card's time). Motion blur off on every card (7). On cards
+/// under 10 GB (2.0) every option of [`above_default_keys`] at `default`, the title's own.
 pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
     let mut out = population_for(hw).map_or_else(Vec::new, |part| vec![("crowd_density", part.to_owned()), ("traffic_density", part.to_owned())]);
     if (hw.vram_gb > 0.0 && hw.vram_gb < 7.0) || gpu_tier(&hw.gpu) <= Tier::Entry {
         out.extend([("object_detail_distance", "0.75".to_owned()), ("grass_lod", "0.5".to_owned()), ("texture_distance_all", "0.75".to_owned())]);
     }
     out.push(("motion_blur", "off".to_owned()));
+    // Why: the only pair of logs measured, the game's preset 3 with the global illumination,
+    // reflections and ray-traced shadows high (and XeFG on), took 803 MB of the alias pool against
+    // 624 MB at the default, at the same resolution: 179 MB more. A single pair, and it cannot be
+    // put on one option: the catalogue itself says no reader of the preset's number was found.
+    // What was measured in more than one log is the native 1080p (985 MB) against Quality (660 MB)
+    // and HDR (77 to 107 MB more), both set above. So the options the PS5 Pro profile and the
+    // experimental ultra quality set at the top of their scales are given back to the title's own
+    // as a group ([`above_default_keys`] says which, and why no other).
+    if under_10_gb(hw) {
+        out.extend(above_default_keys().iter().map(|&k| (k, "default".to_owned())));
+    }
     out
 }
 
-/// The version of [`recommendation`]: a launcher that finds an older one in its settings
-/// (`reco_version`) offers the suggestion once again. 2 (1.6.4): the console, the streaming
+/// The key of the suggestion's one line for the game's options put back to the title's own (as
+/// [`PS5_PRO_KEY`] stands for the PS5 Pro profile's); its value is the options, comma apart.
+pub const BACK_TO_DEFAULT_KEY: &str = "game_options_default";
+
+/// The game's options the suggestion puts back to `default` on cards under 10 GB (2.0): each that
+/// the PS5 Pro profile ([`PS5_PRO`]) or the experimental ultra quality (`play::ULTRA_KEYS`, at
+/// `ultra`) writes at the top of its scale ([`at_top`]), but those of [`NOT_A_LOOK`]. The rule: the
+/// catalogue (`clancy-game`'s settings) gives none of these a number of its own, they are fields of
+/// the title's whose default is the title's value, which it does not say. `default` never goes
+/// below that value, and never above the value an option has now, because only a value at the top
+/// of its scale is given back: a `medium` (or a 2 of 0 to 8) may be below the title's own, and is
+/// left as it is.
+pub fn above_default_keys() -> &'static [&'static str] {
+    static KEYS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys: Vec<&'static str> = PS5_PRO.iter().filter(|(k, v)| at_top(k, v) && !NOT_A_LOOK.contains(k)).map(|(k, _)| *k).collect();
+        for &k in crate::play::ULTRA_KEYS {
+            if !keys.contains(&k) && !NOT_A_LOOK.contains(&k) {
+                keys.push(k);
+            }
+        }
+        keys
+    })
+    .as_slice()
+}
+
+/// Options of those profiles that are not a picture's level but the frame's pace or the game's
+/// own features: the frame rate it asks for (the launcher's Frame rate rules it), async compute
+/// and variable rate shading (they spare the card's time), the damage models (play, not looks).
+/// The suggestion leaves them as they are.
+const NOT_A_LOOK: &[&str] = &["desired_fps", "async_compute_enabled", "vrs_enabled", "damage_models_enabled"];
+
+/// Whether `key` is one of [`above_default_keys`].
+pub fn back_to_default(key: &str) -> bool {
+    above_default_keys().contains(&key)
+}
+
+/// Whether `value` is at the top of `key`'s scale, where the title's own value cannot be above it:
+/// `ultra`, `high`, `very_high` or `veryhigh`, and `on` (any case), or, of a number, the largest
+/// the catalogue offers (`clancy-game`'s settings: the preset and the sun's screen-space shadows
+/// 0 to 3, the high-detail vehicles 0 to 8; the decoration textures' shift is a shift down, so its
+/// top is 0, the largest picture). A number of an option not named here has no known top: false.
+fn at_top(key: &str, value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    match key {
+        "graphics_quality_preset" | "directional_screen_space_shadow_quality" => v == "3",
+        "vehicle_hd_count" => v == "8",
+        "decoration_texture_shift" => v == "0",
+        _ => matches!(v.as_str(), "ultra" | "high" | "very_high" | "veryhigh" | "on"),
+    }
+}
+
+/// Whether `now`, the value a game option has in `settings.ini`, may be above the title's own
+/// value, and so is worth giving back to it: only a value at the top of its scale ([`at_top`]).
+/// `default` or nothing (the title's own), a `medium`, `low` or `off`, and the numbers between
+/// the least and the most are not: they may be below the title's own, which `default` would raise.
+pub fn may_exceed_default(key: &str, now: &str) -> bool {
+    at_top(key, now)
+}
+
+/// `entries` of a suggestion with its [`BACK_TO_DEFAULT_KEY`] line made the options it stands for,
+/// each at `default`.
+pub fn expand_back_to_default(entries: Vec<(&'static str, String)>) -> Vec<(&'static str, String)> {
+    entries
+        .into_iter()
+        .flat_map(|(k, v)| {
+            if k == BACK_TO_DEFAULT_KEY {
+                v.split(',').filter_map(|name| above_default_keys().iter().copied().find(|key| *key == name)).map(|key| (key, "default".to_owned())).collect::<Vec<_>>()
+            } else {
+                vec![(k, v)]
+            }
+        })
+        .collect()
+}
+
+/// The version of [`recommendation`] for cards of 10 GB and more, and for a card not known: a
+/// launcher that finds an older one in its settings (`reco_version`) offers the suggestion once
+/// again. 2 (1.6.4): the console, the streaming
 /// budget back to automatic, frame generation off and two levels down of texture detail on
 /// 6 GB cards, texture upgrades a frame on large cards. 3 (1.7.1): native upscaling (DLAA,
 /// FSR's anti-aliasing alone) suggested only up to 1080p: it had been on every card of 12 GB
@@ -665,8 +772,32 @@ pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
 /// the Light distances on the two lowest tiers, more texture upgrades only on the strongest.
 /// 7 (1.9.6): the upscaler's sharpening at 0.5 and motion blur off on every card; on cards of
 /// 12 GB and more the anisotropic filtering at 16x, and on AMD's of them the sharper distant
-/// textures ([`wants_sharper_textures`]).
+/// textures ([`wants_sharper_textures`]). See [`RECO_VERSION_UNDER_10`] for 8.
 pub const RECO_VERSION: &str = "7";
+
+/// The version of [`recommendation`] for cards under 10 GB ([`under_10_gb`]). 8 (2.0): a 1080p
+/// output even on a larger screen, the upscaler never native (Balanced, where it was Quality or
+/// better), frame generation, HDR and the experimental ultra quality off whatever Windows has, and
+/// the game's options that the PS5 Pro profile or ultra quality raise back to the title's own
+/// ([`above_default_keys`]). Nothing changed for the other cards, so they keep [`RECO_VERSION`].
+pub const RECO_VERSION_UNDER_10: &str = "8";
+
+/// The version of the suggestion for `hw`'s class of card: the one a launcher keeps in
+/// `reco_version` once it has been offered. A card not known (no memory read) is of the class
+/// that nothing changed for.
+pub fn reco_version(hw: &Hardware) -> &'static str {
+    if under_10_gb(hw) { RECO_VERSION_UNDER_10 } else { RECO_VERSION }
+}
+
+/// Whether a launcher that kept `seen` in `reco_version` has the suggestion for `hw` already: its
+/// version or a newer one (a PC whose card is read as another class later does not get the older
+/// one again).
+pub fn reco_seen(seen: &str, hw: &Hardware) -> bool {
+    match (seen.parse::<u32>(), reco_version(hw).parse::<u32>()) {
+        (Ok(seen), Ok(now)) => seen >= now,
+        _ => false,
+    }
+}
 
 /// Whether the card has the memory for the Graphics page's two switches that cost some of
 /// its time (about 3 to 5% each on an RX 7800 XT at 1440p): 12 GB or more (as Windows counts
@@ -689,15 +820,63 @@ fn sharper_textures(hw: &Hardware) -> Vec<(&'static str, String)> {
     out
 }
 
+/// Whether the card has under 10 GB of memory (10,240 MB; `vram_gb` is in GiB, so 10.0): the
+/// cut the layer's own `share_min` for the alias pool makes, and where the suggestion asks the
+/// least of the card ([`recommendation`]). A card whose memory is not known (0) is not under it.
+pub fn under_10_gb(hw: &Hardware) -> bool {
+    hw.vram_gb > 0.0 && hw.vram_gb < 10.0
+}
+
 /// Whether the card has too little memory to hold every known pipeline from the start
 /// (Advanced > Make every known pipeline): over a gigabyte of it, on 8 GB cards what puts the
 /// game past the card's budget.
 pub fn holds_few_pipelines(hw: &Hardware) -> bool {
-    hw.vram_gb > 0.0 && hw.vram_gb < 10.0
+    under_10_gb(hw)
+}
+
+/// The upscaler at Performance, in the family `upscaler` is of (`dlss quality` gives `dlss
+/// performance`, so an RTX card is never given FSR nor another card DLSS), when the Graphics
+/// page should warn that frame generation (`frame_generation` anything but off) can take a card
+/// under 10 GB past its memory: its context and surfaces sit outside the pools (an estimate of
+/// 100 to 250 MB, not measured on its own), and a smaller render size is what is left to spare
+/// memory with. `None` where there is nothing to warn of: the card has 10 GB or more or is not
+/// known, frame generation is off, or the upscaler is at Performance or lower already (or is the
+/// game's own).
+pub fn spare_upscaler(hw: &Hardware, frame_generation: &str, upscaler: &str) -> Option<String> {
+    if !under_10_gb(hw) || matches!(frame_generation, "off" | "") {
+        return None;
+    }
+    let (family, mode) = upscaler.split_once(' ')?;
+    if !matches!(family, "dlss" | "fsr") || !matches!(mode, "native" | "ultra quality" | "quality" | "balanced") {
+        return None;
+    }
+    Some(format!("{family} performance"))
+}
+
+/// What the Graphics page says of frame generation on a card under 10 GB (where the frame
+/// generation row is on at all: [`fg_warning`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FgWarning {
+    /// The upscaler is above Performance: the warning and a button for this value
+    /// ([`spare_upscaler`]).
+    Spare(String),
+    /// Performance or lower already: the warning alone, nothing to offer.
+    Plain,
+}
+
+/// The warning for frame generation on, with `upscaler` chosen, on `hw`: always on a card under
+/// 10 GB, with a button where the upscaler is above Performance; `None` on a card of 10 GB or more
+/// or not known, or with frame generation off.
+pub fn fg_warning(hw: &Hardware, frame_generation: &str, upscaler: &str) -> Option<FgWarning> {
+    if !under_10_gb(hw) || matches!(frame_generation, "off" | "") {
+        return None;
+    }
+    Some(spare_upscaler(hw, frame_generation, upscaler).map_or(FgWarning::Plain, FgWarning::Spare))
 }
 
 /// The suggestion for `hw`: resolution, upscaler, frame rate, texture detail, console,
-/// streaming budget, texture upgrades a frame and, on cards under 9 GB, frame generation.
+/// streaming budget, texture upgrades a frame and, on cards under 10 GB, frame generation (off)
+/// and HDR (off), with a 1080p output and no native upscaling (2.0).
 ///
 /// From players' reports (1.5-1.6, and larp's): on 6 and 8 GB cards textures load late or
 /// blurry and the title stops at a starved streaming pool (+0x2279daa) unless its memory is
@@ -807,7 +986,10 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
             true,
         ),
         Profile::High => (
-            if hw.screen_h > 0 && hw.screen_h <= 1080 { "native" } else { "quality" },
+            // Native size only up to a 1080 screen, and never under 10 GB (2.0): the 1080p native
+            // takes 985 MB of the alias pool against 660 MB at Quality, on a card of 8 GB whose
+            // budget is 6,340 to 7,150 MB after Windows' share.
+            if !under_10_gb(hw) && hw.screen_h > 0 && hw.screen_h <= 1080 { "native" } else { "quality" },
             "60",
             if known && v < 9.0 { "1 level down" } else { "full" },
             "series-x",
@@ -848,6 +1030,12 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
 }
 
 pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
+    // 2.0: a card under 10 GB. On a real 8 GB card the budget after Windows' share is 6,340 to
+    // 7,150 MB, and the game alone takes 6,150 to 6,306 MB at its peak at 1440p, so every 100 MB
+    // counts: 1080p output, the upscaler never native, frame generation, HDR and the ultra quality
+    // off, and the game's raised options back to the title's own (what each takes is said where it
+    // is set).
+    let few = under_10_gb(hw);
     let screen = format!("{}x{}", hw.screen_w, hw.screen_h);
     let sizes: Vec<(&str, u32, u32)> = RES_SIZES
         .iter()
@@ -856,7 +1044,19 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
             (*s, w.parse().unwrap_or(0), h.parse().unwrap_or(0))
         })
         .collect();
-    let res = if RES_SIZES.contains(&screen.as_str()) {
+    let res = if few && hw.screen_h > 1080 {
+        // A screen taller than 1080 is given 1080 lines: 1440p takes 70 to 115 MB more of the
+        // alias pool than 1080p at the same render size, and the upscaler's context and the swap
+        // chain, outside the pool, grow with the output as well. The largest listed size of up to
+        // 1080 lines in the screen's own shape and of no more pixels than 2560x1080 (that on a
+        // 3440x1440 ultrawide; a 32:9's 3840x1080 is half as many again), else 1920x1080.
+        let aspect = f64::from(hw.screen_w) / f64::from(hw.screen_h);
+        sizes
+            .iter()
+            .filter(|s| s.2 > 0 && s.2 <= 1080 && u64::from(s.1) * u64::from(s.2) <= ULTRAWIDE_PIXELS && (f64::from(s.1) / f64::from(s.2) - aspect).abs() < 0.05)
+            .max_by_key(|s| u64::from(s.1) * u64::from(s.2))
+            .map_or_else(|| "1920x1080".to_owned(), |s| s.0.to_owned())
+    } else if RES_SIZES.contains(&screen.as_str()) {
         screen
     } else if fits_output(hw.screen_w, hw.screen_h) {
         // A screen of a size not in the list (2560x1600, 5120x2160...): its own size.
@@ -899,6 +1099,14 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     if v > 0.0 && v < 7.0 && upscaler == "fsr quality" {
         upscaler = "fsr balanced".to_owned();
     }
+    // 2.0, under 10 GB: never native (1080p native takes 985 MB of the alias pool, Quality 660 MB
+    // and Balanced 624 MB), and Balanced where the table gives Quality or better; Quality stays
+    // the player's to pick. From Balanced down the table's own value is kept (the weak tiers'
+    // Performance too). Over 1080 lines, which `few` never gets from the output above, this would
+    // still hold Quality (about 815 MB at 1440p) and native out: Performance or Balanced only.
+    if few && matches!(upscaler.as_str(), "fsr native" | "fsr ultra quality" | "fsr quality") {
+        upscaler = "fsr balanced".to_owned();
+    }
     let g = hw.gpu.to_ascii_uppercase();
     let upscaler_is_dlss = g.contains("NVIDIA") && g.contains("RTX");
     if upscaler_is_dlss {
@@ -927,7 +1135,9 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
         ("stream_budget", "default".to_owned()),
         ("texture_upgrades", upgrades.to_owned()),
     ];
-    if small {
+    // Frame generation off under 10 GB (2.0; under 9 GB until 1.9): it leaves the alias pool as it
+    // is, but its context and surfaces sit outside the pools, an estimated 100 to 250 MB.
+    if few {
         out.push(("frame_generation", "off".to_owned()));
     }
     // The upscaler's sharpening a little stronger than its default, on every card.
@@ -942,9 +1152,18 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
         let older = matches!(rtx_series(&hw.gpu), Some(2 | 3));
         out.push(("dlss_version", if older { "3.7.20" } else { "newest" }.to_owned()));
     }
-    // The game's HDR10 shows right only with Windows' HDR on for its monitor.
-    if let Some(on) = hw.hdr {
+    // The game's HDR10 shows right only with Windows' HDR on for its monitor. Under 10 GB (2.0) it
+    // is off even then: the HDR10 swap chain (format 24 against 28) took 77 to 107 MB more of the
+    // alias pool in the logs measured.
+    if few {
+        out.push(("hdr", "off".to_owned()));
+    } else if let Some(on) = hw.hdr {
         out.push(("hdr", if on { "on" } else { "off" }.to_owned()));
+    }
+    // The experimental ultra quality (every option of `play::ULTRA_KEYS` at ultra) off under 10 GB:
+    // its options are given back to the title's own by [`recommendation_game`].
+    if few {
+        out.push(("quality_ultra", "off".to_owned()));
     }
     out
 }
@@ -1088,8 +1307,9 @@ mod tests {
         assert_eq!(cpu_short("13th Gen Intel(R) Core(TM) i5-13600KF"), "13th Gen Intel Core i5-13600KF");
         assert_eq!(cpu_short("AMD Ryzen 5 5600 6-Core Processor             "), "AMD Ryzen 5 5600");
         assert_eq!(cpu_short("Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz"), "Intel Xeon E5-2670 v3");
-        // An RX 6600 is of the entry tier: the Light distances too (1.9), and motion blur off.
-        assert_eq!(recommendation_game(&with("AMD Ryzen 5 5600 6-Core Processor", 12)).len(), 6);
+        // An RX 6600 is of the entry tier: the Light distances too (1.9), and motion blur off; its
+        // 8 GB the options that the PS5 Pro and ultra quality raise at `default` as well (2.0).
+        assert_eq!(recommendation_game(&with("AMD Ryzen 5 5600 6-Core Processor", 12)).len(), 6 + above_default_keys().len());
     }
 
     #[test]
@@ -1355,7 +1575,7 @@ mod tests {
         let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165));
         assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr quality", "60", "full", "series-x", "default", "20", "0.5", "on", "on"]);
         let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "1 level down", "series-s", "default", "default", "off", "0.5", "off", "newest"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "1 level down", "series-s", "default", "default", "off", "0.5", "off", "newest", "off", "off"]);
         // 1.9: DLSS 3.7.20 on RTX 20 and 30 cards, HDR as Windows has it on the main monitor.
         let pick = |r: &[(&str, String)], k: &str| r.iter().find(|x| x.0 == k).map(|x| x.1.clone());
         assert_eq!(pick(&recommendation(&hw("NVIDIA GeForce RTX 3070", 8.0, 1920, 1080, 60)), "dlss_version").as_deref(), Some("3.7.20"));
@@ -1377,11 +1597,16 @@ mod tests {
         // Never the native size; the part drawn by the card's tier.
         let up = |g: &str, v: f64, w: u32, h: u32| recommendation(&hw(g, v, w, h, 60))[1].1.clone();
         assert_eq!(up("NVIDIA GeForce RTX 3060", 12.0, 1920, 1080), "dlss balanced");
-        assert_eq!(up("NVIDIA GeForce RTX 3070", 8.0, 1920, 1080), "dlss quality");
+        // Under 10 GB (2.0): Balanced where the table gave Quality or better, and a 1080p output
+        // on a 1440p screen (so an RTX 4060's Performance of 1.9 is Balanced now).
+        assert_eq!(up("NVIDIA GeForce RTX 3070", 8.0, 1920, 1080), "dlss balanced");
+        assert_eq!(up("NVIDIA GeForce RTX 3070", 12.0, 1920, 1080), "dlss quality");
         assert_eq!(up("NVIDIA GeForce RTX 4070 SUPER", 12.0, 2560, 1440), "dlss quality");
-        assert_eq!(up("NVIDIA GeForce RTX 4060", 8.0, 2560, 1440), "dlss performance");
+        assert_eq!(up("NVIDIA GeForce RTX 4060", 8.0, 2560, 1440), "dlss balanced");
+        assert_eq!(up("NVIDIA GeForce RTX 4060", 12.0, 2560, 1440), "dlss performance");
         assert_eq!(up("NVIDIA GeForce RTX 4090", 24.0, 3840, 2160), "dlss balanced");
-        assert_eq!(up("AMD Radeon RX 6600", 8.0, 1280, 720), "fsr ultra quality");
+        assert_eq!(up("AMD Radeon RX 6600", 8.0, 1280, 720), "fsr balanced");
+        assert_eq!(up("AMD Radeon RX 6600", 12.0, 1280, 720), "fsr ultra quality");
         assert_eq!(up("NVIDIA GeForce GTX 1660", 6.0, 1920, 1080), "fsr performance");
         // 30 FPS but on the strongest tier with a 60 Hz screen or more.
         let rate = |g: &str, v: f64, hz: u32| recommendation(&hw(g, v, 1920, 1080, hz))[2].1.clone();
@@ -1393,7 +1618,7 @@ mod tests {
         assert_eq!((r[0].1.as_str(), r[1].1.as_str()), ("monitor", "dlss balanced"));
         // 1366x768 is in no list: its own size (1.7.2), a 768-line output.
         let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr balanced", "30", "2 levels down", "series-s", "default", "default", "off", "0.5", "off"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr balanced", "30", "2 levels down", "series-s", "default", "default", "off", "0.5", "off", "off", "off"]);
         // 2560x1600 (16:10) with an unknown card of 12 GB: the middle tier, Series X, the card's
         // own texture detail, the title's texture upgrades, frame generation left as chosen; the
         // sharpening, and the two texture switches of an AMD card of 12 GB.
@@ -1401,6 +1626,315 @@ mod tests {
         assert_eq!(r[0].1, "monitor");
         assert_eq!(r[1].1, "fsr performance");
         assert_eq!(r.iter().map(|x| x.1.as_str()).skip(3).collect::<Vec<_>>(), ["full", "series-x", "default", "default", "0.5", "on", "on"]);
+    }
+
+    /// 2.0: under 10 GB the suggestion asks a 1080p output, never the native size, Balanced where
+    /// it gave Quality or better, no frame generation, no HDR and the game's own graphics preset.
+    #[test]
+    fn a_card_under_10_gb_is_suggested_a_picture_that_fits_its_memory() {
+        let pick = |r: &[(&str, String)], k: &str| r.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+        let res = |g: &str, v: f64, w: u32, h: u32| pick(&recommendation(&hw(g, v, w, h, 60)), "resolution").unwrap();
+        // A screen of more than 1080 lines is given 1080: 16:9 as 1920x1080, an ultrawide in its own
+        // shape where a listed size has it, else 1920x1080.
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 2560, 1440), "1920x1080");
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 3840, 2160), "1920x1080");
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 3440, 1440), "2560x1080");
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 3840, 1600), "2560x1080");
+        // A 32:9's own 3840x1080 is of more pixels than 2560x1080: 1920x1080.
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 5120, 1440), "1920x1080");
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 5120, 2160), "2560x1080");
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 2560, 1600), "1920x1080");
+        // Up to 1080 lines the screen stays as it is.
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 1920, 1080), "1920x1080");
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 2560, 1080), "2560x1080");
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 1280, 720), "1280x720");
+        assert_eq!(res("AMD Radeon RX 7600", 8.0, 1366, 768), "monitor");
+        // 10 GB or more, or a card whose memory is not known: the screen's own, as before.
+        assert_eq!(res("AMD Radeon RX 6750 XT", 10.0, 2560, 1440), "2560x1440");
+        assert_eq!(res("AMD Radeon RX 6750 XT", 9.99, 2560, 1440), "1920x1080");
+        assert_eq!(res("AMD Radeon RX 7600", 0.0, 3440, 1440), "3440x1440");
+        // Never native, never past Balanced, whatever the tier and the screen; DLSS on an NVIDIA RTX
+        // card only, FSR on every other.
+        let screens = [(1280, 720), (1920, 1080), (2560, 1080), (2560, 1440), (3440, 1440), (3840, 2160)];
+        for (gpu, vram, dlss) in [
+            ("AMD Radeon RX 7600", 8.0, false),
+            ("AMD Radeon RX 7800 XT", 9.5, false),
+            ("Intel(R) Arc(TM) B580 Graphics", 9.0, false),
+            ("NVIDIA GeForce RTX 3070", 8.0, true),
+            ("NVIDIA GeForce RTX 3060 Ti", 8.0, true),
+            ("NVIDIA GeForce RTX 4090", 9.5, true),
+        ] {
+            for (w, h) in screens {
+                let up = pick(&recommendation(&hw(gpu, vram, w, h, 60)), "upscaler").unwrap();
+                let (family, mode) = up.split_once(' ').unwrap();
+                assert_eq!(family == "dlss", dlss, "{gpu} {w}x{h}: {up}");
+                assert!(matches!(mode, "balanced" | "performance" | "ultra performance"), "{gpu} {w}x{h}: {up}");
+            }
+        }
+        // Balanced is the default of the middle and the upper tiers, in both families.
+        let up = |g: &str, w: u32, h: u32| pick(&recommendation(&hw(g, 8.0, w, h, 60)), "upscaler").unwrap();
+        assert_eq!(up("AMD Radeon RX 7600", 2560, 1440), "fsr balanced");
+        assert_eq!(up("NVIDIA GeForce RTX 3070", 1920, 1080), "dlss balanced");
+        assert_eq!(up("NVIDIA GeForce RTX 4080", 3840, 2160), "dlss balanced");
+        // The weak tiers keep Performance, on the screen they were given or a larger one.
+        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440)] {
+            assert_eq!(up("AMD Radeon RX 6500 XT", w, h), "fsr performance", "{w}x{h}");
+            assert_eq!(up("NVIDIA GeForce RTX 3050", w, h), "dlss balanced", "{w}x{h}");
+        }
+        // Frame generation and HDR off, with Windows' HDR on, off or not known.
+        for hdr in [None, Some(false), Some(true)] {
+            for gpu in ["NVIDIA GeForce RTX 4060", "AMD Radeon RX 7600"] {
+                let mut card = hw(gpu, 8.0, 2560, 1440, 60);
+                card.hdr = hdr;
+                let r = recommendation(&card);
+                assert_eq!(pick(&r, "frame_generation").as_deref(), Some("off"), "{gpu} {hdr:?}");
+                assert_eq!(pick(&r, "hdr").as_deref(), Some("off"), "{gpu} {hdr:?}");
+            }
+        }
+        // 9 to 10 GB: the texture detail and the console of the larger cards, the rest of the smaller.
+        let r = recommendation(&hw("NVIDIA GeForce RTX 3070", 9.5, 2560, 1440, 60));
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "full", "series-x", "default", "default", "off", "0.5", "off", "3.7.20", "off", "off"]);
+        // The game's graphics preset at the title's own, under 10 GB only.
+        let preset = |v: f64| pick(&recommendation_game(&hw("NVIDIA GeForce RTX 4070", v, 1920, 1080, 60)), "graphics_quality_preset");
+        assert_eq!(preset(8.0).as_deref(), Some("default"));
+        assert_eq!(preset(9.99).as_deref(), Some("default"));
+        assert_eq!(preset(10.0), None);
+        assert_eq!(preset(12.0), None);
+        assert_eq!(preset(0.0), None);
+        // The experimental ultra quality off, with every other.
+        assert_eq!(pick(&recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60)), "quality_ultra").as_deref(), Some("off"));
+        assert_eq!(pick(&recommendation(&hw("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080, 60)), "quality_ultra"), None);
+    }
+
+    /// 2.0: a screen taller than 1080 lines is given a listed size of up to 1080 lines and 2560x1080's
+    /// pixels, or 1920x1080, whatever the shape (portrait, 32:9, odd sizes); a screen up to 1080
+    /// lines is as it was: a listed size, or its own (`monitor`).
+    #[test]
+    fn the_output_suggested_under_10_gb_is_always_a_listed_size_or_the_monitors_own_up_to_1080_lines() {
+        let pick = |r: &[(&str, String)], k: &str| r.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+        let widths = [0, 480, 640, 1024, 1080, 1280, 1366, 1440, 1600, 1680, 1920, 2160, 2560, 3440, 3840, 5120, 7680];
+        let heights = [0, 480, 720, 768, 900, 1080, 1200, 1440, 1600, 1920, 2160, 2560, 3840, 4320];
+        for gpu in ["AMD Radeon RX 7600", "NVIDIA GeForce RTX 3070", "AMD Radeon RX 6500 XT"] {
+            for w in widths {
+                for h in heights {
+                    let r = pick(&recommendation(&hw(gpu, 8.0, w, h, 60)), "resolution").unwrap();
+                    let listed = RES_SIZES.contains(&r.as_str());
+                    assert!(listed || (r == "monitor" && h <= 1080), "{gpu} {w}x{h}: {r}");
+                    if h > 1080 {
+                        let (rw, rh) = r.split_once('x').map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap())).expect(&r);
+                        assert!(rh <= 1080 && rw * rh <= 2560 * 1080, "{gpu} {w}x{h}: {r}");
+                    }
+                    // 10 GB and more: the screen's own, or a listed size that fits it, as before.
+                    let big = pick(&recommendation(&hw(gpu, 12.0, w, h, 60)), "resolution").unwrap();
+                    assert!(RES_SIZES.contains(&big.as_str()) || big == "monitor", "{gpu} {w}x{h}: {big}");
+                }
+            }
+        }
+        // The shapes the review named.
+        let res = |w: u32, h: u32| pick(&recommendation(&hw("AMD Radeon RX 7600", 8.0, w, h, 60)), "resolution").unwrap();
+        assert_eq!(res(7680, 1080), "monitor");
+        assert_eq!(res(1080, 1920), "1920x1080");
+        assert_eq!(res(2160, 3840), "1920x1080");
+        assert_eq!(res(3440, 1440), "2560x1080");
+        assert_eq!(res(5120, 1440), "1920x1080");
+        assert_eq!(res(7680, 4320), "1920x1080");
+    }
+
+    /// 2.0: each game option the PS5 Pro profile or ultra quality writes at the top of its scale is
+    /// in the group put back to `default` on a card under 10 GB; the ones below the top (a `medium`,
+    /// a 2 of 0 to 8), the lowest levels, and the options neither writes, are not.
+    #[test]
+    fn the_options_the_ps5_pro_and_ultra_raise_go_back_to_default_under_10_gb() {
+        let keys = above_default_keys();
+        // Once each.
+        let mut sorted = keys.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), keys.len());
+        // What the PS5 Pro profile raises: the global illumination, reflections, mirrors, ray-traced
+        // shadows and the game's preset, among the rest; the texture shift at 0 is the largest picture.
+        for key in ["global_illumination_quality", "reflection_quality", "mirror_quality", "rt_dynamic_shadows", "rt_lod_light_shadows", "bvh_quality", "graphics_quality_preset", "decoration_texture_shift", "water_quality", "texture_quality"] {
+            assert!(keys.contains(&key), "{key}");
+            assert!(back_to_default(key), "{key}");
+        }
+        // The PS5 Pro's 2 high-detail vehicles and sun screen-space shadows 2 are below the top of
+        // their scales and nothing else raises them: not in it.
+        for key in ["vehicle_hd_count", "directional_screen_space_shadow_quality"] {
+            assert!(!keys.contains(&key) && !back_to_default(key), "{key}");
+        }
+        // What only ultra quality raises.
+        for key in crate::play::ULTRA_KEYS {
+            assert!(keys.contains(key), "{key}");
+        }
+        assert!(keys.contains(&"tree_quality") && keys.contains(&"water_tessellation_quality"));
+        // Every option of the PS5 Pro profile is in it that it writes at the top of its scale, or
+        // that ultra quality writes (at ultra): not a `medium`, a `low`, an `off`, a 2.
+        for (key, value) in PS5_PRO {
+            let wanted = (at_top(key, value) || crate::play::ULTRA_KEYS.contains(key)) && !NOT_A_LOOK.contains(key);
+            assert_eq!(keys.contains(key), wanted, "{key} = {value}");
+        }
+        // The frame's pace and the game's own features are left as they are.
+        for key in NOT_A_LOOK {
+            assert!(!back_to_default(key), "{key}");
+        }
+        assert!(!back_to_default("motion_blur"));
+        assert!(!back_to_default("crowd_density") && !back_to_default("object_detail_distance"));
+        // Only the top of a scale may be above the title's own: `default` would raise a `medium`, a
+        // 2 of 0 to 8 or the preset 1, which may be below it, and what a file without the key means
+        // is the title's own already.
+        for (key, value) in [
+            ("vehicle_hd_count", "2"),
+            ("vehicle_hd_count", "0"),
+            ("directional_shadow_quality", "medium"),
+            ("global_illumination_quality", "medium"),
+            ("directional_screen_space_shadow_quality", "2"),
+            ("graphics_quality_preset", "1"),
+            ("graphics_quality_preset", "2"),
+            ("graphics_quality_preset", "0"),
+            ("rt_directional_shadows", "low"),
+            ("map_msaa", "off"),
+            ("decoration_texture_shift", "3"),
+            ("decoration_texture_shift", "1"),
+            ("global_illumination_quality", "default"),
+            ("global_illumination_quality", ""),
+            ("global_illumination_quality", " Default "),
+            // A number of an option whose top is not known.
+            ("some_unknown_option", "3"),
+        ] {
+            assert!(!may_exceed_default(key, value), "{key} = {value}");
+        }
+        for (key, value) in [
+            ("reflection_quality", "high"),
+            ("global_illumination_quality", "high"),
+            ("global_illumination_quality", "HIGH"),
+            ("water_quality", "ultra"),
+            ("some_quality", "very_high"),
+            ("some_quality", "veryhigh"),
+            ("graphics_quality_preset", "3"),
+            ("directional_screen_space_shadow_quality", "3"),
+            ("vehicle_hd_count", "8"),
+            ("map_msaa", "on"),
+            ("map_msaa", " On "),
+            ("decoration_texture_shift", "0"),
+        ] {
+            assert!(may_exceed_default(key, value), "{key} = {value}");
+        }
+        // A card under 10 GB is given each at `default` (never a lower level), a card of 10 GB and more none.
+        let small = recommendation_game(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60));
+        for key in keys {
+            assert_eq!(small.iter().find(|x| x.0 == *key).map(|x| x.1.as_str()), Some("default"), "{key}");
+        }
+        for card in [hw("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080, 60), hw("NVIDIA GeForce RTX 3080", 10.0, 1920, 1080, 60), hw("?", 0.0, 1920, 1080, 60)] {
+            let list = recommendation_game(&card);
+            assert!(list.iter().all(|x| !back_to_default(x.0)), "{}", card.gpu);
+        }
+        // The one line of the dialog stands for the options it lists, each at `default`.
+        let one = vec![("motion_blur", "off".to_owned()), (BACK_TO_DEFAULT_KEY, "global_illumination_quality,tree_quality,no_such_key".to_owned())];
+        assert_eq!(
+            expand_back_to_default(one),
+            vec![("motion_blur", "off".to_owned()), ("global_illumination_quality", "default".to_owned()), ("tree_quality", "default".to_owned())]
+        );
+    }
+
+    /// 2.0: a card under 10 GB has its own version of the suggestion; a launcher that saw 7 has
+    /// the other cards' (a PC not read yet too), one that saw 8 has both.
+    #[test]
+    fn the_suggestion_has_a_version_by_the_class_of_the_card() {
+        assert_eq!(reco_version(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60)), "8");
+        assert_eq!(reco_version(&hw("NVIDIA GeForce RTX 4060", 9.99, 1920, 1080, 60)), "8");
+        assert_eq!(reco_version(&hw("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080, 60)), "7");
+        assert_eq!(reco_version(&hw("AMD Radeon RX 6750 XT", 10.0, 1920, 1080, 60)), "7");
+        assert_eq!(reco_version(&hw("?", 0.0, 1920, 1080, 60)), "7");
+        let small = hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60);
+        let big = hw("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080, 60);
+        // Seen 7: the 8 GB card is offered 8, the 12 GB card is not offered anything.
+        assert!(!reco_seen("7", &small) && reco_seen("7", &big));
+        assert!(reco_seen("8", &small) && reco_seen("8", &big));
+        assert!(!reco_seen("6", &big) && !reco_seen("", &big) && !reco_seen("", &small) && !reco_seen("x", &small));
+    }
+
+    /// 10 GB and more: the suggestion is what 1.9 gave (an RTX 4070 of 12 GB on a 1440p screen with
+    /// Windows' HDR on), with no frame generation and the game's options as they were.
+    #[test]
+    fn a_card_of_10_gb_or_more_is_suggested_what_it_was() {
+        let pick = |r: &[(&str, String)], k: &str| r.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+        let mut card = hw("NVIDIA GeForce RTX 4070", 12.0, 2560, 1440, 165);
+        card.hdr = Some(true);
+        let r = recommendation(&card);
+        let keys: Vec<&str> = r.iter().map(|x| x.0).collect();
+        assert_eq!(keys, ["resolution", "upscaler", "frame_rate", "texture_detail", "console", "stream_budget", "texture_upgrades", "sharpening", "anisotropy", "dlss_version", "hdr"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "dlss quality", "60", "full", "series-x", "default", "20", "0.5", "on", "newest", "on"]);
+        assert_eq!(pick(&r, "frame_generation"), None);
+        let game = recommendation_game(&card);
+        assert_eq!(game.iter().map(|x| x.0).collect::<Vec<_>>(), ["motion_blur"]);
+        // Windows' HDR as it is on the monitor, off or not known.
+        card.hdr = Some(false);
+        assert_eq!(pick(&recommendation(&card), "hdr").as_deref(), Some("off"));
+        card.hdr = None;
+        assert_eq!(pick(&recommendation(&card), "hdr"), None);
+    }
+
+    /// 2.0: no profile is native under 10 GB (the High one was, up to a 1080 screen); the others
+    /// and the cards of 10 GB and more are as they were.
+    #[test]
+    fn no_profile_is_native_on_a_card_under_10_gb() {
+        let get = |list: &[(&str, String)], k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        for card in [hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60), hw("AMD Radeon RX 7600", 8.0, 1920, 1080, 60), hw("AMD Radeon RX 7600", 8.0, 2560, 1440, 60), hw("AMD Radeon RX 7600", 8.0, 1280, 720, 60)] {
+            for which in [Profile::Light, Profile::Balanced, Profile::High, Profile::Ps5Pro] {
+                let upscaler = get(&profile(&card, which).0, "upscaler").unwrap();
+                assert!(!upscaler.ends_with(" native"), "{} {which:?}: {upscaler}", card.gpu);
+            }
+        }
+        // The High profile up to 1080 lines: Quality, in the card's own family.
+        assert_eq!(get(&profile(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60), Profile::High).0, "upscaler").unwrap(), "dlss quality");
+        assert_eq!(get(&profile(&hw("AMD Radeon RX 7600", 9.99, 1920, 1080, 60), Profile::High).0, "upscaler").unwrap(), "fsr quality");
+        // The other profiles as they were.
+        assert_eq!(get(&profile(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60), Profile::Balanced).0, "upscaler").unwrap(), "dlss quality");
+        assert_eq!(get(&profile(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60), Profile::Light).0, "upscaler").unwrap(), "dlss performance");
+        // 10 GB and more, or a card not known: native on a 1080 screen, as before.
+        assert_eq!(get(&profile(&hw("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080, 60), Profile::High).0, "upscaler").unwrap(), "dlss native");
+        assert_eq!(get(&profile(&hw("AMD Radeon RX 6750 XT", 10.0, 1920, 1080, 60), Profile::High).0, "upscaler").unwrap(), "fsr native");
+        assert_eq!(get(&profile(&hw("AMD Radeon RX 7600", 0.0, 1920, 1080, 60), Profile::High).0, "upscaler").unwrap(), "fsr native");
+    }
+
+    /// 2.0: the Graphics page warns of frame generation on a card under 10 GB only with it on and
+    /// the upscaler above Performance, and offers Performance in the upscaler's own family.
+    #[test]
+    fn frame_generation_on_a_card_under_10_gb_is_offered_the_upscaler_at_performance() {
+        let rtx = hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60);
+        let amd = hw("AMD Radeon RX 7600", 9.9, 1920, 1080, 60);
+        assert_eq!(spare_upscaler(&rtx, "dlss 2x", "dlss quality").as_deref(), Some("dlss performance"));
+        assert_eq!(spare_upscaler(&rtx, "xess 2x", "dlss balanced").as_deref(), Some("dlss performance"));
+        assert_eq!(spare_upscaler(&amd, "mvfg 2x", "fsr native").as_deref(), Some("fsr performance"));
+        assert_eq!(spare_upscaler(&amd, "fsr 2x", "fsr ultra quality").as_deref(), Some("fsr performance"));
+        // Frame generation off: nothing to say.
+        assert_eq!(spare_upscaler(&rtx, "off", "dlss quality"), None);
+        // Performance or lower already, or the game's own anti-aliasing: nothing to say.
+        assert_eq!(spare_upscaler(&rtx, "dlss 2x", "dlss performance"), None);
+        assert_eq!(spare_upscaler(&amd, "fsr 2x", "fsr ultra performance"), None);
+        assert_eq!(spare_upscaler(&amd, "fsr 2x", "game taa"), None);
+        // 10 GB and more, or a card not known: nothing to say.
+        assert_eq!(spare_upscaler(&hw("NVIDIA GeForce RTX 3080", 10.0, 1920, 1080, 60), "dlss 2x", "dlss quality"), None);
+        assert_eq!(spare_upscaler(&hw("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080, 60), "dlss 2x", "dlss quality"), None);
+        assert_eq!(spare_upscaler(&hw("?", 0.0, 1920, 1080, 60), "fsr 2x", "fsr quality"), None);
+    }
+
+    /// 2.0: frame generation on a card under 10 GB is always warned of: with a button above
+    /// Performance, the warning alone at Performance or lower; nothing with it off, or on a card of
+    /// 10 GB or more or not known.
+    #[test]
+    fn frame_generation_on_a_card_under_10_gb_is_always_warned_of() {
+        let rtx = hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60);
+        let amd = hw("AMD Radeon RX 7600", 9.9, 1920, 1080, 60);
+        assert_eq!(fg_warning(&rtx, "dlss 2x", "dlss quality"), Some(FgWarning::Spare("dlss performance".to_owned())));
+        assert_eq!(fg_warning(&amd, "mvfg 2x", "fsr native"), Some(FgWarning::Spare("fsr performance".to_owned())));
+        assert_eq!(fg_warning(&rtx, "dlss 2x", "dlss performance"), Some(FgWarning::Plain));
+        assert_eq!(fg_warning(&amd, "fsr 2x", "fsr ultra performance"), Some(FgWarning::Plain));
+        assert_eq!(fg_warning(&amd, "fsr 2x", "game taa"), Some(FgWarning::Plain));
+        assert_eq!(fg_warning(&rtx, "off", "dlss quality"), None);
+        assert_eq!(fg_warning(&rtx, "off", "dlss performance"), None);
+        assert_eq!(fg_warning(&hw("NVIDIA GeForce RTX 3080", 10.0, 1920, 1080, 60), "dlss 2x", "dlss quality"), None);
+        assert_eq!(fg_warning(&hw("?", 0.0, 1920, 1080, 60), "fsr 2x", "fsr quality"), None);
     }
 
     #[test]

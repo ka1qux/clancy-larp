@@ -77,6 +77,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("driver_dismissed", ""),
     ("shaders_seen", ""),
     ("rebar_seen", ""),
+    // The notes shown once in a box (the first visit of their page), then as a page's note:
+    // their names, comma separated.
+    ("notes_seen", ""),
     ("save_backup", "on"),
     ("memory_check", "on"),
     ("close_on_play", "off"),
@@ -88,12 +91,20 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("update_tests", "off"),
     ("saves_import", "ask"),
     ("crash_seen", "0"),
+    // The version installed before the last install that worked (Support's "Back to").
+    ("prev_version", ""),
 ];
 
 /// The keys a Reset puts back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller); the language of the launcher and the hidden keys are not touched.
-pub const RESET_KEEPS: &[&str] =
-    &["ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version"];
+pub const RESET_KEEPS: &[&str] = &[
+    "ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version", "notes_seen", "prev_version",
+];
+
+/// The default of `key`; `None` for a key the launcher does not keep.
+pub fn default_of(key: &str) -> Option<&'static str> {
+    DEFAULTS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -260,6 +271,17 @@ mod tests {
         assert!(s.on("priority") && s.on("mmcss"));
         s.set("priority", "off");
         assert!(!Settings::parse(&s.text()).on("priority"));
+    }
+
+    #[test]
+    fn a_keys_default_is_found_by_its_name() {
+        assert_eq!(default_of("upscaler"), Some("fsr native"));
+        assert_eq!(default_of("priority"), Some("on"));
+        assert_eq!(default_of("game_dir"), Some(""));
+        assert_eq!(default_of("bogus"), None);
+        for (k, v) in DEFAULTS {
+            assert_eq!(default_of(k), Some(*v));
+        }
     }
 
     #[test]

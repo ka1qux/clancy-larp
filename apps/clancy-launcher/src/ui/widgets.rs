@@ -1,7 +1,6 @@
 //! The controls every page draws with: headings, cards, switches, lists, buttons, bars.
 
 use super::*;
-use eframe::egui::FontFamily;
 
 /// A time taken as minutes and seconds (`3:07`).
 pub(super) fn clock(d: std::time::Duration) -> String {
@@ -13,90 +12,587 @@ pub(super) fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str
     ui.painter().text(pos, anchor, s, font, color)
 }
 
-/// A section heading: its name in bold, with air above.
+/// The width of `s` on one line in `font`.
+fn text_width(ui: &egui::Ui, s: &str, font: FontId) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font, c::TEXT).size().x)
+}
+
+/// The keyboard's focus on a control drawn here (`rect`, its corner `radius`): 2 points of
+/// FOCUS around it, the corner following. egui's own controls show it by `active.bg_stroke`.
+pub(super) fn focus_ring(ui: &egui::Ui, rect: Rect, radius: u8) {
+    ui.painter().rect_stroke(rect.expand(2.0), CornerRadius::same(radius.saturating_add(2)), Stroke::new(2.0, c::FOCUS), StrokeKind::Inside);
+}
+
+/// A section heading: its name in spaced capitals, with air above. It is noted for the page's
+/// "jump to" line ([`jump_bar`]) and scrolled to when that line asked for it.
 pub(super) fn head(ui: &mut egui::Ui, s: &str, first: bool) {
-    ui.add_space(if first { 4.0 } else { 28.0 });
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(3.0, 13.0), Sense::hover());
-        ui.painter().rect_filled(r, CornerRadius::same(1), c::ACCENT);
-        ui.add_space(3.0);
-        ui.label(RichText::new(s.to_uppercase()).font(FontId::new(pt(10.0), FontFamily::Name("cond".into()))).color(c::SUB));
+    ui.add_space(if first { SP_XS } else { SP_XXL });
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&s.to_uppercase(), 0.0, egui::TextFormat { font_id: cond(10.0), color: c::SUB, extra_letter_spacing: 0.6, ..Default::default() });
+    let r = ui.label(job);
+    seek(ui, s, r.rect, true);
+    let ctx = ui.ctx();
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<String>>(sections_now()).push(s.to_owned()));
+    if ctx.data(|d| d.get_temp::<String>(jump_asked()).is_some_and(|asked| asked == s)) {
+        ctx.data_mut(|d| d.remove_temp::<String>(jump_asked()));
+        // A little air above it, as it is laid out.
+        ui.scroll_to_rect(r.rect.with_min_y(r.rect.top() - SP_LG), Some(Align::Min));
+    }
+    ui.add_space(SP_SM);
+}
+
+/// Where the headings drawn this frame are noted, and the last frame's (what the "jump to"
+/// line, drawn before them, can offer), and the heading asked for.
+fn sections_now() -> egui::Id {
+    egui::Id::unique("sections_now")
+}
+fn sections_before() -> egui::Id {
+    egui::Id::unique("sections_before")
+}
+fn jump_asked() -> egui::Id {
+    egui::Id::unique("jump_asked")
+}
+
+/// A new frame of the page: the headings noted in the one before are the ones to jump to.
+pub(super) fn next_sections(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        let now = d.remove_temp::<Vec<String>>(sections_now()).unwrap_or_default();
+        d.insert_temp(sections_before(), now);
     });
-    ui.add_space(2.0);
+}
+
+/// A page left: its headings are not offered to the next one.
+pub(super) fn forget_sections(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove_temp::<Vec<String>>(sections_now());
+        d.remove_temp::<Vec<String>>(sections_before());
+        d.remove_temp::<String>(jump_asked());
+    });
+}
+
+/// A line of small links under a long page's title, one to each of its headings (noted in the
+/// frame before): a click scrolls to it. `label` is the line's lead ("Jump to"). The links' places.
+pub(super) fn jump_bar(ui: &mut egui::Ui, label: &str) -> Vec<Rect> {
+    let ctx = ui.ctx().clone();
+    // A heading asked for and not found (it went away) is dropped.
+    ctx.data_mut(|d| d.remove_temp::<String>(jump_asked()));
+    let seen = ctx.data(|d| d.get_temp::<Vec<String>>(sections_before())).unwrap_or_default();
+    if seen.is_empty() {
+        // The page's first frame: its headings are known after it, so one more is drawn.
+        ctx.request_repaint();
+        return Vec::new();
+    }
+    if seen.len() < 2 {
+        return Vec::new();
+    }
+    let mut places = Vec::new();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(SP_XS, 0.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(RichText::new(label).font(small()).color(c::SUB)).extend());
+            // The links in a column of their own after the lead, so a second line starts under
+            // the first link.
+            ui.horizontal_wrapped(|ui| for name in &seen {
+                // A link of the height of a small control, its words underlined under the pointer
+                // and the keyboard's focus.
+                let width = (text_width(ui, name, small()) + SP_MD).ceil();
+                let (r, resp) = ui.allocate_exact_size(vec2(width, CTL_H_SM), Sense::click());
+                places.push(r);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, name));
+                let lit = resp.hovered() || resp.has_focus();
+                let words = paint_text(ui, pos2(r.left() + SP_SM, r.center().y), Align2::LEFT_CENTER, name, small(), c::TEXT);
+                if lit {
+                    ui.painter().hline(words.x_range(), words.bottom(), Stroke::new(1.0, c::TEXT));
+                }
+                if resp.has_focus() {
+                    focus_ring(ui, r, R_SM);
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    ctx.data_mut(|d| d.insert_temp(jump_asked(), name.clone()));
+                }
+            });
+        });
+    });
+    ui.add_space(SP_SM);
+    places
+}
+
+/// Where the search sent the player ([`super::search`]): the row (or heading) to scroll to and
+/// light as the page draws it, kept until it has been seen and its light is out.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Goto {
+    /// The row's title, or the heading's words.
+    pub(super) title: String,
+    pub(super) heading: bool,
+    /// The heading to go to where the row is not drawn (off on this PC, or hidden).
+    pub(super) fallback: Option<String>,
+    /// When it was first drawn: the scroll and the light began (the window's clock).
+    pub(super) since: Option<f64>,
+    /// The frames it was looked for in vain.
+    pub(super) misses: u8,
+    /// The light fades out (Windows shows animations); else it stays until a key or a click.
+    pub(super) fades: bool,
+}
+
+pub(super) fn goto_id() -> egui::Id {
+    egui::Id::unique("goto")
+}
+
+pub(super) fn set_goto(ctx: &egui::Context, goto: Goto) {
+    ctx.data_mut(|d| d.insert_temp(goto_id(), goto));
+}
+
+pub(super) fn clear_goto(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<Goto>(goto_id()));
+}
+
+/// How long the light on a row the search went to lasts: whole for [`FLASH_HOLD`], then out.
+const FLASH_SECS: f32 = 1.2;
+const FLASH_HOLD: f32 = 0.8;
+
+/// The rows and headings drawn since a test cleared this, in order (a heading, its words).
+#[cfg(test)]
+pub(super) fn drawn_id() -> egui::Id {
+    egui::Id::unique("drawn")
+}
+
+/// A row (or a heading, `heading`) just drawn in `rect`: where the search asked for it
+/// ([`Goto`]), the page scrolls to it and a ring of FOCUS lies on it, for 1.2 seconds, fading out
+/// (with Windows' animations off: no fade, and the ring stays until a key or a click).
+pub(super) fn seek(ui: &egui::Ui, title: &str, rect: Rect, heading: bool) {
+    let ctx = ui.ctx();
+    #[cfg(test)]
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<(bool, String)>>(drawn_id()).push((heading, title.to_owned())));
+    let Some(mut goto) = ctx.data(|d| d.get_temp::<Goto>(goto_id())) else { return };
+    if goto.heading != heading || goto.title != title {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    if goto.since.is_none() {
+        goto.since = Some(now);
+        goto.fades = ui.style().animation_time > 0.0;
+        // A heading a little below the top edge, a row in the middle of the page.
+        let (target, align) = if heading { (rect.with_min_y(rect.top() - SP_LG), Align::Min) } else { (rect.expand2(vec2(0.0, SP_SM)), Align::Center) };
+        if goto.fades {
+            ui.scroll_to_rect(target, Some(align));
+        } else {
+            ui.scroll_to_rect_animation(target, Some(align), egui::style::ScrollAnimation::none());
+        }
+        set_goto(ctx, goto.clone());
+        ctx.request_repaint();
+    }
+    let age = (now - goto.since.unwrap_or(now)) as f32;
+    let alpha = if goto.fades { flash_alpha(age) } else { 1.0 };
+    if alpha > 0.0 {
+        let ring = rect.expand2(vec2(SP_SM, if heading { SP_XS } else { 0.0 }));
+        ui.painter().rect_stroke(ring, CornerRadius::same(R_MD), Stroke::new(2.0, c::FOCUS.gamma_multiply(alpha)), StrokeKind::Inside);
+    }
+}
+
+/// The ring's strength `age` seconds in: whole, then fading out to nothing at [`FLASH_SECS`].
+fn flash_alpha(age: f32) -> f32 {
+    if age < FLASH_HOLD { 1.0 } else { ((FLASH_SECS - age) / (FLASH_SECS - FLASH_HOLD)).clamp(0.0, 1.0) }
+}
+
+/// What the window does after drawing a page for the search's [`Goto`]: a row not found after a
+/// few frames (a page needs one to know its headings) is looked for as the heading above it, a
+/// heading not found is given up; a ring that has faded out is taken away, and a still one at the
+/// next key or click.
+pub(super) fn after_page(ctx: &egui::Context) {
+    let Some(mut goto) = ctx.data(|d| d.get_temp::<Goto>(goto_id())) else { return };
+    let Some(since) = goto.since else {
+        goto.misses += 1;
+        if goto.misses < 3 {
+            set_goto(ctx, goto);
+        } else if let Some(head) = goto.fallback.take() {
+            set_goto(ctx, Goto { title: head, heading: true, misses: 0, ..goto });
+        } else {
+            clear_goto(ctx);
+        }
+        ctx.request_repaint();
+        return;
+    };
+    let age = ctx.input(|i| i.time) - since;
+    let over = if goto.fades {
+        age >= f64::from(FLASH_SECS)
+    } else {
+        // Not at the frame it began at, nor at the key or click that went there.
+        age > 0.0 && ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, repeat: false, .. })))
+    };
+    if over {
+        clear_goto(ctx);
+    } else if goto.fades {
+        ctx.request_repaint();
+    }
 }
 
 /// A page's title and what it is for, at its top.
 pub(super) fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
-    ui.label(RichText::new(title).font(FontId::new(pt(22.0), FontFamily::Name("cond".into()))).color(c::TEXT));
+    ui.label(RichText::new(title).font(cond(22.0)).color(c::TEXT));
     if !sub.is_empty() {
         ui.label(RichText::new(sub).font(desc()).color(c::SUB));
     }
-    ui.add_space(14.0);
+    ui.add_space(SP_LG);
 }
 
-/// A card: the title and its note on the left, the control on the right.
+/// Why a row is off, in words (a text, not a key), and the words of the link that mends it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Why<'a> {
+    pub text: &'a str,
+    pub fix: Option<&'a str>,
+}
+
+/// What a row says about itself: a note of one line (about 90 characters), the rest of it in
+/// a tip behind an "i" after the title, and a credit's link at the end of the note.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Help<'a> {
+    pub note: &'a str,
+    pub more: &'a str,
+    /// The words of a link and where it goes.
+    pub link: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> Help<'a> {
+    pub(super) fn note(note: &'a str) -> Self {
+        Help { note, ..Help::default() }
+    }
+}
+
+/// A card: the title and its note on the left, the control on the right. Off (`enabled`
+/// false), all of it in the dimmed colours.
 pub(super) fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, control: impl FnOnce(&mut egui::Ui)) {
+    card_help(ui, title, Help::note(note), (!enabled).then(Why::default), control);
+}
+
+/// A card that is off when `why` is given: its title and note dimmed, and under them why, a
+/// lock before it, with the link that mends it where there is one. True when that link was
+/// clicked. The note may have a tip behind an "i" and a credit's link ([`Help`]).
+pub(super) fn card_help(ui: &mut egui::Ui, title: &str, help: Help, why: Option<Why>, control: impl FnOnce(&mut egui::Ui)) -> bool {
+    row(ui, title, help, why, false, control)
+}
+
+/// A card whose control goes under its words, as wide as the row (choices too many for the
+/// right column, as the Graphics profiles).
+pub(super) fn card_below(ui: &mut egui::Ui, title: &str, note: &str, why: Option<Why>, control: impl FnOnce(&mut egui::Ui)) -> bool {
+    row(ui, title, Help::note(note), why, true, control)
+}
+
+/// A row that does not apply on this PC (a card it is not for, and nothing of it installed), in
+/// one line: a lock, its title and why.
+pub(super) fn na_row(ui: &mut egui::Ui, title: &str, why: &str) {
+    let r = egui::Frame::new().inner_margin(egui::Margin::symmetric(0, SP_SM as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = CTL_H_SM;
+            ui.spacing_mut().item_spacing.x = SP_SM;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("\u{E72E}").font(icon(8.5)).color(c::SUB));
+                ui.label(RichText::new(title).font(title_font()).color(c::DIM));
+                ui.label(RichText::new("\u{00B7}").font(desc()).color(c::DIM));
+                ui.add(egui::Label::new(RichText::new(why).font(desc()).color(c::SUB)).wrap());
+            });
+        });
+    });
+    let rect = r.response.rect;
+    ui.painter().hline(rect.x_range(), rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
+    ui.add_space(1.0);
+    seek(ui, title, rect, false);
+}
+
+/// The width of a tip's text.
+const TIP_W: f32 = 360.0;
+
+/// A small "i" (a hit of 24 points, `line_h` of them in the line it stands in) whose tip says
+/// `more`: on the pointer, and for as long as the keyboard has it; Esc puts it away until the
+/// pointer or the focus has left. It is a label that the keyboard reaches, not a button: a click
+/// does nothing (it does not pin the tip open), and a screen reader reads the tip's words.
+pub(super) fn info_tip(ui: &mut egui::Ui, more: &str, line_h: f32) -> egui::Response {
+    const HIT: f32 = 24.0;
+    let (slot, alloc) = ui.allocate_exact_size(vec2(HIT, line_h), Sense::hover());
+    let hit = Rect::from_center_size(slot.center(), vec2(HIT, HIT.max(line_h)));
+    let resp = ui.interact(hit, alloc.id.with("tip"), Sense::focusable_noninteractive());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, more));
+    let lit = resp.hovered() || resp.has_focus();
+    let disc = Rect::from_center_size(slot.center(), vec2(20.0, 20.0));
+    if lit {
+        ui.painter().circle_filled(disc.center(), 10.0, c::FIELD_HOVER);
+    }
+    paint_text(ui, disc.center(), Align2::CENTER_CENTER, "\u{E946}", icon(10.5), if lit { c::TEXT } else { c::SUB });
+    if resp.has_focus() {
+        focus_ring(ui, disc, 10);
+    }
+    // Esc puts the tip away, for as long as the pointer or the focus stays on the "i".
+    let put_away = resp.id.with("put_away");
+    let ctx = ui.ctx().clone();
+    let mut away = ctx.data(|d| d.get_temp::<bool>(put_away)).unwrap_or(false);
+    if !lit {
+        away = false;
+        ctx.data_mut(|d| d.remove_temp::<bool>(put_away));
+    } else if !away && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        away = true;
+        ctx.data_mut(|d| d.insert_temp(put_away, true));
+    }
+    let tip = |ui: &mut egui::Ui| {
+        ui.set_max_width(TIP_W);
+        ui.add(egui::Label::new(RichText::new(more).font(desc()).color(c::TEXT)).wrap());
+    };
+    if away {
+        resp
+    } else if resp.has_focus() {
+        resp.show_tooltip_ui(tip);
+        resp
+    } else {
+        resp.on_hover_cursor(egui::CursorIcon::Help).on_hover_ui(tip)
+    }
+}
+
+/// A row's title, with the "i" of its tip at its end, in its own line (none where `more` is empty).
+pub(super) fn title_line(ui: &mut egui::Ui, title: RichText, more: &str) {
+    if more.is_empty() {
+        ui.label(title);
+        return;
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.spacing_mut().item_spacing.x = SP_XS;
+        ui.horizontal(|ui| {
+            let t = ui.label(title);
+            info_tip(ui, more, t.rect.height());
+        });
+    });
+}
+
+/// How many characters a one-line note runs to (the width of [`NOTE_W`] in the note's font).
+pub(super) const NOTE_CHARS: usize = 100;
+
+/// Words whose full stop does not end a sentence (the launcher's languages': "on" and "off" in
+/// Polish and Russian, "and so on").
+const ABBREVIATIONS: [&str; 12] = ["e.g", "i.e", "vs", "etc", "approx", "wł", "wył", "np", "вкл", "выкл", "т.д", "т.е"];
+
+/// The first sentence of `text` (to its full stop, question or exclamation mark, or to a new
+/// line) and what follows it, both trimmed. A full stop does not end it inside a number
+/// (`3.7.20`), after an abbreviation (`e.g.`) or one letter, inside a parenthesis still open, or
+/// before a word that goes on in lower case or a number (`niv. 1.`, `ca. 75`).
+pub(super) fn first_sentence(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    let mut word_from = 0;
+    let mut open = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        let after = i + ch.len_utf8();
+        match ch {
+            '(' | '（' => open += 1,
+            ')' | '）' => open = open.saturating_sub(1),
+            _ => {}
+        }
+        let spaced = chars.peek().is_none_or(|(_, n)| n.is_whitespace());
+        let ends = match ch {
+            '\n' => true,
+            // Inside a parenthesis (`(p. ej. RTX 20)`) nothing ends it.
+            _ if open > 0 => false,
+            '。' | '！' | '？' => true,
+            '!' | '?' => spaced,
+            '.' => {
+                let word = text[word_from..i].trim_start_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+                let short = word.chars().count() == 1 && word.chars().all(char::is_alphabetic);
+                // Lower case goes on only after a short word of letters (`ca.`, `niv.`): after a
+                // name (`{0}.`) or a parenthesis a file's name in lower case starts a sentence.
+                let abbr = word.chars().count() <= 4 && word.chars().all(char::is_alphabetic);
+                let goes_on = text[after..]
+                    .chars()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|n| n.is_numeric() || (abbr && n.is_lowercase()));
+                spaced && !short && !goes_on && !ABBREVIATIONS.contains(&word.as_str())
+            }
+            _ => false,
+        };
+        if ends {
+            return (text[..after].trim(), text[after..].trim());
+        }
+        if ch.is_whitespace() {
+            word_from = after;
+        }
+    }
+    (text, "")
+}
+
+/// A game option's help (F10's catalogue, which this launcher does not write) as a note: its
+/// first sentence, then "takes effect at the next start" (`next_start`), always in sight: after
+/// the sentence where that fits the line, else on a line of its own. Where the help had more
+/// than that sentence, the whole help is for the tip.
+pub(super) fn option_note(help: &str, next_start: Option<&str>) -> (String, String) {
+    let (first, rest) = first_sentence(help);
+    let note = match next_start {
+        Some(next) if first.is_empty() => next.to_owned(),
+        Some(next) if first.chars().count() + 1 + next.chars().count() <= NOTE_CHARS => format!("{first} {next}"),
+        Some(next) => format!("{first}\n{next}"),
+        None => first.to_owned(),
+    };
+    let more = if rest.is_empty() { String::new() } else { help.trim().to_owned() };
+    (note, more)
+}
+
+fn row(ui: &mut egui::Ui, title: &str, help: Help, why: Option<Why>, below: bool, control: impl FnOnce(&mut egui::Ui)) -> bool {
+    let enabled = why.is_none();
+    let (title_color, note_color) = if enabled { (c::TEXT, c::SUB) } else { (c::DIM, c::DIM) };
+    let mut fixed = false;
+    let words = |ui: &mut egui::Ui, fixed: &mut bool| {
+        ui.vertical(|ui| {
+            // A note in lines short enough to read, however wide the window.
+            ui.set_max_width(NOTE_W);
+            ui.spacing_mut().item_spacing.y = SP_XS;
+            title_line(ui, RichText::new(title).font(title_font()).color(title_color), help.more);
+            note_line(ui, help.note, help.link, note_color);
+            if let Some(w) = why.filter(|w| !w.text.is_empty()) {
+                *fixed = why_line(ui, w);
+            }
+        });
+    };
+    let off = |ui: &mut egui::Ui| {
+        if !enabled {
+            disabled_look(ui.visuals_mut());
+        }
+        ui.add_enabled_ui(enabled, control);
+    };
     // A row of the page: no box, a hairline under it.
     let r = egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(2, 13))
+        .inner_margin(egui::Margin::symmetric(0, SP_MD as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Sides::new().shrink_left().spacing(28.0).show(
-                ui,
-                |ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new(title).font(title_font()).color(if enabled { c::TEXT } else { c::DIM }));
-                        if !note.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::SUB)).wrap());
-                        }
-                    });
-                },
-                |ui| {
-                    ui.add_enabled_ui(enabled, control);
-                },
-            );
+            if below {
+                words(ui, &mut fixed);
+                ui.add_space(SP_SM);
+                ui.horizontal(off);
+            } else {
+                egui::Sides::new().shrink_left().spacing(SP_XL).show(ui, |ui| words(ui, &mut fixed), off);
+            }
         });
     let rect = r.response.rect;
     ui.painter().hline(rect.x_range(), rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
     ui.add_space(1.0);
+    seek(ui, title, rect, false);
+    fixed
 }
 
-/// An on/off switch (42 x 22) with "On"/"Off" beside it; true when it changed.
+/// Why a row is off: a lock, the words in SUB (they are read, not dimmed), and the link that
+/// mends it; true when the link was clicked.
+fn why_line(ui: &mut egui::Ui, why: Why) -> bool {
+    let mut clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = SP_XS;
+        ui.label(RichText::new("\u{E72E}").font(icon(8.5)).color(c::SUB));
+        ui.add(egui::Label::new(RichText::new(why.text).font(desc()).color(c::SUB)).wrap());
+        if let Some(fix) = why.fix {
+            let r = ui.add(egui::Link::new(RichText::new(fix).font(desc()).color(c::ACCENT_TEXT)));
+            if r.has_focus() {
+                focus_ring(ui, r.rect, R_SM);
+            }
+            clicked = r.clicked();
+        }
+    });
+    clicked
+}
+
+/// A row's note, and a credit's link (its words and where it goes) at the end of it.
+fn note_line(ui: &mut egui::Ui, note: &str, link: Option<(&str, &str)>, color: Color32) {
+    let Some((words, url)) = link else {
+        if !note.is_empty() {
+            ui.add(egui::Label::new(RichText::new(note).font(desc()).color(color)).wrap());
+        }
+        return;
+    };
+    ui.scope(|ui| {
+        ui.visuals_mut().hyperlink_color = c::SUB;
+        ui.spacing_mut().item_spacing.x = SP_SM;
+        ui.horizontal_wrapped(|ui| {
+            if !note.is_empty() {
+                ui.add(egui::Label::new(RichText::new(note).font(desc()).color(color)).wrap());
+            }
+            // The credit is kept whole: where it does not fit after the note, it starts a line.
+            if text_width(ui, words, small()) > ui.available_size_before_wrap().x {
+                ui.end_row();
+            }
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            let r = ui.add(egui::Link::new(RichText::new(words).font(small()).color(c::SUB).underline()));
+            if r.has_focus() {
+                focus_ring(ui, r.rect, R_SM);
+            }
+            if r.clicked() {
+                paths::open(url);
+            }
+        });
+    });
+}
+
+/// A page's standing note (how something works, what to keep in mind): plain words under the
+/// rows it is about, no box, which is kept for what is true now; with an "i" at its end whose
+/// tip says `more` (none where `more` is empty).
+pub(super) fn foot_note_more(ui: &mut egui::Ui, s: &str, more: &str) {
+    ui.add_space(SP_SM);
+    ui.scope(|ui| {
+        ui.set_max_width(NOTE_W);
+        if more.is_empty() {
+            ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::SUB)).wrap());
+        } else {
+            let line_h = ui.fonts_mut(|f| f.row_height(&desc()));
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.spacing_mut().item_spacing.x = SP_XS;
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::SUB)).wrap());
+                info_tip(ui, more, line_h);
+            });
+        }
+    });
+    ui.add_space(SP_SM);
+}
+
+/// A control that is off in its own colours (FIELD_OFF, DIM), in place of egui's fade of the
+/// live ones, which would leave it half seen through.
+fn disabled_look(v: &mut egui::Visuals) {
+    v.disabled_alpha = 1.0;
+    v.override_text_color = Some(c::DIM);
+    v.selection.bg_fill = c::OFF;
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+        w.weak_bg_fill = c::FIELD_OFF;
+        w.bg_fill = c::FIELD_OFF;
+        w.bg_stroke = Stroke::new(1.0, c::LINE);
+        w.fg_stroke.color = c::DIM;
+    }
+}
+
+/// An on/off switch (44 x 24) whose knob slides over in the theme's animation time; true when
+/// it changed. `on` and `off` name its state to screen readers.
 pub(super) fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -> bool {
-    let _ = (on, off);
     let enabled = ui.is_enabled();
-    let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(48.0, CTL_H), Sense::click());
     let mut changed = false;
     if resp.clicked() {
         *value = !*value;
         changed = true;
     }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, *value, if *value { on } else { off }));
+    let t = ui.ctx().animate_bool_with_time(resp.id, *value, ui.style().animation_time);
     let sw = Rect::from_center_size(rect.center(), vec2(44.0, 24.0));
     let hover = resp.hovered();
     let p = ui.painter();
     let track = if !enabled {
         c::FIELD_OFF
-    } else if *value {
-        if hover { c::ACCENT_HOVER } else { c::ACCENT }
     } else if hover {
-        c::FIELD_HOVER
+        c::FIELD_HOVER.lerp_to_gamma(c::ACCENT_HOVER, t)
     } else {
-        c::FIELD
+        c::FIELD.lerp_to_gamma(c::ACCENT, t)
     };
     p.rect_filled(sw, CornerRadius::same(12), track);
+    // Off, the track's edge, as a field's.
+    if enabled && t < 1.0 {
+        p.rect_stroke(sw, CornerRadius::same(12), Stroke::new(1.0, c::FIELD_LINE.gamma_multiply(1.0 - t)), StrokeKind::Inside);
+    }
     let d = 18.0;
-    let x = if *value { sw.right() - 3.0 - d / 2.0 } else { sw.left() + 3.0 + d / 2.0 };
-    let knob = if !enabled {
-        c::DIM
-    } else if *value {
-        c::WHITE
-    } else {
-        c::SUB
-    };
+    let x = egui::lerp(sw.left() + 3.0 + d / 2.0..=sw.right() - 3.0 - d / 2.0, t);
+    let knob = if enabled { c::SUB.lerp_to_gamma(c::WHITE, t) } else { c::DIM };
     p.circle_filled(pos2(x, sw.center().y), d / 2.0, knob);
     if resp.has_focus() {
-        ui.painter().rect_stroke(sw.expand(2.0), CornerRadius::same(14), Stroke::new(1.0, c::FOCUS), StrokeKind::Outside);
+        focus_ring(ui, sw, 12);
     }
     changed
 }
@@ -123,21 +619,54 @@ fn step_number(value: &str) -> Option<f64> {
 
 /// A slider over the steps `steps` of `values` (from [`slider_steps`]) with the step's label
 /// beside it, and a Default button where the list has a value that is no number; true when
-/// `current` changed.
+/// `current` changed. The label and the slider together are CTL_W wide, the button left of them.
 pub(super) fn step_slider(ui: &mut egui::Ui, values: &[String], labels: &[String], steps: &[usize], current: &mut String, default_word: &str) -> bool {
+    const DASH: &str = "\u{2014}";
     let default = values.iter().position(|v| step_number(v).is_none());
     let at = steps.iter().position(|&i| values[i] == *current);
+    let enabled = ui.is_enabled();
     let mut changed = false;
-    // The row's right side runs right to left: the value, the slider, then Default.
+    // The label's room: its widest, so that the slider stays put as the label changes.
+    let font = value_font();
+    let label_w = steps.iter().map(|&i| labels[i].as_str()).chain([default_word, DASH]).map(|l| text_width(ui, l, font.clone())).fold(0.0, f32::max).ceil();
+    let rail_w = (CTL_W - label_w - ui.spacing().item_spacing.x).max(96.0);
+    let default_font = small();
+    let default_w = (text_width(ui, default_word, default_font.clone()) + 2.0 * SP_MD).max(64.0).ceil();
+    // The row's right side runs right to left: the label, the slider, then Default.
     ui.horizontal(|ui| {
         // At the list's default (no number): the word, not a step.
-        let label = at.map_or_else(|| if default.is_some() { default_word.to_owned() } else { "\u{2014}".to_owned() }, |a| labels[steps[a]].clone());
-        ui.add_sized(vec2(64.0, 30.0), egui::Label::new(RichText::new(label).font(strong()).color(if at.is_some() { c::TEXT } else { c::SUB })));
+        let label = at.map_or_else(|| if default.is_some() { default_word.to_owned() } else { DASH.to_owned() }, |a| labels[steps[a]].clone());
+        let color = if !enabled {
+            c::DIM
+        } else if at.is_some() {
+            c::TEXT
+        } else {
+            c::SUB
+        };
+        ui.allocate_ui_with_layout(vec2(label_w, CTL_H), Layout::right_to_left(Align::Center), |ui| {
+            ui.set_min_size(vec2(label_w, CTL_H));
+            ui.add(egui::Label::new(RichText::new(label).font(font.clone()).color(color)).wrap_mode(egui::TextWrapMode::Extend));
+        });
         let mut idx = at.unwrap_or(steps.len() / 2);
-        let r = ui.add_sized(
-            vec2(200.0, 30.0),
-            egui::Slider::new(&mut idx, 0..=steps.len() - 1).show_value(false).handle_shape(egui::style::HandleShape::Circle).trailing_fill(at.is_some()),
-        );
+        let r = ui
+            .scope(|ui| {
+                slider_look(ui.visuals_mut(), enabled);
+                ui.spacing_mut().slider_rail_height = 6.0;
+                // egui's knob is 2/5 of the slider's height: 18 points across, as the switch's.
+                ui.add_sized(
+                    vec2(rail_w, 18.0 * 2.5 / 2.0),
+                    egui::Slider::new(&mut idx, 0..=steps.len() - 1).show_value(false).handle_shape(egui::style::HandleShape::Circle).trailing_fill(at.is_some()),
+                )
+            })
+            .inner;
+        if r.has_focus() {
+            // Around the knob, the part the arrow keys move (egui's knob: a radius of 2/5 of the
+            // height, its centre running between the rail's ends less that radius).
+            let radius = r.rect.height() / 2.5;
+            let t = if steps.len() > 1 { idx as f32 / (steps.len() - 1) as f32 } else { 0.0 };
+            let x = egui::lerp(r.rect.left() + radius..=r.rect.right() - radius, t);
+            ui.painter().circle_stroke(pos2(x, r.rect.center().y), radius + 3.0, Stroke::new(2.0, c::FOCUS));
+        }
         if r.changed() && values[steps[idx]] != *current {
             *current = values[steps[idx]].clone();
             changed = true;
@@ -146,24 +675,41 @@ pub(super) fn step_slider(ui: &mut egui::Ui, values: &[String], labels: &[String
         // so that the slider does not move.
         if let Some(d) = default {
             if at.is_some() {
-                let b = egui::Button::new(RichText::new(default_word).font(small()).color(c::SUB))
-                    .fill(c::FIELD)
+                let b = egui::Button::new(RichText::new(default_word).font(default_font).color(if enabled { c::SUB } else { c::DIM }))
+                    .fill(if enabled { c::FIELD } else { c::FIELD_OFF })
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(vec2(64.0, 26.0));
-                if ui.add(b).clicked() {
+                    .corner_radius(CornerRadius::same(R_MD))
+                    .min_size(vec2(default_w, CTL_H_SM));
+                let b = ui.add(b);
+                if b.has_focus() {
+                    focus_ring(ui, b.rect, R_MD);
+                }
+                if b.clicked() {
                     *current = values[d].clone();
                     changed = true;
                 }
             } else {
-                ui.add_space(64.0);
+                ui.add_space(default_w);
             }
         }
     });
     changed
 }
 
-/// A list of choices (250 wide); true when it changed.
+/// A slider in the theme's colours: a FIELD_LINE rail, red up to the knob, the knob ringed in
+/// TEXT at rest and filled under the pointer (egui paints the rail and the resting knob both
+/// in `inactive.bg_fill`).
+fn slider_look(v: &mut egui::Visuals, enabled: bool) {
+    v.widgets.inactive.bg_fill = if enabled { c::FIELD_LINE } else { c::FIELD_OFF };
+    v.widgets.inactive.fg_stroke = Stroke::new(2.0, if enabled { c::TEXT } else { c::DIM });
+    v.widgets.hovered.bg_fill = c::TEXT;
+    v.widgets.hovered.fg_stroke = Stroke::new(2.0, c::TEXT);
+    v.widgets.active.bg_fill = c::WHITE;
+    v.widgets.active.fg_stroke = Stroke::new(2.0, c::WHITE);
+    v.selection.bg_fill = if enabled { c::ACCENT } else { c::OFF };
+}
+
+/// A list of choices, CTL_W wide (or `width`, if wider); true when it changed.
 pub(super) fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], current: &mut String, width: f32) -> bool {
     // Two or three short choices: a segmented control, every choice in sight.
     if (2..=3).contains(&labels.len()) && labels.iter().all(|l| l.chars().count() <= 16) {
@@ -172,11 +718,22 @@ pub(super) fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[S
     let index = values.iter().position(|v| v == current).unwrap_or(0);
     let shown = labels.get(index).cloned().unwrap_or_default();
     let mut picked = index;
-    egui::ComboBox::from_id_salt(id).width(width).height(400.0).selected_text(RichText::new(shown).font(body())).show_ui(ui, |ui| {
-        for (i, l) in labels.iter().enumerate() {
-            ui.selectable_value(&mut picked, i, RichText::new(l).font(body()));
-        }
-    });
+    egui::ComboBox::from_id_salt(id)
+        .width(width.max(CTL_W))
+        .height(400.0)
+        .icon(|ui, rect, visuals, open| chevron(ui, rect, visuals.fg_stroke.color, open))
+        .selected_text(RichText::new(shown).font(body()))
+        .show_ui(ui, |ui| {
+            list_look(ui.visuals_mut());
+            for (i, l) in labels.iter().enumerate() {
+                let r = ui.selectable_value(&mut picked, i, RichText::new(l).font(body()));
+                // The chosen one: a red mark at its left.
+                if picked == i {
+                    let mark = Rect::from_min_size(pos2(r.rect.left(), r.rect.top() + 6.0), vec2(2.0, r.rect.height() - 12.0));
+                    ui.painter().rect_filled(mark, CornerRadius::same(1), c::ACCENT);
+                }
+            }
+        });
     if (picked != index || values.get(index) != Some(current)) && picked < values.len() {
         *current = values[picked].clone();
         return true;
@@ -184,64 +741,172 @@ pub(super) fn picker(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[S
     false
 }
 
-/// Choices side by side in one pill, the chosen one in the accent; true when it changed.
+/// A list's arrow: a chevron down, up while the list is open.
+pub(super) fn chevron(ui: &egui::Ui, rect: Rect, color: Color32, open: bool) {
+    let m = rect.center();
+    let (w, h) = (rect.width() * 0.3, rect.width() * 0.15);
+    let h = if open { -h } else { h };
+    ui.painter().add(egui::Shape::line(vec![pos2(m.x - w, m.y - h), pos2(m.x, m.y + h), pos2(m.x + w, m.y - h)], Stroke::new(1.5, color)));
+}
+
+/// A list's choices: the chosen one on FIELD_HOVER (its red mark drawn by [`picker`]), not on
+/// the accent; no outline but the keyboard's focus; small corners.
+fn list_look(v: &mut egui::Visuals) {
+    v.selection.bg_fill = c::FIELD_HOVER;
+    v.selection.stroke = Stroke::new(1.0, c::TEXT);
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    v.widgets.hovered.bg_stroke = Stroke::NONE;
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+        w.corner_radius = CornerRadius::same(R_SM);
+    }
+}
+
+/// Choices side by side in one pill, the chosen one in red; true when it changed.
 /// `id` is the row's own on its page: the rows of a page share a scope, and of two controls with
 /// the same id a click on one is a click on both.
 fn segmented(ui: &mut egui::Ui, id: &str, values: &[String], labels: &[String], current: &mut String) -> bool {
-    let font = strong();
-    let widths: Vec<f32> = labels.iter().map(|l| ui.fonts_mut(|f| f.layout_no_wrap(l.clone(), font.clone(), c::TEXT).size().x) + 26.0).collect();
-    let total: f32 = widths.iter().sum::<f32>() + 8.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(total, 36.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(9), c::FIELD);
-    let mut x = rect.left() + 4.0;
-    let mut changed = false;
-    for (i, (label, w)) in labels.iter().zip(&widths).enumerate() {
-        let r = Rect::from_min_size(pos2(x, rect.top() + 4.0), vec2(*w, 28.0));
-        let resp = ui.interact(r, ui.scope_id().with(("seg", id, i)), Sense::click());
-        let sel = values.get(i) == Some(current);
-        if sel {
-            ui.painter().rect_filled(r, CornerRadius::same(7), c::ACCENT);
-        } else if resp.hovered() && ui.is_enabled() {
-            ui.painter().rect_filled(r, CornerRadius::same(7), c::FIELD_HOVER);
-        }
-        let color = if !ui.is_enabled() { c::DIM } else if sel { c::WHITE } else { c::SUB };
-        paint_text(ui, r.center(), Align2::CENTER_CENTER, label, font.clone(), color);
-        if resp.clicked() && !sel && ui.is_enabled() {
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let sel = values.iter().position(|v| v == current);
+    match segments(ui, id, &labels, sel, f32::INFINITY) {
+        Some(i) if i < values.len() => {
             *current = values[i].clone();
-            changed = true;
+            true
         }
-        x += w;
+        _ => false,
     }
-    changed
 }
 
-/// A button: the accent's (`primary`) or the fields' colours.
+/// The rows `widths` (each choice's) fall into, at most `max_w` wide (a pill's inset counted):
+/// each row the choices' range. A choice wider than `max_w` has a row of its own.
+pub(super) fn segment_rows(widths: &[f32], inset: f32, max_w: f32) -> Vec<std::ops::Range<usize>> {
+    let mut rows = Vec::new();
+    let (mut start, mut w) = (0, 2.0 * inset);
+    for (i, &each) in widths.iter().enumerate() {
+        if i > start && w + each > max_w {
+            rows.push(start..i);
+            (start, w) = (i, 2.0 * inset);
+        }
+        w += each;
+    }
+    if start < widths.len() {
+        rows.push(start..widths.len());
+    }
+    rows
+}
+
+/// Any number of choices in pills, side by side while they fit in `max_w` and on more rows
+/// beyond: the chosen one (`sel`, maybe none) in red, the others in the field's colours. The
+/// choice clicked, if it is not the chosen one.
+pub(super) fn segments(ui: &mut egui::Ui, id: &str, labels: &[&str], sel: Option<usize>, max_w: f32) -> Option<usize> {
+    // A pill CTL_H tall, its choices CTL_H_SM, as much space around them.
+    const INSET: f32 = (CTL_H - CTL_H_SM) / 2.0;
+    let font = strong();
+    let enabled = ui.is_enabled();
+    let widths: Vec<f32> = labels.iter().map(|l| text_width(ui, l, font.clone()) + SP_XL).collect();
+    // A finite width is also kept inside the room there is (never under CTL_W).
+    let limit = if max_w.is_finite() { max_w.min(ui.available_width().max(CTL_W)) } else { max_w };
+    let rows = segment_rows(&widths, INSET, limit);
+    let row_w = |r: &std::ops::Range<usize>| widths[r.clone()].iter().sum::<f32>() + 2.0 * INSET;
+    let total = vec2(rows.iter().map(row_w).fold(0.0, f32::max), rows.len() as f32 * CTL_H + rows.len().saturating_sub(1) as f32 * SP_XS);
+    let (rect, _) = ui.allocate_exact_size(total, Sense::hover());
+    let (fill, edge) = if enabled { (c::FIELD, c::FIELD_LINE) } else { (c::FIELD_OFF, c::LINE) };
+    let mut clicked = None;
+    for (n, range) in rows.iter().enumerate() {
+        let top = rect.top() + n as f32 * (CTL_H + SP_XS);
+        let pill = Rect::from_min_size(pos2(rect.left(), top), vec2(row_w(range), CTL_H));
+        ui.painter().rect(pill, CornerRadius::same(R_MD), fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let mut x = pill.left() + INSET;
+        for i in range.clone() {
+            let (label, w) = (labels[i], widths[i]);
+            let r = Rect::from_min_size(pos2(x, top + INSET), vec2(w, CTL_H_SM));
+            let resp = ui.interact(r, ui.scope_id().with(("seg", id, i)), Sense::click());
+            let on = sel == Some(i);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, label));
+            if on {
+                ui.painter().rect_filled(r, CornerRadius::same(R_SM), if enabled { c::ACCENT_SMALL } else { c::OFF });
+            } else if resp.hovered() && enabled {
+                ui.painter().rect_filled(r, CornerRadius::same(R_SM), c::FIELD_HOVER);
+            }
+            let color = if !enabled {
+                c::DIM
+            } else if on {
+                c::WHITE
+            } else {
+                c::SUB
+            };
+            paint_text(ui, r.center(), Align2::CENTER_CENTER, label, font.clone(), color);
+            if resp.has_focus() {
+                focus_ring(ui, r, R_SM);
+            }
+            if resp.clicked() && !on && enabled {
+                clicked = Some(i);
+            }
+            x += w;
+        }
+    }
+    clicked
+}
+
+/// A button: the accent's (`primary`) or the fields' colours, words in the same font either
+/// way. Its height is one of the two controls' heights: CTL_H_SM for a `height` up to it,
+/// CTL_H for any taller.
 pub(super) fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
-    let (fill, stroke, color) = if primary {
-        (if enabled { c::ACCENT } else { c::OFF }, Stroke::NONE, if enabled { c::WHITE } else { c::DIM })
-    } else {
-        (if enabled { c::FIELD } else { c::FIELD_OFF }, Stroke::NONE, if enabled { c::TEXT } else { c::DIM })
+    let height = if height <= CTL_H_SM { CTL_H_SM } else { CTL_H };
+    let font = strong();
+    let width = (text_width(ui, s, font.clone()) + 2.0 * ui.spacing().button_padding.x).max(min_width).ceil();
+    // Drawn here, so that its colour follows the pointer before it is painted: under it a red
+    // button goes darker, keeping its words' contrast.
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, s));
+    let (down, hover) = (resp.is_pointer_button_down_on(), resp.hovered());
+    let (fill, color) = match (primary, enabled) {
+        (true, true) if down => (c::ACCENT_DOWN, c::WHITE),
+        (true, true) if hover => (c::ACCENT_SMALL_HOVER, c::WHITE),
+        (true, true) => (c::ACCENT_SMALL, c::WHITE),
+        (true, false) => (c::OFF, c::DIM),
+        (false, true) if down => (c::FIELD_DOWN, c::TEXT),
+        (false, true) if hover => (c::FIELD_HOVER, c::TEXT),
+        (false, true) => (c::FIELD, c::TEXT),
+        (false, false) => (c::FIELD_OFF, c::DIM),
     };
-    let b = egui::Button::new(RichText::new(s).color(color).font(if primary { cond(15.0) } else { strong() }))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(vec2(min_width, height));
-    let r = ui.add(b);
-    if primary && enabled && r.hovered() {
-        ui.painter().rect_filled(r.rect, CornerRadius::same(8), Color32::from_white_alpha(14));
+    ui.painter().rect_filled(rect, CornerRadius::same(R_MD), fill);
+    paint_text(ui, rect.center(), Align2::CENTER_CENTER, s, font, color);
+    if resp.has_focus() {
+        focus_ring(ui, rect, R_MD);
     }
-    r
+    resp
 }
 
-/// An information bar (`warn`: the warning's colour and glyph).
+/// PLAY's outline in `rect`: its top left and bottom right corners cut at the slant of the
+/// mark's C arms ([`BRAND_SLOPE`]), `cut` points across; clockwise from the top edge's start.
+pub(super) fn play_shape(rect: Rect, cut: f32) -> Vec<egui::Pos2> {
+    let rise = cut * BRAND_SLOPE;
+    vec![
+        pos2(rect.left() + cut, rect.top()),
+        pos2(rect.right(), rect.top()),
+        pos2(rect.right(), rect.bottom() - rise),
+        pos2(rect.right() - cut, rect.bottom()),
+        pos2(rect.left(), rect.bottom()),
+        pos2(rect.left(), rect.top() + rise),
+    ]
+}
+
+/// How far a task is, from its progress words: `12 / 80 MB` gives 0.15; `None` without both
+/// numbers (the bar then waits).
+pub(super) fn progress_fraction(s: &str) -> Option<f32> {
+    let (before, after) = s.rsplit_once(" / ")?;
+    let done: f32 = before.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    let total: f32 = after.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    (total > 0.0).then(|| (done / total).clamp(0.0, 1.0))
+}
+
 /// The medal of the `n`th supporter (from 0): gold, silver, bronze, then the plain field.
 pub(super) fn medal_colour(n: usize) -> Color32 {
     match n {
-        0 => Color32::from_rgb(0xE8, 0xB9, 0x31),
-        1 => Color32::from_rgb(0xB8, 0xC0, 0xCC),
-        2 => Color32::from_rgb(0xC9, 0x81, 0x4A),
+        0 => c::MEDAL_GOLD,
+        1 => c::MEDAL_SILVER,
+        2 => c::MEDAL_BRONZE,
         _ => c::FIELD_HOVER,
     }
 }
@@ -249,36 +914,354 @@ pub(super) fn medal_colour(n: usize) -> Color32 {
 /// A key cap (a key's name on a rounded key), clicked to change it; `waiting` lights it.
 pub(super) fn keycap(ui: &mut egui::Ui, s: &str, waiting: bool, known: bool) -> egui::Response {
     let font = strong();
-    let w = ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), c::TEXT).size().x).max(30.0) + 22.0;
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    let w = text_width(ui, s, font.clone()).max(30.0) + 22.0;
+    let (r, resp) = ui.allocate_exact_size(vec2(w, CTL_H_SM), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), s));
     let p = ui.painter();
     let fill = if resp.hovered() { c::FIELD_HOVER } else { c::FIELD };
-    p.rect_filled(r, CornerRadius::same(7), fill);
+    p.rect_filled(r, CornerRadius::same(R_SM), fill);
     // The key's lower edge, as on a real key.
     p.hline(r.left() + 4.0..=r.right() - 4.0, r.bottom() - 0.5, Stroke::new(1.0, c::FIELD_LINE));
     if waiting {
-        p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.5, c::ACCENT), StrokeKind::Inside);
+        p.rect_stroke(r, CornerRadius::same(R_SM), Stroke::new(1.5, c::ACCENT), StrokeKind::Inside);
     }
     paint_text(ui, r.center(), Align2::CENTER_CENTER, s, font, if known { c::TEXT } else { c::DIM });
+    if resp.has_focus() {
+        focus_ring(ui, r, R_SM);
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A bar of words with a glyph: a warning (`warn`) on WARN's tint with a WARN edge at its
+/// left, or information on the field's colour.
 pub(super) fn banner(ui: &mut egui::Ui, s: &str, warn: bool) {
-    egui::Frame::new().fill(c::FIELD).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin { left: 44, right: 16, top: 12, bottom: 12 }).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::BANNER_TEXT)).wrap());
-        let r = ui.min_rect();
-        let outer = r.expand2(vec2(0.0, 11.0));
-        let left = outer.left() - 44.0;
-        let _ = outer;
-        paint_text(ui, pos2(left + 24.0, outer.center().y), Align2::CENTER_CENTER, if warn { "\u{E7BA}" } else { "\u{E946}" }, icon(11.0), if warn { c::WARN } else { c::SUB });
-    });
-    ui.add_space(6.0);
+    banner_action(ui, s, warn, None);
+}
+
+/// [`banner`] with a button under its words, `action` its label: whether it was clicked.
+pub(super) fn banner_action(ui: &mut egui::Ui, s: &str, warn: bool, action: Option<&str>) -> bool {
+    let mut clicked = false;
+    let r = egui::Frame::new()
+        .fill(if warn { c::WARN_BG } else { c::FIELD })
+        .corner_radius(CornerRadius::same(R_MD))
+        .inner_margin(egui::Margin { left: 44, right: SP_LG as i8, top: SP_MD as i8, bottom: SP_MD as i8 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::BANNER_TEXT)).wrap());
+            if let Some(label) = action {
+                ui.add_space(SP_SM);
+                clicked = button(ui, label, false, 120.0, CTL_H).clicked();
+            }
+        })
+        .response
+        .rect;
+    if warn {
+        // The bar's own rounded shape cut to its first 3 points, so that the edge follows the corners.
+        let edge = Rect::from_min_max(r.min, pos2(r.left() + 3.0, r.bottom()));
+        ui.painter().with_clip_rect(edge).rect_filled(r, CornerRadius::same(R_MD), c::WARN);
+    }
+    paint_text(ui, pos2(r.left() + 24.0, r.center().y), Align2::CENTER_CENTER, if warn { "\u{E7BA}" } else { "\u{E946}" }, icon(11.0), if warn { c::WARN } else { c::SUB });
+    ui.add_space(SP_SM);
+    clicked
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D2: PLAY's corners are cut at the mark's own slant (the C's arms, about 33°), and its
+    /// outline stays convex (one polygon, no repaint).
+    #[test]
+    fn plays_corners_are_cut_at_the_marks_slant() {
+        let r = Rect::from_min_size(pos2(100.0, 50.0), vec2(180.0, 46.0));
+        let p = play_shape(r, 16.0);
+        assert_eq!(p.len(), 6);
+        let angle = |a: egui::Pos2, b: egui::Pos2| ((b.y - a.y).abs() / (b.x - a.x).abs()).atan().to_degrees();
+        // The top left cut, rising to the right as the C's top arm (163 up over 247 across).
+        assert!((angle(p[5], p[0]) - 33.42).abs() < 0.05, "{}", angle(p[5], p[0]));
+        assert!((angle(p[2], p[3]) - angle(p[5], p[0])).abs() < 1e-3);
+        assert!((BRAND_SLOPE.atan().to_degrees() - (163.0f32 / 247.0).atan().to_degrees()).abs() < 1e-4);
+        // The other two corners square, inside the button's rect.
+        assert_eq!(p[1], r.right_top());
+        assert_eq!(p[4], r.left_bottom());
+        assert!(p.iter().all(|q| r.expand(0.01).contains(*q)));
+        // Convex, clockwise (y down): every turn the same way.
+        let turns: Vec<f32> = (0..6).map(|i| {
+            let (a, b, c) = (p[i], p[(i + 1) % 6], p[(i + 2) % 6]);
+            (b - a).x * (c - b).y - (b - a).y * (c - b).x
+        }).collect();
+        assert!(turns.iter().all(|t| *t > 0.0), "{turns:?}");
+    }
+
+    /// UX-4: a note's first sentence is its line; a full stop in a number, after an abbreviation
+    /// or after one letter does not end it.
+    #[test]
+    fn a_note_is_cut_at_its_first_sentence() {
+        assert_eq!(first_sentence("Fewer is lighter. Applies at once."), ("Fewer is lighter.", "Applies at once."));
+        assert_eq!(first_sentence("  One only  "), ("One only", ""));
+        assert_eq!(first_sentence(""), ("", ""));
+        // Numbers, abbreviations, one letter and file names do not end it.
+        assert_eq!(first_sentence("Use 3.7.20 or 1.5 (e.g. the older). Then more."), ("Use 3.7.20 or 1.5 (e.g. the older).", "Then more."));
+        assert_eq!(first_sentence("Option B. is kept. Next"), ("Option B. is kept.", "Next"));
+        // A file's name in lower case after a name or a parenthesis starts a sentence.
+        assert_eq!(first_sentence("Found in D:\\game. appdata0.rpf is kept."), ("Found in D:\\game.", "appdata0.rpf is kept."));
+        assert_eq!(first_sentence("It failed (code 5). play.log says why."), ("It failed (code 5).", "play.log says why."));
+        assert_eq!(first_sentence("Renamed to .off.dll now. Done"), ("Renamed to .off.dll now.", "Done"));
+        // Questions, exclamations and new lines.
+        assert_eq!(first_sentence("Delete it? The next start is slow."), ("Delete it?", "The next start is slow."));
+        assert_eq!(first_sentence("Saves in:\n\nD:\\x\n(3 files)"), ("Saves in:", "D:\\x\n(3 files)"));
+        // The catalogue's own, in the languages it is written in: "e.g." in a parenthesis, "level 1."
+        // and "approx." before a number, never the end of the sentence.
+        let cvv = |e_g: &str, tail: &str| format!("VRAM visible by CPU (optional) for NVIDIA GPUs ({e_g} RTX 20 Turing or RTX 30/40/50 on Windows 10 / pre-24H2). {tail}");
+        for (e_g, tail) in [("p. ej.", "Desactivado por defecto."), ("ex.", "Désactivé par défaut ; prend effet au prochain démarrage."), ("ad es.", "Disattivato."), ("ör.", "Varsayılan kapalı."), ("z. B.", "Standardmäßig aus."), ("np.", "Domyślnie wyłączone.")] {
+            let text = cvv(e_g, tail);
+            let (first, rest) = first_sentence(&text);
+            assert!(first.ends_with("pre-24H2)."), "{e_g}: {first}");
+            assert_eq!(rest, tail);
+        }
+        let (first, rest) = first_sentence("Échelle de distance pour modèles très lointains, niv. 1.");
+        assert_eq!((first, rest), ("Échelle de distance pour modèles très lointains, niv. 1.", ""));
+        assert_eq!(first_sentence("Spart pro Stufe ca. 75% VRAM der nahen Texturen (siehe F9-Panel)."), ("Spart pro Stufe ca. 75% VRAM der nahen Texturen (siehe F9-Panel).", ""));
+        assert_eq!(first_sentence("Okno bez ramki (wł.) lub okno z ramką (wył.). Alt+Enter też przełącza."), ("Okno bez ramki (wł.) lub okno z ramką (wył.).", "Alt+Enter też przełącza."));
+        assert_eq!(first_sentence("窗口以无边框方式铺满（开）。Alt+Enter 也可切换。"), ("窗口以无边框方式铺满（开）。", "Alt+Enter 也可切换。"));
+        // A parenthesis never closed holds the rest of the line in it, but a new line ends it.
+        assert_eq!(first_sentence("Open (see below. More\nNext"), ("Open (see below. More", "Next"));
+        // The launcher's languages: Chinese stops need no space; "off" abbreviated in Polish and Russian.
+        assert_eq!(first_sentence("现在下载吗？约 120 MB，仅需一次。"), ("现在下载吗？", "约 120 MB，仅需一次。"));
+        assert_eq!(first_sentence("Wył. jest lepsze z G-SYNC. Drugie."), ("Wył. jest lepsze z G-SYNC.", "Drugie."));
+        assert_eq!(first_sentence("Выкл. лучше с G-SYNC. Второе."), ("Выкл. лучше с G-SYNC.", "Второе."));
+    }
+
+    /// UX-4: F10's help (the catalogue's, not ours to write) shows its first sentence, and when it
+    /// takes effect always in sight (beside it, or on a line of its own where it does not fit);
+    /// the whole help in the tip where there was more than that sentence.
+    #[test]
+    fn a_game_options_help_is_one_line_and_the_whole_in_the_tip() {
+        let next = Some("Takes effect at the next start.");
+        // One sentence, nothing left out: no tip.
+        assert_eq!(option_note("Sharper shadows.", None), ("Sharper shadows.".to_owned(), String::new()));
+        assert_eq!(option_note("Sharper shadows.", next), ("Sharper shadows. Takes effect at the next start.".to_owned(), String::new()));
+        // More than one: the first, the whole in the tip (when it takes effect is in sight, not in it).
+        let (note, more) = option_note("Sharper shadows. Costs frames.", None);
+        assert_eq!((note.as_str(), more.as_str()), ("Sharper shadows.", "Sharper shadows. Costs frames."));
+        let (note, more) = option_note("Sharper shadows. Costs frames.", next);
+        assert_eq!(note, "Sharper shadows. Takes effect at the next start.");
+        assert_eq!(more, "Sharper shadows. Costs frames.");
+        // A first sentence too long for "next start" beside it: that has a line of its own.
+        let long = "A".repeat(NOTE_CHARS - 10);
+        let (note, more) = option_note(&format!("{long}."), next);
+        assert_eq!(note, format!("{long}.\nTakes effect at the next start."));
+        assert_eq!(more, "");
+        // The catalogue's own: HDR (100 characters in its first sentence), a start option.
+        let hdr = "The picture as HDR10 on a display Windows has in HDR mode; the title then makes its own HDR picture. Off is the SDR picture.";
+        let (note, more) = option_note(hdr, next);
+        assert_eq!(note, "The picture as HDR10 on a display Windows has in HDR mode; the title then makes its own HDR picture.\nTakes effect at the next start.");
+        assert_eq!(more, hdr);
+        assert_eq!(option_note("", None), (String::new(), String::new()));
+        assert_eq!(option_note("", next).0, "Takes effect at the next start.");
+    }
+
+    /// A frame of `ctx` drawing `add` with `events`; no window to draw it in.
+    fn run(ctx: &egui::Context, events: Vec<egui::Event>, add: impl FnMut(&mut egui::Ui)) {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, add);
+        out.textures_delta.clear();
+    }
+
+    fn tab() -> egui::Event {
+        egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
+    }
+
+    fn esc() -> egui::Event {
+        egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
+    }
+
+    /// How many tips (layers of the tooltips' order) were shown by the last frame.
+    fn tips_up(ctx: &egui::Context) -> usize {
+        ctx.memory(|m| m.layer_ids().filter(|l| l.order == egui::Order::Tooltip && m.areas().visible_last_frame(l)).count())
+    }
+
+    /// The "i" is reached by the keyboard, and shows its tip for as long as it has it (the
+    /// pointer is not the only way to read it); Esc puts the tip away, and a click does not pin it.
+    #[test]
+    fn the_i_shows_its_tip_to_the_keyboard() {
+        let ctx = egui::Context::default();
+        super::super::theme::fonts(&ctx, false);
+        let frame = |events: Vec<egui::Event>| {
+            run(&ctx, events, |ui| {
+                card_help(ui, "Title", Help { note: "A line.", more: "The rest of it.", link: None }, None, |ui| {
+                    ui.label("control");
+                });
+            });
+        };
+        frame(Vec::new());
+        // Focus moves to the first thing that takes it: the "i" (the card's control is a label).
+        frame(vec![tab()]);
+        frame(Vec::new());
+        frame(Vec::new());
+        let focused = ctx.memory(|m| m.focused());
+        assert!(focused.is_some(), "Tab reached nothing");
+        // Its tip is up: a layer of the tooltips' order holds it.
+        assert!(tips_up(&ctx) >= 1, "no tip while the \"i\" has the keyboard");
+        // Esc: egui lets go of the focus, and the tip goes with it.
+        frame(vec![esc()]);
+        frame(Vec::new());
+        frame(Vec::new());
+        assert_eq!(tips_up(&ctx), 0, "the tip stayed after Esc");
+    }
+
+    /// Under the pointer the tip comes up after its delay; Esc puts it away while the pointer
+    /// stays, and it comes back at the next visit.
+    #[test]
+    fn esc_puts_away_the_tip_under_the_pointer() {
+        let ctx = egui::Context::default();
+        super::super::theme::fonts(&ctx, false);
+        let place = std::cell::Cell::new(Rect::NOTHING);
+        let frame = |events: Vec<egui::Event>| {
+            run(&ctx, events, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Title");
+                    place.set(info_tip(ui, "The rest of it.", 18.0).rect);
+                });
+            });
+        };
+        frame(Vec::new());
+        let at = place.get().center();
+        frame(vec![egui::Event::PointerMoved(at)]);
+        // Its delay (half a second), and a margin.
+        for _ in 0..60 {
+            frame(Vec::new());
+        }
+        assert!(tips_up(&ctx) >= 1, "no tip under the pointer");
+        frame(vec![esc()]);
+        for _ in 0..3 {
+            frame(Vec::new());
+        }
+        assert_eq!(tips_up(&ctx), 0, "the tip stayed after Esc");
+        // The pointer leaves and comes back: the tip is allowed again.
+        frame(vec![egui::Event::PointerMoved(pos2(850.0, 550.0))]);
+        frame(Vec::new());
+        frame(vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..60 {
+            frame(Vec::new());
+        }
+        assert!(tips_up(&ctx) >= 1, "no tip at the next visit");
+    }
+
+    /// A click on the "i" does nothing: it takes no focus, and the tip is not held open by it.
+    #[test]
+    fn a_click_on_the_i_does_not_pin_its_tip() {
+        let ctx = egui::Context::default();
+        super::super::theme::fonts(&ctx, false);
+        let place = std::cell::Cell::new(Rect::NOTHING);
+        let frame = |events: Vec<egui::Event>| {
+            run(&ctx, events, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Title");
+                    place.set(info_tip(ui, "The rest of it.", 18.0).rect);
+                });
+            });
+        };
+        frame(Vec::new());
+        let at = place.get().center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        assert_eq!(ctx.memory(|m| m.focused()), None, "a click gave the \"i\" the focus");
+        // The pointer leaves: nothing of the tip is left up.
+        let away = pos2(850.0, 550.0);
+        frame(vec![egui::Event::PointerMoved(away)]);
+        for _ in 0..4 {
+            frame(Vec::new());
+        }
+        assert_eq!(tips_up(&ctx), 0);
+    }
+
+    /// 3.5: the headings drawn are offered to the page's "jump to" line the frame after, and a jump
+    /// asked for is taken by its heading.
+    #[test]
+    fn headings_are_noted_and_a_jump_is_taken_by_its_own() {
+        let ctx = egui::Context::default();
+        super::super::theme::fonts(&ctx, false);
+        let page = |ui: &mut egui::Ui| {
+            head(ui, "Window and picture", true);
+            head(ui, "Frames and light", false);
+        };
+        run(&ctx, Vec::new(), page);
+        next_sections(&ctx);
+        let seen = ctx.data(|d| d.get_temp::<Vec<String>>(sections_before())).unwrap_or_default();
+        assert_eq!(seen, ["Window and picture", "Frames and light"]);
+        // A heading is asked for: only it takes the jump.
+        ctx.data_mut(|d| d.insert_temp(jump_asked(), "Frames and light".to_owned()));
+        run(&ctx, Vec::new(), |ui| head(ui, "Window and picture", true));
+        assert!(ctx.data(|d| d.get_temp::<String>(jump_asked())).is_some());
+        run(&ctx, Vec::new(), |ui| head(ui, "Frames and light", false));
+        assert!(ctx.data(|d| d.get_temp::<String>(jump_asked())).is_none());
+        // A page left: nothing of it is offered, nor asked for.
+        ctx.data_mut(|d| d.insert_temp(jump_asked(), "x".to_owned()));
+        forget_sections(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<Vec<String>>(sections_before())).is_none());
+        assert!(ctx.data(|d| d.get_temp::<String>(jump_asked())).is_none());
+    }
+
+    /// 3.5: a click on the "jump to" line's link scrolls the page to its heading.
+    #[test]
+    fn a_click_on_a_jump_link_scrolls_to_its_heading() {
+        let ctx = egui::Context::default();
+        super::super::theme::fonts(&ctx, false);
+        super::super::theme::style(&ctx);
+        // Where the second heading is on the screen.
+        let (places, second) = (std::cell::RefCell::new(Vec::new()), std::cell::Cell::new(0.0));
+        let frame = |events: Vec<egui::Event>| {
+            next_sections(&ctx);
+            run(&ctx, events, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    *places.borrow_mut() = jump_bar(ui, "Jump to");
+                    head(ui, "Window and picture", true);
+                    ui.add_space(1200.0);
+                    second.set(ui.cursor().top());
+                    head(ui, "Frames and light", false);
+                    ui.add_space(1200.0);
+                });
+            });
+        };
+        frame(Vec::new());
+        frame(Vec::new());
+        assert_eq!(places.borrow().len(), 2, "a link for each heading");
+        assert!(second.get() > 1200.0, "{}", second.get());
+        // A click on the second link (moved to, pressed, let go).
+        let at = places.borrow()[1].center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        // The scroll is animated (a third of a second at most): a few dozen frames.
+        for _ in 0..60 {
+            frame(Vec::new());
+        }
+        assert!(second.get() < 300.0, "the second heading stayed at {}", second.get());
+    }
+
+    #[test]
+    fn many_choices_fall_into_rows_that_fit() {
+        // Five profiles of 80: two rows in 300 (with the pill's 2 + 2), one in a wide room.
+        assert_eq!(segment_rows(&[80.0; 5], 2.0, 300.0), vec![0..3, 3..5]);
+        assert_eq!(segment_rows(&[80.0; 5], 2.0, f32::INFINITY), vec![0..5]);
+        // A choice wider than the room: a row of its own, never an empty one.
+        assert_eq!(segment_rows(&[400.0, 50.0], 2.0, 300.0), vec![0..1, 1..2]);
+        assert!(segment_rows(&[], 2.0, 300.0).is_empty());
+    }
+
+    #[test]
+    fn a_tasks_progress_words_give_its_bar() {
+        assert_eq!(progress_fraction("Agility SDK: 20 / 80 MB"), Some(0.25));
+        assert_eq!(progress_fraction("DLSS: 80 / 80 MB"), Some(1.0));
+        // No total (a download of unknown size) or none at all: no bar to fill.
+        assert_eq!(progress_fraction("FSR: 12 MB"), None);
+        assert_eq!(progress_fraction(""), None);
+        assert_eq!(progress_fraction("x: 1 / 0 MB"), None);
+    }
 
     /// A click on one row's choice is that row's alone, though the other rows of the page have
     /// the same choices.

@@ -4,7 +4,7 @@ use super::*;
 
 impl App {
     pub(super) fn page_game(&mut self, ui: &mut egui::Ui) {
-        if let Check::New(r) = &self.check {
+        if let Some(r) = self.check.release() {
             let mut title = fmt(self.t("home_upd"), &[&r.version_text()]);
             if r.is_test() {
                 title = format!("{title} ({})", self.t("upd_tests"));
@@ -12,10 +12,16 @@ impl App {
             let b = fmt(self.t("b_update"), &[&r.version_text()]);
             let url = r.notes_url();
             let (mut go, mut notes) = (false, false);
-            card(ui, &title, self.t("home_upd_note"), self.task.is_none(), |ui| {
+            let why = self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None });
+            let top = ui.cursor().top();
+            card_help(ui, &title, Help { note: self.t("home_upd_note"), more: self.more_of("home_upd_note"), link: None }, why, |ui| {
                 go = button(ui, &b, false, 120.0, 32.0).clicked();
                 notes = button(ui, self.t("b_notes"), false, 120.0, 32.0).clicked();
             });
+            // The block's "is out" clicked: this row brought into sight.
+            if std::mem::take(&mut self.upd_scroll) {
+                ui.scroll_to_rect(Rect::from_min_max(pos2(ui.min_rect().left(), top), ui.cursor().left_top()), Some(Align::Min));
+            }
             if notes {
                 paths::open(&url);
             }
@@ -77,15 +83,11 @@ impl App {
         });
         ui.painter().hline(folder.response.rect.x_range(), folder.response.rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
         ui.add_space(1.0);
-        if browse && self.folder_rx.is_none() {
-            let (tx, rx) = channel();
-            let (title, start) = (self.t("browse_desc"), dir.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(paths::pick_folder(title, &start, false));
-            });
-            self.folder_rx = Some((rx, "game_dir"));
-        }
+        seek(ui, self.t("game_folder"), folder.response.rect, false);
         self.s.set("game_dir", dir.trim_end_matches('\\'));
+        if browse {
+            self.browse_game_dir();
+        }
         // The suggestion for this PC.
         let note = match &self.hw {
             Some(hw) => {
@@ -113,76 +115,71 @@ impl App {
         self.picker_card(ui, "language", "game_language", "game_language_note", true);
         self.picker_card(ui, "prompts", "prompts", "prompts_note", true);
         self.toggle_card(ui, "skip_intro", "skip_intro", "skip_intro_note", true);
-        head(ui, self.t("grp_status"), false);
-        self.status(ui);
     }
 
-    pub(super) fn status(&mut self, ui: &mut egui::Ui) {
+    /// Home's status: each part Clancy needs or may use, found or not, with what mends it.
+    pub(super) fn status_rows(&self) -> Vec<StatusRow> {
         let layer = self.root.layer.clone();
         let l = layer.as_ref();
         // The cache's size, measured on a thread of its own (`cachesize`, as on Support): a large
         // cache on a slow disk held the window here.
         let cache_mb = self.cache_sizes.as_ref().map(|z| z.total_mb);
-        #[derive(Clone, Copy, PartialEq)]
-        enum Dot {
-            Good,
-            Warn,
-            Bad,
-        }
-        let mut rows: Vec<(&str, Dot, String, String, Option<deps::Set>)> = Vec::new();
+        let mut rows: Vec<StatusRow> = Vec::new();
+        let mut push = |key: &'static str, dot: Dot, value: String, tip: String, fix: Option<Fix>| rows.push(StatusRow { key, dot, value, tip, fix });
         let found = self.t("found").to_owned();
+        let path = |p: Option<PathBuf>| p.map(|p| p.display().to_string()).unwrap_or_default();
         match l {
-            Some(layer) => rows.push(("st_layer", Dot::Good, found.clone(), layer.exe.display().to_string(), None)),
-            None => rows.push(("st_layer", Dot::Bad, self.t("not_found").to_owned(), String::new(), None)),
+            Some(layer) => push("st_layer", Dot::Good, found.clone(), layer.exe.display().to_string(), None),
+            None => push("st_layer", Dot::Bad, self.t("not_found").to_owned(), String::new(), None),
         }
         // A card without mesh shaders and barycentrics cannot run the game (1.8.7).
         // OptiScaler made the card pass for another (1.9): Windows' own name is used.
         if let Some(hw) = self.hw.as_ref()
             && let Some(said) = &hw.spoofed
         {
-            rows.push(("st_gpu", Dot::Warn, self.t("gpu_spoofed").to_owned(), fmt(self.t("m_gpu_spoofed"), &[said, &hw.gpu]), None));
+            push("st_gpu", Dot::Warn, self.t("gpu_spoofed").to_owned(), fmt(self.t("m_gpu_spoofed"), &[said, &hw.gpu]), None);
         }
         if let Some(hw) = self.hw.as_ref().filter(|h| h.unsupported) {
-            rows.push(("st_gpu", Dot::Bad, self.t("gpu_unsupported").to_owned(), fmt(self.t(hw.unsupported_key()), &[&hw.gpu, &hw.refusal_detail()]), None));
+            push("st_gpu", Dot::Bad, self.t("gpu_unsupported").to_owned(), fmt(self.t(hw.unsupported_key()), &[&hw.gpu, &hw.refusal_detail()]), None);
         }
         if play::has_agility(l) {
-            rows.push(("st_agility", Dot::Good, found.clone(), l.map(|l| l.bin.join("D3D12").join("D3D12Core.dll").display().to_string()).unwrap_or_default(), None));
+            push("st_agility", Dot::Good, found.clone(), path(l.map(|l| l.bin.join("D3D12").join("D3D12Core.dll"))), None);
         } else {
-            rows.push(("st_agility", Dot::Bad, self.t("agility_missing").to_owned(), String::new(), Some(deps::Set::Agility)));
+            push("st_agility", Dot::Bad, self.t("agility_missing").to_owned(), paths::AGILITY_PAGE.to_owned(), Some(Fix::Get(deps::Set::Agility)));
         }
         if play::has_fsr(l) {
-            rows.push(("st_fsr", Dot::Good, found.clone(), l.map(|l| l.bin.join("fsr").display().to_string()).unwrap_or_default(), None));
+            push("st_fsr", Dot::Good, found.clone(), path(l.map(|l| l.bin.join("fsr"))), None);
         } else {
-            rows.push(("st_fsr", Dot::Warn, self.t("fsr_missing").to_owned(), String::new(), Some(deps::Set::Fsr)));
+            push("st_fsr", Dot::Warn, self.t("fsr_missing").to_owned(), paths::FSR_PAGE.to_owned(), Some(Fix::Get(deps::Set::Fsr)));
         }
         if self.has_nvidia {
             if play::has_dlss_all(l) {
-                rows.push(("st_dlss", Dot::Good, found.clone(), l.map(|l| l.bin.join("dlss").display().to_string()).unwrap_or_default(), None));
+                push("st_dlss", Dot::Good, found.clone(), path(l.map(|l| l.bin.join("dlss"))), None);
             } else if play::has_dlss(l) {
                 // A folder from before 1.9: upscaling here, Ray Reconstruction not.
-                rows.push(("st_dlss", Dot::Warn, self.t("dlss_no_rr").to_owned(), String::new(), Some(deps::Set::Dlss)));
+                push("st_dlss", Dot::Warn, self.t("dlss_no_rr").to_owned(), paths::DLSS_PAGE.to_owned(), Some(Fix::Get(deps::Set::Dlss)));
             } else {
-                rows.push(("st_dlss", Dot::Warn, self.t("dlss_missing").to_owned(), String::new(), Some(deps::Set::Dlss)));
+                push("st_dlss", Dot::Warn, self.t("dlss_missing").to_owned(), paths::DLSS_PAGE.to_owned(), Some(Fix::Get(deps::Set::Dlss)));
             }
         }
         if play::has_xess(l) {
-            rows.push(("st_xess", Dot::Good, found.clone(), l.map(|l| l.bin.join("xess").display().to_string()).unwrap_or_default(), None));
+            push("st_xess", Dot::Good, found.clone(), path(l.map(|l| l.bin.join("xess"))), None);
         } else {
-            rows.push(("st_xess", Dot::Warn, self.t("xess_missing").to_owned(), String::new(), Some(deps::Set::Xess)));
+            push("st_xess", Dot::Warn, self.t("xess_missing").to_owned(), paths::XESS_PAGE.to_owned(), Some(Fix::Get(deps::Set::Xess)));
         }
         // Streamline: NVIDIA cards only (DLSS frame generation's other backend, OptiScaler's way in).
         if self.has_nvidia {
             if play::has_streamline(l) {
-                rows.push(("st_streamline", Dot::Good, found.clone(), l.map(|l| l.bin.join("streamline").display().to_string()).unwrap_or_default(), None));
+                push("st_streamline", Dot::Good, found.clone(), path(l.map(|l| l.bin.join("streamline"))), None);
             } else {
-                rows.push(("st_streamline", Dot::Warn, self.t("streamline_missing").to_owned(), String::new(), Some(deps::Set::Streamline)));
+                push("st_streamline", Dot::Warn, self.t("streamline_missing").to_owned(), paths::STREAMLINE_PAGE.to_owned(), Some(Fix::Get(deps::Set::Streamline)));
             }
         }
         if self.s.on("sdl_pads") {
             if play::has_sdl(l) {
-                rows.push(("st_sdl", Dot::Good, found.clone(), l.map(|l| l.bin.join("sdl").display().to_string()).unwrap_or_default(), None));
+                push("st_sdl", Dot::Good, found.clone(), path(l.map(|l| l.bin.join("sdl"))), None);
             } else {
-                rows.push(("st_sdl", Dot::Warn, self.t("sdl_missing").to_owned(), String::new(), Some(deps::Set::Sdl)));
+                push("st_sdl", Dot::Warn, self.t("sdl_missing").to_owned(), paths::SDL_PAGE.to_owned(), Some(Fix::Get(deps::Set::Sdl)));
             }
         }
         // Resizable BAR: the game's buffers written straight into the card's memory (1.7.1);
@@ -191,18 +188,16 @@ impl App {
         // it, not the BIOS (1.7.5: the card was said off when it was on).
         match self.hw.as_ref().map(|h| (h.rebar, h.bar)) {
             // A card with no Resizable BAR at all: nothing to turn on, said plainly.
-            _ if self.hw.as_ref().is_some_and(|h| h.bar_none) => {
-                rows.push(("st_rebar", Dot::Warn, self.t("rebar_none").to_owned(), self.t("rebar_none_tip").to_owned(), None))
-            }
-            Some((Some(true), _)) => rows.push(("st_rebar", Dot::Good, self.t("rebar_on").to_owned(), self.t("rebar_tip").to_owned(), None)),
-            Some((Some(false), Some(false))) => rows.push(("st_rebar", Dot::Warn, self.t("rebar_off").to_owned(), self.t("rebar_tip").to_owned(), None)),
-            Some((Some(false), _)) => rows.push(("st_rebar", Dot::Warn, self.t("rebar_unused").to_owned(), self.t("rebar_unused_tip").to_owned(), None)),
+            _ if self.hw.as_ref().is_some_and(|h| h.bar_none) => push("st_rebar", Dot::Warn, self.t("rebar_none").to_owned(), self.t("rebar_none_tip").to_owned(), None),
+            Some((Some(true), _)) => push("st_rebar", Dot::Good, self.t("rebar_on").to_owned(), self.t("rebar_tip").to_owned(), None),
+            Some((Some(false), Some(false))) => push("st_rebar", Dot::Warn, self.t("rebar_off").to_owned(), self.t("rebar_tip").to_owned(), None),
+            Some((Some(false), _)) => push("st_rebar", Dot::Warn, self.t("rebar_unused").to_owned(), self.t("rebar_unused_tip").to_owned(), None),
             _ => {}
         }
         if let Some(d) = self.hw.as_ref().and_then(|h| h.driver.clone()) {
             let old = d.age_days() > system::DRIVER_OLD_DAYS;
             let text = fmt(self.t(if old { "drv_state_old" } else { "drv_state" }), &[&d.month_year(), &d.version]);
-            rows.push(("st_driver", if old { Dot::Warn } else { Dot::Good }, text, d.page.to_owned(), None));
+            push("st_driver", if old { Dot::Warn } else { Dot::Good }, text, d.page.to_owned(), None);
         }
         let dir = self.s.get("game_dir").trim().to_owned();
         let game = match self.game_state() {
@@ -211,70 +206,120 @@ impl App {
             GameExe::Cloud => (Dot::Bad, self.t("game_cloud").to_owned()),
             GameExe::Missing => (Dot::Bad, if dir.is_empty() { self.t("game_none") } else { self.t("game_wrong") }.to_owned()),
         };
-        rows.push(("st_game", game.0, game.1, dir, None));
+        let browse = (game.0 != Dot::Good).then_some(Fix::Browse);
+        push("st_game", game.0, game.1, dir, browse);
         match (l, cache_mb) {
-            (Some(layer), Some(mb)) => rows.push((
+            (Some(layer), Some(mb)) => push(
                 "st_cache",
                 Dot::Good,
                 if mb == 0 { self.t("cache_empty").to_owned() } else { fmt(self.t("cache_mb"), &[&mb.to_string()]) },
                 paths::cache_dir(&layer.home, self.s.get("cache_dir")).display().to_string(),
                 None,
-            )),
-            (Some(_), None) => rows.push(("st_cache", Dot::Good, self.t("cache_measuring").to_owned(), String::new(), None)),
-            _ => rows.push(("st_cache", Dot::Bad, "-".to_owned(), String::new(), None)),
+            ),
+            (Some(_), None) => push("st_cache", Dot::Good, self.t("cache_measuring").to_owned(), String::new(), None),
+            _ => push("st_cache", Dot::Bad, "-".to_owned(), String::new(), None),
         }
-        let busy = self.task.is_some();
-        let mut get: Option<deps::Set> = None;
-        egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let name_w = rows.iter().map(|r| ui.fonts_mut(|f| f.layout_no_wrap(self.t(r.0).to_owned(), body(), c::TEXT).size().x)).fold(0.0, f32::max) + 24.0;
-            for (key, dot, value, tip, set) in &rows {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(28.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 28.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 5.0, match dot {
-                        Dot::Good => c::GOOD,
-                        Dot::Warn => c::WARN,
-                        Dot::Bad => c::BAD,
-                    });
-                    let w = name_w.min(ui.available_width() * 0.45);
-                    ui.allocate_ui_with_layout(vec2(w, 28.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.set_min_width(w);
-                        ui.add(egui::Label::new(RichText::new(self.t(key)).font(body())).truncate());
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(set) = set {
-                            let url = match set {
-                                deps::Set::Agility => paths::AGILITY_PAGE,
-                                deps::Set::Fsr => paths::FSR_PAGE,
-                                deps::Set::Dlss | deps::Set::DlssOlder(_) => paths::DLSS_PAGE,
-                                deps::Set::Xess => paths::XESS_PAGE,
-                                deps::Set::Sdl => paths::SDL_PAGE,
-                                deps::Set::Streamline => paths::STREAMLINE_PAGE,
-                            };
-                            let r = ui.add_enabled_ui(!busy && self.root.layer.is_some(), |ui| button(ui, self.t("get_it"), false, 60.0, 26.0)).inner;
-                            if r.on_hover_text(format!("{}\n{url}", self.t("get_it_tip"))).clicked() {
-                                get = Some(*set);
-                            }
-                        }
-                        let resp = ui.add(egui::Label::new(RichText::new(value).font(body()).color(c::SUB)).truncate());
-                        if !tip.is_empty() {
-                            resp.on_hover_text(tip);
-                        }
-                    });
-                });
-            }
-        });
-        ui.add_space(4.0);
-        if let Some(task) = &self.task
-            && let Work::Deps(_) = task.work
-        {
-            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            banner(ui, &format!("… {p}"), false);
+        rows
+    }
+
+    /// Home's status, a group under the block: its heading with the count and the problems
+    /// (opens and closes it), then the rows in a card, each with its pill.
+    pub(super) fn status_group(&mut self, ui: &mut egui::Ui) {
+        let rows = self.status_rows();
+        let problems = rows.iter().filter(|r| r.dot != Dot::Good).count();
+        ui.add_space(SP_LG);
+        let title = format!("{} ({})", self.t("grp_status").to_uppercase(), rows.len());
+        let head_resp = ui
+            .horizontal(|ui| {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(&title, 0.0, egui::TextFormat { font_id: cond(10.0), color: c::SUB, extra_letter_spacing: 0.6, ..Default::default() });
+                let galley = ui.painter().layout_job(job);
+                let w = 16.0 + SP_SM + galley.size().x;
+                let (r, resp) = ui.allocate_exact_size(vec2(w, CTL_H_SM), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, self.status_open, &title));
+                let color = if resp.hovered() { c::TEXT } else { c::SUB };
+                chevron(ui, Rect::from_center_size(pos2(r.left() + 8.0, r.center().y), vec2(14.0, 14.0)), color, self.status_open);
+                ui.painter().galley(pos2(r.left() + 16.0 + SP_SM, r.center().y - galley.size().y / 2.0), galley, color);
+                if resp.has_focus() {
+                    focus_ring(ui, r, R_SM);
+                }
+                // The problems at a glance while it is closed.
+                if problems > 0 && !self.status_open {
+                    let bad = rows.iter().any(|r| r.dot == Dot::Bad);
+                    pill(ui, &problems.to_string(), if bad { Dot::Bad } else { Dot::Warn });
+                }
+                resp
+            })
+            .inner;
+        seek(ui, self.t("grp_status"), head_resp.rect, true);
+        if head_resp.clicked() {
+            self.status_open = !self.status_open;
         }
-        if let Some(set) = get {
-            self.start_task(Work::Deps(vec![set]));
+        let mut fix = None;
+        if self.status_open {
+            ui.add_space(SP_XS);
+            fix = self.status_card(ui, &rows);
+        }
+        if std::mem::take(&mut self.status_scroll) {
+            head_resp.scroll_to_me(Some(Align::Min));
+        }
+        if let Some(f) = fix {
+            self.apply_fix(f);
         }
     }
 
+    /// The status rows in a card: the name, what was found (its path in the tip), the pill, and
+    /// the fix where there is one; the fix clicked.
+    fn status_card(&self, ui: &mut egui::Ui, rows: &[StatusRow]) -> Option<Fix> {
+        let busy = self.task.is_some();
+        let mut clicked = None;
+        let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_LG)).inner_margin(egui::Margin::symmetric(SP_LG as i8, SP_XS as i8));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let name_w = rows.iter().map(|r| ui.fonts_mut(|f| f.layout_no_wrap(self.t(r.key).to_owned(), body(), c::TEXT).size().x)).fold(0.0, f32::max) + SP_XL;
+            for (n, row) in rows.iter().enumerate() {
+                let line = ui.horizontal(|ui| {
+                    ui.set_min_height(CTL_H + SP_XS);
+                    let w = name_w.min(ui.available_width() * 0.4);
+                    ui.allocate_ui_with_layout(vec2(w, CTL_H), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(w);
+                        ui.add(egui::Label::new(RichText::new(self.t(row.key)).font(body()).color(c::TEXT)).truncate());
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        pill(ui, self.t(row.dot.pill()), row.dot);
+                        if let Some(f) = row.fix {
+                            let tip = match f {
+                                Fix::Get(_) => format!("{}\n{}", self.t("get_it_tip"), row.tip),
+                                _ => self.t("browse_desc").to_owned(),
+                            };
+                            let r = ui.add_enabled_ui(!busy || f == Fix::Browse, |ui| button(ui, self.fix_label(f), false, 0.0, CTL_H_SM)).inner;
+                            if r.on_hover_text(tip).clicked() {
+                                clicked = Some(f);
+                            }
+                        }
+                        let resp = ui.add(egui::Label::new(RichText::new(&row.value).font(desc()).color(c::SUB)).truncate());
+                        if !row.tip.is_empty() && row.fix.is_none() {
+                            resp.on_hover_text(&row.tip);
+                        }
+                    });
+                });
+                seek(ui, self.t(row.key), line.response.rect, false);
+                if n + 1 < rows.len() {
+                    let r = line.response.rect;
+                    ui.painter().hline(r.x_range(), r.bottom() + 0.5, Stroke::new(1.0, c::LINE));
+                }
+            }
+        });
+        clicked
+    }
+}
+
+/// A state's pill: its word on its colour, faint (the word in the colour itself).
+fn pill(ui: &mut egui::Ui, word: &str, dot: Dot) {
+    // Red words in the red that reads as words (the dot's red is under 4.5:1 on the card).
+    let ink = if dot == Dot::Bad { c::ACCENT_TEXT } else { dot.color() };
+    let galley = ui.painter().layout_no_wrap(word.to_owned(), small(), ink);
+    let (r, _) = ui.allocate_exact_size(vec2(galley.size().x + 2.0 * SP_SM, 20.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::same(10), dot.color().gamma_multiply(0.16));
+    ui.painter().galley(pos2(r.center().x - galley.size().x / 2.0, r.center().y - galley.size().y / 2.0), galley, ink);
 }
