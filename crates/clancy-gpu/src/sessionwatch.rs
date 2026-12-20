@@ -417,6 +417,12 @@ pub(crate) fn made(what: Made, bytes: u64) {
     b.fetch_add(bytes, Relaxed);
 }
 
+/// Counts `bytes` more on the card for a `what` counted already ([`made`]),
+/// which made them later.
+pub(crate) fn grew(what: Made, bytes: u64) {
+    MADE[what as usize][1].fetch_add(bytes, Relaxed);
+}
+
 /// What the layer has made since the start, read at a look ([`Steps`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Ledger {

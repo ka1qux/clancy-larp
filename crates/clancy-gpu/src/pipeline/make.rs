@@ -101,6 +101,11 @@ pub(crate) struct Pending {
     /// A draw or dispatch with it was dropped as it will never have a host
     /// pipeline, and that was looked at ([`said_unmade`]).
     unmade_said: AtomicBool,
+    /// When its making began ([`now_us`]; 0: not yet), and the driver's
+    /// creation call in it (`super::blobs::last_driver_call`): what a long
+    /// wait for it says ([`wait_for`]).
+    began_us: AtomicU64,
+    driver: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -159,6 +164,8 @@ impl Pending {
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
             unmade_said: AtomicBool::new(false),
+            began_us: AtomicU64::new(0),
+            driver: AtomicU64::new(0),
         }
     }
 
@@ -185,6 +192,8 @@ impl Pending {
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
             unmade_said: AtomicBool::new(false),
+            began_us: AtomicU64::new(0),
+            driver: AtomicU64::new(0),
         }
     }
 
@@ -207,6 +216,12 @@ impl Pending {
     /// with the pipeline never answered, and every thread that waited for
     /// it (a title thread at a draw among them) waited for good.
     fn make(&self) {
+        if self.made.get().is_none() {
+            self.began_us.store(now_us(), Ordering::Relaxed);
+            // A making again does not show the call of the one before.
+            self.driver.store(0, Ordering::Relaxed);
+            super::blobs::last_driver_call();
+        }
         self.guarded(|| self.make_unguarded());
     }
 
@@ -261,17 +276,22 @@ impl Pending {
             return;
         }
         let _key = super::blobs::pipeline_key_while(&self.key);
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
+        let host = || {
+            let made = match &self.base {
+                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                Some(base) => {
+                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    if let Some(p) = &made {
+                        tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                        #[cfg(feature = "diagnostics")]
+                        crate::draw::quad_variant_made(p.quad_stage);
+                    }
+                    made
                 }
-                made
-            }
+            };
+            // Before it is answered, so a waiter woken by the answer finds it.
+            self.driver.store(super::blobs::last_driver_call(), Ordering::Relaxed);
+            made
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
@@ -814,6 +834,23 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+/// Set when the commit guard pauses retention ([`refresh_drawn_commit_guard`]),
+/// and again at each of the progress thread's 30-second samples that finds
+/// the headroom still low ([`low_sample_releases_code`]): the progress
+/// thread then lets go of the translations' host code
+/// (`super::release_code`), what was had again since too. Not done where
+/// the pause is seen, which can be the title's thread or a worker making a
+/// pipeline. Relaxed: a request only, it publishes no data.
+static CODE_RELEASE_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the progress thread's 30-second commit sample, with `headroom`
+/// bytes left to commit, asks for the translations' code to be let go: with
+/// the drawn pipelines kept (`keep_drawn`, the guard's own condition) and the
+/// headroom under the guard's floor. The guard, once paused, stays paused;
+/// this asks again only while the headroom is low.
+fn low_sample_releases_code(keep_drawn: bool, headroom: u64) -> bool {
+    keep_drawn && drawn_commit_headroom_low(headroom)
+}
 
 /// On unless asked off (`0`, `off`, `false`, `no`), as upstream has it:
 /// measured here on 06/12 (an 18-minute session against a 15-minute one
@@ -863,6 +900,7 @@ fn refresh_drawn_commit_guard() {
         && drawn_commit_headroom_low(commit.headroom())
     {
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+        CODE_RELEASE_ASKED.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 used_mib = commit.used >> 20,
@@ -1478,6 +1516,40 @@ fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 
+/// [`BLOCKED_US`] and the pipelines created so far ([`made_so_far`]): the
+/// metrics line's and the hitch line's part of a frame.
+pub(crate) fn waited_and_made() -> (u64, u64) {
+    (BLOCKED_US.load(Ordering::Relaxed), made_so_far())
+}
+
+/// Microseconds since the first call, plus one (0 stands for "not yet" in
+/// [`Pending::began_us`]).
+fn now_us() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// What a wait for `p` that began at `wait_began_us` ([`now_us`]) says of
+/// its making: how long its maker had been at it when the wait began
+/// (negative: it began after), how long the making took until `now`, and
+/// the driver's creation call (`load` from the blob, `make` without one,
+/// `none` before or without one) with its time. 0 for times not known.
+fn making_of(began_us: u64, wait_began_us: u64, now: u64, driver: u64) -> (f64, f64, &'static str, f64) {
+    let ms = |us: u64| us as f64 / 1e3;
+    let (before, making) = if began_us == 0 {
+        (0.0, 0.0)
+    } else {
+        let before = if began_us <= wait_began_us { ms(wait_began_us - began_us) } else { -ms(began_us - wait_began_us) };
+        (before, ms(now.saturating_sub(began_us)))
+    };
+    let call = match driver & 3 {
+        1 => "load",
+        2 => "make",
+        _ => "none",
+    };
+    (before, making, call, ms(driver >> 2))
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -1513,6 +1585,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    // The queue then: the pipelines asked for and not made yet, those being
+    // made among them.
+    let (began_us, being_made_then) = (now_us(), waiting());
     let here = claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
@@ -1548,9 +1623,18 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if nth <= 16 || nth.is_power_of_two() {
             let (from_blob, compiled) = super::blobs::in_play_counts();
+            // Its own making: the in-play counts below are only the title
+            // threads' creations, not a worker's.
+            let (maker_began_ms_before, making_ms, driver_call, driver_ms) =
+                making_of(p.began_us.load(Ordering::Relaxed), began_us, now_us(), p.driver.load(Ordering::Relaxed));
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
+                maker_began_ms_before = format_args!("{maker_began_ms_before:.1}"),
+                making_ms = format_args!("{making_ms:.1}"),
+                driver_call,
+                driver_ms = format_args!("{driver_ms:.1}"),
+                being_made_then,
                 compute = p.computes(),
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
@@ -2374,6 +2458,11 @@ const HOLD_STUCK: Duration = Duration::from_secs(180);
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the title's render phases are built ([`PHASES_DONE`]): the world's load is over.
+pub(crate) fn world_phases_built() -> bool {
+    PHASES_DONE.load(Ordering::Relaxed)
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -2613,10 +2702,17 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                    if low_sample_releases_code(keep_drawn_pipelines_enabled(), commit.headroom()) {
                         refresh_drawn_commit_guard();
+                        CODE_RELEASE_ASKED.store(true, Ordering::Relaxed);
                     }
                 }
+            }
+            // The next slice of a release of the translations' code under way, a slice a turn.
+            super::release_some();
+            // The pause seen here or by a pipeline's maker ([`CODE_RELEASE_ASKED`]).
+            if CODE_RELEASE_ASKED.swap(false, Ordering::Relaxed) {
+                super::release_code("Windows commit headroom under 4 GiB");
             }
             if let Some((since, from)) = background
                 && WAITING.load(Ordering::Relaxed) == 0
@@ -2629,6 +2725,8 @@ fn progress() {
                     "pipelines: the rest is made, in the background since the title got its input \
                      (CLANCY_PIPELINE_HOLD=drawn)"
                 );
+                // The start's translations' code is read again only by a pipeline made later.
+                super::release_code("the pipelines queued at the start are made");
             }
             let waiting = counted.load(Ordering::Relaxed);
             let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
@@ -2732,6 +2830,11 @@ fn progress() {
                     }
                     if preload_asked(std::env::var("CLANCY_PRELOAD").ok().as_deref()) {
                         preload_done(made);
+                    }
+                    // The start's translations' code is read again only by a pipeline made later.
+                    // After a `drawn` hold the rest is still made: let go once it is (above).
+                    if !drawn {
+                        super::release_code("the pipelines queued at the start are made");
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -3721,6 +3824,7 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         let (from_blob, compiled) = super::blobs::in_play_counts();
+        let (code_again, code_refused, code_again_ms, code_again_longest_ms) = super::code_again();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -3753,6 +3857,10 @@ fn say_drained() {
             translating_s = super::TRANSLATION_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
             waiting_for_translations_s =
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
+            code_translated_again = code_again,
+            code_translated_again_ms = format_args!("{code_again_ms:.1}"),
+            code_translated_again_longest_ms = format_args!("{code_again_longest_ms:.2}"),
+            code_refused = code_refused,
             "host pipelines: all made"
         );
     }
@@ -5628,6 +5736,17 @@ mod tests {
     }
 
     #[test]
+    fn a_long_wait_says_its_pipelines_making() {
+        // A worker that began 40 ms before the wait and loaded the blob in 12.5 ms,
+        // the wait ending 1,040 ms after the making began.
+        assert_eq!(making_of(1_000, 41_000, 1_041_000, (12_500 << 2) | 1), (40.0, 1040.0, "load", 12.5));
+        // Made by the waiting thread itself, begun 0.5 ms after the wait, compiled.
+        assert_eq!(making_of(41_500, 41_000, 241_500, (200_000 << 2) | 2), (-0.5, 200.0, "make", 200.0));
+        // Not begun (answered without a making) and no driver call.
+        assert_eq!(making_of(0, 41_000, 90_000, 0), (0.0, 0.0, "none", 0.0));
+    }
+
+    #[test]
     fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
         assert!(raised_now(true, true));
         assert!(!raised_now(false, true));
@@ -5671,6 +5790,17 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn a_low_commit_sample_lets_go_of_the_translations_code_only_under_the_guard() {
+        // Each 30-second sample under the floor asks again, so code had again since goes too.
+        assert!(low_sample_releases_code(true, DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
+        assert!(low_sample_releases_code(true, 0));
+        // Headroom back over the floor: the guard stays paused, nothing more is let go.
+        assert!(!low_sample_releases_code(true, DRAWN_LOW_COMMIT_HEADROOM_BYTES));
+        // Drawn pipelines not kept: no guard, no release by commit.
+        assert!(!low_sample_releases_code(false, 0));
     }
 
     #[test]

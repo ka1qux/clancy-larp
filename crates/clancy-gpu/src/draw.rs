@@ -9218,6 +9218,7 @@ mod tests {
         assert_eq!(parts([MAX, MAX, MAX]), [(0, [MAX, MAX, MAX])]);
         assert_eq!(parts([1, 1, 1]), [(0, [1, 1, 1])]);
         // x past it: the parts in order, each told its first group, as before.
+        assert_eq!(parts([MAX + 1, 1, 1]), [(0, [MAX, 1, 1]), (MAX, [1, 1, 1])]);
         assert_eq!(parts([131_072, 2, 3]), [(0, [MAX, 2, 3]), (MAX, [MAX, 2, 3]), (2 * MAX, [2, 2, 3])]);
         // y and z past it: parts of the same x groups, numbered from 0.
         assert_eq!(parts([4, MAX + 1, 1]), [(0, [4, MAX, 1]), (0, [4, 1, 1])]);

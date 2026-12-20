@@ -160,6 +160,29 @@ impl File {
         }
     }
 
+    /// Takes every `key = value` line of `key` out; with the last one, the
+    /// comment written above it when the file was made (its first line
+    /// starts with `about`, as [`default_text`] wrote it) and the blank line
+    /// before that comment. A comment of another kind stays. False if the
+    /// file has no such line.
+    pub(super) fn remove(&mut self, key: &str, about: &str) -> bool {
+        let mut removed = false;
+        while let Some(i) = self.lines.iter().rposition(|l| entry(l).is_some_and(|(k, _)| k == key)) {
+            let mut first = i;
+            while first > 0 && self.lines[first - 1].trim_start().starts_with(';') {
+                first -= 1;
+            }
+            if first == i || !self.lines[first].trim_start().starts_with(about) {
+                first = i;
+            } else if first > 0 && self.lines[first - 1].trim().is_empty() {
+                first -= 1;
+            }
+            self.lines.drain(first..=i);
+            removed = true;
+        }
+        removed
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = self.lines.join("\n");
         text.push('\n');

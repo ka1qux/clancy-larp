@@ -359,6 +359,8 @@ Support page, under Advanced) writes one line per frame:
 | `ram_commit_mb`, `ram_working_set_mb` | process memory |
 | `vram_used_mb`, `vram_budget_mb`, `shared_used_mb` | card memory and the budget the system gives |
 | `card_*_mb` | the layer's pools: textures, copies, streamed, geometry, ray tracing, bindings, free space held in the heaps |
+| `aim` | 1 while the left trigger (aim, the mouse's right button included) is held on foot; in a vehicle it is the brake or throttle and counts 0 |
+| `pipe_wait_ms`, `pipes_made` | time the game's threads waited for pipelines being made (each wait counted in the frame it ended in) and the pipelines made, since the line before |
 
 It is in every build, release included. Other switches for
 measuring: `CLANCY_PERF_OVERLAY=1` (the F9 panel from the start),

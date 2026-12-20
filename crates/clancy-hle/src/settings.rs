@@ -19,6 +19,7 @@
 //! (`clancy_game::settings::When::Reset`).
 
 mod catalogue;
+mod display;
 mod extra;
 mod file;
 mod look;
@@ -538,11 +539,6 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
-        Target::Borderless => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -660,7 +656,6 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => clancy_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => clancy_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Exposure => clancy_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
-        Target::Borderless => clancy_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::HdrOutput => clancy_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => clancy_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrPeakNits => clancy_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
@@ -735,7 +730,6 @@ fn ours_status(target: Target) -> String {
         Target::DlssRr => clancy_gpu::dlssd::status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
-        Target::Borderless => clancy_gpu::borderless_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => {
             let said = clancy_gpu::dlssfg::status();
@@ -765,6 +759,7 @@ fn ours_status(target: Target) -> String {
     }
 }
 
+pub use display::{DisplayAtStart, DisplayFrom, at_start as display_mode_at_start};
 pub use extra::{env_chooses, set_by_menu, shader_heap_is};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
@@ -1036,6 +1031,11 @@ pub fn load(path: PathBuf) {
     for e in file.entries() {
         // Read by `clancy run` before the title starts.
         if LAYER_KEYS.contains(&e.key) {
+            continue;
+        }
+        // The old borderless option, moved by `clancy run` to the display-mode row
+        // (`display::at_start`); left here only where the file could not be written.
+        if e.key == display::OLD_OPTION {
             continue;
         }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
@@ -1364,7 +1364,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
-            | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1431,7 +1430,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
-            | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail

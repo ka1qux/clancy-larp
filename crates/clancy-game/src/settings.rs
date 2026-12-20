@@ -52,9 +52,6 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`clancy_gpu::planes`): -2.0 to +2.0.
     Exposure,
-    /// The window as a borderless one over its monitor (`clancy_gpu::host::ask_borderless`):
-    /// 0 off, 1 on.
-    Borderless,
     /// HDR10 output (`clancy_gpu::hdr`): 0 off, 1 on.
     HdrOutput,
     /// The SDR picture's white on an HDR10 output, in nits
@@ -131,7 +128,6 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
-            Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
             Target::HdrPeakNits => Some("the display's own"),
@@ -171,7 +167,6 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
-            | Target::Borderless
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -574,16 +569,6 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("CLANCY_EXPOSURE"),
-    },
-    Setting {
-        key: "borderless",
-        page: Page::Picture,
-        label: "Borderless fullscreen",
-        about: "The window as a borderless one over its whole monitor (on), or a window with its frame (off). Alt+Enter switches too.",
-        target: Target::Borderless,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: Some("CLANCY_BORDERLESS"),
     },
     Setting {
         key: "hdr",

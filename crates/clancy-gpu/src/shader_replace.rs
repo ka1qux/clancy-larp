@@ -38,6 +38,14 @@
 //! translation, whose own host ray queries take the walks' place, unless
 //! `CLANCY_RT_WALK_REPLACE=1`; other cards use them.
 //!
+//! A replacement reads a committed hit's instance, geometry, primitive, face
+//! and barycentrics only behind the test that there is a hit: D3D12 leaves
+//! those reads undefined on a miss, and a card may remove the device on one.
+//! `CLANCY_RT_HIT_GUARD=0` ([`hit_guard`]) takes, for the programs that have
+//! one, the build of the source as it was before (`unguarded/<name>`, from
+//! `shaders/replace-unguarded`), which read them first and dropped the values
+//! of a miss after.
+//!
 //! A program that does not translate has no interface to take. Its
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
@@ -168,6 +176,9 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// The build that reads a committed hit before testing for one (`unguarded/`), for
+    /// `CLANCY_RT_HIT_GUARD=0` ([`hit_reads`]); with its own wide build.
+    unguarded: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -195,6 +206,8 @@ pub(crate) fn identity() -> [u8; 32] {
     hash.update(&[u8::from(switched_off())]);
     // Whether this card leaves the ray-walk replacements to the translation ([`ray_walk_left_out`]).
     hash.update(&[u8::from(clancy_shader::emit::host_is_amd_now() && !walk_replace())]);
+    // Whether the builds that read a committed hit before testing for one are taken ([`hit_reads`]).
+    hash.update(&[u8::from(!hit_guard())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("CLANCY_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -230,7 +243,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "unguarded", "unguarded/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -310,7 +323,36 @@ fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a 
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
+    entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, hit_reads(f, hit_guard())))
+}
+
+/// `CLANCY_RT_HIT_GUARD`, read once: on unless `0`, `off`, `false` or `no`. Off, a program
+/// whose replacement has a build of the source from before its hit reads were guarded
+/// (`unguarded/`) uses that build.
+fn hit_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let word = clancy_core::switch::word(
+            "CLANCY_RT_HIT_GUARD",
+            &["0", "off", "false", "no", "1", "on", "true", "yes"],
+        );
+        let on = !matches!(word, Some("0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!(
+                "CLANCY_RT_HIT_GUARD=0: the replacements read a committed hit before testing for one, as before"
+            );
+        }
+        on
+    })
+}
+
+/// The build of `base` to use: the one that reads a committed hit before testing for one
+/// when the guard is off (`guard`) and there is such a build, else `base`.
+fn hit_reads(base: &File, guard: bool) -> &File {
+    match base.unguarded.as_deref() {
+        Some(unguarded) if !guard => unguarded,
+        _ => base,
+    }
 }
 
 /// Active replacements that have no wide-heap build (`descriptor::host`'s
@@ -572,6 +614,16 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        if let Some(mut unguarded) = load_variant(&dir.join("unguarded").join(&fname), file, "unguarded", refused) {
+            unguarded.wide = load_variant(
+                &dir.join("unguarded").join("heap-2097152").join(&fname),
+                file,
+                "unguarded wide",
+                refused,
+            )
+            .map(Box::new);
+            file.unguarded = Some(Box::new(unguarded));
+        }
     }
 }
 
@@ -785,6 +837,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        unguarded: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1066,7 +1119,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
-    let o3_variant = pick_heap_variant(hash, stage, base);
+    let o3_variant = pick_heap_variant(hash, stage, hit_reads(base, hit_guard()));
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("CLANCY_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
@@ -1384,6 +1437,53 @@ mod tests {
         let mut table: Vec<String> = table.iter().map(|h| format!("{h:016x}")).collect();
         table.sort();
         assert_eq!(table, RAY_WALKS);
+    }
+
+    fn file_at(path: &str) -> super::File {
+        super::File {
+            path: path.into(),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            unguarded: None,
+        }
+    }
+
+    /// The build that reads a committed hit before testing for one is taken only with the
+    /// guard off, and only where there is one; with the guard on (the default) never.
+    #[test]
+    fn the_unguarded_build_is_taken_only_with_the_guard_off() {
+        use std::path::Path;
+        let mut base = file_at("a1b20bc47e3c9597.compute.dxil");
+        assert_eq!(super::hit_reads(&base, true).path, Path::new("a1b20bc47e3c9597.compute.dxil"));
+        assert_eq!(super::hit_reads(&base, false).path, Path::new("a1b20bc47e3c9597.compute.dxil"));
+        base.unguarded = Some(Box::new(file_at("unguarded/a1b20bc47e3c9597.compute.dxil")));
+        assert_eq!(super::hit_reads(&base, true).path, Path::new("a1b20bc47e3c9597.compute.dxil"));
+        assert_eq!(super::hit_reads(&base, false).path, Path::new("unguarded/a1b20bc47e3c9597.compute.dxil"));
+    }
+
+    /// A change in the unguarded builds changes what identifies the folder, so a warm
+    /// manifest made with other builds is not taken.
+    #[test]
+    fn the_unguarded_builds_are_part_of_the_folders_identity() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("clancy-shader-replace-unguarded-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(dir.join("unguarded").join("heap-2097152")).unwrap();
+        std::fs::write(dir.join("a1b20bc47e3c9597.compute.dxil"), b"guarded").unwrap();
+        let without = super::folder_identity(&dir);
+        std::fs::write(dir.join("unguarded").join("a1b20bc47e3c9597.compute.dxil"), b"unguarded").unwrap();
+        let with = super::folder_identity(&dir);
+        std::fs::write(dir.join("unguarded").join("heap-2097152").join("a1b20bc47e3c9597.compute.dxil"), b"wide")
+            .unwrap();
+        let with_wide = super::folder_identity(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(without, with);
+        assert_ne!(with, with_wide);
     }
 
     #[test]

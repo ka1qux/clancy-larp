@@ -33,8 +33,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
-    ID3D12DescriptorHeap, ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Device, ID3D12Device1,
+    ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -130,33 +130,30 @@ pub(crate) fn alias_pool() -> bool {
     })
 }
 
-/// Whether the shader-visible view and sampler heaps the layer makes are kept at
-/// [`Priority::Critical`] (`CLANCY_RESIDENCY_VIEW_HEAPS`, off unless `1`): a view heap of the
-/// host is 64 to 128 MB of the card's memory outside the pools, and every draw reads it, so on
-/// an 8 GB card whose memory Windows has to trim it should be the last thing paged out. Off
-/// until a player with such a card has run it (the effect needs a real card over its budget).
-pub(crate) fn view_heaps() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = enabled() && view_heaps_for(std::env::var_os("CLANCY_RESIDENCY_VIEW_HEAPS").as_deref());
-        tracing::info!(on, "residency: the layer's shader-visible view and sampler heaps at the render targets' priority (CLANCY_RESIDENCY_VIEW_HEAPS)");
-        on
-    })
+/// `CLANCY_RESIDENCY_VIEW_HEAPS`: refused, with a warning, whatever its value. It asked for the
+/// shader-visible view and sampler heaps the layer makes to take the render targets' priority, so
+/// that an 8 GB card Windows has to trim would page them out last. D3D12 takes a residency
+/// priority for heaps and committed resources only: given a descriptor heap,
+/// `SetResidencyPriority` removes the device (`DXGI_ERROR_INVALID_CALL`). Every run with the
+/// switch on lost its device right after the first view heap was made, the next object made
+/// finding it removed (1.10, `--card-budget 7178` on an RX 7800 XT, two runs of two). Nothing
+/// else gives a descriptor heap a priority, so the switch is read only to say so, once.
+pub(crate) fn refuse_view_heaps() {
+    static SAID: OnceLock<()> = OnceLock::new();
+    if view_heaps_for(std::env::var_os("CLANCY_RESIDENCY_VIEW_HEAPS").as_deref()) {
+        SAID.get_or_init(|| {
+            tracing::warn!(
+                "residency: CLANCY_RESIDENCY_VIEW_HEAPS refused: a descriptor heap takes no residency priority \
+                 (the call removes the device); the view and sampler heaps keep the system's default"
+            );
+        });
+    }
 }
 
-/// [`view_heaps`] for the switch's value: on only when set to a word that turns a switch on.
+/// Whether `CLANCY_RESIDENCY_VIEW_HEAPS` is set to a word that turns a switch on (what
+/// [`refuse_view_heaps`] warns about).
 fn view_heaps_for(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-/// Sets the WDDM residency priority of a descriptor heap.
-pub(crate) fn set_descriptor_heap(device: &ID3D12Device, heap: &ID3D12DescriptorHeap, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
-        return;
-    }
-    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
-    }
 }
 
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
@@ -645,7 +642,7 @@ mod view_heap_tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn the_view_heaps_priority_is_off_unless_asked_for() {
+    fn the_view_heaps_switch_is_read_only_to_be_refused() {
         assert!(!view_heaps_for(None));
         for off in ["", "0", "off", "no", "junk"] {
             assert!(!view_heaps_for(Some(OsStr::new(off))), "{off:?}");
@@ -653,5 +650,66 @@ mod view_heap_tests {
         for on in ["1", "on", " TRUE ", "yes"] {
             assert!(view_heaps_for(Some(OsStr::new(on))), "{on:?}");
         }
+    }
+
+    /// Why the switch is refused: a residency priority given to a shader-visible descriptor heap
+    /// removes the device, where an `ID3D12Heap`'s keeps it.
+    #[test]
+    #[ignore = "requires a D3D12 device (WARP)"]
+    fn a_descriptor_heaps_residency_priority_removes_the_device_on_warp() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESIDENCY_PRIORITY_HIGH, D3D12CreateDevice, ID3D12DescriptorHeap, ID3D12Device, ID3D12Device1, ID3D12Heap,
+            ID3D12Pageable,
+        };
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+        let warp_device = || -> ID3D12Device {
+            // SAFETY: plain factory, adapter and device creation.
+            let adapter: IDXGIAdapter = unsafe { CreateDXGIFactory1::<IDXGIFactory4>().expect("factory").EnumWarpAdapter() }.expect("WARP");
+            let mut device: Option<ID3D12Device> = None;
+            unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("device");
+            device.expect("device")
+        };
+        let set_high = |device: &ID3D12Device, pageable: ID3D12Pageable| {
+            let device1: ID3D12Device1 = device.cast().expect("ID3D12Device1");
+            let objects = [Some(pageable)];
+            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+            // SAFETY: one live pageable of `device` and its priority.
+            let set = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+            // SAFETY: a plain query.
+            let removed = unsafe { device.GetDeviceRemovedReason() };
+            (set, removed)
+        };
+        // A card heap: the priority is taken, the device stays.
+        let device = warp_device();
+        let mut heap: Option<ID3D12Heap> = None;
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: 65536,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        // SAFETY: plain heap creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }.expect("heap");
+        let (set, removed) = set_high(&device, heap.expect("heap").cast().expect("pageable"));
+        assert!(set.is_ok() && removed.is_ok(), "a heap's priority: {set:?}, removed {removed:?}");
+        // A shader-visible view heap, as the layer's host heap is made: the device is removed.
+        let device = warp_device();
+        // SAFETY: plain descriptor heap creation.
+        let views: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 4096,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .expect("view heap");
+        let (set, removed) = set_high(&device, views.cast().expect("pageable"));
+        eprintln!("a view heap's priority: {set:?}, removed {removed:?}");
+        assert!(set.is_err() || removed.is_err(), "a view heap's priority left the device as it was");
     }
 }

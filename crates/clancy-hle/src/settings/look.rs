@@ -251,7 +251,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
         }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        Item::Start(i) if !super::extra::locked(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
@@ -413,7 +413,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     super::extra::restore_performance_preset(s);
                 }
             }
-            Some(&Item::Start(i)) if super::extra::fixed(i) => {
+            Some(&Item::Start(i)) if super::extra::locked(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
             Some(&Item::Start(i)) => {
@@ -678,7 +678,7 @@ fn view(s: &mut State) -> View {
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::selection(s, i);
-                    let fixed = super::extra::fixed(i);
+                    let fixed = super::extra::locked(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
@@ -808,8 +808,11 @@ fn view(s: &mut State) -> View {
             } else {
                 vec![t("look.console.next").to_owned()]
             };
-            if super::extra::fixed(i) {
+            if super::extra::locked(i) {
                 notes.push(clancy_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
+            } else if super::extra::fixed(i) {
+                // The display-mode row: what goes first chooses only the start's mode.
+                notes.push(clancy_core::i18n::format(&format!("look.start.{}.fixed_by", o.key), &[&super::display::fixed_by()]));
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),

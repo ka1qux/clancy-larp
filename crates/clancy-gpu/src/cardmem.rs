@@ -109,6 +109,108 @@ pub(crate) fn asked() -> u64 {
     ASKED.load(Relaxed)
 }
 
+/// Whether the budget [`ask`] is given was chosen in the settings menu (F10's
+/// card budget), not on the command line.
+static ASKED_IN_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The launch's budget ([`ask`]) was chosen in the settings menu (`true`) or
+/// on the command line or not at all (`false`), for the lines that say where
+/// a choice by the card's memory came from. Call before the title runs.
+pub fn named_in_menu(menu: bool) {
+    ASKED_IN_MENU.store(menu, Relaxed);
+}
+
+/// [`named_in_menu`].
+pub(crate) fn asked_in_menu() -> bool {
+    ASKED_IN_MENU.load(Relaxed)
+}
+
+/// `CLANCY_CARD_BUDGET_FOLLOW` (off), for a run with `--card-budget` that is to behave as a small
+/// card: the named budget falls as the system's own does. Windows takes 400 to 1,000 MB off an
+/// 8 GB card's budget within a minute of the world's first frames (7365 to 6642, 7378 to 6389 and
+/// 7365 to 6343 MB in players' logs of 1.10, in 7 of 9 sessions), and the layer's target falls
+/// with it; a named budget on a larger card stayed where it was named, so the simulation never
+/// reached the use past the budget those players had. `1` (or another switch word for on): the
+/// named budget less what the system's has fallen under the highest it gave in the run
+/// ([`followed`]). A number of MB from 2 up (at most [`FOLLOW_MOST`]): that, and that many MB
+/// more off the named budget once the title's render phases are built (the world's load over),
+/// for a card whose own budget does not fall. `0` or unset: off. No pipeline or picture changes;
+/// without a card budget chosen (`--card-budget` or the settings menu's) it does nothing but say
+/// so once ([`follow_look`]). Read once.
+fn follow_asked() -> Option<u64> {
+    static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "CLANCY_CARD_BUDGET_FOLLOW";
+        let v = std::env::var(name).ok()?;
+        let fixed = match v.trim().parse::<u64>() {
+            Ok(0) => return None,
+            Ok(1) => 0,
+            Ok(mb) => mb.saturating_mul(1 << 20).min(FOLLOW_MOST),
+            Err(_) if clancy_core::switch::on(name) => 0,
+            Err(_) => return None,
+        };
+        tracing::info!(
+            fixed_mb = fixed >> 20,
+            "card memory: a card budget chosen (--card-budget or the settings menu's) falls as the system's own \
+             budget does ({name}), and by the fixed MB once the world's load is over"
+        );
+        Some(fixed)
+    })
+}
+
+/// The most `CLANCY_CARD_BUDGET_FOLLOW` takes off as a fixed fall.
+const FOLLOW_MOST: u64 = 4096 << 20;
+/// The highest budget the system gave in the run ([`follow_look`]).
+static SYSTEM_PEAK: AtomicU64 = AtomicU64::new(0);
+/// The followed budget last said ([`follow_look`]).
+static FOLLOW_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// The named budget `asked` (0: none) as [`follow_asked`] has it at a look at which the system
+/// gave `system`: as named where the switch is off.
+fn follow_look(asked: u64, system: u64) -> u64 {
+    if asked == 0 {
+        if follow_asked().is_some() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "card memory: CLANCY_CARD_BUDGET_FOLLOW ignored: no card budget was chosen (--card-budget, or \
+                     the settings menu's card budget), so there is none to follow the system's"
+                );
+            });
+        }
+        return asked;
+    }
+    if system == 0 {
+        return asked;
+    }
+    let Some(fixed) = follow_asked() else { return asked };
+    let peak = SYSTEM_PEAK.fetch_max(system, Relaxed).max(system);
+    let fixed = if crate::pipeline::world_phases_built() { fixed } else { 0 };
+    let budget = followed(asked, system, peak, fixed);
+    let said = FOLLOW_SAID.load(Relaxed);
+    if said.abs_diff(budget) >= FOLLOW_SAID_STEP && FOLLOW_SAID.compare_exchange(said, budget, Relaxed, Relaxed).is_ok() {
+        tracing::info!(
+            "card memory: the named budget follows the system's (CLANCY_CARD_BUDGET_FOLLOW): {} MB of {} named; the \
+             system's {} MB, its highest {} MB, {} MB off as fixed",
+            budget >> 20,
+            asked >> 20,
+            system >> 20,
+            peak >> 20,
+            fixed >> 20
+        );
+    }
+    budget
+}
+
+/// A followed budget that moved by this much since it was last said is said again.
+const FOLLOW_SAID_STEP: u64 = 128 << 20;
+
+/// The named budget `asked` less what the system's budget `system` has fallen under its highest,
+/// `peak`, and less `fixed`; never under half of `asked`.
+fn followed(asked: u64, system: u64, peak: u64, fixed: u64) -> u64 {
+    asked.saturating_sub(peak.saturating_sub(system)).saturating_sub(fixed).max(asked / 2)
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
@@ -307,10 +409,9 @@ fn look() -> (Option<Figures>, u64) {
     }
     small_margin();
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    l.figures = host.video_memory().map(|[system, used, ..]| {
+        let named = follow_look(asked, system);
+        Figures { budget: if named == 0 { system } else { system.min(named) }, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
@@ -1062,6 +1163,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     // What waits for live lists before it goes (`crate::host::retire_as`, the hold of heaps):
     // objects and bytes now, the most bytes ever, bytes that waited since the start.
     let [held, held_bytes, held_peak, _, held_total] = crate::host::held_for_lists();
+    let [by_kind, peak_by_kind] = crate::host::held_for_lists_by_kind();
+    let (serial, oldest) = crate::descriptor::stage::list_watermark();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -1086,8 +1189,31 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         held_for_lists_mb = mb(held_bytes),
         held_for_lists_peak_mb = mb(held_peak),
         held_for_lists_total_mb = mb(held_total),
+        held_for_lists_by_kind_mb = %held_by_kind_text(&by_kind),
+        held_for_lists_peak_by_kind_mb = %held_by_kind_text(&peak_by_kind),
+        lists_since_oldest_live = lists_behind(serial, oldest),
+        system_budget_mb = mb(f.system),
         "card memory summary"
     );
+}
+
+/// Bytes waiting for live lists by kind (`crate::host::held_for_lists_by_kind`) in MB, the kinds
+/// with any; `none` where none has.
+fn held_by_kind_text(bytes: &[u64; crate::host::RETIRING_KINDS]) -> String {
+    let parts: Vec<String> = crate::host::Retiring::ALL
+        .iter()
+        .zip(bytes)
+        .filter(|(_, b)| **b >= 1 << 20)
+        .map(|((_, name), b)| format!("{name} {}", b >> 20))
+        .collect();
+    if parts.is_empty() { "none".to_owned() } else { parts.join(", ") }
+}
+
+/// Lists made since the oldest one still live (`crate::descriptor::stage::list_watermark`: the
+/// next stamp `serial` and the oldest live one's, `u64::MAX` for none): how far back a list the
+/// title keeps live holds what is let go after it. 0 with none live.
+fn lists_behind(serial: u64, oldest: u64) -> u64 {
+    if oldest == u64::MAX { 0 } else { serial.saturating_sub(oldest) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1843,6 +1969,42 @@ mod placement_budget_tests {
         assert_eq!(target_of(2560 * MB, 512 * MB) / MB, 2048 - 160);
         // The most asked: 2048 MB off a budget of 7300.
         assert_eq!(target_of(7300 * MB, 2048 * MB) / MB, 5087);
+    }
+
+    #[test]
+    fn a_followed_budget_falls_as_the_systems_does() {
+        const MB: u64 = 1 << 20;
+        // A 16 GB card's system budget fell from 15,600 to 14,660 MB at the world's first
+        // frames: a named 7178 falls by the same 940 MB.
+        assert_eq!(followed(7178 * MB, 14_660 * MB, 15_600 * MB, 0) / MB, 6238);
+        // Back up as the system's comes back; never past the named one.
+        assert_eq!(followed(7178 * MB, 15_600 * MB, 15_600 * MB, 0), 7178 * MB);
+        assert_eq!(followed(7178 * MB, 15_900 * MB, 15_600 * MB, 0), 7178 * MB);
+        // The fixed fall comes on top.
+        assert_eq!(followed(7178 * MB, 15_600 * MB, 15_600 * MB, 700 * MB) / MB, 6478);
+        assert_eq!(followed(7178 * MB, 14_660 * MB, 15_600 * MB, 700 * MB) / MB, 5538);
+        // Never under half the named budget.
+        assert_eq!(followed(7178 * MB, 4_000 * MB, 15_600 * MB, 4096 * MB), 7178 * MB / 2);
+    }
+
+    #[test]
+    fn the_lists_behind_the_oldest_live_one_are_counted() {
+        assert_eq!(lists_behind(120, u64::MAX), 0);
+        assert_eq!(lists_behind(120, 100), 20);
+        assert_eq!(lists_behind(120, 120), 0);
+        assert_eq!(lists_behind(100, 120), 0);
+    }
+
+    #[test]
+    fn held_memory_is_said_by_kind_in_the_kinds_order() {
+        use crate::host::{RETIRING_KINDS, Retiring};
+        for (i, (kind, _)) in Retiring::ALL.iter().enumerate() {
+            assert_eq!(*kind as usize, i);
+        }
+        const MB: u64 = 1 << 20;
+        assert_eq!(held_by_kind_text(&[0; RETIRING_KINDS]), "none");
+        // Under 1 MB is left out.
+        assert_eq!(held_by_kind_text(&[0, 5 * MB, 1000, 0, 300 * MB, 2 * MB]), "textures 5, rt structures 300, rt prebuilt 2");
     }
 
     #[test]

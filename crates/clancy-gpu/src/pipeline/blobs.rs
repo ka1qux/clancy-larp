@@ -1181,10 +1181,27 @@ pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    /// This thread's last creation call into the driver since
+    /// [`last_driver_call`] took it: its microseconds shifted left by two,
+    /// with 1 for a load from the blob and 2 for a creation without one.
+    static LAST_DRIVER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Takes this thread's last creation call into the driver ([`LAST_DRIVER`];
+/// 0: none since the last take), for the pipeline being made
+/// (`make::Pending::driver`).
+pub(super) fn last_driver_call() -> u64 {
+    LAST_DRIVER.with(|d| d.replace(0))
+}
+
 /// Counts a creation towards the in-play split when this thread is in
 /// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
+/// driver's creation call. Notes the call for [`last_driver_call`] on every
+/// thread.
 fn note_in_play(from_blob: bool, driver: Duration) {
+    let us = u64::try_from(driver.as_micros()).unwrap_or(u64::MAX >> 2).min(u64::MAX >> 2);
+    LAST_DRIVER.with(|d| d.set((us << 2) | if from_blob { 1 } else { 2 }));
     if !IN_PLAY_NOW.with(std::cell::Cell::get) {
         return;
     }

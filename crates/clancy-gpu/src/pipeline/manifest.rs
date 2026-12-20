@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 168] = [
+const RUNTIME_ONLY: [&str; 177] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -216,6 +216,9 @@ const RUNTIME_ONLY: [&str; 168] = [
     // priorities set on allocations already made (`crate::residency`): a log
     // line and the driver's eviction order.
     "CLANCY_SESSION_WATCH",
+    // The count of the title's constant heap (`apps/clancy` `constant_heap`):
+    // a thread that reads the title's memory and writes log lines.
+    "CLANCY_CONSTANT_HEAP_WATCH",
     "CLANCY_RESIDENCY_PRIORITY",
     "CLANCY_RESIDENCY_ALIAS_POOL",
     "CLANCY_RESIDENCY_VIEW_HEAPS",
@@ -228,7 +231,8 @@ const RUNTIME_ONLY: [&str; 168] = [
     // The settings menu's start options, which `clancy run` sets from the
     // menu's file: the performance panel and its look (`crate::overlay`), the
     // advisor, the picture's stretch (`crate::planes`), the window's display
-    // mode (which Alt+Enter keeps for the next start), and the DualSense and
+    // mode (which Alt+Enter keeps for the next start; `CLANCY_BORDERLESS` is its
+    // older synonym), and the DualSense and
     // haptics options (`clancy_hle`'s input module). The overlay and the
     // planes make their own pipelines on the device, apart from the title's
     // and their blobs. In the identity, changing any of them in the menu
@@ -244,6 +248,7 @@ const RUNTIME_ONLY: [&str; 168] = [
     "CLANCY_NO_ADVISOR",
     "CLANCY_STRETCH",
     "CLANCY_DISPLAY_MODE",
+    "CLANCY_BORDERLESS",
     "CLANCY_DS_TRIGGERS",
     "CLANCY_DS_TRIGGER_STRENGTH",
     "CLANCY_DS_LIGHTBAR",
@@ -430,6 +435,15 @@ const RUNTIME_ONLY: [&str; 168] = [
     // (`crate::cardmem`): what the system keeps for it, not how a pipeline
     // is made.
     "CLANCY_VRAM_RESERVE",
+    // A named card budget that falls as the system's does, for a run that
+    // plays a small card on a larger one (`crate::cardmem`): how much card
+    // memory is used, not how a pipeline is made.
+    "CLANCY_CARD_BUDGET_FOLLOW",
+    // How the alias pool's members are packed in its heaps (`crate::poolheap`) and the
+    // size of the chunks streamed geometry's buffers get memory in (`crate::pieces`):
+    // where resources lie in card memory, not how a pipeline is made.
+    "CLANCY_ALIAS_PACK_BEST",
+    "CLANCY_GEOMETRY_CHUNK_MB",
     // How many pipelines the driver compiles at once (`super::blobs`):
     // when one is made, not how it is described.
     "CLANCY_COMPILE_LANES",
@@ -439,6 +453,20 @@ const RUNTIME_ONLY: [&str; 168] = [
     // after a removal, not how they are described.
     "CLANCY_STRIKE_STOPPED_LIST",
     "CLANCY_WARM_BAD_RETRY",
+    // Whether the title's MSAA resolves are checked before they are
+    // recorded (`crate::list` `resolve`): commands in a list, not pipelines.
+    "CLANCY_RESOLVE_CHECK",
+    // Whether MVFG is sized by the motion vectors' grid (`crate::dlssfg`,
+    // `crate::mvfg`): its own passes, not the title's pipelines.
+    "CLANCY_MVFG_MOTION_GRID",
+    // Whether a new translation in the shader cache is flushed to disk before it is kept or
+    // ends in a checksum (`crate::shader_cache`): how an entry is written, not its translation
+    // nor how a pipeline is made.
+    "CLANCY_SHADER_CACHE_FAST_WRITE",
+    // Whether the translations' host code is let go from memory and translated again for a
+    // pipeline made later (`super::release_code`): the same code, by its BLAKE3, or the
+    // same bindings; memory, not how a pipeline is described.
+    "CLANCY_RELEASE_SHADER_CODE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -1093,11 +1121,11 @@ mod tests {
             "CLANCY_DESCRIPTOR_STRIPES", "CLANCY_COPY_MEMO", "CLANCY_OPT_SKIP_UNTOUCHED_LISTS",
             "CLANCY_OPT_COPY_BATCH", "CLANCY_OPT_VIEW_MIRROR", "CLANCY_OPT_LIST_REUSE",
             "CLANCY_OPT_RELEASE_HELD", "CLANCY_OPT_FENCE_WAIT", "CLANCY_FAST_HEAP_TABLES", "CLANCY_RETIRE_HOLD_HEAPS",
-            "CLANCY_SESSION_WATCH", "CLANCY_RESIDENCY_PRIORITY", "CLANCY_RESIDENCY_ALIAS_POOL",
+            "CLANCY_SESSION_WATCH", "CLANCY_CONSTANT_HEAP_WATCH", "CLANCY_RESIDENCY_PRIORITY", "CLANCY_RESIDENCY_ALIAS_POOL",
             "CLANCY_TITLE_MEMORY", "CLANCY_SKIP_INTRO", "CLANCY_SKIP_BINK", "CLANCY_PERF_OVERLAY",
             "CLANCY_PANEL_SCALE", "CLANCY_PANEL_CORNER", "CLANCY_PANEL_OPACITY", "CLANCY_PANEL_COLOR",
             "CLANCY_PANEL_SMALL_DETAIL", "CLANCY_NO_ADVISOR", "CLANCY_STRETCH", "CLANCY_DISPLAY_MODE",
-            "CLANCY_DS_TRIGGERS", "CLANCY_DS_TRIGGER_STRENGTH", "CLANCY_DS_LIGHTBAR",
+            "CLANCY_BORDERLESS", "CLANCY_DS_TRIGGERS", "CLANCY_DS_TRIGGER_STRENGTH", "CLANCY_DS_LIGHTBAR",
             "CLANCY_DS_HAPTICS", "CLANCY_HAPTICS_GAIN_DB",
         ];
         for key in kept {
@@ -1185,7 +1213,7 @@ mod tests {
             .iter()
             .chain(clancy_shader::LATER_SWITCHES)
             .copied()
-            .chain(["CLANCY_SHADER_REPLACE", "CLANCY_PIPELINE_BLOBS", "CLANCY_RT_WALK_REPLACE"]);
+            .chain(["CLANCY_SHADER_REPLACE", "CLANCY_PIPELINE_BLOBS", "CLANCY_RT_WALK_REPLACE", "CLANCY_RT_HIT_GUARD"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
