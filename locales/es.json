@@ -33,6 +33,7 @@
         "autoconfig.note.short": "Hasta aquí se llega sin estropear la imagen: unos {0} fps, por debajo de los {1} pedidos.",
         "autoconfig.note.variable": "{0} está fijado por la variable {1}, que prevalece sobre el archivo de opciones: cámbialo allí.",
         "autoconfig.note.vram_full": "La memoria de la tarjeta estuvo casi llena en la prueba ({0} de {1} MB). Aquí nunca se reducen texturas ni distancias; ayuda cerrar otros programas que usen la tarjeta.",
+        "autoconfig.note.vram_room": "El modo del escalador solo sube mientras la memoria de la tarjeta quede por debajo del {0}% de su presupuesto: un margen estimado, no medido.",
         "controls.about.keyboard_driving": "Al activarla, W/S controlan el acelerador y el freno en coches, barcos y motos. Requiere reiniciar el juego.",
         "controls.bind.aim_key.about": "Alternativa de teclado al gatillo izquierdo (RMB siempre apunta/frena).",
         "controls.bind.aim_key.label": "Alternativa de apuntar (LT)",

@@ -35,6 +35,7 @@
         "autoconfig.note.short": "C’est le maximum sans abîmer l’image : environ {0} fps, sous les {1} demandés.",
         "autoconfig.note.variable": "{0} est fixé par la variable {1}, qui l’emporte sur le fichier d’options : changez-le là.",
         "autoconfig.note.vram_full": "La mémoire de la carte était presque pleine pendant l’essai ({0} sur {1} Mo). Les textures et les distances ne sont jamais réduites ici ; fermer d’autres programmes qui utilisent la carte aide.",
+        "autoconfig.note.vram_room": "Le mode de l’upscaler ne monte que si la mémoire de la carte reste sous {0} % de son budget : une marge estimée, non mesurée.",
         "controls.about.keyboard_driving": "Activée, W/S contrôlent l'accélérateur et le frein des voitures, bateaux et motos. Redémarrage du jeu requis.",
         "controls.bind.aim_key.about": "Touche de secours pour la gâchette gauche (RMB vise/freine toujours).",
         "controls.bind.aim_key.label": "Visée de secours (LT)",

@@ -20,7 +20,7 @@ pub(crate) mod stats;
 mod driver;
 
 #[cfg(windows)]
-pub(crate) use driver::{Options, run};
+pub(crate) use driver::{Options, Refused, mark_game_running, run};
 
 /// The routes, by name: the standard start (A every 3 s for 30 s from the
 /// end of the pipeline hold, through the start screen into the save), then

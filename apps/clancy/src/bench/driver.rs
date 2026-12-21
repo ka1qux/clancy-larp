@@ -138,14 +138,194 @@ impl Drop for Scratch {
     }
 }
 
-/// The game started, ended when this goes: no way out leaves it running.
-struct Game(std::process::Child);
+/// Why the benchmark did not start, with its code and exit code for the launcher (`error <code>
+/// <why>` on standard output).
+#[derive(Debug)]
+pub(crate) struct Refused {
+    pub code: &'static str,
+    pub exit: i32,
+    pub why: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.why)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// A game is running: the card would be shared, and two games may run the PC out of memory and
+/// stop the player's own.
+pub(crate) const GAME_RUNNING: i32 = 3;
+/// The disk of the temporary folder has no room for the copy.
+pub(crate) const NO_SPACE: i32 = 4;
+
+/// The name of the mutex a running game holds ([`mark_game_running`]).
+const GAME_MUTEX: &str = "Local\\clancy-game-running";
+
+/// A `clancy.exe` that holds this much private memory is a game, not one of the launcher's
+/// short commands (which hold some tens of MB).
+const GAME_MEMORY: u64 = 1 << 30;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// Held by `clancy run --execute` for the process's life: the mark of a running game.
+pub(crate) fn mark_game_running() {
+    hold_mutex(GAME_MUTEX);
+}
+
+fn hold_mutex(name: &str) {
+    let name = wide(name);
+    // SAFETY: a NUL-terminated name; the handle is kept open on purpose until the process ends.
+    let _ = unsafe { windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+}
+
+/// Whether the mutex `name` exists (a game of this build or a later one holds it).
+fn mutex_exists(name: &str) -> bool {
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZE};
+    let name = wide(name);
+    // SAFETY: a NUL-terminated name; the handle, if any, is closed.
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        windows_sys::Win32::Foundation::CloseHandle(h);
+        true
+    }
+}
+
+/// The other `clancy.exe` processes, each with its private memory in bytes (0 where Windows does
+/// not tell).
+fn other_clancy_processes() -> Vec<(u32, u64)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut found = Vec::new();
+    // SAFETY: a snapshot of our own walked with a sized entry; each process opened for a query
+    // only; every handle closed.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return found;
+        }
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut entry) != 0;
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let pid = entry.th32ProcessID;
+            if pid != std::process::id() && String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("clancy.exe") {
+                let mut private = 0;
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if !h.is_null() {
+                    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+                    if K32GetProcessMemoryInfo(h, &mut c, c.cb) != 0 {
+                        private = c.PagefileUsage as u64;
+                    }
+                    CloseHandle(h);
+                }
+                found.push((pid, private));
+            }
+            more = Process32NextW(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+    }
+    found
+}
+
+/// Whether a game runs: one holds the mark, or another `clancy.exe` holds a game's memory (an
+/// older build, without the mark).
+fn game_running(marked: bool, others: &[(u32, u64)]) -> bool {
+    marked || others.iter().any(|&(_, private)| private >= GAME_MEMORY)
+}
+
+/// A job object that ends what is in it when its last handle closes: when the benchmark ends,
+/// by any way, a cancel that kills it included, the game goes with it.
+struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+impl Job {
+    fn new() -> Result<Job> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        // SAFETY: an unnamed job of our own; the limits structure is sized and initialised.
+        unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() {
+                bail!("no job object for the game: {}", std::io::Error::last_os_error());
+            }
+            let job = Job(h);
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+            if SetInformationJobObject(h, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size) == 0 {
+                bail!("the game's job object takes no limit: {}", std::io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+    }
+
+    fn add(&self, child: &std::process::Child) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: both handles are open (the child's is the `Child`'s own).
+        if unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.0, child.as_raw_handle()) } == 0 {
+            bail!("the game could not be put in its job object: {}", std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// The game started, ended when this goes: no way out leaves it running (and if the benchmark
+/// itself is ended by force, the job's last handle closes with it).
+struct Game {
+    child: std::process::Child,
+    _job: Job,
+}
+
+impl Game {
+    fn start(cmd: &mut std::process::Command) -> Result<Game> {
+        let job = Job::new()?;
+        let mut child = cmd.spawn().context("starting the game")?;
+        if let Err(e) = job.add(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        Ok(Game { child, _job: job })
+    }
+}
 
 impl Drop for Game {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
+}
+
+/// The output size the game used, from its log: the size it was given, else the title's own
+/// (from its first settings apply). `None` where the log says neither.
+fn output_size_in_log(log: &str) -> Option<String> {
+    let size = |text: &str| {
+        let word = text.split(|c: char| c.is_whitespace() || c == ',').next()?;
+        let (w, h) = word.split_once('x')?;
+        (w.parse::<u32>().ok()? > 0 && h.parse::<u32>().ok()? > 0).then(|| word.to_owned())
+    };
+    let given = log.lines().find_map(|l| l.split_once("the title's output size this run: ").and_then(|(_, rest)| size(rest)));
+    given.or_else(|| log.lines().find_map(|l| l.split_once("the title's own values: resolution=").and_then(|(_, rest)| size(rest))))
 }
 
 /// Whether a process of this id runs (or cannot be told not to).
@@ -211,12 +391,17 @@ fn data_size(from: &Path) -> Result<u64> {
 /// Refuses a copy of `bytes` where the disk has `free` (`None`: not told).
 fn room_for(bytes: u64, free: Option<u64>, place: &Path) -> Result<()> {
     match free {
-        Some(free) if free < bytes + SPARE_BYTES => bail!(
-            "not enough space in {} for a copy of the game's data: {} MB free, {} MB needed",
-            place.display(),
-            free >> 20,
-            (bytes + SPARE_BYTES) >> 20
-        ),
+        Some(free) if free < bytes + SPARE_BYTES => Err(Refused {
+            code: "no_space",
+            exit: NO_SPACE,
+            why: format!(
+                "not enough space in {} for a copy of the game's data: {} MB free, {} MB needed",
+                place.display(),
+                free >> 20,
+                (bytes + SPARE_BYTES) >> 20
+            ),
+        }
+        .into()),
         _ => Ok(()),
     }
 }
@@ -370,6 +555,11 @@ pub(crate) fn run(o: Options) -> Result<()> {
     clancy_hle::settings::check_values(&set).map_err(|e| anyhow::anyhow!("--set: {e}"))?;
     let args = run_arguments(&o.run_args)?;
 
+    // Not with a game open: the card shared, the figures are not the PC's, and two games may run
+    // it out of memory and stop the player's own.
+    if game_running(mutex_exists(GAME_MUTEX), &other_clancy_processes()) {
+        return Err(Refused { code: "game_running", exit: GAME_RUNNING, why: "the game is running: close it first".to_owned() }.into());
+    }
     // The copy of the player's data the run plays on, removed however this ends.
     let temp = std::env::temp_dir();
     remove_leftovers(&temp, alive);
@@ -428,9 +618,9 @@ pub(crate) fn run(o: Options) -> Result<()> {
     });
     tracing::info!(copied_mb = copied >> 20, "benchmark: starting the game on a copy of the data");
     let started = Instant::now();
-    let mut game = Game(cmd.spawn().context("starting the game")?);
-    let _ = std::fs::write(scratch.path.join(GAME_PID), game.0.id().to_string());
-    let watched = watch(&mut game.0, &metrics, &phases, &o, started);
+    let mut game = Game::start(&mut cmd)?;
+    let _ = std::fs::write(scratch.path.join(GAME_PID), game.child.id().to_string());
+    let watched = watch(&mut game.child, &metrics, &phases, &o, started);
     drop(game);
     let (outcome, frames, rows) = watched;
 
@@ -447,7 +637,12 @@ pub(crate) fn run(o: Options) -> Result<()> {
     }
     let console = console_of(&args).map(str::to_owned).or_else(|| clancy_hle::settings::menu_value(&settings, "console"));
     r.set("console", console.as_deref().unwrap_or("default"));
-    r.set("resolution", config.iter().find(|(k, _)| *k == "resolution").map_or("default", |(_, v)| v.as_str()));
+    // The size the game drew at, as its log says; the settings' only where it does not.
+    let logged = std::fs::read(&log).ok().and_then(|bytes| output_size_in_log(&String::from_utf8_lossy(&bytes)));
+    let resolution_from = if logged.is_some() { "game" } else { "settings" };
+    let resolution = logged.unwrap_or_else(|| config.iter().find(|(k, _)| *k == "resolution").map_or("default", |(_, v)| v.as_str()).to_owned());
+    r.set("resolution", resolution);
+    r.set("resolution_from", resolution_from);
     for (key, value) in &config {
         r.set(&format!("config.{key}"), value);
     }
@@ -674,9 +869,57 @@ mod tests {
     }
 
     #[test]
+    fn a_running_game_is_told_by_its_mark_or_its_memory() {
+        assert!(!game_running(false, &[]));
+        // The launcher's short commands hold little.
+        assert!(!game_running(false, &[(10, 40 << 20), (11, 300 << 20)]));
+        assert!(game_running(false, &[(10, 40 << 20), (12, 9 << 30)]));
+        assert!(game_running(true, &[]));
+        // The mark, under a name of the test's own.
+        let name = format!("Local\\clancy-bench-test-{}", std::process::id());
+        assert!(!mutex_exists(&name));
+        hold_mutex(&name);
+        assert!(mutex_exists(&name));
+        // This process is never counted among the others.
+        assert!(other_clancy_processes().iter().all(|(pid, _)| *pid != std::process::id()));
+    }
+
+    #[test]
+    fn the_game_ends_when_the_benchmark_is_ended_by_force() {
+        // A process of the system's that waits half a minute, in a job; the job's handle closed as
+        // a killed benchmark's would be.
+        let job = Job::new().unwrap();
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/c", "ping", "-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        job.add(&child).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        drop(job);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the process outlived its job");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn the_output_size_is_the_games_own() {
+        let given = "settings       x: 9 of 123 options set\nresolution     the title's output size this run: 2560x1440 from C:\\d\\settings.ini\nsettings       the title's own values: resolution=3840x2160, frame_rate=30\n";
+        assert_eq!(output_size_in_log(given).as_deref(), Some("2560x1440"));
+        let own = "resolution     the title's output size this run: the title's own, its saved setting\nsettings       the title's own values: resolution=1920x1080, frame_rate=30\n";
+        assert_eq!(output_size_in_log(own).as_deref(), Some("1920x1080"));
+        let variable = "resolution     the title's output size this run: 3440x1440 from CLANCY_RESOLUTION\n";
+        assert_eq!(output_size_in_log(variable).as_deref(), Some("3440x1440"));
+        assert_eq!(output_size_in_log("nothing here\n"), None);
+    }
+
+    #[test]
     fn a_copy_that_does_not_fit_is_refused_before_it_starts() {
         let place = Path::new("T:/temp");
-        assert!(room_for(40 << 20, Some(SPARE_BYTES), place).unwrap_err().to_string().contains("not enough space"));
+        let refused = room_for(40 << 20, Some(SPARE_BYTES), place).unwrap_err();
+        assert!(refused.to_string().contains("not enough space"));
+        let refused = refused.downcast::<Refused>().unwrap();
+        assert_eq!((refused.code, refused.exit), ("no_space", NO_SPACE));
         assert!(room_for(40 << 20, Some(SPARE_BYTES + (40 << 20)), place).is_ok());
         assert!(room_for(40 << 20, None, place).is_ok());
     }

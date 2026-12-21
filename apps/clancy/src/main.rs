@@ -789,7 +789,17 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::Benchmark { seconds, warmup, route, out, timeout, set, keep_data, decode: None, run_args } => {
-            bench::run(bench::Options { seconds, warmup, route, out, timeout, set, keep_data, run_args })
+            match bench::run(bench::Options { seconds, warmup, route, out, timeout, set, keep_data, run_args }) {
+                // A refusal before the run: `error <code> <why>` and its own exit code.
+                Err(e) if e.is::<bench::Refused>() => {
+                    let refused = e.downcast::<bench::Refused>().expect("checked");
+                    println!("error\t{}\t{}", refused.code, refused.why.replace(['\t', '\n'], " "));
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    clancy_core::logging::flush();
+                    std::process::exit(refused.exit)
+                }
+                done => done,
+            }
         }
         Command::Autoconfig { target_fps, from, prefer, measured_only, upscalers } => {
             use anyhow::Context;
@@ -847,6 +857,9 @@ fn main() -> Result<()> {
             // 32-bit pools, and a 32-bit allocation refused stops the game at its first
             // frame, out of memory.
             if execute {
+                // The mark a benchmark looks for before it starts another game.
+                #[cfg(windows)]
+                bench::mark_game_running();
                 clancy_hle::modules::xmem::reserve_low4g_cushion();
             }
             #[cfg(windows)]

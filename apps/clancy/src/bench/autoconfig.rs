@@ -602,8 +602,12 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
         && let (Some(from), Some(to)) = (run.mode, plan.mode)
     {
         let step = [from, to].iter().filter_map(|&m| mode_cost(m)).map(|c| c.2).max().unwrap_or(Basis::Estimated);
-        let step = if title_own { Basis::Estimated } else { here(step) };
+        // Up, the card's memory decides too, by a room that was judged, not measured.
+        let step = if title_own || to > from { Basis::Estimated } else { here(step) };
         basis = basis.max(step);
+        if to > from {
+            note("vram_room", &[&format!("{:.0}", VRAM_ROOM * 100.0)]);
+        }
         changes.push(Change {
             key: MODE.into(),
             from: value(MODE).into(),
@@ -954,6 +958,9 @@ mod tests {
         let config = with(NATIVE, &[(MODE, "performance"), ("global_illumination_quality", "medium")]);
         let p = quality(&result(AMD, 60.0, 8.0, ROOM, &config), 30.0);
         assert_eq!(set(&p, MODE).map(|c| (c.to.as_str(), c.reason, c.effect)), Some(("native", "headroom", "mode_up")));
+        // The room left in the card's memory is a judgement: said, and the change an estimate.
+        assert_eq!((set(&p, MODE).unwrap().basis, p.basis), (Basis::Estimated, Basis::Estimated));
+        assert!(p.notes.iter().any(|n| n.id == "vram_room" && n.args == ["90"]), "{p:?}");
         assert!(p.predicted_fps >= 60.0, "{p:?}");
         assert_eq!(p.changes.len(), 1, "no option of the title's goes up: {p:?}");
     }
@@ -1074,7 +1081,7 @@ mod tests {
         }
         for id in [
             "costs_same", "costs_other", "no_card_time", "met", "no_upscaler", "cpu", "short", "further", "close", "fg_not_counted",
-            "cpu_unknown", "vram_full", "variable",
+            "cpu_unknown", "vram_full", "variable", "vram_room",
         ] {
             assert!(clancy_core::i18n::lookup(&format!("autoconfig.note.{id}")).is_some(), "{id}");
         }

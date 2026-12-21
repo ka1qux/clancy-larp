@@ -32,6 +32,7 @@
         "autoconfig.note.short": "This is as far as it goes without spoiling the picture: about {0} fps, under the {1} asked for.",
         "autoconfig.note.variable": "{0} is fixed by the variable {1}, which wins over the settings file: change it there.",
         "autoconfig.note.vram_full": "The card’s memory was nearly full in the run ({0} of {1} MB). Textures and distances are never lowered here; closing other programs that use the card helps.",
+        "autoconfig.note.vram_room": "The upscaler mode goes up only while the card’s memory stays under {0}% of its budget: a margin judged, not measured.",
         "controls.about.keyboard_driving": "When enabled, W/S control throttle and brake in cars, boats and bikes. Requires a game restart.",
         "controls.bind.aim_key.about": "Keyboard fallback for Left Trigger (RMB always aims/brakes).",
         "controls.bind.aim_key.label": "Aim fallback (LT)",

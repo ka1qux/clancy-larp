@@ -35,6 +35,7 @@
         "autoconfig.note.short": "Weiter geht es nicht, ohne das Bild zu verderben: etwa {0} fps, unter den gewünschten {1}.",
         "autoconfig.note.variable": "{0} ist durch die Variable {1} festgelegt, die Vorrang vor der Einstellungsdatei hat: Ändere es dort.",
         "autoconfig.note.vram_full": "Der Speicher der Karte war im Lauf fast voll ({0} von {1} MB). Texturen und Entfernungen werden hier nie reduziert; andere Programme zu schließen, die die Karte nutzen, hilft.",
+        "autoconfig.note.vram_room": "Der Upscaler-Modus steigt nur, solange der Speicher der Karte unter {0} % ihres Budgets bleibt: ein geschätzter, kein gemessener Spielraum.",
         "controls.about.keyboard_driving": "Wenn aktiviert, steuern W/S Gas und Bremse in Autos, Booten und Motorrädern. Ein Neustart des Spiels ist erforderlich.",
         "controls.bind.aim_key.about": "Tastaturersatz für den linken Trigger (RMB zielt/bremst immer).",
         "controls.bind.aim_key.label": "Zielen-Ersatz (LT)",

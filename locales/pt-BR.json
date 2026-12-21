@@ -31,6 +31,7 @@
         "autoconfig.note.short": "É até aqui que dá para ir sem estragar a imagem: cerca de {0} fps, abaixo dos {1} pedidos.",
         "autoconfig.note.variable": "{0} está fixado pela variável {1}, que ganha do arquivo de opções: mude-o lá.",
         "autoconfig.note.vram_full": "A memória da placa ficou quase cheia na rodada ({0} de {1} MB). Texturas e distâncias nunca são reduzidas aqui; fechar outros programas que usam a placa ajuda.",
+        "autoconfig.note.vram_room": "O modo do upscaler só sobe enquanto a memória da placa fica abaixo de {0}% do orçamento: uma folga estimada, não medida.",
         "controls.about.keyboard_driving": "Quando ativado, W/S controlam o acelerador e o freio em carros, barcos e motos. Requer reiniciar o jogo.",
         "controls.bind.aim_key.about": "Alternativa de teclado para o Gatilho Esquerdo (o RMB sempre mira/freia).",
         "controls.bind.aim_key.label": "Alternativa de mira (LT)",

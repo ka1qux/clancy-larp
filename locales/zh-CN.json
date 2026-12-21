@@ -35,6 +35,7 @@
         "autoconfig.note.short": "在不破坏画面的前提下只能到这里：约 {0} fps，低于要求的 {1}。",
         "autoconfig.note.variable": "{0} 由变量 {1} 固定，它优先于设置文件：请在那里修改。",
         "autoconfig.note.vram_full": "本次运行中显存几乎用满（{0} / {1} MB）。这里从不降低纹理和距离；关闭其他占用显卡的程序会有帮助。",
+        "autoconfig.note.vram_room": "仅当显存保持在预算的 {0}% 以下时才提高超分辨率模式：这一余量是估计的，并非实测。",
         "controls.about.keyboard_driving": "启用后，W/S 控制汽车、船只和摩托车的油门与刹车。需要重启游戏。",
         "controls.bind.aim_key.about": "左扳机的键盘替代键（RMB 始终为瞄准/刹车）。",
         "controls.bind.aim_key.label": "瞄准替代键（LT）",

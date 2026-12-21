@@ -653,7 +653,11 @@ Two commands measure the game and propose settings from what they measured:
   `benchmarks\bench-<time>.txt` in the title's data folder) and to standard
   output, then a `result <file>` line; the game's log and the frames' CSV go
   beside it (`.log`, `.csv`). Exit code 0 when measured, else 1 with the
-  result's `status` saying why. `--set` changes the copy's settings for this
+  result's `status` saying why. Before anything is copied or started it
+  refuses, printing `error <code> <reason>`: `game_running` (exit code 3, a
+  game is open) or `no_space` (exit code 4, no room for the copy in the
+  temporary folder). The game runs in a job object, so ending the benchmark
+  ends it too. `--set` changes the copy's settings for this
   run only, over the environment's too. `clancy benchmark --decode <code>` prints a share code's fields.
 
   The result is `key<TAB>value` lines in UTF-8: `format clancy-benchmark`,
@@ -662,7 +666,8 @@ Two commands measure the game and propose settings from what they measured:
   `driver`, `cpu`, `threads`, `ram_mb`, `os`), the run (`route`, `seconds`,
   `warmup_s`, `world_s`, `place`: 8 hex digits of a hash of the data of the
   newest story save, the one it started from,
-  `console`, `resolution`, `by_variable`: the options a variable fixes, as
+  `console`, `resolution` (the output size the game's log gives, else the
+  settings'; `resolution_from game|settings`), `by_variable`: the options a variable fixes, as
   `<key>=<variable>`, `config.<key>` for every option of the settings file),
   then the figures (`fps_avg`, `fps_p1_low`: the slowest 1% of the
   frames, `frame_ms_avg`, `frame_ms_p50`, `frame_ms_p99`, `hitches_50ms`,

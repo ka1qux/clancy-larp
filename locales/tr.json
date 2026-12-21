@@ -32,6 +32,7 @@
         "autoconfig.note.short": "Görüntüyü bozmadan gidilebilecek yer burası: yaklaşık {0} fps, istenen {1} değerinin altında.",
         "autoconfig.note.variable": "{0}, ayar dosyasından önce gelen {1} değişkeniyle sabitlenmiş: oradan değiştirin.",
         "autoconfig.note.vram_full": "Kartın belleği turda neredeyse doluydu ({0} / {1} MB). Dokular ve mesafeler burada asla düşürülmez; kartı kullanan başka programları kapatmak yardımcı olur.",
+        "autoconfig.note.vram_room": "Ölçekleyici modu yalnızca kartın belleği bütçesinin %{0} altında kaldıkça yükselir: ölçülmemiş, tahmini bir pay.",
         "controls.about.keyboard_driving": "Açıkken W/S otomobil, tekne ve motosikletlerde gazı ve freni kontrol eder. Oyunu yeniden başlatmak gerekir.",
         "controls.bind.aim_key.about": "Sol Tetik için klavye alternatifi (RMB her zaman nişan alır/fren yapar).",
         "controls.bind.aim_key.label": "Nişan alma alternatifi (LT)",

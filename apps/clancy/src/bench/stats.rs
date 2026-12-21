@@ -118,8 +118,9 @@ pub(crate) fn stats(frames: &[Frame], from_ms: f64, to_ms: f64) -> Option<Stats>
     let slow_avg = ms[n - slowest..].iter().sum::<f64>() / slowest as f64;
     let mut draws: Vec<u64> = window.iter().map(|f| f.draws).collect();
     draws.sort_unstable();
-    // The card's memory is read every 15th present: its zero lines before the first reading are not figures.
-    let vram_budget = window.iter().map(|f| f.vram_budget_mb).max().unwrap_or(0);
+    // The card's memory is read every 15th present: its zero lines before the first reading are not
+    // figures. The budget falls while the game runs (other programs, the system): its lowest counts.
+    let vram_budget = window.iter().map(|f| f.vram_budget_mb).filter(|&b| b > 0).min().unwrap_or(0);
     Some(Stats {
         frames: n,
         seconds: total / 1000.0,
@@ -263,6 +264,10 @@ mod tests {
         assert_eq!(s.draws_p50, 4049);
         assert_eq!((s.vram_used_max_mb, s.vram_budget_mb, s.ram_commit_max_mb), (7000, 15000, 9000));
         assert!(stats(&frames, t, t + 10.0).is_none());
+        // The lowest budget of the stretch, its unread zero lines apart.
+        frames[10].vram_budget_mb = 0;
+        frames[20].vram_budget_mb = 14200;
+        assert_eq!(stats(&frames, 0.0, t).unwrap().vram_budget_mb, 14200);
     }
 
     #[test]

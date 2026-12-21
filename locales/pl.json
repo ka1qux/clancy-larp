@@ -31,6 +31,7 @@
         "autoconfig.note.short": "Dalej nie da się pójść bez psucia obrazu: około {0} fps, poniżej żądanych {1}.",
         "autoconfig.note.variable": "{0} ustala zmienna {1}, która ma pierwszeństwo przed plikiem ustawień: zmień to tam.",
         "autoconfig.note.vram_full": "Pamięć karty była w przebiegu prawie pełna ({0} z {1} MB). Tekstury i odległości nigdy nie są tu obniżane; pomaga zamknięcie innych programów używających karty.",
+        "autoconfig.note.vram_room": "Tryb upscalera rośnie tylko, gdy pamięć karty zostaje poniżej {0}% jej budżetu: zapas oszacowany, nie zmierzony.",
         "controls.about.keyboard_driving": "Po włączeniu W/S sterują gazem i hamulcem w samochodach, łodziach i motocyklach. Wymaga ponownego uruchomienia gry.",
         "controls.bind.aim_key.about": "Zapasowy klawisz dla lewego spustu (PPM zawsze celuje/hamuje).",
         "controls.bind.aim_key.label": "Zapasowe celowanie (LT)",

@@ -34,6 +34,7 @@
         "autoconfig.note.short": "在不破壞畫面的前提下只能到這裡：約 {0} fps，低於要求的 {1}。",
         "autoconfig.note.variable": "{0} 由變數 {1} 固定，它優先於設定檔：請在那裡修改。",
         "autoconfig.note.vram_full": "本次執行中顯示記憶體幾乎用滿（{0} / {1} MB）。這裡從不降低紋理和距離；關閉其他使用顯示卡的程式會有幫助。",
+        "autoconfig.note.vram_room": "僅當顯示記憶體維持在預算的 {0}% 以下時才提高升頻模式：這一餘量是估計的，並非實測。",
         "controls.about.keyboard_driving": "啟用後，W/S 控制汽車、船隻和機車的油門與煞車。需要重新啟動遊戲。",
         "controls.bind.aim_key.about": "左扳機的鍵盤替代鍵（RMB 一律為瞄準 / 煞車）。",
         "controls.bind.aim_key.label": "瞄準替代鍵（LT）",

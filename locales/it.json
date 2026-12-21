@@ -32,6 +32,7 @@
         "autoconfig.note.short": "È il massimo senza rovinare l’immagine: circa {0} fps, sotto i {1} richiesti.",
         "autoconfig.note.variable": "{0} è fissato dalla variabile {1}, che prevale sul file delle opzioni: cambialo lì.",
         "autoconfig.note.vram_full": "La memoria della scheda era quasi piena nella prova ({0} di {1} MB). Qui texture e distanze non vengono mai ridotte; aiuta chiudere altri programmi che usano la scheda.",
+        "autoconfig.note.vram_room": "La modalità dell’upscaler sale solo finché la memoria della scheda resta sotto il {0}% del suo budget: un margine stimato, non misurato.",
         "controls.about.keyboard_driving": "Quando è attivo, W/S controllano acceleratore e freno in auto, barche e moto. Richiede il riavvio del gioco.",
         "controls.bind.aim_key.about": "Alternativa da tastiera per il grilletto sinistro (RMB mira/frena sempre).",
         "controls.bind.aim_key.label": "Mira alternativa (LT)",
