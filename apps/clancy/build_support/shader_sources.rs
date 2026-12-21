@@ -26,3 +26,16 @@ pub(crate) fn collect_paths(
         )
     })
 }
+
+/// Whether a replacement's source has a form for host waves of any width as
+/// well: a line `#ifdef CLANCY_WAVE_ANY` or `#ifndef CLANCY_WAVE_ANY`. The
+/// build compiles that form, with `CLANCY_WAVE_ANY` defined, into the output's
+/// `wave-any/` folder, which the layer takes on an Intel card.
+pub(crate) fn uses_wave_any(source: &str) -> bool {
+    source.lines().any(|line| {
+        let line = line.trim();
+        line.strip_prefix("#ifdef")
+            .or_else(|| line.strip_prefix("#ifndef"))
+            .is_some_and(|rest| rest.trim() == "CLANCY_WAVE_ANY")
+    })
+}

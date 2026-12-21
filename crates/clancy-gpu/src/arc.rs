@@ -34,6 +34,16 @@
 //!   shader work switched off (`ID3D12Device6::SetBackgroundProcessingMode`).
 //!
 //! None changes a translation, the shader cache's key or a pipeline's name.
+//!
+//! One changes the code of a shader replacement, so the pipelines of that
+//! program are made again, on an Intel card only:
+//!
+//! - `CLANCY_ARC_WAVE_ANY` ([`wave_any`]): the replacements built for host
+//!   waves of any width (`crate::shader_replace`, `wave-any/`): the light
+//!   atlas of particles (`2561af9577c47289`) without `[WaveSize(32)]`, which
+//!   on an Arc A580 (8 GB) spilled the program's registers, cost 4 to 8 ms a
+//!   frame and kept about 540 MiB of the driver's scratch memory. The image
+//!   is the same: the program computes the same values at every width.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -138,8 +148,9 @@ pub(crate) fn set_host(ids: Option<(u32, u32)>, native: bool, device: &ID3D12Dev
             allocator_per_list = allocator_per_list(),
             list_cut = list_cut(),
             keep_command_memory = keep_command_memory(),
+            wave_any = wave_any(),
             "Intel card under Windows: its workarounds (CLANCY_MESH_REST, CLANCY_ALLOCATOR_PER_LIST, \
-             CLANCY_LIST_CUT, CLANCY_COMMAND_MEMORY, CLANCY_D3D12_BACKGROUND; 0 turns one off)"
+             CLANCY_LIST_CUT, CLANCY_COMMAND_MEMORY, CLANCY_D3D12_BACKGROUND, CLANCY_ARC_WAVE_ANY; 0 turns one off)"
         );
     }
 }
@@ -265,6 +276,23 @@ pub(crate) fn keep_command_memory() -> bool {
         return false;
     }
     *KEEP.get_or_init(|| keep_command_memory_for(std::env::var("CLANCY_COMMAND_MEMORY").ok().as_deref(), card()))
+}
+
+/// Whether the shader replacements built for host waves of any width are
+/// taken (`CLANCY_ARC_WAVE_ANY`): a set value wins on any card; unset, on an
+/// Intel card under Windows.
+fn wave_any_for(env: Option<&str>, card: Card) -> bool {
+    said("CLANCY_ARC_WAVE_ANY", env, &[]).unwrap_or(card.intel)
+}
+
+/// [`wave_any_for`] of this host, read once after the device is made
+/// (`false` before it, without keeping the answer).
+pub(crate) fn wave_any() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if VENDOR.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    *ON.get_or_init(|| wave_any_for(std::env::var("CLANCY_ARC_WAVE_ANY").ok().as_deref(), card()))
 }
 
 /// Since the last frame line: mesh pipelines bound with the rest on, rest
@@ -421,7 +449,20 @@ mod tests {
             assert_eq!(list_cut_for(None, card), 0);
             assert!(!keep_command_memory_for(None, card));
             assert!(!background_off_for(None, card));
+            assert!(!wave_any_for(None, card));
         }
+    }
+
+    #[test]
+    fn the_any_width_replacements_are_on_every_intel_card_by_default() {
+        assert!(wave_any_for(None, card_of(A770, true)));
+        assert!(wave_any_for(None, card_of(B580, true)));
+        assert!(wave_any_for(Some(""), card_of(A770, true)));
+        assert!(!wave_any_for(Some("0"), card_of(A770, true)));
+        assert!(!wave_any_for(Some("off"), card_of(B580, true)));
+        assert!(wave_any_for(Some("1"), card_of(RX7800, true)));
+        assert!(wave_any_for(Some("x"), card_of(B580, true)), "a word it does not know: the default");
+        assert!(!wave_any_for(Some("x"), card_of(RTX4070, true)));
     }
 
     #[test]

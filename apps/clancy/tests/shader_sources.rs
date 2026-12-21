@@ -63,6 +63,78 @@ fn no_replacement_keeps_a_function_out_of_line() {
     }
 }
 
+/// The lines of `source`'s code (comments out) that the preprocessor keeps with
+/// `CLANCY_WAVE_ANY` defined (`any`) or not, by the `#ifdef`/`#ifndef CLANCY_WAVE_ANY`
+/// blocks; other conditionals are kept whole.
+fn wave_form(source: &str, any: bool) -> Vec<String> {
+    let mut kept = Vec::new();
+    // Per open conditional: whether it is one of CLANCY_WAVE_ANY's, and whether its branch is live.
+    let mut open: Vec<(bool, bool)> = Vec::new();
+    for line in without_comments(source).lines() {
+        let t = line.trim();
+        let live = open.iter().all(|&(_, live)| live);
+        if let Some(rest) = t.strip_prefix("#ifdef").or_else(|| t.strip_prefix("#ifndef")) {
+            let ours = rest.trim() == "CLANCY_WAVE_ANY";
+            let wanted = if t.starts_with("#ifdef") { any } else { !any };
+            open.push((ours, !ours || wanted));
+            if !ours && live {
+                kept.push(t.to_owned());
+            }
+        } else if t.starts_with("#if") {
+            open.push((false, true));
+            if live {
+                kept.push(t.to_owned());
+            }
+        } else if t.starts_with("#else") {
+            let (ours, branch) = open.pop().expect("#else without #if");
+            open.push((ours, if ours { !branch } else { true }));
+            if !ours && open.iter().all(|&(_, live)| live) {
+                kept.push(t.to_owned());
+            }
+        } else if t.starts_with("#endif") {
+            let (ours, _) = open.pop().expect("#endif without #if");
+            if !ours && open.iter().all(|&(_, live)| live) {
+                kept.push(t.to_owned());
+            }
+        } else if live {
+            kept.push(t.to_owned());
+        }
+    }
+    assert!(open.is_empty(), "a conditional left open");
+    kept
+}
+
+/// A source with a form for host waves of any width keeps `[WaveSize(...)]` out of that
+/// form, and the light atlas of particles has one (an Intel card takes it).
+#[test]
+fn the_any_width_forms_have_no_wave_size() {
+    let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+    let mut forms = Vec::new();
+    for path in shader_sources::source_files(&shaders.join("replace")).unwrap() {
+        if !path.extension().is_some_and(|e| e == "hlsl") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        if !shader_sources::uses_wave_any(&source) {
+            continue;
+        }
+        let any = wave_form(&source, true);
+        assert!(!any.iter().any(|l| l.contains("WaveSize")), "{}: [WaveSize] in its any-width form", path.display());
+        assert!(any.iter().any(|l| l.contains("WaveGetLaneCount")), "{}: its any-width form never asks the width", path.display());
+        forms.push(path.file_name().unwrap().to_string_lossy().into_owned());
+    }
+    assert!(forms.contains(&"2561af9577c47289.compute.hlsl".to_owned()), "{forms:?}");
+}
+
+#[test]
+fn the_two_wave_forms_are_told_apart() {
+    let source = "a\n#ifdef CLANCY_WAVE_ANY\nb // WaveSize\n#else\nc\n#endif\n#ifndef CLANCY_WAVE_ANY\n[WaveSize(32)]\n#endif\n#ifdef X\nd\n#endif\ne\n";
+    assert!(shader_sources::uses_wave_any(source));
+    assert!(!shader_sources::uses_wave_any("#ifdef CLANCY_WAVE_ANYTHING\n#endif\n"));
+    assert_eq!(wave_form(source, true), ["a", "b", "#ifdef X", "d", "#endif", "e"]);
+    assert_eq!(wave_form(source, false), ["a", "c", "[WaveSize(32)]", "#ifdef X", "d", "#endif", "e"]);
+}
+
 /// Each source kept from before its hit reads were guarded (`shaders/replace-unguarded`) is
 /// one of a replacement in `shaders/replace` (the build takes it as that one's variant), which
 /// differs from it and has its hit reads behind a `[branch]`.
