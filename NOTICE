@@ -882,8 +882,14 @@ code came from:
   LarpedChimera) as co-author; the reset after a load gap is a5b88dd's. Its
   hookup to that project's flip wait, its stop while frames are generated,
   its waitable timer and its F10 row were not taken; the hookup to Clancy's
-  frame clock (crates/clancy-gpu/src/frame.rs) and the choice between it and
-  even pacing are Clancy's.
+  frame clock (crates/clancy-gpu/src/frame.rs), the flips held at the title's
+  own interval while the controller does not hold, and the choice of mode are
+  Clancy's.
+- VIda-LARP, by Zelbrad, commit 6426a77, through larp
+  (https://git.larpcity.xyz/larpcity/larp, commit fb0a3f07c by gamingwithhomie,
+  GPL-3.0-or-later): even pacing, a frame's begin held to one interval after
+  the last one's (crates/clancy-gpu/src/frame.rs, CLANCY_EVEN_PACING); the
+  credit was in the code's comments until 2.0.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
