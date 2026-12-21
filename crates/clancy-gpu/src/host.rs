@@ -3850,6 +3850,8 @@ fn create() -> windows::core::Result<Host> {
                 "host device: wave lanes"
             );
             clancy_shader::emit::set_host_max_wave(effective_wave);
+            // (the replacements' forms for waves of any width are written for 8 to 64 lanes)
+            crate::arc::set_wave_lanes(o1.WaveLaneCountMin, o1.WaveLaneCountMax);
         }
         log_host_capabilities(&device);
         let messages = debug
