@@ -2146,9 +2146,12 @@ impl Store {
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
+const ROOMY_TARGET: u64 = 14 << 30;
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
+        // A card of 16 GB has the room to keep more: a level kept is one not made again.
+        (None, Some(target)) if target >= ROOMY_TARGET => (target / 8).min(2048 << 20),
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
@@ -2179,7 +2182,11 @@ mod kept_cap_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(Some(0), None), 128 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
+        // 12 GB cards as before; from a target of 14 GiB (cards of 16 GB) an eighth, to 2 GiB.
+        assert_eq!(kept_limit(Some(12 << 30), None), 512 << 20);
+        assert_eq!(kept_limit(Some((14 << 30) - 1), None), 512 << 20);
+        assert_eq!(kept_limit(Some(14 << 30), None), 1792 << 20);
+        assert_eq!(kept_limit(Some(u64::MAX), None), 2048 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
     }
