@@ -291,7 +291,7 @@ mod tests {
             // What this PC's processor decides.
             "shader_threads",
             // What the shaders were prepared for here, and PLAY preparing them (it starts the game).
-            "prepared_for", "prepare_asked", "prepare_auto",
+            "prepared_for", "prepare_asked", "prepare_tries", "prepare_auto",
         ] {
             assert!(!LAUNCHER_KEYS.contains(&never), "{never} must not be exported");
         }

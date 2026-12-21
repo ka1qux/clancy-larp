@@ -230,6 +230,8 @@ static CHOSEN: AtomicU8 = AtomicU8::new(0);
 static KEEP_AMD_NO: AtomicBool = AtomicBool::new(false);
 /// `CLANCY_FSR4_MODEL` names a model (applied or not).
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+/// The model the settings' row (`fsr4_model`) asks for, as [`from_row`] reads it: 0 auto.
+static ROW: AtomicU8 = AtomicU8::new(0);
 /// Each provider's own support check, as the library had it.
 static ORIGINAL: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 /// Each provider's table (its address), to know a context's provider by.
@@ -294,7 +296,38 @@ pub(crate) fn disarm() {
     CHOSEN.store(0, Relaxed);
 }
 
-/// Whether `CLANCY_FSR4_MODEL` names a model (applied here or not): only
+/// The settings' row (`fsr4_model`, F10 and `settings.ini`) asks for `value`: 0 or `None` the
+/// runtime's own pick, 1 INT8, 2 INT8 for RX 6000, 3 Lite. Read once, when FSR is made ready
+/// ([`install`]); `CLANCY_FSR4_MODEL`, when set, wins over it.
+pub(crate) fn ask(value: Option<u32>) {
+    ROW.store(value.map_or(0, |v| v.min(3) as u8), Relaxed);
+}
+
+/// The model the row's number asks for ([`ask`]).
+pub(crate) fn from_row(value: u8) -> Option<Model> {
+    match value {
+        1 => Some(Model::Int8),
+        2 => Some(Model::Int8Rdna2),
+        3 => Some(Model::Lite),
+        _ => None,
+    }
+}
+
+/// What is asked for: the variable's text when it has one (it wins, `auto` too), else the row's
+/// number; with where it came from, for the log.
+pub(crate) fn wanted(variable: Option<&str>, row: u8) -> (Result<Option<Model>, String>, &'static str) {
+    match variable.filter(|v| !v.trim().is_empty()) {
+        Some(v) => (parse(Some(v)), "CLANCY_FSR4_MODEL"),
+        None => (Ok(from_row(row)), "the settings' fsr4_model"),
+    }
+}
+
+/// Whether a model was asked for and none runs now: not applied here, or given up.
+pub(crate) fn not_used() -> bool {
+    requested() && chosen().is_none()
+}
+
+/// Whether `CLANCY_FSR4_MODEL` or the settings' row names a model (applied here or not): only
 /// then is a context's card memory asked of the runtime.
 pub(crate) fn requested() -> bool {
     REQUESTED.load(Relaxed)
@@ -326,9 +359,11 @@ impl From<&str> for NotApplied {
 pub(crate) fn install() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        let asked = match parse(std::env::var("CLANCY_FSR4_MODEL").ok().as_deref()) {
+        let (wanted, by) = wanted(std::env::var("CLANCY_FSR4_MODEL").ok().as_deref(), ROW.load(Relaxed));
+        let asked = match wanted {
             Ok(Some(model)) => {
                 REQUESTED.store(true, Relaxed);
+                tracing::info!(asked = model.name(), by, "FSR 4 model: asked for");
                 model
             }
             Ok(None) => return,
@@ -671,6 +706,26 @@ mod tests {
         assert_eq!(parse(Some("rdna2")), Ok(Some(Model::Int8Rdna2)));
         assert_eq!(parse(Some("fp8")), Err("fp8".to_owned()));
         assert_eq!(parse(Some("4")), Err("4".to_owned()));
+    }
+
+    #[test]
+    fn the_variable_wins_over_the_row() {
+        // The row alone.
+        assert_eq!(wanted(None, 0).0, Ok(None));
+        assert_eq!(wanted(None, 1).0, Ok(Some(Model::Int8)));
+        assert_eq!(wanted(None, 2).0, Ok(Some(Model::Int8Rdna2)));
+        assert_eq!(wanted(None, 3).0, Ok(Some(Model::Lite)));
+        assert_eq!(wanted(Some("  "), 3).0, Ok(Some(Model::Lite)), "a blank variable is no variable");
+        // The variable, whatever the row says; `auto` too.
+        assert_eq!(wanted(Some("int8"), 3), (Ok(Some(Model::Int8)), "CLANCY_FSR4_MODEL"));
+        assert_eq!(wanted(Some("auto"), 3).0, Ok(None));
+        assert_eq!(wanted(Some("lite"), 0).0, Ok(Some(Model::Lite)));
+        assert_eq!(wanted(Some("fp8"), 3).0, Err("fp8".to_owned()));
+        // The row's numbers are the variable's words, in order.
+        for (n, word) in [(1, "int8"), (2, "int8-rdna2"), (3, "lite")] {
+            assert_eq!(from_row(n), parse(Some(word)).unwrap(), "{word}");
+        }
+        assert_eq!(from_row(0), None);
     }
 
     #[test]

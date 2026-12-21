@@ -15,7 +15,7 @@ clancy-hle.workspace = true
 clancy-shader = { workspace = true, features = ["host"] }
 clancy-game.workspace = true
 clancy-formats.workspace = true
-# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+# The diagnostics build's counting allocator (`main.rs` `HEAP`), and `preload-status` (`clancy_gpu::pipeline::prepare`).
 clancy-gpu.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true

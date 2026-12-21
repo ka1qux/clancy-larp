@@ -1,10 +1,16 @@
-//! Diagnostics: switches that change while the title runs, so that one run
+//! Measuring aid, in every build (nothing without the variable): switches
+//! that change while the title runs, so that one run
 //! measures both sides in the same scene. `CLANCY_AB=<seconds>,<switch>[,<switch>..]`:
 //! every so many seconds, at a present, the next phase begins; switch number
 //! n is on in the phases whose number has bit n, so that all combinations
 //! come one after another, again and again. Each phase's frame times are
 //! logged at its end (the frames of its first second left out). A switch
-//! named here does not go by its own variable any more.
+//! named here does not go by its own variable any more. A name nothing reads
+//! is taken too: the phases then differ by nothing, and tell how far apart
+//! two sides are by chance alone.
+//!
+//! Those that take it: `CLANCY_SLOT_VIEWS_SKIP`, `CLANCY_GLOBAL_TABLE_LOCKS`,
+//! `CLANCY_RT_LIVE_PAGES` and `CLANCY_BUFOBJ_PAGES` (`crate::perf_flags`).
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -32,6 +38,11 @@ static BITS: AtomicU32 = AtomicU32::new(0);
 /// The switches that are on now, a bit each (for the metrics' lines).
 pub(crate) fn bits() -> u32 {
     BITS.load(Relaxed)
+}
+
+/// Whether any switch changes in this run.
+pub(crate) fn any() -> bool {
+    asked().is_some()
 }
 
 /// Whether `switch` is on now, if it is one of those that change.

@@ -257,6 +257,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         clancy_game::settings::UPSCALER_AT_START => "setting.start_reason.upscaler_reset",
         clancy_game::settings::UPSCALER_OWN_AT_START => "setting.start_reason.upscaler_own",
         clancy_game::settings::SHADOW_TEXTURE_AT_START => "setting.start_reason.shadow_texture",
+        clancy_game::settings::FSR4_MODEL_AT_START => "setting.start_reason.fsr4_model",
         _ => return None,
     };
     Some(key)

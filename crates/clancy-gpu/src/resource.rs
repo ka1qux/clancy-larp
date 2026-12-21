@@ -307,6 +307,10 @@ pub(crate) fn target_format(format: u32) -> u32 {
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
+    if let Some((refused, met)) = ASSUMED.get() {
+        ASSUMED.set(Some((refused, met | 1 << i)));
+        return if refused & 1 << i != 0 { STAND_INS[i].1 } else { format };
+    }
     use windows::Win32::Graphics::Direct3D12::*;
     static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
     let refused = REFUSED.get_or_init(|| {
@@ -343,6 +347,33 @@ pub(crate) fn target_format(format: u32) -> u32 {
         return STAND_INS[i].1;
     }
     format
+}
+
+thread_local! {
+    /// What [`target_format`] takes the host to refuse on this thread, a bit a
+    /// format it has a stand-in for, and those it was asked for since
+    /// ([`assuming_refused`]).
+    static ASSUMED: std::cell::Cell<Option<(u8, u8)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Every answer a host can give [`target_format`], as [`assuming_refused`] takes it.
+pub(crate) const REFUSALS: std::ops::Range<u8> = 0..8;
+
+/// `read`'s result with [`target_format`] taking the host to refuse the
+/// formats of `refused` (a bit each) on this thread, in place of asking its
+/// device, which makes one: for what runs without (`clancy preload-status`).
+/// With it, the formats `read` asked for: only their bits change its result.
+pub(crate) fn assuming_refused<T>(refused: u8, read: impl FnOnce() -> T) -> (T, u8) {
+    struct Asking;
+    impl Drop for Asking {
+        fn drop(&mut self) {
+            ASSUMED.set(None);
+        }
+    }
+    ASSUMED.set(Some((refused, 0)));
+    let _asking = Asking;
+    let read = read();
+    (read, ASSUMED.get().map_or(0, |(_, met)| met))
 }
 
 /// Whether the host copy of the title texture `this` is in a stand-in
