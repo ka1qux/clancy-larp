@@ -42,8 +42,10 @@ macro_rules! eprintln {
 
 mod ab;
 mod ahead;
+pub use ahead::late as upload_ahead_late;
 mod metrics;
-pub use metrics::note_aim;
+pub use metrics::{note_aim, on as metrics_on};
+pub mod streamwait;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]

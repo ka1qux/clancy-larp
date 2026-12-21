@@ -17152,6 +17152,7 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         self.line_frames += 1;
+        crate::streamwait::presented();
         crate::metrics::presented(crate::frame::current());
         crate::ab::presented(|_, _, _| {});
         self.plots.frame();

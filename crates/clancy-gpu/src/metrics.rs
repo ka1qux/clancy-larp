@@ -32,7 +32,21 @@
 //!   line of the frame each wait ended in, summed over threads (two threads
 //!   at the same pipeline count twice);
 //!   `pipes_made`: host pipelines created since the last line, from their
-//!   blobs or compiled, by any thread. The last columns.
+//!   blobs or compiled, by any thread;
+//! - the streaming's waits (`crate::streamwait`): the storage requests ended
+//!   since the last line (`ds_done`), those waiting for a worker now
+//!   (`ds_waiting`), and over the ended ones the sums, in ms, of their time
+//!   from the title's Submit (`ds_wait_ms`), of it in the queue
+//!   (`ds_queue_ms`) and of the workers' phases (`ds_read_ms`,
+//!   `ds_inflate_ms`, `ds_unpack_ms`, `ds_land_ms`: a mip read's detiling);
+//!   the time from Submit of the requests ended since the last reading of the
+//!   card's memory, as `ds_p50_ms`, `ds_p95_ms`, `ds_p99_ms`; the finer mip
+//!   sets the title asked for and those that came in since the last line
+//!   (`mips_asked`, `mips_in`), the time the latter stood below what was
+//!   asked, summed (`mips_wait_ms`), those waiting at the last reading and of
+//!   them for a quarter of a second or more (`mips_open`, `mips_late`); and
+//!   `driving`: 1 while the player is at a vehicle's controls. The last
+//!   columns.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -66,6 +80,8 @@ struct Out {
     /// Title threads' time at pipelines being made (us) and pipelines
     /// created, since the start, at the last line.
     pipes: (u64, u64),
+    /// The streaming's waits at the last line.
+    waits: crate::streamwait::Csv,
 }
 
 /// The account's columns: a pool's name as in the code, lower case.
@@ -115,8 +131,9 @@ fn out() -> Option<&'static Mutex<Out>> {
         let mut file = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
         writeln!(
             file,
-            "frame,time_ms,frame_ms,draws,ram_commit_mb,ram_working_set_mb,vram_used_mb,vram_budget_mb,shared_used_mb,ab{},page_faults,aim,pipe_wait_ms,pipes_made",
-            pool_columns()
+            "frame,time_ms,frame_ms,draws,ram_commit_mb,ram_working_set_mb,vram_used_mb,vram_budget_mb,shared_used_mb,ab{},page_faults,aim,pipe_wait_ms,pipes_made{}",
+            pool_columns(),
+            crate::streamwait::COLUMNS
         )
         .ok()?;
         tracing::info!(path = %std::path::Path::new(&path).display(), "metrics: a line per present");
@@ -130,9 +147,16 @@ fn out() -> Option<&'static Mutex<Out>> {
             lines: 0,
             faults: 0,
             pipes: crate::pipeline::waited_and_made(),
+            waits: crate::streamwait::Csv::new(),
         }))
     })
     .as_ref()
+}
+
+/// Whether a CSV is asked for this run. (Its clock starts at the first present, not here.)
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CLANCY_METRICS").is_some())
 }
 
 /// The title's present `frame` was counted.
@@ -147,7 +171,8 @@ pub(crate) fn presented(frame: u64) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     let drawn = crate::draw::drawn();
     let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
-    if o.lines.is_multiple_of(VRAM_EVERY)
+    let read = o.lines.is_multiple_of(VRAM_EVERY);
+    if read
         && let Some([budget, used, _, shared]) = crate::host::host().and_then(|h| h.video_memory())
     {
         o.vram = [used, budget, shared];
@@ -171,9 +196,10 @@ pub(crate) fn presented(frame: u64) {
     let pipes = crate::pipeline::waited_and_made();
     let (waited_us, made) = (pipes.0.saturating_sub(o.pipes.0), pipes.1.saturating_sub(o.pipes.1));
     o.pipes = pipes;
+    let waits = o.waits.line(read);
     let _ = writeln!(
         o.file,
-        "{frame},{now:.3},{dt:.3},{draws},{},{},{used},{budget},{shared},{ab}{pools},{faulted},{aim},{:.1},{made}",
+        "{frame},{now:.3},{dt:.3},{draws},{},{},{used},{budget},{shared},{ab}{pools},{faulted},{aim},{:.1},{made}{waits}",
         mb(c.PagefileUsage as u64),
         mb(c.WorkingSetSize as u64),
         waited_us as f64 / 1e3,

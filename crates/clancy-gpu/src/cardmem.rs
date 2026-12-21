@@ -1255,6 +1255,13 @@ pub fn texture_upgrades_setting(value: u32, asked: bool) {
     UPGRADES.store(u64::from(value) | (u64::from(asked) << 32), Relaxed);
 }
 
+/// The title's texture upgrades a frame ([`texture_upgrades_setting`]); `None`
+/// before the first apply.
+pub(crate) fn texture_upgrades() -> Option<u32> {
+    let v = UPGRADES.load(Relaxed);
+    (v != UPGRADES_UNREAD).then_some(v as u32)
+}
+
 /// One minute of streaming, for its line ([`StreamMinute::text`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct StreamMinute {

@@ -372,6 +372,9 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// The texture's wait for the levels it brings by reads
+    /// (`crate::streamwait`); none for a drop, or one found in the store.
+    wait: Option<crate::streamwait::Wait>,
 }
 
 /// A handle's record.
@@ -716,7 +719,18 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
+        wait: (!found && new.0 < new.1).then(crate::streamwait::Wait::begin),
     });
+}
+
+/// The levels `handle`'s last change brings are fewer than the title showed: a
+/// drop to a coarser set that it reads whole again. No texture waits below
+/// what was asked for it, so it leaves that count (`crate::streamwait`).
+pub fn coarser(handle: u64) {
+    let wait = with_mips(|m| mip_record(m, handle).ok().and_then(|r| r.changes.back_mut()?.wait.take()));
+    if let Some(wait) = wait {
+        wait.uncount();
+    }
 }
 
 /// The levels of `r`'s description.
@@ -1589,8 +1603,12 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 /// the one before it is.
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
-        let Some(c) = r.changes.pop_front() else { break };
+        let Some(mut c) = r.changes.pop_front() else { break };
+        let wait = c.wait.take();
         complete(store, handle, r, c);
+        if let Some(wait) = wait {
+            wait.came();
+        }
     }
 }
 
