@@ -376,16 +376,28 @@ fn put(place: Place, panel: Panel) {
 fn put_content(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    // (The HDR calibration's card is the one picture at the bottom.)
+    let calibration = matches!(panel, Content::Ready(_, Anchor::Bottom));
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    slot.shown.store(true, Ordering::Release);
-    SHOWN.store(true, Ordering::Release);
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        slot.shown.store(true, Ordering::Release);
+        SHOWN.store(true, Ordering::Release);
+    }
+    if place == Place::Middle && !calibration {
+        painted::hdrcal::middle_taken();
+    }
 }
 
 fn take_away(place: Place) {
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    SLOTS[place as usize].shown.store(false, Ordering::Release);
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        SLOTS[place as usize].shown.store(false, Ordering::Release);
+        SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    }
+    if place == Place::Middle {
+        painted::hdrcal::middle_taken();
+    }
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -1131,7 +1143,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-    /// blended over `back` (a copy destination, left so) at `at`.
+    /// blended over `back` (a copy destination, left so) at `at`, its colours at `paper_white` nits
+    /// in HDR10.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         host: &Host,
@@ -1144,6 +1157,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         at: (u32, u32),
         size: (u32, u32),
         light: Option<[f32; 6]>,
+        paper_white: f32,
     ) -> bool {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
@@ -1162,7 +1176,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             size.0.max(1),
             size.1.max(1),
             pq,
-            crate::hdr::paper_white().to_bits(),
+            paper_white.to_bits(),
             l[0].to_bits(),
             l[1].to_bits(),
             l[2].to_bits(),
@@ -1542,7 +1556,12 @@ mod copy {
         if place == Place::Middle {
             light = super::lit(*super::LIGHT.lock().unwrap_or_else(|e| e.into_inner()), d.painted, (f.Width, f.Height));
         }
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), light)
+        // The HDR calibration's card: no dimmer than its floor in the peak and black steps.
+        let white = match anchor {
+            Anchor::Bottom => super::painted::hdrcal::card_white(crate::hdr::paper_white()),
+            _ => crate::hdr::paper_white(),
+        };
+        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), light, white)
             .then(|| buffer.clone())
     }
 

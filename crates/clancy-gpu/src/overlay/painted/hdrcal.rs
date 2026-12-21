@@ -15,11 +15,18 @@
 //! - Black: squares just above black ([`BLACK_STEPS`]) on black.
 //!
 //! What it shows is given as a [`Screen`] (texts and numbers: the menu decides, this file paints).
-//! The card is painted on a thread of its own, as the menu's card is, and [`retire`] takes the
-//! patterns off and keeps any card painted before from being shown.
+//! The card is painted on a thread of its own, as the menu's card is; the patterns change with it,
+//! when it is handed to the overlay, so that the two never show apart (the menu's card over the
+//! patterns, or this card over the game). [`retire`] keeps any card painted before from being
+//! shown; the patterns stay under the last card until the middle of the output shows something
+//! else ([`middle_taken`]).
+//!
+//! The patterns are laid out as the screen shows them: a window that stretches the swap chain's
+//! buffer to another shape (`planes::aspect_viewport`) leaves their squares square.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use std::sync::mpsc::{Receiver, Sender};
 
 use super::canvas::{Align, Canvas, Face, Type, measure};
@@ -113,15 +120,71 @@ pub(crate) struct Pattern {
     pub peak: f32,
 }
 
+impl Pattern {
+    fn of(s: &Screen) -> Pattern {
+        Pattern { step: s.step, nits: s.nits, peak: s.peak }
+    }
+}
+
 static PATTERN: Mutex<Option<Pattern>> = Mutex::new(None);
+/// Whether [`PATTERN`] is set: read at each present while any panel shows, with no lock.
+static ON: AtomicBool = AtomicBool::new(false);
+/// Since when the calibration is taken off while its patterns still show (under its last card,
+/// until the menu's card takes the middle).
+static LEAVING: Mutex<Option<Instant>> = Mutex::new(None);
+/// The longest the patterns stay after the calibration is taken off, if nothing takes the middle.
+const LEAVE_AT_MOST: Duration = Duration::from_millis(500);
 
 fn pattern() -> Option<Pattern> {
     *PATTERN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn set_pattern(p: Option<Pattern>) {
+    *LEAVING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PATTERN.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    ON.store(p.is_some(), Ordering::Release);
+}
+
 /// Whether the patterns are drawn: the other panels (F9, warnings) are left out meanwhile.
 pub(crate) fn pattern_on() -> bool {
-    pattern().is_some()
+    if !ON.load(Ordering::Acquire) {
+        return false;
+    }
+    let over = LEAVING.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() > LEAVE_AT_MOST);
+    if over {
+        set_pattern(None);
+    }
+    !over
+}
+
+/// The middle of the output shows something else than the calibration's card (the menu's card,
+/// the classic panel), or nothing: the patterns go with the calibration's card.
+pub(crate) fn middle_taken() {
+    if ON.load(Ordering::Acquire) {
+        set_pattern(None);
+    }
+}
+
+/// The least paper white the card is drawn at in the peak and black steps, in nits: a low paper
+/// white (80) left its words at 26 nits beside a window at the display's peak.
+pub const CARD_LEAST_NITS: f32 = 150.0;
+
+/// The paper white the card is drawn at in `step`, the game's being `paper_white`: that one in the
+/// paper white step, where the card is what is judged; no less than [`CARD_LEAST_NITS`] in the
+/// others.
+pub fn card_white_of(step: Step, paper_white: f32) -> f32 {
+    match step {
+        Step::PaperWhite => paper_white,
+        Step::Peak | Step::Black => paper_white.max(CARD_LEAST_NITS),
+    }
+}
+
+/// [`card_white_of`] for the step shown (the game's `paper_white` with no calibration shown).
+pub(crate) fn card_white(paper_white: f32) -> f32 {
+    match pattern() {
+        Some(p) if ON.load(Ordering::Acquire) => card_white_of(p.step, paper_white),
+        _ => paper_white,
+    }
 }
 
 const PQ_M1: f32 = 0.159_301_76;
@@ -160,18 +223,26 @@ struct Geometry {
     nits: f32,
     top: f32,
     sun: f32,
-    /// The room over the card: left, top, right, bottom in pixels.
+    /// The room over the card: left, top, right, bottom, in the screen's pixels (below).
     area: [f32; 4],
     /// The peak's window, or the black step's row of squares.
     frame: [f32; 4],
     steps: [f32; 8],
+    /// The output as the screen shows it: its pixels over `squeeze`.
     size: [f32; 2],
+    /// How much narrower (or lower) the buffer's pixels are drawn than the screen shows them:
+    /// `planes::aspect_viewport`'s width and height over the output's, 1 where the window has
+    /// the buffer's shape. A buffer pixel at `p` is at `p / squeeze` on the screen.
+    squeeze: [f32; 2],
 }
 
 impl Geometry {
-    fn of(p: Pattern, (w, h): (u32, u32)) -> Geometry {
-        let (wf, hf) = (w as f32, h as f32);
-        let margin = super::super::card_margin(h) as f32;
+    fn of(p: Pattern, (w, h): (u32, u32), squeeze: [f32; 2]) -> Geometry {
+        let squeeze = squeeze.map(|v| if v.is_finite() && v > 0.0 { v } else { 1.0 });
+        let (wf, hf) = (w as f32 / squeeze[0], h as f32 / squeeze[1]);
+        // (The card is squeezed as the buffer is and stretched back by the window: its painted
+        // size is its size on the screen; the margin is in the buffer's pixels.)
+        let margin = super::super::card_margin(h) as f32 / squeeze[1];
         let card = (TALL * scale((w, h))).ceil();
         let bottom = (hf - card - 2.0 * margin).max(hf * 0.3);
         let area = [0.0, 0.0, wf, bottom];
@@ -204,6 +275,7 @@ impl Geometry {
             frame,
             steps: BLACK_STEPS,
             size: [wf, hf],
+            squeeze,
         }
     }
 
@@ -223,11 +295,13 @@ impl Geometry {
         }
         w[20] = self.size[0].to_bits();
         w[21] = self.size[1].to_bits();
+        w[22] = self.squeeze[0].to_bits();
+        w[23] = self.squeeze[1].to_bits();
         w
     }
 
-    /// The nits (BT.709 primaries) at the pixel whose middle is `(x, y)`, as the pixel program
-    /// works them out.
+    /// The nits (BT.709 primaries) at the screen's point `(x, y)` (a buffer pixel's middle over
+    /// [`Geometry::squeeze`]), as the pixel program works them out.
     fn nits_at(&self, x: f32, y: f32) -> [f32; 3] {
         let f = self.frame;
         let inside = x >= f[0] && x < f[2] && y >= f[1] && y < f[3];
@@ -298,9 +372,23 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
+/// Whether the patterns are drawn into a back buffer of `format`: only a ten-bit one the swap
+/// chain presents as HDR10 (`hdr_active`).
+fn draws_into(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, hdr_active: bool) -> bool {
+    format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active
+}
+
+/// [`Geometry::squeeze`] from the window's viewport for the buffer (none: the window has its shape).
+fn squeeze_of(viewport: Option<(f32, f32)>, (w, h): (u32, u32)) -> [f32; 2] {
+    match viewport {
+        Some((vw, vh)) if w > 0 && h > 0 => [vw / w as f32, vh / h as f32],
+        _ => [1.0, 1.0],
+    }
+}
+
 /// Draws the patterns over `back` (in the copy-destination state, left so), `size` large, while
-/// the calibration shows: only into a ten-bit buffer the swap chain presents as HDR10. False if
-/// nothing was drawn.
+/// the calibration shows: only into a ten-bit buffer the swap chain presents as HDR10, and only
+/// once their pipeline is made ([`prepare`]: never here). False if nothing was drawn.
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
@@ -308,17 +396,27 @@ pub(crate) fn record(
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     size: (u32, u32),
 ) -> bool {
-    if format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM || !crate::hdr::hdr_active() {
+    if !draws_into(format, crate::hdr::hdr_active()) {
         return false;
     }
     let Some(p) = pattern() else { return false };
-    pass::draw(host, list, back, size, &Geometry::of(p, size).words())
+    let viewport = crate::planes::aspect_viewport([size.0, size.1]).map(|vp| (vp.Width, vp.Height));
+    pass::draw(host, list, back, size, &Geometry::of(p, size, squeeze_of(viewport, size)).words())
 }
 
-/// The patterns' pixel program, compiled when first drawn (by the system's compiler, as the
-/// overlay's blend is: no title pipeline and no shader cache are touched).
+/// Makes the patterns' pipeline on a thread of its own, if HDR10 is presented and it is not made
+/// yet (the settings menu opens, the calibration opens): the present never makes it.
+pub fn prepare() {
+    if crate::hdr::hdr_active() {
+        pass::prepare();
+    }
+}
+
+/// The patterns' pixel program, compiled on a thread of its own ([`prepare`]) by the system's
+/// compiler, as the overlay's blend is: no title pipeline and no shader cache are touched.
 mod pass {
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -332,7 +430,7 @@ mod pass {
 cbuffer Set : register(b0) {
     uint mode; float nits; float top; float sun;
     float4 area; float4 frame; float4 steps[2];
-    float2 size; float2 spare;
+    float2 size; float2 squeeze;
 };
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
@@ -406,13 +504,13 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
 }
 [RootSignature(RS)]
 float4 shade(float4 at : SV_Position) : SV_Target {
-    float3 c = mul(BT709_TO_BT2020, pattern(at.xy)) / 10000.0;
+    float3 c = mul(BT709_TO_BT2020, pattern(at.xy / squeeze)) / 10000.0;
     float3 q = pow(saturate(c), PQ_M1);
     return float4(pow((PQ_C1 + PQ_C2 * q) / (1.0 + PQ_C3 * q), PQ_M2), 1.0);
 }
 "#;
 
-    struct Pass {
+    pub(super) struct Pass {
         root: ID3D12RootSignature,
         pipeline: ID3D12PipelineState,
     }
@@ -421,55 +519,94 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     // SAFETY: as above.
     unsafe impl Sync for Pass {}
 
-    fn pass(host: &Host) -> Option<&'static Pass> {
-        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-        PASS.get_or_init(|| {
-            let made = || -> windows::core::Result<Pass> {
-                let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-                let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
-                // SAFETY: the root signature is inside the pixel shader.
-                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
-                let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
-                let mut blend = D3D12_BLEND_DESC::default();
-                blend.RenderTarget[0].RenderTargetWriteMask = 0xF;
-                let mut formats = [DXGI_FORMAT(0); 8];
-                formats[0] = DXGI_FORMAT_R10G10B10A2_UNORM;
-                // SAFETY: the description points at live data and never releases its pointer.
-                let pipeline = unsafe {
-                    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&root),
-                        VS: code(&vs[..]),
-                        PS: code(&ps[..]),
-                        BlendState: blend,
-                        SampleMask: u32::MAX,
-                        RasterizerState: D3D12_RASTERIZER_DESC {
-                            FillMode: D3D12_FILL_MODE_SOLID,
-                            CullMode: D3D12_CULL_MODE_NONE,
-                            DepthClipEnable: true.into(),
-                            ..Default::default()
-                        },
-                        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                        NumRenderTargets: 1,
-                        RTVFormats: formats,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        ..Default::default()
-                    };
-                    host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)?
-                };
-                Ok(Pass { root, pipeline })
+    /// The pipeline once made (none inside: it could not be).
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    /// A thread making it was started.
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    /// Starts making the pipeline on a thread of its own, once.
+    pub(super) fn prepare() {
+        if PASS.get().is_some() || STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("clancy-hdr-calibration-pipeline".into()).spawn(|| {
+            let Some(host) = crate::host::host_if_initialized() else {
+                STARTED.store(false, Ordering::Release);
+                return;
             };
-            made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no HDR calibration patterns")).ok()
-        })
-        .as_ref()
+            let began = std::time::Instant::now();
+            let pass = PASS.get_or_init(|| made(&host.device).inspect_err(|e| tracing::warn!(error = %e, "overlay: no HDR calibration patterns")).ok());
+            if pass.is_some() {
+                tracing::info!(ms = began.elapsed().as_millis() as u64, "overlay: HDR calibration patterns' pipeline made");
+            }
+        });
+        if spawned.is_err() {
+            STARTED.store(false, Ordering::Release);
+        }
     }
 
-    /// Records the patterns over all of `back` (a copy destination, left so).
-    pub(super) fn draw(host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, (width, height): (u32, u32), words: &[u32; 24]) -> bool {
-        let Some(pass) = pass(host) else { return false };
+    /// Whether making the pipeline has ended (made, or not to be).
+    pub(super) fn settled() -> bool {
+        PASS.get().is_some()
+    }
+
+    /// The pipeline, compiled and made on `device`.
+    pub(super) fn made(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
+        let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
+        // SAFETY: the root signature is inside the pixel shader.
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &ps[..])? };
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0xF;
+        let mut formats = [DXGI_FORMAT(0); 8];
+        formats[0] = DXGI_FORMAT_R10G10B10A2_UNORM;
+        // SAFETY: the description points at live data and never releases its pointer.
+        let pipeline = unsafe {
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: code(&vs[..]),
+                PS: code(&ps[..]),
+                BlendState: blend,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: formats,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)?
+        };
+        Ok(Pass { root, pipeline })
+    }
+
+    /// Records the patterns over all of `back` (a copy destination, left so), if the pipeline is
+    /// made.
+    pub(super) fn draw(host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, size: (u32, u32), words: &[u32; 24]) -> bool {
+        let Some(pass) = PASS.get().and_then(Option::as_ref) else { return false };
         let rtv = host.rtv(0, Some(back), None);
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            encode(list, pass, rtv, size, words);
+            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+        true
+    }
+
+    /// Records the draw of the patterns into the target `rtv` (a render target) `size` large.
+    ///
+    /// # Safety
+    /// `list` is open; `rtv` is a live view of a ten-bit target at least `size` large.
+    unsafe fn encode(list: &ID3D12GraphicsCommandList, pass: &Pass, rtv: D3D12_CPU_DESCRIPTOR_HANDLE, (width, height): (u32, u32), words: &[u32; 24]) {
+        // SAFETY: as the caller promises.
+        unsafe {
             list.SetGraphicsRootSignature(&pass.root);
             list.SetPipelineState(&pass.pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
@@ -485,9 +622,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
             list.DrawInstanced(3, 1, 0, 0);
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
-        true
     }
 
     #[cfg(test)]
@@ -499,6 +634,148 @@ float4 shade(float4 at : SV_Position) : SV_Target {
                 let code = crate::host::compile(super::SOURCE, entry, target);
                 assert!(code.as_ref().is_ok_and(|c| !c.is_empty()), "{:?}", code.err());
             }
+        }
+
+        /// The program as drawn: on WARP, into a ten-bit target, each pixel read back and set
+        /// against the processor's [`Geometry::nits_at`](super::super::Geometry) in BT.2020 and PQ.
+        /// Peak and black come out to the code; the scene to one code (the edges of its `frac`).
+        /// Also with the window's squeeze (a 16:9 buffer on a 21:9 window).
+        #[test]
+        #[ignore = "creates a D3D12 device (WARP): cargo test --release -p clancy-gpu patterns_drawn_on_warp -- --ignored"]
+        fn the_patterns_drawn_on_warp_are_the_processors() {
+            use super::super::{Geometry, Pattern, Step, pq};
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+            use windows::Win32::Graphics::Direct3D12::*;
+            use windows::Win32::Graphics::Dxgi::Common::*;
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+            use windows::core::Interface;
+
+            const BT709_TO_BT2020: [[f32; 3]; 3] =
+                [[0.627_403_9, 0.329_283, 0.043_313_1], [0.069_097_3, 0.919_540_4, 0.011_362_3], [0.016_391_4, 0.088_013_3, 0.895_595_3]];
+            // SAFETY: plain factory, adapter and device creation.
+            let device = unsafe {
+                let adapter: IDXGIAdapter = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter()).expect("WARP adapter");
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("WARP device");
+                device.expect("D3D12 device")
+            };
+            let pass = super::made(&device).expect("the patterns' pipeline");
+            let heap_of = |kind| D3D12_HEAP_PROPERTIES { Type: kind, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
+            let cases = [
+                ((1280u32, 720u32), [1.0f32, 1.0]),
+                ((960, 540), [1.0, 1.0]),
+                ((1280, 720), [1280.0 / 1720.0, 1.0]),
+            ];
+            for (size, squeeze) in cases {
+                for (step, nits, peak) in [(Step::Peak, 800.0, 800.0), (Step::PaperWhite, 203.0, 1000.0), (Step::Black, 0.0, 1000.0)] {
+                    let g = Geometry::of(Pattern { step, nits, peak }, size, squeeze);
+                    let pitch = (size.0 * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+                    // SAFETY: plain resource, list and queue creation; the list is recorded with live
+                    // resources, run, and waited for before the read-back buffer is mapped.
+                    let data: Vec<u32> = unsafe {
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(size.0),
+                            Height: size.1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                            ..Default::default()
+                        };
+                        let mut target: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(&heap_of(D3D12_HEAP_TYPE_DEFAULT), D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut target)
+                            .expect("target");
+                        let target = target.expect("target");
+                        let bytes = u64::from(pitch) * u64::from(size.1);
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: bytes,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        };
+                        let mut back: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(&heap_of(D3D12_HEAP_TYPE_READBACK), D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                            .expect("read-back buffer");
+                        let back = back.expect("read-back buffer");
+                        let heap: ID3D12DescriptorHeap = device
+                            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+                            .expect("view heap");
+                        let rtv = heap.GetCPUDescriptorHandleForHeapStart();
+                        device.CreateRenderTargetView(&target, None, rtv);
+                        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("queue");
+                        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+                        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+                        super::encode(&list, &pass, rtv, size, &g.words());
+                        list.ResourceBarrier(&[super::transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&back),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                    Offset: 0,
+                                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                        Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+                                        Width: size.0,
+                                        Height: size.1,
+                                        Depth: 1,
+                                        RowPitch: pitch,
+                                    },
+                                },
+                            },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&target),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        list.Close().expect("close");
+                        queue.ExecuteCommandLists(&[Some(list.cast().expect("list"))]);
+                        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+                        queue.Signal(&fence, 1).expect("signal");
+                        // (No event: the call waits until the fence is reached.)
+                        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).expect("wait");
+                        let mut mapped = std::ptr::null_mut();
+                        back.Map(0, None, Some(&mut mapped)).expect("map");
+                        let words = std::slice::from_raw_parts(mapped.cast::<u32>(), (bytes / 4) as usize).to_vec();
+                        back.Unmap(0, None);
+                        words
+                    };
+                    let (mut worst, mut off_by_more, mut alpha_wrong) = (0i32, 0u32, 0u32);
+                    for y in 0..size.1 {
+                        for x in 0..size.0 {
+                            let v = data[(y * pitch / 4 + x) as usize];
+                            let got = [(v & 1023) as i32, (v >> 10 & 1023) as i32, (v >> 20 & 1023) as i32];
+                            alpha_wrong += u32::from(v >> 30 != 3);
+                            let n = g.nits_at((x as f32 + 0.5) / g.squeeze[0], (y as f32 + 0.5) / g.squeeze[1]);
+                            let want: [i32; 3] = std::array::from_fn(|i| {
+                                let m = BT709_TO_BT2020[i];
+                                (pq(m[0] * n[0] + m[1] * n[1] + m[2] * n[2]) * 1023.0).round() as i32
+                            });
+                            let d = (0..3).map(|i| (got[i] - want[i]).abs()).max().unwrap_or(0);
+                            worst = worst.max(d);
+                            off_by_more += u32::from(d > 1);
+                        }
+                    }
+                    let what = format!("{size:?} squeeze {squeeze:?} {step:?}: worst {worst} codes, {off_by_more} pixels off by more than 1");
+                    assert_eq!(alpha_wrong, 0, "{what}: alpha");
+                    // (A pixel on a shape's very edge may fall the other way after the division by the squeeze.)
+                    let edge = if squeeze == [1.0, 1.0] { 0 } else { size.0 + size.1 };
+                    assert!(off_by_more <= edge, "{what}");
+                    if step != Step::PaperWhite && squeeze == [1.0, 1.0] {
+                        assert_eq!(worst, 0, "{what}");
+                    }
+                }
+            }
+            // The debug layer is not asked for: a device error would have failed a call above.
         }
     }
 }
@@ -831,24 +1108,31 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Held while a picture is handed to the overlay, and while the calibration is taken off.
 static SHOWING: Mutex<()> = Mutex::new(());
 
-/// Shows the calibration for `s`: its patterns from the next present on, its card from a present
-/// soon (painted on the card's thread). It takes the middle of the output from the menu's card.
+/// Shows the calibration for `s` from a present soon: its card is painted on the card's thread,
+/// and the card and its patterns are handed to the present together. It takes the middle of the
+/// output from the menu's card, which shows until then.
 pub fn show(s: Screen) {
-    *PATTERN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pattern { step: s.step, nits: s.nits, peak: s.peak });
     let generation = GENERATION.load(Ordering::Acquire);
     send(Job::Paint(Box::new(s), generation));
 }
 
-/// Takes the patterns off, and keeps any card of the calibration painted before from being shown;
-/// its light goes. (The menu shows its own card in the middle again, or hides it.)
+/// Keeps any card of the calibration painted before from being shown; its light goes. The last
+/// card and its patterns stay until the middle of the output shows something else (the menu shows
+/// its own card again, or hides it: [`middle_taken`]), or [`LEAVE_AT_MOST`] has passed, so that
+/// the card is never seen over the game without them.
 pub fn retire() {
     let _showing = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
     GENERATION.fetch_add(1, Ordering::AcqRel);
-    *PATTERN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if ON.load(Ordering::Acquire) {
+        *LEAVING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
     *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *POINTER.lock().unwrap_or_else(|e| e.into_inner()) = None;
     super::super::light(None);
 }
+
+/// The longest the card waits for the patterns' pipeline before it shows without them.
+const PIPELINE_WAIT: Duration = Duration::from_secs(1);
 
 fn send(job: Job) {
     let mut to = TO.lock().unwrap_or_else(|e| e.into_inner());
@@ -885,6 +1169,15 @@ fn paint_loop(from: Receiver<Job>) {
             continue;
         }
         let output = super::super::output().unwrap_or((1920, 1080));
+        // The patterns' pipeline is made on a thread of its own (when the menu opened): the card
+        // waits for it, so that the menu's card shows until both can.
+        if crate::hdr::hdr_active() {
+            prepare();
+            let until = Instant::now() + PIPELINE_WAIT;
+            while !pass::settled() && Instant::now() < until && *generation == GENERATION.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
         let (c, shown) = paint(s, output);
         let again: Box<dyn Fn() + Send + Sync> = Box::new(|| {
             if let Some(to) = TO.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -895,6 +1188,8 @@ fn paint_loop(from: Receiver<Job>) {
         let _showing = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
         if *generation == GENERATION.load(Ordering::Acquire) {
             *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(shown);
+            // The patterns this card goes with, then the card, at the same present.
+            set_pattern(Some(Pattern::of(s)));
             super::super::show_ready_bottom(ready);
             let pointer = POINTER.lock().unwrap_or_else(|e| e.into_inner());
             light_at(*pointer);
@@ -948,24 +1243,30 @@ pub enum Preview {
 
 /// For pictures to look at without the game: the patterns and the card for `s` on an output
 /// `output` large, at a paper white of `paper_white` nits, as a PNG file. The card is blended
-/// over the patterns as the overlay's pass does (its colours at the paper white, mixed in PQ).
+/// over the patterns as the overlay's pass does (its colours at [`card_white_of`] the paper white,
+/// mixed in PQ). With a `window` of another shape than the output, the buffer is laid out as the
+/// present lays it out for it (the patterns and the card drawn narrower or lower) and the picture
+/// is the window's, as it stretches the buffer.
 #[doc(hidden)]
-pub fn preview_png(s: &Screen, output: (u32, u32), paper_white: f32, how: Preview) -> Vec<u8> {
+pub fn preview_png(s: &Screen, output: (u32, u32), paper_white: f32, how: Preview, window: Option<(u32, u32)>) -> Vec<u8> {
     let (w, h) = output;
-    let g = Geometry::of(Pattern { step: s.step, nits: s.nits, peak: s.peak }, output);
+    let viewport = window.and_then(|win| crate::planes::aspect_viewport_for([w, h], [win.0, win.1])).map(|vp| (vp.Width, vp.Height));
+    let squeeze = squeeze_of(viewport, output);
+    let g = Geometry::of(Pattern::of(s), output, squeeze);
     let (c, _) = paint(s, output);
-    let card = super::straight(&c.px);
-    let at = super::super::anchored(super::super::Anchor::Bottom, (c.w, c.h), output);
+    let (cw, ch, card) = super::super::squeeze_rgba(super::straight(&c.px), (c.w, c.h), (squeeze[0], squeeze[1]));
+    let at = super::super::anchored(super::super::Anchor::Bottom, (cw, ch), output);
+    let white = card_white_of(s.step, paper_white);
     let linear = |v: u8| (f32::from(v) / 255.0).powf(2.2);
     let mut raw = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h {
         for x in 0..w {
-            let mut code = g.nits_at(x as f32 + 0.5, y as f32 + 0.5).map(pq);
-            if x >= at.0 && y >= at.1 && x < at.0 + c.w && y < at.1 + c.h {
-                let [r, gr, b, a] = card[((y - at.1) * c.w + x - at.0) as usize];
+            let mut code = g.nits_at((x as f32 + 0.5) / squeeze[0], (y as f32 + 0.5) / squeeze[1]).map(pq);
+            if x >= at.0 && y >= at.1 && x < at.0 + cw && y < at.1 + ch {
+                let [r, gr, b, a] = card[((y - at.1) * cw + x - at.0) as usize];
                 let a = f32::from(a) / 255.0;
                 for (out, v) in code.iter_mut().zip([r, gr, b]) {
-                    *out = a * pq(linear(v) * paper_white) + (1.0 - a) * *out;
+                    *out = a * pq(linear(v) * white) + (1.0 - a) * *out;
                 }
             }
             raw.extend(code.map(|q| match how {
@@ -977,12 +1278,30 @@ pub fn preview_png(s: &Screen, output: (u32, u32), paper_white: f32, how: Previe
             }));
         }
     }
-    crate::capture::png_rgb(w, h, &raw)
+    match window.filter(|&win| win != output && win.0 > 0 && win.1 > 0) {
+        // The window's stretch of the buffer: each of its pixels the buffer's under its middle.
+        Some((ww, wh)) => {
+            let mut shown = Vec::with_capacity((ww * wh * 3) as usize);
+            for y in 0..wh {
+                let by = ((y as f32 + 0.5) * h as f32 / wh as f32) as u32;
+                for x in 0..ww {
+                    let bx = ((x as f32 + 0.5) * w as f32 / ww as f32) as u32;
+                    let i = ((by.min(h - 1) * w + bx.min(w - 1)) * 3) as usize;
+                    shown.extend_from_slice(&raw[i..i + 3]);
+                }
+            }
+            crate::capture::png_rgb(ww, wh, &shown)
+        }
+        None => crate::capture::png_rgb(w, h, &raw),
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Held by the tests that change the patterns' state.
+    static TEST_STATE: Mutex<()> = Mutex::new(());
 
     pub(crate) fn sample(step: Step) -> Screen {
         Screen {
@@ -1027,7 +1346,7 @@ pub(crate) mod tests {
     #[test]
     fn the_peak_pattern_is_a_bright_window_with_a_mark_at_the_value() {
         for output in [(1920u32, 1080u32), (1280, 720), (3840, 2160), (3440, 1440)] {
-            let g = Geometry::of(Pattern { step: Step::Peak, nits: 750.0, peak: 750.0 }, output);
+            let g = Geometry::of(Pattern { step: Step::Peak, nits: 750.0, peak: 750.0 }, output, [1.0, 1.0]);
             let f = g.frame;
             let (cx, cy) = ((f[0] + f[2]) / 2.0, (f[1] + f[3]) / 2.0);
             let s = f[2] - f[0];
@@ -1043,10 +1362,85 @@ pub(crate) mod tests {
         }
     }
 
+    /// On a window wider (or taller) than the buffer, which the window stretches: the patterns are
+    /// laid out in the screen's pixels, so the peak's window is square on the screen (narrower in
+    /// the buffer by the squeeze) and still a tenth of it, and the squares are square.
+    #[test]
+    fn the_patterns_keep_their_shape_on_a_window_of_another_shape() {
+        // A 16:9 buffer on a 21:9 window (3440x1440): drawn 2560/3440 as wide.
+        let output = (2560u32, 1440u32);
+        let viewport = crate::planes::aspect_viewport_for([output.0, output.1], [3440, 1440]).map(|vp| (vp.Width, vp.Height));
+        let squeeze = squeeze_of(viewport, output);
+        assert!((squeeze[0] - 2560.0 / 3440.0).abs() < 1e-3 && squeeze[1] == 1.0, "{squeeze:?}");
+        let g = Geometry::of(Pattern { step: Step::Peak, nits: 750.0, peak: 750.0 }, output, squeeze);
+        assert!((g.size[0] - 3440.0).abs() < 1.0 && g.size[1] == 1440.0, "{:?}", g.size);
+        let f = g.frame;
+        assert_eq!(f[2] - f[0], f[3] - f[1], "square on the screen");
+        let share = (f[2] - f[0]) * (f[3] - f[1]) / (g.size[0] * g.size[1]);
+        assert!((0.07..=0.101).contains(&share), "{share}");
+        // The buffer's pixel at the window's middle, read as the program reads it (over the squeeze).
+        let (cx, cy) = ((f[0] + f[2]) / 2.0, (f[1] + f[3]) / 2.0);
+        let buffer_x = cx * squeeze[0];
+        assert_eq!(g.nits_at(buffer_x / squeeze[0], cy), [750.0; 3], "the dot");
+        assert!(buffer_x < output.0 as f32);
+        let w = g.words();
+        assert_eq!((f32::from_bits(w[22]), f32::from_bits(w[23])), (squeeze[0], squeeze[1]));
+        // The same window and buffer shape: nothing squeezed.
+        assert_eq!(squeeze_of(None, output), [1.0, 1.0]);
+        assert_eq!(Geometry::of(Pattern { step: Step::Peak, nits: 1.0, peak: 1.0 }, output, [0.0, f32::NAN]).squeeze, [1.0, 1.0]);
+    }
+
+    /// The patterns go only into a ten-bit buffer presented as HDR10.
+    #[test]
+    fn the_patterns_go_only_into_a_ten_bit_buffer_presented_as_hdr10() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
+        assert!(draws_into(DXGI_FORMAT_R10G10B10A2_UNORM, true));
+        assert!(!draws_into(DXGI_FORMAT_R10G10B10A2_UNORM, false));
+        assert!(!draws_into(DXGI_FORMAT_R16G16B16A16_FLOAT, true));
+        assert!(!draws_into(DXGI_FORMAT_R8G8B8A8_UNORM, true));
+    }
+
+    /// The card is drawn at no less than 150 nits in the peak and black steps, at the paper white
+    /// itself in its own step.
+    #[test]
+    fn the_cards_words_have_a_floor_but_in_the_paper_white_step() {
+        assert_eq!(card_white_of(Step::Peak, 80.0), 150.0);
+        assert_eq!(card_white_of(Step::Black, 100.0), 150.0);
+        assert_eq!(card_white_of(Step::Peak, 203.0), 203.0);
+        assert_eq!(card_white_of(Step::PaperWhite, 80.0), 80.0);
+        assert_eq!(card_white_of(Step::PaperWhite, 400.0), 400.0);
+    }
+
+    /// The patterns and the card go together: the patterns are set when a card is handed over;
+    /// taken off, they stay under the last card until the middle shows something else, or for
+    /// [`LEAVE_AT_MOST`] at most.
+    #[test]
+    fn the_patterns_stay_under_the_last_card_until_the_middle_is_taken() {
+        let _g = TEST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        set_pattern(None);
+        assert!(!pattern_on());
+        middle_taken();
+        assert!(!pattern_on());
+        let p = Pattern::of(&sample(Step::Peak));
+        set_pattern(Some(p));
+        assert!(pattern_on());
+        assert_eq!(card_white(80.0), 150.0);
+        retire();
+        assert!(pattern_on(), "under the last card, until the menu's comes");
+        middle_taken();
+        assert!(!pattern_on());
+        assert_eq!(card_white(80.0), 80.0, "no calibration: the game's paper white");
+        set_pattern(Some(p));
+        retire();
+        *LEAVING.lock().unwrap() = Some(Instant::now() - LEAVE_AT_MOST - Duration::from_millis(1));
+        assert!(!pattern_on(), "nothing took the middle: gone after a while");
+        assert!(pattern().is_none());
+    }
+
     /// The black step: each square its value, black between them and around.
     #[test]
     fn the_black_pattern_is_its_squares_on_black() {
-        let g = Geometry::of(Pattern { step: Step::Black, nits: 0.0, peak: 1000.0 }, (1920, 1080));
+        let g = Geometry::of(Pattern { step: Step::Black, nits: 0.0, peak: 1000.0 }, (1920, 1080), [1.0, 1.0]);
         let f = g.frame;
         let cell = (f[2] - f[0]) / 8.0;
         let y = (f[1] + f[3]) / 2.0;
@@ -1063,7 +1457,7 @@ pub(crate) mod tests {
     #[test]
     fn the_scene_has_its_sun_at_the_peak_and_a_middling_sky() {
         let (w, h) = (1920u32, 1080u32);
-        let g = Geometry::of(Pattern { step: Step::PaperWhite, nits: 203.0, peak: 800.0 }, (w, h));
+        let g = Geometry::of(Pattern { step: Step::PaperWhite, nits: 203.0, peak: 800.0 }, (w, h), [1.0, 1.0]);
         assert_eq!(g.nits_at(0.74 * w as f32, 0.30 * h as f32), [800.0; 3]);
         let top = g.nits_at(5.0, 5.0)[1];
         assert!(top > 30.0 && top < 120.0, "{top}");
@@ -1081,7 +1475,7 @@ pub(crate) mod tests {
     /// The constants are laid out as the pixel program's `Set` reads them.
     #[test]
     fn the_constants_are_where_the_program_reads_them() {
-        let g = Geometry::of(Pattern { step: Step::Black, nits: 1.0, peak: 600.0 }, (2560, 1440));
+        let g = Geometry::of(Pattern { step: Step::Black, nits: 1.0, peak: 600.0 }, (2560, 1440), [1.0, 1.0]);
         let w = g.words();
         assert_eq!(w[0], 3);
         assert_eq!(f32::from_bits(w[3]), 600.0);
