@@ -223,11 +223,12 @@ pub fn load_mfg() {
     INT8_FRAMES.store(int8_frames, Ordering::Release);
     match int8 {
         Settled::FrameGeneration { streamline: true } => {
-            clancy_hle::slfg::prefer();
-            tracing::info!(
-                "frame generation: Streamline backend picked for the DLSS INT8 package's frame generation \
-                 (CLANCY_FG_BACKEND is not set)"
-            );
+            if clancy_hle::slfg::prefer() {
+                tracing::info!(
+                    "frame generation: Streamline backend picked for the DLSS INT8 package's frame generation \
+                     (CLANCY_FG_BACKEND is not set)"
+                );
+            }
         }
         Settled::NeedsStreamline => tracing::warn!(
             "DLSS INT8: its frame generation goes through Streamline, whose files were not found (put \
@@ -285,8 +286,8 @@ pub fn load_mfg() {
         clancy_hle::mfg::set_external_loaded(true);
         if choice.streamline
             && let Ok(dir) = &streamline
+            && clancy_hle::slfg::prefer()
         {
-            clancy_hle::slfg::prefer();
             tracing::info!(
                 streamline = %dir.display(),
                 "frame generation: Streamline backend picked for MFG Unlocker (CLANCY_FG_BACKEND is not set)"
@@ -313,8 +314,8 @@ pub fn load_mfg() {
             clancy_hle::mfg::set_external_loaded(true);
             if choice.streamline
                 && let Ok(dir) = &streamline
+                && clancy_hle::slfg::prefer()
             {
-                clancy_hle::slfg::prefer();
                 tracing::info!(
                     streamline = %dir.display(),
                     "frame generation: Streamline backend picked for MFG Unlocker (CLANCY_FG_BACKEND is not set)"
