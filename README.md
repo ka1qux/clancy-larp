@@ -555,8 +555,8 @@ Two commands measure the game and propose settings from what they measured:
 - `clancy benchmark [--seconds N] [--warmup S] [--route orbit|walk|still|<script>]
   [--out <file>] [--timeout S] [--set key=value]... [--keep-data] -- <clancy run's
   arguments>`: with the game's own environment (as the launcher starts it),
-  copies the title's data folder (its `temp` left out) to a folder of its own
-  and starts the game on the copy, so the player's saves are never written;
+  copies the title's data folder (`temp` and `benchmarks` left out) to a
+  folder of its own and starts the game on the copy, so the player's saves are never written;
   the pad plays the standard start (A every 3 s) and then the route (`orbit`:
   the camera turns in place, the default; `walk`; `still`). From the first
   frame of the world (500 draws or more) it waits the warm-up (20 s), measures
@@ -565,7 +565,7 @@ Two commands measure the game and propose settings from what they measured:
   output, then a `result <file>` line; the game's log and the frames' CSV go
   beside it (`.log`, `.csv`). Exit code 0 when measured, else 1 with the
   result's `status` saying why. `--set` changes the copy's settings for this
-  run only. `clancy benchmark --decode <code>` prints a share code's fields.
+  run only, over the environment's too. `clancy benchmark --decode <code>` prints a share code's fields.
 
   The result is `key<TAB>value` lines in UTF-8: `format clancy-benchmark`,
   `version 1`, `clancy`, `commit`, `status` (`ok`, `no_world`, `exited`,

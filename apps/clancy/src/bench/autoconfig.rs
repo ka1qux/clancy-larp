@@ -301,7 +301,10 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
         let rungs: Option<Vec<(String, f64, f64, Basis)>> = ladder
             .rungs
             .iter()
-            .filter(|(v, _)| !(ladder.key == UPSCALER_MODE && ask.prefer == Prefer::Quality && *v == "ultra performance"))
+            // (Kept where the run had it: there it is where the way up starts.)
+            .filter(|(v, _)| {
+                ladder.key != UPSCALER_MODE || ask.prefer != Prefer::Quality || *v != "ultra performance" || value(UPSCALER_MODE) == *v
+            })
             .map(|&(v, points)| factor(ladder.key, ladder.reference, v).map(|(f, b)| (v.to_owned(), points, f, b)))
             .collect();
         let Some(rungs) = rungs else {
@@ -357,7 +360,11 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
     }
     let gpu_now = card_ms.unwrap_or(frame_ms);
     let cap_now = value("frame_rate").parse::<f64>().ok().filter(|c| *c > 0.0);
-    let capped = cap_now.is_some_and(|c| fps >= 0.97 * c);
+    // At the title's own cap (`default`, not known here) a run stands at one of the steps.
+    let capped = match cap_now {
+        Some(c) => fps >= 0.97 * c,
+        None => CAPS.iter().any(|&c| (fps / f64::from(c) - 1.0).abs() < 0.03),
+    };
     let cpu_floor = match card_ms {
         Some(card) if !capped && card < 0.85 * frame_ms => {
             notes.push(format!("the card waited in the run ({card:.1} of {frame_ms:.1} ms a frame): the processor or the game holds the frame rate"));
@@ -692,6 +699,25 @@ mod tests {
         let p = propose(&r, &a).unwrap();
         assert_eq!(set(&p, "upscaler_mode").map(|c| c.to.as_str()), Some("performance"));
         assert!(!p.reachable);
+    }
+
+    #[test]
+    fn quality_first_still_leaves_ultra_performance_where_there_is_room() {
+        let config = [("upscaler", "fsr"), ("upscaler_mode", "ultra performance"), ("frame_rate", "60")];
+        let r = result(AMD, "0x1002", 60.0, Some(8.0), &config);
+        let mut a = ask(60.0);
+        a.prefer = Prefer::Quality;
+        let p = propose(&r, &a).unwrap();
+        assert!(set(&p, "upscaler_mode").is_some_and(|c| c.reason == "headroom"), "{p:?}");
+    }
+
+    #[test]
+    fn a_run_at_the_titles_own_cap_is_not_taken_for_the_processors_limit() {
+        let config = [("upscaler", "fsr"), ("upscaler_mode", "quality")];
+        let r = result(AMD, "0x1002", 30.0, Some(12.0), &config);
+        let p = propose(&r, &ask(60.0)).unwrap();
+        assert!(p.reachable, "{p:?}");
+        assert_eq!(set(&p, "frame_rate").map(|c| c.to.as_str()), Some("60"));
     }
 
     #[test]

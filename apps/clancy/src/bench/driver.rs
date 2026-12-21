@@ -86,7 +86,23 @@ fn title_id() -> u32 {
         .unwrap_or(0x7952_987A)
 }
 
-/// Copies the folder `from` into `to`, its `temp` folder left out.
+/// The title's folders the run does not need: crash dumps, and earlier results.
+const NOT_COPIED: [&str; 2] = ["temp", "benchmarks"];
+
+/// The variables that set an option of the settings file and win over it, of those `var` has:
+/// the option's key, the variable's name and its value.
+fn set_by_variables(var: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str, String)> {
+    clancy_game::settings::SETTINGS
+        .iter()
+        .filter_map(|s| {
+            let name = s.env?;
+            let value = var(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())?;
+            Some((s.key, name, value))
+        })
+        .collect()
+}
+
+/// Copies the folder `from` into `to`, [`NOT_COPIED`] left out.
 fn copy_data(from: &Path, to: &Path) -> Result<u64> {
     let mut bytes = 0;
     std::fs::create_dir_all(to)?;
@@ -94,7 +110,7 @@ fn copy_data(from: &Path, to: &Path) -> Result<u64> {
         return Ok(0);
     }
     let walk = walkdir::WalkDir::new(from).min_depth(1).into_iter().filter_entry(|e| {
-        !(e.depth() == 1 && e.file_type().is_dir() && e.file_name().eq_ignore_ascii_case("temp"))
+        !(e.depth() == 1 && e.file_type().is_dir() && NOT_COPIED.iter().any(|n| e.file_name().eq_ignore_ascii_case(n)))
     });
     for entry in walk {
         let entry = entry?;
@@ -247,6 +263,16 @@ pub(crate) fn run(o: Options) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(log_file.try_clone()?)
         .stderr(log_file);
+    // A variable wins over the file: one that sets an option of `--set` is not passed on, and
+    // the others are what the run had.
+    let mut by_variable = set_by_variables(|name| std::env::var(name).ok());
+    by_variable.retain(|(key, name, _)| {
+        let asked = set.iter().any(|(k, _)| clancy_game::settings::renamed_key(k).unwrap_or(k) == *key);
+        if asked {
+            cmd.env_remove(name);
+        }
+        !asked
+    });
     tracing::info!(copied_mb = copied >> 20, "benchmark: starting the game on a copy of the data");
     let started = Instant::now();
     let mut child = cmd.spawn().context("starting the game")?;
@@ -256,12 +282,15 @@ pub(crate) fn run(o: Options) -> Result<()> {
     let (outcome, frames, rows) = watched;
 
     // The settings the run had (the copy's, as the game left them).
-    let config = clancy_hle::settings::kept_values(&settings);
+    let mut config = clancy_hle::settings::kept_values(&settings);
+    for (key, _, value) in by_variable {
+        if let Some(line) = config.iter_mut().find(|(k, _)| *k == key) {
+            line.1 = value;
+        }
+    }
     let console = console_of(&args).map(str::to_owned).or_else(|| clancy_hle::settings::menu_value(&settings, "console"));
     r.set("console", console.as_deref().unwrap_or("default"));
-    let resolution = std::env::var("CLANCY_RESOLUTION").ok().filter(|v| !v.trim().is_empty());
-    let from_file = config.iter().find(|(k, _)| *k == "resolution").map(|(_, v)| v.clone());
-    r.set("resolution", resolution.or(from_file).unwrap_or_else(|| "default".to_owned()));
+    r.set("resolution", config.iter().find(|(k, _)| *k == "resolution").map_or("default", |(_, v)| v.as_str()));
     for (key, value) in &config {
         r.set(&format!("config.{key}"), value);
     }
@@ -407,6 +436,16 @@ mod tests {
         assert_eq!(place_of(&d.join("nothing")), "none");
         assert_eq!(copy_data(&d.join("missing"), &d.join("to2")).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_variables_that_win_over_the_file_are_found_by_option() {
+        let found = set_by_variables(|name| match name {
+            "CLANCY_FRAME_RATE" => Some(" 75 ".to_owned()),
+            "CLANCY_UPSCALER" => Some(String::new()),
+            _ => None,
+        });
+        assert_eq!(found, [("frame_rate", "CLANCY_FRAME_RATE", "75".to_owned())]);
     }
 
     #[test]
