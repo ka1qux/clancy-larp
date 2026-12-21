@@ -967,6 +967,22 @@ code came from:
   credits it to LarpCeption v2 (https://github.com/larpalpatin/LarpCeption,
   commit a5213351 by REA, GPL-3.0), Delusion 2.0.0 by DelusionalWizard and
   larp frontier by cuddlyblanket.
+- PengVIn (https://iris.radicle.network/z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit
+  2aba0df, 0.3.1, by PengVIn, GPL-3.0-or-later), in 2.0, rewritten here behind
+  CLANCY_TITLE_SPIN (apps/clancy/src/title_spin.rs): the title's lock spin
+  that reads before it exchanges and stops at 1024 turns, the job queue's take
+  with a pause before each new try, the frame heap's placement without
+  divisions (crates/pengvin-game/src/spin_fixes.rs) and the streaming bit
+  locked only when clear (crates/pengvin-game/src/tupdate.rs). It credits
+  them to larp-more-better.
+- larp-more-better (see above), commit af6892c, in 2.0, rewritten here: the
+  guard of the record sets' 16-bit limit (crates/larp-hle/src/recguard.rs,
+  from larp-frontier; apps/clancy/src/record_set.rs, CLANCY_RECORD_SET_GUARD),
+  the vehicle buffer pool's walks made first and refused when they would not
+  end (apps/larp/src/vehfree.rs; apps/clancy/src/vehicle_pool.rs,
+  CLANCY_VEHICLE_POOL_GUARD) and the empty element pool's take that answers
+  nothing in place of its int3 (apps/larp/src/poolfull.rs;
+  apps/clancy/src/pool_empty.rs, CLANCY_POOL_EMPTY_GUARD).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
