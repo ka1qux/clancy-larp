@@ -29,7 +29,7 @@
 //! warns of an entry whose name differs. Any other value warns and is on. Off
 //! with the blobs off (`CLANCY_PIPELINE_BLOBS=0`) or kept in process.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
@@ -703,7 +703,11 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
     if run_own {
-        super::prepare::note_unmade(key, "its blob is this run's alone (a static sampler not in the list)");
+        super::prepare::note_unmade(
+            key,
+            "its blob is this run's alone (a static sampler not in the list)",
+            super::prepare::Lasts::Yes,
+        );
     }
     let mut state = state(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
@@ -801,40 +805,83 @@ fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
 
 /// Beside the manifest, written at the end of a whole preload run
 /// (`super::prepare::save_unmade`): the listed pipelines that run left with no
-/// blob on disk for good (left out, `warm-bad.txt`, not translated, refused,
-/// no cached blob from the driver), each with why, under the stamp's lines, so
-/// that `clancy preload-status` does not count them as still to make. Read
+/// blob on disk ([`Unmade`]), under the stamp's lines, so that `clancy
+/// preload-status` does not count those no run makes as still to make. Read
 /// only with the stamp's executable and identity ([`read_unmade`]).
 pub(super) const UNMADE: &str = "warm-unmade-v1.txt";
 
+/// The whole preload runs of one executable, card and driver that try a
+/// pipeline which fails for a reason that can pass, before
+/// `clancy preload-status` takes it as one no run makes.
+pub(super) const TRIES: u32 = 3;
+
+/// What [`UNMADE`] holds, by title pipeline's key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Unmade {
+    /// Those no run of this executable makes, and why.
+    pub(super) lasting: BTreeMap<String, String>,
+    /// Those that failed for a reason that can pass: in how many whole
+    /// preload runs so far, and why the last time.
+    pub(super) tried: BTreeMap<String, (u32, String)>,
+}
+
+impl Unmade {
+    /// Whether a preload is not to be run for the pipeline with `key`: no run
+    /// makes it, or [`TRIES`] did not.
+    pub(super) fn given_up(&self, key: &str) -> bool {
+        self.lasting.contains_key(key) || self.tried.get(key).is_some_and(|(n, _)| *n >= TRIES)
+    }
+}
+
 /// [`UNMADE`]'s text: the stamp's lines ([`stamp_text`]), then
-/// `unmade\t<key>\t<why>` a line each, by key.
-fn unmade_text(exe: &[u8; 32], identity: &[u8; IDENTITY], unmade: &[(String, String)]) -> String {
+/// `unmade\t<key>\t<why>` and `tried\t<key>\t<times>\t<why>` a line each.
+fn unmade_text(exe: &[u8; 32], identity: &[u8; IDENTITY], unmade: &Unmade) -> String {
+    let plain = |why: &str| why.replace(['\t', '\r', '\n'], " ");
     let mut text = stamp_text(exe, identity);
-    let mut sorted: Vec<&(String, String)> = unmade.iter().collect();
-    sorted.sort();
-    for (key, why) in sorted {
-        let why = why.replace(['\t', '\r', '\n'], " ");
-        text.push_str(&format!("unmade\t{key}\t{why}\n"));
+    for (key, why) in &unmade.lasting {
+        text.push_str(&format!("unmade\t{key}\t{}\n", plain(why)));
+    }
+    for (key, (times, why)) in &unmade.tried {
+        text.push_str(&format!("tried\t{key}\t{times}\t{}\n", plain(why)));
     }
     text
 }
 
-/// Writes [`UNMADE`] beside this run's manifest, whole; `None` without a manifest.
-pub(crate) fn write_unmade(unmade: &[(String, String)]) -> Option<io::Result<()>> {
+/// Writes [`UNMADE`] beside this run's manifest, whole: what `next` makes of
+/// what it holds (nothing if it is another executable's or identity's).
+/// `None` without a manifest.
+pub(super) fn update_unmade(next: impl FnOnce(Unmade) -> Unmade) -> Option<io::Result<Unmade>> {
     let loaded = MANIFEST.get()?;
-    let text = unmade_text(&loaded.exe, &loaded.identity, unmade);
-    Some(write_whole(&loaded.path.with_file_name(UNMADE), text.as_bytes()))
+    let path = loaded.path.with_file_name(UNMADE);
+    let before =
+        std::fs::read_to_string(&path).ok().and_then(|text| read_unmade(&text, &loaded.exe, &loaded.identity));
+    let unmade = next(before.unwrap_or_default());
+    let text = unmade_text(&loaded.exe, &loaded.identity, &unmade);
+    Some(write_whole(&path, text.as_bytes()).map(|()| unmade))
 }
 
-/// The keys an [`UNMADE`] text names if it was written by `exe` under `identity`.
-pub(super) fn read_unmade(text: &str, exe: &[u8; 32], identity: &[u8; IDENTITY]) -> Option<HashSet<String>> {
-    (read_stamp(text)? == (*exe, *identity)).then(|| {
-        text.lines()
-            .filter_map(|line| line.strip_prefix("unmade\t")?.split('\t').next())
-            .map(str::to_owned)
-            .collect()
-    })
+/// What an [`UNMADE`] text holds if it was written by `exe` under `identity`.
+/// A line that does not read is passed over: its pipeline counts as still to make.
+pub(super) fn read_unmade(text: &str, exe: &[u8; 32], identity: &[u8; IDENTITY]) -> Option<Unmade> {
+    if read_stamp(text)? != (*exe, *identity) {
+        return None;
+    }
+    let mut unmade = Unmade::default();
+    for line in text.lines() {
+        let mut fields = line.splitn(4, '\t');
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some("unmade"), Some(key), Some(why), None) => {
+                unmade.lasting.insert(key.to_owned(), why.to_owned());
+            }
+            (Some("tried"), Some(key), Some(times), Some(why)) => {
+                if let Ok(times) = times.parse() {
+                    unmade.tried.insert(key.to_owned(), (times, why.to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(unmade)
 }
 
 /// The file's entries, if it is a manifest of `identity`.
@@ -953,7 +1000,7 @@ pub(super) fn stamp_for_test(exe: &[u8; 32], identity: &[u8; IDENTITY]) -> Strin
 }
 
 #[cfg(test)]
-pub(super) fn unmade_for_test(exe: &[u8; 32], identity: &[u8; IDENTITY], unmade: &[(String, String)]) -> String {
+pub(super) fn unmade_for_test(exe: &[u8; 32], identity: &[u8; IDENTITY], unmade: &Unmade) -> String {
     unmade_text(exe, identity, unmade)
 }
 
@@ -1286,14 +1333,25 @@ mod tests {
 
     #[test]
     fn the_unmade_list_is_read_only_under_its_stamp() {
-        let unmade = vec![
-            ("bbbb".to_owned(), "left out: the lamp lens\tprepass on AMD".to_owned()),
-            ("aaaa".to_owned(), "does not translate: compute 1234".to_owned()),
-        ];
+        let unmade = Unmade {
+            lasting: BTreeMap::from([
+                ("bbbb".to_owned(), "left out: the lamp lens\tprepass on AMD".to_owned()),
+                ("aaaa".to_owned(), "does not translate: compute 1234".to_owned()),
+            ]),
+            tried: BTreeMap::from([("cccc".to_owned(), (2, "no memory".to_owned()))]),
+        };
         let text = unmade_text(&EXE, &ID, &unmade);
-        assert!(text.ends_with("unmade\taaaa\tdoes not translate: compute 1234\nunmade\tbbbb\tleft out: the lamp lens prepass on AMD\n"));
-        let keys = read_unmade(&text, &EXE, &ID).unwrap();
-        assert_eq!(keys, ["aaaa".to_owned(), "bbbb".to_owned()].into_iter().collect());
+        assert!(text.ends_with(
+            "unmade\taaaa\tdoes not translate: compute 1234\nunmade\tbbbb\tleft out: the lamp lens prepass on AMD\n\
+             tried\tcccc\t2\tno memory\n"
+        ));
+        let read = read_unmade(&text, &EXE, &ID).unwrap();
+        assert_eq!(read.tried, unmade.tried);
+        assert_eq!(read.lasting.keys().collect::<Vec<_>>(), ["aaaa", "bbbb"]);
+        assert!(read.given_up("aaaa") && !read.given_up("cccc") && !read.given_up("dddd"));
+        // A line cut short, or not one: its pipeline is still to make.
+        let cut = format!("{}tried\tdddd\t9\ntried\teeee\tmany\tx\nunmade\tffff\n", stamp_text(&EXE, &ID));
+        assert_eq!(read_unmade(&cut, &EXE, &ID), Some(Unmade::default()));
         assert!(read_unmade(&text, &[0xE2; 32], &ID).is_none());
         assert!(read_unmade(&text, &EXE, &[0x2D; IDENTITY]).is_none());
         assert!(read_unmade("unmade\taaaa\tx\n", &EXE, &ID).is_none());

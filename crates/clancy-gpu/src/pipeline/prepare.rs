@@ -18,9 +18,12 @@
 //!   manifest and its stamp (`super::manifest`), the blob folder's files
 //!   (`super::blobs`). The card and its driver come from DXGI alone
 //!   (`crate::host::adapter_scopes`): no device is made. The pipelines a
-//!   whole preload run left with no blob for good ([`note_unmade`]: left out,
-//!   `warm-bad.txt`, not translated, refused, no cached blob from the driver)
-//!   are written beside the manifest ([`save_unmade`]) and not counted.
+//!   whole preload run left with no blob are written beside the manifest
+//!   ([`save_unmade`]): those no run makes (left out, `warm-bad.txt`, not
+//!   translated, an empty cached blob) are not counted, and those that failed
+//!   for a reason that can pass (no memory, the compiler's first crash, a
+//!   write that failed) are, until [`super::manifest::TRIES`] whole runs of
+//!   this executable, card and driver left them so.
 //!   What it cannot see: a change of a `CLANCY_` or `VKD3D_` variable that a
 //!   pipeline's description follows (part of the manifest's identity, which
 //!   the stamp only repeats), or of the D3D12 runtime's modules (an Agility
@@ -33,6 +36,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+use super::manifest::Unmade;
 
 /// The progress file, in the data folder's `logs`.
 pub const PROGRESS_FILE: &str = "prepare-progress.txt";
@@ -174,33 +179,112 @@ pub(crate) fn stop_seen() -> bool {
     STOP_SEEN.load(Ordering::Relaxed)
 }
 
-/// The listed pipelines this preload run answered as not made or got no blob
-/// for, each with why ([`note_unmade`]); the first reason of a key stays.
-static UNMADE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// Whether a pipeline left without a blob is so in every run of this
+/// executable ([`note_unmade`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lasts {
+    /// No run makes it: left out on purpose, `warm-bad.txt`, not translated, no blob to keep.
+    Yes,
+    /// The next run may: no memory, a crash or a panic, an error.
+    No,
+}
 
-/// In a preload run: the title pipeline with `key` has no blob on disk for
-/// good, for `why` (`super::make::finished`, `super::blobs` when the driver
-/// gives no cached blob). Nothing for an empty key (a pipeline of ours) or in
-/// another run.
-pub(crate) fn note_unmade(key: &str, why: &str) {
+/// The pipelines this preload run answered as not made or got no blob for,
+/// each with why ([`note_unmade`]).
+static NOTED: Mutex<BTreeMap<String, (String, Lasts)>> = Mutex::new(BTreeMap::new());
+
+/// In a preload run: the title pipeline with `key` got no blob, for `why`
+/// (`super::make::finished`, `super::blobs` when the driver gives none).
+/// Nothing for an empty key (a pipeline of ours) or in another run.
+pub(crate) fn note_unmade(key: &str, why: &str, lasts: Lasts) {
     if key.is_empty() || !super::make::preload_run() {
         return;
     }
-    UNMADE.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_owned()).or_insert_with(|| why.to_owned());
+    note_in(&mut NOTED.lock().unwrap_or_else(|e| e.into_inner()), key, why, lasts);
 }
 
-/// At the end of a whole preload run (not a stopped one): writes what
-/// [`note_unmade`] took down beside the manifest (`super::manifest::UNMADE`),
-/// replacing the last run's, so that `clancy preload-status` does not count
-/// those pipelines as still to make.
+/// [`note_unmade`] in `noted`: a key's first reason stays, unless a lasting one
+/// comes after one that can pass.
+fn note_in(noted: &mut BTreeMap<String, (String, Lasts)>, key: &str, why: &str, lasts: Lasts) {
+    match noted.get(key) {
+        Some((_, before)) if *before == Lasts::Yes || lasts == Lasts::No => {}
+        _ => {
+            noted.insert(key.to_owned(), (why.to_owned(), lasts));
+        }
+    }
+}
+
+/// At the end of a whole preload run (not of a stopped one, nor of one whose
+/// device was lost): writes what the list still has without a blob on disk
+/// beside the manifest (`super::manifest::UNMADE`), so that `clancy
+/// preload-status` knows which of it a preload is not to be run for again.
+/// Looked up on disk as the status does, not from the notes alone: a blob
+/// that was not written has none.
 pub(crate) fn save_unmade() {
-    let unmade: Vec<(String, String)> =
-        UNMADE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, w)| (k.clone(), w.clone())).collect();
-    match super::manifest::write_unmade(&unmade) {
-        Some(Ok(())) => tracing::info!(count = unmade.len(), "preload: the pipelines left with no blob are listed for preload-status"),
-        Some(Err(e)) => tracing::warn!(error = %e, "preload: the pipelines left with no blob are not listed; preload-status counts them"),
+    let (Some(pipelines), Some(dir)) = (super::blobs::dir(), super::blobs::entries_dir()) else { return };
+    let creations = match super::created::listed_keys(pipelines) {
+        Ok((creations, _)) => creations,
+        Err(e) => {
+            tracing::warn!(error = %e, "preload: the list was not read again; preload-status counts what has no blob");
+            return;
+        }
+    };
+    let left = without_blob(dir, &creations, super::manifest::expected);
+    let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    // A stop asked for while the writer had blobs left cut it short: no try of theirs.
+    let whole = !stop_seen();
+    match super::manifest::update_unmade(|before| next_unmade(&left, &noted, &before, whole)) {
+        Some(Ok(unmade)) => tracing::info!(
+            without_a_blob = left.len(),
+            no_run_makes = unmade.lasting.len(),
+            to_try_again = left.iter().filter(|keys| !keys.iter().any(|key| unmade.given_up(key))).count(),
+            tries = super::manifest::TRIES,
+            "preload: the pipelines left with no blob are listed for preload-status"
+        ),
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "preload: the pipelines left with no blob are not listed; preload-status counts them")
+        }
         None => {}
     }
+}
+
+/// What [`save_unmade`] writes, of the creations `left` without a blob (the
+/// keys each can have): those `noted` as lasting, and the others with one more
+/// try than `before` (`whole`: the run was not cut short). What has its blob
+/// now is in neither, its tries forgotten.
+fn next_unmade(
+    left: &[&Vec<String>],
+    noted: &BTreeMap<String, (String, Lasts)>,
+    before: &Unmade,
+    whole: bool,
+) -> Unmade {
+    let mut unmade = Unmade::default();
+    for keys in left {
+        // The run knows it by one of its keys; its tries are kept under the first.
+        let note = keys.iter().find_map(|key| noted.get(key).map(|note| (key, note)));
+        if let Some((key, (why, Lasts::Yes))) = note {
+            unmade.lasting.insert(key.clone(), why.clone());
+            continue;
+        }
+        let Some(key) = keys.first() else { continue };
+        let times = before.tried.get(key).map_or(0, |(times, _)| *times).saturating_add(u32::from(whole));
+        let why = note.map_or("its blob is not on disk", |(_, (why, _))| why.as_str());
+        unmade.tried.insert(key.clone(), (times, why.to_owned()));
+    }
+    unmade
+}
+
+/// Of `creations` (the keys each can have), those with no blob on disk in
+/// `dir` under the name `name` gives any of its keys.
+fn without_blob<'a>(
+    dir: &Path,
+    creations: &'a [Vec<String>],
+    name: impl Fn(&str) -> Option<String>,
+) -> Vec<&'a Vec<String>> {
+    let names: Vec<Vec<String>> = creations.iter().map(|keys| keys.iter().filter_map(|key| name(key)).collect()).collect();
+    let on_disk = blobs_on_disk(dir, names.iter().flatten().map(String::as_str));
+    let left = creations.iter().zip(&names).filter(|(_, names)| !names.iter().any(|name| on_disk.contains(name.as_str())));
+    left.map(|(keys, _)| keys).collect()
 }
 
 /// Whether the stop file is in `dir`: then it is deleted, so that it stops
@@ -259,8 +343,8 @@ pub struct Status {
     pub scope: Option<String>,
     /// Records naming a shader the list's store lacks: never made, not in `total`.
     pub without_shader: u64,
-    /// Of `total`, those the last whole preload run left with no blob for good
-    /// (`super::manifest::UNMADE`): not in `pending`.
+    /// Of `total`, those without a blob that a preload is not to be run for
+    /// (`super::manifest::Unmade::given_up`): not in `pending`.
     pub unmade: u64,
 }
 
@@ -269,8 +353,8 @@ pub struct Status {
 pub enum Reason {
     /// No list (no game has run with this cache): nothing to make.
     NoList,
-    /// Every listed pipeline has its blob, or was left with none for good by the
-    /// last whole preload run.
+    /// Every listed pipeline has its blob, or is one a preload does not make
+    /// ([`Status::unmade`]).
     Ready,
     /// Some have, some have not.
     Partial,
@@ -342,24 +426,14 @@ fn status_in(pipelines: &Path, scopes: Option<&[String]>, exe: &[u8; 32]) -> io:
         return Ok(all(if same_card { Reason::NewDriver } else { Reason::NewCard }, Some(scope)));
     }
     let Some((identity, entries)) = manifest_of(&dir, exe) else { return Ok(all(Reason::NewBuild, Some(scope))) };
-    let left = std::fs::read_to_string(dir.join(super::manifest::UNMADE))
+    let known = std::fs::read_to_string(dir.join(super::manifest::UNMADE))
         .ok()
         .and_then(|text| super::manifest::read_unmade(&text, exe, &identity))
         .unwrap_or_default();
     // Of the keys a creation can have, the manifest and the unmade list hold this card's only.
-    let names = |keys: &[String]| keys.iter().filter_map(|key| entries.get(key)).map(String::as_str).collect::<Vec<_>>();
-    let on_disk = blobs_on_disk(&dir, creations.iter().flat_map(|keys| names(keys)));
-    let (mut pending, mut unmade) = (0, 0);
-    for keys in &creations {
-        if names(keys).iter().any(|name| on_disk.contains(name)) {
-            continue;
-        }
-        if keys.iter().any(|key| left.contains(key)) {
-            unmade += 1;
-        } else {
-            pending += 1;
-        }
-    }
+    let left = without_blob(&dir, &creations, |key| entries.get(key).cloned());
+    let unmade = left.iter().filter(|keys| keys.iter().any(|key| known.given_up(key))).count() as u64;
+    let pending = left.len() as u64 - unmade;
     let reason = if pending == 0 { Reason::Ready } else { Reason::Partial };
     Ok(Status { total, pending, reason, scope: Some(scope), without_shader, unmade })
 }
@@ -596,10 +670,13 @@ mod tests {
         blobs(&dir.0, &here, &k[..3], &k[..3], Some((EXE, IDENTITY)));
         let scopes = [here.clone()];
         assert_eq!(status_in(&dir.0, Some(&scopes), &EXE).unwrap().pending, 2);
-        let unmade = [
-            (k[3].to_owned(), "left out: the lamp lens prepass on AMD".to_owned()),
-            (k[4].to_owned(), "the driver gave no cached blob".to_owned()),
-        ];
+        let unmade = Unmade {
+            lasting: BTreeMap::from([
+                (k[3].to_owned(), "left out: the lamp lens prepass on AMD".to_owned()),
+                (k[4].to_owned(), "the driver gave an empty cached blob".to_owned()),
+            ]),
+            tried: BTreeMap::new(),
+        };
         let file = dir.0.join(&here).join(super::super::manifest::UNMADE);
         std::fs::write(&file, super::super::manifest::unmade_for_test(&EXE, &IDENTITY, &unmade)).unwrap();
         let s = status_in(&dir.0, Some(&scopes), &EXE).unwrap();
@@ -614,6 +691,105 @@ mod tests {
         blobs(&dir.0, &here, &k[..4], &k[..4], Some((EXE, IDENTITY)));
         let s = status_in(&dir.0, Some(&scopes), &EXE).unwrap();
         assert_eq!((s.pending, s.unmade, s.reason), (0, 1, Reason::Ready));
+    }
+
+    /// The end of a whole preload run on the files alone, as [`save_unmade`] does it: `noted` is
+    /// what the run said of its pipelines.
+    fn end_of_preload(dir: &Path, noted: &[(&str, &str, Lasts)], whole: bool) {
+        let (creations, _) = super::super::created::listed_keys(dir.parent().unwrap()).unwrap();
+        let (_, entries) = manifest_of(dir, &EXE).unwrap();
+        let left = without_blob(dir, &creations, |key| entries.get(key).cloned());
+        let mut notes = BTreeMap::new();
+        for (key, why, lasts) in noted {
+            note_in(&mut notes, key, why, *lasts);
+        }
+        let file = dir.join(super::super::manifest::UNMADE);
+        let before = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|text| super::super::manifest::read_unmade(&text, &EXE, &IDENTITY))
+            .unwrap_or_default();
+        let next = next_unmade(&left, &notes, &before, whole);
+        std::fs::write(&file, super::super::manifest::unmade_for_test(&EXE, &IDENTITY, &next)).unwrap();
+    }
+
+    /// A pipeline that failed for want of memory stays to make for the next preload, one left out
+    /// on purpose does not; after [`super::super::manifest::TRIES`] whole runs neither does.
+    #[test]
+    fn a_failure_that_can_pass_is_tried_again_a_few_times() {
+        const TRIES: u32 = super::super::manifest::TRIES;
+        let dir = Scratch::new();
+        let keys = super::super::created::write_test_list(&dir.0, 4, 0);
+        let k: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let here = scope(0xA1, 10);
+        let folder = dir.0.join(&here);
+        let status = || {
+            let s = status_in(&dir.0, Some(std::slice::from_ref(&here)), &EXE).unwrap();
+            (s.pending, s.unmade, s.reason)
+        };
+        // One made; one the manifest names whose blob was not written (a full disk), which
+        // nothing notes; one refused for want of memory; one left out.
+        blobs(&dir.0, &here, &k[..2], &k[..1], Some((EXE, IDENTITY)));
+        let noted =
+            [(k[2], "the host refused it, or its making panicked", Lasts::No), (k[3], "left out: a rule", Lasts::Yes)];
+        for run in 1..=TRIES {
+            end_of_preload(&folder, &noted, true);
+            let expected = if run < TRIES { (2, 1, Reason::Partial) } else { (0, 3, Reason::Ready) };
+            assert_eq!(status(), expected, "after run {run}");
+        }
+        // Made since (by a game, or with memory again): on disk, and its tries are forgotten.
+        blobs(&dir.0, &here, &k[..3], &k[..3], Some((EXE, IDENTITY)));
+        assert_eq!(status(), (0, 1, Reason::Ready));
+        end_of_preload(&folder, &noted[1..], true);
+        std::fs::remove_file(folder.join(&name_of(k[2])[..2]).join(&name_of(k[2])[2..])).unwrap();
+        assert_eq!(status(), (1, 1, Reason::Partial));
+        // Another driver or executable begins at no tries: its folder or stamp is another.
+        end_of_preload(&folder, &noted, true);
+        end_of_preload(&folder, &noted, true);
+        end_of_preload(&folder, &noted, true);
+        assert_eq!(status(), (0, 2, Reason::Ready));
+        blobs(&dir.0, &here, &k[..3], &k[..2], Some(([0xE2; 32], IDENTITY)));
+        let other = status_in(&dir.0, Some(std::slice::from_ref(&here)), &[0xE2; 32]).unwrap();
+        assert_eq!((other.pending, other.unmade), (2, 0));
+    }
+
+    /// A run whose end was cut by a stop counts no try.
+    #[test]
+    fn a_run_cut_short_counts_no_try() {
+        let key = vec!["a".to_owned()];
+        let before = Unmade { lasting: BTreeMap::new(), tried: BTreeMap::from([("a".to_owned(), (1, "x".to_owned()))]) };
+        let next = |whole| next_unmade(&[&key], &BTreeMap::new(), &before, whole).tried["a"].0;
+        assert_eq!((next(false), next(true)), (1, 2));
+    }
+
+    #[test]
+    fn a_lasting_reason_wins_over_one_that_can_pass() {
+        let mut noted = BTreeMap::new();
+        note_in(&mut noted, "a", "no memory", Lasts::No);
+        note_in(&mut noted, "a", "a panic", Lasts::No);
+        assert_eq!(noted["a"], ("no memory".to_owned(), Lasts::No));
+        note_in(&mut noted, "a", "left out", Lasts::Yes);
+        note_in(&mut noted, "a", "no memory", Lasts::No);
+        assert_eq!(noted["a"], ("left out".to_owned(), Lasts::Yes));
+    }
+
+    /// The whole status, the card's names from DXGI included, asks for no device: one made here
+    /// costs the launcher a second and prints its card line into the answer (it did, by the
+    /// target formats a card may refuse). Every subobject type, and every format as a target.
+    #[test]
+    fn the_status_asks_for_no_device() {
+        let dir = Scratch::new();
+        let formats: Vec<u32> = (0..=191).collect();
+        super::super::created::write_target_list(&dir.0, &formats);
+        let before = crate::host::device_asked::times();
+        let s = status(&dir.0).unwrap();
+        assert!(s.total > 100, "{s:?}");
+        // The rest of the way too, past a folder of this card.
+        let here = scope(0xA1, 10);
+        let (creations, _) = super::super::created::listed_keys(&dir.0).unwrap();
+        let keys: Vec<&str> = creations.iter().map(|keys| keys[0].as_str()).collect();
+        blobs(&dir.0, &here, &keys, &keys[1..], Some((EXE, IDENTITY)));
+        assert_eq!(status_in(&dir.0, Some(&[here]), &EXE).unwrap().pending, 1);
+        assert_eq!(crate::host::device_asked::times(), before, "the status asked for the host device");
     }
 
     /// A target in a format some cards refuse (B4G4R4A4, 115; 8-bit RGBA, 28, stands in): the key

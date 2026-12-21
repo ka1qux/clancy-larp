@@ -1312,7 +1312,8 @@ pub(super) fn write_test_list(dir: &Path, made: usize, missing: usize) -> Vec<St
 }
 
 /// A list in `dir` of one pixel creation for each of `targets`, drawing to one
-/// target of that DXGI format, all with one stored shader.
+/// target of that DXGI format, all with one stored shader and every other
+/// subobject type the graphics state reads.
 #[cfg(test)]
 pub(super) fn write_target_list(dir: &Path, targets: &[u32]) {
     let container = b"a pixel container";
@@ -1331,6 +1332,21 @@ pub(super) fn write_target_list(dir: &Path, targets: &[u32]) {
         for field in [format, 0, 0, 0, 0, 0, 0, 0, 1] {
             body.extend_from_slice(&field.to_le_bytes());
         }
+        let mut subobject = |kind: u32, data: &[u8]| {
+            body.extend_from_slice(&kind.to_le_bytes());
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        };
+        for kind in [8, 9, 10, 11, 13, 14, 17, 21] {
+            subobject(kind, &[0; 336]);
+        }
+        // A depth buffer of `D24_UNORM_S8_UINT`.
+        subobject(16, &45u32.to_le_bytes());
+        // One element of the input layout: its name, then its six fields.
+        let mut layout = [1u32, 1].iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        layout.push(b'P');
+        layout.extend([0u32, 28, 0, 0, 0, 0].iter().flat_map(|f| f.to_le_bytes()));
+        subobject(INPUT_LAYOUT, &layout);
         list.extend_from_slice(&(body.len() as u32).to_le_bytes());
         list.extend_from_slice(&body);
     }

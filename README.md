@@ -490,9 +490,12 @@ text and change nothing:
   `no-list`, `ready`, `partial`, `new-driver`, `new-card`, `new-build` (another
   `clancy.exe` made the cache: every pipeline is gone through again, most found
   on disk when the translations did not change), `no-adapter` or `wine` (both
-  count everything); `unmade`: listed pipelines the last whole preload run
-  left with no blob for good (left out on this card, `warm-bad.txt`, not
-  translated, no cached blob from the driver), not in `pending`. It does not
+  count everything); `unmade`: listed pipelines without a blob that a
+  preload is not to be run for, not in `pending`: those no run makes (left out
+  on this card, `warm-bad.txt`, not translated, an empty blob from the driver),
+  and those three whole preload runs of this `clancy.exe`, card and driver
+  failed to make for a reason that could have passed (no memory, a crash of
+  the driver's compiler). It does not
   see a change of a `CLANCY_` variable a pipeline's description follows nor
   an update of the D3D12 runtime: the next game makes those pipelines again.
 - A preload run writes `<CLANCY_DATA_DIR>\logs\prepare-progress.txt` about once

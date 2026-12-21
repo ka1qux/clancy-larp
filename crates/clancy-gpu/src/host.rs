@@ -2763,8 +2763,24 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
 }
 
-pub(crate) fn host() -> Option<&'static Host> {
+/// How often a test's own thread asked for the host device ([`host`],
+/// [`select_host_adapter`]), made then or before: for what must run without one.
+#[cfg(test)]
+pub(crate) mod device_asked {
+    thread_local!(static TIMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
 
+    pub(super) fn note() {
+        TIMES.set(TIMES.get() + 1);
+    }
+
+    pub(crate) fn times() -> u32 {
+        TIMES.get()
+    }
+}
+
+pub(crate) fn host() -> Option<&'static Host> {
+    #[cfg(test)]
+    device_asked::note();
     HOST.get_or_init(|| match create() {
         Ok(host) => {
             // Said once at the start: whether the layer keeps less on a PC
@@ -3647,72 +3663,6 @@ pub(crate) fn adapter_scopes() -> Vec<String> {
     scopes
 }
 
-/// The two moments a preload run's window may be minimized at
-/// ([`preload_minimize`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreloadWindowStep {
-    /// The swap chain is made on the title's window.
-    SwapChain,
-    /// The title created its first pipeline: the workers have the whole list.
-    HoldBegan,
-}
-
-/// `CLANCY_PRELOAD_WINDOW=minimized` (off unless set, and only in a preload
-/// run): the title's window is minimized (`SW_MINIMIZE`, which activates the
-/// next window: the title's loses the focus, so the mouse's capture and clip
-/// are let go as at an Alt+Tab, and the keyboard goes elsewhere), once its
-/// swap chain is made and the title has created its first pipeline,
-/// whichever comes last: from then the workers make the whole list whatever
-/// the title does minimized. The window shows until then (a few seconds);
-/// it is never created hidden, as the title creates and shows it itself and
-/// its swap chain is made from it. The startup display mode
-/// (`CLANCY_DISPLAY_MODE`) is not applied to it. Not tried in the game yet.
-pub(crate) fn preload_minimize(step: PreloadWindowStep) {
-    use std::sync::atomic::AtomicBool;
-    static SWAP_CHAIN: AtomicBool = AtomicBool::new(false);
-    static HOLD: AtomicBool = AtomicBool::new(false);
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if !preload_minimized() {
-        return;
-    }
-    match step {
-        PreloadWindowStep::SwapChain => SWAP_CHAIN.store(true, Ordering::SeqCst),
-        PreloadWindowStep::HoldBegan => HOLD.store(true, Ordering::SeqCst),
-    }
-    let hwnd = SHOWN_IN.load(Ordering::Acquire);
-    if !SWAP_CHAIN.load(Ordering::SeqCst) || !HOLD.load(Ordering::SeqCst) || hwnd == 0 || DONE.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    // SAFETY: posted to the window's own thread; a window gone since makes it fail, harmlessly.
-    let shown = unsafe { ShowWindowAsync(HWND(hwnd as *mut _), SW_MINIMIZE) };
-    tracing::info!(posted = shown.as_bool(), "preload: the title's window minimized (CLANCY_PRELOAD_WINDOW=minimized)");
-}
-
-/// Whether a preload run's window is minimized ([`preload_minimize`]), read once.
-fn preload_minimized() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::pipeline::preload_run() && preload_window_minimized(std::env::var("CLANCY_PRELOAD_WINDOW").ok().as_deref())
-    })
-}
-
-/// `CLANCY_PRELOAD_WINDOW`'s value: `minimized` (any case, spaces around
-/// ignored) minimizes; anything else leaves the window as it is.
-fn preload_window_minimized(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("minimized"))
-}
-
-#[cfg(test)]
-#[test]
-fn only_minimized_minimizes_the_preload_window() {
-    for v in ["minimized", " Minimized ", "MINIMIZED"] {
-        assert!(preload_window_minimized(Some(v)), "{v:?}");
-    }
-    for v in [None, Some(""), Some("hidden"), Some("1"), Some("shown")] {
-        assert!(!preload_window_minimized(v), "{v:?}");
-    }
-}
-
 // A display-less adapter still has a stable DXGI description. Prefix it so
 // it cannot collide with a display path; the identity also hashes its PCI IDs.
 fn adapter_identity_name(
@@ -4277,6 +4227,8 @@ pub(crate) fn chosen_card() -> Option<(u32, String)> {
 /// [`create_host_device`]'s choice: the device and, where the enumeration
 /// gave it, its adapter's description.
 unsafe fn select_host_adapter() -> windows::core::Result<(ID3D12Device, Option<DXGI_ADAPTER_DESC1>)> {
+    #[cfg(test)]
+    device_asked::note();
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -18852,7 +18804,7 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            preload_minimize(PreloadWindowStep::SwapChain);
+            crate::preloadwindow::minimize(crate::preloadwindow::Step::SwapChain);
             // Apply startup display mode (`CLANCY_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -18862,8 +18814,8 @@ impl Host {
                 .trim()
                 .to_ascii_lowercase();
             match display_mode.as_str() {
-                // A preload run's minimized window stays as the title made it (`preload_minimize`).
-                _ if preload_minimized() => {}
+                // A preload run's minimized window stays as the title made it.
+                _ if crate::preloadwindow::wanted() => {}
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),

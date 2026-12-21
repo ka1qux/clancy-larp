@@ -49,6 +49,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::prepare::Lasts;
+
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -638,7 +640,8 @@ fn flush_compile_line(line: &str) {
     }
 }
 
-fn locate_fault_address(address: usize) -> String {
+/// `address` as its module's file name and the offset in it, or as it is.
+pub(crate) fn locate_fault_address(address: usize) -> String {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -1576,10 +1579,10 @@ fn pipeline_in<T>(
         Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
-            super::prepare::note_unmade(&pipeline_key_now(), "the driver gave no cached blob");
+            super::prepare::note_unmade(&pipeline_key_now(), "the driver gave an empty cached blob", Lasts::Yes);
         }
         Err(e) => {
-            super::prepare::note_unmade(&pipeline_key_now(), "the driver gave no cached blob (an error)");
+            super::prepare::note_unmade(&pipeline_key_now(), &format!("the driver gave no cached blob: {e}"), Lasts::No);
             if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run");
             }
