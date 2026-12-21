@@ -342,7 +342,7 @@ impl App {
         let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), play_font.clone(), c::TEXT).size().x);
         let play_w = (tw + 90.0).max(180.0);
         let play_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - play_w, rect.center().y - 23.0), vec2(play_w, 46.0));
-        let enabled = self.root.layer.is_some() && self.task.is_none() && !preparing && self.prep.status_rx.is_none();
+        let enabled = self.root.layer.is_some() && self.task.is_none() && !preparing && !self.prep.asking();
         let mut clicked = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
@@ -450,7 +450,7 @@ impl App {
                 // PLAY waiting for DLSS INT8's files to be checked.
                 None if self.int8_wait => self.t("int8_play_wait").to_owned(),
                 // PLAY asking what the shader cache lacks.
-                None if self.prep.status_rx.is_some() => self.t("prep_checking").to_owned(),
+                None if self.prep.asking() => self.t("prep_checking").to_owned(),
                 None => self.t("ready").to_owned(),
                 Some(k) => fmt(self.t("missing_item"), &[self.t(k)]),
             };
