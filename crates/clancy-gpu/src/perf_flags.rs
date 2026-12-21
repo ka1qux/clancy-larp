@@ -228,6 +228,109 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     })
 }
 
+/// An opt-in switch, read once and said in the log; one that `CLANCY_AB`
+/// names (`crate::ab`) changes by its phases in place of going by its own
+/// variable.
+struct Opt(OnceLock<(bool, Option<u32>)>);
+
+impl Opt {
+    const fn new() -> Opt {
+        Opt(OnceLock::new())
+    }
+
+    fn asked(&self, var: &str, label: &str) -> (bool, Option<u32>) {
+        *self.0.get_or_init(|| {
+            let bit = crate::ab::bit(var);
+            let on = bit.is_none() && skip_untouched_asked(std::env::var_os(var).as_deref());
+            tracing::info!(on, by_phases = bit.is_some(), "perf: {label} ({var})");
+            (on, bit)
+        })
+    }
+
+    /// Whether it is on now.
+    #[inline]
+    fn now(&self, var: &str, label: &str) -> bool {
+        let (on, bit) = self.asked(var, label);
+        bit.map_or(on, crate::ab::on)
+    }
+
+    /// Whether it is on now or in another phase of the run.
+    #[inline]
+    fn ever(&self, var: &str, label: &str) -> bool {
+        let (on, bit) = self.asked(var, label);
+        on || bit.is_some()
+    }
+}
+
+/// A table's entries named by their bytes' place are looked over for those a
+/// program takes as a slot alone only where the program takes some
+/// (`CLANCY_SLOT_VIEWS_SKIP=1`, off by default; `crate::draw` `slot_viewed`).
+/// The list is the same either way.
+#[inline]
+pub(crate) fn slot_views_skip() -> bool {
+    static ON: Opt = Opt::new();
+    ON.now("CLANCY_SLOT_VIEWS_SKIP", "slot views looked for only where a program takes some")
+}
+
+static TABLE_LOCKS: Opt = Opt::new();
+const TABLE_LOCKS_SAID: (&str, &str) =
+    ("CLANCY_GLOBAL_TABLE_LOCKS", "the tables of global blocks that bind no other are rewritten side by side");
+
+/// The first bind of a global block in a frame, where the block's setter
+/// binds no other, keeps out only the threads that come for the same block's
+/// table, in place of those of every block's (`CLANCY_GLOBAL_TABLE_LOCKS=1`,
+/// off by default; `apps/clancy` `tablewriters`).
+#[inline]
+pub fn global_table_locks() -> bool {
+    TABLE_LOCKS.now(TABLE_LOCKS_SAID.0, TABLE_LOCKS_SAID.1)
+}
+
+/// [`global_table_locks`], or it is on in other phases of the run: then
+/// `tablewriters` keeps the threads apart in those it is off in too, so that
+/// no change of phase finds two threads under two locks.
+#[inline]
+pub fn global_table_locks_ever() -> bool {
+    TABLE_LOCKS.ever(TABLE_LOCKS_SAID.0, TABLE_LOCKS_SAID.1)
+}
+
+static LIVE_PAGES: Opt = Opt::new();
+const LIVE_PAGES_SAID: (&str, &str) =
+    ("CLANCY_RT_LIVE_PAGES", "host ray tracing: the table of bottom levels made again by changed pages");
+
+/// The table of the bottom levels alive is made again by the 4 MiB pages of
+/// their names that changed, in place of whole (`CLANCY_RT_LIVE_PAGES=1`,
+/// off by default; `crate::rt` `live`).
+#[inline]
+pub(crate) fn rt_live_pages() -> bool {
+    LIVE_PAGES.now(LIVE_PAGES_SAID.0, LIVE_PAGES_SAID.1)
+}
+
+/// [`rt_live_pages`], or it is on in other phases of the run: the pages
+/// changed in a phase it is off in are noted for the next it is on in.
+#[inline]
+pub(crate) fn rt_live_pages_ever() -> bool {
+    LIVE_PAGES.ever(LIVE_PAGES_SAID.0, LIVE_PAGES_SAID.1)
+}
+
+static OBJECT_PAGES: Opt = Opt::new();
+const OBJECT_PAGES_SAID: (&str, &str) =
+    ("CLANCY_BUFOBJ_PAGES", "only the changed pages of a buffer object go up at a lock's close");
+
+/// Of a buffer object whose write lock closes, only the 4 KiB pages that
+/// changed go up to its copy (`CLANCY_BUFOBJ_PAGES=1`, off by default;
+/// `crate::pagesums`).
+#[inline]
+pub(crate) fn bufobj_pages() -> bool {
+    OBJECT_PAGES.now(OBJECT_PAGES_SAID.0, OBJECT_PAGES_SAID.1)
+}
+
+/// [`bufobj_pages`], or it is on in other phases of the run: the sums kept
+/// in those are forgotten by the whole uploads of the others.
+#[inline]
+pub(crate) fn bufobj_pages_ever() -> bool {
+    OBJECT_PAGES.ever(OBJECT_PAGES_SAID.0, OBJECT_PAGES_SAID.1)
+}
+
 /// An opt-in switch (`CLANCY_OPT_SKIP_UNTOUCHED_LISTS`, `CLANCY_RETIRE_HOLD`):
 /// on only with `1` or `on`.
 fn skip_untouched_asked(value: Option<&std::ffi::OsStr>) -> bool {

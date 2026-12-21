@@ -148,6 +148,12 @@ pub(crate) struct Shadow {
     /// uploads are written here at once ([`owned_upload_held`]), with no
     /// upload memory and no copy on the copy queue. 0 where not.
     written_in: usize,
+    /// Of a buffer object's copy: the sums of its pages as its uploads left
+    /// them ([`object_pages_up`]). Held over an upload's look at title
+    /// memory and its queuing or writing, so that a later upload holds
+    /// later bytes. [`OWNED_SENDS`] is taken inside it; a holder of
+    /// [`OWNED_SENDS`] or of the table never takes it.
+    sums: Mutex<crate::pagesums::Last>,
     /// Of such a copy: the bytes counted for it in [`UPLOAD_MAPPED`].
     written_counted: u64,
     /// Placed in a heap of the alias pool's (`crate::poolheap`): the heap is no spare to lay
@@ -2179,6 +2185,7 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             written_in: 0,
+            sums: Mutex::default(),
             written_counted: 0,
             pool_token: None,
         }
@@ -2446,6 +2453,11 @@ impl Shadow {
     /// class ([`Shadow::uploaded_copy`]).
     pub(crate) fn uploaded(&self) -> bool {
         self.uploaded.is_some()
+    }
+
+    /// The buffer object of `crate::bufobj` this is the copy of, if any.
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): the buffer
@@ -4088,6 +4100,10 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Of an object of which only the changed pages go up: where each run of
+    /// them begins in the copy, and its bytes; they lie one behind the other
+    /// in the `len` bytes ([`OwnedSend::copies`]). `None`: all of the copy.
+    runs: Option<Vec<(u64, u64)>>,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -4098,6 +4114,24 @@ impl OwnedSend {
     pub(crate) fn own_buffer(&self) -> bool {
         self.arena.is_none()
     }
+
+    /// The copies that make it: from which byte of `upload`, to which of the
+    /// copy, how many.
+    pub(crate) fn copies(&self) -> impl Iterator<Item = (u64, u64, u64)> {
+        run_copies(self.offset, self.len, self.runs.as_deref())
+    }
+}
+
+/// [`OwnedSend::copies`] of `len` bytes at `offset` in upload memory: one to
+/// the copy's start, or one a run.
+fn run_copies(offset: u64, len: u64, runs: Option<&[(u64, u64)]>) -> impl Iterator<Item = (u64, u64, u64)> {
+    let whole = runs.is_none().then_some((0, len));
+    let mut from = offset;
+    whole.into_iter().chain(runs.unwrap_or_default().iter().copied()).map(move |(at, len)| {
+        let copy = (from, at, len);
+        from += len;
+        copy
+    })
 }
 
 /// The uploads waiting, and the upload memory they are cut from.
@@ -4177,6 +4211,147 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    use crate::cpucounts::{self, N};
+    let Some(object) = &shadow.uploaded else {
+        owned_upload_whole(shadow, why);
+        return;
+    };
+    let since = cpucounts::clock();
+    if !(crate::perf_flags::bufobj_pages() && object_pages_up(shadow, object)) {
+        // Where the switch changes in the run (`CLANCY_AB`), a whole upload
+        // says that the copy's pages are other than the sums kept, and
+        // keeps the order of the uploads by pages beside it.
+        let sums = crate::perf_flags::bufobj_pages_ever().then(|| {
+            let mut sums = shadow.sums.lock().unwrap_or_else(|e| e.into_inner());
+            sums.forget();
+            sums
+        });
+        owned_upload_whole(shadow, why);
+        drop(sums);
+        cpucounts::add(N::ObjectUpBytes, shadow.len);
+    }
+    cpucounts::add(N::ObjectUps, 1);
+    cpucounts::add(N::ObjectBytes, shadow.len);
+    cpucounts::spent(N::ObjectNs, since);
+}
+
+/// [`owned_upload`] of the buffer object `object` with only the pages of it
+/// that changed since its last one (`CLANCY_BUFOBJ_PAGES`,
+/// `crate::pagesums`): written into the copy where the CPU maps it, else
+/// queued in upload memory of their bytes alone; nothing where none changed.
+/// False, with nothing done, where the whole must go up: the object has left
+/// its class or a program that stores by address may write it (what the copy
+/// has is not known), or pages have no sums on this processor.
+///
+/// Title memory is read under the copy's own lock ([`Shadow::sums`]), not
+/// under [`OWNED_SENDS`]: neither the submitting thread nor another object's
+/// close waits for the look. The copy's first upload is another's
+/// ([`first_sends`], made as the copy is stored): it has [`OWNED_SENDS`]
+/// from before any thread can find the copy until its bytes are written or
+/// queued, so what this one queues comes behind it, and before the copy's
+/// first look, which writes where the CPU maps it, that lock is waited for.
+fn object_pages_up(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) -> bool {
+    use crate::pagesums::Gathered;
+    thread_local! {
+        static GATHERED: std::cell::RefCell<Gathered> = std::cell::RefCell::new(Gathered::default());
+    }
+    let mut sums = shadow.sums.lock().unwrap_or_else(|e| e.into_inner());
+    if !object.only_uploads_write() {
+        sums.forget();
+        return false;
+    }
+    let (start, len) = (shadow.start as usize, shadow.len as usize);
+    let mapped = shadow.writes_in();
+    if mapped.is_some() && !sums.known() {
+        drop(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    // A page not readable reads as zeros.
+    let title = |at: usize, to: &mut [u8]| {
+        if !crate::host::read_title((start + at) as *const u8, to) {
+            to.fill(0);
+        }
+    };
+    // Diagnostics builds' check hashes the object as it was looked at.
+    #[cfg(feature = "diagnostics")]
+    let beside = {
+        let mut beside = vec![0u8; len];
+        title(0, &mut beside);
+        beside
+    };
+    #[cfg(feature = "diagnostics")]
+    let title = |at: usize, to: &mut [u8]| to.copy_from_slice(&beside[at..at + to.len()]);
+    #[cfg(not(feature = "diagnostics"))]
+    let beside: [u8; 0] = [];
+    let mut up = 0u64;
+    let looked = match mapped {
+        Some(data) => {
+            let looked = sums.look(len, title, |at, page| {
+                up += page.len() as u64;
+                // SAFETY: the copy's mapping, of its size on 64 KiB (`len`
+                // bytes at least), alive with the copy; written under this
+                // lock alone once the first upload is over.
+                unsafe { std::ptr::copy_nonoverlapping(page.as_ptr(), data.add(at), page.len()) };
+            });
+            written_out();
+            looked
+        }
+        None => GATHERED.with_borrow_mut(|pages| {
+            pages.clear();
+            let looked = sums.look(len, title, |at, page| pages.add(at, page));
+            up = pages.bytes.len() as u64;
+            if up > 0 && !pages_queued(shadow, pages) {
+                // The card does not have them.
+                sums.forget();
+            }
+            pages.clear();
+            looked
+        }),
+    };
+    if looked {
+        crate::bufobj::sent_of(object, crate::bufobj::Sent::Close, up, &beside);
+        crate::cpucounts::add(crate::cpucounts::N::ObjectUpBytes, up);
+    }
+    looked
+}
+
+/// Queues the pages gathered of `shadow` for the next submission
+/// ([`owned_sends`]), in upload memory of their bytes. False where none could
+/// be made (counted).
+fn pages_queued(shadow: &Arc<Shadow>, pages: &crate::pagesums::Gathered) -> bool {
+    let len = pages.bytes.len() as u64;
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(len, &mut made) {
+            Ok(crate::staging::Piece { buffer: upload, offset, data, arena }) => {
+                // SAFETY: the piece's mapping, `len` bytes at least, written
+                // under this lock.
+                unsafe { std::ptr::copy_nonoverlapping(pages.bytes.as_ptr(), data, pages.bytes.len()) };
+                let runs = Some(pages.runs.clone());
+                sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, runs, arena });
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                // (Made for another length: dropped unlocked.)
+                drop(made);
+                return true;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload(shadow);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// [`owned_upload`] with all of the copy's bytes.
+fn owned_upload_whole(shadow: &Arc<Shadow>, why: Upload) {
     if shadow.writes_in().is_some() {
         owned_upload_mapped(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()), shadow, why);
         return;
@@ -4234,7 +4409,7 @@ fn owned_upload_held(
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     write_up(into, shadow, why);
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, runs: None, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4252,6 +4427,12 @@ fn owned_upload_mapped(_sends: std::sync::MutexGuard<'static, Sends>, shadow: &A
     // least), alive with the copy; written under the lock alone.
     let into = unsafe { std::slice::from_raw_parts_mut(data, shadow.len as usize) };
     write_up(into, shadow, why);
+    written_out();
+}
+
+/// The CPU's write-combined stores so far are out before any store or lock
+/// release after this.
+fn written_out() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: a plain store fence; SSE is in every x86-64 CPU.
     unsafe {
@@ -5673,6 +5854,173 @@ mod tests {
             assert!(!crate::host::write_mapped(at.add(0x1000), bytes.as_ptr(), 64));
             assert_ne!(VirtualFree(region, 0, MEM_RELEASE), 0);
         }
+    }
+}
+
+/// Buffer objects' uploads by changed pages ([`object_pages_up`]), against what the copy on the
+/// card must hold.
+#[cfg(test)]
+mod object_pages_tests {
+    use super::*;
+
+    #[test]
+    fn runs_of_pages_lie_one_behind_the_other_in_the_upload() {
+        assert_eq!(run_copies(48, 100, None).collect::<Vec<_>>(), [(48, 0, 100)]);
+        let runs = [(4096, 8192), (20480, 4096), (40960, 100)];
+        let copies: Vec<_> = run_copies(16, 12388, Some(&runs)).collect();
+        assert_eq!(copies, [(16, 4096, 8192), (8208, 20480, 4096), (12304, 40960, 100)]);
+    }
+
+    struct Title(*mut u8, usize);
+    // SAFETY: written and read by the bytes, through the kernel or volatile.
+    unsafe impl Send for Title {}
+    // SAFETY: as above.
+    unsafe impl Sync for Title {}
+    impl Title {
+        fn fill(&self, at: usize, len: usize, byte: u8) {
+            for i in at..(at + len).min(self.1) {
+                // SAFETY: inside the test's memory.
+                unsafe { self.0.add(i).write_volatile(byte) };
+            }
+        }
+        fn bytes(&self) -> &[u8] {
+            // SAFETY: the test's memory, with no writer now.
+            unsafe { std::slice::from_raw_parts(self.0, self.1) }
+        }
+    }
+
+    /// The uploads queued for `copy`, in order, into `card` as the copy queue makes them.
+    fn sent(copy: &Arc<Shadow>, card: &mut [u8]) -> u64 {
+        let mut sends = OWNED_SENDS.lock().unwrap();
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut sends.sends).into_iter().partition(|s| Arc::ptr_eq(&s.copy, copy));
+        sends.sends = others;
+        let mut bytes = 0;
+        for send in &mine {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: an upload buffer, mapped for reading what was written in it.
+            unsafe { send.upload.Map(0, None, Some(&mut data)) }.unwrap();
+            for (from, at, len) in send.copies() {
+                // SAFETY: a piece of the mapping, alive with `send`.
+                let run = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(from as usize), len as usize) };
+                card[at as usize..(at + len) as usize].copy_from_slice(run);
+                bytes += len;
+            }
+            sends.staging.taken(send.arena, 0);
+        }
+        bytes
+    }
+
+    /// Three threads write an object and close their locks on it, at once: when they are done the
+    /// copy has the title's bytes, by upload memory and where the CPU maps it, and far fewer went
+    /// up than the closes covered. An object that leaves its class goes up whole.
+    #[test]
+    fn the_copy_has_the_titles_bytes_after_closes_on_many_threads() {
+        if host().is_none() {
+            eprintln!("skipped: no host GPU here");
+            return;
+        }
+        const LEN: usize = (1 << 20) + 300;
+        for mapped in [false, true] {
+            let mut memory = vec![3u8; LEN];
+            let title = Title(memory.as_mut_ptr(), LEN);
+            let object = crate::bufobj::Object::new(title.0 as usize, LEN, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+            let mut copy = Shadow::uploaded_copy(object.clone()).unwrap();
+            if !mapped {
+                copy.written_in = 0;
+            } else if copy.writes_in().is_none() {
+                eprintln!("skipped: no card memory the CPU maps here");
+                continue;
+            }
+            let copy = Arc::new(copy);
+            let mut card = vec![0u8; LEN];
+            owned_upload_whole(&copy, Upload::First);
+            let mut up = sent(&copy, &mut card);
+            const ROUNDS: usize = 60;
+            // Whole uploads among those by pages (the switch changed in the run): the bytes that
+            // come back to what the sums of before knew go up.
+            for byte in [1u8, 2, 1] {
+                title.fill(0, LEN, byte);
+                if byte == 2 {
+                    copy.sums.lock().unwrap().forget();
+                    owned_upload_whole(&copy, Upload::Written);
+                } else {
+                    assert!(object_pages_up(&copy, &object));
+                }
+                sent(&copy, &mut card);
+                assert!(copy.writes_in().is_some() || card == title.bytes(), "all {byte}");
+            }
+            for round in 0..ROUNDS {
+                if round == ROUNDS - 1 {
+                    // Its shaders may have written the copy.
+                    object.leave(crate::bufobj::Leave::ShaderWrites);
+                    card.fill(0xee);
+                    assert!(!object_pages_up(&copy, &object));
+                    owned_upload_whole(&copy, Upload::Written);
+                }
+                std::thread::scope(|s| {
+                    for t in 0..3usize {
+                        let (title, copy, object) = (&title, &copy, &object);
+                        s.spawn(move || {
+                            for k in 0..3 {
+                                let at = (round * 7919 + t * 350_003 + k * 65_537) % LEN;
+                                title.fill(at, 1 + (round * 131 + t * 977) % 6000, (round + t + k) as u8);
+                                if !object_pages_up(copy, object) {
+                                    owned_upload_whole(copy, Upload::Written);
+                                }
+                            }
+                        });
+                    }
+                });
+                if round < ROUNDS - 1 {
+                    up += sent(&copy, &mut card);
+                } else {
+                    sent(&copy, &mut card);
+                }
+                match copy.writes_in() {
+                    Some(data) => {
+                        // SAFETY: the copy's mapping (slow to read), alive with it.
+                        let now = unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec();
+                        assert!(now == title.bytes(), "mapped, round {round}");
+                    }
+                    None => assert!(card == title.bytes(), "round {round}"),
+                }
+            }
+            if !mapped {
+                assert!(up < (20 * LEN) as u64, "{up} bytes of {}", ROUNDS * 9 * LEN);
+            }
+            drop(memory);
+        }
+    }
+
+    /// An object a program that stores by address was given stays in its class and goes up whole
+    /// at every close after, whenever that program ran.
+    #[test]
+    fn an_object_programs_may_write_by_address_goes_up_whole() {
+        if host().is_none() {
+            eprintln!("skipped: no host GPU here");
+            return;
+        }
+        let mut memory = vec![3u8; 40_000];
+        let title = Title(memory.as_mut_ptr(), memory.len());
+        let object = crate::bufobj::Object::new(title.0 as usize, title.1, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        let mut copy = Shadow::uploaded_copy(object.clone()).unwrap();
+        copy.written_in = 0;
+        let copy = Arc::new(copy);
+        let mut card = vec![0u8; title.1];
+        assert!(object_pages_up(&copy, &object));
+        assert!(object_pages_up(&copy, &object));
+        assert_eq!(sent(&copy, &mut card), title.1 as u64);
+        crate::bufobj::directory_declared(copy.uploaded_object().unwrap());
+        assert!(object.in_class());
+        for _ in 0..3 {
+            // (the program runs, some time after the list was recorded)
+            card[9_000] = 0xee;
+            assert!(!object_pages_up(&copy, &object));
+            owned_upload_whole(&copy, Upload::Written);
+            sent(&copy, &mut card);
+            assert!(card == title.bytes());
+        }
+        drop(memory);
     }
 }
 
