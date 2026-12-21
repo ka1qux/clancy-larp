@@ -580,27 +580,25 @@ const OLD_LIGHT: [(&str, &str); 3] = [("object_detail_distance", "0.75"), ("gras
 
 /// Once, for settings from before 2.0 (`launcher.ini` with no `distances_version`): the title's
 /// `settings.ini` with all three distances as [`OLD_LIGHT`] has them is put back to the title's own,
-/// and said in `logs\launcher.log`. Any other mix was the player's and stays. Saved to `ini`; a file
-/// that could not be written is tried again at the next start.
+/// and said in `logs\launcher.log`. Any other mix was the player's and stays. Saved to `ini` once the
+/// title's data was looked at; where it cannot be yet (no game folder found, a folder moved), or a
+/// file could not be written, it is tried again at the next start.
 pub fn distances_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
     use crate::settings::DISTANCES_VERSION;
     if s.get("distances_version") == DISTANCES_VERSION {
         return;
     }
-    if let Some(l) = layer
-        && let Some(data) = title_data(s, l)
-    {
-        let file = data.join("settings.ini");
-        let text = crate::options::read_text(&file);
-        let number = |v: &str| v.trim().parse::<f64>().ok();
-        let old = OLD_LIGHT.iter().all(|(k, v)| crate::options::value_in(&text, k).is_some_and(|now| number(&now).is_some() && number(&now) == number(v)));
-        if old {
-            let back: Vec<(&str, String)> = OLD_LIGHT.iter().map(|(k, _)| (*k, "default".to_owned())).collect();
-            if crate::options::set_values(&file, &back).is_err() {
-                return;
-            }
-            launcher_log(&l.home, "the draw distances of the old Light profile (0.75, 0.5, 0.75) put back to the game's own");
+    let Some((l, data)) = layer.and_then(|l| title_data(s, l).map(|d| (l, d))) else { return };
+    let file = data.join("settings.ini");
+    let text = crate::options::read_text(&file);
+    let number = |v: &str| v.trim().parse::<f64>().ok();
+    let old = OLD_LIGHT.iter().all(|(k, v)| crate::options::value_in(&text, k).is_some_and(|now| number(&now).is_some() && number(&now) == number(v)));
+    if old {
+        let back: Vec<(&str, String)> = OLD_LIGHT.iter().map(|(k, _)| (*k, "default".to_owned())).collect();
+        if crate::options::set_values(&file, &back).is_err() {
+            return;
         }
+        launcher_log(&l.home, "the draw distances of the old Light profile (0.75, 0.5, 0.75) put back to the game's own");
     }
     s.set("distances_version", DISTANCES_VERSION);
     let _ = s.save(ini);
@@ -1886,6 +1884,13 @@ mod tests {
             distances_back_once(&mut s, Some(&layer), &ini);
             assert_eq!(at("grass_lod").as_deref(), Some("0.5"));
         }
+        // The title's data not found yet: nothing kept, looked at again at the next start.
+        let mut s = Settings::parse("game_dir = D:\\nowhere\r\n");
+        distances_back_once(&mut s, Some(&layer), &ini);
+        assert!(s.get("distances_version").is_empty());
+        let mut s = old();
+        distances_back_once(&mut s, None, &ini);
+        assert!(s.get("distances_version").is_empty());
         // A new install has the version: nothing done.
         assert_eq!(Settings::default().get("distances_version"), crate::settings::DISTANCES_VERSION);
         let _ = std::fs::remove_dir_all(&d);
