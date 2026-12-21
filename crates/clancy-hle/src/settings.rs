@@ -2109,6 +2109,21 @@ mod tests {
         }
     }
 
+    /// Every option's variable keeps the warm manifest but those named here: one left in its
+    /// identity makes a run that has it describe every pipeline again. An option added later is
+    /// placed here or in the manifest's runtime list, by what reads it.
+    #[test]
+    fn every_option_s_variable_is_placed_for_the_warm_manifest() {
+        const IN_THE_IDENTITY: [&str; 1] = ["CLANCY_HDR"];
+        for var in SETTINGS.iter().filter_map(|s| s.env).filter(|v| v.starts_with("CLANCY_")) {
+            assert_eq!(
+                clancy_gpu::pipeline::keeps_warm_manifest(var),
+                !IN_THE_IDENTITY.contains(&var),
+                "{var}: placed otherwise for the warm manifest than listed here"
+            );
+        }
+    }
+
     /// `upscaler_mode` read from a variable of its own, so no other test
     /// or the user's environment can race it.
     fn scale_from_env(value: &str) -> Option<(String, f64)> {

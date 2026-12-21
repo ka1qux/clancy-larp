@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 196] = [
+const RUNTIME_ONLY: [&str; 226] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -515,6 +515,66 @@ const RUNTIME_ONLY: [&str; 196] = [
     // what a pipeline is.
     "CLANCY_INFLATE_CACHE_MB",
     "CLANCY_TEXTURE_HELPERS",
+    // The variables below are the menu's options and the launcher's choices. What the title
+    // describes otherwise under one of them has another key of its own (`super::make::key_of`);
+    // the layer makes the same blob's name of the same key, since none is read by the
+    // translation, the replacements, the root signature or the host's description
+    // (`HostPipeline::make`). The same options set in settings.ini or in F10 were never in
+    // the identity. `CLANCY_HDR` and `CLANCY_RT_OMM` stay in it: the first as decided before,
+    // the second is the translation's and a pipeline flag.
+    //
+    // The title's own state on the CPU: its weather schedule (`clancy_hle::weather`; the
+    // launcher sets it for a preparation alone, whose manifest the game then threw away) and
+    // its first-person view (`clancy_hle::firstperson`).
+    "CLANCY_WEATHER_FIX",
+    "CLANCY_FIRST_PERSON",
+    // The layer's texts, what the title's store says is owned (`clancy_hle`'s `xstore`), and a
+    // test of the launcher's that `clancy.exe` does not read.
+    "CLANCY_LANGUAGE",
+    "CLANCY_OWNED",
+    "CLANCY_LAUNCHER_NVIDIA",
+    // The mouse (`clancy_hle`'s `gameinput`), as the input mapping above.
+    "CLANCY_MOUSE_SENS",
+    "CLANCY_MOUSE_INVERT_Y",
+    // The window's monitor, the display mode the title is told and the swap chain's size
+    // (`crate::monitor`, `crate::dxgi`, `crate::output_mode`), the title's output size in its
+    // settings block, the frame clock (`crate::frame`), the present's interval, and the HUD
+    // planes' viewports (`crate::hud_layout`).
+    "CLANCY_MONITOR",
+    "CLANCY_DISPLAY_SIZE",
+    "CLANCY_RESOLUTION",
+    "CLANCY_FRAME_RATE",
+    "CLANCY_VSYNC",
+    "CLANCY_HUD_PLACEMENT",
+    "CLANCY_HUD_SCALE",
+    // NVIDIA's latency markers and its frame warp (`crate::reflex`, `crate::latewarp`).
+    "CLANCY_REFLEX",
+    "CLANCY_REFLEX_WARP",
+    // Which upscaler and frame generator run in place of the title's, at which scale, and the
+    // layer's own passes after them (`crate::dlss`, `crate::dlssd`, `crate::dlssfg`,
+    // `crate::xefg`, `crate::sharpen`, `crate::planes`), whose pipelines are not the title's.
+    "CLANCY_UPSCALER",
+    "CLANCY_UPSCALER_SCALE",
+    "CLANCY_DLSS_RR",
+    "CLANCY_SHARPENING",
+    "CLANCY_EXPOSURE",
+    "CLANCY_FRAME_GENERATION",
+    "CLANCY_FRAME_GENERATOR",
+    "CLANCY_XESS_FG",
+    // Which of its denoising passes the title dispatches: bytes of its CPU code
+    // (`apps/clancy` `apply_denoiser_patches`).
+    "CLANCY_TITLE_DENOISERS",
+    // The white and the peak of the HDR10 picture (`crate::hdr`): constants of the layer's own
+    // passes and the luminance the title is told.
+    "CLANCY_HDR_PAPER_WHITE",
+    "CLANCY_HDR_MAX_NITS",
+    // Where upload memory lies on an NVIDIA card (`crate::nvapi`) and how many levels streamed
+    // textures drop (`crate::cardmem`): memory.
+    "CLANCY_CVV",
+    "CLANCY_TEXTURE_DETAIL",
+    // Whether the listed graphics pipelines stay resident from the menu on (`super::make`), as
+    // `CLANCY_KEEP_GRAPHICS_PIPELINES`.
+    "CLANCY_PIPELINES_ALL",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -1546,7 +1606,48 @@ mod tests {
         for value in ["1", "0", "probe"] {
             assert_eq!(with(Some(("CLANCY_WATER_DISTURBER_ORDER", value))), base, "CLANCY_WATER_DISTURBER_ORDER={value}");
         }
-        assert_ne!(with(Some(("CLANCY_RESOLUTION", "3840x2160"))), base);
+        assert_ne!(with(Some(("CLANCY_ROOT_FLAGS", "0"))), base);
+    }
+
+    /// The launcher's preparation and the game's start after it share one warm manifest. Both
+    /// environments as `apps/clancy-launcher` `play.rs` makes them: `environment_for`'s for a
+    /// player who set most of its rows, and `preload_environment`'s own on top. The weather fix,
+    /// off in the preparation and not said in the start, gave them two identities, and the game
+    /// described again every pipeline the preparation had gone through.
+    #[test]
+    fn a_preparation_and_the_game_after_it_have_one_identity() {
+        let game = [
+            ("CLANCY_GAME_DIR", "D:\\game"),
+            ("CLANCY_DATA_DIR", "D:\\clancy\\data"),
+            ("CLANCY_CACHE_DIR", "D:\\clancy\\cache"),
+            ("CLANCY_SHADER_REPLACE", "D:\\clancy\\bin\\shader-replace"),
+            ("CLANCY_SKIP_INTRO", "1"),
+            ("CLANCY_DISPLAY_SIZE", "host"),
+            ("CLANCY_RESOLUTION", "2560x1440"),
+            ("CLANCY_MONITOR", "\\\\.\\DISPLAY2"),
+            ("CLANCY_FSR_PATH", "D:\\clancy\\bin\\fsr"),
+            ("CLANCY_FRAME_RATE", "75"),
+            ("CLANCY_RT_OMM", "0"),
+            ("CLANCY_PIPELINES_ALL", "1"),
+            ("CLANCY_SHADER_THREADS", "6"),
+            ("CLANCY_OWNED", "9NBLGGH00001"),
+        ];
+        let preparation = [("CLANCY_PRELOAD", "1"), ("CLANCY_WEATHER_FIX", "0"), ("CLANCY_PRELOAD_WINDOW", "minimized")];
+        let identity = |vars: &[(&str, &str)]| {
+            let mut p = parts();
+            p.env = blob_env(vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let start = identity(&game);
+        assert_eq!(identity(&[&game[..], &preparation].concat()), start);
+        // The fix told off in the start too (its saves not copied yet), or its row on.
+        for weather in ["0", "1"] {
+            assert_eq!(identity(&[&game[..], &[("CLANCY_WEATHER_FIX", weather)]].concat()), start);
+        }
+        // What does change a description still parts them.
+        assert_ne!(identity(&[&game[..], &preparation, &[("CLANCY_RT_WALK_REPLACE", "1")]].concat()), start);
+        let micromaps: Vec<_> = game.iter().copied().filter(|(k, _)| *k != "CLANCY_RT_OMM").collect();
+        assert_ne!(identity(&micromaps), start);
     }
 
     /// A test harness gives each run its own script file; the path is no input
