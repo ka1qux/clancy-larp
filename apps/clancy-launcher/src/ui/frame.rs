@@ -246,7 +246,7 @@ impl App {
             }
         }
         // Above it the top supporters, three rows in sight running upward through all of them
-        // (still under the pointer): a medal, the name, the amount.
+        // (still under the pointer): a medal and the name.
         let shown = self.donors.0.len().min(3);
         let podium = Rect::from_min_max(pos2(card.left(), card.top() - 12.0 - 26.0 - 24.0 * shown as f32), pos2(card.right(), card.top() - 12.0));
         if card.top() >= below {
@@ -302,10 +302,8 @@ impl App {
                 clip.circle_filled(medal, 8.0, medal_colour(n));
                 let number = FontId::new(pt(7.5), eframe::egui::FontFamily::Name("cond".into()));
                 clip.text(medal, Align2::CENTER_CENTER, (n + 1).to_string(), number, if n < 3 { c::MEDAL_INK } else { c::TEXT });
-                let amount = clip.text(pos2(podium.right() - 12.0, y), Align2::RIGHT_CENTER, donors::reais(d.cents), small(), c::SUB);
-                let room = (amount.left() - 8.0) - (medal.x + 14.0);
                 let name = ui.fonts_mut(|f| f.layout(d.name.clone(), strong(), c::TEXT, f32::INFINITY));
-                let names = clip.with_clip_rect(Rect::from_min_max(pos2(medal.x + 14.0, rows.top()), pos2(medal.x + 14.0 + room, rows.bottom())).intersect(rows));
+                let names = clip.with_clip_rect(Rect::from_min_max(pos2(medal.x + 14.0, rows.top()), pos2(podium.right() - 12.0, rows.bottom())).intersect(rows));
                 names.galley(pos2(medal.x + 14.0, y - name.size().y / 2.0), name, c::TEXT);
             }
             // Drawn again only while a name slides, and when the next one is due.
