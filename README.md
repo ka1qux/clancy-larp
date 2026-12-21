@@ -454,11 +454,13 @@ text and change nothing:
   ```text
   shader_threads	1
   dlss_int8	1
+  prompts	1
   ```
 
   `shader_threads`: `CLANCY_SHADER_THREADS`, the most threads that prepare
   shaders and pipelines; `dlss_int8`: `CLANCY_DLSS_INT8`, the DLSS INT8
-  package's loading (experimental, off unless asked; see
+  package's loading (experimental, off unless asked); `prompts`: the button
+  prompt looks the settings catalog offers (see
   [docs/environment-variables.md](docs/environment-variables.md)).
 
 ## Troubleshooting
