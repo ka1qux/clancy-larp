@@ -72,7 +72,7 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 
 ### Native keyboard and mouse controls (launcher, 1.8.5)
 
-The launcher's **Game and mods > Mods** page has an optional **Native keyboard and mouse** switch, off by default. Turned on, the launcher downloads the truekeys release it pins (its zip and each file checked against their SHA-256, kept in `bin\truekeys`) and runs its installer on the game's folder: keys then send the game's own actions, with the right keys on screen for the state you are in (on foot, driving, flying, menus). Clancy's own keyboard and mouse to controller mapping is off for the game while it is installed (`CLANCY_CONTROLS=pad`). **With it the game does not switch to a controller**: it is for keyboard and mouse players. Turned off, its uninstall puts the game's files back.
+The launcher's **Mods** page has an optional **Native keyboard and mouse** switch, off by default. Turned on, the launcher downloads the truekeys release it pins (its zip and each file checked against their SHA-256, kept in `bin\truekeys`) and runs its installer on the game's folder: keys then send the game's own actions, with the right keys on screen for the state you are in (on foot, driving, flying, menus). Clancy's own keyboard and mouse to controller mapping is off for the game while it is installed (`CLANCY_CONTROLS=pad`). **With it the game does not switch to a controller**: it is for keyboard and mouse players. Turned off, its uninstall puts the game's files back.
 
 While it is on, **Controls > Keys** lists 26 functions with their keys: click a key cap and press the new key (Esc gives up). The two keys swap everything they do in `truekeys.ini`, in every state, and a running game takes the change within a second; **Default keys** swaps them back.
 
@@ -119,7 +119,7 @@ Enhanced `clancy.exe` includes **native HID support** over **both USB and Blueto
 
 ## 3. Other Controllers via SDL3 (Switch Pro, 8BitDo, Generic Bluetooth/USB Pads)
 
-**With the launcher (1.7 and later):** *Controls > Nintendo and other controllers* fetches SDL 3.4.22 into `Clancy\bin\sdl` (SHA-256 checked) and has the game read pads through it; turning it off goes back to XInput. That covers the steps below. The **Nintendo Switch 2 Pro Controller** works over a **USB cable** only (SDL has no Bluetooth support for it on Windows yet).
+**With the launcher (1.7 and later):** *Controls > Gamepad > Nintendo and other controllers* fetches SDL 3.4.22 into `Clancy\bin\sdl` (SHA-256 checked) and has the game read pads through it; turning it off goes back to XInput. That covers the steps below. The **Nintendo Switch 2 Pro Controller** works over a **USB cable** only (SDL has no Bluetooth support for it on Windows yet).
 
 Without extra files, `clancy.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.
 

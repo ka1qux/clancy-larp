@@ -107,8 +107,8 @@ Clancy runs the Xbox Series game on Windows, using YOUR copy of the game
    the game closes after a while with "Device Lost" (0x887A0005).
    AMD and Intel cards skip this step.
 
-3. In the Clancy Launcher window, on the "Game" page, press "Browse..." and pick the folder of your copy of
-   the game. In the "Status" panel every dot should turn green.
+3. In the Clancy Launcher window, on the "Home" page, press "Browse..." and pick the folder of your copy of
+   the game. Open "Status", on the same page: every dot should turn green.
 
 4. Press  PLAY
 

@@ -276,7 +276,7 @@ pub fn use_console_timers() {
 }
 
 /// The process's priority class above normal when `CLANCY_PRIORITY=above_normal` (the
-/// launcher's Advanced switch): ahead of the desktop's other programs, never ahead of the
+/// launcher's Performance > Processor switch): ahead of the desktop's other programs, never ahead of the
 /// system's own work (audio, input, the display driver), as the high class would be. Off by
 /// default until measured. What was done, for the log.
 pub fn use_game_priority() -> Option<&'static str> {
