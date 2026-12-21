@@ -15,7 +15,9 @@
 //! Greedy, one step of one option at a time: while the predicted frame rate
 //! is under the goal (the target and 5%), the step down that saves the most
 //! card time for each point of picture it loses; then, while it stays over,
-//! the step up that costs the least card time for each point it gains.
+//! the step up that costs the least card time for each point it gains (the
+//! title's own options never over the value the run had: only the upscaler's
+//! mode goes higher).
 //! Steps with measured costs first; a step with an estimated cost (an
 //! option's level in the table, no number) only when those are spent, and
 //! never with `--measured-only`. Each change says which it rests on.
@@ -432,6 +434,9 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
                 let t = &tracks[i];
                 let from = &t.rungs[t.at];
                 let j = (t.at + 1..t.rungs.len()).find(|&j| allowed(from.3.max(t.rungs[j].3), !ask.measured_only))?;
+                if t.key != UPSCALER_MODE && j > t.start {
+                    return None;
+                }
                 let to = &t.rungs[j];
                 let mut moved = tracks.clone();
                 moved[i].at = j;
@@ -575,6 +580,17 @@ mod tests {
         assert_eq!((mode.to.as_str(), mode.reason), ("native", "headroom"));
         assert!(p.reachable);
         assert_eq!(p.limit, "cap");
+    }
+
+    #[test]
+    fn the_titles_options_never_go_over_what_the_run_had() {
+        // Just under the target: a step of the mode, and no shadows raised with what is left.
+        let config = [("upscaler", "fsr"), ("upscaler_mode", "native"), ("frame_rate", "60")];
+        for (fps, card_ms) in [(28.7, 34.1), (60.0, 5.0)] {
+            let p = propose(&result(AMD, "0x1002", fps, Some(card_ms), &config), &ask(30.0)).unwrap();
+            assert!(p.reachable, "{p:?}");
+            assert!(p.changes.iter().all(|c| c.key == UPSCALER_MODE), "{p:?}");
+        }
     }
 
     #[test]
