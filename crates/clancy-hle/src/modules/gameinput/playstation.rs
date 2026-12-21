@@ -1134,6 +1134,36 @@ pub(super) fn present() -> bool {
     mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
 }
 
+/// The PlayStation pad connected now, read from the HID device paths alone:
+/// a DualSense before a DualShock 4 when both are (see [`first_kind`]).
+/// None with `CLANCY_DUALSENSE=0`.
+#[cfg(windows)]
+pub(super) fn present_kind() -> Option<Sony> {
+    if mode() == Mode::Off {
+        return None;
+    }
+    first_kind(hid_paths().iter().filter_map(|path| in_path(&String::from_utf16_lossy(path))))
+}
+
+/// Of the pads found, the one the prompts at the start picture: a
+/// DualSense before a DualShock 4.
+pub(super) fn first_kind(found: impl IntoIterator<Item = Sony>) -> Option<Sony> {
+    found.into_iter().fold(None, |best, pad| match (best, pad) {
+        (Some(Sony::DualSense), _) | (_, Sony::DualSense) => Some(Sony::DualSense),
+        _ => Some(pad),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_dualsense_goes_before_a_dualshock_4_at_the_start() {
+    use Sony::{DualSense, DualShock4};
+    assert_eq!(first_kind([]), None);
+    assert_eq!(first_kind([DualShock4]), Some(DualShock4));
+    assert_eq!(first_kind([DualShock4, DualSense]), Some(DualSense));
+    assert_eq!(first_kind([DualSense, DualShock4]), Some(DualSense));
+}
+
 /// The PlayStation pad a HID device path names by its vendor and product
 /// id: `vid_054c&pid_0ce6` on USB, `vid&0002054c_pid&0ce6` on Bluetooth.
 pub(super) fn in_path(path: &str) -> Option<Sony> {
@@ -1269,6 +1299,8 @@ mod host {
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
         id: u64,
+        /// Which pad it is, from its vendor and product id.
+        model: super::Sony,
         /// The open HID handle (`HANDLE` as `usize`); valid while listed in [`PADS`].
         handle: usize,
         path: Vec<u16>,
@@ -1302,8 +1334,14 @@ mod host {
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
 
-    fn fill_states_at(pads: &[Pad], now: Instant, out: &mut Vec<(u64, PadState)>) {
+    fn fill_states_at(
+        pads: &[Pad],
+        now: Instant,
+        out: &mut Vec<(u64, PadState)>,
+        models: &mut Vec<(u64, super::Sony)>,
+    ) {
         out.clear();
+        models.clear();
         out.extend(pads.iter().filter_map(|pad| {
             let mut state = pad.state?;
             if let Some((buttons, expires)) = pad.touch_pulse
@@ -1313,16 +1351,17 @@ mod host {
             }
             Some((pad.id, state))
         }));
+        models.extend(pads.iter().filter(|pad| pad.state.is_some()).map(|pad| (pad.id, pad.model)));
     }
 
-    fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
-        fill_states_at(pads, Instant::now(), out);
+    fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>, models: &mut Vec<(u64, super::Sony)>) {
+        fill_states_at(pads, Instant::now(), out, models);
     }
 
     /// Fills `out` with the open pads' latest states and connection ids, oldest
     /// connection first, without the pads that are silent or yet to report;
     /// the first call starts looking for them.
-    pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
+    pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>, models: &mut Vec<(u64, super::Sony)>) {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
                 while !RELEASING.load(Ordering::Acquire) {
@@ -1333,7 +1372,7 @@ mod host {
         });
         LazyLock::force(&STARTED);
         let pads = lock();
-        fill_states(&pads, out)
+        fill_states(&pads, out, models)
     }
 
     /// Asks pad `id` (a connection id from [`pads_into`]) to run its motors at
@@ -1412,6 +1451,7 @@ mod host {
     pub(super) fn insert_test_pad(id: u64, releasing: bool) {
         lock().push(Pad {
             id,
+            model: super::Sony::DualSense,
             handle: 0,
             path: Vec::new(),
             mac: None,
@@ -1433,6 +1473,7 @@ mod host {
         };
         let pad = |id, state, touch_pulse| Pad {
             id,
+            model: if id == 1 { super::Sony::DualShock4 } else { super::Sony::DualSense },
             handle: 0,
             path: Vec::new(),
             mac: None,
@@ -1451,7 +1492,10 @@ mod host {
         let pointer = out.as_ptr();
         let capacity = out.capacity();
 
-        fill_states_at(&pads, t0 + Duration::from_millis(20), &mut out);
+        let mut models = Vec::new();
+        fill_states_at(&pads, t0 + Duration::from_millis(20), &mut out, &mut models);
+        // Each pad that reports, with its model.
+        assert_eq!(models, [(1, super::Sony::DualShock4)]);
         assert_eq!(
             out,
             [(
@@ -1466,7 +1510,7 @@ mod host {
         assert_eq!(out.as_ptr(), pointer);
 
         // Once expired, the swipe pulse stops merging automatically even without new HID reports.
-        fill_states_at(&pads, t0 + Duration::from_millis(80), &mut out);
+        fill_states_at(&pads, t0 + Duration::from_millis(80), &mut out, &mut models);
         assert_eq!(out, [(1, state)]);
     }
 
@@ -1671,6 +1715,7 @@ mod host {
                         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                         pads.push(Pad {
                             id,
+                            model: pad,
                             handle: raw,
                             path: path.clone(),
                             mac,
@@ -2686,7 +2731,7 @@ mod tests {
     #[cfg(windows)]
     fn pads() -> Vec<(u64, PadState)> {
         let mut out = Vec::new();
-        pads_into(&mut out);
+        pads_into(&mut out, &mut Vec::new());
         out
     }
 

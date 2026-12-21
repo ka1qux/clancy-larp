@@ -19,6 +19,13 @@
 //! on the copy, and is used only once the globals read the same after the
 //! copy and at the next count, so a count of memory the teardown let go of
 //! says nothing. `CLANCY_CONSTANT_HEAP_WATCH=0` turns it off.
+//!
+//! Where the heap has no room, a block comes from its tail ([`tail`],
+//! `CLANCY_CONSTANT_HEAP_TAIL`): the lines say how much of the tail is in
+//! use, which the bitmap does not show.
+
+mod overflow;
+pub(crate) mod tail;
 
 use std::time::{Duration, Instant};
 
@@ -294,11 +301,47 @@ pub fn watch(blake3_hex: &str, base: usize) {
     }
 }
 
+/// What a block the heap has no room for gets: from the tail, or memory
+/// that is not the heap's.
+fn no_room(tail: bool) -> &'static str {
+    if tail {
+        "a block the heap has no room for comes from its tail (CLANCY_CONSTANT_HEAP_TAIL)"
+    } else {
+        "the title's allocator, with no room, hands out memory that is not the heap's"
+    }
+}
+
+/// What the minute's line adds of the tail: nothing without it.
+fn tail_words(usage: Option<tail::Usage>) -> String {
+    let Some(u) = usage else {
+        return String::new();
+    };
+    if u.given == 0 && u.strangers == 0 && u.no_room == 0 {
+        return "; tail unused".into();
+    }
+    let mut words = format!(
+        "; tail: {} KiB in use of {} MiB open ({} MiB in all), the most {} KiB, {} blocks given",
+        u.used >> 10,
+        u.open >> 20,
+        tail::TAIL >> 20,
+        u.most >> 10,
+        u.given
+    );
+    if u.no_room != 0 {
+        words += &format!(", {} asked with no room left", u.no_room);
+    }
+    if u.strangers != 0 {
+        words += &format!(", {} frees of other memory left alone", u.strangers);
+    }
+    words
+}
+
 /// Says what a change of the alarm is about.
 fn say(change: Change, t: Tally, units: u32) {
     match change {
         Change::Empty => tracing::warn!(
-            "constant heap: no unit is free (of {units} units): the title's allocator, with no room, hands out memory that is not the heap's"
+            "constant heap: no unit is free (of {units} units): {}",
+            no_room(tail::installed())
         ),
         Change::Low => tracing::warn!(
             "constant heap: below a tenth free: {} of {units} units ({:.1}%, {} KiB), longest free run {} units",
@@ -313,11 +356,12 @@ fn say(change: Change, t: Tally, units: u32) {
             percent(t.free, units)
         ),
         Change::Short => tracing::warn!(
-            "constant heap: no free run of {SHORT_RUN} units ({} KiB) left: the longest is {} units, with {} of {units} free ({:.1}%); a block that long gets memory that is not the heap's",
+            "constant heap: no free run of {SHORT_RUN} units ({} KiB) left: the longest is {} units, with {} of {units} free ({:.1}%); for a block that long {}",
             kib(SHORT_RUN),
             t.longest,
             t.free,
-            percent(t.free, units)
+            percent(t.free, units),
+            no_room(tail::installed())
         ),
         Change::Long => tracing::info!(
             "constant heap: a free run of {} units again (the longest)",
@@ -391,11 +435,12 @@ unsafe fn run(base: usize, table: ConstantHeap) {
         if said_made != Some((g.words_at, g.units)) {
             said_made = Some((g.words_at, g.units));
             tracing::info!(
-                "constant heap: watched, {} units of {UNIT} bytes ({} KiB; the heap says {} KiB), a bitmap of {} words",
+                "constant heap: watched, {} units of {UNIT} bytes ({} KiB; the heap says {} KiB), a bitmap of {} words; {}",
                 g.units,
                 kib(g.units),
                 g.heap_bytes >> 10,
-                g.words
+                g.words,
+                if tail::installed() { "a tail for when it has no room" } else { "no tail" }
             );
         }
         // The count before this one, now that this one finds its heap still
@@ -413,7 +458,7 @@ unsafe fn run(base: usize, table: ConstantHeap) {
             since = Instant::now();
             if let Some((low, units)) = lowest.take() {
                 tracing::info!(
-                    "constant heap: free {} of {units} units ({:.1}%, {} KiB), the fewest in the last minute {} ({:.1}%, longest run then {}); longest free run now {}; {samples} counts, the slowest {} us",
+                    "constant heap: free {} of {units} units ({:.1}%, {} KiB), the fewest in the last minute {} ({:.1}%, longest run then {}); longest free run now {}; {samples} counts, the slowest {} us{}",
                     t.free,
                     percent(t.free, units),
                     kib(t.free),
@@ -421,7 +466,8 @@ unsafe fn run(base: usize, table: ConstantHeap) {
                     percent(low.free, units),
                     low.longest,
                     t.longest,
-                    slowest.as_micros()
+                    slowest.as_micros(),
+                    tail_words(tail::usage())
                 );
             }
             samples = 0;
@@ -504,6 +550,21 @@ mod tests {
         // Both at once, the free units' first.
         let mut alarm = Alarm::default();
         assert_eq!(alarm.sample(Tally { free: 0, longest: 0 }, units), [Some(Change::Empty), Some(Change::Short)]);
+    }
+
+    #[test]
+    fn the_minute_line_says_the_tails_use_only_with_the_tail() {
+        assert_eq!(tail_words(None), "");
+        let unused = tail::Usage { open: 0, used: 0, most: 0, given: 0, strangers: 0, no_room: 0 };
+        assert_eq!(tail_words(Some(unused)), "; tail unused");
+        let used = tail::Usage { open: 8 << 20, used: 300 << 10, most: 5 << 20, given: 1234, ..unused };
+        assert_eq!(
+            tail_words(Some(used)),
+            "; tail: 300 KiB in use of 8 MiB open (32 MiB in all), the most 5120 KiB, 1234 blocks given"
+        );
+        let spent = tail::Usage { no_room: 3, strangers: 1, ..used };
+        assert!(tail_words(Some(spent)).ends_with(", 3 asked with no room left, 1 frees of other memory left alone"));
+        assert!(no_room(true).contains("tail") && !no_room(false).contains("tail"));
     }
 
     #[test]

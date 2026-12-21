@@ -32,6 +32,9 @@ use super::{
 #[cfg(windows)]
 mod pad_cursor;
 
+/// `clancy controls-catalog`, `controls-set` and `controls-reset`.
+pub mod commands;
+
 #[cfg(windows)]
 pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
 
@@ -625,6 +628,80 @@ struct Bindings {
     flight: FlightBinds,
 }
 
+/// The key names [`parse_vk`] takes besides a single letter or digit and `0x<hex>`, by
+/// virtual key, in upper case (the match ignores case). The first is not always the one
+/// [`vk_name`] writes.
+const KEY_NAMES: &[(u8, &[&str])] = &[
+    (0x01, &["MOUSE1", "LMB", "LEFTMOUSE"]),
+    (0x02, &["MOUSE2", "RMB", "RIGHTMOUSE"]),
+    (0x04, &["MOUSE3", "MMB"]),
+    (0x05, &["MOUSE4", "XBUTTON1"]),
+    (0x06, &["MOUSE5", "XBUTTON2"]),
+    (0x20, &["SPACE", "SPACEBAR"]),
+    (0x10, &["SHIFT"]),
+    (0xA0, &["LSHIFT", "LEFT_SHIFT", "LEFTSHIFT"]),
+    (0xA1, &["RSHIFT", "RIGHT_SHIFT", "RIGHTSHIFT"]),
+    (0x11, &["CTRL", "CNTRL", "CONTROL"]),
+    (0xA2, &["LCTRL", "LCONTROL", "LEFT_CTRL", "LEFTCTRL"]),
+    (0xA3, &["RCTRL", "RCONTROL", "RIGHT_CTRL", "RIGHTCTRL"]),
+    (0x12, &["ALT", "MENU"]),
+    (0xA4, &["LALT", "LMENU", "LEFT_ALT", "LEFTALT"]),
+    (0xA5, &["RALT", "RMENU", "RIGHT_ALT", "RIGHTALT"]),
+    (0x09, &["TAB"]),
+    (0x0D, &["ENTER", "RETURN"]),
+    (0x1B, &["ESC", "ESCAPE"]),
+    (0x08, &["BACKSPACE", "BACK"]),
+    (0x26, &["UP", "ARROW_UP"]),
+    (0x28, &["DOWN", "ARROW_DOWN"]),
+    (0x25, &["LEFT", "ARROW_LEFT"]),
+    (0x27, &["RIGHT", "ARROW_RIGHT"]),
+    (0x14, &["CAPSLOCK", "CAPS"]),
+    (0x2D, &["INSERT", "INS"]),
+    (0x2E, &["DELETE", "DEL"]),
+    (0x24, &["HOME"]),
+    (0x23, &["END"]),
+    (0x21, &["PAGEUP", "PGUP"]),
+    (0x22, &["PAGEDOWN", "PGDN"]),
+    (0x70, &["F1"]),
+    (0x71, &["F2"]),
+    (0x72, &["F3"]),
+    (0x73, &["F4"]),
+    (0x74, &["F5"]),
+    (0x75, &["F6"]),
+    (0x76, &["F7"]),
+    (0x77, &["F8"]),
+    (0x78, &["F9"]),
+    (0x79, &["F10"]),
+    (0x7A, &["F11"]),
+    (0x7B, &["F12"]),
+    (0x60, &["NUM0", "NUMPAD0"]),
+    (0x61, &["NUM1", "NUMPAD1"]),
+    (0x62, &["NUM2", "NUMPAD2"]),
+    (0x63, &["NUM3", "NUMPAD3"]),
+    (0x64, &["NUM4", "NUMPAD4"]),
+    (0x65, &["NUM5", "NUMPAD5"]),
+    (0x66, &["NUM6", "NUMPAD6"]),
+    (0x67, &["NUM7", "NUMPAD7"]),
+    (0x68, &["NUM8", "NUMPAD8"]),
+    (0x69, &["NUM9", "NUMPAD9"]),
+    (0x6A, &["NUMMULTIPLY", "NUMPADMULTIPLY", "NUM*"]),
+    (0x6B, &["NUMADD", "NUMPADADD", "NUMPLUS", "NUM+"]),
+    (0x6D, &["NUMSUBTRACT", "NUMPADSUBTRACT", "NUMMINUS", "NUM-"]),
+    (0x6E, &["NUMDECIMAL", "NUMPADDECIMAL", "NUM."]),
+    (0x6F, &["NUMDIVIDE", "NUMPADDIVIDE", "NUM/"]),
+    (0xBD, &["MINUS", "-"]),
+    (0xBB, &["EQUALS", "PLUS", "="]),
+    (0xBC, &["COMMA", ","]),
+    (0xBE, &["PERIOD", "DOT", "."]),
+    (0xBF, &["SLASH", "/"]),
+    (0xBA, &["SEMICOLON", ";"]),
+    (0xDB, &["LBRACKET", "["]),
+    (0xDD, &["RBRACKET", "]"]),
+    (0xDC, &["BACKSLASH", "\\"]),
+    (0xC0, &["GRAVE", "TILDE", "`"]),
+    (0xDE, &["QUOTE", "'"]),
+];
+
 fn parse_vk(name: &str) -> Option<u8> {
     let s = name.trim().to_ascii_uppercase();
     if s.len() == 1 {
@@ -638,77 +715,10 @@ fn parse_vk(name: &str) -> Option<u8> {
     {
         return Some(v);
     }
-    match s.as_str() {
-        "MOUSE1" | "LMB" | "LEFTMOUSE" => Some(0x01),
-        "MOUSE2" | "RMB" | "RIGHTMOUSE" => Some(0x02),
-        "MOUSE3" | "MMB" => Some(0x04),
-        "MOUSE4" | "XBUTTON1" => Some(0x05),
-        "MOUSE5" | "XBUTTON2" => Some(0x06),
-        "SPACE" | "SPACEBAR" => Some(0x20),
-        "SHIFT" => Some(0x10),
-        "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
-        "RSHIFT" | "RIGHT_SHIFT" | "RIGHTSHIFT" => Some(0xA1),
-        "CTRL" | "CNTRL" | "CONTROL" => Some(0x11),
-        "LCTRL" | "LCONTROL" | "LEFT_CTRL" | "LEFTCTRL" => Some(0xA2),
-        "RCTRL" | "RCONTROL" | "RIGHT_CTRL" | "RIGHTCTRL" => Some(0xA3),
-        "ALT" | "MENU" => Some(0x12),
-        "LALT" | "LMENU" | "LEFT_ALT" | "LEFTALT" => Some(0xA4),
-        "RALT" | "RMENU" | "RIGHT_ALT" | "RIGHTALT" => Some(0xA5),
-        "TAB" => Some(0x09),
-        "ENTER" | "RETURN" => Some(0x0D),
-        "ESC" | "ESCAPE" => Some(0x1B),
-        "BACKSPACE" | "BACK" => Some(0x08),
-        "UP" | "ARROW_UP" => Some(0x26),
-        "DOWN" | "ARROW_DOWN" => Some(0x28),
-        "LEFT" | "ARROW_LEFT" => Some(0x25),
-        "RIGHT" | "ARROW_RIGHT" => Some(0x27),
-        "CAPSLOCK" | "CAPS" => Some(0x14),
-        "INSERT" | "INS" => Some(0x2D),
-        "DELETE" | "DEL" => Some(0x2E),
-        "HOME" => Some(0x24),
-        "END" => Some(0x23),
-        "PAGEUP" | "PGUP" => Some(0x21),
-        "PAGEDOWN" | "PGDN" => Some(0x22),
-        "F1" => Some(0x70),
-        "F2" => Some(0x71),
-        "F3" => Some(0x72),
-        "F4" => Some(0x73),
-        "F5" => Some(0x74),
-        "F6" => Some(0x75),
-        "F7" => Some(0x76),
-        "F8" => Some(0x77),
-        "F9" => Some(0x78),
-        "F10" => Some(0x79),
-        "F11" => Some(0x7A),
-        "F12" => Some(0x7B),
-        "NUM0" | "NUMPAD0" => Some(0x60),
-        "NUM1" | "NUMPAD1" => Some(0x61),
-        "NUM2" | "NUMPAD2" => Some(0x62),
-        "NUM3" | "NUMPAD3" => Some(0x63),
-        "NUM4" | "NUMPAD4" => Some(0x64),
-        "NUM5" | "NUMPAD5" => Some(0x65),
-        "NUM6" | "NUMPAD6" => Some(0x66),
-        "NUM7" | "NUMPAD7" => Some(0x67),
-        "NUM8" | "NUMPAD8" => Some(0x68),
-        "NUM9" | "NUMPAD9" => Some(0x69),
-        "NUMMULTIPLY" | "NUMPADMULTIPLY" | "NUM*" => Some(0x6A),
-        "NUMADD" | "NUMPADADD" | "NUMPLUS" | "NUM+" => Some(0x6B),
-        "NUMSUBTRACT" | "NUMPADSUBTRACT" | "NUMMINUS" | "NUM-" => Some(0x6D),
-        "NUMDECIMAL" | "NUMPADDECIMAL" | "NUM." => Some(0x6E),
-        "NUMDIVIDE" | "NUMPADDIVIDE" | "NUM/" => Some(0x6F),
-        "MINUS" | "-" => Some(0xBD),
-        "EQUALS" | "PLUS" | "=" => Some(0xBB),
-        "COMMA" | "," => Some(0xBC),
-        "PERIOD" | "DOT" | "." => Some(0xBE),
-        "SLASH" | "/" => Some(0xBF),
-        "SEMICOLON" | ";" => Some(0xBA),
-        "LBRACKET" | "[" => Some(0xDB),
-        "RBRACKET" | "]" => Some(0xDD),
-        "BACKSLASH" | "\\" => Some(0xDC),
-        "GRAVE" | "TILDE" | "`" => Some(0xC0),
-        "QUOTE" | "'" => Some(0xDE),
-        _ => None,
-    }
+    KEY_NAMES
+        .iter()
+        .find(|(_, names)| names.contains(&s.as_str()))
+        .map(|&(vk, _)| vk)
 }
 
 fn vk_name(vk: u8) -> String {
@@ -881,16 +891,19 @@ fn place_key(path: &std::path::Path) -> String {
     path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
-fn default_controls_save_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("CLANCY_CONTROLS_INI") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+/// `CLANCY_CONTROLS_INI`, when it names a file.
+fn controls_ini_env() -> Option<String> {
+    std::env::var("CLANCY_CONTROLS_INI").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// Where a `controls.ini` is first written when none was found: `explicit`
+/// (`CLANCY_CONTROLS_INI`), else the Clancy folder (the parent of a `bin` folder
+/// that holds `exe`), else the folder of `exe`, else the working folder.
+fn controls_save_place(explicit: Option<&str>, exe: Option<&Path>) -> PathBuf {
+    if let Some(explicit) = explicit {
+        return PathBuf::from(explicit);
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(bin) = exe.parent()
-    {
+    if let Some(bin) = exe.and_then(Path::parent) {
         if bin
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
@@ -901,6 +914,46 @@ fn default_controls_save_path() -> PathBuf {
         return bin.join("controls.ini");
     }
     PathBuf::from("controls.ini")
+}
+
+fn default_controls_save_path() -> PathBuf {
+    controls_save_place(controls_ini_env().as_deref(), std::env::current_exe().ok().as_deref())
+}
+
+/// The places a `controls.ini` is looked for, in order ([`controls_candidates`]):
+/// `explicit` (`CLANCY_CONTROLS_INI`); the Clancy folder (the parent of the folder
+/// of `exe`) and its `data\7952987A`; the folder of `exe`; `cwd`; the folder of the
+/// title's `settings` file.
+fn controls_places(explicit: Option<&str>, exe: Option<&Path>, cwd: Option<&Path>, settings: &Path) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = explicit.map(PathBuf::from).into_iter().collect();
+    if let Some(exe) = exe {
+        if let Some(root) = exe.parent().and_then(|p| p.parent()) {
+            candidates.push(root.join("controls.ini"));
+            candidates.push(root.join("data").join("7952987A").join("controls.ini"));
+        }
+        if let Some(bin) = exe.parent() {
+            candidates.push(bin.join("controls.ini"));
+        }
+    }
+    if let Some(cwd) = cwd {
+        candidates.push(cwd.join("controls.ini"));
+    }
+    controls_candidates(candidates, settings)
+}
+
+/// The `controls.ini` the game reads, as it looks for it ([`controls_places`],
+/// this process's `clancy.exe` and working folder, `settings` the title's
+/// settings file): the first that can be read, with its text, else where the
+/// game writes one first ([`controls_save_place`]) and none.
+pub(crate) fn find_controls(settings: &Path) -> (PathBuf, Option<String>) {
+    let explicit = controls_ini_env();
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let places = controls_places(explicit.as_deref(), exe.as_deref(), cwd.as_deref(), settings);
+    match first_controls(&places).0 {
+        Some((path, text)) => (path, Some(text)),
+        None => (controls_save_place(explicit.as_deref(), exe.as_deref()), None),
+    }
 }
 
 /// The walk keys: `walk` in controls.ini, else `CLANCY_WALK_KEY`, else none.
@@ -1189,26 +1242,12 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut raw_text = String::new();
         let mut loaded_path: Option<PathBuf> = None;
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(explicit) = std::env::var("CLANCY_CONTROLS_INI") {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(root) = exe.parent().and_then(|p| p.parent()) {
-                candidates.push(root.join("controls.ini"));
-                candidates.push(root.join("data").join("7952987A").join("controls.ini"));
-            }
-            if let Some(bin) = exe.parent() {
-                candidates.push(bin.join("controls.ini"));
-            }
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("controls.ini"));
-        }
-        let candidates = controls_candidates(candidates, &crate::runtime::title().settings_file());
+        let candidates = controls_places(
+            controls_ini_env().as_deref(),
+            std::env::current_exe().ok().as_deref(),
+            std::env::current_dir().ok().as_deref(),
+            &crate::runtime::title().settings_file(),
+        );
         let (found, tried) = first_controls(&candidates);
         if let Some((path, text)) = found {
             custom = parse_ini_text(&text);
@@ -1252,32 +1291,18 @@ fn store() -> &'static Mutex<LiveStore> {
         {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
-        // A file from before the vehicle keys (no radio nor headlights line), as the load finds it.
-        let before_vehicle_keys = !has_binding(&custom, "radio_wheel") && !has_binding(&custom, "headlights");
-        let profile = load_profile(&mut raw_text, &mut custom);
+        let settled = settle_loaded(
+            &mut raw_text,
+            &mut custom,
+            std::env::var("CLANCY_KEYBOARD_DRIVING").ok().as_deref(),
+        );
+        if settled.driving_on_again {
+            tracing::info!(
+                "keyboard driving: on again (this Classic PC controls.ini, from before the vehicle keys, was read as Custom until 1.7.5, which turned it off)"
+            );
+        }
+        let (profile, keyboard_driving) = (settled.profile, settled.keyboard_driving);
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
-        let written = custom.get("keyboard_driving").map(|v| on_off(v));
-        let keyboard_driving = if let Some(on) = written {
-            if turned_off_by_misread(on, before_vehicle_keys, profile) {
-                tracing::info!(
-                    "keyboard driving: on again (this Classic PC controls.ini, from before the vehicle keys, was read as Custom until 1.7.5, which turned it off)"
-                );
-                custom.insert("keyboard_driving".to_owned(), "1".to_owned());
-                raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], "1");
-                true
-            } else {
-                on
-            }
-        } else if let Ok(v) = std::env::var("CLANCY_KEYBOARD_DRIVING") {
-            v.trim() == "1"
-        } else {
-            // Preserve the resolved option if the user later changes profile or rebinds a key.
-            let on = profile == Profile::Classic;
-            let value = if on { "1" } else { "0" };
-            custom.insert("keyboard_driving".to_owned(), value.to_owned());
-            raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
-            on
-        };
         let env_f32 = |name: &str| {
             std::env::var(name)
                 .ok()
@@ -1516,16 +1541,23 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
     };
-    match configured_keys(&guard.entries, meta.binding_names()) {
-        Some(keys) if keys.is_empty() => "(unbound)".to_owned(),
-        Some(keys) => keys.into_iter().map(vk_name).collect::<Vec<_>>().join(", "),
-        None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
-            if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
-        }
-        None if meta.default_text == "none" => "(unbound)".to_owned(),
-        None => meta.default_text.to_owned(),
+    let keys = bound_keys_in(&guard.entries, meta);
+    if keys.is_empty() { "(unbound)".to_owned() } else { keys_text(&keys) }
+}
+
+/// The keys an action has with the file's `entries`: the ones it names, else
+/// the built-in ones (`walk`: `CLANCY_WALK_KEY`'s); empty when unbound.
+fn bound_keys_in(entries: &HashMap<String, String>, meta: &ControlMeta) -> Vec<u8> {
+    match configured_keys(entries, meta.binding_names()) {
+        Some(keys) => keys,
+        None if meta.key == "walk" => walk_keys(entries),
+        None => meta.default_text.split(',').filter_map(|part| parse_vk(part.trim())).collect(),
     }
+}
+
+/// Keys as the file keeps them: their names, apart by `, `.
+fn keys_text(keys: &[u8]) -> String {
+    keys.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>().join(", ")
 }
 
 pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, PathBuf), String> {
@@ -1536,12 +1568,8 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
     let vk = normalize_rebind_vk(raw_vk);
     let name = vk_name(vk);
     let path = mutate_and_save(|s| {
-        for &alias in meta.aliases {
-            s.entries.remove(alias);
-        }
-        s.entries.insert(meta.key.to_owned(), name.clone());
-        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
-        mark_custom(s);
+        bind_in(&mut s.raw_text, &mut s.entries, meta, &name);
+        s.profile = Profile::Custom;
     })?;
     Ok((name, path))
 }
@@ -1552,12 +1580,8 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
     mutate_and_save(|s| {
-        for &alias in meta.aliases {
-            s.entries.remove(alias);
-        }
-        s.entries.insert(meta.key.to_owned(), "none".to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, "none");
-        mark_custom(s);
+        bind_in(&mut s.raw_text, &mut s.entries, meta, "none");
+        s.profile = Profile::Custom;
     })
 }
 
@@ -2034,10 +2058,112 @@ fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) ->
     profile
 }
 
+/// What the load made of a `controls.ini` ([`settle_loaded`]).
+pub(crate) struct Settled {
+    pub(crate) profile: Profile,
+    pub(crate) keyboard_driving: bool,
+    /// Keyboard driving written off by a misread and turned on again ([`turned_off_by_misread`]).
+    pub(crate) driving_on_again: bool,
+}
+
+/// What the load does to a `controls.ini`'s text and entries before anything
+/// reads or edits them, in the game and in `clancy controls-*` alike: the
+/// profile resolved ([`load_profile`]), and `keyboard_driving` written where
+/// the file lacks it (as the profile has it, unless `env_driving`,
+/// `CLANCY_KEYBOARD_DRIVING`, says) or turned on again where a misread turned
+/// it off. A later change of profile or of one key keeps it.
+pub(crate) fn settle_loaded(
+    raw_text: &mut String,
+    entries: &mut HashMap<String, String>,
+    env_driving: Option<&str>,
+) -> Settled {
+    // A file from before the vehicle keys (no radio nor headlights line), as the load finds it.
+    let before_vehicle_keys = !has_binding(entries, "radio_wheel") && !has_binding(entries, "headlights");
+    let profile = load_profile(raw_text, entries);
+    let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+    let written = entries.get("keyboard_driving").map(|v| on_off(v));
+    let mut driving_on_again = false;
+    let keyboard_driving = if let Some(on) = written {
+        if turned_off_by_misread(on, before_vehicle_keys, profile) {
+            driving_on_again = true;
+            entries.insert("keyboard_driving".to_owned(), "1".to_owned());
+            *raw_text = upsert_ini_key(raw_text, "keyboard_driving", &[], "1");
+            true
+        } else {
+            on
+        }
+    } else if let Some(v) = env_driving {
+        v.trim() == "1"
+    } else {
+        // Preserve the resolved option if the user later changes profile or rebinds a key.
+        let on = profile == Profile::Classic;
+        let value = if on { "1" } else { "0" };
+        entries.insert("keyboard_driving".to_owned(), value.to_owned());
+        *raw_text = upsert_ini_key(raw_text, "keyboard_driving", &[], value);
+        on
+    };
+    Settled { profile, keyboard_driving, driving_on_again }
+}
+
+/// The file's `profile` line and entry set to `p` (nothing else changes).
+fn set_profile_in(raw_text: &mut String, entries: &mut HashMap<String, String>, p: Profile) {
+    entries.insert("profile".to_owned(), p.as_str().to_owned());
+    *raw_text = upsert_ini_key(raw_text, "profile", &[], p.as_str());
+}
+
+/// One action's keys set to `value` (a key text as the file keeps it, `none`
+/// for unbound) under its own name, its aliases taken out, and the profile made
+/// Custom: an edit of one key, from F10 or `clancy controls-set`. Only the
+/// lines of that action and the profile's change.
+fn bind_in(raw_text: &mut String, entries: &mut HashMap<String, String>, meta: &ControlMeta, value: &str) {
+    for &alias in meta.aliases {
+        entries.remove(alias);
+    }
+    entries.insert(meta.key.to_owned(), value.to_owned());
+    *raw_text = upsert_ini_key(raw_text, meta.key, meta.aliases, value);
+    set_profile_in(raw_text, entries, Profile::Custom);
+}
+
+/// The profile whose keys a reset under `profile` goes back to: its own for a
+/// preset; Classic PC, the default profile, under Custom (as F10's "Reset to
+/// defaults" does).
+fn reset_source(profile: Profile) -> Profile {
+    if profile == Profile::Custom { Profile::Classic } else { profile }
+}
+
+/// One action back to the keys of `profile`'s [`reset_source`] (`clancy
+/// controls-reset`): the preset's where it names the action, else the built-in
+/// ones (its lines, aliases too, taken out). The profile stays, written out so
+/// the next load does not read it otherwise.
+fn reset_in(raw_text: &mut String, entries: &mut HashMap<String, String>, meta: &ControlMeta, profile: Profile) {
+    for &alias in meta.aliases {
+        entries.remove(alias);
+    }
+    match reset_source(profile).preset().iter().find(|(k, _)| *k == meta.key) {
+        Some(&(_, value)) => {
+            entries.insert(meta.key.to_owned(), value.to_owned());
+            *raw_text = upsert_ini_key(raw_text, meta.key, meta.aliases, value);
+        }
+        None => {
+            entries.remove(meta.key);
+            let names: Vec<&str> = std::iter::once(meta.key).chain(meta.aliases.iter().copied()).collect();
+            *raw_text = remove_ini_keys(raw_text, &names);
+        }
+    }
+    set_profile_in(raw_text, entries, profile);
+}
+
+/// Every action back to the keys of `profile`'s [`reset_source`]: its preset
+/// written again ([`apply_profile_to`], the file's own lines too), the profile
+/// kept. Other options stay.
+fn reset_all_in(raw_text: &mut String, entries: &mut HashMap<String, String>, profile: Profile) {
+    apply_profile_to(raw_text, entries, reset_source(profile));
+    set_profile_in(raw_text, entries, profile);
+}
+
 fn set_profile_entry(s: &mut LiveStore, p: Profile) {
     s.profile = p;
-    s.entries.insert("profile".to_owned(), p.as_str().to_owned());
-    s.raw_text = upsert_ini_key(&s.raw_text, "profile", &[], p.as_str());
+    set_profile_in(&mut s.raw_text, &mut s.entries, p);
 }
 
 /// Any edit of a single binding makes the profile Custom.
@@ -2058,8 +2184,7 @@ fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>
             *raw_text = upsert_ini_key(raw_text, k, &[], v);
         }
     }
-    entries.insert("profile".to_owned(), p.as_str().to_owned());
-    *raw_text = upsert_ini_key(raw_text, "profile", &[], p.as_str());
+    set_profile_in(raw_text, entries, p);
 }
 
 /// The active profile.
