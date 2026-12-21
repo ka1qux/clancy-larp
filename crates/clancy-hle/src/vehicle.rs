@@ -10,9 +10,10 @@
 //!   the mouse's left / right buttons are the right / left shoulders.
 //!   `gameinput::mouse` applies it; [`seat`] tells it where the player sits.
 //! - Pilot-seat flight keys (`flight_*` / `flight_gear` in `controls.ini`,
-//!   bound by the Classic PC controls profile, unbound by default): in the
-//!   pilot's seat of a plane or helicopter the keys send the game's aircraft
-//!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
+//!   bound by the Classic and Modern PC controls profiles, unbound in a
+//!   Custom file without them): in the pilot's seat of a plane or helicopter
+//!   the keys send the game's aircraft pad inputs (W / S throttle, A / D
+//!   rudder, numpad or IJKL pitch and roll, ...);
 //!   [`seat`]'s `AircraftPilot` turns them on.
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
 //!   or `CLANCY_VEHICLE_AUTO_CENTER=0`): the call to the follow camera's
