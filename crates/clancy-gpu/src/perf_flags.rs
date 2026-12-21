@@ -266,6 +266,15 @@ pub(crate) fn rt_live_pages() -> bool {
     asked_once(&ON, "CLANCY_RT_LIVE_PAGES", "host ray tracing: the table of bottom levels made again by changed pages")
 }
 
+/// Of a buffer object whose write lock closes, only the 4 KiB pages that
+/// changed go up to its copy (`CLANCY_BUFOBJ_PAGES=1`, off by default;
+/// `crate::pagesums`).
+#[inline]
+pub(crate) fn bufobj_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    asked_once(&ON, "CLANCY_BUFOBJ_PAGES", "only the changed pages of a buffer object go up at a lock's close")
+}
+
 /// An opt-in switch (`CLANCY_OPT_SKIP_UNTOUCHED_LISTS`, `CLANCY_RETIRE_HOLD`):
 /// on only with `1` or `on`.
 fn skip_untouched_asked(value: Option<&std::ffi::OsStr>) -> bool {

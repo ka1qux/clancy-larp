@@ -9820,14 +9820,9 @@ impl Host {
                 });
             }
             for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                let (to, from) = (&send.copy.buffer, &send.upload);
+                copies.extend(send.copies().map(|(offset, at, len)| CopyRef { class, to, from, offset, at, len }));
             }
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
@@ -9952,13 +9947,17 @@ impl Host {
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
                 .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
+                .flat_map(|send| {
+                    let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                    let (to, from) = (&send.copy.buffer, &send.upload);
+                    send.copies().map(move |(offset, at, len)| CopyUp {
+                        class,
+                        to: to.clone(),
+                        from: from.clone(),
+                        offset,
+                        at,
+                        len,
+                    })
                 })
                 .collect();
             self.copy_send(number, &copies);
