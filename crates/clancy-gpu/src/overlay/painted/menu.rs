@@ -12,9 +12,9 @@
 //! picture is handed to the overlay ([`show`]); [`hide`] takes it off, and no picture painted
 //! for a menu since closed is shown after it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
 
 use super::canvas::{Align, Canvas, Face, Type, measure, rounded_cover};
 use super::medium::{ACCENT, AMBER, LABEL, LINE, QUIET, SOFT, WHITE, ty};
@@ -94,8 +94,6 @@ pub struct Menu {
     /// to be kept in sight (moved by the keys) or the list left where the wheel put it.
     pub scroll: f32,
     pub follow: bool,
-    /// What the pointer is over.
-    pub hover: Option<Hit>,
     /// What the row picked is and does, and notes on it (a warning, then after a tab plain help).
     pub help_title: String,
     pub help_text: String,
@@ -198,7 +196,6 @@ struct Pen<'a> {
     c: &'a mut Canvas,
     k: f32,
     hits: Vec<(Rect, Hit)>,
-    hover: Option<Hit>,
 }
 
 impl Pen<'_> {
@@ -242,23 +239,24 @@ impl Pen<'_> {
         self.hits.push((rect, hit));
     }
 
-    fn hovered(&self, hit: Hit) -> bool {
-        self.hover == Some(hit)
-    }
-
-    /// `text` cut with "…" to fit `room`.
+    /// `text` cut with "…" to fit `room` (the longest cut that fits, found by halves).
     fn fit(&self, t: Type, text: &str, room: f32) -> String {
         if self.wide(t, text) <= room {
             return text.to_owned();
         }
         let chars: Vec<char> = text.chars().collect();
-        for n in (0..chars.len()).rev() {
-            let cut = chars[..n].iter().collect::<String>().trim_end().to_owned() + "\u{2026}";
-            if self.wide(t, &cut) <= room {
-                return cut;
+        let cut = |n: usize| chars[..n].iter().collect::<String>().trim_end().to_owned() + "\u{2026}";
+        // The most characters kept with the cut fitting: `lo` fits (or is none), `hi` does not.
+        let (mut lo, mut hi) = (0, chars.len());
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if self.wide(t, &cut(mid)) <= room {
+                lo = mid;
+            } else {
+                hi = mid;
             }
         }
-        String::new()
+        if lo == 0 && self.wide(t, &cut(0)) > room { String::new() } else { cut(lo) }
     }
 
     /// `text` broken into lines no wider than `room` (between words, or between the letters of
@@ -338,7 +336,7 @@ pub(super) fn paint(m: &Menu, output: (u32, u32)) -> (Canvas, Shown) {
     let (k, tall) = metrics(output, m.text);
     let (w, h) = ((WIDTH * k).ceil() as u32, (tall * k).floor().max(1.0) as u32);
     let mut c = Canvas::new(w, h);
-    let mut pen = Pen { c: &mut c, k, hits: Vec::new(), hover: m.hover };
+    let mut pen = Pen { c: &mut c, k, hits: Vec::new() };
     let (left, right) = (PAD, WIDTH - PAD);
     let inner = right - left;
     pen.hit((0.0, 0.0, WIDTH, tall), Hit::Card);
@@ -350,12 +348,8 @@ pub(super) fn paint(m: &Menu, output: (u32, u32)) -> (Canvas, Shown) {
     pen.write(left, baseline, BRAND, ACCENT, Align::Left, "CLANCY");
     pen.write(left + name + 5.0, baseline, SMALL, LABEL, Align::Left, env!("CARGO_PKG_VERSION"));
     let close = (right - 16.0, y - 2.0, 18.0, 18.0);
-    let over_close = pen.hovered(Hit::Close);
-    if over_close {
-        pen.rect(close, 9.0, LINE, 0.12);
-    }
     let (cx, cy) = (close.0 + 9.0, close.1 + 9.0);
-    let cross = if over_close { WHITE } else { LABEL };
+    let cross = LABEL;
     for (a, b) in [((-3.6, -3.6), (3.6, 3.6)), ((-3.6, 3.6), (3.6, -3.6))] {
         pen.c.polyline(&[((cx + a.0) * k, (cy + a.1) * k), ((cx + b.0) * k, (cy + b.1) * k)], &[cross], 1.5 * k, 1.0);
     }
@@ -382,13 +376,12 @@ pub(super) fn paint(m: &Menu, output: (u32, u32)) -> (Canvas, Shown) {
             y += tab_h + tab_gap;
         }
         let rect = (x, y, tw, tab_h);
-        let over = pen.hovered(Hit::Tab(i));
         let ink = if i == m.tab {
             pen.rect(rect, 5.0, ACCENT, 0.92);
             WHITE
         } else {
-            pen.rect(rect, 5.0, LINE, if over { 0.15 } else { 0.06 });
-            if over { WHITE } else { SOFT }
+            pen.rect(rect, 5.0, LINE, 0.06);
+            SOFT
         };
         pen.write(x + 9.0, y + 14.0, TAB, ink, Align::Left, &name);
         pen.hit(rect, Hit::Tab(i));
@@ -431,15 +424,11 @@ pub(super) fn paint(m: &Menu, output: (u32, u32)) -> (Canvas, Shown) {
         for &n in row {
             let (i, key, word, cap, total) = &buttons[n];
             let x0 = x;
-            let over = pen.hovered(Hit::Button(*i));
             let cap_rect = (x0, mid - 8.0, *cap, 16.0);
-            if over {
-                pen.rect(cap_rect, 4.0, LINE, 0.14);
-            }
             pen.ring(cap_rect, 4.0, LINE, 0.45);
             let key_w = pen.wide(CAP, key);
             pen.write(x0 + (cap - key_w) / 2.0, mid + 3.6, CAP, WHITE, Align::Left, key);
-            pen.write(x0 + cap + 5.0, mid + 4.0, FOOT, if over { WHITE } else { LABEL }, Align::Left, word);
+            pen.write(x0 + cap + 5.0, mid + 4.0, FOOT, LABEL, Align::Left, word);
             pen.hit((x0 - 3.0, mid - 10.0, total + 6.0, 20.0), Hit::Button(*i));
             x = x0 + total + 14.0;
         }
@@ -538,12 +527,75 @@ pub(super) fn paint(m: &Menu, output: (u32, u32)) -> (Canvas, Shown) {
 
     let Pen { hits, .. } = pen;
     let card = (0.0, 0.0, w as f32, h as f32);
-    let r = RADIUS * k;
-    c.round_ring(card, r, (0.9 * k).max(1.0), LINE, 0.10);
-    // The ground under it all: the panels' colour, as solid as the menu's see-through leaves it.
-    let ground = (1.0 - 0.75 * f32::from(m.see.min(100)) / 100.0).clamp(0.25, 1.0);
-    super::shade(&mut c.px, w, |x, y| ground * rounded_cover(x as f32 + 0.5, y as f32 + 0.5, card, r));
+    c.round_ring(card, RADIUS * k, (0.9 * k).max(1.0), LINE, 0.10);
     (c, Shown { k, size: (w, h), tab: m.tab, scroll, most, hits })
+}
+
+/// The card for `m` on `output` as the overlay shows it: on its ground, in straight alpha; and
+/// what it shows. The ground (the panels' colour, as solid as the menu's see-through leaves it)
+/// is painted once for the card's size and kept ([`ground`]): laid under the contents with them
+/// made straight in one pass, a change of the menu does not paint it again.
+pub(super) fn painted(m: &Menu, output: (u32, u32)) -> (u32, u32, Vec<[u8; 4]>, Shown) {
+    let (c, shown) = paint(m, output);
+    let strength = (1.0 - 0.75 * f32::from(m.see.min(100)) / 100.0).clamp(0.25, 1.0);
+    let g = ground(c.w, c.h, RADIUS * shown.k, strength);
+    (c.w, c.h, on_ground(&c.px, &g), shown)
+}
+
+/// The card's ground at a size: premultiplied and straight.
+struct Ground {
+    key: (u32, u32, u32, u32, [[u32; 3]; 4]),
+    premultiplied: Vec<[u8; 4]>,
+    straight: Vec<[u8; 4]>,
+}
+
+static GROUND: Mutex<Option<std::sync::Arc<Ground>>> = Mutex::new(None);
+
+/// The ground of a card `w` by `h` with corners rounded by `r`, at `strength`, in the panels'
+/// colour: the one kept if it is the same, else painted and kept.
+fn ground(w: u32, h: u32, r: f32, strength: f32) -> std::sync::Arc<Ground> {
+    let colour = super::super::panels::background().map(|c| c.map(f32::to_bits));
+    let key = (w, h, r.to_bits(), strength.to_bits(), colour);
+    let mut kept = GROUND.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(g) = kept.as_ref().filter(|g| g.key == key) {
+        return g.clone();
+    }
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    let card = (0.0, 0.0, w as f32, h as f32);
+    super::shade(&mut px, w, |x, y| strength * rounded_cover(x as f32 + 0.5, y as f32 + 0.5, card, r));
+    let g = std::sync::Arc::new(Ground {
+        key,
+        premultiplied: px.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect(),
+        straight: super::straight(&px),
+    });
+    *kept = Some(g.clone());
+    g
+}
+
+/// `px` (premultiplied RGBA) over `g`, in straight alpha: what [`super::shade`] and
+/// [`super::straight`] give (within a level), with integers and the ground's pixels as they are
+/// where nothing is painted.
+fn on_ground(px: &[u8], g: &Ground) -> Vec<[u8; 4]> {
+    px.chunks_exact(4)
+        .zip(g.premultiplied.iter().zip(&g.straight))
+        .map(|(p, (under, plain))| {
+            let a = u32::from(p[3]);
+            if a == 0 {
+                return *plain;
+            }
+            if a == 255 {
+                return [p[0], p[1], p[2], 255];
+            }
+            let keep = 255 - a;
+            let over = |c: u8, u: u8| (u32::from(c) + (u32::from(u) * keep + 127) / 255).min(255);
+            let out_a = over(p[3], under[3]);
+            let (r, gr, b) = (over(p[0], under[0]), over(p[1], under[1]), over(p[2], under[2]));
+            // (c * 255 + a / 2) / a, as `super::straight` does it.
+            let by = super::RECIPROCALS[out_a as usize];
+            let un = |c: u32| ((((u64::from(c) * 255 + u64::from(out_a) / 2) * by) >> 32).min(255)) as u8;
+            [un(r), un(gr), un(b), out_a as u8]
+        })
+        .collect()
 }
 
 /// A row of the list with its top at `top`: its label at the left, its control at the right.
@@ -553,53 +605,36 @@ fn row(pen: &mut Pen, i: usize, top: f32, (label, value, values): (&str, &str, &
     let mid = top + ROW_H / 2.0;
     let baseline = mid + 4.5;
     let band = (left - 7.0, top + 1.0, right - left + 14.0, ROW_H - 2.0);
-    let over_row = matches!(pen.hover, Some(Hit::Row(l) | Hit::Arrow(l, _) | Hit::Value(l)) if l == i);
     if picked {
         pen.rect(band, 6.0, ACCENT, 0.20);
         pen.rect((left - 7.0, top + 6.0, 3.0, ROW_H - 12.0), 1.5, ACCENT, 1.0);
-    } else if over_row {
-        pen.rect(band, 6.0, LINE, 0.06);
     }
     pen.hit(band, Hit::Row(i));
     if pending {
         pen.rect((left - 1.0, mid - 2.5, 5.0, 5.0), 2.5, AMBER, 1.0);
     }
     let x0 = right - CONTROL_W;
-    let ink = if dim { QUIET } else if picked || over_row { WHITE } else { SOFT };
+    let ink = if dim { QUIET } else if picked { WHITE } else { SOFT };
     let label = pen.fit(LABEL_T, label, x0 - 8.0 - (left + 9.0));
     pen.write(left + 9.0, baseline, LABEL_T, ink, Align::Left, &label);
     match control {
         Control::Switch(on) => {
             let track = (right - 30.0, mid - 8.0, 30.0, 16.0);
-            let over = pen.hovered(Hit::Value(i));
-            pen.rect(track, 8.0, if on { ACCENT } else { LINE }, if on { 0.95 } else if over { 0.30 } else { 0.20 });
+            pen.rect(track, 8.0, if on { ACCENT } else { LINE }, if on { 0.95 } else { 0.20 });
             let knob = if on { right - 8.0 } else { right - 22.0 };
-            pen.rect((knob - 6.0, mid - 6.0, 12.0, 12.0), 6.0, if on || over { WHITE } else { SOFT }, 1.0);
+            pen.rect((knob - 6.0, mid - 6.0, 12.0, 12.0), 6.0, if on { WHITE } else { SOFT }, 1.0);
             let word = if on { &words.on } else { &words.off };
             pen.write(right - 38.0, mid + 4.0, SWITCH_WORD, if dim { QUIET } else { LABEL }, Align::Right, word);
             pen.hit((x0, top, CONTROL_W, ROW_H), Hit::Value(i));
         }
         Control::Choice if values.len() > 1 => {
-            let arrow = |pen: &Pen, right_one: bool| {
-                if dim {
-                    QUIET
-                } else if pen.hovered(Hit::Arrow(i, right_one)) {
-                    WHITE
-                } else {
-                    LABEL
-                }
-            };
-            let (l, r) = (arrow(pen, false), arrow(pen, true));
-            pen.chevron(x0 + 9.0, mid, 9.0, false, l);
-            pen.chevron(right - 5.0, mid, 9.0, true, r);
-            let over = pen.hovered(Hit::Value(i));
+            let arrow = if dim { QUIET } else { LABEL };
+            pen.chevron(x0 + 9.0, mid, 9.0, false, arrow);
+            pen.chevron(right - 5.0, mid, 9.0, true, arrow);
             let room = CONTROL_W - 44.0;
             let shown = pen.fit(VALUE, value, room);
             let vw = pen.wide(VALUE, &shown);
             let centre = x0 + 20.0 + room / 2.0;
-            if over {
-                pen.rect((centre - vw / 2.0 - 6.0, top + 4.0, vw + 12.0, ROW_H - 8.0), 4.0, LINE, 0.08);
-            }
             pen.write(centre - vw / 2.0, baseline, VALUE, if dim { QUIET } else { WHITE }, Align::Left, &shown);
             pen.hit((x0 - 2.0, top, 22.0, ROW_H), Hit::Arrow(i, false));
             pen.hit((x0 + 20.0, top, room, ROW_H), Hit::Value(i));
@@ -607,11 +642,10 @@ fn row(pen: &mut Pen, i: usize, top: f32, (label, value, values): (&str, &str, &
         }
         Control::Choice => {
             // One value (an action): it at the right, as a button.
-            let over = pen.hovered(Hit::Value(i));
             let shown = pen.fit(VALUE, value, CONTROL_W - 12.0);
             let vw = pen.wide(VALUE, &shown);
             let rect = (right - vw - 12.0, top + 4.0, vw + 12.0, ROW_H - 8.0);
-            pen.rect(rect, 4.0, LINE, if over { 0.16 } else { 0.07 });
+            pen.rect(rect, 4.0, LINE, 0.07);
             pen.write(right - 6.0, baseline, VALUE, if dim { QUIET } else { WHITE }, Align::Right, &shown);
             pen.hit(rect, Hit::Value(i));
         }
@@ -642,8 +676,6 @@ fn choices(pen: &mut Pen, values: &[String], value: &str, at: usize, row_top: f3
         let item = (x + 4.0, top, w - 8.0, CHOICE_H);
         if j == at {
             pen.rect(item, 5.0, ACCENT, 0.32);
-        } else if pen.hovered(Hit::Choice(j)) {
-            pen.rect(item, 5.0, LINE, 0.08);
         }
         if values[j] == value {
             pen.rect((x + 11.0, top + CHOICE_H / 2.0 - 2.5, 5.0, 5.0), 2.5, ACCENT, 1.0);
@@ -693,11 +725,10 @@ fn reset(pen: &mut Pen, m: &Menu, tall: f32) {
     y += 16.0;
     for (i, (word, key, main)) in answers.into_iter().enumerate() {
         let b = (left + 12.0, y, right - left - 24.0, answer_h);
-        let over = pen.hovered(Hit::Reset(i));
         if main {
-            pen.rect(b, 6.0, ACCENT, if over { 1.0 } else { 0.85 });
+            pen.rect(b, 6.0, ACCENT, 0.85);
         } else {
-            pen.rect(b, 6.0, LINE, if over { 0.18 } else { 0.08 });
+            pen.rect(b, 6.0, LINE, 0.08);
         }
         let word = pen.fit(ANSWER, word, b.2 - 70.0);
         pen.write(b.0 + 12.0, y + 18.5, ANSWER, WHITE, Align::Left, &word);
@@ -752,6 +783,49 @@ pub fn hit(at: (f32, f32)) -> Option<Hit> {
     hit_in(shown.as_ref()?, at)
 }
 
+/// Where the pointer is over the card (reference units), as last told by [`hover`].
+static POINTER: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+/// The pointer is at `at` of the card (none: off the window or no card): the overlay lights what
+/// is under it from the next present on, with nothing painted again. What is under it.
+pub fn hover(at: Option<(f32, f32)>) -> Option<Hit> {
+    *POINTER.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let (hit, light) = match shown.as_ref() {
+        Some(s) => {
+            let hit = at.and_then(|at| hit_in(s, at));
+            (hit, hit.and_then(|h| light_of(s, h, at?)))
+        }
+        None => (None, None),
+    };
+    super::super::light(light);
+    hit
+}
+
+/// The light over `hit` of the card `s` under the pointer at `at`: the part's own shape, faint
+/// white (none for the card's ground).
+fn light_of(s: &Shown, hit: Hit, (x, y): (f32, f32)) -> Option<super::super::Light> {
+    let (radius, alpha) = match hit {
+        Hit::Card => return None,
+        Hit::Close => (9.0, 0.14),
+        Hit::Row(_) => (6.0, 0.06),
+        Hit::Tab(_) | Hit::Arrow(..) | Hit::Button(_) => (5.0, 0.12),
+        Hit::Value(_) | Hit::Choice(_) => (5.0, 0.09),
+        Hit::Reset(_) => (6.0, 0.14),
+    };
+    // The part's rectangle under the pointer (the last painted over the others).
+    let &((rx, ry, rw, rh), _) =
+        s.hits.iter().rev().find(|((rx, ry, rw, rh), h)| *h == hit && x >= *rx && y >= *ry && x < rx + rw && y < ry + rh)?;
+    let k = s.k;
+    Some(super::super::Light { rect: (rx * k, ry * k, rw * k, rh * k), radius: radius * k, alpha })
+}
+
+/// The light at the pointer again, over a card painted anew (its parts may have moved).
+fn relight() {
+    let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    hover(at);
+}
+
 fn hit_in(s: &Shown, (x, y): (f32, f32)) -> Option<Hit> {
     let (w, h) = (s.size.0 as f32 / s.k, s.size.1 as f32 / s.k);
     if x < 0.0 || y < 0.0 || x >= w || y >= h {
@@ -785,20 +859,20 @@ pub fn show(m: Menu) {
     send(Job::Paint(Box::new(m), generation));
 }
 
-/// Takes the card off the output, and with it any picture of it being painted.
+/// Takes the card off the output, and with it any picture of it being painted and its light.
 pub fn hide() {
-    let _showing = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
-    GENERATION.fetch_add(1, Ordering::AcqRel);
-    *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    retire();
     super::super::hide();
 }
 
 /// Something else takes the middle (the classic panel): no picture of the card painted before is
-/// shown after.
+/// shown after, and its light goes.
 pub fn retire() {
     let _showing = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
     GENERATION.fetch_add(1, Ordering::AcqRel);
     *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *POINTER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    super::super::light(None);
 }
 
 fn send(job: Job) {
@@ -818,6 +892,8 @@ fn send(job: Job) {
     }
 }
 
+/// The card's thread. It is never joined: it waits for the next menu (the way to it is kept in a
+/// static, so the wait does not end) and ends with the process, holding no lock while it waits.
 fn paint_loop(from: Receiver<Job>) {
     let mut last: Option<(Box<Menu>, u64)> = None;
     while let Ok(job) = from.recv() {
@@ -836,31 +912,65 @@ fn paint_loop(from: Receiver<Job>) {
             continue;
         }
         let output = super::super::output().unwrap_or((1920, 1080));
-        let (canvas, shown) = paint(m, output);
-        let strip = Arc::new((canvas.w, canvas.h, super::straight(&canvas.px)));
+        let (w, h, px, shown) = painted(m, output);
+        // Made ready here, off the present: straight alpha, squeezed for the window, in an
+        // upload buffer. Shown on another output or squeeze, it asks to be painted again.
+        let again: Box<dyn Fn() + Send + Sync> = Box::new(|| {
+            if let Some(to) = TO.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = to.send(Job::Again);
+            }
+        });
+        let ready = super::super::ready(w, h, px, output, Some(again));
         let _showing = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
         if *generation == GENERATION.load(Ordering::Acquire) {
             *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(shown);
-            super::super::show_painted_right(painter(strip, output));
+            super::super::show_ready_right(ready);
+            relight();
         }
     }
 }
 
-/// A painter for the overlay giving `strip` if it was painted for that output; for another, it
-/// asks once for the card to be painted again.
-fn painter(strip: super::Strip, painted_for: (u32, u32)) -> super::super::Painter {
-    let asked = AtomicBool::new(false);
-    Arc::new(move |w, h| {
-        if (w, h) == painted_for && strip.1 > 0 {
-            return Some((strip.0, strip.1, strip.2.clone()));
+/// The light `l` over `px` (straight RGBA, `w` wide), as the blend pass draws it.
+fn apply_light(px: &mut [[u8; 4]], w: u32, l: super::super::Light) {
+    let (x, y, lw, lh) = l.rect;
+    let h = px.len() as u32 / w.max(1);
+    let (cx, cy, hx, hy) = (x + lw / 2.0, y + lh / 2.0, lw / 2.0, lh / 2.0);
+    for py in (y.floor().max(0.0) as u32)..((y + lh).ceil() as u32).min(h) {
+        for qx in (x.floor().max(0.0) as u32)..((x + lw).ceil() as u32).min(w) {
+            let (dx, dy) = ((qx as f32 + 0.5 - cx).abs() - (hx - l.radius), (py as f32 + 0.5 - cy).abs() - (hy - l.radius));
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - l.radius;
+            let lit = (0.5 - dist).clamp(0.0, 1.0) * l.alpha;
+            let p = &mut px[(py * w + qx) as usize];
+            let a0 = f32::from(p[3]) / 255.0;
+            let a = lit + a0 * (1.0 - lit);
+            if a > 0.0 {
+                for c in 0..3 {
+                    p[c] = (((lit + f32::from(p[c]) / 255.0 * a0 * (1.0 - lit)) / a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            p[3] = (a * 255.0).round() as u8;
         }
-        if !asked.swap(true, Ordering::Relaxed)
-            && let Some(to) = TO.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        {
-            let _ = to.send(Job::Again);
-        }
-        None
-    })
+    }
+}
+
+/// For pictures to look at without the game (here and in the settings' tests): the card for `m`
+/// against the right edge of a picture like a game's, `output` large, with the pointer over
+/// `hover` lit as the blend pass lights it, as a PNG file.
+#[doc(hidden)]
+pub fn preview_png(m: &Menu, output: (u32, u32), hover: Option<Hit>) -> Vec<u8> {
+    let (w, h) = output;
+    let (cw, ch, mut px, shown) = painted(m, output);
+    if let Some(hit) = hover
+        && let Some(&((x, y, rw, rh), _)) = shown.hits.iter().rev().find(|(_, h)| *h == hit)
+        && let Some(l) = light_of(&shown, hit, (x + rw / 2.0, y + rh / 2.0))
+    {
+        apply_light(&mut px, cw, l);
+    }
+    let mut scene = super::a_scene(w, h);
+    let at = super::super::anchored(super::super::Anchor::Right, (cw, ch), output);
+    super::lay_over(&mut scene, w, h, (cw, ch, &px), at);
+    let raw: Vec<u8> = scene.iter().flatten().copied().collect();
+    crate::capture::png_rgb(w, h, &raw)
 }
 
 #[cfg(test)]
@@ -936,7 +1046,6 @@ pub(super) mod tests {
             picked: 3,
             scroll: 0.0,
             follow: true,
-            hover: Some(Hit::Row(8)),
             help_title: "RESOLUTION".into(),
             help_text: "The size of the picture the game makes for the screen. The console's own is 3840 × 2160 on a Series X \
                         and 1920 × 1080 on a Series S; a smaller one is faster and less sharp."
@@ -983,6 +1092,54 @@ pub(super) mod tests {
         }
         assert_eq!(hit_in(&shown, (-1.0, 10.0)), None);
         assert_eq!(hit_in(&shown, (w / 2.0, h + 1.0)), None);
+    }
+
+    /// What a move of the pointer costs: the part under it found and its light made (no
+    /// painting), in microseconds, over many points across the card.
+    pub(in crate::overlay) fn pointer_us(output: (u32, u32)) -> f64 {
+        let (_, shown) = paint(&sample(), output);
+        let (w, h) = (shown.size.0 as f32 / shown.k, shown.size.1 as f32 / shown.k);
+        let points: Vec<(f32, f32)> = (0..1000).map(|i| ((i % 37) as f32 / 37.0 * w, (i / 37) as f32 / 28.0 * h)).collect();
+        let t = std::time::Instant::now();
+        for &p in &points {
+            std::hint::black_box(hit_in(&shown, p).and_then(|hit| light_of(&shown, hit, p)));
+        }
+        t.elapsed().as_secs_f64() * 1e6 / points.len() as f64
+    }
+
+    /// The card on its kept ground is what shading it and making it straight gave, within a level.
+    #[test]
+    fn the_kept_ground_gives_what_shading_gave() {
+        let m = sample();
+        let (c, shown) = paint(&m, (1280, 720));
+        let (_, _, fast, _) = painted(&m, (1280, 720));
+        let mut px = c.px.clone();
+        let card = (0.0, 0.0, c.w as f32, c.h as f32);
+        let strength = (1.0 - 0.75 * f32::from(m.see) / 100.0).clamp(0.25, 1.0);
+        super::super::shade(&mut px, c.w, |x, y| strength * rounded_cover(x as f32 + 0.5, y as f32 + 0.5, card, RADIUS * shown.k));
+        let slow = super::super::straight(&px);
+        let worst = fast.iter().zip(&slow).flat_map(|(a, b)| (0..4).map(move |i| a[i].abs_diff(b[i]))).max().unwrap();
+        // (A level from rounding twice; more only where a few levels of alpha divide it.)
+        let off = fast.iter().zip(&slow).filter(|(a, b)| (0..4).any(|i| a[i].abs_diff(b[i]) > 2)).count();
+        assert!(off * 1000 < fast.len(), "{off} pixels off by more than 2 (worst {worst})");
+    }
+
+    /// The light is the part under the pointer, in the picture's pixels; none for the ground or
+    /// off the part.
+    #[test]
+    fn the_light_is_the_part_under_the_pointer() {
+        let (_, s) = paint(&sample(), (1920, 1080));
+        let &((x, y, w, h), _) = s.hits.iter().find(|(_, h)| *h == Hit::Tab(2)).expect("a tab");
+        let l = light_of(&s, Hit::Tab(2), (x + w / 2.0, y + h / 2.0)).expect("lit");
+        assert_eq!(l.rect, (x * s.k, y * s.k, w * s.k, h * s.k));
+        assert!(l.alpha > 0.0 && l.alpha < 0.2);
+        assert!(light_of(&s, Hit::Card, (1.0, 1.0)).is_none());
+        assert!(light_of(&s, Hit::Tab(2), (x - 50.0, y)).is_none());
+        // Lit as the pass lights it: whiter inside, the same outside.
+        let mut px = vec![[40u8, 40, 40, 200]; 64 * 32];
+        apply_light(&mut px, 64, super::super::super::Light { rect: (8.0, 8.0, 32.0, 16.0), radius: 4.0, alpha: 0.5 });
+        assert!(px[16 * 64 + 24][0] > 100 && px[16 * 64 + 24][3] > 200, "{:?}", px[16 * 64 + 24]);
+        assert_eq!(px[2 * 64 + 2], [40, 40, 40, 200]);
     }
 
     /// The card is as tall as the output less its margins, at the right scale, and never wider
@@ -1049,3 +1206,4 @@ pub(super) mod tests {
         assert_eq!(shown.hits.iter().filter(|(_, h)| matches!(h, Hit::Reset(_))).count(), 3);
     }
 }
+

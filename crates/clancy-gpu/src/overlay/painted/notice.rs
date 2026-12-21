@@ -4,7 +4,7 @@
 //! and a line saying the game goes on once they are made. Painted on the progress thread itself
 //! (a few times a second at most) and shown with [`show`].
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use super::canvas::{Align, Canvas, Face, Type, measure, rounded_cover};
 use super::medium::{ACCENT, LABEL, LINE, WHITE, ty};
@@ -17,6 +17,8 @@ const RADIUS: f32 = 10.0;
 /// The contents' least width: the bar is not a stub with a short title.
 const LEAST: f32 = 330.0;
 const GAP: f32 = 18.0;
+/// The least scale: on a low screen the letters stay readable.
+const LEAST_SCALE: f32 = 1.0;
 
 const BRAND: Type = ty(Face::Names, 11.5, 400, 0.12, false);
 const TITLE: Type = ty(Face::Large, 15.0, 600, 0.0, false);
@@ -27,7 +29,8 @@ const HINT: Type = ty(Face::Ui, 11.5, 400, 0.0, false);
 /// The card for `made` of `of` pipelines (`loading_cache`: loaded from the cache, not compiled)
 /// on a screen `height` high, as a premultiplied picture.
 pub(super) fn paint(made: u64, of: u64, loading_cache: bool, height: u32) -> Canvas {
-    let k = super::small::scale(height);
+    // (No smaller than at 941 lines: at 720 the line under the bar was 8 pixels high.)
+    let k = super::small::scale(height).max(LEAST_SCALE);
     let wide = |t: Type, text: &str| measure(t.at(k), text) / k;
     let title = clancy_core::i18n::text(if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" });
     let hint = clancy_core::i18n::text("overlay.pipelines_hint");
@@ -78,17 +81,27 @@ static PAINTED_FOR: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 pub(crate) fn show(made: u64, of: u64, loading_cache: bool) {
     let output = super::super::output().unwrap_or((1920, 1080));
     let canvas = paint(made, of, loading_cache, output.1);
-    let strip: super::Strip = Arc::new((canvas.w, canvas.h, super::straight(&canvas.px)));
+    let ready = super::super::ready(canvas.w, canvas.h, super::straight(&canvas.px), output, None);
     *PAINTED_FOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(output);
-    super::super::show_painted_at_top(Arc::new(move |w, h| {
-        ((w, h) == output && strip.1 > 0).then(|| (strip.0, strip.1, strip.2.clone()))
-    }));
+    super::super::show_ready_at_top(ready);
 }
 
 /// Whether the card shown was painted for another output than the one drawn now.
 pub(crate) fn stale() -> bool {
     let painted = *PAINTED_FOR.lock().unwrap_or_else(|e| e.into_inner());
     painted.is_some_and(|p| super::super::output().is_some_and(|now| now != p))
+}
+
+/// For pictures to look at without the game: the card at the top of a picture like a game's,
+/// `output` large, as a PNG file.
+#[cfg(test)]
+pub(super) fn preview_png(made: u64, of: u64, loading_cache: bool, (w, h): (u32, u32)) -> Vec<u8> {
+    let card = paint(made, of, loading_cache, h);
+    let mut scene = super::a_scene(w, h);
+    let at = super::super::anchored(super::super::Anchor::Top, (card.w, card.h), (w, h));
+    super::lay_over(&mut scene, w, h, (card.w, card.h, &super::straight(&card.px)), at);
+    let raw: Vec<u8> = scene.iter().flatten().copied().collect();
+    crate::capture::png_rgb(w, h, &raw)
 }
 
 #[cfg(test)]

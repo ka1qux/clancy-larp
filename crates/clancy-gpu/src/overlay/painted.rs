@@ -17,7 +17,7 @@ mod small;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use paint::Snapshot;
@@ -31,9 +31,6 @@ const MINUTE_MS: f64 = 60_000.0;
 const WARM_MS: f64 = 2000.0;
 /// The shortest while a rate is figured over.
 const MIN_RATE_MS: f64 = 100.0;
-
-/// The output's size the panel was last asked for, as `width << 32 | height` (0: not yet).
-static OUTPUT: AtomicU64 = AtomicU64::new(0);
 
 /// The frames recorded while the panel shows.
 struct Recorder {
@@ -147,12 +144,12 @@ fn card_loop(number: u64, from: Receiver<super::perf::Figures>) {
             continue;
         }
         let canvas = medium::paint(&f, output().1, &mut widest);
-        let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
+        let ready = super::ready(canvas.w, canvas.h, straight(&canvas.px), output(), None);
         // Under the card's lock, which a change of size takes: a card made as the panel is hidden
         // is not shown after.
         let held = MEDIUM.lock().unwrap_or_else(|e| e.into_inner());
         if held.as_ref().is_some_and(|m| m.0 == number) && super::perf::size() == super::perf::Size::Medium {
-            super::show_painted_in_corner(shows(strip));
+            super::show_ready_in_corner(ready);
         }
     }
 }
@@ -189,15 +186,10 @@ impl Recorder {
     }
 }
 
+/// The output the panels were last drawn on (a screen 1920 by 1080 before any was).
 fn output() -> (u32, u32) {
-    match OUTPUT.load(Ordering::Relaxed) {
-        0 => (1920, 1080),
-        v => ((v >> 32) as u32, v as u32),
-    }
+    super::output().unwrap_or((1920, 1080))
 }
-
-/// A painted picture: its size and straight-alpha pixels.
-type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
 
 /// Starts the painting thread; it ends when the recorder (the sender) goes.
 fn painter() -> Sender<Snapshot> {
@@ -221,12 +213,12 @@ fn paint_loop(from: Receiver<Snapshot>) {
             continue;
         }
         let canvas = small::paint(&s, s.height, &mut widest);
-        let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
+        let ready = super::ready(canvas.w, canvas.h, straight(&canvas.px), output(), None);
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() && super::perf::size() == super::perf::Size::Small {
-            super::show_painted_in_corner(shows(strip));
+            super::show_ready_in_corner(ready);
         }
     }
 }
@@ -298,28 +290,17 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
         .collect()
 }
 
-/// A painter for the overlay giving `strip`, if it was painted for that output.
-fn shows(strip: Strip) -> super::Painter {
-    let painted_for = output();
-    Arc::new(move |w, h| {
-        OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
-        // (Whether it fits is the overlay's to say, once squeezed as the picture is.)
-        ((w, h) == painted_for && strip.1 > 0).then(|| (strip.0, strip.1, strip.2.clone()))
-    })
-}
-
 /// `card` over a picture like a game's (a bright sky, a dark ground) `w` by `h`, in its corner: the
 /// panels' previews.
 #[cfg(test)]
 fn over_a_scene(w: u32, h: u32, card: &canvas::Canvas) -> Vec<[u8; 3]> {
     let at = super::panels::place((card.w, card.h), (w, h), (14 * h).div_ceil(941));
     let mut px = a_scene(w, h);
-    lay_over(&mut px, w, h, card, at);
+    lay_over(&mut px, w, h, (card.w, card.h, &straight(&card.px)), at);
     px
 }
 
-/// A picture like a game's (a bright sky, a dark ground) `w` by `h`.
-#[cfg(test)]
+/// A picture like a game's (a bright sky, a dark ground) `w` by `h`: the cards' previews.
 fn a_scene(w: u32, h: u32) -> Vec<[u8; 3]> {
     use medium::mix;
     (0..w * h)
@@ -336,13 +317,12 @@ fn a_scene(w: u32, h: u32) -> Vec<[u8; 3]> {
         .collect()
 }
 
-/// `card` blended over `px` (`w` by `h`) with its corner at `(x0, y0)`, as the overlay's pass does.
-#[cfg(test)]
-fn lay_over(px: &mut [[u8; 3]], w: u32, h: u32, card: &canvas::Canvas, (x0, y0): (u32, u32)) {
-    let shown = straight(&card.px);
-    for y in 0..card.h.min(h - y0) {
-        for x in 0..card.w.min(w - x0) {
-            let [r, g, b, a] = shown[(y * card.w + x) as usize];
+/// A picture `(cw, ch, shown)` (straight alpha) blended over `px` (`w` by `h`) with its corner at
+/// `(x0, y0)`, as the overlay's pass does.
+fn lay_over(px: &mut [[u8; 3]], w: u32, h: u32, (cw, ch, shown): (u32, u32, &[[u8; 4]]), (x0, y0): (u32, u32)) {
+    for y in 0..ch.min(h - y0) {
+        for x in 0..cw.min(w - x0) {
+            let [r, g, b, a] = shown[(y * cw + x) as usize];
             let d = &mut px[((y0 + y) * w + x0 + x) as usize];
             let blend = |o: u8, c: u8| ((u32::from(c) * u32::from(a) + u32::from(o) * (255 - u32::from(a))) / 255) as u8;
             *d = [blend(d[0], r), blend(d[1], g), blend(d[2], b)];
@@ -403,43 +383,43 @@ mod tests {
         };
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).expect("the folder");
-        let write = |name: String, w: u32, h: u32, px: &[[u8; 3]]| {
-            let raw: Vec<u8> = px.iter().flatten().copied().collect();
-            std::fs::write(dir.join(name), crate::capture::png_rgb(w, h, &raw)).expect("written");
-        };
         let base = menu::tests::sample();
         let mut choosing = base.clone();
         choosing.choosing = Some(2);
-        choosing.hover = Some(menu::Hit::Choice(3));
         let mut asking = base.clone();
         asking.ask_reset = true;
-        asking.hover = Some(menu::Hit::Reset(1));
         let mut larger = base.clone();
         larger.text = 1.25;
-        larger.hover = Some(menu::Hit::Arrow(3, true));
         let mut scrolled = base.clone();
         scrolled.tab = 4;
         scrolled.picked = 25;
         scrolled.help_title = "EXPORT SETTINGS".into();
         scrolled.pad = true;
-        scrolled.hover = Some(menu::Hit::Tab(6));
-        let menus = [("f10", &base), ("f10-list", &choosing), ("f10-reset", &asking), ("f10-text-large", &larger), ("f10-pad-scrolled", &scrolled)];
+        // Each with the pointer over a part, lit as the blend pass lights it.
+        let menus = [
+            ("f10", &base, Some(menu::Hit::Row(8))),
+            ("f10-list", &choosing, Some(menu::Hit::Choice(3))),
+            ("f10-reset", &asking, Some(menu::Hit::Reset(1))),
+            ("f10-text-large", &larger, Some(menu::Hit::Arrow(3, true))),
+            ("f10-pad-scrolled", &scrolled, Some(menu::Hit::Tab(6))),
+        ];
         for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
-            for (name, m) in menus {
-                let (card, _) = menu::paint(m, (w, h));
-                let mut px = a_scene(w, h);
-                let at = super::super::anchored(super::super::Anchor::Right, (card.w, card.h), (w, h));
-                lay_over(&mut px, w, h, &card, at);
-                write(format!("{name}-{w}x{h}.png"), w, h, &px);
+            for (name, m, hover) in menus {
+                std::fs::write(dir.join(format!("{name}-{w}x{h}.png")), menu::preview_png(m, (w, h), hover)).expect("written");
             }
             for (name, made, of, loading) in [("pipelines-compiling", 1873u64, 4210u64, false), ("pipelines-loading", 46016, 84251, true)] {
-                let card = notice::paint(made, of, loading, h);
-                let mut px = a_scene(w, h);
-                let at = super::super::anchored(super::super::Anchor::Top, (card.w, card.h), (w, h));
-                lay_over(&mut px, w, h, &card, at);
-                write(format!("{name}-{w}x{h}.png"), w, h, &px);
+                std::fs::write(dir.join(format!("{name}-{w}x{h}.png")), notice::preview_png(made, of, loading, (w, h))).expect("written");
             }
         }
+        // The progress in the languages whose letters are not Latin's or are longer.
+        for lang in ["de", "ru", "pl", "zh-CN"] {
+            clancy_core::i18n::set_language(Some(lang));
+            for (w, h) in [(1280u32, 720u32), (1920, 1080)] {
+                std::fs::write(dir.join(format!("pipelines-compiling-{lang}-{w}x{h}.png")), notice::preview_png(1873, 4210, false, (w, h)))
+                    .expect("written");
+            }
+        }
+        clancy_core::i18n::set_language(None);
     }
 
     /// The time to paint the menu's card against the medium performance panel's (which the
@@ -465,9 +445,9 @@ mod tests {
             let mut menu_px = 0;
             let mut panel_px = 0;
             let menu_ms = best(|| {
-                let (c, _) = menu::paint(&m, (w, h));
-                menu_px = c.w * c.h;
-                std::hint::black_box(straight(&c.px));
+                let (cw, ch, px, _) = menu::painted(&m, (w, h));
+                menu_px = cw * ch;
+                std::hint::black_box(px);
             });
             let panel_ms = best(|| {
                 let c = medium::paint(&figures, h, &mut 0.0);
@@ -477,8 +457,9 @@ mod tests {
             let notice_ms = best(|| {
                 std::hint::black_box(straight(&notice::paint(1873, 4210, false, h).px));
             });
+            let pointer_us = menu::tests::pointer_us((w, h));
             println!(
-                "{w}x{h}: menu card {menu_ms:.2} ms, {menu_px} px blended; medium panel {panel_ms:.2} ms, {panel_px} px; progress {notice_ms:.2} ms"
+                "{w}x{h}: menu card {menu_ms:.2} ms, {menu_px} px blended; medium panel {panel_ms:.2} ms, {panel_px} px; progress {notice_ms:.2} ms; pointer light {pointer_us:.2} us, nothing painted"
             );
             assert!(menu_ms < panel_ms * 3.0, "{menu_ms} against {panel_ms}");
         }
