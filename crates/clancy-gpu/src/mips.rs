@@ -510,9 +510,11 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    // Before the lock: the workers that make textures ahead are started by
-    // the run's first call here, not under the locks at its first texture.
+    // Before the lock: the workers that make textures ahead, and the burst
+    // helpers, are started by the run's first call here, not under the locks
+    // at its first texture nor on the thread that submits at its first burst.
     ahead_thread();
+    burst_helpers();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
 }
@@ -651,6 +653,204 @@ fn make_ahead_of<T>(item: &Weak<T>, decided: impl FnOnce(&T) -> bool, make: impl
     }
     make(&item);
     true
+}
+
+// ---------------------------------------------------------------------------
+// The burst helpers (`CLANCY_TEXTURE_HELPERS`).
+//
+// A drain (`Host::mips_send`) makes, in its ops' order, every texture its
+// copies go into or out of that no one made before it. The threads that make
+// textures ahead ([`ahead`]) take them in the same order, oldest first; in a
+// burst of streaming (aiming, a zoom, a turn of the camera into a new area)
+// they fall behind, and the drain, on the thread that submits, makes the rest
+// one after another. With [`BURST_FROM`] or more of its textures not made,
+// the drain hands the back part of them to a few helper threads, which make
+// them from the back while it goes on from the front: each texture is still
+// made once (`Hosted::make_ahead_by`; one the drain reaches while a helper
+// makes it waits for that make), and the drain still sends every copy in its
+// order. A helper that finds a texture decided already passes over it.
+
+/// A drain's textures not made yet from which the helpers help.
+const BURST_FROM: usize = 64;
+/// Textures handed over in one item of the helpers' queue.
+const BURST_BATCH: usize = 16;
+/// Items the helpers' queue holds at most: a hand-over never waits for room.
+const BURST_PLACES: usize = 1024;
+/// The most helpers.
+const MOST_HELPERS: usize = 3;
+
+/// The helpers on `usable` logical processors (`clancy_core::processors`)
+/// with `CLANCY_TEXTURE_HELPERS` as `asked`: a number, 0 to [`MOST_HELPERS`]
+/// (`0`: none, the drain makes them as before); unset, by the processors.
+/// On 8 or fewer, none: the threads ahead are one or two and the title's
+/// own take the rest. On 12 or fewer (six cores), one: the title's recording
+/// threads keep the cores, and the three threads ahead are there already.
+/// Then two to 16, three above. With whether it was asked and readable.
+fn helpers_for(usable: usize, asked: Option<&str>) -> (usize, Option<bool>) {
+    let by_processors = match usable {
+        0..=8 => 0,
+        9..=12 => 1,
+        13..=16 => 2,
+        _ => MOST_HELPERS,
+    };
+    match asked.map(str::trim).filter(|v| !v.is_empty()) {
+        None => (by_processors, None),
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => (usize::try_from(n).unwrap_or(MOST_HELPERS).min(MOST_HELPERS), Some(true)),
+            Err(_) => (by_processors, Some(false)),
+        },
+    }
+}
+
+/// The helpers' queue and how many helpers started (the share handed over
+/// counts those, not those asked for), started by the run's first call into
+/// this module beside the threads ahead ([`with_mips`]); `None`: no helper.
+fn burst_helpers() -> Option<&'static (Arc<crate::workers::Workers<Vec<Weak<Hosted>>>>, usize)> {
+    static HELPERS: OnceLock<Option<(Arc<crate::workers::Workers<Vec<Weak<Hosted>>>>, usize)>> = OnceLock::new();
+    HELPERS
+        .get_or_init(|| {
+            let usable = clancy_core::processors::usable();
+            let asked = std::env::var("CLANCY_TEXTURE_HELPERS").ok();
+            let (wanted, how) = helpers_for(usable, asked.as_deref());
+            if how == Some(false) {
+                tracing::warn!(
+                    value = asked.as_deref().unwrap_or(""),
+                    "mip handles: CLANCY_TEXTURE_HELPERS is not a number of helpers (0 to {MOST_HELPERS}); the \
+                     default for this processor is used"
+                );
+            }
+            let workers = crate::workers::start_exactly(
+                "clancy-mips-burst",
+                wanted,
+                Some(BURST_PLACES),
+                crate::host::frame_thread,
+                |batch: Vec<Weak<Hosted>>| {
+                    let from = std::time::Instant::now();
+                    let (made, late) =
+                        help(&batch, Hosted::made_or_refused, |h| h.make_ahead_by(crate::texevents::Maker::Burst));
+                    HELPED[0].fetch_add(made, Relaxed);
+                    HELPED[1].fetch_add(late, Relaxed);
+                    HELPED[2].fetch_add(u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX), Relaxed);
+                },
+            );
+            let started = workers.as_ref().map_or(0, |(_, started)| *started);
+            tracing::info!(
+                helpers = started,
+                usable,
+                asked = how == Some(true),
+                "mip handles: helpers that make a large burst's textures from the back while its drain makes them \
+                 from the front (CLANCY_TEXTURE_HELPERS; by default none on 8 logical processors or fewer, one on \
+                 12 or fewer, two on 16 or fewer, three above)"
+            );
+            workers
+        })
+        .as_ref()
+}
+
+/// The textures `textures` names (a drain's, from its last op back) that
+/// are not `decided`, each once, in that order.
+fn not_made_back_to_front<'a, T: 'a>(
+    textures: impl Iterator<Item = &'a Arc<T>>,
+    decided: impl Fn(&T) -> bool,
+) -> Vec<Arc<T>> {
+    let mut seen = HashSet::new();
+    textures.filter(|t| !decided(t) && seen.insert(Arc::as_ptr(t) as usize)).cloned().collect()
+}
+
+/// How many of `pending` textures, counted from the back, `helpers` take:
+/// all but the drain's own share, as if it were one more helper.
+fn helpers_share(pending: usize, helpers: usize) -> usize {
+    if helpers == 0 { 0 } else { pending - pending.div_ceil(helpers + 1) }
+}
+
+/// Hands the first `share` of `pending` (back to front) to the helpers'
+/// queue in batches, as `Weak`s, with `push`; how many textures found no
+/// place (the drain makes those).
+fn give_helpers<T>(pending: &[Arc<T>], share: usize, mut push: impl FnMut(Vec<Weak<T>>) -> bool) -> u64 {
+    let mut no_place = 0;
+    for batch in pending[..share.min(pending.len())].chunks(BURST_BATCH) {
+        if !push(batch.iter().map(Arc::downgrade).collect()) {
+            no_place += batch.len() as u64;
+        }
+    }
+    no_place
+}
+
+/// A helper's batch: each live texture not `decided` is made with `make`,
+/// which says whether it made it. How many it made, and how many it found
+/// made (or let go) before it got to them.
+fn help<T>(batch: &[Weak<T>], decided: impl Fn(&T) -> bool, make: impl Fn(&T) -> bool) -> (u64, u64) {
+    let (mut made, mut late) = (0, 0);
+    for item in batch {
+        let mut by_this = false;
+        if make_ahead_of(item, &decided, |t| by_this = make(t)) && by_this {
+            made += 1;
+        } else {
+            late += 1;
+        }
+    }
+    (made, late)
+}
+
+/// Bursts helped, their textures not made at the drain, handed to the
+/// helpers, and of those finding no place in their queue.
+static BURSTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// By the helpers: textures made, found decided before they got to them,
+/// and the ns spent.
+static HELPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// At the last minute's line: its time (s since the first burst) and the
+/// drains' own makes since the start.
+static BURST_LINE: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// Before a drain makes `ops`' textures (`Host::mips_send`): with
+/// [`BURST_FROM`] or more of them not made and a helper, hands the back part
+/// to the helpers. Never waits for them.
+pub(crate) fn burst(ops: &[Op]) {
+    if ops.len() < BURST_FROM / 2 {
+        return;
+    }
+    // No helper (8 logical processors or fewer, or `CLANCY_TEXTURE_HELPERS=0`):
+    // no look at the ops on the thread that submits.
+    let Some((helpers, count)) = burst_helpers() else { return };
+    let textures = ops.iter().rev().flat_map(|op| match op {
+        Op::Copy { from, into, .. } => [Some(into), Some(from)],
+        Op::Upload { into, .. } => [Some(into), None],
+        Op::Shows { hosted, .. } => [Some(hosted), None],
+    });
+    let pending = not_made_back_to_front(textures.flatten(), Hosted::made_or_refused);
+    if pending.len() < BURST_FROM {
+        return;
+    }
+    let share = helpers_share(pending.len(), *count);
+    let no_place = give_helpers(&pending, share, |batch| helpers.push(batch));
+    for (counter, n) in BURSTS.iter().zip([1, pending.len() as u64, share as u64, no_place]) {
+        counter.fetch_add(n, Relaxed);
+    }
+    burst_minute();
+}
+
+/// The helpers' line at info, at most once a minute, from a burst.
+fn burst_minute() {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let mut line = BURST_LINE.lock().unwrap_or_else(|e| e.into_inner());
+    if now < line.0 + 60 {
+        return;
+    }
+    let drained = crate::texevents::made_by(crate::texevents::Maker::Drain);
+    let since = now - line.0;
+    let by_drains = drained.saturating_sub(line.1);
+    *line = (now, drained);
+    drop(line);
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let [bursts, pending, given, no_place] = BURSTS.each_ref().map(take);
+    let [made, late, ns] = HELPED.each_ref().map(take);
+    tracing::info!(
+        "mip handles: burst helpers (CLANCY_TEXTURE_HELPERS) in the last {since} s: {bursts} bursts with {pending} \
+         textures not made at their drain, {given} handed to the helpers ({no_place} found no place), {made} made by \
+         the helpers in {:.0} ms, {late} made by another first; {by_drains} made by the drains themselves",
+        ns as f64 / 1e6
+    );
 }
 
 /// What waits for the submission about to start, in order.
@@ -3357,5 +3557,127 @@ mod make_ahead_tests {
         drop(strong);
         assert_eq!(weak.strong_count(), 0);
         assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
+    }
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock, Weak};
+    use std::time::{Duration, Instant};
+
+    use super::{BURST_BATCH, MOST_HELPERS, give_helpers, help, helpers_for, helpers_share, not_made_back_to_front};
+
+    #[test]
+    fn helpers_leave_a_six_core_processor_to_the_title() {
+        let by = |usable| helpers_for(usable, None).0;
+        assert_eq!([1, 4, 8, 10, 12, 14, 16, 20, 64].map(by), [0, 0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(helpers_for(12, Some("0")), (0, Some(true)));
+        assert_eq!(helpers_for(4, Some(" 2 ")), (2, Some(true)));
+        assert_eq!(helpers_for(64, Some("99")), (MOST_HELPERS, Some(true)));
+        assert_eq!(helpers_for(12, Some("many")), (1, Some(false)));
+        assert_eq!(helpers_for(12, Some("")), (1, None));
+    }
+
+    #[test]
+    fn the_drain_keeps_its_own_share_at_the_front() {
+        assert_eq!(helpers_share(64, 0), 0);
+        assert_eq!(helpers_share(64, 1), 32);
+        assert_eq!(helpers_share(65, 1), 32);
+        assert_eq!(helpers_share(64, 3), 48);
+        assert_eq!(helpers_share(1000, 3), 750);
+    }
+
+    #[test]
+    fn pending_textures_go_back_to_front_once_each_and_undecided_only() {
+        let t: Vec<Arc<u32>> = (0..6).map(Arc::new).collect();
+        // A drain's textures from its last op back, with repeats; 2 and 4 made already.
+        let named = [&t[5], &t[4], &t[3], &t[5], &t[2], &t[1], &t[3], &t[0]];
+        let pending = not_made_back_to_front(named.into_iter(), |v| *v == 2 || *v == 4);
+        assert_eq!(pending.iter().map(|v| **v).collect::<Vec<_>>(), [5, 3, 1, 0]);
+    }
+
+    #[test]
+    fn hand_out_gives_the_back_in_batches_and_counts_what_found_no_place() {
+        let t: Vec<Arc<u32>> = (0..100).map(Arc::new).collect();
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        let no_place = give_helpers(&t, 40, |batch| {
+            got.push(batch.iter().map(|w| *w.upgrade().unwrap()).collect());
+            got.len() < 3
+        });
+        assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), [BURST_BATCH, BURST_BATCH, 40 - 2 * BURST_BATCH]);
+        assert_eq!(got[0][0], 0);
+        assert_eq!(no_place, (40 - 2 * BURST_BATCH) as u64);
+        // Weak: the helpers' queue keeps nothing alive.
+        let one = Arc::new(7u32);
+        let mut kept: Vec<Weak<u32>> = Vec::new();
+        give_helpers(std::slice::from_ref(&one), 1, |b| {
+            kept.extend(b);
+            true
+        });
+        drop(one);
+        assert!(kept[0].upgrade().is_none());
+    }
+
+    /// A texture as the protocol sees it: made once, by whoever gets the cell.
+    struct Tex {
+        by: OnceLock<&'static str>,
+        makes: AtomicUsize,
+    }
+
+    impl Tex {
+        fn make(&self, who: &'static str) -> bool {
+            let mut mine = false;
+            self.by.get_or_init(|| {
+                mine = true;
+                self.makes.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_micros(300));
+                who
+            });
+            mine
+        }
+    }
+
+    #[test]
+    fn helpers_and_the_drain_make_every_texture_exactly_once() {
+        static BATCHES_DONE: AtomicUsize = AtomicUsize::new(0);
+        static MADE_BY_HELPERS: AtomicUsize = AtomicUsize::new(0);
+        let helpers = 3;
+        let work = |batch: Vec<Weak<Tex>>| {
+            let (made, _) = help(&batch, |t: &Tex| t.by.get().is_some(), |t| t.make("helper"));
+            MADE_BY_HELPERS.fetch_add(made as usize, Ordering::Relaxed);
+            BATCHES_DONE.fetch_add(1, Ordering::Relaxed);
+        };
+        let (queue, started) =
+            crate::workers::start_exactly("burst-test", helpers, Some(64), || {}, work).unwrap();
+        assert_eq!(started, helpers);
+        let textures: Vec<Arc<Tex>> =
+            (0..256).map(|_| Arc::new(Tex { by: OnceLock::new(), makes: AtomicUsize::new(0) })).collect();
+        // The drain's order is front to back; the helpers get the back part, last first.
+        let back: Vec<Arc<Tex>> = textures.iter().rev().cloned().collect();
+        let share = helpers_share(back.len(), helpers);
+        let mut pushed = 0;
+        assert_eq!(
+            give_helpers(&back, share, |b| {
+                pushed += 1;
+                queue.push(b)
+            }),
+            0
+        );
+        for t in &textures {
+            t.make("drain");
+            assert!(t.by.get().is_some());
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        while BATCHES_DONE.load(Ordering::Relaxed) < pushed {
+            assert!(Instant::now() < until, "the helpers did not finish their batches");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(textures.iter().all(|t| t.makes.load(Ordering::Relaxed) == 1));
+        let helped = textures.iter().filter(|t| *t.by.get().unwrap() == "helper").count();
+        assert_eq!(helped, MADE_BY_HELPERS.load(Ordering::Relaxed));
+        assert!(helped > 0, "the helpers made none");
+        // The helpers never touched the drain's own share at the front.
+        assert!(textures[..back.len() - share].iter().all(|t| *t.by.get().unwrap() == "drain"));
     }
 }

@@ -52,10 +52,12 @@ pub(crate) fn count(cpus: usize, most: usize) -> usize {
     (cpus / 4).clamp(1, most.max(1))
 }
 
-/// Starts up to `most` workers (by [`count`]) named `name`, each calling
-/// `start` once and then `work` on each item it takes. `None` when not one
-/// could be started (the caller does the work itself then); fewer started
-/// than asked are said and serve the queue.
+/// Starts up to `most` workers (by [`count`] of the logical processors the
+/// process may run on, its affinity: `clancy_core::processors::usable`, not
+/// all the PC has) named `name`, each calling `start` once and then `work`
+/// on each item it takes. `None` when not one could be started (the caller
+/// does the work itself then); fewer started than asked are said and serve
+/// the queue.
 pub(crate) fn start<T: Send + 'static>(
     name: &str,
     most: usize,
@@ -63,8 +65,19 @@ pub(crate) fn start<T: Send + 'static>(
     start: fn(),
     work: impl Fn(T) + Send + Sync + 'static,
 ) -> Option<Arc<Workers<T>>> {
-    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let wanted = count(cpus, most);
+    let cpus = clancy_core::processors::usable();
+    start_exactly(name, count(cpus, most), places, start, work).map(|(queue, _)| queue)
+}
+
+/// [`start`] with `wanted` workers, counted by the caller (none: `None`),
+/// with how many started.
+pub(crate) fn start_exactly<T: Send + 'static>(
+    name: &str,
+    wanted: usize,
+    places: Option<usize>,
+    start: fn(),
+    work: impl Fn(T) + Send + Sync + 'static,
+) -> Option<(Arc<Workers<T>>, usize)> {
     let queue = Arc::new(Workers::new(places));
     let work = Arc::new(work);
     let mut started = 0;
@@ -82,7 +95,7 @@ pub(crate) fn start<T: Send + 'static>(
             Err(e) => tracing::warn!("{name}: worker {i} of {wanted} could not be started: {e}"),
         }
     }
-    (started > 0).then_some(queue)
+    (started > 0).then_some((queue, started))
 }
 
 #[cfg(test)]
