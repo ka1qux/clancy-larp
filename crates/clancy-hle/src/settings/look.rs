@@ -129,7 +129,10 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "dlss_rr", "title_denoisers", "upscaler_sharpening"]),
+            (
+                "look.section.upscaler",
+                &["upscaler", "scaling_mode", "upscaler_mode", "fsr4_model", "dlss_rr", "title_denoisers", "upscaler_sharpening"],
+            ),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),
@@ -213,7 +216,8 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
                             placed[o] = true;
-                            Some(Item::Opt(o))
+                            // Placed (not under "Other"), but left out on this PC.
+                            (!super::hidden(s.opts[o].def)).then_some(Item::Opt(o))
                         })
                         .collect(),
                 })
@@ -1230,6 +1234,7 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
+        "fsr4_model" => clancy_gpu::fsr::fsr4_model_unused().is_some(),
         _ => false,
     }
 }
