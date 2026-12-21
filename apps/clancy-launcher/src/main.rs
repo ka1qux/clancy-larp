@@ -26,6 +26,8 @@ mod optiscaler;
 mod options;
 mod paths;
 mod play;
+mod preload;
+mod saveimport;
 mod services;
 mod settings;
 mod system;

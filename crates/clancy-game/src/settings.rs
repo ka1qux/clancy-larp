@@ -135,7 +135,7 @@ impl Target {
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::ReflexWarp => Some("off"),
-            Target::AntiLag2 => Some("off"),
+            Target::AntiLag2 => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),

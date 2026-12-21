@@ -54,6 +54,8 @@ enum Need {
     ClancyKeys,
     /// The cores for compiling shaders: clancy.exe takes `CLANCY_SHADER_THREADS`.
     ShaderThreads,
+    /// A save of another console: clancy.exe takes one.
+    SaveImport,
     /// DLSS INT8's row: clancy.exe loads it, on an NVIDIA RTX card (a switch on RTX 20 and 30, one
     /// line on RTX 40 and 50).
     DlssInt8,
@@ -204,8 +206,10 @@ const ROWS: &[Row] = &[
     row(SUPPORT, "grp_files", "t_logs", "t_logs_note"),
     row(SUPPORT, "grp_files", "t_zip", "t_zip_note"),
     row(SUPPORT, "grp_files", "t_saves", "t_saves_note"),
+    row_if(SUPPORT, "grp_files", "csave", "csave_note", Need::SaveImport),
     row(SUPPORT, "grp_cache", "t_cache", "t_cache_note"),
     row(SUPPORT, "grp_cache", "t_prepare", "t_prepare_note"),
+    row(SUPPORT, "grp_cache", "prepare_auto", "prepare_auto_note").sets("prepare_auto"),
     row(SUPPORT, "grp_cache", "cache_folder", "cache_folder_note"),
     row(SUPPORT, "grp_cache", "t_tdr", "t_tdr_note"),
     row(SUPPORT, "grp_settings", "t_share", "t_share_note"),
@@ -536,6 +540,7 @@ impl App {
             Need::Caps => self.root.layer.is_some() && (self.caps.is_some() || self.caps_error.is_some()),
             Need::ClancyKeys => self.root.layer.is_some() && self.has_cap(caps::CONTROLS) && self.keys_catalog().is_some(),
             Need::ShaderThreads => self.has_cap(caps::SHADER_THREADS),
+            Need::SaveImport => self.has_cap(caps::SAVE_IMPORT),
             // As the Mods page draws DLSS INT8.
             Need::DlssInt8 => self.int8_offer() != dlssint8::Offer::Hidden,
             Need::DlssInt8On => self.int8_offer() == dlssint8::Offer::Here && self.s.on(dlssint8::KEY),
@@ -1334,6 +1339,39 @@ mod tests {
         assert!(has(&app, "upd_back"));
         app.s.set("prev_version", "1.9.9");
         assert!(!has(&app, "upd_back"), "the version here is no version of before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Support's row for a save of another console is drawn and in the index only where clancy.exe
+    /// takes one.
+    #[test]
+    fn the_console_save_row_is_in_the_index_as_support_draws_it() {
+        let (dir, mut app, ctx) = window("console-save-row");
+        app.status_open = true;
+        for (said, there) in [("controls\t1\n", false), ("save_import\t1\n", true)] {
+            app.caps_rx = None;
+            app.caps = Some(caps::Caps::parse(said));
+            assert_eq!(app.search_items().iter().any(|i| i.title == app.t("csave")), there);
+            assert_eq!(finds(&app, "ps5 save", app.t("csave")), there);
+            pages_match_the_index(&mut app, &ctx);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Support's switch that has PLAY prepare the shaders first is in the index under the cache's
+    /// heading, as the page draws it, a choice with a default to go back to, found by its words.
+    #[test]
+    fn the_switch_that_prepares_the_shaders_first_is_in_the_index() {
+        let (dir, mut app, ctx) = window("prepare-row");
+        app.status_open = true;
+        let items = app.search_items();
+        let row = row_of(&items, app.t("prepare_auto"));
+        assert_eq!((row.page, row.section.as_str()), (SUPPORT, app.t("grp_cache")));
+        assert_eq!(row.source, Source::Setting("prepare_auto"));
+        assert!(finds(&app, "prepare shaders update", app.t("prepare_auto")));
+        // Drawn by Support whether on or off.
+        app.s.set("prepare_auto", "off");
+        pages_match_the_index(&mut app, &ctx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -8,6 +8,7 @@
 pub mod abc;
 pub mod bcpack;
 pub mod bcpack_fast;
+pub mod gamesave;
 pub mod gfx;
 pub mod texture;
 pub mod xma;

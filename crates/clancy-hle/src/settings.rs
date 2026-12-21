@@ -645,7 +645,7 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::ReflexWarp => clancy_gpu::latewarp::set(value == Some(1.0)),
-        Target::AntiLag2 => clancy_gpu::antilag::set(value == Some(1.0)),
+        Target::AntiLag2 => clancy_gpu::antilag::set(value.map(|v| v != 0.0)),
         Target::FrameGeneration => {
             clancy_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
