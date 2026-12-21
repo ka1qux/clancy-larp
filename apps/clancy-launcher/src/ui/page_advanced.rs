@@ -86,17 +86,14 @@ impl App {
             title_line(ui, RichText::new(self.t("cache_folder")).font(title_font()), self.more_of("cache_folder_note"));
             ui.add(egui::Label::new(RichText::new(self.t("cache_folder_note")).font(desc()).color(c::SUB)).wrap());
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let field = ui.available_width() - 2.0 * bw - 20.0;
-                let edit = ui.add_sized(vec2(field, 32.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
-                browse = button(ui, self.t("browse"), false, bw, 32.0).clicked();
-                default = button(ui, self.t("b_default"), false, bw, 32.0).clicked();
-                // A typed folder counts when the field is left: no moving, as a typed path may be
-                // half written.
-                if edit.lost_focus() && !dir.trim().is_empty() {
-                    typed = Some(PathBuf::from(dir.trim().trim_end_matches('\\')));
-                }
-            });
+            let (edit, clicked) = field_with_buttons(ui, &mut dir, &[self.t("browse"), self.t("b_default")], bw);
+            browse = clicked == Some(0);
+            default = clicked == Some(1);
+            // A typed folder counts when the field is left: no moving, as a typed path may be
+            // half written.
+            if edit.lost_focus() && !dir.trim().is_empty() {
+                typed = Some(PathBuf::from(dir.trim().trim_end_matches('\\')));
+            }
         });
         seek(ui, self.t("cache_folder"), folder_row.response.rect, false);
         ui.add_space(4.0);
@@ -130,15 +127,12 @@ impl App {
             title_line(ui, RichText::new(self.t("data_folder")).font(title_font()), self.more_of("data_folder_note"));
             ui.add(egui::Label::new(RichText::new(self.t("data_folder_note")).font(desc()).color(c::SUB)).wrap());
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let field = ui.available_width() - 2.0 * bw - 20.0;
-                let edit = ui.add_sized(vec2(field, 32.0), egui::TextEdit::singleline(&mut dir).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)));
-                browse = button(ui, self.t("browse"), false, bw, 32.0).clicked();
-                default = button(ui, self.t("b_default"), false, bw, 32.0).clicked();
-                if edit.lost_focus() && !dir.trim().is_empty() {
-                    typed = Some(PathBuf::from(dir.trim().trim_end_matches('\\')));
-                }
-            });
+            let (edit, clicked) = field_with_buttons(ui, &mut dir, &[self.t("browse"), self.t("b_default")], bw);
+            browse = clicked == Some(0);
+            default = clicked == Some(1);
+            if edit.lost_focus() && !dir.trim().is_empty() {
+                typed = Some(PathBuf::from(dir.trim().trim_end_matches('\\')));
+            }
         });
         seek(ui, self.t("data_folder"), folder_row.response.rect, false);
         ui.add_space(4.0);

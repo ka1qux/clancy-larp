@@ -30,7 +30,9 @@ impl App {
         let folders: Vec<String> = view.dirs.iter().map(|d| d.display().to_string()).collect();
         let note = fmt(self.t("mods_folders_note"), &[&folders.join("\n")]);
         let mut act = "";
-        card_help(ui, self.t("mods_folders"), Help { note: &note, more: self.more_of("mods_folders_note"), link: None }, None, |ui| {
+        // The folders' paths whole on their lines where the room allows, else the buttons under them.
+        let longest = folders.iter().map(|f| text_width(ui, f, desc())).fold(0.0, f32::max);
+        card_help_wide(ui, self.t("mods_folders"), Help { note: &note, more: self.more_of("mods_folders_note"), link: None }, longest, |ui| {
             if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
                 act = "open";
             }
