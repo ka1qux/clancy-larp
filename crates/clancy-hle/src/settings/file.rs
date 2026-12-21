@@ -244,9 +244,6 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         "the display is told to the title once, at start" => {
             "setting.start_reason.hdr_peak_nits"
         },
-        "the hook is placed once, before the title starts" => {
-            "setting.start_reason.weather_fix"
-        },
         "the title takes the value while it runs, but draws with it only once its renderer's resources are made again" => {
             "setting.start_reason.rt_local_shadows"
         },

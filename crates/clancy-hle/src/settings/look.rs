@@ -96,7 +96,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.effects", &["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
-            ("look.section.weather", &["weather_fix"]),
+            ("look.section.weather", &["weather_fix", "rain_fix"]),
             ("look.section.population", &["crowd_density", "traffic_density"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
@@ -2254,13 +2254,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
+    fn the_display_tab_has_the_weather_rows_and_each_is_an_option() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
-        assert_eq!(section, Some(&["weather_fix"][..]));
-        assert!(clancy_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
+        assert_eq!(section, Some(&["weather_fix", "rain_fix"][..]));
+        for key in ["weather_fix", "rain_fix"] {
+            assert!(clancy_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+        }
         // Its strings are in the catalog (every locale has every English key: `clancy_core::i18n`).
-        for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
+        for key in [
+            "look.section.weather",
+            "setting.weather_fix.label",
+            "setting.weather_fix.about",
+            "setting.rain_fix.label",
+            "setting.rain_fix.about",
+        ] {
             assert_ne!(clancy_core::i18n::text(key), key, "{key} has no text");
         }
     }

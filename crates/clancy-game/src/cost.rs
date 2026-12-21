@@ -168,6 +168,7 @@ pub const COSTS: &[Cost] = &[
     all("fov_first_vehicle", [L, N, L, N], "fov"),
     free("language"),
     all("weather_fix", [N, N, N, N], "none"),
+    all("rain_fix", [L, N, N, N], "rain"),
     all("crowd_density", [L, L, M, L], "population"),
     est("crowd_density", "25%", [N, N, N, N], "population"),
     est("crowd_density", "50%", [N, N, L, N], "population"),

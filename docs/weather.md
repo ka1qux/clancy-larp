@@ -1,55 +1,78 @@
-# Weather fix (game build 1.0.2.1)
+# Weather and rain fixes (game build 1.0.2.1)
 
-The title's weather can stay on one preset (usually clear and sunny), and its season on the first chapter's
-winter, for a whole playthrough. It is the title's own behaviour, on the consoles as here, and the layer does not
-cause it. The `weather_fix` option puts three things right. It is **off by default** and experimental.
+Two faults of the title's own weather, on the consoles as here; the layer causes neither.
 
-## Turning it on
+- **Weather fix** (`weather_fix`): the weather can stay on one preset (usually clear and sunny), and its season on
+  the first chapter's winter, for a whole playthrough.
+- **Rain fix** (`rain_fix`): when the weather is rain, often none falls, or it falls under a clear sky.
 
-- `F10` → *Weather fix* → on (Classic: the Picture page; New Look: Display → Weather), then restart the game, or
-- `weather_fix = on` in `data\7952987A\settings.ini`, or
-- `CLANCY_WEATHER_FIX=1` (`CLANCY_WEATHER_FIX=0` forces it off, whatever the file says).
+Both are **on by default** since 2.0. They need each other little: the weather fix lets the wet seasons come, the
+rain fix makes their rain fall. Either works without the other.
 
-It is read once at start. `play.log` then has one line: `weather fix: on for build 1.0.2.1 ...`, or why it was left
-out. On any other game build nothing is read or changed.
+## Turning them off (or on again)
 
-## What it does
+- `F10` → *Weather fix* and *Rain fix* (New Look: Display → Weather; Classic: the Picture page), at once, or
+- `weather_fix = off`, `rain_fix = off` in `data\7952987A\settings.ini`, or
+- `CLANCY_WEATHER_FIX=0`, `CLANCY_RAIN_FIX=0`, which win over the file.
+
+An `off` someone chose is kept; only `default` (nothing chosen) became on. `play.log` has one line for each at the
+start, `weather fix: for build 1.0.2.1 ...` and `rain fix: for build 1.0.2.1 ...`, or why one was left out. On any
+other game build nothing is read or changed. With both variables at `0` no code of the title is touched.
+
+## The weather fix changes the season your saves keep
+
+**Read this if you want your save exactly as it is.** When the story is further on than the season, the fix asks the
+title for the season of the furthest chapter reached. The title writes the season it has into every save it makes from
+then on, and **turning the fix off later does not bring the old one back**. To keep the old season, turn the fix off
+before you load the save.
+
+Before the fix does anything for the first time, the saves are copied whole into `backups\before-weather-fix-<time>`,
+next to the data folder (by the launcher, or by `clancy.exe` where it is started without it). Copying that folder's
+`saves` and `storage` back over the data folder's, with the game closed, brings the old season back. Where the copy
+cannot be made, the fix stays off for that run and `play.log` says why. The copy is recorded in the title's
+`launcher_weather.ini` (`saves_kept`), so it is made once.
+
+- It never goes past the season of the chapter the story has reached, and never backwards.
+- It is asked for once the same save has been played for about 15 seconds outside missions, not while it loads.
+- `play.log` says it once a run: `weather fix: the season set to the story's ... before=winter, cycle 0 after=spring,
+  cycle 1`, or that it was already there.
+
+## What the weather fix does
 
 | The title's fault | What the fix does |
 |---|---|
 | A timed weather hold is only cleared after its end time on a path the weather update skips while a weather type is forced or frozen, so the hold stays. | Clears a hold the title's own test says is past, as the title does. |
-| Scripts force a weather type (missions and activities do, on purpose) and some never let go. | Lets go of it through the title's own release (which also ends a freeze) when it is still on ten in-game minutes after a save (the title does not save during a mission), or has been on for a whole in-game day. Never while a timed transition or hold runs. |
-| The season stays the first chapter's winter whatever the story's progress, and saves keep it. | Asks the title, through its own function, for the season of the furthest story chapter reached: only forward, only at start, after a load or a time skip, or at a new chapter, and never over a season a script has picked since. |
+| Scripts force or freeze the weather (missions and activities do, on purpose) and some never let go. | Lets go of it through the title's own release when it is still on half an in-game hour after a save, or has been on for a whole in-game day. Never during a mission or a cutscene, whose time and saves do not count, and never while a timed transition or hold runs. |
+| The season stays the first chapter's winter whatever the story's progress, and saves keep it. | As above. Never over a season a script has picked since. |
 
 Which weather a day gets stays the title's schedule: four seasons of two cycles each, every cycle dozens of
 authored 24-hour patterns. An in-game day is about 48 minutes. Winter is mostly clear by design; the later seasons
-bring the showers and storms. So after turning the fix on, expect the sky to start changing within an in-game day
-or two, not at once.
+bring the showers and storms. So expect the sky to start changing within an in-game day or two, not at once.
 
-Not covered: rain falling under a clear sky, or a rainy sky with no rain. That is a different report and nothing
-here changes how weather is drawn.
+## What the rain fix does
 
-## What it touches
+Each weather type of the title names its data (how much it rains, its clouds, fog, wind) and a few modifiers of the
+picture. Most of the seasons' wet types name data with no rain in it, and some a clear, high pressure sky.
 
-- One hook at the entry of the title's weather update. Before it is placed, 23 instructions of the title that use
-  the addresses involved, and the first bytes of the four functions hooked or called, are compared with build
-  1.0.2.1's. One difference places nothing.
-- No file is written and no save is edited. The season and the released lock are set through the title's own
-  functions, so a save made afterwards holds them as it holds any season the title sets itself. Turning the fix off
-  does not take a season back.
-- The title's tables behind pointers are copied before they are looked at, with their sizes capped; a table that is
-  not as expected leaves the weather alone.
+While such a type is part of the weather, outside missions and cutscenes, the fix gives it the data of the title's own
+type that rains for its kind (rain, drizzle, shower, thunderstorm, hurricane), and that type's sky, and sets the rain
+at the camera to what the blend of the types says. A type whose own data rains keeps it. The strength follows the
+type's precipitation modifier too, which is what the sound of the rain follows.
 
-Lines in `play.log` when it acts: `weather fix: cleared an expired weather hold`, `weather fix: let go of a weather
-lock a script left behind`, `weather fix: season set to <season>, as the story stands`.
+- Missions and cutscenes keep the weather they set: what was changed is put back the moment one starts. If it was
+  raining because of the fix, the sky can change at that moment.
+- Nothing of it is in a save. Turned off, the title's own values are back at the next frame.
+- A rain that something else set (a mod, a trainer) is left alone.
 
-## Credits
+## What they touch
 
-- [lowbit/ps5-gta6-weather](https://github.com/lowbit/ps5-gta6-weather) (GPL-3.0): the analysis of the three
-  faults, and the logic for the expired hold, the locks left behind and when a season is asked for, ported from it.
-- [VI-Patch](https://github.com/ZiZc3/VI-Patch) "Weather fix" by ZiZc3, TaPiOn- and idarius: the story flags and
-  the season each stands for.
-- [sov87/clancy-weather-fix](https://github.com/sov87/clancy-weather-fix) (GPL-3.0-or-later): the forward-only season
-  and the release through the title's own function follow it.
-- Ports to this build: boludoz (PR 4458, from lowbit's), FIocker (PR 3744: the hook, the address checks, the season
-  through the title's own function), maxdoorman (PR 3715, from sov87's).
+- One hook at the title's weather update, on its thread. Before it is placed, 48 instructions of the title that use
+  the addresses involved, and the bytes of the functions called and of the records' layout, are compared with build
+  1.0.2.1's. One difference leaves out the fix that needs it.
+- The weather fix looks every three seconds; the rain fix reads two or three records of the title's an update, with no
+  call into the system. No file is written and no save is edited.
+- The title's tables behind pointers are bounded by the title's own counts; one that is not as expected is left alone.
+
+`CLANCY_WEATHER_TEST=<rain, heavyrain, shower, drizzle, thunder, thunderstorm or a type's number>` holds one wet
+weather outside missions, to test the rain fix with, and writes the time the two fixes take to the log every ten
+seconds. It is for tests, not for playing.
