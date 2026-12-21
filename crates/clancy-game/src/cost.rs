@@ -180,6 +180,7 @@ pub const COSTS: &[Cost] = &[
     free("wheel_invert"),
     free("first_person"),
     free("vehicle_auto_center"),
+    free("flight_mouse"),
     free("controls"),
     free("prompts"),
     free("ds_triggers"),
