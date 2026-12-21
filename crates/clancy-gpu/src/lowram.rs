@@ -202,6 +202,19 @@ pub(crate) fn tight() -> bool {
     on() && TIGHT.load(Relaxed)
 }
 
+/// The PC's memory as the layer's holders for speed see it at the last
+/// look, for holders outside this crate (`clancy_hle` DirectStorage's decoded
+/// zlib kept in memory): 0 room; 1 tight (the commit pressure [`Commit::Tight`],
+/// or with the mode on a [`tight`] look); 2 critical ([`Commit::Critical`]).
+/// Relaxed loads only.
+pub fn memory_pressure() -> u8 {
+    match commit() {
+        Commit::Critical => 2,
+        Commit::Tight => 1,
+        Commit::Normal => u8::from(tight()),
+    }
+}
+
 /// [`idle_ms_for`] with the mode and the last look.
 pub(crate) fn idle_ms(ms: u64) -> u64 {
     let mode = on();
