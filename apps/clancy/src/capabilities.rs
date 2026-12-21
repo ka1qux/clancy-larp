@@ -15,6 +15,8 @@ use std::io::Write;
 pub(crate) const FEATURES: &[(&str, u32)] = &[
     // `CLANCY_SHADER_THREADS`: the most threads that prepare shaders and pipelines.
     ("shader_threads", 1),
+    // `CLANCY_DLSS_INT8`: the DLSS INT8 package's loading (experimental, off unless asked).
+    ("dlss_int8", 1),
 ];
 
 /// The command's output: [`FEATURES`], a line each.
@@ -36,7 +38,7 @@ mod tests {
 
     #[test]
     fn one_line_per_feature_a_tab_between_name_and_version() {
-        assert_eq!(text(FEATURES), "shader_threads\t1\n");
+        assert_eq!(text(FEATURES), "shader_threads\t1\ndlss_int8\t1\n");
         assert_eq!(text(&[("a", 1), ("b_c", 2)]), "a\t1\nb_c\t2\n");
         assert_eq!(text(&[]), "");
     }
