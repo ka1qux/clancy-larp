@@ -1,5 +1,6 @@
-//! A tail for the title's heap of per-instance shader constants, unless
-//! `CLANCY_CONSTANT_HEAP_TAIL=0`: room for the blocks the heap has none for.
+//! A tail for the title's heap of per-instance shader constants, with
+//! `CLANCY_CONSTANT_HEAP_TAIL=1` (experimental, off by default): room for
+//! the blocks the heap has none for.
 //!
 //! A far camera with a narrow field of view (a scope, binoculars, the
 //! phone's zoom) empties the 18 MiB heap, and the title's allocator
@@ -17,14 +18,18 @@
 //! pages and maps the tail with the arena, the buffer and the fed heap span
 //! it, and nothing the title lays out moves or reaches it. It costs its
 //! 32 MiB of memory from the start, and of the card's where the fed heap is
-//! on the card.
+//! on the card. Where the reservation with the tail is refused (it lies
+//! below 4 GiB), a stub at its call asks again without the tail and gives
+//! the title back the sizes it would have had: the title starts with no
+//! tail, which is said.
 //!
 //! **The blocks.** Where the allocator finds no run, and where it finds
 //! every unit used (from which it would read far past its bitmap), a call
 //! goes to a thunk of ours that asks [`give`] for the block: from the tail,
 //! opened 4 MiB at a time (`super::overflow`), it leaves through the
 //! allocator's end as the heap's blocks do. With the tail spent, or not
-//! found, the allocator goes on as the title wrote it. The title's free
+//! found, each place does what the title's two instructions there did and
+//! goes on where they went. The title's free
 //! ([`freed`]) passes a block of the heap on to the title's code, gives a
 //! block of the tail back to it, and leaves any other block alone, where
 //! the title's free would set bits far past its bitmap.
@@ -70,8 +75,15 @@ static PLACE: OnceLock<Place> = OnceLock::new();
 /// The free as it was.
 static FREE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
-/// The allocator's end, where the thunk sends a block given from the tail.
+/// The allocator's end, where the thunks send a block given from the tail.
 static GIVEN_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the allocator's own jump at the place that finds every unit used
+/// goes on (+0xFA005).
+static ALL_USED_BACK: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's `XMemVirtualAlloc`, which the reservation stub calls.
+static VIRTUAL_ALLOC: AtomicUsize = AtomicUsize::new(0);
 
 /// Set to 1 by the stub that adds the tail to the last arena's size: the
 /// call that reserves the regions was asked for the tail.
@@ -145,7 +157,7 @@ fn publish(overflow: &Overflow) {
 /// What [`install`] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decision {
-    /// `CLANCY_CONSTANT_HEAP_TAIL=0`.
+    /// `CLANCY_CONSTANT_HEAP_TAIL` unset or off.
     Off,
     /// A build we have no sites for.
     Unknown,
@@ -170,9 +182,9 @@ fn decide(on: bool, known: bool, differs: impl FnOnce() -> Option<usize>) -> Dec
 }
 
 /// The sites [`install`] compares, those it writes among them.
-fn sites(t: &ConstantHeapTail) -> [Site; 9] {
+fn sites(t: &ConstantHeapTail) -> [Site; 11] {
     let [a, b, c, d] = t.checked;
-    [a, b, c, d, t.last_size, t.no_run, t.all_used, t.given, t.free]
+    [a, b, c, d, t.reserve, t.virtual_alloc, t.last_size, t.no_run, t.all_used, t.given, t.free]
 }
 
 /// The first site whose bytes in the image are not the build's, as
@@ -366,26 +378,30 @@ extern "system" fn freed(block: usize, bytes: usize, unit: usize) {
     }
 }
 
-unsafe extern "C" {
-    fn clancy_constant_heap_room();
+/// Called by the reservation stub once the title's graphics regions were
+/// reserved without the tail, the reservation with it refused.
+extern "C" fn reserved_without_tail() {
+    tracing::warn!(
+        "constant heap: the graphics regions could not be reserved with the tail ({} MiB more below 4 GiB); reserved without it, the title starts with no tail ({SWITCH})",
+        TAIL >> 20
+    );
 }
 
-// Reached from the allocator where it found no room (a call in place of
-// `mov r8d, -1; mov r14d, r15d`, through a jump near it): `rcx` is where
-// the block goes, `rdx` the units asked, `rax` the cursor the allocator's
-// compare-exchange expects, and `r9` to `r11` what its search goes on
-// with. In a frame of its own, with those and `xmm0` to `xmm5` kept, it
-// asks `give` for the units. A block leaves through the allocator's end
-// (`GIVEN_AT`) with `rcx` as it was and the call's return address dropped,
-// as the allocator's own blocks do. No block: every register back, the two
-// instructions the call covers, and back to the allocator's path.
-std::arch::global_asm!(
-    "
-    .globl clancy_constant_heap_room
-    .def clancy_constant_heap_room; .scl 2; .type 32; .endef
-clancy_constant_heap_room:
-    push rbp
-    mov rbp, rsp
+unsafe extern "C" {
+    fn clancy_constant_heap_room();
+    fn clancy_constant_heap_room_all_used();
+    fn clancy_constant_heap_reserve();
+}
+
+/// The two thunks' body after their prologue: the registers the
+/// allocator's path needs and `xmm0` to `xmm5` kept, `give` asked for the
+/// units in `rdx`; a block leaves through the allocator's end
+/// (`GIVEN_AT`) with `rcx` as it was and the call's return address
+/// dropped, as the allocator's own blocks do. No block: on at `2:` with
+/// every register back and `rsp` at the return address.
+macro_rules! room_body {
+    () => {
+        "
     push rax
     push rcx
     push rdx
@@ -427,12 +443,123 @@ clancy_constant_heap_room:
     pop rcx
     pop rax
     pop rbp
+"
+    };
+}
+
+// The two thunks reached from the allocator where it found no room (a call
+// in place of its instructions there, through a jump near it): `rcx` is
+// where the block goes, `rdx` the units asked, `rax` the cursor the
+// allocator's compare-exchange expects, and `r8` to `r11` what its search
+// goes on with. `rbp` is their frame (unwind codes say so, so a walk of the
+// stack from `give` reaches the allocator and its callers). Where `give`
+// has no block, each does what the instructions it stands for did and goes
+// on where they went:
+// - where the second pass found no run (+0xFA018): `mov r8d, -1; mov r14d,
+//   r15d`, back after the call (four `nop`s, then +0xFA021);
+// - where every word is zero (+0xF9FE9): `mov r14d, -1` and on at the
+//   allocator's own jump's target (`ALL_USED_BACK`), the return address
+//   replaced by it (`r14` is set there anyway).
+//
+// And the stub at the reservation of the graphics regions' placeholder
+// (+0x1E8649A, a call in place of the call of `XMemVirtualAlloc`, the
+// fifth argument on the stack): the call made as it was; refused, with the
+// tail asked for and in the size (`rdx`, from the caller's `rsi`), it is
+// made again without the tail, and where that is given, the caller's `rsi`
+// and its last arena's size on its stack (`[rbp+0x80]`, the reservation
+// function's frame) lose the tail too, so all it does after (the split of
+// the placeholder, the last arena's part, its pages, the buffer's width)
+// is as with no tail; the tail is no longer asked for, and it is said.
+std::arch::global_asm!(
+    concat!(
+        "
+    .globl clancy_constant_heap_room
+    .def clancy_constant_heap_room; .scl 2; .type 32; .endef
+    .seh_proc clancy_constant_heap_room
+clancy_constant_heap_room:
+    push rbp
+    .seh_pushreg rbp
+    mov rbp, rsp
+    .seh_setframe rbp, 0
+    .seh_endprologue
+",
+        room_body!(),
+        "
     mov r8d, -1
     mov r14d, r15d
     ret
-    ",
+    .seh_endproc
+
+    .globl clancy_constant_heap_room_all_used
+    .def clancy_constant_heap_room_all_used; .scl 2; .type 32; .endef
+    .seh_proc clancy_constant_heap_room_all_used
+clancy_constant_heap_room_all_used:
+    push rbp
+    .seh_pushreg rbp
+    mov rbp, rsp
+    .seh_setframe rbp, 0
+    .seh_endprologue
+",
+        room_body!(),
+        "
+    mov r14, [rip + {all_used_back}]
+    mov [rsp], r14
+    mov r14d, -1
+    ret
+    .seh_endproc
+
+    .globl clancy_constant_heap_reserve
+    .def clancy_constant_heap_reserve; .scl 2; .type 32; .endef
+    .seh_proc clancy_constant_heap_reserve
+clancy_constant_heap_reserve:
+    push rbx
+    .seh_pushreg rbx
+    sub rsp, 0x50
+    .seh_stackalloc 0x50
+    .seh_endprologue
+    mov [rsp + 0x28], rcx
+    mov [rsp + 0x30], r8
+    mov [rsp + 0x38], r9
+    mov rbx, rdx
+    mov rax, [rsp + 0x80]
+    mov [rsp + 0x20], rax
+    call qword ptr [rip + {virtual_alloc}]
+    test rax, rax
+    jnz 3f
+    cmp byte ptr [rip + {asked}], 0
+    je 3f
+    cmp rbx, {tail}
+    jbe 3f
+    sub rbx, {tail}
+    mov rcx, [rsp + 0x28]
+    mov rdx, rbx
+    mov r8, [rsp + 0x30]
+    mov r9, [rsp + 0x38]
+    mov rax, [rsp + 0x80]
+    mov [rsp + 0x20], rax
+    call qword ptr [rip + {virtual_alloc}]
+    test rax, rax
+    jz 3f
+    sub rsi, {tail}
+    sub qword ptr [rbp + 0x80], {tail}
+    mov byte ptr [rip + {asked}], 0
+    mov [rsp + 0x28], rax
+    call {without}
+    mov rax, [rsp + 0x28]
+3:
+    add rsp, 0x50
+    pop rbx
+    ret
+    .seh_endproc
+"
+    ),
     give = sym give,
     given_at = sym GIVEN_AT,
+    all_used_back = sym ALL_USED_BACK,
+    virtual_alloc = sym VIRTUAL_ALLOC,
+    asked = sym ASKED,
+    tail = const TAIL,
+    without = sym reserved_without_tail,
 );
 
 /// `jmp [rip+0]` and `to`: the stub the call at the allocator's site
@@ -457,13 +584,17 @@ fn argument_stub(asked: usize) -> Vec<u8> {
     code
 }
 
-/// A short jump at `from` to `to`, `int3` over the rest of `len` bytes.
-fn short_jump(from: usize, to: usize, len: usize) -> Option<Vec<u8>> {
-    let disp = i8::try_from(to as isize - (from as isize + 2)).ok()?;
-    let mut code = vec![0xCC; len];
-    code[0] = 0xEB;
-    code[1] = disp as u8;
-    Some(code)
+/// Where a short jump ends with these bytes at `at` (`EB rel8`).
+fn short_jump_target(at: usize, code: &[u8]) -> Option<usize> {
+    match code {
+        [0xEB, rel, ..] => (at + 2).checked_add_signed(isize::from(*rel as i8)),
+        _ => None,
+    }
+}
+
+/// Where the five-byte call `code` at `at` goes.
+fn call_target(at: usize, code: &[u8; 5]) -> Option<usize> {
+    (code[0] == 0xE8).then(|| (at + 5).wrapping_add_signed(i32::from_le_bytes([code[1], code[2], code[3], code[4]]) as isize))
 }
 
 /// What `error` stopped writing at `what`, for the log.
@@ -473,7 +604,8 @@ fn failed(what: &'static str) -> impl Fn(clancy_loader::DetourError) -> String {
 
 /// Writes the hooks into the image at `base`: the free's detour first (no
 /// block of the tail exists before the allocator can give one), then the
-/// two places that find no room, then the tail in the last arena's size.
+/// two places that find no room, the reservation's fallback, and last the
+/// tail in the last arena's size (without which nothing asks for it).
 ///
 /// # Safety
 /// The image at `base` is the build's, its sites compared, and none of its
@@ -488,10 +620,23 @@ unsafe fn hook(base: usize, t: &ConstantHeapTail) -> Result<(), String> {
     // their first; the thunk does what they did where it gives no block.
     unsafe { clancy_loader::call_stub(base + t.no_run.rva, t.no_run.old, &jump_to(room)) }
         .map_err(failed("the allocator where it finds no run"))?;
-    let jump = short_jump(t.all_used.rva, t.no_run.rva, t.all_used.old.len()).ok_or("the allocator's two places are out of a short jump's reach")?;
-    // SAFETY: whole instructions of the same length, compared.
-    unsafe { clancy_loader::patch(base + t.all_used.rva, t.all_used.old, &jump) }
+    let back = short_jump_target(t.all_used.rva + 6, &t.all_used.old[6..]).ok_or("the allocator's jump is not as read")?;
+    ALL_USED_BACK.store(base + back, Ordering::Release);
+    let room = clancy_constant_heap_room_all_used as *const () as usize;
+    // SAFETY: whole instructions, compared, that no branch enters but at
+    // their first; the thunk does what they did, jump included, where it
+    // gives no block.
+    unsafe { clancy_loader::call_stub(base + t.all_used.rva, t.all_used.old, &jump_to(room)) }
         .map_err(failed("the allocator where it finds every unit used"))?;
+    let n = t.reserve.old.len();
+    let at = t.reserve.rva + n - 5;
+    let call: &[u8; 5] = t.reserve.old[n - 5..].try_into().map_err(|_| "the reservation's call is not as read")?;
+    let alloc = call_target(at, call).ok_or("the reservation's call is not as read")?;
+    VIRTUAL_ALLOC.store(base + alloc, Ordering::Release);
+    // SAFETY: a direct call, compared; the stub calls what it named with
+    // the same arguments, and changes the caller only as it says.
+    unsafe { clancy_loader::call_site(base + at, call, clancy_constant_heap_reserve as *const () as usize) }
+        .map_err(failed("the reservation of the graphics regions"))?;
     let asked = std::ptr::from_ref(&ASKED) as usize;
     // SAFETY: one whole instruction, compared, that no branch enters; the
     // stub does what it did and keeps every register.
@@ -500,11 +645,11 @@ unsafe fn hook(base: usize, t: &ConstantHeapTail) -> Result<(), String> {
 }
 
 /// Gives the title's constant heap its tail in the image at `base` whose
-/// original BLAKE3 is `blake3_hex`, unless `CLANCY_CONSTANT_HEAP_TAIL=0`:
-/// every site compared first, nothing written where one differs. Call
-/// before the title runs.
+/// original BLAKE3 is `blake3_hex`, with `CLANCY_CONSTANT_HEAP_TAIL=1`
+/// (off by default): every site compared first, nothing written where one
+/// differs or with the switch off. Call before the title runs.
 pub(crate) fn install(blake3_hex: &str, base: usize) {
-    let on = std::env::var_os(SWITCH).is_none() || clancy_core::switch::on(SWITCH);
+    let on = clancy_core::switch::on(SWITCH);
     let table: Option<(ConstantHeap, ConstantHeapTail)> = clancy_game::hooks::hooks(blake3_hex)
         .and_then(|h| h.constant_heap)
         .and_then(|c| c.tail.map(|t| (c, t)));
@@ -514,7 +659,7 @@ pub(crate) fn install(blake3_hex: &str, base: usize) {
         Some(unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) })
     };
     match decide(on, table.is_some(), || table.and_then(|(_, t)| first_differing(&sites(&t), read))) {
-        Decision::Off => tracing::info!("constant heap: no tail ({SWITCH}=0)"),
+        Decision::Off => tracing::debug!("constant heap: no tail ({SWITCH}=1 asks for it)"),
         Decision::Unknown => tracing::debug!("constant heap: no tail, no sites for this build"),
         Decision::Differs(rva) => tracing::warn!(
             "constant heap: no tail, the title's code at title+{rva:#x} is not as read ({SWITCH})"
@@ -533,7 +678,7 @@ pub(crate) fn install(blake3_hex: &str, base: usize) {
                 Ok(()) => {
                     INSTALLED.store(true, Ordering::Release);
                     tracing::info!(
-                        "constant heap: a tail of {} MiB after the last graphics arena, opened {} MiB at a time, for the blocks the heap has no room for ({SWITCH})",
+                        "constant heap: a tail of {} MiB after the last graphics arena, opened {} MiB at a time, for the blocks the heap has no room for ({SWITCH}, experimental)",
                         TAIL >> 20,
                         STEP >> 20
                     );
@@ -677,49 +822,88 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_jumps_reach_the_thunk_and_the_place_with_no_run() {
+    fn the_jumps_and_calls_go_where_the_title_s_did() {
         let code = jump_to(0x7FF6_1234_5678);
         let i = decode(&code[..6]);
         assert_eq!((i[0].mnemonic(), i[0].memory_base(), i[0].memory_displacement64()), (Mnemonic::Jmp, Register::RIP, 0x1006));
         assert_eq!(u64::from_le_bytes(code[6..].try_into().unwrap()), 0x7FF6_1234_5678);
         let (_, t) = table();
-        let jump = short_jump(t.all_used.rva, t.no_run.rva, t.all_used.old.len()).unwrap();
-        assert_eq!(jump, [0xEB, 0x2D, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
-        assert_eq!(short_jump(0x1000, 0x1000 + 2 + 200, 8), None, "out of reach");
+        // The allocator's own jump after `mov r14d, -1` goes on at +0xFA005.
+        assert_eq!(short_jump_target(t.all_used.rva + 6, &t.all_used.old[6..]), Some(0xF_A005));
+        assert_eq!(short_jump_target(0x1000, &[0xEB, 0xFE]), Some(0x1000));
+        assert_eq!(short_jump_target(0x1000, &[0xE9, 0, 0, 0, 0]), None);
+        // The reservation's call names the title's XMemVirtualAlloc.
+        let n = t.reserve.old.len();
+        let call: &[u8; 5] = t.reserve.old[n - 5..].try_into().unwrap();
+        assert_eq!(call_target(t.reserve.rva + n - 5, call), Some(t.virtual_alloc.rva));
+        assert_eq!(call_target(0x1000, &[0xE9, 0, 0, 0, 0]), None);
     }
 
     unsafe extern "C" {
-        /// The thunk called as the allocator calls it: `(out, units,
-        /// regs)`, the block given or 0; on the allocator's path the
-        /// registers after the call into `regs`.
-        fn clancy_test_room_caller(out: *mut [u64; 2], units: u64, regs: *mut [u64; 8]) -> u64;
+        /// A thunk called as the allocator calls it: `(out, units, regs,
+        /// which)`, 0 for the place with no run, else the place with every
+        /// unit used; the block given or 0, and on the allocator's path the
+        /// registers there into `regs`.
+        fn clancy_test_room_caller(out: *mut [u64; 2], units: u64, regs: *mut [u64; 8], which: u64) -> u64;
         fn clancy_test_room_given();
+        fn clancy_test_room_back();
+        fn clancy_test_room_after_call();
+        /// The reservation's stub called as the reservation function calls
+        /// it, with `rsi` the size and `rbp` at `frame`: what it returns,
+        /// `rsi` after it into `rsi_after`.
+        fn clancy_test_reserve_caller(size: u64, frame: *mut [u64; 32], rsi_after: *mut u64) -> u64;
     }
 
-    // The allocator's seven pushes, known values in the registers its path
-    // reads, the call in place of its two instructions; its path stores
-    // the registers, its end (`GIVEN_AT` in the test) stores the block.
+    // The allocator's seven pushes (with unwind codes, so a walk of the
+    // stack goes on past it), known values in the registers its path
+    // reads, a call to either thunk; its path stores the registers (the
+    // place with no run goes on after its call, the place with every unit
+    // used where the allocator's jump goes, `ALL_USED_BACK` in the test),
+    // its end (`GIVEN_AT` in the test) stores the block. And the
+    // reservation function's call: `rsi` the size, `rbp` its frame, the
+    // fifth argument on the stack.
     std::arch::global_asm!(
         "
     .globl clancy_test_room_caller
     .def clancy_test_room_caller; .scl 2; .type 32; .endef
+    .seh_proc clancy_test_room_caller
 clancy_test_room_caller:
     push r15
+    .seh_pushreg r15
     push r14
+    .seh_pushreg r14
     push r12
+    .seh_pushreg r12
     push rsi
+    .seh_pushreg rsi
     push rdi
+    .seh_pushreg rdi
     push rbp
+    .seh_pushreg rbp
     push rbx
+    .seh_pushreg rbx
+    .seh_endprologue
     mov r12, r8
+    mov rdi, r9
     mov r15d, 0x1234
     mov r14, -1
     mov r8, 0x8888
     mov r9, 0x9999
     mov r10, 0x1010
     mov r11, 0x1111
+    test rdi, rdi
     mov rax, 0xAAAA
+    jnz 4f
     call clancy_constant_heap_room
+    .globl clancy_test_room_after_call
+clancy_test_room_after_call:
+    jmp 5f
+4:
+    call clancy_constant_heap_room_all_used
+    int3
+    .globl clancy_test_room_back
+clancy_test_room_back:
+5:
     mov [r12], rax
     mov [r12 + 8], rcx
     mov [r12 + 16], rdx
@@ -743,37 +927,131 @@ clancy_test_room_given:
     pop r14
     pop r15
     ret
+    .seh_endproc
+
+    .globl clancy_test_reserve_caller
+    .def clancy_test_reserve_caller; .scl 2; .type 32; .endef
+clancy_test_reserve_caller:
+    push rbp
+    push rsi
+    push rbx
+    sub rsp, 0x30
+    mov rbp, rdx
+    mov rsi, rcx
+    mov rbx, r8
+    mov qword ptr [rsp + 0x20], 1
+    mov rdx, rsi
+    xor ecx, ecx
+    mov r8d, 0x42000
+    mov r9d, 7
+    call clancy_constant_heap_reserve
+    mov [rbx], rsi
+    add rsp, 0x30
+    pop rbx
+    pop rsi
+    pop rbp
+    ret
     "
     );
 
     static UNITS_ASKED: AtomicU64 = AtomicU64::new(0);
+    static WALKED_OUT: AtomicBool = AtomicBool::new(false);
+
+    /// Whether a walk of the stack from here reaches the return address of
+    /// the harness's call into the thunk: the thunk's unwind codes hold.
+    fn walk_reaches_the_allocator() -> bool {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        let mut frames = [std::ptr::null_mut(); 32];
+        // SAFETY: room for the frames asked.
+        let n = unsafe { RtlCaptureStackBackTrace(0, 32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+        let back = clancy_test_room_after_call as *const () as usize;
+        frames[..usize::from(n)].iter().any(|&f| f as usize == back)
+    }
 
     #[test]
-    fn the_thunk_gives_a_block_through_the_allocators_end_or_goes_on_as_the_title_wrote() {
+    fn the_thunks_give_a_block_through_the_allocators_end_or_do_what_the_title_did() {
         GIVEN_AT.store(clancy_test_room_given as *const () as usize, Ordering::Release);
+        ALL_USED_BACK.store(clancy_test_room_back as *const () as usize, Ordering::Release);
         let mut out = [7u64, 7];
+        let out_at = std::ptr::from_mut(&mut out) as u64;
+        // No block where the second pass found no run: every register as
+        // it was but the two the covered instructions set, back after the
+        // call; and a walk of the stack from `give` gets through the thunk.
+        ANSWER.with(|a| {
+            a.set(Some(|units| {
+                UNITS_ASKED.store(units, Ordering::Relaxed);
+                WALKED_OUT.store(walk_reaches_the_allocator(), Ordering::Relaxed);
+                0
+            }))
+        });
         let mut regs = [0u64; 8];
-        // No block: the allocator's path with every register as it was but
-        // the two the covered instructions set.
-        ANSWER.with(|a| a.set(Some(|units| {
-            UNITS_ASKED.store(units, Ordering::Relaxed);
-            0
-        })));
         // SAFETY: the harness above, with room for its stores.
-        let got = unsafe { clancy_test_room_caller(&mut out, 4096, &mut regs) };
+        let got = unsafe { clancy_test_room_caller(&mut out, 4096, &mut regs, 0) };
         assert_eq!(got, 0);
         assert_eq!(UNITS_ASKED.load(Ordering::Relaxed), 4096, "the units from rdx");
-        let out_at = std::ptr::from_mut(&mut out) as u64;
+        assert!(WALKED_OUT.load(Ordering::Relaxed), "the walk of the stack stops in the thunk");
         assert_eq!(regs, [0xAAAA, out_at, 4096, 0xFFFF_FFFF, 0x9999, 0x1010, 0x1111, 0x1234]);
         assert_eq!(out, [7, 7]);
-        // A block: out through the end, the block where `rcx` points.
-        ANSWER.with(|a| a.set(Some(|units| 0x5000_0000 + units)));
+        // No block where every unit is used: `mov r14d, -1`, `r8` as it
+        // was, and on where the allocator's jump went.
         let mut regs = [0u64; 8];
         // SAFETY: as above.
-        let got = unsafe { clancy_test_room_caller(&mut out, 16, &mut regs) };
-        assert_eq!(got, 0x5000_0010);
-        assert_eq!(out, [0x5000_0010, 0]);
-        assert_eq!(regs, [0; 8], "the allocator's path not taken");
+        let got = unsafe { clancy_test_room_caller(&mut out, 300, &mut regs, 1) };
+        assert_eq!(got, 0);
+        assert_eq!(regs, [0xAAAA, out_at, 300, 0x8888, 0x9999, 0x1010, 0x1111, 0xFFFF_FFFF]);
+        assert_eq!(out, [7, 7]);
+        // A block, from either place: out through the end, the block where
+        // `rcx` points.
+        ANSWER.with(|a| a.set(Some(|units| 0x5000_0000 + units)));
+        for which in [0, 1] {
+            let mut regs = [0u64; 8];
+            // SAFETY: as above.
+            let got = unsafe { clancy_test_room_caller(&mut out, 16, &mut regs, which) };
+            assert_eq!(got, 0x5000_0010);
+            assert_eq!(out, [0x5000_0010, 0]);
+            assert_eq!(regs, [0; 8], "the allocator's path not taken");
+            out = [7, 7];
+        }
         ANSWER.with(|a| a.set(None));
+    }
+
+    /// The calls the reservation stub made: (base, size, kind, flags,
+    /// protect); refused above `LIMIT` bytes.
+    static CALLS: std::sync::Mutex<Vec<(usize, usize, u32, u64, u32)>> = std::sync::Mutex::new(Vec::new());
+    static LIMIT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn fake_alloc(base: usize, size: usize, kind: u32, flags: u64, protect: u32) -> usize {
+        CALLS.lock().unwrap().push((base, size, kind, flags, protect));
+        if size > LIMIT.load(Ordering::Relaxed) { 0 } else { 0x1000_0000 }
+    }
+
+    #[test]
+    fn the_regions_are_reserved_without_the_tail_where_with_it_they_are_refused() {
+        VIRTUAL_ALLOC.store(fake_alloc as *const () as usize, Ordering::Release);
+        let size = 0x3000_0000 + TAIL;
+        let last = 0x800_0000 + TAIL as u64;
+        let run = |asked: u8, limit: usize| {
+            ASKED.store(asked, Ordering::Relaxed);
+            LIMIT.store(limit, Ordering::Relaxed);
+            CALLS.lock().unwrap().clear();
+            let mut frame = [0u64; 32];
+            frame[0x80 / 8] = last;
+            let mut rsi = 0;
+            // SAFETY: the harness above; `frame` stands for the caller's.
+            let got = unsafe { clancy_test_reserve_caller(size as u64, &mut frame, &mut rsi) };
+            let calls = CALLS.lock().unwrap().iter().map(|c| c.1).collect::<Vec<_>>();
+            (got, rsi as usize, frame[0x80 / 8], ASKED.load(Ordering::Relaxed), calls)
+        };
+        // Given with the tail: one call, nothing changed.
+        assert_eq!(run(1, usize::MAX), (0x1000_0000, size, last, 1, vec![size]));
+        // Refused with it, given without: the caller's size and last arena
+        // lose the tail, which is no longer asked for.
+        assert_eq!(run(1, size - TAIL), (0x1000_0000, size - TAIL, last - TAIL as u64, 0, vec![size, size - TAIL]));
+        assert!(CALLS.lock().unwrap().iter().all(|&c| c == (0, c.1, 0x42000, 7, 1)), "the same arguments");
+        // The tail not asked for: no second call.
+        assert_eq!(run(0, 0), (0, size, last, 0, vec![size]));
+        // Refused both ways: as the title's own refusal, nothing changed.
+        assert_eq!(run(1, 0), (0, size, last, 1, vec![size, size - TAIL]));
+        ASKED.store(0, Ordering::Relaxed);
     }
 }

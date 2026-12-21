@@ -133,27 +133,25 @@ impl Overflow {
         self.run(units, from, self.opened).or_else(|| self.run(units, 0, self.opened))
     }
 
-    /// The first run of `need` free units from `from` that ends by `to`. A
-    /// word with no free unit left is passed whole, and a whole free word
-    /// counted at once.
+    /// The first run of `need` free units from `from` that ends by `to`,
+    /// a stretch of used or of free units at a time: the zeros or the ones
+    /// at the bottom of what is left of a word, so a search costs one step
+    /// a stretch, not one a unit. (Units past the open part are never free:
+    /// a free stretch ends by `to`.)
     fn run(&self, need: usize, from: usize, to: usize) -> Option<usize> {
         let (mut start, mut unit) = (from, from);
         while unit < to {
-            let rest = self.free[unit / WORD] >> (unit % WORD);
-            if rest == 0 {
-                unit = (unit / WORD + 1) * WORD;
+            let shift = unit % WORD;
+            let rest = self.free[unit / WORD] >> shift;
+            let left = WORD - shift;
+            if rest & 1 == 0 {
+                unit += (rest.trailing_zeros() as usize).min(left);
                 start = unit;
-            } else if rest == u64::MAX && unit % WORD == 0 && unit + WORD <= to {
-                unit += WORD;
-            } else if rest & 1 != 0 {
-                unit += 1;
             } else {
-                unit += 1;
-                start = unit;
-            }
-            // (After a word in use, `start` is `unit`: no run.)
-            if unit - start >= need {
-                return Some(start);
+                unit += (rest.trailing_ones() as usize).min(left);
+                if unit - start >= need {
+                    return Some(start);
+                }
             }
         }
         None
@@ -255,6 +253,26 @@ mod tests {
         assert_eq!(o.give(70), Some(AT + 30 * UNIT));
         o.next = 0;
         assert_eq!(o.give(1), Some(AT + 200 * UNIT));
+    }
+
+    /// The worst search: a 32 MiB tail all open, every other unit free, a
+    /// run of two asked for that is nowhere. Bounded loosely (a debug
+    /// build); printed with `--nocapture`.
+    #[test]
+    fn a_search_through_a_fragmented_tail_is_short() {
+        let room = (32 << 20) / UNIT;
+        let mut o = Overflow::new(AT, 32 << 20);
+        assert_eq!(o.give(room), Some(AT));
+        for unit in (0..room).step_by(2) {
+            assert!(o.take_back(AT + unit * UNIT, 1));
+        }
+        let began = std::time::Instant::now();
+        assert_eq!(o.give(2), None);
+        let took = began.elapsed();
+        println!("constant heap tail: a search of {room} units, every other free, {} us", took.as_micros());
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        // And a run of one is the first free unit.
+        assert_eq!(o.give(1), Some(AT));
     }
 
     #[test]
