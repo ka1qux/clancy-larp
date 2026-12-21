@@ -749,11 +749,11 @@ code came from:
   address; the changes after it are Clancy's. DLSS INT8 is experimental in
   2.0, off unless the player turns it on.
 - larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
-  2.0: commit f4947489d by mihalij (the vehicle seat's and camera's change
-  lines at info, so a release play.log shows them) and, of commit ba0ac0e02
-  by DanteP, the vehicle's model type read apart from the pilot's-seat test
-  and named in the seat line (vehicle_model_type, classify_driver_seat and
-  their tests; its boat seat was not taken), in
+  2.0: commit f4947489d by mihalij, with Mert Bak (the vehicle seat's and
+  camera's change lines at info, so a release play.log shows them) and, of
+  commit ba0ac0e02 by DanteP, the vehicle's model type read apart from the
+  pilot's-seat test and named in the seat line (vehicle_model_type,
+  classify_driver_seat and their tests; its boat seat was not taken), in
   crates/clancy-hle/src/vehicle.rs. Each commit keeps the original author
   line. The pilot-seat keys in the Modern PC profile and the F10 row for
   flying with the mouse are Clancy's.
