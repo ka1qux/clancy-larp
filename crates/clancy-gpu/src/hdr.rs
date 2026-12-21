@@ -216,6 +216,41 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     }
 }
 
+/// What Windows says of the display HDR goes to ([`output_desc`]): whether it has the display in
+/// HDR mode, and the luminance it gives for it in nits (none where it gives no usable number).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reported {
+    pub hdr: bool,
+    pub min: Option<f32>,
+    pub max: Option<f32>,
+    pub max_full: Option<f32>,
+}
+
+/// [`Reported`] from an output's description: a number only where it is one Windows really gave
+/// (a display with no luminance in its EDID reads 0).
+fn reported_of(color_space_pq: bool, min: f32, max: f32, max_full: f32) -> Reported {
+    let given = |v: f32, least: f32| (v.is_finite() && v > least).then_some(v);
+    Reported { hdr: color_space_pq, min: given(min, 0.0), max: given(max, 100.0), max_full: given(max_full, 100.0) }
+}
+
+/// What Windows says now of the display HDR goes to (for the settings' HDR calibration): read
+/// again at most every few seconds, as Windows' HDR switch can change while the game runs. None
+/// if DXGI could not be asked.
+pub fn reported() -> Option<Reported> {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Option<Reported>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, r)) = *last
+        && at.elapsed() < std::time::Duration::from_secs(5)
+    {
+        return r;
+    }
+    let r = output_desc().map(|d| {
+        reported_of(d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance)
+    });
+    *last = Some((std::time::Instant::now(), r));
+    r
+}
+
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
 /// `CLANCY_HDR=1` and the Windows display is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
@@ -401,6 +436,16 @@ mod tests {
         assert_eq!(env_paper_white(Some(" 203 ")), 203.0);
         assert_eq!(env_paper_white(Some("50")), 80.0);
         assert_eq!(env_paper_white(Some("2000")), 500.0);
+    }
+
+    #[test]
+    fn what_windows_reports_is_kept_only_where_it_is_a_number() {
+        let r = super::reported_of(true, 0.05, 1015.0, 650.0);
+        assert_eq!((r.hdr, r.min, r.max, r.max_full), (true, Some(0.05), Some(1015.0), Some(650.0)));
+        // No luminance in the EDID: zeros; a peak under 100 is no HDR peak.
+        let r = super::reported_of(false, 0.0, 0.0, f32::NAN);
+        assert_eq!((r.hdr, r.min, r.max, r.max_full), (false, None, None, None));
+        assert_eq!(super::reported_of(true, -1.0, 80.0, 270.0).max, None);
     }
 
     #[test]

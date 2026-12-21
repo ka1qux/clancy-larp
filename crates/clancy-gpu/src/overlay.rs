@@ -24,6 +24,8 @@ pub mod warnings;
 /// The settings menu (F10) as a painted card at the right of the output, with the mouse
 /// (`painted/menu.rs`); and whether the menu and the pipelines' progress are painted cards.
 pub use painted::menu as card;
+/// The HDR calibration (F10): its test patterns over the output and its card at the foot.
+pub use painted::hdrcal;
 pub(crate) use painted::notice;
 
 use std::sync::Mutex;
@@ -267,6 +269,8 @@ enum Anchor {
     /// In the middle of the top, under the picture at the top while one shows (a performance
     /// warning, under the pipelines' progress).
     BelowTop,
+    /// In the middle of the bottom, a margin above it (the HDR calibration's card).
+    Bottom,
 }
 
 /// The margin a painted card keeps from the output's edges: 14 pixels of a screen 941 high.
@@ -284,6 +288,7 @@ fn anchored(anchor: Anchor, (w, h): (u32, u32), (width, height): (u32, u32)) -> 
         Anchor::Top => (room_x / 2, margin.min(room_y)),
         Anchor::Corner => panels::place((w, h), (width, height), margin),
         Anchor::BelowTop => (room_x / 2, below_top(TOP_BOTTOM.load(Ordering::Relaxed), height).min(room_y)),
+        Anchor::Bottom => (room_x / 2, room_y.saturating_sub(margin)),
     }
 }
 
@@ -399,6 +404,12 @@ pub fn show_painted(painter: Painter) {
 /// menu's card).
 pub(crate) fn show_ready_right(ready: std::sync::Arc<Ready>) {
     put_content(Place::Middle, Content::Ready(ready, Anchor::Right));
+}
+
+/// Shows in the middle of the bottom, from the next present on, the picture `ready` in place of
+/// the one in the middle (the HDR calibration's card).
+pub(crate) fn show_ready_bottom(ready: std::sync::Arc<Ready>) {
+    put_content(Place::Middle, Content::Ready(ready, Anchor::Bottom));
 }
 
 /// Shows in the middle of the top, from the next present on, the picture `ready` (the pipelines'
@@ -1267,7 +1278,16 @@ mod copy {
         let texel = texel(format)?;
         super::OUTPUT.store((u64::from(width) << 32) | u64::from(height), std::sync::atomic::Ordering::Relaxed);
         let mut buffers = Vec::new();
+        // The HDR calibration's patterns over all of the frame, under its card (in the middle);
+        // the other panels are left out meanwhile, so nothing lights the patterns.
+        let calibrating = super::painted::hdrcal::pattern_on();
+        if calibrating {
+            super::painted::hdrcal::record(host, list, back, format, (width, height));
+        }
         for &place in &PLACES {
+            if calibrating && place != Place::Middle {
+                continue;
+            }
             if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
                 record_one(host, list, back, format, texel, width, height, place, &mut buffers);
             } else if place == Place::Top {
