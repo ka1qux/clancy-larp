@@ -1585,6 +1585,9 @@ fn oversized_blob_is_refused_not_wrapped() {
 /// metadata, before allocating. `set_len` extends the file without writing
 /// any data, and the check fails before any byte is read. Before the fix the
 /// file was read whole and `layout` wrote `len as u32`, which is 1 here.
+/// The file is made sparse first: on NTFS a plain `set_len` reserves the
+/// 4 GiB on the drive of the temporary folder, and a nearly full drive
+/// failed the test (`os error 112`) with nothing wrong in the code.
 #[cfg(test)]
 #[test]
 fn oversized_blob_read_is_refused_before_allocating() {
@@ -1596,6 +1599,31 @@ fn oversized_blob_read_is_refused_before_allocating() {
     std::fs::create_dir_all(&dir).unwrap();
     let big = dir.join("0");
     let f = std::fs::File::create(&big).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+        let mut returned = 0u32;
+        // SAFETY: our own file, open for writing; no buffers in or out; the
+        // call is synchronous. A drive without sparse files (FAT) refuses,
+        // and `set_len` then reserves the bytes as before.
+        let sparse = unsafe {
+            DeviceIoControl(
+                f.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        if !sparse {
+            eprintln!("the temporary folder's drive has no sparse files: the 4 GiB file is reserved whole");
+        }
+    }
     f.set_len(u64::from(u32::MAX) + 2).unwrap();
     drop(f);
     let small = dir.join("1");

@@ -869,6 +869,20 @@ code came from:
   (https://github.com/GameTechDev/d3dext-sdk, MIT, "Copyright (C) 2026
   Intel Corporation", the MIT licence below); no file of it is here, and
   igdext64.dll is the one Intel's driver installs.
+- VODKA (https://github.com/skuza-oss/vodka), commit bc10254 (v0.6.2) by
+  skuzadev, GPL-3.0-or-later, in 2.0: its notes credit that texture
+  streaming work to pull requests #4910 (s3lverd), #5400 (qwe4559999) and
+  #5698 (MrHumanRebel) to larp (https://github.com/larpcity/larp,
+  GPL-3.0-or-later). From it, adapted: the decoded zlib of plain
+  DirectStorage requests kept in the PC's memory, keyed by the file's open
+  or the source's BLAKE3, in 16 shards with a second-chance clock and a
+  size by the PC's memory (crates/clancy-hle/src/modules/dstorage/
+  inflate_cache.rs, CLANCY_INFLATE_CACHE_MB; here also held to half or none
+  under the commit pressure); and the helpers that make a large drain's
+  textures from the back while the drain makes them from the front
+  (crates/clancy-gpu/src/mips.rs burst, CLANCY_TEXTURE_HELPERS; here
+  through the make-ahead cell, with fewer helpers on six cores). Its other
+  zoom change (mip views versioned apart from buffer memory) was not taken.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

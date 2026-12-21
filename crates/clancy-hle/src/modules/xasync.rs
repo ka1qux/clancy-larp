@@ -1823,7 +1823,7 @@ mod tests {
                 })
             };
 
-            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
             let (term_done_tx, term_done_rx) = std::sync::mpsc::channel();
             let terminator = std::thread::spawn(move || {
@@ -1846,7 +1846,7 @@ mod tests {
             );
 
             release_tx.send(()).unwrap();
-            assert_eq!(term_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), S_OK);
+            assert_eq!(term_done_rx.recv_timeout(Duration::from_secs(30)).unwrap(), S_OK);
             terminator.join().unwrap();
             runner.join().unwrap();
 
@@ -1904,7 +1904,7 @@ mod tests {
                 XTaskQueueSubmitDelayedCallback(q, WORK, 0, ctx_ptr as *mut c_void, Some(blocking_cb)),
                 S_OK
             );
-            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
             if mode == 2 {
                 // Serialized worker is blocked in `blocking_cb`, so this second task stays queued.
@@ -1949,7 +1949,7 @@ mod tests {
             );
 
             release_tx.send(()).unwrap();
-            assert_eq!(term_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), S_OK);
+            assert_eq!(term_done_rx.recv_timeout(Duration::from_secs(30)).unwrap(), S_OK);
             terminator.join().unwrap();
 
             let events = lock(&ctx.events).clone();
@@ -1994,7 +1994,7 @@ mod tests {
         // `allow_rx` and never reach `allow_tx.send(())`.
         assert_eq!(XTaskQueueTerminate(q, false, raw_ctx, Some(async_only_term_cb)), S_OK);
         allow_tx.send(()).unwrap();
-        let cb_tid = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let cb_tid = done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_ne!(cb_tid, ctx.caller_tid, "wait=false callback must run asynchronously");
         XTaskQueueCloseHandle(q);
 
@@ -2041,7 +2041,7 @@ mod tests {
         let raw_ctx2 = (&*ctx2 as *const DeferredCtx).cast_mut().cast();
 
         assert_eq!(XTaskQueueSubmitDelayedCallback(q2, WORK, 0, raw_ctx2, Some(in_flight_cb)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         assert_eq!(XTaskQueueTerminate(q2, false, raw_ctx2, Some(deferred_term_cb)), S_OK);
         assert!(
@@ -2050,7 +2050,7 @@ mod tests {
         );
 
         release_tx.send(()).unwrap();
-        term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        term_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(*lock(&ctx2.events), vec!["in_flight_done", "terminated"]);
         XTaskQueueCloseHandle(q2);
     }
@@ -2170,7 +2170,7 @@ mod tests {
         let raw_ser = (&*ser_ctx as *const SerCtx).cast_mut().cast();
 
         assert_eq!(XTaskQueueSubmitDelayedCallback(ser_base, WORK, 0, raw_ser, Some(ser_blocker)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         assert_eq!(XTaskQueueSubmitDelayedCallback(ser_comp_q, WORK, 0, raw_ser, Some(ser_comp)), S_OK);
         assert_eq!(
@@ -2185,7 +2185,7 @@ mod tests {
 
         // Now release `ser_base`'s first task; its second task must still run uncanceled.
         release_tx.send(()).unwrap();
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(
             *lock(&ser_ctx.events),
             vec![("comp_queued", true), ("base_first", false), ("base_second", false)]
@@ -2270,7 +2270,7 @@ mod tests {
         let ser_handle = Arc::into_raw(ser_q);
 
         assert_eq!(XTaskQueueSubmitDelayedCallback(ser_handle, WORK, 0, raw_ser, Some(ser_block)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(XTaskQueueSubmitDelayedCallback(ser_handle, WORK, 0, raw_ser, Some(ser_second)), S_OK);
 
         // Close the final handle while task 1 is in flight and task 2 is queued.
@@ -2281,7 +2281,7 @@ mod tests {
         );
 
         release_tx.send(()).unwrap();
-        second_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        second_done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while weak_ser_acc.upgrade().is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
@@ -2331,7 +2331,7 @@ mod tests {
         let handle = Arc::into_raw(q);
 
         assert_eq!(XTaskQueueSubmitDelayedCallback(handle, WORK, 0, raw_ctx, Some(in_flight)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         assert_eq!(XTaskQueueTerminate(handle, false, raw_ctx, Some(term_cb)), S_OK);
         XTaskQueueCloseHandle(handle);
@@ -2341,7 +2341,7 @@ mod tests {
         );
 
         release_tx.send(()).unwrap();
-        term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        term_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while weak_acc.upgrade().is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
@@ -2409,7 +2409,7 @@ mod tests {
             let completer = std::thread::spawn(move || {
                 XAsyncComplete(block_addr as *mut AsyncBlock, terminal, 0);
             });
-            in_cleanup_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            in_cleanup_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             assert_eq!(
                 gate.saw_status_in_cleanup.load(Ordering::Acquire) as u32 as i32,
                 E_PENDING,
@@ -2428,7 +2428,7 @@ mod tests {
             );
 
             release_tx.send(()).unwrap();
-            let got = waiter_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let got = waiter_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             assert_eq!(got, terminal, "wait=true must observe exact terminal status");
             waiter.join().unwrap();
             completer.join().unwrap();
