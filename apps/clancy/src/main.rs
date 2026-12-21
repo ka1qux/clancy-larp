@@ -514,8 +514,20 @@ impl ControlsPlace {
     }
 }
 
-/// What `controls-set` and `controls-reset` print: the file and its profile, or an
-/// `error → <action> → <why>` line for each thing wrong and exit code 1.
+/// The `controls-*` commands' failures: an `error → <action> → <code> → <why>` line
+/// each, then exit code 1.
+fn controls_failed(failures: Vec<clancy_hle::controls::Failure>) -> ! {
+    let clean = |text: &str| text.replace(['\t', '\r', '\n'], " ");
+    for f in failures {
+        println!("error\t{}\t{}\t{}", clean(&f.key), f.code, clean(&f.reason));
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    clancy_core::logging::flush();
+    std::process::exit(1)
+}
+
+/// What `controls-set` and `controls-reset` print: the file and its profile, or
+/// their failures ([`controls_failed`]).
 fn controls_outcome(done: Result<clancy_hle::controls::Done, Vec<clancy_hle::controls::Failure>>) -> Result<()> {
     match done {
         Ok(done) => {
@@ -523,22 +535,14 @@ fn controls_outcome(done: Result<clancy_hle::controls::Done, Vec<clancy_hle::con
             println!("current_profile\t{}", done.profile);
             Ok(())
         }
-        Err(failures) => {
-            for f in failures {
-                println!("error\t{}\t{}", f.key.replace(['\t', '\r', '\n'], " "), f.reason.replace(['\t', '\r', '\n'], " "));
-            }
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            clancy_core::logging::flush();
-            std::process::exit(1)
-        }
+        Err(failures) => controls_failed(failures),
     }
 }
 
-/// The `controls.ini` for `controls-set` / `controls-reset`, or its failure as theirs.
+/// The `controls.ini` for the `controls-*` commands, or its failure as theirs.
 fn controls_path(place: ControlsPlace) -> Result<PathBuf, Vec<clancy_hle::controls::Failure>> {
-    place.path().map_err(|e| {
-        vec![clancy_hle::controls::Failure { key: "-".to_owned(), reason: format!("{e:#}") }]
-    })
+    use clancy_hle::controls::{Failure, codes};
+    place.path().map_err(|e| vec![Failure::new("-", codes::CONFIG, format!("{e:#}"))])
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -676,7 +680,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::ControlsCatalog { place } => {
-            print!("{}", clancy_hle::controls::catalog(&place.path()?));
+            match controls_path(place).and_then(|path| clancy_hle::controls::catalog(&path)) {
+                Ok(text) => print!("{text}"),
+                Err(failures) => controls_failed(failures),
+            }
             Ok(())
         }
         Command::ControlsSet { place, values } => {

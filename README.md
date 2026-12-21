@@ -454,8 +454,11 @@ the names.
   `profile` (id, name, default 0/1), `section`, `binding` (key, section, name,
   help, built-in keys, aliases), `preset` (Classic PC's and Modern PC's keys
   for each action), `current` (its keys now), `keyname` (the key names a key
-  text may use, the first as the file writes it) and `conflict` (two actions
-  with the same key where both act).
+  text may use, the first as the file writes it), `reserved` (keys no action
+  may take: Mouse1, Mouse2, F9, F10), `fixed` (keys bound outside the actions:
+  the file's `pause`, `map`, `confirm`, `cancel` and `melee`, 1 to 4 on the
+  D-pad, the layer's F5, F6, F8, `[` and `]`) and `conflict` (an action and
+  another action or fixed key with the same key where both act).
 - `clancy controls-set [--file <ini> | --data <dir>] <action>=<keys>... [profile=<id>]`:
   sets keys as F10 does. Keys are names apart by commas (`jump=Space, Mouse4`),
   `none` unbinds. A key set under Classic PC or Modern PC is written under the
@@ -465,13 +468,26 @@ the names.
   names it. Only the lines changed are written; comments and order stay; a
   missing file is made.
 - `clancy controls-reset [--file <ini> | --data <dir>] <action>|all`: one
-  action, or all, back to the keys of the current profile (under Custom, the
-  built-in ones, as F10's "Default:" shows); the profile stays.
+  action, or all, back to the keys of the current profile (under Custom,
+  Classic PC's, as F10's "Reset to defaults"); the profile stays.
 
 `controls-set` and `controls-reset` print `file` and `current_profile` and
-exit with 0, or print `error <action> <reason>` for each argument wrong (`-`
-when it is not one action's, such as a read-only file) and exit with 1,
-having written nothing.
+exit with 0. When something is wrong, the three commands print `error <action>
+<code> <reason in English>` for each thing (`-` when it is not one action's)
+and exit with 1, having written nothing. The codes are fixed:
+
+| Code | Meaning |
+|---|---|
+| `bad_argument` | Not `<action>=<keys>` or `profile=<id>`, or nothing given |
+| `unknown_action` | No action has that name |
+| `unknown_key` | A key name not known, or an empty one in the list |
+| `no_key` | No key given (`none` unbinds) |
+| `reserved` | A key no action may take (Mouse1, Mouse2, F9, F10) |
+| `unknown_profile` | Not `classic`, `modern` or `custom` |
+| `read` | The `controls.ini` is there but cannot be read |
+| `readonly` | The `controls.ini` is read-only |
+| `write` | The `controls.ini` cannot be written |
+| `config` | The data folder cannot be found (`CLANCY_DATA_DIR`, `clancy.toml`) |
 
 ```powershell
 clancy.exe --lang pt-BR controls-catalog --data '<data folder>'

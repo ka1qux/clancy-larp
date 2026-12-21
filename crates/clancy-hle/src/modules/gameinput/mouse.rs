@@ -2124,15 +2124,22 @@ fn bind_in(raw_text: &mut String, entries: &mut HashMap<String, String>, meta: &
     set_profile_in(raw_text, entries, Profile::Custom);
 }
 
-/// One action back to what `profile` gives it (`clancy controls-reset`): the
-/// Classic PC preset's keys where it names the action, else the built-in ones
-/// (its lines, aliases too, taken out), as [`default_hint_text`] shows them.
-/// The profile stays, written out so the next load does not read it otherwise.
+/// The profile whose keys a reset under `profile` goes back to: its own for a
+/// preset; Classic PC, the default profile, under Custom (as F10's "Reset to
+/// defaults" does).
+fn reset_source(profile: Profile) -> Profile {
+    if profile == Profile::Custom { Profile::Classic } else { profile }
+}
+
+/// One action back to the keys of `profile`'s [`reset_source`] (`clancy
+/// controls-reset`): the preset's where it names the action, else the built-in
+/// ones (its lines, aliases too, taken out). The profile stays, written out so
+/// the next load does not read it otherwise.
 fn reset_in(raw_text: &mut String, entries: &mut HashMap<String, String>, meta: &ControlMeta, profile: Profile) {
     for &alias in meta.aliases {
         entries.remove(alias);
     }
-    match profile.preset().iter().find(|(k, _)| *k == meta.key) {
+    match reset_source(profile).preset().iter().find(|(k, _)| *k == meta.key) {
         Some(&(_, value)) => {
             entries.insert(meta.key.to_owned(), value.to_owned());
             *raw_text = upsert_ini_key(raw_text, meta.key, meta.aliases, value);
@@ -2146,17 +2153,12 @@ fn reset_in(raw_text: &mut String, entries: &mut HashMap<String, String>, meta: 
     set_profile_in(raw_text, entries, profile);
 }
 
-/// Every action back to what `profile` gives it: a preset written again
-/// ([`apply_profile_to`]), or under Custom every action's lines taken out
-/// (the built-in keys), the profile kept Custom. Other options stay.
+/// Every action back to the keys of `profile`'s [`reset_source`]: its preset
+/// written again ([`apply_profile_to`], the file's own lines too), the profile
+/// kept. Other options stay.
 fn reset_all_in(raw_text: &mut String, entries: &mut HashMap<String, String>, profile: Profile) {
-    if profile == Profile::Custom {
-        for meta in CONTROLS {
-            reset_in(raw_text, entries, meta, profile);
-        }
-    } else {
-        apply_profile_to(raw_text, entries, profile);
-    }
+    apply_profile_to(raw_text, entries, reset_source(profile));
+    set_profile_in(raw_text, entries, profile);
 }
 
 fn set_profile_entry(s: &mut LiveStore, p: Profile) {

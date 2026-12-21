@@ -16,7 +16,9 @@
 //! preset → <profile> → <key> → <keys>
 //! current → <key> → <keys>
 //! keyname → <name> → <other name>…
-//! conflict → <key> → <other key> → <key name>
+//! reserved → <key name>
+//! fixed → <id> → <keys>
+//! conflict → <key> → <other key or fixed id> → <key name>
 //! ```
 //!
 //! `<keys>` are key names apart by `, ` (`none`: unbound). `preset` gives, for
@@ -24,16 +26,23 @@
 //! `current` what it has now, with the file as the game reads it. `keyname`
 //! lists the names a key text may use (case does not matter; `0x<hex>`, a
 //! virtual key's number, is taken too), the first the one the file is written
-//! with. `conflict` names two actions with the same key where both act at once
-//! (the vehicle's and the pilot seat's keys take their key over from the others
-//! there, so only clash among themselves).
+//! with. `reserved` names the keys no action may take ([`RESERVED`]). `fixed`
+//! gives the keys bound outside the actions listed: the file's own lines
+//! (`pause`, `map`, `confirm`, `cancel`, `melee`) and the layer's fixed keys
+//! (1 to 4 on the D-pad, F5, F6, F8, `[` and `]`). `conflict` names an action
+//! and another action or fixed id with the same key where both act at once (the
+//! vehicle's and the pilot seat's keys take their key over from the others
+//! there, so only clash among themselves and with the layer's own keys).
+//!
+//! `controls-set` and `controls-reset` fail with one [`Failure`] per thing
+//! wrong, each with a fixed code ([`codes`]) the launcher can go by.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{
     CONTROLS, ControlMeta, KEY_NAMES, Profile, apply_profile_to, bind_in, bound_keys_in, clean_binding,
-    decode_controls, keys_text, normalize_rebind_vk, parse_ini_text, parse_vk, reset_all_in, reset_in,
+    configured_keys, decode_controls, keys_text, normalize_rebind_vk, parse_ini_text, parse_vk, reset_all_in, reset_in,
     save_atomic, settle_loaded, vk_name,
 };
 
@@ -94,6 +103,35 @@ const SECTIONS: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+
+/// Keys no action may take, as F10's capture refuses them: Mouse1 and Mouse2
+/// (always the triggers), F9 (the performance panel's: the title never sees
+/// it) and F10 (the menu's).
+pub const RESERVED: &[u8] = &[0x01, 0x02, 0x78, 0x79];
+
+/// The codes of [`Failure`], fixed for the launcher.
+pub mod codes {
+    /// An argument that is not `<action>=<keys>` or `profile=<id>`, or none.
+    pub const BAD_ARGUMENT: &str = "bad_argument";
+    /// No action has that name.
+    pub const UNKNOWN_ACTION: &str = "unknown_action";
+    /// A key name not known ([`super::KEY_NAMES`]), or an empty one in a list.
+    pub const UNKNOWN_KEY: &str = "unknown_key";
+    /// No key given (`none` unbinds).
+    pub const NO_KEY: &str = "no_key";
+    /// A key no action may take ([`super::RESERVED`]).
+    pub const RESERVED: &str = "reserved";
+    /// A profile other than classic, modern or custom.
+    pub const UNKNOWN_PROFILE: &str = "unknown_profile";
+    /// The file is there but cannot be read.
+    pub const READ: &str = "read";
+    /// The file is read-only.
+    pub const READONLY: &str = "readonly";
+    /// The file cannot be written.
+    pub const WRITE: &str = "write";
+    /// The data folder could not be found (the command line's, not this module's).
+    pub const CONFIG: &str = "config";
+}
 
 /// Where an action's keys act, for [`conflicts`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,7 +244,45 @@ pub fn resolve(file: Option<&Path>, settings: &Path) -> PathBuf {
     }
 }
 
-/// Pairs of actions that share a key where both act at once, with the key.
+/// A key bound outside the actions listed ([`fixed_keys`]).
+struct Fixed {
+    id: &'static str,
+    keys: Vec<u8>,
+    /// The layer's own key (its window's): it acts in a vehicle and the pilot's seat too.
+    everywhere: bool,
+}
+
+/// The keys bound outside [`CONTROLS`]: the file's own lines as `build_bindings`
+/// reads them (with their built-in keys), the digits on the D-pad, and the
+/// keys the layer's window takes (F5 on-foot mode, F6 the mouse, F8 the vehicle
+/// camera, `[` and `]` the mouse's speed).
+fn fixed_keys(entries: &HashMap<String, String>) -> Vec<Fixed> {
+    let file = |id: &'static str, default: &[u8]| Fixed {
+        id,
+        keys: configured_keys(entries, [id]).unwrap_or_else(|| default.to_vec()),
+        everywhere: false,
+    };
+    let fixed = |id: &'static str, vk: u8, everywhere: bool| Fixed { id, keys: vec![vk], everywhere };
+    vec![
+        file("pause", b"P"),
+        file("map", b"M"),
+        file("confirm", &[0x0D]),
+        file("cancel", &[0x08]),
+        file("melee", &[]),
+        fixed("digit_dpad_up", b'1', false),
+        fixed("digit_dpad_down", b'2', false),
+        fixed("digit_dpad_left", b'3', false),
+        fixed("digit_dpad_right", b'4', false),
+        fixed("hotkey_on_foot", 0x74, true),
+        fixed("hotkey_mouse_capture", 0x75, true),
+        fixed("hotkey_auto_center", 0x77, true),
+        fixed("hotkey_sensitivity_down", 0xDB, true),
+        fixed("hotkey_sensitivity_up", 0xDD, true),
+    ]
+}
+
+/// Pairs of an action and another action or fixed key ([`fixed_keys`]) that share
+/// a key where both act at once, with the key.
 fn conflicts(entries: &HashMap<String, String>) -> Vec<(&'static str, &'static str, u8)> {
     let keys: Vec<(&ControlMeta, Vec<u8>)> = CONTROLS
         .iter()
@@ -225,18 +301,24 @@ fn conflicts(entries: &HashMap<String, String>) -> Vec<(&'static str, &'static s
             }
         }
     }
+    let fixed = fixed_keys(entries);
+    for (a, a_keys) in &keys {
+        let general = matches!(context_of(a.key), Context::Always | Context::OnFoot);
+        for f in fixed.iter().filter(|f| f.everywhere || general) {
+            for &vk in a_keys {
+                if f.keys.iter().any(|&k| normalize_rebind_vk(k) == vk) && !out.contains(&(a.key, f.id, vk)) {
+                    out.push((a.key, f.id, vk));
+                }
+            }
+        }
+    }
     out
 }
 
-/// The catalogue of the file at `path`, in the language chosen (`clancy_core::i18n`).
-pub fn catalog(path: &Path) -> String {
-    // A file that cannot be read is listed as the game would take it: none.
-    let opened = open(path).unwrap_or_else(|_| {
-        let mut raw = String::new();
-        let mut entries = HashMap::new();
-        let settled = settle_loaded(&mut raw, &mut entries, None);
-        Opened { path: path.to_owned(), existed: false, before: String::new(), raw, entries, profile: settled.profile }
-    });
+/// The catalogue of the file at `path`, in the language chosen (`clancy_core::i18n`),
+/// or why the file cannot be read (a missing one is listed as the game starts one).
+pub fn catalog(path: &Path) -> Result<String, Vec<Failure>> {
+    let opened = open(path).map_err(|reason| vec![Failure::new("-", codes::READ, reason)])?;
     let t = clancy_core::i18n::text;
     let mut out = vec![
         format!("controls\t{VERSION}"),
@@ -281,24 +363,32 @@ pub fn catalog(path: &Path) -> String {
         }
         out.push(line);
     }
+    for &vk in RESERVED {
+        out.push(format!("reserved\t{}", vk_name(vk)));
+    }
+    for f in fixed_keys(&opened.entries) {
+        out.push(format!("fixed\t{}\t{}", f.id, shown(&f.keys)));
+    }
     for (a, b, vk) in conflicts(&opened.entries) {
         out.push(format!("conflict\t{a}\t{b}\t{}", vk_name(vk)));
     }
     let mut text = out.join("\n");
     text.push('\n');
-    text
+    Ok(text)
 }
 
-/// What a command could not do: the action (or `-`, `profile`, `file`) and why.
+/// What a command could not do: the action (`-` when it is not one action's,
+/// `profile`), a fixed code ([`codes`]) and why, in English.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub key: String,
+    pub code: &'static str,
     pub reason: String,
 }
 
 impl Failure {
-    fn new(key: &str, reason: impl Into<String>) -> Failure {
-        Failure { key: key.to_owned(), reason: reason.into() }
+    pub fn new(key: &str, code: &'static str, reason: impl Into<String>) -> Failure {
+        Failure { key: key.to_owned(), code, reason: reason.into() }
     }
 }
 
@@ -317,19 +407,30 @@ fn action(name: &str) -> Option<&'static ControlMeta> {
         .find(|m| m.key.eq_ignore_ascii_case(name) || m.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
 }
 
-/// A key text checked and written as the file keeps it, or why not.
-fn key_text(value: &str) -> Result<String, String> {
+/// A key text checked and written as the file keeps it, or its code and why not.
+fn key_text(value: &str) -> Result<String, (&'static str, String)> {
     if value.trim().is_empty() {
-        return Err("no key given (none unbinds)".to_owned());
+        return Err((codes::NO_KEY, "no key given (none unbinds)".to_owned()));
     }
-    clean_binding(value).ok_or_else(|| {
+    let text = clean_binding(value).ok_or_else(|| {
         let unknown: Vec<&str> =
             value.split(',').map(str::trim).filter(|part| parse_vk(part).is_none()).collect();
-        match unknown.as_slice() {
+        let reason = match unknown.as_slice() {
             [] | [""] => "an empty key name in the list".to_owned(),
             names => format!("unknown key name: {}", names.join(", ")),
-        }
-    })
+        };
+        (codes::UNKNOWN_KEY, reason)
+    })?;
+    let reserved: Vec<String> = value
+        .split(',')
+        .filter_map(|part| parse_vk(part.trim()))
+        .filter(|vk| RESERVED.contains(vk))
+        .map(vk_name)
+        .collect();
+    if !reserved.is_empty() {
+        return Err((codes::RESERVED, format!("reserved key: {} (no action may take it)", reserved.join(", "))));
+    }
+    Ok(text)
 }
 
 /// Writes the edited file, unless the edit changed nothing.
@@ -338,15 +439,17 @@ fn save(o: &Opened) -> Result<Done, Vec<Failure>> {
     if o.existed && o.raw == o.before {
         return Ok(done);
     }
-    let fail = |reason: String| vec![Failure::new("-", reason)];
     if o.existed
         && let Ok(meta) = std::fs::metadata(&o.path)
         && meta.permissions().readonly()
     {
-        return Err(fail(format!("{} is read-only: nothing was written", o.path.display())));
+        let reason = format!("{} is read-only: nothing was written", o.path.display());
+        return Err(vec![Failure::new("-", codes::READONLY, reason)]);
     }
-    save_atomic(&o.path, &o.raw, o.existed)
-        .map_err(|e| fail(format!("cannot write {}: {e}; nothing was written", o.path.display())))?;
+    save_atomic(&o.path, &o.raw, o.existed).map_err(|e| {
+        let reason = format!("cannot write {}: {e}; nothing was written", o.path.display());
+        vec![Failure::new("-", codes::WRITE, reason)]
+    })?;
     Ok(done)
 }
 
@@ -360,23 +463,27 @@ pub fn set(path: &Path, args: &[String]) -> Result<Done, Vec<Failure>> {
     let mut profile = None;
     let mut binds: Vec<(&'static ControlMeta, String)> = Vec::new();
     if args.is_empty() {
-        failures.push(Failure::new("-", "nothing to set: give <action>=<keys> or profile=<id>"));
+        failures.push(Failure::new("-", codes::BAD_ARGUMENT, "nothing to set: give <action>=<keys> or profile=<id>"));
     }
     for arg in args {
         let Some((name, value)) = arg.split_once('=') else {
-            failures.push(Failure::new(arg.trim(), "expected <action>=<keys> or profile=<id>"));
+            failures.push(Failure::new(arg.trim(), codes::BAD_ARGUMENT, "expected <action>=<keys> or profile=<id>"));
             continue;
         };
         let name = name.trim();
         if name.eq_ignore_ascii_case("profile") {
             match Profile::parse(value) {
                 Some(p) => profile = Some(p),
-                None => failures.push(Failure::new("profile", format!("unknown profile: {} (classic, modern or custom)", value.trim()))),
+                None => failures.push(Failure::new(
+                    "profile",
+                    codes::UNKNOWN_PROFILE,
+                    format!("unknown profile: {} (classic, modern or custom)", value.trim()),
+                )),
             }
             continue;
         }
         let Some(meta) = action(name) else {
-            failures.push(Failure::new(name, "unknown action"));
+            failures.push(Failure::new(name, codes::UNKNOWN_ACTION, "unknown action"));
             continue;
         };
         match key_text(value) {
@@ -384,13 +491,13 @@ pub fn set(path: &Path, args: &[String]) -> Result<Done, Vec<Failure>> {
                 binds.retain(|(m, _)| m.key != meta.key);
                 binds.push((meta, text));
             }
-            Err(reason) => failures.push(Failure::new(meta.key, reason)),
+            Err((code, reason)) => failures.push(Failure::new(meta.key, code, reason)),
         }
     }
     if !failures.is_empty() {
         return Err(failures);
     }
-    let mut o = open(path).map_err(|reason| vec![Failure::new("-", reason)])?;
+    let mut o = open(path).map_err(|reason| vec![Failure::new("-", codes::READ, reason)])?;
     if let Some(p) = profile {
         apply_profile_to(&mut o.raw, &mut o.entries, p);
         o.profile = p;
@@ -402,16 +509,17 @@ pub fn set(path: &Path, args: &[String]) -> Result<Done, Vec<Failure>> {
     save(&o)
 }
 
-/// `clancy controls-reset`: one action (`all`: every one) back to the keys the
-/// current profile gives it ([`reset_in`], [`reset_all_in`]); the profile stays.
+/// `clancy controls-reset`: one action (`all`: every one) back to the keys of the
+/// current profile, Classic PC's under Custom ([`reset_in`], [`reset_all_in`]);
+/// the profile stays.
 pub fn reset(path: &Path, which: &str) -> Result<Done, Vec<Failure>> {
     let which = which.trim();
     let meta = if which.eq_ignore_ascii_case("all") {
         None
     } else {
-        Some(action(which).ok_or_else(|| vec![Failure::new(which, "unknown action")])?)
+        Some(action(which).ok_or_else(|| vec![Failure::new(which, codes::UNKNOWN_ACTION, "unknown action")])?)
     };
-    let mut o = open(path).map_err(|reason| vec![Failure::new("-", reason)])?;
+    let mut o = open(path).map_err(|reason| vec![Failure::new("-", codes::READ, reason)])?;
     match meta {
         Some(meta) => reset_in(&mut o.raw, &mut o.entries, meta, o.profile),
         None => reset_all_in(&mut o.raw, &mut o.entries, o.profile),
@@ -441,7 +549,7 @@ mod tests {
 
     /// The catalogue's `current` keys of `key` for the file at `path`.
     fn current(path: &Path, key: &str) -> String {
-        let text = catalog(path);
+        let text = catalog(path).unwrap();
         lines(&text)
             .into_iter()
             .find(|l| l[0] == "current" && l[1] == key)
@@ -466,7 +574,7 @@ mod tests {
     #[test]
     fn the_catalog_lists_every_control_as_controls_has_it() {
         let dir = scratch("catalog");
-        let text = catalog(&dir.join("controls.ini"));
+        let text = catalog(&dir.join("controls.ini")).unwrap();
         let lines = lines(&text);
         assert_eq!(lines[0], ["controls", "1"]);
         assert_eq!(lines[1][0], "file");
@@ -509,6 +617,12 @@ mod tests {
         for name in ["MOUSE1", "Mouse5", "Space", "NumAdd", "CapsLock"] {
             assert!(names.iter().any(|n| n.eq_ignore_ascii_case(name)), "{name}");
         }
+        // The reserved keys, and the fixed ones as the file has them (Classic PC: no map key).
+        let reserved: Vec<&str> = lines.iter().filter(|l| l[0] == "reserved").map(|l| l[1]).collect();
+        assert_eq!(reserved, ["Mouse1", "Mouse2", "F9", "F10"]);
+        assert!(lines.iter().any(|l| *l == ["fixed", "pause", "P"]), "{text}");
+        assert!(lines.iter().any(|l| *l == ["fixed", "map", "none"]), "{text}");
+        assert!(lines.iter().any(|l| *l == ["fixed", "digit_dpad_up", "1"]), "{text}");
         // Neither preset has keys that clash.
         assert!(!lines.iter().any(|l| l[0] == "conflict"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
@@ -538,6 +652,53 @@ mod tests {
         assert!(found.contains(&("sprint", "cover", 0x10)), "{found:?}");
         // The vehicle's and the pilot seat's keys take theirs over there.
         assert!(!found.iter().any(|(a, b, _)| [*a, *b].contains(&"horn") || [*a, *b].contains(&"flight_gear")), "{found:?}");
+    }
+
+    #[test]
+    fn the_fixed_keys_clash_too() {
+        let entries = parse_ini_text(
+            "jump = P\nreload = 2\ncover = Enter\nhorn = F5\nheadlights = P\nmelee = K\nflight_fire = K\nfocus = K\nview = M\n",
+        );
+        let found = conflicts(&entries);
+        for want in [
+            ("jump", "pause", b'P'),
+            ("reload", "digit_dpad_down", b'2'),
+            ("cover", "confirm", 0x0D),
+            ("horn", "hotkey_on_foot", 0x74),
+            ("focus", "melee", b'K'),
+            ("view", "map", b'M'),
+        ] {
+            assert!(found.contains(&want), "{want:?} not in {found:?}");
+        }
+        // The vehicle's and the pilot seat's keys take the game's own over there; the layer's stay.
+        assert!(!found.iter().any(|(a, _, _)| ["headlights", "flight_fire"].contains(a)), "{found:?}");
+        // With map unbound in the file, M is free.
+        assert!(!conflicts(&parse_ini_text("map = none\nview = M\n")).iter().any(|(_, b, _)| *b == "map"));
+    }
+
+    #[test]
+    fn reserved_keys_are_refused_with_their_code() {
+        let dir = scratch("reserved");
+        let path = dir.join("controls.ini");
+        let err = set(&path, &args(&["jump=F10", "cover=Q, lmb", "focus=Mouse2", "walk=F9", "sprint=Mouse3"])).unwrap_err();
+        let got: Vec<(&str, &str)> = err.iter().map(|f| (f.key.as_str(), f.code)).collect();
+        assert_eq!(got, [("jump", "reserved"), ("cover", "reserved"), ("focus", "reserved"), ("walk", "reserved")], "{err:?}");
+        assert!(err[1].reason.contains("Mouse1"), "{err:?}");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_an_error() {
+        let dir = scratch("unreadable");
+        // A folder where the file should be: there, but no file to read.
+        let path = dir.join("controls.ini");
+        std::fs::create_dir_all(&path).unwrap();
+        for err in [catalog(&path).unwrap_err(), set(&path, &args(&["jump=E"])).unwrap_err(), reset(&path, "all").unwrap_err()] {
+            assert_eq!(err.len(), 1);
+            assert_eq!((err[0].key.as_str(), err[0].code), ("-", "read"), "{err:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -607,8 +768,12 @@ mod tests {
         let before = "# mine\nprofile = custom\njump = G\n";
         std::fs::write(&path, before).unwrap();
         let err = set(&path, &args(&["jump=E", "cover=Banana", "fly=Q", "profile=retro", "walk="])).unwrap_err();
-        let keys: Vec<&str> = err.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["cover", "fly", "profile", "walk"], "{err:?}");
+        let keys: Vec<(&str, &str)> = err.iter().map(|f| (f.key.as_str(), f.code)).collect();
+        assert_eq!(
+            keys,
+            [("cover", "unknown_key"), ("fly", "unknown_action"), ("profile", "unknown_profile"), ("walk", "no_key")],
+            "{err:?}"
+        );
         assert!(err[0].reason.contains("Banana"), "{err:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         assert!(reset(&path, "fly").is_err());
@@ -668,6 +833,7 @@ sensitivity = 1.50\r
         std::fs::set_permissions(&path, perms.clone()).unwrap();
         let err = set(&path, &args(&["jump=E"])).unwrap_err();
         assert_eq!(err.len(), 1);
+        assert_eq!(err[0].code, "readonly", "{err:?}");
         assert!(err[0].reason.contains("read-only"), "{err:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "profile = custom\njump = G\n");
         #[allow(clippy::permissions_set_readonly_false)]
@@ -686,22 +852,59 @@ sensitivity = 1.50\r
         reset(&path, "jump").unwrap();
         assert_eq!(reset(&path, "all").unwrap().profile, "classic");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), classic);
-        // An edit makes it Custom; a reset there gives the built-in keys (F10's "Default:"),
-        // and the profile stays Custom.
-        set(&path, &args(&["jump=E", "right_stick_up=U"])).unwrap();
-        let done = reset(&path, "right_stick_up").unwrap();
-        assert_eq!(done.profile, "custom");
-        assert_eq!(current(&path, "right_stick_up"), "I");
-        assert_eq!(current(&path, "jump"), "E");
-        reset(&path, "x").unwrap();
+        // Under Modern PC, its keys: the built-in ones.
+        set(&path, &args(&["profile=modern"])).unwrap();
+        reset(&path, "jump").unwrap();
         assert_eq!(current(&path, "jump"), "Space");
+        assert_eq!(reread(&path).1, Profile::Modern);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reset_under_custom_gives_back_classic_pcs_key() {
+        let dir = scratch("reset-custom-one");
+        let path = dir.join("controls.ini");
+        // Classic PC, one key changed: Custom. Reset another: Classic PC's key, not the built-in
+        // one (sprint would take Shift, crouch's under Classic PC).
+        set(&path, &args(&["profile=classic", "jump=N", "sprint=Y", "right_stick_up=U"])).unwrap();
+        let done = reset(&path, "sprint").unwrap();
+        assert_eq!(done.profile, "custom");
+        assert_eq!(current(&path, "sprint"), "Space");
+        assert_eq!(current(&path, "crouch"), "Shift");
+        assert_eq!(current(&path, "jump"), "N");
+        let text = catalog(&path).unwrap();
+        assert!(!text.lines().any(|l| l.starts_with("conflict\t")), "{text}");
+        // An action Classic PC leaves to the built-in keys gets those; an alias works.
+        reset(&path, "right_stick_up").unwrap();
+        assert_eq!(current(&path, "right_stick_up"), "I");
+        reset(&path, "x").unwrap();
+        assert_eq!(current(&path, "jump"), "B");
         assert_eq!(reread(&path).1, Profile::Custom);
-        // All under Custom: the built-in keys, still Custom.
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reset_all_under_custom_is_classic_pc_kept_custom() {
+        let dir = scratch("reset-custom-all");
+        let path = dir.join("controls.ini");
+        set(&path, &args(&["profile=classic"])).unwrap();
+        let classic = std::fs::read_to_string(&path).unwrap();
+        set(&path, &args(&["profile=modern"])).unwrap();
+        std::fs::write(&path, "# mine\nsensitivity = 2.00\nprofile = custom\njump = E\nmap = F\nkeyboard_driving = 1\n").unwrap();
         let done = reset(&path, "ALL").unwrap();
         assert_eq!(done.profile, "custom");
-        assert_eq!(current(&path, "reload"), "R");
-        assert_eq!(current(&path, "cover"), "Q");
-        assert_eq!(reread(&path).1, Profile::Custom);
+        let (text, profile) = reread(&path);
+        assert_eq!(profile, Profile::Custom);
+        assert!(text.starts_with("# mine\nsensitivity = 2.00\n"), "{text}");
+        // Every key Classic PC's, its own lines too (map none, as F10's "Reset to defaults").
+        let entries = parse_ini_text(&text);
+        let classic_entries = parse_ini_text(&classic);
+        for key in super::super::binding_key_names() {
+            assert_eq!(entries.get(key), classic_entries.get(key), "{key}");
+        }
+        assert_eq!(entries.get("map").map(String::as_str), Some("none"));
+        let catalogue = catalog(&path).unwrap();
+        assert!(!catalogue.lines().any(|l| l.starts_with("conflict\t")), "{catalogue}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
