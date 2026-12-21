@@ -57,6 +57,7 @@ mod save_import;
 mod shader;
 mod shader_manifest;
 mod subrender;
+mod tablewriters;
 #[cfg(windows)]
 mod tdr_cmd;
 mod translate;
