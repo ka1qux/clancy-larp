@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 178] = [
+const RUNTIME_ONLY: [&str; 182] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -73,6 +73,17 @@ const RUNTIME_ONLY: [&str; 178] = [
     // How many threads prepare shaders and pipelines at most (`super::make`):
     // when they are made, not what they are.
     "CLANCY_SHADER_THREADS",
+    // Who makes the pipelines, when and in what order (`super::make`), never
+    // what one is: the workers' count (an older name of
+    // `CLANCY_PRELOAD_THREADS`, whose `CLANCY_PRELOAD_` names are left out by
+    // prefix; `=1` is how a compiler crash is found, and it threw the manifest
+    // away for that run and again for the next), the workers after a `drawn`
+    // hold, what the hold waits for, and whether a worker passes over a
+    // pipeline whose new shaders another is compiling.
+    "CLANCY_PIPELINE_WORKERS",
+    "CLANCY_PIPELINE_BACKGROUND_THREADS",
+    "CLANCY_PIPELINE_HOLD",
+    "CLANCY_PIPELINE_SCAN",
     "CLANCY_LOG",
     "CLANCY_CARD_TIMES",
     "CLANCY_TRACY_FINE",
@@ -1102,6 +1113,10 @@ mod tests {
             ("CLANCY_TRACY_WAIT", "10"),
             ("CLANCY_SUBRENDER_WORKERS", "6"),
             ("CLANCY_SHADER_THREADS", "4"),
+            ("CLANCY_PIPELINE_WORKERS", "1"),
+            ("CLANCY_PIPELINE_BACKGROUND_THREADS", "4"),
+            ("CLANCY_PIPELINE_HOLD", "drawn"),
+            ("CLANCY_PIPELINE_SCAN", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
