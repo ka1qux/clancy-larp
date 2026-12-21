@@ -36,7 +36,7 @@ cannot be made, the fix stays off for that run and `play.log` says why. The copy
 - It is asked for once the same save has been played for about 15 seconds outside missions, not while it loads.
 - After a save is loaded, the story is read again from scratch, and only where the title was seen clearing its story
   flags since the load before (or it is the first load of the run). A game that goes back with no load and no
-  clear seen (an earlier date or season, nine flags fewer or more: a new game), outside missions and cutscenes,
+  clear seen (an earlier date or season, nine or more flags fewer: a new game), outside missions and cutscenes,
   counts the same; the log names the sign (`the game went back ... why=...`). Otherwise the season is left as it is, and
   `play.log` says `this save's story flags were not seen cleared before it loaded`.
 - `play.log` says it once a run: `weather fix: the season set to the story's ... before=winter, cycle 0 after=spring,
