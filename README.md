@@ -385,7 +385,7 @@ flowchart LR
 
 | Crate | Role |
 |---|---|
-| `apps/clancy` | Command-line front end: `run`, `inspect`, `census`, shader tools, `zip-logs` |
+| `apps/clancy` | Command-line front end: `run`, `inspect`, `census`, shader tools, `zip-logs`, the launcher's catalogues and `controls-*` |
 | `clancy-loader` | Runs the title's original x86-64 image natively inside the process |
 | `clancy-hle` | The Xbox system API surface the title imports |
 | `clancy-gpu` | D3D12.X command streams and GPU memory, translated onto host D3D12 |
@@ -435,6 +435,50 @@ clancy.exe run '<game folder>\game_scarlett_master.exe' --execute --console seri
 Useful options: `--console series-s`, `--stream-budget <MB>`. Every switch is
 in [docs/environment-variables.md](docs/environment-variables.md); the batch
 files in [docs/launchers](docs/launchers) are ready-made examples.
+
+### Commands for the launcher
+
+The launcher reads and writes the layer's settings through `clancy.exe`, so
+that it and the menu over the game (F10) never disagree. Each prints UTF-8, one
+record a line, its fields apart by tabs; `--lang <tag>` (`en`, `de`, `es`,
+`fr`, `it`, `pl`, `pt-BR`, `ru`, `tr`, `zh-CN`, `zh-TW`) picks the language of
+the names.
+
+- `clancy settings-catalog`: the options of F10's pages, by tab and section.
+- `clancy controls-catalog [--file <ini> | --data <dir>]`: the keys of mouse &
+  keyboard (`controls.ini`). First line `controls 1` (the format's version),
+  then `file` (the `controls.ini` the game reads: `CLANCY_CONTROLS_INI`, the
+  Clancy folder, the folder of `clancy.exe`, the working folder, then the
+  title's folder in the data folder, `--data` or `CLANCY_DATA_DIR`; the first
+  that exists, else where the game writes one first), `current_profile`,
+  `profile` (id, name, default 0/1), `section`, `binding` (key, section, name,
+  help, built-in keys, aliases), `preset` (Classic PC's and Modern PC's keys
+  for each action), `current` (its keys now), `keyname` (the key names a key
+  text may use, the first as the file writes it) and `conflict` (two actions
+  with the same key where both act).
+- `clancy controls-set [--file <ini> | --data <dir>] <action>=<keys>... [profile=<id>]`:
+  sets keys as F10 does. Keys are names apart by commas (`jump=Space, Mouse4`),
+  `none` unbinds. A key set under Classic PC or Modern PC is written under the
+  action's own name, its aliases are taken out and the profile becomes Custom;
+  `profile=classic` or `profile=modern` first replaces every key with the
+  profile's (sensitivity and the other options stay), `profile=custom` only
+  names it. Only the lines changed are written; comments and order stay; a
+  missing file is made.
+- `clancy controls-reset [--file <ini> | --data <dir>] <action>|all`: one
+  action, or all, back to the keys of the current profile (under Custom, the
+  built-in ones, as F10's "Default:" shows); the profile stays.
+
+`controls-set` and `controls-reset` print `file` and `current_profile` and
+exit with 0, or print `error <action> <reason>` for each argument wrong (`-`
+when it is not one action's, such as a read-only file) and exit with 1,
+having written nothing.
+
+```powershell
+clancy.exe --lang pt-BR controls-catalog --data '<data folder>'
+clancy.exe controls-set --data '<data folder>' jump=Mouse4 'cover=Q, Mouse3'
+clancy.exe controls-set --data '<data folder>' profile=classic
+clancy.exe controls-reset --data '<data folder>' all
+```
 
 ## Troubleshooting
 
