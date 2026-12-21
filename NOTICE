@@ -967,6 +967,20 @@ code came from:
   credits it to LarpCeption v2 (https://github.com/larpalpatin/LarpCeption,
   commit a5213351 by REA, GPL-3.0), Delusion 2.0.0 by DelusionalWizard and
   larp frontier by cuddlyblanket.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  2.0: from commits 6418b00a1 (#670) and cf2419083 (#675) by Dr.Jumbled
+  (aptenstudio), the pass after DLSS super resolution against the title's
+  ray-traced stipple, a notch of the luma of period 2 and a temporal blend in
+  a tone-mapped YCoCg, rewritten, behind CLANCY_DLSS_STABILISE, off
+  (crates/clancy-gpu/src/stabilise.rs, stabilise.hlsl); and Ray
+  Reconstruction's frames left unsharpened, behind CLANCY_DLSS_RR_SHARPEN=0
+  (crates/clancy-gpu/src/dlss.rs sharpens).
+- tequila (https://github.com/neon-agi/tequila), commits 2203420 (v3.1.0)
+  and 6fd0212 (v3.1.1) by neon-agi, GPL-3.0-or-later, in 2.0: Intel XeSS
+  super resolution in place of the title's FidelityFX upscaler, with its
+  context kept for every render size its quality setting takes instead of
+  made again at each frame, rewritten against the headers of Intel's XeSS SDK
+  3.0.2 (crates/clancy-gpu/src/xess.rs).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
