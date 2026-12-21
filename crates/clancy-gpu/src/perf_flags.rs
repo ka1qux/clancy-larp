@@ -228,6 +228,25 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     })
 }
 
+/// An opt-in switch read once and said in the log.
+fn asked_once(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = skip_untouched_asked(std::env::var_os(var).as_deref());
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+/// A table's entries named by their bytes' place are looked over for those a
+/// program takes as a slot alone only where the program takes some
+/// (`CLANCY_SLOT_VIEWS_SKIP=1`, off by default; `crate::draw` `slot_viewed`).
+/// The list is the same either way.
+#[inline]
+pub(crate) fn slot_views_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    asked_once(&ON, "CLANCY_SLOT_VIEWS_SKIP", "slot views looked for only where a program takes some")
+}
+
 /// An opt-in switch (`CLANCY_OPT_SKIP_UNTOUCHED_LISTS`, `CLANCY_RETIRE_HOLD`):
 /// on only with `1` or `on`.
 fn skip_untouched_asked(value: Option<&std::ffi::OsStr>) -> bool {
