@@ -200,4 +200,64 @@ mod tests {
         let first = lines.iter().position(|l| l[0] == "option").expect("options");
         assert!(lines[..first].iter().any(|l| l[0] == "tab") && lines[..first].iter().any(|l| l[0] == "section"));
     }
+
+    #[test]
+    fn the_button_icons_option_lists_every_pad_look() {
+        let text = text();
+        let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+        let at = lines
+            .iter()
+            .position(|l| l[0] == "option" && l[3] == "prompts")
+            .expect("the prompts option");
+        assert_eq!(lines[at][..6], ["option", "menu", "-", "prompts", "start", "auto"]);
+        assert_ne!(lines[at][6], "look.start.prompts.label", "its name is translated");
+        let values: Vec<(&str, &str)> = lines[at + 1..]
+            .iter()
+            .take_while(|v| v[0] == "value")
+            .map(|v| {
+                assert_eq!(v.len(), 3, "{v:?}");
+                (v[1], v[2])
+            })
+            .collect();
+        let kept: Vec<&str> = values.iter().map(|&(kept, _)| kept).collect();
+        assert_eq!(kept, ["auto", "xbox", "xbox360", "playstation", "ps4", "nintendo", "steamdeck", "keys"]);
+        // The pads' names, as they are shown in every language.
+        for (kept, shown) in [
+            ("xbox", "Xbox Series"),
+            ("xbox360", "Xbox 360"),
+            ("playstation", "PlayStation 5"),
+            ("ps4", "PlayStation 4"),
+            ("nintendo", "Nintendo Switch"),
+            ("steamdeck", "Steam Deck"),
+        ] {
+            assert!(values.contains(&(kept, shown)), "{kept} {shown}");
+        }
+        // Each value is what CLANCY_PROMPTS takes.
+        for kept in kept {
+            assert_eq!(clancy_game::prompts::prompts_value(kept), Some(kept));
+        }
+    }
+
+    #[test]
+    fn the_button_icons_option_is_named_and_explained_in_every_language() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        let mut found = 0;
+        for entry in std::fs::read_dir(&dir).expect("locales") {
+            let path = entry.expect("a locale").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            found += 1;
+            let text = std::fs::read_to_string(&path).expect("a locale's text");
+            assert!(text.contains("\"look.start.prompts.label\": \""), "{}", path.display());
+            let about = text
+                .lines()
+                .find(|l| l.contains("\"look.start.prompts.about\""))
+                .unwrap_or_else(|| panic!("{}", path.display()));
+            for pad in ["Xbox Series", "Xbox 360", "PlayStation 5", "PlayStation 4", "Nintendo Switch", "Steam Deck"] {
+                assert!(about.contains(pad), "{}: {pad}", path.display());
+            }
+        }
+        assert_eq!(found, 11, "the 11 languages");
+    }
 }

@@ -28,6 +28,18 @@ fn enabled(ram_gib: Option<u64>, on: bool) -> bool {
     on && ram_gib.is_some_and(|gib| gib > 32)
 }
 
+/// Whether the pass is asked for and would run, but `steady` workers stay in
+/// play: it runs on the second one ([`step`]), so with fewer it never does.
+/// Not moved to a lone worker: a pipeline made idle there would hold up the
+/// next one a draw asks for, which a second worker leaves to the first.
+pub(super) fn left_out_by_workers(steady: usize) -> bool {
+    left_out(enabled(total_ram_gib(), switch_on()) && !keep_graphics_pipelines(), steady)
+}
+
+fn left_out(armed: bool, steady: usize) -> bool {
+    armed && steady < 2
+}
+
 /// `CLANCY_PSO_IDLE_HYDRATE`. Read once.
 fn switch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -229,6 +241,14 @@ mod tests {
     use super::*;
 
     /// On only with the switch and more than 32 GiB; room by commit, free memory and card.
+    #[test]
+    fn idle_making_is_said_left_out_with_one_worker() {
+        assert!(left_out(true, 1));
+        assert!(left_out(true, 0));
+        assert!(!left_out(true, 2));
+        assert!(!left_out(false, 1));
+    }
+
     #[test]
     fn idle_making_by_switch_memory_and_room() {
         assert!(enabled(Some(64), true));

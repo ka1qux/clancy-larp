@@ -139,6 +139,8 @@ api! {
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -211,11 +213,16 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
-/// SDL_GamepadType from SDL 3.4 headers. Do not infer a family
+/// A pad's kind by its USB vendor and product id ([`super::pad_kind`]:
+/// DualSense, DualShock 4, Xbox 360, Steam Deck), else by SDL_GamepadType
+/// from SDL 3.4 headers (Switch Pro, paired Joy-Con). Do not infer a family
 /// from a device name, or classify unrelated/unknown types as Nintendo.
-fn input_kind(gamepad_type: c_int) -> LastInput {
+fn input_kind(gamepad_type: c_int, vendor: u16, product: u16, on_steam_deck: bool) -> LastInput {
     const NINTENDO_SWITCH_PRO: c_int = 7;
     const NINTENDO_SWITCH_JOYCON_PAIR: c_int = 10;
+    if let Some(kind) = super::pad_kind(vendor, product, on_steam_deck) {
+        return kind;
+    }
     match gamepad_type {
         NINTENDO_SWITCH_PRO | NINTENDO_SWITCH_JOYCON_PAIR => LastInput::NintendoPad,
         _ => LastInput::Pad,
@@ -497,8 +504,18 @@ impl Thread<'_> {
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             // SAFETY: this thread owns the opened SDL gamepad.
             let gamepad_type = unsafe { (self.api.get_gamepad_type)(gamepad) };
-            let input = input_kind(gamepad_type);
-            tracing::info!(slot, gamepad_type, ?input, "host pads: connected: {name}");
+            // SAFETY: as above; 0 when SDL does not know.
+            let (vendor, product) =
+                unsafe { ((self.api.get_gamepad_vendor)(gamepad), (self.api.get_gamepad_product)(gamepad)) };
+            let input = input_kind(gamepad_type, vendor, product, super::on_steam_deck());
+            tracing::info!(
+                slot,
+                gamepad_type,
+                vendor = format_args!("{vendor:04x}"),
+                product = format_args!("{product:04x}"),
+                ?input,
+                "host pads: connected: {name}"
+            );
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
@@ -643,11 +660,38 @@ mod tests {
     #[test]
     fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
         for kind in [7, 10] {
-            assert_eq!(input_kind(kind), LastInput::NintendoPad);
+            assert_eq!(input_kind(kind, 0, 0, false), LastInput::NintendoPad);
         }
         // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
         for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
-            assert_eq!(input_kind(kind), LastInput::Pad, "SDL type {kind}");
+            assert_eq!(input_kind(kind, 0, 0, false), LastInput::Pad, "SDL type {kind}");
+        }
+    }
+
+    #[test]
+    fn a_pads_vendor_and_product_go_before_its_sdl_type() {
+        // SDL types: 2 Xbox 360, 3 Xbox One, 5 PS4, 6 PS5, 1 standard.
+        for (kind, vendor, product, on_deck, input) in [
+            (6, 0x054C, 0x0CE6, false, LastInput::PlayStationPad),
+            (6, 0x054C, 0x0DF2, false, LastInput::PlayStationPad),
+            (5, 0x054C, 0x05C4, false, LastInput::PlayStation4Pad),
+            (5, 0x054C, 0x09CC, false, LastInput::PlayStation4Pad),
+            (2, 0x045E, 0x028E, false, LastInput::Xbox360Pad),
+            (2, 0x045E, 0x0719, false, LastInput::Xbox360Pad),
+            (3, 0x045E, 0x0B12, false, LastInput::Pad),
+            (3, 0x045E, 0x0B13, false, LastInput::Pad),
+            (1, 0x28DE, 0x1205, false, LastInput::SteamDeckPad),
+            (2, 0x28DE, 0x11FF, true, LastInput::SteamDeckPad),
+            (2, 0x28DE, 0x11FF, false, LastInput::Pad),
+            (7, 0x057E, 0x2009, false, LastInput::NintendoPad),
+            // A PS-type pad of another vendor stays a plain pad.
+            (5, 0x0F0D, 0x0055, false, LastInput::Pad),
+        ] {
+            assert_eq!(
+                input_kind(kind, vendor, product, on_deck),
+                input,
+                "type {kind} {vendor:04x}:{product:04x} deck {on_deck}"
+            );
         }
     }
 
@@ -674,7 +718,13 @@ mod tests {
             CONNECTED.with_borrow(|ids| ids.contains(&(pad.addr() as u32)))
         }
         unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
-            match pad.addr() { 20 => 7, 23 => 10, 21 => 3, _ => 0 }
+            match pad.addr() { 20 => 7, 23 => 10, 21 => 3, 24 => 5, _ => 0 }
+        }
+        unsafe extern "C" fn vendor(pad: Gamepad) -> u16 {
+            match pad.addr() { 21 => 0x045E, 24 => 0x054C, 25 => 0x28DE, _ => 0 }
+        }
+        unsafe extern "C" fn product(pad: Gamepad) -> u16 {
+            match pad.addr() { 21 => 0x0B12, 24 => 0x09CC, 25 => 0x1205, _ => 0 }
         }
         unsafe extern "C" fn noop() {}
         unsafe extern "C" fn version() -> c_int { 3_004_020 }
@@ -697,7 +747,8 @@ mod tests {
             set_joystick_events_enabled: events, set_gamepad_events_enabled: events,
             update_gamepads: noop, get_gamepads: gamepads, open_gamepad: open,
             close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
-            get_gamepad_type: gamepad_type, get_gamepad_button: button,
+            get_gamepad_type: gamepad_type, get_gamepad_vendor: vendor,
+            get_gamepad_product: product, get_gamepad_button: button,
             get_gamepad_axis: axis, rumble_gamepad: rumble,
         };
         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
@@ -734,6 +785,11 @@ mod tests {
         thread.tick();
         assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
         assert!(lock(&shared.pads)[1].is_none());
+        connect(&[24, 25]); // a DualShock 4 and a Steam Deck, by vendor and product
+        thread.tick();
+        let by_id = *lock(&shared.pads);
+        assert_eq!(by_id[0].unwrap().input, LastInput::PlayStation4Pad);
+        assert_eq!(by_id[1].unwrap().input, LastInput::SteamDeckPad);
         thread.stop();
     }
 }

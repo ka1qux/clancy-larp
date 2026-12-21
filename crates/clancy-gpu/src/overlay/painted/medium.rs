@@ -242,7 +242,8 @@ fn lines(f: &Figures) -> Vec<Line> {
     rows.push(row(text("perf.pipelines"), vec![num((made + loaded).to_string())], WHITE, None));
     if waiting > 0 {
         let queued = waiting.saturating_sub(making);
-        rows.push(row(text("perf.compiling"), phrase("perf.compiling_detail", &[making.to_string(), queued.to_string()]), AMBER, None));
+        let now = super::super::perf::making_now(making, f.workers);
+        rows.push(row(text("perf.compiling"), phrase("perf.compiling_detail", &[now, queued.to_string()]), AMBER, None));
     }
     if let Some(lw) = f.warp {
         let value = if lw.paused_fg {
@@ -862,6 +863,7 @@ pub(super) mod tests {
                 pools: Pools { stacked, rows, scale: 115 * GB / 10 },
             }),
             pipelines: [3120, 18850, 2, 14],
+            workers: None,
             warp: None,
             antilag: Some((true, 51234)),
         }

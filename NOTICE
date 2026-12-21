@@ -659,6 +659,18 @@ code came from:
   background writer's dropped-write counts, the command allocators' cap,
   the compile permits and the two blob writers) was not taken. The commits
   keep the original author line.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  2.0: from commit e67348ee1 by ExzoTikStyle (#373, with vanya890), a
+  bottom level's update the layer makes a full build, short of the scratch
+  the title gave it, built with scratch of the layer's own instead of taken
+  out, bounded at 16 MiB a build and 64 MiB a call, behind
+  CLANCY_RT_OWN_SCRATCH (crates/clancy-gpu/src/rt.rs own_scratch,
+  own_scratch_bytes, record_jobs). Written for this recording: the buffer
+  is made per build before the structure is published, so the deferred
+  publication of e67348ee1 (PendingBuilds, publish_builds,
+  drop_unallocated_scratch) was not taken; a bound over every list not yet
+  reset and the log of how often were added here. The commit keeps the
+  original author line.
 - Ideas read in PengVIn (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, by PengVIn,
   GPL-3.0-or-later, commit bd66bed, crates/pengvin-loader/src/constant_heap.rs)
   and written anew here in 1.11, no code taken: where the title keeps its heap
@@ -666,6 +678,23 @@ code came from:
   with a narrow field of view empties it, and its free units counted and
   logged once a minute (apps/clancy/src/constant_heap.rs,
   CLANCY_CONSTANT_HEAP_WATCH).
+- ravana (https://github.com/iamsandakelum/ravana, by Sandakelum
+  Senevirathna), GPL-3.0-or-later, in 2.0: from commits 54878f46d1 and
+  2dc9e8d952, the constant heap's tail: the last graphics arena asked 32 MiB
+  larger at the call that reserves the graphics regions while the title's
+  record keeps its size, the allocator's two places with no room sent to a
+  block from that tail (opened 4 MiB at a time) out through the allocator's
+  end, and the title's free giving the tail's blocks back and leaving any
+  other block outside the heap alone, every site compared first
+  (crates/clancy-game/src/hooks.rs ConstantHeapTail; apps/clancy/src/
+  constant_heap/tail.rs, constant_heap/overflow.rs,
+  CLANCY_CONSTANT_HEAP_TAIL). Written here: the thunk as assembly of ours
+  with xmm0 to xmm5 kept, the stub that says the tail was asked for, the
+  check that the tail's memory is mapped and below 4 GiB, and the watch's
+  line of the tail's use. The same fix was read in PengVIn
+  (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit bd66bed, crates/pengvin-loader/
+  src/constant_heap.rs); its 256 MiB reservation mapped on demand was not
+  taken. The port's commits keep the original author line.
 - VODKA (https://github.com/skuza-oss/vodka, by skuza and its contributors),
   GPL-3.0-or-later, in 1.11: from pull request #4224, commit da135e6e4 by
   Vukolak with CoverRat (brought into VODKA's main as 9eaebdc by skuzadev;
@@ -707,6 +736,18 @@ code came from:
   (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
   structure_wide, structure_in; emit/threading.rs decided). The commit keeps
   the original author line.
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  2.0: from commit 779af6e by skuza-oss (crates/larp-gpu/src/streamline.rs
+  load_dlss_int8 and its tests, as in its commit ad61e45), the DLSS INT8
+  runtime package loaded before Streamline and NGX: its modes, its folder,
+  the settings file written before the DLL is loaded, its own frame
+  generation and the exclusion of MFG Unlocker when it makes the frames
+  (crates/clancy-gpu/src/dlssint8.rs, CLANCY_DLSS_INT8, CLANCY_DLSS_INT8_DIR,
+  CLANCY_DLSS_INT8_FG; apps/clancy/src/mods.rs load_mfg). The NVIDIA-only
+  check by the card's own vendor id and the built-in unlocker's exclusion are
+  Clancy's. The port's commit is by skuza-oss, under that GitHub account's
+  address; the changes after it are Clancy's. DLSS INT8 is experimental in
+  2.0, off unless the player turns it on.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
@@ -760,6 +801,18 @@ Fetched by the launcher on the player's computer, not in Clancy's zip:
 truekeys (https://github.com/FiveNine/truekeys), by FiveNine, GPL-3.0, for the
 native keyboard and mouse controls (its release's files and licences are kept
 in bin\truekeys; apps/clancy-launcher/src/nativekeys.rs runs its installer).
+
+Fetched by the launcher on the player's computer when DLSS INT8 is chosen,
+not in Clancy's zip, and loaded by CLANCY_DLSS_INT8: DLSSG for SM86
+(https://github.com/sdli1995/dlssg_for_sm86), release 0.4.3-bugfix2, by
+sdli1995. Its own code is under the MIT License, "Copyright (c) 2026
+sdli1995" (LICENSE.md in its release). Its release also carries, under
+their own terms and not relicensed by it: NVIDIA's DLSS Frame Generation,
+Super Resolution and Ray Reconstruction libraries, unmodified and signed by
+NVIDIA; kernel packs derived from NVIDIA's kernels and network weights,
+binary only; Intel's XeSS frame generation shaders and weights (MIT); and
+MFG-Unlocker's port of them (by Michael Robles, MIT). Its
+THIRD_PARTY_NOTICES.txt, installed beside it, lists them.
 
 Changes in this tree were made with Claude Code (https://claude.com/claude-code).
 

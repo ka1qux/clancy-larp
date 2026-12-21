@@ -24,7 +24,7 @@ use clancy_loader::{LoadedImage, SlotError};
 
 use super::{
     Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal, Style,
-    font::Fonts, icon_class, icon_number, with_alternates,
+    font::Fonts, icon_class, icon_number, look_index, with_alternates,
 };
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -125,12 +125,7 @@ fn pick() -> Option<Style> {
 static LOGGED: AtomicU8 = AtomicU8::new(u8::MAX);
 
 fn choice_code(style: Option<Style>) -> u8 {
-    match style {
-        None => 0,
-        Some(Style::KeyCaps) => 1,
-        Some(Style::PlayStation) => 2,
-        Some(Style::Nintendo) => 3,
-    }
+    look_index(style) as u8
 }
 
 /// Logs what the title loads the icon movie with, when it changed.
@@ -140,13 +135,7 @@ fn log_choice(style: Option<Style>) {
     }
     match style {
         None => tracing::info!("prompts: the title loads the icon movie with its Xbox pictures"),
-        Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
-        Some(Style::PlayStation) => {
-            tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
-        }
-        Some(Style::Nintendo) => {
-            tracing::info!("prompts: the title loads the icon movie with Nintendo labels");
-        }
+        Some(style) => tracing::info!("prompts: the title loads the icon movie with {}", style.described()),
     }
 }
 
@@ -455,20 +444,11 @@ fn redrawn(
                 redrawn,
             });
             drop(kept);
-            match style {
-                Style::KeyCaps => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: key caps drawn into the icon movie"
-                ),
-                Style::PlayStation => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: PlayStation symbols drawn into the icon movie"
-                ),
-                Style::Nintendo => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: Nintendo labels drawn into the icon movie"
-                ),
-            }
+            tracing::info!(
+                bytes = redrawn.len(),
+                "prompts: {} drawn into the icon movie",
+                style.described()
+            );
             return Ok(Some(redrawn));
         }
         Err(Refusal::NotIconMovie) => return Err(NotIconMovie),
@@ -690,14 +670,6 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 /// icon movie served, as bits; none until one is made.
 static EXPORTED: [AtomicU64; super::LOOKS.len()] = [const { AtomicU64::new(0) }; super::LOOKS.len()];
 
-fn look_index(style: Option<Style>) -> usize {
-    match style {
-        None => 0,
-        Some(Style::KeyCaps) => 1,
-        Some(Style::PlayStation) => 2,
-        Some(Style::Nintendo) => 3,
-    }
-}
 
 fn note_exported(exported: &[Exported]) {
     for look in exported {
@@ -965,17 +937,12 @@ mod tests {
         )
     }
 
-    /// What the test's pick gives: 0 the title's own, 1 key caps, 2
-    /// PlayStation symbols.
+    /// What the test's pick gives: a look's place in `LOOKS` (0 the title's
+    /// own, 1 key caps, 2 PS5 symbols...).
     static WANTED: AtomicU8 = AtomicU8::new(1);
 
     fn want(style: Option<Style>) {
-        let code = match style {
-            None => 0,
-            Some(Style::KeyCaps) => 1,
-            Some(Style::PlayStation) => 2,
-            Some(Style::Nintendo) => 3,
-        };
+        let code = super::super::look_index(style) as u8;
         WANTED.store(code, Ordering::Relaxed);
     }
 
@@ -992,12 +959,12 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
-                    pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
-                        1 => Some(Style::KeyCaps),
-                        2 => Some(Style::PlayStation),
-                        3 => Some(Style::Nintendo),
-                        _ => None,
+                    styles: Style::ALL.to_vec(),
+                    pick: Box::new(|| {
+                        super::super::LOOKS
+                            .get(usize::from(WANTED.load(Ordering::Relaxed)))
+                            .copied()
+                            .flatten()
                     }),
                 })
                 .is_ok()
@@ -1106,6 +1073,9 @@ mod tests {
             (None, 0),
             (Some(Style::PlayStation), 2),
             (Some(Style::Nintendo), 3),
+            (Some(Style::PlayStation4), 4),
+            (Some(Style::Xbox360), 5),
+            (Some(Style::SteamDeck), 6),
             (Some(Style::KeyCaps), 1),
         ] {
             want(style);
