@@ -692,11 +692,13 @@
         "warnings.cpu.do": "In F10, lower {0} and {1}, or lower {2} for steadier frames.",
         "warnings.cpu.title": "Processor at its limit",
         "warnings.cpu.what": "A game thread is {0}% busy while the graphics card waits ({1}% busy): the processor holds the frame rate back, not the card.",
+        "warnings.cpu.what_process": "The game uses {0}% of all the processor’s cores while the graphics card waits ({1}% busy): the processor holds the frame rate back, not the card.",
         "warnings.decimal": ".",
         "warnings.disk.do": "Free some space on {0}, at least a few GB.",
         "warnings.disk.title": "Little room for the shader cache",
         "warnings.disk.what": "Drive {1} has {0} GB free. With it full, compiled pipelines are not saved and are compiled again at the next start.",
         "warnings.gpu.do": "In F10, set {0} to {1} or {2}.",
+        "warnings.gpu.do_scale": "In F10, lower {0}.",
         "warnings.gpu.title": "Graphics card at its limit",
         "warnings.gpu.what": "The card is {0}% busy and the game runs at {1} fps.",
         "warnings.ram.do": "Close other programs (browser, launchers, recording) and let Windows manage the page file.",
@@ -708,7 +710,8 @@
         "warnings.vram_cut.title": "Windows lowered the game’s VRAM",
         "warnings.vram_cut.what": "The budget is {0} GB, down from {1} GB: another program is using the graphics card.",
         "warnings.vram_full.do": "In F10, set {0} one level down, or {1} to {2} or {3}.",
-        "warnings.vram_full.title": "VRAM almost full",
-        "warnings.vram_full.what": "{0} of {1} GB in use. Past the limit, textures blur and the game stutters."
+        "warnings.vram_full.do_scale": "In F10, set {0} one level down, or lower {1}.",
+        "warnings.vram_full.title": "VRAM full",
+        "warnings.vram_full.what": "{0} of {1} GB in use, past the budget: the card reads the rest from the PC’s memory and the game stutters."
     }
 }

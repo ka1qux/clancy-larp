@@ -695,11 +695,13 @@
         "warnings.cpu.do": "Im F10 {0} und {1} senken oder {2} verringern, für gleichmäßigere Bilder.",
         "warnings.cpu.title": "Prozessor am Limit",
         "warnings.cpu.what": "Ein Spiel-Thread ist zu {0}% ausgelastet, während die Grafikkarte wartet ({1}% Last): der Prozessor bremst die Bildrate, nicht die Karte.",
+        "warnings.cpu.what_process": "Das Spiel nutzt {0}% aller Prozessorkerne, während die Grafikkarte wartet ({1}% Last): der Prozessor bremst die Bildrate, nicht die Karte.",
         "warnings.decimal": ",",
         "warnings.disk.do": "Auf {0} Platz freigeben, mindestens einige GB.",
         "warnings.disk.title": "Wenig Platz für den Shader-Cache",
         "warnings.disk.what": "Laufwerk {1} hat {0} GB frei. Ist es voll, werden kompilierte Pipelines nicht gespeichert und beim nächsten Start neu kompiliert.",
         "warnings.gpu.do": "Im F10 {0} auf {1} oder {2} stellen.",
+        "warnings.gpu.do_scale": "Im F10 {0} verringern.",
         "warnings.gpu.title": "Grafikkarte am Limit",
         "warnings.gpu.what": "Die Karte ist zu {0}% ausgelastet und das Spiel läuft mit {1} FPS.",
         "warnings.ram.do": "Andere Programme schließen (Browser, Launcher, Aufnahme) und die Auslagerungsdatei von Windows verwalten lassen.",
@@ -711,7 +713,8 @@
         "warnings.vram_cut.title": "Windows hat den VRAM des Spiels gekürzt",
         "warnings.vram_cut.what": "Das Budget liegt bei {0} GB, vorher {1} GB: ein anderes Programm nutzt die Grafikkarte.",
         "warnings.vram_full.do": "Im F10 {0} eine Stufe senken oder {1} auf {2} oder {3} stellen.",
-        "warnings.vram_full.title": "VRAM fast voll",
-        "warnings.vram_full.what": "{0} von {1} GB belegt. Über der Grenze werden Texturen unscharf und das Spiel ruckelt."
+        "warnings.vram_full.do_scale": "Im F10 {0} eine Stufe senken oder {1} verringern.",
+        "warnings.vram_full.title": "VRAM voll",
+        "warnings.vram_full.what": "{0} von {1} GB belegt, über dem Budget: die Karte liest den Rest aus dem Arbeitsspeicher und das Spiel ruckelt."
     }
 }

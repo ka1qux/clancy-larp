@@ -1,8 +1,11 @@
 //! Performance warnings: a small card at the top of the output (`painted/warning.rs`) when
 //! something outside the game's own settings holds it back, saying what happens, with the
 //! figures, and what to change, and a line in the log with the numbers:
-//! - the card's memory near its budget, or the budget the system gives the game cut while it runs
-//!   (another program took the card's memory);
+//! - the card's memory past its budget while the frames are slow and the streaming has thinned
+//!   all it can (the layer holds the use at its target near the budget on purpose: that is no
+//!   warning), or the budget the system gives the game cut while it plays and the use near the
+//!   cut budget (another program took the card's memory); at most one of each a session on a card
+//!   of 8 GB or less;
 //! - the PC's memory near full, Windows paging it back from the disk, or the commit nearly spent;
 //! - the processor holding the frame rate back (a recording thread or the whole process near
 //!   100 % while the card waits), told apart from the card holding it back;
@@ -11,7 +14,10 @@
 //!
 //! Each has a condition that must hold for some seconds before its card shows, a lower mark under
 //! which it ends (hysteresis), and a least time before its card shows again ([`Rule`], [`Gate`]).
-//! One card shows at a time, for [`SHOWN_FOR`]; Shift+F9 or a click on it closes it
+//! Nothing is judged out of play: before the world, on a loading screen (after a death or a fast
+//! travel), in a menu or a cut scene (the title's in-game tick, `crate::dlss::played_for_ms`), or
+//! with the game's window not in front; a condition's count begins anew then. One card shows at a
+//! time, for [`SHOWN_FOR`] of play; Shift+F9 or a click on it closes it
 //! ([`dismiss`], [`click`]). Off with `CLANCY_PERF_WARNINGS=0` or the settings menu's row
 //! ([`set_on`]).
 //!
@@ -33,8 +39,18 @@ pub(crate) const EVERY: Duration = Duration::from_secs(1);
 pub(crate) const SHOWN_FOR: Duration = Duration::from_secs(12);
 /// Between one card going and the next showing.
 const BETWEEN_CARDS: Duration = Duration::from_secs(3);
-/// After the world's load, how long nothing is judged: the first seconds load and settle.
+/// After the world's load, how long nothing is judged where the title's in-game tick is not
+/// hooked: the first seconds load and settle.
 const SETTLE: Duration = Duration::from_secs(30);
+/// How long the title must have been in play without a break (a loading screen, a menu) before
+/// anything is judged.
+const PLAY_SETTLE_MS: u64 = 20_000;
+/// The frame rate under which the card's memory past its budget is a warning: past the budget the
+/// card reads the rest over the bus, and players' logs show it as frames under this.
+const VRAM_SLOW_FPS: f32 = 30.0;
+/// A card with less of its own memory than this (or a launch's budget under it) is an 8 GB one:
+/// one card of each memory warning a session.
+const SMALL_CARD: u64 = 9000 << 20;
 /// How often the cache's drive is looked at.
 const DISK_EVERY: Duration = Duration::from_secs(30);
 
@@ -72,7 +88,7 @@ impl Kind {
     /// two of its cards, in seconds.
     pub(crate) fn rule(self) -> Rule {
         match self {
-            Kind::VramFull => Rule { hold: 10.0, end: 20.0, again: 600.0 },
+            Kind::VramFull => Rule { hold: 30.0, end: 20.0, again: 600.0 },
             Kind::VramCut => Rule { hold: 10.0, end: 30.0, again: 900.0 },
             Kind::Ram => Rule { hold: 10.0, end: 20.0, again: 600.0 },
             Kind::Cpu => Rule { hold: 15.0, end: 20.0, again: 900.0 },
@@ -84,7 +100,9 @@ impl Kind {
 
 /// The card's memory as the system counts it for the game, in bytes: in use, the budget the
 /// layer goes by (the system's, or the launch's where lower), the system's own budget and the
-/// highest it gave in the run, and the PC's memory shared with the card in use.
+/// highest it gave while the game was in play, and the PC's memory shared with the card in use;
+/// whether it is an 8 GB card or smaller ([`SMALL_CARD`]), and the streaming pressure's level
+/// (`crate::cardmem`; none where it does not thin textures on this card).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Vram {
     pub used: u64,
@@ -92,6 +110,8 @@ pub(crate) struct Vram {
     pub system: u64,
     pub peak: u64,
     pub shared: u64,
+    pub small: bool,
+    pub pressure: Option<u32>,
 }
 
 /// The PC's memory, in bytes: free and in all, the commit left (with what the page files can
@@ -115,10 +135,17 @@ pub(crate) struct Cpu {
 /// One second's look. A figure the system did not give, or not asked, is `None`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Sample {
-    /// The world's load is over, and [`SETTLE`] since.
+    /// The title in play: its in-game tick running for [`PLAY_SETTLE_MS`] without a break (no
+    /// loading screen, menu or cut scene), after the world's load; where the tick is not hooked,
+    /// [`SETTLE`] after the world's load.
     pub in_world: bool,
     /// The game's window has the focus and frames come.
     pub playing: bool,
+    /// An upscaler is on in the settings menu (its mode sets the render size; else the title's
+    /// render scale does).
+    pub upscaler: bool,
+    /// The frame-rate cap the frame clock runs at (frames a second).
+    pub cap_fps: Option<f32>,
     /// Pipelines are being made: the processor is busy with them, not with the frame.
     pub compiling: bool,
     pub vram: Option<Vram>,
@@ -144,19 +171,37 @@ pub(crate) enum Judged {
     Unknown,
 }
 
-/// The marks of `kind` for one second's look.
+/// Whether the frame rate `fps` is at the cap `cap` (none known: not at it): the frames are
+/// held by the cap, neither by the processor nor by the card.
+fn at_cap(fps: f32, cap: Option<f32>) -> bool {
+    cap.is_some_and(|cap| cap > 0.0 && fps >= cap * 0.95)
+}
+
+/// The marks of `kind` for one second's look. Out of play (a loading screen, a menu, the window
+/// not in front) a condition neither starts nor ends, and its count begins anew.
 pub(crate) fn judge(kind: Kind, s: &Sample) -> Judged {
     use Judged::*;
-    if !s.in_world {
-        return Unknown;
+    if !s.in_world || !s.playing {
+        return Between;
     }
     match kind {
         Kind::VramFull => match s.vram {
             Some(v) if v.budget > 0 => {
-                let share = v.used as f64 / v.budget as f64;
-                if share >= 0.95 {
+                // The layer holds the use at its target, a thirty-second under the budget (about
+                // 97 % on an 8 GB card, `crate::cardmem`): at or near the budget is its work, not
+                // a warning. Past the budget the card reads the rest from the PC's memory; a
+                // warning when it is far past (a tenth, at least 768 MB), the frames are slow
+                // with it, and the streaming pressure (where it thins textures on this card) has
+                // thinned all it can. In players' logs of 8 GB cards that is 2.4 % of the
+                // sessions, every one with the frames under 25 fps past the budget for 30 s or
+                // more (`warnings-200` report); 3 % past fired in 14 %.
+                let target = crate::cardmem::Figures { budget: v.budget, system: v.system, used: v.used }.target();
+                let past = v.used.saturating_sub(v.budget) >= (v.budget / 10).max(768 * MIB);
+                let thinned = v.pressure.is_none_or(|p| p >= crate::cardmem::MOST_PRESSURE);
+                let slow = s.fps.is_some_and(|f| f < VRAM_SLOW_FPS);
+                if past && thinned && slow {
                     Over
-                } else if share < 0.90 {
+                } else if v.used < target || s.fps.is_some_and(|f| f >= VRAM_SLOW_FPS + 5.0) {
                     Clear
                 } else {
                     Between
@@ -165,13 +210,15 @@ pub(crate) fn judge(kind: Kind, s: &Sample) -> Judged {
             _ => Unknown,
         },
         Kind::VramCut => match s.vram {
-            Some(v) if v.peak > 0 && v.system > 0 => {
+            Some(v) if v.peak > 0 && v.system > 0 && v.budget > 0 => {
                 let cut = v.peak.saturating_sub(v.system);
                 // A fall of a few percent at the world's first frames is usual: 940 MB of 15.6 GB
-                // on a 16 GB card (`crate::cardmem`).
-                if cut >= (v.peak * 15 / 100).max(768 * MIB) {
+                // on a 16 GB card (`crate::cardmem`); and a cut budget the game is far under is
+                // no trouble.
+                let near = v.used >= v.budget / 10 * 9;
+                if cut >= (v.peak * 15 / 100).max(768 * MIB) && near {
                     Over
-                } else if cut < (v.peak * 8 / 100).max(384 * MIB) {
+                } else if cut < (v.peak * 8 / 100).max(384 * MIB) || v.used < v.budget / 20 * 17 {
                     Clear
                 } else {
                     Between
@@ -196,12 +243,15 @@ pub(crate) fn judge(kind: Kind, s: &Sample) -> Judged {
             _ => Unknown,
         },
         Kind::Cpu => {
-            if !s.playing || s.compiling {
+            if s.compiling {
                 return Between;
             }
-            let (Some(c), Some(busy), Some(_)) = (s.cpu, s.card_busy, s.fps) else { return Unknown };
+            let (Some(c), Some(busy), Some(fps)) = (s.cpu, s.card_busy, s.fps) else { return Unknown };
             let thread = c.busiest.unwrap_or(0.0);
-            if busy < 85.0 && (thread >= 90.0 || c.process >= 90.0) {
+            if at_cap(fps, s.cap_fps) {
+                // At the cap chosen: nothing holds the frame rate back.
+                Clear
+            } else if busy < 85.0 && (thread >= 90.0 || c.process >= 90.0) {
                 Over
             } else if busy >= 92.0 || (thread < 75.0 && c.process < 75.0) {
                 Clear
@@ -210,11 +260,10 @@ pub(crate) fn judge(kind: Kind, s: &Sample) -> Judged {
             }
         }
         Kind::Gpu => {
-            if !s.playing {
-                return Between;
-            }
             let (Some(busy), Some(fps)) = (s.card_busy, s.fps) else { return Unknown };
-            if busy >= 97.0 && fps < 45.0 {
+            if at_cap(fps, s.cap_fps) {
+                Clear
+            } else if busy >= 97.0 && fps < 45.0 {
                 Over
             } else if busy < 90.0 || fps >= 55.0 {
                 Clear
@@ -294,7 +343,18 @@ impl Watch {
     /// A second's look `dt` seconds long: the warnings whose cards are to show now.
     pub(crate) fn step(&mut self, s: &Sample, dt: f32) -> Vec<Kind> {
         self.now += f64::from(dt);
-        KINDS.into_iter().filter(|&k| self.gates[k as usize].step(k.rule(), judge(k, s), dt, self.now)).collect()
+        let small = s.vram.is_some_and(|v| v.small);
+        KINDS
+            .into_iter()
+            .filter(|&k| {
+                let mut rule = k.rule();
+                // An 8 GB card runs near its memory's end: one card of each a session.
+                if small && matches!(k, Kind::VramFull | Kind::VramCut) {
+                    rule.again = f32::INFINITY;
+                }
+                self.gates[k as usize].step(rule, judge(k, s), dt, self.now)
+            })
+            .collect()
     }
 
     /// Whether `kind` is on now.
@@ -328,6 +388,9 @@ pub(crate) fn words(kind: Kind, s: &Sample) -> super::painted::warning::Words {
     let ram = s.ram.unwrap_or_default();
     let texture = path("look.tab.upscaling", "setting.texture_detail.label");
     let mode = path("look.tab.upscaling", "setting.upscaler_mode.label");
+    // Without an upscaler its mode does nothing (the menu shows it dimmed): the title's render
+    // scale sets the render size then.
+    let scale = path("look.tab.upscaling", "setting.scaling_mode.label");
     let (balanced, performance) = (text("menu.choice.balanced"), text("menu.choice.performance"));
     let what = match kind {
         Kind::VramFull => format(&key("what"), &[&gb(vram.used), &gb(vram.budget)]),
@@ -339,9 +402,13 @@ pub(crate) fn words(kind: Kind, s: &Sample) -> super::painted::warning::Words {
         ),
         Kind::Ram => format(&key("what"), &[&gb(ram.free), &gb(ram.total)]),
         Kind::Cpu => {
+            // A thread's text when a recording thread was full, else the whole process's.
             let c = s.cpu.unwrap_or_default();
-            let busiest = c.busiest.unwrap_or(0.0).max(c.process);
-            format(&key("what"), &[&format!("{busiest:.0}"), &format!("{:.0}", s.card_busy.unwrap_or(0.0))])
+            let busy = format!("{:.0}", s.card_busy.unwrap_or(0.0));
+            match c.busiest.filter(|&b| b >= 90.0) {
+                Some(thread) => format(&key("what"), &[&format!("{thread:.0}"), &busy]),
+                None => format("warnings.cpu.what_process", &[&format!("{:.0}", c.process), &busy]),
+            }
         }
         Kind::Gpu => format(&key("what"), &[&format!("{:.0}", s.card_busy.unwrap_or(0.0)), &format!("{:.0}", s.fps.unwrap_or(0.0))]),
         Kind::Disk => {
@@ -350,7 +417,8 @@ pub(crate) fn words(kind: Kind, s: &Sample) -> super::painted::warning::Words {
         }
     };
     let action = match kind {
-        Kind::VramFull => format(&key("do"), &[&texture, &mode, &balanced, &performance]),
+        Kind::VramFull if s.upscaler => format(&key("do"), &[&texture, &mode, &balanced, &performance]),
+        Kind::VramFull => format("warnings.vram_full.do_scale", &[&texture, &scale]),
         Kind::VramCut => format(&key("do"), &[&texture]),
         Kind::Ram => text(&key("do")).to_owned(),
         Kind::Cpu => format(
@@ -361,7 +429,8 @@ pub(crate) fn words(kind: Kind, s: &Sample) -> super::painted::warning::Words {
                 &path("look.tab.display", "setting.frame_rate.label"),
             ],
         ),
-        Kind::Gpu => format(&key("do"), &[&mode, &balanced, &performance]),
+        Kind::Gpu if s.upscaler => format(&key("do"), &[&mode, &balanced, &performance]),
+        Kind::Gpu => format("warnings.gpu.do_scale", &[&scale]),
         Kind::Disk => format(&key("do"), &[&String::from_utf8_lossy(&s.disk.map_or(*b"C:", |d| d.1))]),
     };
     // (A line breaks after "F10 ›", not before the mark.)
@@ -383,14 +452,17 @@ pub(crate) fn log_line(kind: Kind, s: &Sample) -> String {
             let v = s.vram.unwrap_or_default();
             format!(
                 "performance warning ({}): the card's memory in use {} MB of a budget of {} MB ({:.1}%); the system's budget \
-                 {} MB, its highest in the run {} MB; the PC's memory shared with the card in use {} MB",
+                 {} MB, its highest in play {} MB; the PC's memory shared with the card in use {} MB; streaming pressure {}; \
+                 {} fps",
                 kind.name(),
                 mb(v.used),
                 mb(v.budget),
                 v.used as f64 * 100.0 / v.budget.max(1) as f64,
                 mb(v.system),
                 mb(v.peak),
-                mb(v.shared)
+                mb(v.shared),
+                v.pressure.map_or("off".to_owned(), |p| format!("{p} of {}", crate::cardmem::MOST_PRESSURE)),
+                opt(s.fps)
             )
         }
         Kind::Ram => {
@@ -510,10 +582,12 @@ pub(crate) fn note_recording_thread() {
 
 // ---------------------------------------------------------------- the card
 
-/// The card showing: its warning, and since when.
+/// The card showing: its warning, how long it has shown with the game in play and in front, and
+/// whether it is on the screen now (it is taken off while the game's window is not in front).
 struct Showing {
     kind: Kind,
-    since: Instant,
+    shown_for: f32,
+    visible: bool,
 }
 
 /// The card shown, the cards waiting, when the last went, and the count of cards taken away
@@ -561,16 +635,17 @@ fn hits(client: (i32, i32), (cw, ch): (u32, u32), p: super::Placed) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Next {
     Nothing,
-    /// The card showing painted again (a new output), as it was since `since`.
-    Again(Kind, Instant),
+    /// The card showing painted again (a new output, or back in front).
+    Again(Kind),
     /// A waiting card shown.
     Show(Kind),
 }
 
-/// After a look: the card shown goes after [`SHOWN_FOR`] or is painted again for a new output;
-/// the next waiting shows (if its warning is still on) once [`BETWEEN_CARDS`] passed. Painted
-/// outside the cards' lock.
-fn cards_after(watch: &Watch, fired: &[Kind], s: &Sample) {
+/// After a look `dt` seconds long: the card shown goes after [`SHOWN_FOR`] of play, is taken off
+/// the screen while the game's window is not in front (and put back after), or is painted again
+/// for a new output; the next waiting shows (if its warning is still on) once [`BETWEEN_CARDS`]
+/// passed, and only in play. Painted outside the cards' lock.
+fn cards_after(watch: &Watch, fired: &[Kind], s: &Sample, dt: f32) {
     let (next, taken) = {
         let mut cards = CARDS.lock().unwrap_or_else(|e| e.into_inner());
         for &k in fired {
@@ -578,17 +653,31 @@ fn cards_after(watch: &Watch, fired: &[Kind], s: &Sample) {
                 cards.waiting.push_back(k);
             }
         }
-        let next = match &cards.showing {
-            Some(showing) if showing.since.elapsed() >= SHOWN_FOR => {
-                cards.showing = None;
-                cards.gone_at = Some(Instant::now());
-                cards.taken += 1;
-                super::hide_warning();
-                Next::Nothing
+        let recent = cards.gone_at.is_some_and(|t| t.elapsed() < BETWEEN_CARDS);
+        let next = match cards.showing.as_mut() {
+            Some(showing) => {
+                if s.playing {
+                    showing.shown_for += dt;
+                }
+                if showing.shown_for >= SHOWN_FOR.as_secs_f32() {
+                    cards.showing = None;
+                    cards.gone_at = Some(Instant::now());
+                    cards.taken += 1;
+                    super::hide_warning();
+                    Next::Nothing
+                } else if !s.playing {
+                    if showing.visible {
+                        showing.visible = false;
+                        super::hide_warning();
+                    }
+                    Next::Nothing
+                } else if !showing.visible || STALE.swap(false, Relaxed) {
+                    Next::Again(showing.kind)
+                } else {
+                    Next::Nothing
+                }
             }
-            Some(showing) if STALE.swap(false, Relaxed) => Next::Again(showing.kind, showing.since),
-            Some(_) => Next::Nothing,
-            None if cards.gone_at.is_some_and(|t| t.elapsed() < BETWEEN_CARDS) => Next::Nothing,
+            None if !(s.in_world && s.playing) || recent => Next::Nothing,
             None => {
                 let mut next = Next::Nothing;
                 while let Some(k) = cards.waiting.pop_front() {
@@ -602,18 +691,22 @@ fn cards_after(watch: &Watch, fired: &[Kind], s: &Sample) {
         };
         (next, cards.taken)
     };
-    let (kind, since) = match next {
+    let kind = match next {
         Next::Nothing => return,
-        Next::Again(kind, since) => (kind, since),
-        Next::Show(kind) => (kind, Instant::now()),
+        Next::Again(kind) | Next::Show(kind) => kind,
     };
     let ready = super::painted::warning::ready(&words(kind, s), Box::new(|| STALE.store(true, Relaxed)));
     let mut cards = CARDS.lock().unwrap_or_else(|e| e.into_inner());
     // Not if the card was taken away (or went) while it was painted.
-    if cards.taken == taken && (next == Next::Show(kind) || cards.showing.is_some()) {
-        super::show_ready_warning(ready);
-        cards.showing = Some(Showing { kind, since });
+    if cards.taken != taken {
+        return;
     }
+    match (next, cards.showing.as_mut()) {
+        (Next::Show(_), None) => cards.showing = Some(Showing { kind, shown_for: 0.0, visible: true }),
+        (Next::Again(_), Some(showing)) if showing.kind == kind => showing.visible = true,
+        _ => return,
+    }
+    super::show_ready_warning(ready);
 }
 
 // ---------------------------------------------------------------- the looks
@@ -644,15 +737,18 @@ impl Looks {
         if world {
             self.world_at.get_or_insert_with(Instant::now);
         }
-        let in_world = self.world_at.is_some_and(|t| t.elapsed() >= SETTLE);
+        let in_world = world && in_play(crate::dlss::played_for_ms(), self.world_at.map(|t| t.elapsed()));
         // Frames came in the last two seconds, to a window of ours with the focus.
         let fresh = crate::host::now_ms().saturating_sub(SECOND_AT.load(Relaxed)) <= 2500;
+        let playing = fresh && foreground();
         let [_, _, making, waiting] = crate::pipeline::host_counts();
         Sample {
             in_world,
-            playing: fresh && foreground(),
+            playing,
+            upscaler: crate::dlss::on(),
+            cap_fps: Some(crate::frame::cap_fps()).filter(|c| c.is_finite() && *c > 0.0),
             compiling: making + waiting > 0,
-            vram: self.vram(),
+            vram: self.vram(in_world && playing),
             ram: self.ram(),
             cpu: self.cpu(),
             card_busy: known(&BUSY),
@@ -661,12 +757,31 @@ impl Looks {
         }
     }
 
-    fn vram(&mut self) -> Option<Vram> {
-        let [own, shared] = crate::host::host_if_initialized()?.video_memory_groups()?;
-        self.peak = self.peak.max(own[0]);
+    /// The card's memory; the highest budget is taken only `in_play` (in the world, in front):
+    /// the system's budget before the world and with the game behind other windows is not the
+    /// game's to lose.
+    fn vram(&mut self, in_play: bool) -> Option<Vram> {
+        let host = crate::host::host_if_initialized()?;
+        let [own, shared] = host.video_memory_groups()?;
+        if in_play {
+            self.peak = self.peak.max(own[0]);
+        }
         let asked = crate::cardmem::asked();
         let budget = if asked > 0 { own[0].min(asked) } else { own[0] };
-        Some(Vram { used: own[1], budget, system: own[0], peak: self.peak, shared: shared[1] })
+        let memory = match host.adapter_memory() {
+            0 => asked,
+            m if asked > 0 => m.min(asked),
+            m => m,
+        };
+        Some(Vram {
+            used: own[1],
+            budget,
+            system: own[0],
+            peak: self.peak,
+            shared: shared[1],
+            small: memory != 0 && memory < SMALL_CARD,
+            pressure: crate::cardmem::pressure_thins().then(crate::cardmem::pressure_level),
+        })
     }
 
     fn ram(&mut self) -> Option<Ram> {
@@ -754,6 +869,16 @@ impl Looks {
         let d = crate::pipeline::pipeline_cache_dir().and_then(|dir| drive_free(dir));
         self.disk = Some((Instant::now(), d));
         d
+    }
+}
+
+/// Whether the title is in play: its in-game tick running for [`PLAY_SETTLE_MS`] without a break
+/// (`played`, ms; `None` where the tick is not hooked), else [`SETTLE`] since the world's load
+/// (`since_world`).
+fn in_play(played: Option<u64>, since_world: Option<Duration>) -> bool {
+    match played {
+        Some(ms) => ms >= PLAY_SETTLE_MS,
+        None => since_world.is_some_and(|t| t >= SETTLE),
     }
 }
 
@@ -848,7 +973,7 @@ fn run() {
         for &k in &fired {
             tracing::warn!("{}", log_line(k, &s));
         }
-        cards_after(&watch, &fired, &s);
+        cards_after(&watch, &fired, &s, dt);
         count += 1;
         spent += now.elapsed();
         if !said && count == 60 {
@@ -868,11 +993,12 @@ fn run() {
 #[cfg(test)]
 pub(crate) fn preview_cards() -> Vec<(&'static str, Kind, Sample)> {
     const GB: u64 = 1 << 30;
-    let v = Vram { used: 7600 * MIB, budget: 7900 * MIB, system: 6200 * MIB, peak: 7900 * MIB, shared: 900 * MIB };
+    let v = Vram { used: 8300 * MIB, budget: 7900 * MIB, system: 6200 * MIB, peak: 7900 * MIB, shared: 900 * MIB, small: false, pressure: Some(4) };
     let r = Ram { free: 900 * MIB, total: 16 * GB, commit_left: 6 * GB, paging_mb_s: Some(30.0) };
     let s = Sample {
         in_world: true,
         playing: true,
+        upscaler: true,
         vram: Some(v),
         ram: Some(r),
         cpu: Some(Cpu { process: 45.0, busiest: Some(98.0) }),
@@ -884,12 +1010,15 @@ pub(crate) fn preview_cards() -> Vec<(&'static str, Kind, Sample)> {
     let gpu = Sample { card_busy: Some(99.0), fps: Some(38.0), ..s };
     vec![
         ("vram-full", Kind::VramFull, s),
+        ("vram-full-no-upscaler", Kind::VramFull, Sample { upscaler: false, ..s }),
         ("vram-cut", Kind::VramCut, s),
         ("ram", Kind::Ram, s),
         ("ram-paging", Kind::Ram, Sample { ram: Some(Ram { free: 1500 * MIB, ..r }), ..s }),
         ("ram-commit", Kind::Ram, Sample { ram: Some(Ram { commit_left: GB, ..r }), ..s }),
         ("cpu", Kind::Cpu, s),
+        ("cpu-process", Kind::Cpu, Sample { cpu: Some(Cpu { process: 93.0, busiest: Some(61.0) }), ..s }),
         ("gpu", Kind::Gpu, gpu),
+        ("gpu-no-upscaler", Kind::Gpu, Sample { upscaler: false, ..gpu }),
         ("disk", Kind::Disk, s),
     ]
 }
@@ -904,9 +1033,19 @@ mod tests {
         Sample { in_world: true, playing: true, ..Default::default() }
     }
 
+    /// The card's memory `used_mb` of `budget_mb` on a large card, at 25 fps, the streaming
+    /// pressure at its most.
     fn vram(used_mb: u64, budget_mb: u64) -> Sample {
-        let v = Vram { used: used_mb * MIB, budget: budget_mb * MIB, system: budget_mb * MIB, peak: budget_mb * MIB, shared: 0 };
-        Sample { vram: Some(v), ..world() }
+        let v = Vram {
+            used: used_mb * MIB,
+            budget: budget_mb * MIB,
+            system: budget_mb * MIB,
+            peak: budget_mb * MIB,
+            shared: 0,
+            small: false,
+            pressure: Some(crate::cardmem::MOST_PRESSURE),
+        };
+        Sample { vram: Some(v), fps: Some(25.0), ..world() }
     }
 
     /// Runs `samples` one second apart through a fresh watch: the seconds (from 1) at which
@@ -916,22 +1055,24 @@ mod tests {
         samples.into_iter().enumerate().filter(|(_, s)| w.step(s, 1.0).contains(&kind)).map(|(i, _)| i as u32 + 1).collect()
     }
 
+    // A budget of 7900 MB: the layer's target 7653 MB; a tenth past the budget from 8690.
+
     #[test]
     fn the_card_shows_after_the_condition_held_its_seconds() {
-        // 9 s over is not enough; the 10th second shows it, once.
-        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(vram(7600, 7900), 9)), Vec::<u32>::new());
-        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(vram(7600, 7900), 120)), vec![10]);
+        // 29 s past the budget is not enough; the 30th second shows it, once.
+        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(vram(8800, 7900), 29)), Vec::<u32>::new());
+        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(vram(8800, 7900), 120)), vec![30]);
         // A second under the mark starts the count again.
-        let broken = (0..30).map(|i| if i == 6 { vram(7000, 7900) } else { vram(7600, 7900) });
-        assert_eq!(shows(Kind::VramFull, broken), vec![17]);
+        let broken = (0..60).map(|i| if i == 6 { vram(7800, 7900) } else { vram(8800, 7900) });
+        assert_eq!(shows(Kind::VramFull, broken), vec![37]);
     }
 
     #[test]
     fn between_the_marks_neither_starts_nor_ends_it() {
-        // 92 % is between 90 and 95: no start.
-        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(vram(7270, 7900), 60)), Vec::<u32>::new());
-        // On at 96 %, then 92 % for a long while: it stays on, no second card; under 90 % for
-        // 20 s ends it, and over again after the least time shows it again.
+        // Between the target and past the budget: no start.
+        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(vram(7800, 7900), 120)), Vec::<u32>::new());
+        // On past the budget, then between for a long while: it stays on, no second card; under
+        // the target for 20 s ends it, and on again after the least time shows it again.
         let mut w = Watch::default();
         let mut shown = Vec::new();
         let mut at = 0;
@@ -943,20 +1084,54 @@ mod tests {
                 }
             }
         };
-        run(&mut w, vram(7600, 7900), 10, &mut shown);
-        run(&mut w, vram(7270, 7900), 300, &mut shown);
+        run(&mut w, vram(8800, 7900), 30, &mut shown);
+        run(&mut w, vram(7800, 7900), 300, &mut shown);
         assert!(w.on(Kind::VramFull));
-        run(&mut w, vram(7000, 7900), 19, &mut shown);
+        run(&mut w, vram(7500, 7900), 19, &mut shown);
         assert!(w.on(Kind::VramFull));
-        run(&mut w, vram(7000, 7900), 1, &mut shown);
+        run(&mut w, vram(7500, 7900), 1, &mut shown);
         assert!(!w.on(Kind::VramFull));
-        // At 330 s: over again, but the least time (600 s since the card at 10 s) is not up.
-        run(&mut w, vram(7600, 7900), 100, &mut shown);
+        // At 350 s: on again, but the least time (600 s since the card at 30 s) is not up.
+        run(&mut w, vram(8800, 7900), 100, &mut shown);
         assert!(w.on(Kind::VramFull));
-        assert_eq!(shown, vec![10]);
+        assert_eq!(shown, vec![30]);
         // Still on when the least time is up: the card shows then.
-        run(&mut w, vram(7600, 7900), 200, &mut shown);
-        assert_eq!(shown, vec![10, 610]);
+        run(&mut w, vram(8800, 7900), 200, &mut shown);
+        assert_eq!(shown, vec![30, 630]);
+    }
+
+    /// The layer's own work is no warning: an 8 GB card held at its target (97 % of the budget,
+    /// players' logs) or at the budget, however long, shows nothing; past it, only with slow
+    /// frames and the streaming thinned all it can; and one card a session there.
+    #[test]
+    fn an_8_gb_card_at_its_target_shows_nothing_and_past_it_one_card() {
+        let small = |used: u64, fps: f32, pressure: u32| {
+            let mut s = vram(used, 7378);
+            s.fps = Some(fps);
+            s.vram = s.vram.map(|v| Vram { small: true, pressure: Some(pressure), ..v });
+            s
+        };
+        // 7148 of 7378 MB (97 %), and at the budget, at 25 fps: an hour, nothing.
+        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(small(7148, 25.0, 4), 3600)), Vec::<u32>::new());
+        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(small(7378, 25.0, 4), 3600)), Vec::<u32>::new());
+        // A little past the budget, slow and thinned: nothing (the frames that wait are few).
+        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(small(7800, 25.0, 4), 600)), Vec::<u32>::new());
+        // Far past it with good frames, or with the streaming not at its most: nothing.
+        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(small(8300, 50.0, 4), 600)), Vec::<u32>::new());
+        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(small(8300, 25.0, 2), 600)), Vec::<u32>::new());
+        // Far past it, slow, thinned: one card; again after an end and an hour: none on 8 GB.
+        let episode = || std::iter::repeat_n(small(8300, 25.0, 4), 60).chain(std::iter::repeat_n(small(7000, 60.0, 0), 60));
+        let hour: Vec<Sample> = (0..30).flat_map(|_| episode()).collect();
+        assert_eq!(shows(Kind::VramFull, hour.clone()), vec![30]);
+        // A larger card shows it again after the least time.
+        let large: Vec<Sample> = hour.into_iter().map(|mut s| {
+            s.vram = s.vram.map(|v| Vram { small: false, ..v });
+            s
+        }).collect();
+        assert!(shows(Kind::VramFull, large).len() > 1);
+        // Where the streaming does not thin (a larger card), past the budget and slow is enough.
+        let unthinned = Sample { vram: vram(8800, 7900).vram.map(|v| Vram { pressure: None, ..v }), ..vram(8800, 7900) };
+        assert_eq!(shows(Kind::VramFull, std::iter::repeat_n(unthinned, 60)), vec![30]);
     }
 
     #[test]
@@ -991,19 +1166,54 @@ mod tests {
         assert!(gate.step(rule, Judged::Over, 1.0, 4.0));
     }
 
+    /// Out of play or out of focus nothing starts, and a count begins anew.
     #[test]
-    fn nothing_is_judged_before_the_world_settles() {
-        let mut s = vram(7800, 7900);
-        s.in_world = false;
+    fn nothing_is_judged_out_of_play_or_out_of_focus() {
+        let full = Sample {
+            cpu: Some(Cpu { process: 99.0, busiest: Some(99.0) }),
+            card_busy: Some(20.0),
+            disk: Some((GB, *b"C:")),
+            ram: Some(Ram { free: 100 * MIB, total: 16 * GB, commit_left: GB, paging_mb_s: Some(50.0) }),
+            // Past a budget Windows cut from 7900 to 6500 MB.
+            vram: Some(Vram { used: 7300 * MIB, budget: 6500 * MIB, system: 6500 * MIB, peak: 7900 * MIB, shared: 0, small: false, pressure: None }),
+            ..vram(0, 7900)
+        };
         for k in KINDS {
-            assert_eq!(judge(k, &s), Judged::Unknown, "{k:?}");
+            // (The card's own needs the card full; the processor's, the card waiting.)
+            let full = if k == Kind::Gpu { Sample { card_busy: Some(99.0), ..full } } else { full };
+            assert_eq!(judge(k, &Sample { in_world: false, ..full }), Judged::Between, "{k:?}");
+            assert_eq!(judge(k, &Sample { playing: false, ..full }), Judged::Between, "{k:?}");
+            assert_eq!(judge(k, &full), Judged::Over, "{k:?}");
         }
+        // A loading screen (after a death or a fast travel) with the processor at 99 % and the
+        // card at 20 % for 30 s: nothing; and a second out of front starts the counts anew.
+        let loading = Sample { in_world: false, ..full };
+        let mut w = Watch::default();
+        assert!((0..30).all(|_| w.step(&loading, 1.0).is_empty()));
+        let cpu = Sample { vram: None, ram: None, disk: None, fps: Some(40.0), ..full };
+        let away = Sample { playing: false, ..cpu };
+        let mut w = Watch::default();
+        let fired: Vec<Vec<Kind>> = std::iter::repeat_n(cpu, 10).chain([away]).chain(std::iter::repeat_n(cpu, 10)).map(|s| w.step(&s, 1.0)).collect();
+        assert!(fired.iter().all(Vec::is_empty), "{fired:?}");
+    }
+
+    /// In play: the title's tick running 20 s without a break; without the tick, 30 s after the
+    /// world's load.
+    #[test]
+    fn in_play_follows_the_titles_tick() {
+        assert!(!in_play(Some(0), Some(Duration::from_secs(600))));
+        assert!(!in_play(Some(19_999), Some(Duration::from_secs(600))));
+        assert!(in_play(Some(20_000), None));
+        assert!(!in_play(None, Some(Duration::from_secs(29))));
+        assert!(in_play(None, Some(Duration::from_secs(30))));
+        assert!(!in_play(None, None));
     }
 
     #[test]
     fn a_budget_cut_counts_past_the_usual_fall() {
+        // The game at 92 % of the cut budget.
         let cut = |system_mb: u64, peak_mb: u64| {
-            let v = Vram { used: 0, budget: system_mb * MIB, system: system_mb * MIB, peak: peak_mb * MIB, shared: 0 };
+            let v = Vram { used: system_mb * 92 / 100 * MIB, budget: system_mb * MIB, system: system_mb * MIB, peak: peak_mb * MIB, ..Default::default() };
             judge(Kind::VramCut, &Sample { vram: Some(v), ..world() })
         };
         // The fall at the world's first frames on a 16 GB card: 940 MB of 15,600, 6 %.
@@ -1017,6 +1227,9 @@ mod tests {
         // A smaller one still: at least 768 MB, whatever its share.
         assert_eq!(cut(3_400, 4_000), Judged::Between);
         assert_eq!(cut(3_200, 4_000), Judged::Over);
+        // Far under the cut budget: no trouble.
+        let far = Vram { used: 6_000 * MIB, budget: 13_000 * MIB, system: 13_000 * MIB, peak: 15_600 * MIB, ..Default::default() };
+        assert_eq!(judge(Kind::VramCut, &Sample { vram: Some(far), ..world() }), Judged::Clear);
     }
 
     #[test]
@@ -1062,6 +1275,26 @@ mod tests {
         assert_eq!(judge(Kind::Gpu, &away), Judged::Between);
     }
 
+    /// At the frame-rate cap chosen nothing holds the frames back: no processor's or card's card,
+    /// however busy; under it, they count.
+    #[test]
+    fn at_the_frame_rate_cap_there_is_no_processor_warning() {
+        let at = |fps: f32, cap: Option<f32>| {
+            let s = Sample { cpu: Some(Cpu { process: 95.0, busiest: Some(99.0) }), card_busy: Some(50.0), fps: Some(fps), cap_fps: cap, ..world() };
+            judge(Kind::Cpu, &s)
+        };
+        assert_eq!(at(59.5, Some(60.0)), Judged::Clear);
+        assert_eq!(at(57.5, Some(60.0)), Judged::Clear);
+        assert_eq!(at(45.0, Some(60.0)), Judged::Over);
+        assert_eq!(at(119.0, Some(120.0)), Judged::Clear);
+        assert_eq!(at(59.0, None), Judged::Over);
+        let capped = Sample { cpu: Some(Cpu { process: 95.0, busiest: Some(99.0) }), card_busy: Some(50.0), fps: Some(59.8), cap_fps: Some(60.0), ..world() };
+        assert_eq!(shows(Kind::Cpu, std::iter::repeat_n(capped, 300)), Vec::<u32>::new());
+        // A 30 Hz scene the title asks for, the card full at 30 fps: not the card's.
+        let thirty = Sample { card_busy: Some(99.0), fps: Some(29.8), cap_fps: Some(30.0), ..world() };
+        assert_eq!(judge(Kind::Gpu, &thirty), Judged::Clear);
+    }
+
     #[test]
     fn the_card_waits_out_its_hold_for_a_processor_limit() {
         let s = Sample { cpu: Some(Cpu { process: 40.0, busiest: Some(98.0) }), card_busy: Some(60.0), fps: Some(41.0), ..world() };
@@ -1099,9 +1332,10 @@ mod tests {
     }
 
     fn every_card() -> Vec<(Kind, Sample)> {
-        let v = Vram { used: 7600 * MIB, budget: 7900 * MIB, system: 6200 * MIB, peak: 7900 * MIB, shared: 900 * MIB };
+        let v = Vram { used: 8300 * MIB, budget: 7900 * MIB, system: 6200 * MIB, peak: 7900 * MIB, shared: 900 * MIB, small: false, pressure: Some(4) };
         let r = Ram { free: 900 * MIB, total: 16 * GB, commit_left: 6 * GB, paging_mb_s: Some(30.0) };
         let s = Sample {
+            upscaler: true,
             vram: Some(v),
             ram: Some(r),
             cpu: Some(Cpu { process: 45.0, busiest: Some(98.0) }),
@@ -1114,6 +1348,10 @@ mod tests {
         // The two other texts of the PC's memory.
         out.push((Kind::Ram, Sample { ram: Some(Ram { commit_left: GB, ..r }), ..s }));
         out.push((Kind::Ram, Sample { ram: Some(Ram { free: 1500 * MIB, ..r }), ..s }));
+        // Without an upscaler, and the processor full as a whole with no thread full.
+        out.push((Kind::VramFull, Sample { upscaler: false, ..s }));
+        out.push((Kind::Cpu, Sample { cpu: Some(Cpu { process: 93.0, busiest: Some(61.0) }), ..s }));
+        out.push((Kind::Gpu, Sample { upscaler: false, ..s }));
         out
     }
 
@@ -1148,7 +1386,7 @@ mod tests {
         let tags = ["en", "pt-BR", "de", "es", "fr", "it", "pl", "ru", "tr", "zh-CN", "zh-TW"];
         let named = [
             "look.tab.upscaling", "look.tab.display", "look.tab.hud", "setting.texture_detail.label", "setting.upscaler_mode.label",
-            "setting.crowd_density.label", "setting.traffic_density.label", "setting.frame_rate.label", "menu.choice.balanced",
+            "setting.crowd_density.label", "setting.traffic_density.label", "setting.frame_rate.label", "menu.choice.balanced", "setting.scaling_mode.label",
             "menu.choice.performance",
         ];
         for tag in tags {
@@ -1180,20 +1418,34 @@ mod tests {
                 let upper = text.to_uppercase();
                 assert!(!upper.contains("DLSS") && !upper.contains("FSR") && !upper.contains("XESS"), "{kind:?}: {text}");
             }
+            // The render size's row that does something as the menu stands.
+            let (size, idle) = if s.upscaler {
+                ("setting.upscaler_mode.label", "setting.scaling_mode.label")
+            } else {
+                ("setting.scaling_mode.label", "setting.upscaler_mode.label")
+            };
             let rows = match kind {
-                Kind::VramFull => vec!["setting.texture_detail.label", "setting.upscaler_mode.label"],
+                Kind::VramFull => vec!["setting.texture_detail.label", size],
                 Kind::VramCut => vec!["setting.texture_detail.label"],
                 Kind::Cpu => vec!["setting.crowd_density.label", "setting.traffic_density.label", "setting.frame_rate.label"],
-                Kind::Gpu => vec!["setting.upscaler_mode.label"],
+                Kind::Gpu => vec![size],
                 Kind::Ram | Kind::Disk => vec![],
             };
             for row in rows {
                 assert!(w.action.contains(clancy_core::i18n::text(row)), "{kind:?}: {}", w.action);
             }
+            assert!(!w.action.contains(clancy_core::i18n::text(idle)), "{kind:?}: {}", w.action);
             assert!(w.close.contains("Shift+F9") && w.close.contains(clancy_core::i18n::text("look.start.perf_warnings.label")));
         }
         let cards = every_card();
-        assert_eq!(words(Kind::VramFull, &cards[0].1).what, "7.4 of 7.7 GB in use. Past the limit, textures blur and the game stutters.");
+        assert_eq!(
+            words(Kind::VramFull, &cards[0].1).what,
+            "8.1 of 7.7 GB in use, past the budget: the card reads the rest from the PC\u{2019}s memory and the game stutters."
+        );
+        // The processor: a thread's words for a full thread, the whole's for the whole.
+        assert!(words(Kind::Cpu, &cards[0].1).what.starts_with("A game thread is 98% busy"));
+        let whole = words(Kind::Cpu, &cards[9].1).what;
+        assert!(whole.starts_with("The game uses 93% of all") && !whole.contains("thread"), "{whole}");
         assert!(words(Kind::Ram, &cards[6].1).what.contains("virtual memory"));
         assert!(words(Kind::Ram, &cards[7].1).what.contains("30 MB/s"));
         assert!(words(Kind::Disk, &cards[0].1).action.contains("D:"));
@@ -1204,29 +1456,59 @@ mod tests {
     #[test]
     fn a_card_shows_and_is_closed() {
         let shown = || super::super::SLOTS[super::super::Place::Warning as usize].shown.load(std::sync::atomic::Ordering::Acquire);
-        let s = Sample { cpu: Some(Cpu { process: 40.0, busiest: Some(98.0) }), card_busy: Some(60.0), fps: Some(41.0), ..vram(7600, 7900) };
+        let s = Sample { cpu: Some(Cpu { process: 40.0, busiest: Some(98.0) }), card_busy: Some(60.0), ..vram(8800, 7900) };
         let mut w = Watch::default();
         let mut fired = Vec::new();
-        for _ in 0..15 {
+        for _ in 0..30 {
             fired.extend(w.step(&s, 1.0));
         }
-        assert_eq!(fired, vec![Kind::VramFull, Kind::Cpu]);
-        cards_after(&w, &fired, &s);
+        assert_eq!(fired, vec![Kind::Cpu, Kind::VramFull]);
+        cards_after(&w, &fired, &s, 1.0);
         assert!(shown());
         let showing = |k: Kind| CARDS.lock().unwrap_or_else(|e| e.into_inner()).showing.as_ref().is_some_and(|c| c.kind == k);
-        assert!(showing(Kind::VramFull));
-        // The processor's waits while the card memory's shows.
-        cards_after(&w, &[], &s);
-        assert!(showing(Kind::VramFull));
+        assert!(showing(Kind::Cpu));
+        // The card memory's waits while the processor's shows.
+        cards_after(&w, &[], &s, 1.0);
+        assert!(showing(Kind::Cpu));
         assert!(dismiss());
         assert!(!shown());
         assert!(!dismiss());
         // The pause after a card: the next waits for it.
-        cards_after(&w, &[], &s);
+        cards_after(&w, &[], &s, 1.0);
         assert!(!shown());
         CARDS.lock().unwrap_or_else(|e| e.into_inner()).gone_at = Some(Instant::now() - BETWEEN_CARDS);
-        cards_after(&w, &[], &s);
-        assert!(showing(Kind::Cpu) && shown());
+        cards_after(&w, &[], &s, 1.0);
+        assert!(showing(Kind::VramFull) && shown());
+        // Out of front: off the screen, and the time out of front does not count.
+        let away = Sample { playing: false, ..s };
+        cards_after(&w, &[], &away, 60.0);
+        assert!(showing(Kind::VramFull) && !shown());
+        cards_after(&w, &[], &s, 1.0);
+        assert!(showing(Kind::VramFull) && shown());
+        // Its time in play up: it goes.
+        cards_after(&w, &[], &s, SHOWN_FOR.as_secs_f32());
+        assert!(!showing(Kind::VramFull) && !shown());
+        assert!(!dismiss());
+        // (In the same test: the cards are one for the process.)
+        a_waiting_card_waits_for_play();
+    }
+
+    /// Nothing waiting shows out of play (a loading screen).
+    fn a_waiting_card_waits_for_play() {
+        let shown = || super::super::SLOTS[super::super::Place::Warning as usize].shown.load(std::sync::atomic::Ordering::Acquire);
+        let disk = Sample { disk: Some((GB, *b"D:")), ..world() };
+        let mut w = Watch::default();
+        let mut fired = Vec::new();
+        for _ in 0..10 {
+            fired.extend(w.step(&disk, 1.0));
+        }
+        assert_eq!(fired, vec![Kind::Disk]);
+        CARDS.lock().unwrap_or_else(|e| e.into_inner()).gone_at = Some(Instant::now() - BETWEEN_CARDS);
+        let loading = Sample { in_world: false, ..disk };
+        cards_after(&w, &fired, &loading, 1.0);
+        assert!(CARDS.lock().unwrap_or_else(|e| e.into_inner()).showing.is_none());
+        cards_after(&w, &[], &disk, 1.0);
+        assert!(shown());
         assert!(dismiss());
     }
 
@@ -1235,8 +1517,9 @@ mod tests {
     fn the_log_lines_carry_the_numbers() {
         let cards = every_card();
         let line = |k: Kind| log_line(k, &cards.iter().find(|c| c.0 == k).expect("a card").1);
-        assert!(line(Kind::VramFull).contains("7600 MB of a budget of 7900 MB (96.2%)"), "{}", line(Kind::VramFull));
-        assert!(line(Kind::VramCut).contains("the system's budget 6200 MB, its highest in the run 7900 MB"));
+        assert!(line(Kind::VramFull).contains("8300 MB of a budget of 7900 MB (105.1%)"), "{}", line(Kind::VramFull));
+        assert!(line(Kind::VramFull).contains("streaming pressure 4 of 4; 41 fps"), "{}", line(Kind::VramFull));
+        assert!(line(Kind::VramCut).contains("the system's budget 6200 MB, its highest in play 7900 MB"));
         assert!(line(Kind::Ram).contains("free 900 MB of 16384 MB") && line(Kind::Ram).contains("30.0 MB/s"));
         assert!(line(Kind::Cpu).contains("thread 98%") && line(Kind::Cpu).contains("card busy 62%; 41 fps"));
         assert!(line(Kind::Disk).contains("1500 MB free on D:"));

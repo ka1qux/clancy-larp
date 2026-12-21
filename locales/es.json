@@ -693,11 +693,13 @@
         "warnings.cpu.do": "En F10, baja {0} y {1}, o reduce {2} para fotogramas más estables.",
         "warnings.cpu.title": "Procesador al límite",
         "warnings.cpu.what": "Un hilo del juego está ocupado al {0}% mientras la tarjeta gráfica espera ({1}% de uso): el procesador frena los fps, no la tarjeta.",
+        "warnings.cpu.what_process": "El juego usa el {0}% de todos los núcleos del procesador mientras la tarjeta gráfica espera ({1}% de uso): el procesador frena los fps, no la tarjeta.",
         "warnings.decimal": ",",
         "warnings.disk.do": "Libera espacio en {0}, al menos unos GB.",
         "warnings.disk.title": "Poco espacio para la caché de shaders",
         "warnings.disk.what": "La unidad {1} tiene {0} GB libres. Si se llena, las pipelines compiladas no se guardan y se vuelven a compilar en el siguiente inicio.",
         "warnings.gpu.do": "En F10, pon {0} en {1} o {2}.",
+        "warnings.gpu.do_scale": "En F10, reduce {0}.",
         "warnings.gpu.title": "Tarjeta gráfica al límite",
         "warnings.gpu.what": "La tarjeta está ocupada al {0}% y el juego va a {1} fps.",
         "warnings.ram.do": "Cierra otros programas (navegador, launchers, grabación) y deja que Windows administre el archivo de paginación.",
@@ -709,7 +711,8 @@
         "warnings.vram_cut.title": "Windows redujo la VRAM del juego",
         "warnings.vram_cut.what": "El presupuesto es de {0} GB, antes {1} GB: otro programa está usando la tarjeta gráfica.",
         "warnings.vram_full.do": "En F10, baja {0} un nivel o pon {1} en {2} o {3}.",
-        "warnings.vram_full.title": "VRAM casi llena",
-        "warnings.vram_full.what": "{0} de {1} GB en uso. Por encima del límite, las texturas se ven borrosas y el juego da tirones."
+        "warnings.vram_full.do_scale": "En F10, baja {0} un nivel o reduce {1}.",
+        "warnings.vram_full.title": "VRAM llena",
+        "warnings.vram_full.what": "{0} de {1} GB en uso, por encima del presupuesto: la tarjeta lee el resto de la memoria del PC y el juego da tirones."
     }
 }

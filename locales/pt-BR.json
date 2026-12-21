@@ -691,11 +691,13 @@
         "warnings.cpu.do": "No F10, baixe {0} e {1}, ou diminua {2} para quadros mais estáveis.",
         "warnings.cpu.title": "Processador no limite",
         "warnings.cpu.what": "Uma thread do jogo está {0}% ocupada enquanto a placa de vídeo espera ({1}% de uso): quem segura a taxa de quadros é o processador, não a placa.",
+        "warnings.cpu.what_process": "O jogo usa {0}% de todos os núcleos do processador enquanto a placa de vídeo espera ({1}% de uso): quem segura a taxa de quadros é o processador, não a placa.",
         "warnings.decimal": ",",
         "warnings.disk.do": "Libere espaço em {0}, pelo menos alguns GB.",
         "warnings.disk.title": "Pouco espaço para o cache de shaders",
         "warnings.disk.what": "O disco {1} tem {0} GB livres. Com ele cheio, as pipelines compiladas não são salvas e são compiladas de novo no próximo início.",
         "warnings.gpu.do": "No F10, ponha {0} em {1} ou {2}.",
+        "warnings.gpu.do_scale": "No F10, diminua {0}.",
         "warnings.gpu.title": "Placa de vídeo no limite",
         "warnings.gpu.what": "A placa está {0}% ocupada e o jogo roda a {1} fps.",
         "warnings.ram.do": "Feche outros programas (navegador, launchers, gravação) e deixe o Windows gerenciar o arquivo de paginação.",
@@ -707,7 +709,8 @@
         "warnings.vram_cut.title": "O Windows reduziu a VRAM do jogo",
         "warnings.vram_cut.what": "O orçamento caiu para {0} GB, antes {1} GB: outro programa está usando a placa de vídeo.",
         "warnings.vram_full.do": "No F10, baixe {0} um nível ou ponha {1} em {2} ou {3}.",
-        "warnings.vram_full.title": "VRAM quase cheia",
-        "warnings.vram_full.what": "{0} de {1} GB em uso. Passando do limite, as texturas ficam borradas e o jogo engasga."
+        "warnings.vram_full.do_scale": "No F10, baixe {0} um nível ou diminua {1}.",
+        "warnings.vram_full.title": "VRAM cheia",
+        "warnings.vram_full.what": "{0} de {1} GB em uso, acima do orçamento: a placa lê o resto da memória do PC e o jogo engasga."
     }
 }

@@ -692,11 +692,13 @@
         "warnings.cpu.do": "In F10, abbassa {0} e {1}, o riduci {2} per frame più regolari.",
         "warnings.cpu.title": "Processore al limite",
         "warnings.cpu.what": "Un thread del gioco è occupato al {0}% mentre la scheda video aspetta ({1}% di utilizzo): è il processore a frenare il frame rate, non la scheda.",
+        "warnings.cpu.what_process": "Il gioco usa il {0}% di tutti i core del processore mentre la scheda video aspetta ({1}% di utilizzo): è il processore a frenare il frame rate, non la scheda.",
         "warnings.decimal": ",",
         "warnings.disk.do": "Libera spazio su {0}, almeno qualche GB.",
         "warnings.disk.title": "Poco spazio per la cache degli shader",
         "warnings.disk.what": "L'unità {1} ha {0} GB liberi. Se si riempie, le pipeline compilate non vengono salvate e vengono ricompilate al prossimo avvio.",
         "warnings.gpu.do": "In F10, imposta {0} su {1} o {2}.",
+        "warnings.gpu.do_scale": "In F10, riduci {0}.",
         "warnings.gpu.title": "Scheda video al limite",
         "warnings.gpu.what": "La scheda è occupata al {0}% e il gioco gira a {1} fps.",
         "warnings.ram.do": "Chiudi gli altri programmi (browser, launcher, registrazione) e lascia che Windows gestisca il file di paging.",
@@ -708,7 +710,8 @@
         "warnings.vram_cut.title": "Windows ha ridotto la VRAM del gioco",
         "warnings.vram_cut.what": "Il budget è {0} GB, prima {1} GB: un altro programma sta usando la scheda video.",
         "warnings.vram_full.do": "In F10, abbassa {0} di un livello o imposta {1} su {2} o {3}.",
-        "warnings.vram_full.title": "VRAM quasi piena",
-        "warnings.vram_full.what": "{0} di {1} GB in uso. Oltre il limite le texture diventano sfocate e il gioco scatta."
+        "warnings.vram_full.do_scale": "In F10, abbassa {0} di un livello o riduci {1}.",
+        "warnings.vram_full.title": "VRAM piena",
+        "warnings.vram_full.what": "{0} di {1} GB in uso, oltre il budget: la scheda legge il resto dalla memoria del PC e il gioco scatta."
     }
 }

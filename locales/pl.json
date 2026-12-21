@@ -691,11 +691,13 @@
         "warnings.cpu.do": "W F10 obniż {0} i {1} albo zmniejsz {2}, by klatki były równiejsze.",
         "warnings.cpu.title": "Procesor na limicie",
         "warnings.cpu.what": "Wątek gry jest zajęty w {0}%, a karta graficzna czeka ({1}% obciążenia): liczbę klatek ogranicza procesor, nie karta.",
+        "warnings.cpu.what_process": "Gra używa {0}% wszystkich rdzeni procesora, a karta graficzna czeka ({1}% obciążenia): liczbę klatek ogranicza procesor, nie karta.",
         "warnings.decimal": ",",
         "warnings.disk.do": "Zwolnij miejsce na {0}, co najmniej kilka GB.",
         "warnings.disk.title": "Mało miejsca na pamięć podręczną shaderów",
         "warnings.disk.what": "Na dysku {1} zostało {0} GB. Gdy się zapełni, skompilowane pipeline'y nie są zapisywane i kompilują się znowu przy następnym starcie.",
         "warnings.gpu.do": "W F10 ustaw {0} na {1} lub {2}.",
+        "warnings.gpu.do_scale": "W F10 zmniejsz {0}.",
         "warnings.gpu.title": "Karta graficzna na limicie",
         "warnings.gpu.what": "Karta jest zajęta w {0}%, a gra działa w {1} kl./s.",
         "warnings.ram.do": "Zamknij inne programy (przeglądarka, launchery, nagrywanie) i pozwól Windows zarządzać plikiem stronicowania.",
@@ -707,7 +709,8 @@
         "warnings.vram_cut.title": "Windows zmniejszył VRAM gry",
         "warnings.vram_cut.what": "Budżet wynosi {0} GB, wcześniej {1} GB: inny program używa karty graficznej.",
         "warnings.vram_full.do": "W F10 obniż {0} o jeden poziom albo ustaw {1} na {2} lub {3}.",
-        "warnings.vram_full.title": "VRAM prawie pełna",
-        "warnings.vram_full.what": "{0} z {1} GB w użyciu. Po przekroczeniu limitu tekstury się rozmywają, a gra się przycina."
+        "warnings.vram_full.do_scale": "W F10 obniż {0} o jeden poziom albo zmniejsz {1}.",
+        "warnings.vram_full.title": "VRAM pełna",
+        "warnings.vram_full.what": "{0} z {1} GB w użyciu, ponad budżet: karta czyta resztę z pamięci komputera, a gra się przycina."
     }
 }

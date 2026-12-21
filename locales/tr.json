@@ -692,11 +692,13 @@
         "warnings.cpu.do": "F10'da {0} ve {1} ayarlarını düşürün ya da daha düzgün kareler için {2} ayarını azaltın.",
         "warnings.cpu.title": "İşlemci sınırda",
         "warnings.cpu.what": "Bir oyun iş parçacığı %{0} meşgul, ekran kartı ise bekliyor (%{1} kullanım): kare hızını kart değil işlemci tutuyor.",
+        "warnings.cpu.what_process": "Oyun tüm işlemci çekirdeklerinin %{0} kadarını kullanıyor, ekran kartı ise bekliyor (%{1} kullanım): kare hızını kart değil işlemci tutuyor.",
         "warnings.decimal": ",",
         "warnings.disk.do": "{0} sürücüsünde en az birkaç GB yer açın.",
         "warnings.disk.title": "Gölgelendirici önbelleği için az yer",
         "warnings.disk.what": "{1} sürücüsünde {0} GB boş. Sürücü dolunca derlenen ardışık düzenler kaydedilmez ve bir sonraki açılışta yeniden derlenir.",
         "warnings.gpu.do": "F10'da {0} ayarını {1} ya da {2} yapın.",
+        "warnings.gpu.do_scale": "F10'da {0} ayarını azaltın.",
         "warnings.gpu.title": "Ekran kartı sınırda",
         "warnings.gpu.what": "Kart %{0} meşgul ve oyun {1} FPS'de çalışıyor.",
         "warnings.ram.do": "Diğer programları kapatın (tarayıcı, başlatıcılar, kayıt) ve disk belleği dosyasını Windows yönetsin.",
@@ -708,7 +710,8 @@
         "warnings.vram_cut.title": "Windows oyunun VRAM'ini azalttı",
         "warnings.vram_cut.what": "Bütçe {0} GB, önceden {1} GB idi: başka bir program ekran kartını kullanıyor.",
         "warnings.vram_full.do": "F10'da {0} ayarını bir seviye düşürün veya {1} ayarını {2} ya da {3} yapın.",
-        "warnings.vram_full.title": "VRAM neredeyse dolu",
-        "warnings.vram_full.what": "{1} GB'ın {0} GB'ı kullanımda. Sınır aşılınca dokular bulanıklaşır ve oyun takılır."
+        "warnings.vram_full.do_scale": "F10'da {0} ayarını bir seviye düşürün veya {1} ayarını azaltın.",
+        "warnings.vram_full.title": "VRAM dolu",
+        "warnings.vram_full.what": "{1} GB'ın {0} GB'ı kullanımda, bütçenin üstünde: kart geri kalanını bilgisayar belleğinden okuyor ve oyun takılıyor."
     }
 }

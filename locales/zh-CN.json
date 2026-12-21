@@ -695,11 +695,13 @@
         "warnings.cpu.do": "在 F10 中降低 {0} 和 {1}，或降低 {2} 让帧更平稳。",
         "warnings.cpu.title": "处理器已到极限",
         "warnings.cpu.what": "一个游戏线程占用 {0}%，而显卡在等待（占用 {1}%）：限制帧率的是处理器，不是显卡。",
+        "warnings.cpu.what_process": "游戏占用了处理器全部核心的 {0}%，而显卡在等待（占用 {1}%）：限制帧率的是处理器，不是显卡。",
         "warnings.decimal": ".",
         "warnings.disk.do": "请在 {0} 上释放至少几 GB 空间。",
         "warnings.disk.title": "着色器缓存空间不足",
         "warnings.disk.what": "{1} 上仅剩 {0} GB。磁盘满后，编译好的管线不会被保存，下次启动时会重新编译。",
         "warnings.gpu.do": "在 F10 中将 {0} 设为 {1} 或 {2}。",
+        "warnings.gpu.do_scale": "在 F10 中降低 {0}。",
         "warnings.gpu.title": "显卡已到极限",
         "warnings.gpu.what": "显卡占用 {0}%，游戏帧率为 {1} fps。",
         "warnings.ram.do": "关闭其他程序（浏览器、启动器、录制），并让 Windows 自动管理分页文件。",
@@ -711,7 +713,8 @@
         "warnings.vram_cut.title": "Windows 降低了游戏的显存",
         "warnings.vram_cut.what": "预算从 {1} GB 降到 {0} GB：有其他程序正在使用显卡。",
         "warnings.vram_full.do": "在 F10 中将 {0} 降低一级，或将 {1} 设为 {2} 或 {3}。",
-        "warnings.vram_full.title": "显存快满了",
-        "warnings.vram_full.what": "已用 {0} / {1} GB。超出上限后纹理会变模糊，游戏会卡顿。"
+        "warnings.vram_full.do_scale": "在 F10 中将 {0} 降低一级，或降低 {1}。",
+        "warnings.vram_full.title": "显存已满",
+        "warnings.vram_full.what": "已用 {0} / {1} GB，超出预算：显卡要从电脑内存读取其余部分，游戏会卡顿。"
     }
 }
