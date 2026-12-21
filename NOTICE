@@ -967,6 +967,13 @@ code came from:
   credits it to LarpCeption v2 (https://github.com/larpalpatin/LarpCeption,
   commit a5213351 by REA, GPL-3.0), Delusion 2.0.0 by DelusionalWizard and
   larp frontier by cuddlyblanket.
+- DarlingLucia (https://github.com/Praisser/DarlingLucia), commit c75b97f
+  (pull request #21) by Satyam (Krighz), GPL-3.0-or-later, in 2.0: the idea
+  of sending a submission's groups of lists on the graphics queue in one
+  call (its LARP_SUBMIT_MERGE). Written anew here, behind
+  CLANCY_SUBMIT_MERGE: a group still ends where the other host queue waits
+  for the value written there (crates/clancy-gpu/src/host.rs submit,
+  src/list.rs write_end_mergeable). No code taken.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
