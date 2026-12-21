@@ -678,6 +678,23 @@ code came from:
   with a narrow field of view empties it, and its free units counted and
   logged once a minute (apps/clancy/src/constant_heap.rs,
   CLANCY_CONSTANT_HEAP_WATCH).
+- ravana (https://github.com/iamsandakelum/ravana, by Sandakelum
+  Senevirathna), GPL-3.0-or-later, in 2.0: from commits 54878f46d1 and
+  2dc9e8d952, the constant heap's tail: the last graphics arena asked 32 MiB
+  larger at the call that reserves the graphics regions while the title's
+  record keeps its size, the allocator's two places with no room sent to a
+  block from that tail (opened 4 MiB at a time) out through the allocator's
+  end, and the title's free giving the tail's blocks back and leaving any
+  other block outside the heap alone, every site compared first
+  (crates/clancy-game/src/hooks.rs ConstantHeapTail; apps/clancy/src/
+  constant_heap/tail.rs, constant_heap/overflow.rs,
+  CLANCY_CONSTANT_HEAP_TAIL). Written here: the thunk as assembly of ours
+  with xmm0 to xmm5 kept, the stub that says the tail was asked for, the
+  check that the tail's memory is mapped and below 4 GiB, and the watch's
+  line of the tail's use. The same fix was read in PengVIn
+  (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit bd66bed, crates/pengvin-loader/
+  src/constant_heap.rs); its 256 MiB reservation mapped on demand was not
+  taken. The port's commits keep the original author line.
 - VODKA (https://github.com/skuza-oss/vodka, by skuza and its contributors),
   GPL-3.0-or-later, in 1.11: from pull request #4224, commit da135e6e4 by
   Vukolak with CoverRat (brought into VODKA's main as 9eaebdc by skuzadev;
