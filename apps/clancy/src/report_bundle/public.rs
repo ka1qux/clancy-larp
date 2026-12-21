@@ -378,6 +378,8 @@ pub(crate) fn entry(entry: &Entry) -> Vec<String> {
         let line = line.trim();
         if let Some(fault) = line.strip_prefix("the fault before it:").and_then(exception) {
             out.push(format!("  the fault before it: {fault}"));
+        } else if line == clancy_loader::MEMORY_FAULT {
+            out.push(format!("  {line}"));
         } else if let Some(code) = line.strip_prefix("code ").filter(|c| c.split(' ').all(|b| b.len() == 2 && b.bytes().all(|h| h.is_ascii_hexdigit()))) {
             out.push(format!("  code {code}"));
         } else if let Some(at) = line.strip_prefix('#').and_then(|f| crashlog::place_in(f.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start())) {
@@ -400,6 +402,16 @@ pub(crate) fn entry(entry: &Entry) -> Vec<String> {
     }
     out
 }
+
+/// Whether the crash report found the title's code a few bits off its file,
+/// in a page nothing in the process wrote (`clancy_loader::MEMORY_FAULT`).
+pub(crate) fn memory_fault(entry: &Entry) -> bool {
+    entry.lines.iter().any(|l| l.trim() == clancy_loader::MEMORY_FAULT)
+}
+
+/// What the report says of a crash [`memory_fault`] names.
+pub(crate) const MEMORY_FAULT_NOTE: &str = "Possibly a memory (RAM) fault: near the crash the game's code in memory was a few \
+     bits off its file, in a page nothing had written. Test the memory and turn XMP/EXPO off, then try again.";
 
 /// The last `most` of a log's problems, oldest first: the time, the level,
 /// the part of the runtime and the known part of the message; one said
@@ -474,6 +486,22 @@ mod tests {
         );
         let e = one("clancy: unhandled exception 0x80000003 at x.dll+0x1\n  the fault before it: clancy: first-chance exception 0xc0000005 at clancy.exe+0x2d (read 0xffffffffffffffff: Ana)");
         assert_eq!(entry(&e)[1], "  the fault before it: first-chance exception 0xc0000005 (access violation) at clancy.exe+0x2d: read 0xffffffffffffffff");
+    }
+
+    #[test]
+    fn a_memory_fault_is_said_in_our_words() {
+        let e = one(&format!(
+            "clancy: unhandled exception 0xc000001d at clancy-image-b99f876b74d4a77f.dll+0x1021 (code 48 8f 0e)\n  {}\n  the code around the fault differs from the file, in a page nothing in the process wrote: +0x1021 8f in memory, 8b in the file; 1 bit(s) in 1 byte(s) of 32 compared",
+            clancy_loader::MEMORY_FAULT
+        ));
+        assert!(memory_fault(&e));
+        let said = entry(&e);
+        assert_eq!(said[1], format!("  {}", clancy_loader::MEMORY_FAULT));
+        assert_eq!(said[2], "  (1 more lines in the zip's crash-entry.txt)");
+        // Another line that begins the same way is not ours.
+        let e = one("clancy: unhandled exception 0xc0000005 at x.dll+0x1\n  possible memory fault: Ana");
+        assert!(!memory_fault(&e));
+        assert_eq!(entry(&e)[1], "  (1 more lines in the zip's crash-entry.txt)");
     }
 
     #[test]

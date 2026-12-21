@@ -53,6 +53,7 @@ macro_rules! eprint {
     };
 }
 
+mod code_flip;
 mod console_insn;
 mod crash;
 pub mod crashdump;
@@ -82,6 +83,7 @@ pub use crash::{
     report_crashes, report_unhandled,
 };
 pub use after::call_after;
+pub use code_flip::MEMORY_FAULT;
 pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};

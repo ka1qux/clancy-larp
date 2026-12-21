@@ -265,6 +265,12 @@ pub(crate) fn run(args: Args) -> Result<()> {
         .and_then(|p| known::find(p, crash.and_then(|c| c.build.as_deref())))
         .or_else(|| crash.and_then(crashlog::fault_before).and_then(|p| known::find(&p, crash.and_then(|c| c.build.as_deref()))));
     let known_note = known.map(|k| known::note(k, crash_build.as_deref()));
+    // The crash report found the game's code a few bits off its file: said first.
+    let known_note = match (known_note, crash.is_some_and(public::memory_fault)) {
+        (Some(note), true) => Some(format!("{} {note}", public::MEMORY_FAULT_NOTE)),
+        (None, true) => Some(public::MEMORY_FAULT_NOTE.to_owned()),
+        (note, false) => note,
+    };
     let code = crash.and_then(crashlog::exception_code);
     // A panic before it is the cause: of a crash that followed from it, and
     // of the panic Rust ends the process with.

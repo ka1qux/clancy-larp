@@ -895,6 +895,15 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     {
         line(l);
     }
+    // The title's code around the fault against its file: a few bits apart,
+    // in a page nothing in the process wrote, is a memory fault
+    // (`crate::code_flip`). Said first under the address: it comes before
+    // any other cause.
+    if to_file {
+        for l in crate::code_flip::report_lines(at) {
+            line(l);
+        }
+    }
     // Said right under the address, where it is read first, and before the
     // frames: a fault while unwinding must not lose it.
     if to_file && let Some(lines) = known_end_lines(at) {
