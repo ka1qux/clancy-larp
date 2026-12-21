@@ -133,13 +133,16 @@ pub const COSTS: &[Cost] = &[
     est("resolution", "5120x2160", [H, H, N, N], "resolution"),
     est("resolution", "5120x1440", [H, H, N, N], "resolution"),
     est("resolution", "3840x1600", [H, H, N, N], "resolution"),
-    est("resolution", "3440x1440", [H, M, N, N], "resolution"),
-    est("resolution", "2560x1440", [H, M, N, N], "resolution"),
-    est("resolution", "3840x1080", [H, M, N, N], "resolution"),
-    est("resolution", "2560x1080", [M, M, N, N], "resolution"),
-    est("resolution", "1920x1080", [M, M, N, N], "resolution"),
-    est("resolution", "1664x936", [L, L, N, N], "resolution"),
-    est("resolution", "1600x900", [L, L, N, N], "resolution"),
+    // Levels over 1280x720 from the night runs' slope at native render (1440p over 1080p: +6.3 ms, ~1 GB
+    // for 1.6 Mpx, `cost-runs` 21/12): ~13% of the frame and ~630 MB a Mpx; an upscaler makes it less.
+    est("resolution", "3440x1440", [H, H, N, N], "resolution"),
+    est("resolution", "2560x1440", [H, H, N, N], "resolution"),
+    est("resolution", "3840x1080", [H, H, N, N], "resolution"),
+    est("resolution", "2560x1080", [H, H, N, N], "resolution"),
+    // One run against our test settings (2560x1440, native render, RX 7800 XT, cap 60), past 3 sigma of 12 bases.
+    measured("resolution", "1920x1080", [H, H, N, N], "resolution", "run_delta", &[-6.3, -20.9, -1016.0]),
+    est("resolution", "1664x936", [M, H, N, N], "resolution"),
+    est("resolution", "1600x900", [M, H, N, N], "resolution"),
     est("resolution", "1280x720", [N, N, N, N], "resolution"),
     all("frame_rate", [H, N, H, N], "frame_rate"),
     est("frame_rate", "30", [N, N, N, N], "frame_rate"),
@@ -192,6 +195,8 @@ pub const COSTS: &[Cost] = &[
     // --- HUD and panels -----------------------------------------------------
     free("hud_placement"),
     free("hud_scale"),
+    // About 80 us of a thread of its own each second; the card is painted only while it shows.
+    free("perf_warnings"),
     free("advisor"),
     // The medium panel's paint, one at a time, at 1080p (test `overlay_cards_cost`, release): 4 paints a second.
     measured("perf_overlay", ANY, [N, N, L, N], "panel", "panel_paint", &[4.4, 17.6]),
@@ -212,11 +217,12 @@ pub const COSTS: &[Cost] = &[
     all("scaling_mode", [H, M, N, N], "render_scale"),
     measured("upscaler_mode", ANY, [H, H, N, N], "upscaler_mode", "alias_native", &[985.0]),
     measured("upscaler_mode", "native", [H, H, N, N], "upscaler_mode", "alias_native", &[985.0]),
-    measured("upscaler_mode", "ultra quality", [H, M, N, N], "upscaler_mode", "alias_scaled", &[691.0, 985.0]),
-    measured("upscaler_mode", "quality", [M, M, N, N], "upscaler_mode", "alias_scaled", &[660.0, 985.0]),
-    measured("upscaler_mode", "balanced", [M, L, N, N], "upscaler_mode", "alias_scaled", &[624.0, 985.0]),
-    measured("upscaler_mode", "performance", [L, L, N, N], "upscaler_mode", "alias_scaled", &[607.0, 985.0]),
-    measured("upscaler_mode", "ultra performance", [N, N, N, N], "upscaler_mode", "alias_scaled", &[560.0, 985.0]),
+    measured("upscaler_mode", "ultra quality", [H, H, N, N], "upscaler_mode", "alias_scaled", &[691.0, 985.0]),
+    // One run each against our test settings (native render), past 3 sigma of 12 bases; levels over ultra performance.
+    measured("upscaler_mode", "quality", [H, H, N, N], "upscaler_mode", "run_delta", &[-6.5, -21.4, -1242.0]),
+    measured("upscaler_mode", "balanced", [H, H, N, N], "upscaler_mode", "run_delta", &[-7.0, -23.1, -1402.0]),
+    measured("upscaler_mode", "performance", [M, M, N, N], "upscaler_mode", "run_delta", &[-7.4, -24.5, -2076.0]),
+    measured("upscaler_mode", "ultra performance", [N, N, N, N], "upscaler_mode", "run_delta", &[-10.3, -34.1, -2325.0]),
     all("dlss_rr", [M, L, N, N], "ray_reconstruction"),
     est("dlss_rr", "off", [N, N, N, N], "ray_reconstruction"),
     all("title_denoisers", [L, N, N, N], "denoisers"),
@@ -234,7 +240,8 @@ pub const COSTS: &[Cost] = &[
     est("frame_generation", "2x", [M, M, L, L], "frame_generation"),
     all("frame_generator", [M, M, L, L], "frame_generator"),
     // The context of this generator in a player's log (RX 7600); the others are not measured.
-    measured("frame_generator", "fsr", [M, M, L, L], "frame_generator", "fg_context", &[119.0]),
+    // Its 2x pass in one night run (AMD card, past 3 sigma), and its context in a player's log.
+    measured("frame_generator", "fsr", [M, M, L, L], "frame_generator", "fg_run", &[2.5, 8.4, 119.0]),
     est("frame_generator", "dlss", [M, M, L, L], "frame_generator"),
     all("fg_backend", [N, N, L, N], "frame_generator"),
     all("mfg_unlocker", [N, N, N, N], "frame_generator"),
@@ -247,11 +254,15 @@ pub const COSTS: &[Cost] = &[
     all("motion_blur_scale", [L, N, N, N], "tuning"),
     // --- The title's own fields (not measured on PC) ------------------------
     all("desired_fps", [N, N, N, N], "no_reader"),
-    all("directional_shadow_quality", [H, M, L, N], "shadows"),
+    // The night runs (one each, 2560x1440 native, RX 7800 XT): only what passed 3 sigma of the 12 bases.
+    all("directional_shadow_quality", [L, M, L, N], "shadows"),
+    measured("directional_shadow_quality", "ultra", [L, M, L, N], "shadows", "run_gpu", &[0.5, 1.5]),
     all("global_illumination_quality", [H, M, N, N], "gi"),
+    measured("global_illumination_quality", "ultra", [H, M, N, N], "gi", "run_gpu", &[18.2, 60.1]),
     all("graphics_quality_preset", [N, N, N, N], "no_reader"),
     all("lighting_quality", [M, L, N, N], "title_quality"),
-    all("local_shadow_quality", [M, M, L, N], "shadows"),
+    all("local_shadow_quality", [M, H, L, N], "shadows"),
+    measured("local_shadow_quality", "ultra", [M, H, L, N], "shadows", "run_delta", &[1.2, 4.0, 1666.0]),
     all("mirror_quality", [M, L, L, N], "reflections"),
     all("particle_quality", [M, L, L, N], "title_quality"),
     all("reflection_quality", [H, M, N, N], "reflections"),
@@ -293,8 +304,10 @@ pub const COSTS: &[Cost] = &[
     all("people_texture_limit", [N, M, N, N], "texture_limit"),
     all("people_props_texture_limit", [N, L, N, N], "texture_limit"),
     all("pom_quality", [L, N, N, N], "title_quality"),
-    all("rt_directional_shadows", [H, L, L, N], "rt_shadows"),
+    all("rt_directional_shadows", [M, L, L, N], "rt_shadows"),
+    measured("rt_directional_shadows", "ultra", [L, L, L, N], "rt_shadows", "run_gpu", &[0.5, 1.5]),
     all("rt_local_shadows", [H, L, L, N], "rt_shadows"),
+    measured("rt_local_shadows", "ultra", [H, L, L, N], "rt_shadows", "run_gpu", &[5.5, 18.2]),
     all("rt_lod_light_shadows", [M, N, N, N], "rt_shadows"),
     all("rt_dynamic_shadows", [M, L, L, N], "rt_shadows"),
     all("shadow_alpha_shadow_quality", [L, L, N, N], "shadows"),
@@ -409,8 +422,10 @@ mod tests {
         assert!(of("frame_generator", None).expect("any").amount.is_none());
         assert!(of("frame_generator", Some("dlss")).expect("dlss").amount.is_none());
         assert!(of("frame_generator", Some("mvfg")).expect("mvfg").amount.is_none());
-        assert_eq!(of("frame_generator", Some("fsr")).and_then(|c| c.amount).map(|a| a.id), Some("fg_context"));
-        assert!(COSTS.iter().filter(|c| c.amount.is_some_and(|a| a.id == "fg_context")).all(|c| c.value == "fsr"));
+        assert_eq!(of("frame_generator", Some("fsr")).and_then(|c| c.amount).map(|a| a.id), Some("fg_run"));
+        for id in ["fg_run"] {
+            assert!(COSTS.iter().filter(|c| c.amount.is_some_and(|a| a.id == id)).all(|c| c.value == "fsr"), "{id}");
+        }
     }
 
     #[test]

@@ -16,12 +16,14 @@ impl App {
                 let dirs = mods::dirs(&layer);
                 let list = mods::list(&dirs);
                 let log = std::fs::read(layer.home.join("logs").join("play.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin) };
+                let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin), int8: dlssint8::state(&layer.bin) };
                 self.mods_view = Some(v.clone());
                 v
             }
         };
         self.optiscaler_cards(ui, &layer, &view.opti);
+        let unlocker = view.opti.manifest.unlocker.is_some() || !view.opti.foreign_unlocker.is_empty();
+        self.dlss_int8_cards(ui, &layer, &view.int8, unlocker);
         self.native_keys_card(ui);
         head(ui, self.t("grp_mods"), false);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
@@ -128,11 +130,15 @@ impl App {
             });
         }
         let unlocker = st.manifest.unlocker.is_some();
-        let mfg_state = match &st.manifest.unlocker {
+        let mut mfg_state = match &st.manifest.unlocker {
             Some(v) => fmt(self.t("mfg_state_on"), &[v]),
             None if !st.foreign_unlocker.is_empty() => self.t("mfg_state_foreign").to_owned(),
             None => self.t("os_state_none").to_owned(),
         };
+        // The two hook the same DLSS: with the package's frame generation, the unlocker is not loaded.
+        if (unlocker || !st.foreign_unlocker.is_empty()) && self.int8_frames() {
+            mfg_state = format!("{mfg_state}. {}", self.t("int8_fg_warn"));
+        }
         let mfg_note = format!("{}\n{mfg_state}", self.t("mfg_note"));
         let mfg_more = fmt(self.t("mfg_note_more"), &[optiscaler::UNLOCKER_VERSION]);
         let mut mfg_on = unlocker;
@@ -186,6 +192,115 @@ impl App {
         }
     }
 
+    /// DLSS INT8 (experimental, off by default), on an NVIDIA RTX 20 or 30 card whose `clancy.exe`
+    /// loads it: a switch that downloads its package (asked first) or removes it, then its mode and
+    /// whether it makes the generated frames. On RTX 40 and 50 one line says why it is not offered;
+    /// on any other card nothing. `unlocker`: MFG Unlocker is in `bin`.
+    pub(super) fn dlss_int8_cards(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &dlssint8::State, unlocker: bool) {
+        match self.int8_offer() {
+            dlssint8::Offer::Hidden => return,
+            dlssint8::Offer::Native => {
+                na_row(ui, self.t("int8_title"), self.t("int8_na"));
+                return;
+            }
+            dlssint8::Offer::Here => {}
+        }
+        let busy = self.task.is_some();
+        let (on_word, off_word) = (self.t("on"), self.t("off"));
+        let was = self.s.on(dlssint8::KEY);
+        let dir_path = dlssint8::folder(layer);
+        // Its files being read on a thread of their own ([`dlssint8::warm`]): the page looks again
+        // shortly, and is made again once they are known.
+        let checking = st.installed.is_none();
+        if checking {
+            if dlssint8::installed_cached(&dir_path).is_some() {
+                self.mods_view = None;
+            } else {
+                dlssint8::warm(dir_path.clone());
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let installed = st.installed == Some(true);
+        let mut state = if installed {
+            fmt(self.t("int8_state_on"), &[dlssint8::VERSION])
+        } else if !st.foreign.is_empty() {
+            fmt(self.t("int8_state_foreign"), &[&st.foreign.join(", ")])
+        } else if was {
+            self.t("int8_state_bad").to_owned()
+        } else {
+            self.t("os_state_none").to_owned()
+        };
+        // An NVIDIA driver read and older than the package wants; nothing where it is not known.
+        if self.hw.as_ref().is_some_and(dlssint8::driver_too_old) {
+            state = format!("{state}. {}", self.t("int8_driver"));
+        }
+        // While its files are checked, the row's reason says so (not the state line as well).
+        let note = if checking { self.t("int8_note").to_owned() } else { format!("{}\n{state}", self.t("int8_note")) };
+        let why = busy.then(|| Why { text: self.t("why_busy"), fix: None });
+        // Not while its files are being checked: whether to download is not known yet.
+        let why = why.or_else(|| checking.then(|| Why { text: self.t("int8_checking"), fix: None }));
+        let mut on = was;
+        let mut click = None;
+        card_help(ui, self.t("int8_title"), Help { note: &note, more: self.more_of("int8_note"), link: None }, why, |ui| {
+            if toggle(ui, &mut on, on_word, off_word) {
+                click = Some(on);
+            }
+        });
+        if was {
+            self.picker_card(ui, dlssint8::MODE_KEY, "int8_mode", "int8_mode_note", true);
+            let fg_was = self.s.on(dlssint8::FG_KEY);
+            let mut fg_note = self.t("int8_fg_note").to_owned();
+            if fg_was && !play::has_streamline(Some(layer)) {
+                fg_note = format!("{fg_note}\n{}", self.t("os_no_streamline"));
+            }
+            // MFG Unlocker here: the two are not used together.
+            if unlocker {
+                fg_note = format!("{fg_note}\n{}", self.t("int8_fg_warn"));
+            }
+            let mut fg = fg_was;
+            let why = busy.then(|| Why { text: self.t("why_busy"), fix: None });
+            card_help(ui, self.t("int8_fg"), Help { note: &fg_note, more: self.more_of("int8_fg_note"), link: None }, why, |ui| {
+                toggle(ui, &mut fg, on_word, off_word);
+            });
+            if fg != fg_was && !busy {
+                self.s.set(dlssint8::FG_KEY, if fg { "on" } else { "off" });
+                // Its frames go through Streamline: fetched now where it is not here (the footer shows it).
+                if fg && !play::has_streamline(Some(layer)) {
+                    self.start_task(Work::Deps(vec![deps::Set::Streamline]));
+                }
+            }
+        }
+        let Some(on) = click else { return };
+        if busy || checking {
+            return;
+        }
+        if self.game_running_here() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        let dir = dir_path.display().to_string();
+        if on && installed {
+            // Its files are here and checked: nothing to download.
+            self.s.set(dlssint8::KEY, "on");
+        } else if on && !st.foreign.is_empty() {
+            self.say(fmt(self.t("m_int8_foreign"), &[&st.foreign.join(", "), &dir]), Kind::Warning);
+        } else if on {
+            let mb = dlssint8::SIZE.div_ceil(1_000_000).to_string();
+            // NVIDIA Streamline comes with it where its frame generation is asked for and it is not here.
+            let streamline = if dlssint8::needs_streamline(&self.s, Some(layer)) {
+                let gap = if self.chinese() { "" } else { " " };
+                format!("{gap}{}", self.t("m_int8_get_sl"))
+            } else {
+                String::new()
+            };
+            let ask = fmt(self.t("m_int8_get"), &[dlssint8::VERSION, dlssint8::author(), &mb, dlssint8::URL, &dir, &streamline]);
+            self.ask_detail(ask, self.t("m_int8_av"), Kind::Question, Then::DlssInt8);
+        } else {
+            // Off at once; its files are taken out on a thread of their own (they are read first).
+            self.s.set(dlssint8::KEY, "off");
+            self.start_task(Work::DlssInt8Off);
+        }
+    }
 
     /// The native keyboard and mouse controls, an optional mod for keyboard and mouse players
     /// (with them the game does not switch to a controller): set up or taken out by the switch.

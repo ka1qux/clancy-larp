@@ -168,6 +168,10 @@ pub fn prepare(library: ffx::Library) -> Result<String, String> {
             if ffx::versions(library, ffx::CREATE_UPSCALE).is_empty() {
                 return Err(format!("the FidelityFX runtime offers no upscaler on this device ({line})"));
             }
+            if library == ffx::Library::Amd {
+                // The versions listed, the upscaler library is loaded: FSR 4's model, if asked.
+                crate::fsr4model::install();
+            }
             Ok(line)
         })
         .clone()
@@ -472,9 +476,39 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
         }
     };
     memory("right before the upscaler's FidelityFX context is made");
+    // FSR 4's support checks asked so far: those asked while it is made say its model.
+    let checks_before = crate::fsr4model::asked_so_far();
+    // The FSR 4 model CLANCY_FSR4_MODEL asks for, as installed when the making begins.
+    let model_asked = if library == ffx::Library::Amd { crate::fsr4model::chosen() } else { None };
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
     let mut result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    // A model asked for that the runtime did not make: the choice given up for the run and the
+    // context made once more, the same chain, with the runtime's own pick, before FSR is refused
+    // (with no context, no picture). Whatever version was asked: the model was the key's choice.
+    if crate::fsr4model::retry_with_own_pick(result == ffx::OK && !context.is_null(), model_asked.is_some())
+        && let Some(asked) = model_asked
+    {
+        if !context.is_null() {
+            // SAFETY: a context the runtime made, used by nothing.
+            let destroyed = unsafe { (api.destroy)(&mut context, std::ptr::null()) };
+            if destroyed != ffx::OK {
+                tracing::warn!(result = destroyed, "FSR: the refused context could not be destroyed");
+            }
+            context = std::ptr::null_mut();
+        }
+        crate::fsr4model::disarm();
+        tracing::warn!(
+            asked = asked.name(),
+            result,
+            checks = %crate::fsr4model::checks(checks_before),
+            "FSR 4 model: the runtime did not make a context with the {} model; given up for this run, the \
+             context made again with the runtime's own pick",
+            asked.name()
+        );
+        // SAFETY: as above, the same chain, unchanged.
+        result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    }
     // A version asked for by default that the runtime will not make on this card: once more
     // with none asked, its own pick, before FSR is refused. A version the user asked for is not
     // second-guessed.
@@ -507,6 +541,14 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
     CREATED.fetch_add(1, Relaxed);
     crate::sessionwatch::made(crate::sessionwatch::Made::Upscaler, 0);
     let running = ffx::provider(library, &mut context);
+    // Asked only with an FSR 4 model asked for, to compare the models' memory: not on every context.
+    let memory_asked = library == ffx::Library::Amd && crate::fsr4model::requested();
+    let held = if memory_asked { context_memory(api, &mut context) } else { None };
+    let mb = |part: usize| match held {
+        Some(bytes) => format!("{:.1}", bytes[part] as f64 / 1048576.0),
+        None if memory_asked => "?".to_owned(),
+        None => "not asked".to_owned(),
+    };
     tracing::info!(
         flags = format_args!("{:#x}", create.flags),
         title_flags = format_args!("{:#x}", title.flags),
@@ -520,8 +562,20 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
+        context_mb = mb(0),
+        aliasable_mb = mb(1),
         "{name}: the title's upscaler context made"
     );
+    if let Some(asked) = model_asked {
+        let line = crate::fsr4model::report(asked, checks_before, context);
+        if crate::fsr4model::chosen().is_none() {
+            // Given up while it was made: the model's own support check said no where that no is
+            // kept (INT8 on an RX 6000 card), or it was made again above.
+            tracing::warn!("FSR 4 model: {line}; the runtime's own pick for the rest of the run");
+        } else {
+            tracing::info!("FSR 4 model: {line}");
+        }
+    }
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
     (Context { runtime: Some(Arc::new(Runtime {
             library,
@@ -530,6 +584,24 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
             max_render: title.max_render,
             max_upscale: title.max_upscale,
         })) }, ffx::OK)
+}
+
+/// `ffxQueryDescUpscaleGetGPUMemoryUsage`: what a context holds of the
+/// card's memory, written to `usage` (`FfxApiEffectMemoryUsage`: the total,
+/// and the part that may be aliased, in bytes).
+#[repr(C)]
+struct GpuMemory {
+    header: Header,
+    usage: *mut [u64; 2],
+}
+
+/// The card memory a made context holds (total, aliasable), as the runtime
+/// answers; None where it does not.
+fn context_memory(api: &ffx::Api, context: &mut ffx::Context) -> Option<[u64; 2]> {
+    let mut usage = [0u64; 2];
+    let mut q = GpuMemory { header: Header::new(ffx::QUERY_UPSCALE_GPU_MEMORY), usage: &mut usage };
+    // SAFETY: a context the runtime made and a description of the type it names, alive for the call.
+    (unsafe { (api.query)(context, &mut q.header) } == ffx::OK).then_some(usage)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and

@@ -268,7 +268,7 @@ pub fn set_keys(text: &str, keys: &[(&str, &str, &str)]) -> String {
 }
 
 /// Whether an archive's name for a file is a plain relative path (no `..`, no root, no drive).
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     let n = name.replace('\\', "/");
     !n.is_empty() && !n.starts_with('/') && !n.contains(':') && n.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
 }

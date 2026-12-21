@@ -54,6 +54,11 @@ enum Need {
     ClancyKeys,
     /// The cores for compiling shaders: clancy.exe takes `CLANCY_SHADER_THREADS`.
     ShaderThreads,
+    /// DLSS INT8's row: clancy.exe loads it, on an NVIDIA RTX card (a switch on RTX 20 and 30, one
+    /// line on RTX 40 and 50).
+    DlssInt8,
+    /// DLSS INT8's mode and frame generation: offered (RTX 20 and 30) and turned on.
+    DlssInt8On,
 }
 
 /// A row of a page: where it is (the page and the heading above it, a text key, none before the
@@ -181,6 +186,9 @@ const ROWS: &[Row] = &[
     // Mods.
     row(MODS, "grp_fg_tools", "os_title", "os_note"),
     row(MODS, "grp_fg_tools", "mfg_title", "mfg_note"),
+    row_if(MODS, "grp_fg_tools", "int8_title", "int8_note", Need::DlssInt8).sets("dlss_int8"),
+    row_if(MODS, "grp_fg_tools", "int8_mode", "int8_mode_note", Need::DlssInt8On).sets("dlss_int8_mode"),
+    row_if(MODS, "grp_fg_tools", "int8_fg", "int8_fg_note", Need::DlssInt8On).sets("dlss_int8_fg"),
     row(MODS, "grp_native_keys", "native_keys", "native_keys_note").sets("native_keys"),
     row(MODS, "grp_mods", "mods_load", "mods_load_note").sets("mods"),
     row(MODS, "grp_mods", "mods_folders", "mods_folders_note"),
@@ -528,6 +536,9 @@ impl App {
             Need::Caps => self.root.layer.is_some() && (self.caps.is_some() || self.caps_error.is_some()),
             Need::ClancyKeys => self.root.layer.is_some() && self.has_cap(caps::CONTROLS) && self.keys_catalog().is_some(),
             Need::ShaderThreads => self.has_cap(caps::SHADER_THREADS),
+            // As the Mods page draws DLSS INT8.
+            Need::DlssInt8 => self.int8_offer() != dlssint8::Offer::Hidden,
+            Need::DlssInt8On => self.int8_offer() == dlssint8::Offer::Here && self.s.on(dlssint8::KEY),
         }
     }
 
@@ -1273,6 +1284,42 @@ mod tests {
                 assert!(rows.iter().any(|(s, t)| *t == item.title && *s == item.section), "page {page}: \"{}\" is in the index and not drawn", item.title);
             }
         }
+    }
+
+    /// DLSS INT8 is in the index where the Mods page draws it: its switch on an NVIDIA RTX 20 or 30
+    /// card whose clancy.exe loads it (its mode and frame generation once on), one line on RTX 40 and
+    /// 50, nothing on AMD's or Intel's cards nor with a clancy.exe that does not load it.
+    #[test]
+    fn dlss_int8_is_in_the_index_as_the_mods_page_draws_it() {
+        let (dir, mut app, ctx) = window("pages-int8");
+        app.status_open = true;
+        let has = |app: &App, key: &str| app.search_items().iter().any(|i| i.kind == Target::Row && i.page == MODS && i.title == app.t(key));
+        let all = crate::caps::Caps::parse("dlss_int8\t1\n");
+        for (gpu, caps, row, more) in [
+            ("NVIDIA GeForce RTX 3060", true, true, true),
+            ("NVIDIA GeForce RTX 2070", true, true, true),
+            ("NVIDIA GeForce RTX 3060", false, false, false),
+            ("NVIDIA GeForce RTX 4070", true, true, false),
+            ("NVIDIA GeForce RTX 5080", true, true, false),
+            ("AMD Radeon RX 7800 XT", true, false, false),
+            ("Intel(R) Arc(TM) B580 Graphics", true, false, false),
+        ] {
+            app.hw = Some(super::super::tests::card(gpu, 12.0, 1920, 1080));
+            app.caps = Some(if caps { all.clone() } else { crate::caps::Caps::default() });
+            for on in ["off", "on"] {
+                app.s.set("dlss_int8", on);
+                assert_eq!(has(&app, "int8_title"), row, "{gpu} {caps} {on}");
+                let shown = more && on == "on";
+                assert_eq!((has(&app, "int8_mode"), has(&app, "int8_fg")), (shown, shown), "{gpu} {caps} {on}");
+                app.mods_view = None;
+                pages_match_the_index(&mut app, &ctx);
+            }
+        }
+        // RTX 40 and 50: one line, with the switch's title and why.
+        app.hw = Some(super::super::tests::card("NVIDIA GeForce RTX 4080", 16.0, 1920, 1080));
+        app.caps = Some(all);
+        assert_eq!(app.int8_offer(), dlssint8::Offer::Native);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Support's "Other versions" is always in the index; "Back to the previous version" only with

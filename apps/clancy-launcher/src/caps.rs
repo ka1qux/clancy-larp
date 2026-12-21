@@ -12,8 +12,8 @@ pub const PROMPTS: &str = "prompts";
 pub const COST: &str = "cost";
 /// The cores shaders are compiled on (`CLANCY_SHADER_THREADS`).
 pub const SHADER_THREADS: &str = "shader_threads";
-/// The DLSS INT8 package's loading (`CLANCY_DLSS_INT8`, experimental): no page asks for it yet.
-#[allow(dead_code)]
+/// The DLSS INT8 package's loading (`CLANCY_DLSS_INT8`, experimental): the Mods page offers it only
+/// where `clancy.exe` has it ([`crate::dlssint8`]).
 pub const DLSS_INT8: &str = "dlss_int8";
 
 /// The features of a `clancy.exe` and the version of each.

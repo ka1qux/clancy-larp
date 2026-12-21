@@ -99,9 +99,14 @@ fn signed_by(path: &Path, who: &str) -> bool {
 }
 
 /// `url` into `to`, checked against `sha`; nothing left at `to` otherwise.
-fn save_checked(url: &str, to: &Path, sha: &str, say: &dyn Fn(String)) -> Result<()> {
+pub(crate) fn save_checked(url: &str, to: &Path, sha: &str, say: &dyn Fn(String)) -> Result<()> {
+    save_checked_at_most(url, to, sha, u64::MAX, say)
+}
+
+/// [`save_checked`] of a file of at most `max` bytes: the download stops as soon as it goes past.
+pub(crate) fn save_checked_at_most(url: &str, to: &Path, sha: &str, max: u64, say: &dyn Fn(String)) -> Result<()> {
     let name = to.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    clancy_net::download(url, to, |done, total| {
+    clancy_net::download_at_most(url, to, max, |done, total| {
         say(match total {
             Some(t) if t > 0 => format!("{name}: {} / {} MB", done >> 20, (t >> 20).max(1)),
             _ => format!("{name}: {} MB", done >> 20),

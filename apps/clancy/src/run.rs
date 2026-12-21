@@ -1138,7 +1138,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>, execute:
     }
     let Some(settings) = settings else { return (stream, card) };
     let value = clancy_hle::settings::menu_reader(&settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("output", "CLANCY_HDR", |v| (v == "1").then_some("1")),
         ("controls", "CLANCY_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
@@ -1189,6 +1189,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>, execute:
             _ => None,
         }),
         ("advisor", "CLANCY_NO_ADVISOR", |v| (v == "0").then_some("1")),
+        ("perf_warnings", "CLANCY_PERF_WARNINGS", |v| (v == "0").then_some("0")),
         ("stretch", "CLANCY_STRETCH", |v| (v == "1").then_some("1")),
         ("panel_corner", "CLANCY_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
