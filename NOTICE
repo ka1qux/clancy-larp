@@ -736,6 +736,14 @@ code came from:
   (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
   structure_wide, structure_in; emit/threading.rs decided). The commit keeps
   the original author line.
+- Darner (https://git.gtahub.st/TrustNo1/Darner), commit ce6bd9ca by
+  Jesper-Andersson, GPL-3.0-or-later, in 2.0: constant buffer rows at
+  constant indices moved out of a loop also from blocks the loop may skip,
+  behind CLANCY_SHADER_LICM_CBUF, here only for views the program reads
+  wherever the loop is entered (crates/clancy-shader/src/emit/bitcode/opt/
+  licm.rs licm_cbuf, may_hoist, hoist_out_of). Its loop-invariant pass itself
+  was not taken: this translator has its own (CLANCY_SHADER_LICM). The
+  commit keeps the original author line.
 - VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
   2.0: from commit 779af6e by skuza-oss (crates/larp-gpu/src/streamline.rs
   load_dlss_int8 and its tests, as in its commit ad61e45), the DLSS INT8
@@ -748,6 +756,42 @@ code came from:
   Clancy's. The port's commit is by skuza-oss, under that GitHub account's
   address; the changes after it are Clancy's. DLSS INT8 is experimental in
   2.0, off unless the player turns it on.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  2.0: commit f4947489d by mihalij, with Mert Bak (the vehicle seat's and
+  camera's change lines at info, so a release play.log shows them) and, of
+  commit ba0ac0e02 by DanteP, the vehicle's model type read apart from the
+  pilot's-seat test and named in the seat line (vehicle_model_type,
+  classify_driver_seat and their tests; its boat seat was not taken), in
+  crates/clancy-hle/src/vehicle.rs. Each commit keeps the original author
+  line. The pilot-seat keys in the Modern PC profile and the F10 row for
+  flying with the mouse are Clancy's.
+- larp-on-arc (https://git.gtahub.st/ArcVI/larp-on-arc, by ArcVI and its
+  contributors), GPL-3.0-or-later, in 2.0: from commit bcb59421 (branch
+  seeo-branch) by ArcVI, the light atlas of particles (2561af9577c47289)
+  run without [WaveSize(32)] on Intel cards; from commit e96ce0c0 by
+  VIctory Arc Port, that program's form for host waves of any width
+  (meetings of 8 dwords, one a host wave, read over 64 / WaveGetLaneCount()
+  waves). Here a second form of the same source, built into wave-any/ and
+  taken on an Intel card, behind CLANCY_ARC_WAVE_ANY
+  (shaders/replace/2561af9577c47289.compute.hlsl; apps/clancy/build.rs;
+  crates/clancy-gpu/src/shader_replace.rs wave_width; src/arc.rs wave_any).
+  Its quad reads and its bound on the highest light were not taken. The
+  commit keeps the author line of e96ce0c0, where that form comes from.
+- larp-on-arc (https://git.gtahub.st/ArcVI/larp-on-arc, by ArcVI and its
+  contributors), GPL-3.0-or-later, in 2.0: from commit 806dd0b3 by lezmox,
+  Intel's emulation of 64-bit atomics on typed resources asked for on a
+  device of its own before the host device is made, here off unless
+  CLANCY_ARC_ATOMIC64=1, on an Arc A-series card only, with the pipelines
+  whose 64-bit image atomics are not all the unsigned maximum kept refused
+  (crates/clancy-gpu/src/igdext.rs; src/host.rs select_host_adapter); from
+  commit e96ce0c0 by VIctory Arc Port, the loading of igdext64.dll and the
+  extension context, here only from the folder of the Intel D3D12 driver
+  loaded in the process. The rest of 806dd0b3 (the culling waits, the log
+  of left-out draws) was not taken. The commit keeps the original author
+  line. The structures follow igdext.h of Intel's D3D12 extensions SDK
+  (https://github.com/GameTechDev/d3dext-sdk, MIT, "Copyright (C) 2026
+  Intel Corporation", the MIT licence below); no file of it is here, and
+  igdext64.dll is the one Intel's driver installs.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

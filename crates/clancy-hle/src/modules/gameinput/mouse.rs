@@ -465,77 +465,78 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "flight_throttle_up",
         aliases: &["flightthrottleup"],
         label: "Aircraft: throttle up / climb",
-        about: "Pilot seat only: plane throttle, helicopter climb (Right Trigger). Replaces the key's normal action while flying. Unbound by default (Classic PC profile: W, Num+).",
+        about: "Pilot seat only: plane throttle, helicopter climb (Right Trigger). Replaces the key's normal action while flying. Classic and Modern PC: W, Num+ (Custom: unbound unless set).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_throttle_down",
         aliases: &["flightthrottledown"],
         label: "Aircraft: throttle down / descend",
-        about: "Pilot seat only: plane brake / reverse, helicopter descend (Left Trigger). Unbound by default (Classic PC profile: S, Num-).",
+        about: "Pilot seat only: plane brake / reverse, helicopter descend (Left Trigger). Classic and Modern PC: S, Num- (Custom: unbound unless set).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_yaw_left",
         aliases: &["flightyawleft"],
         label: "Aircraft: yaw left (X)",
-        about: "Pilot seat only: yaw / rudder left (sends X, the game's aircraft scheme). Unbound by default (Classic PC profile: A, Num7).",
+        about: "Pilot seat only: yaw / rudder left (sends X, the game's aircraft scheme). Classic and Modern PC: A, Num7 (Custom: unbound unless set).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_yaw_right",
         aliases: &["flightyawright"],
         label: "Aircraft: yaw right (B)",
-        about: "Pilot seat only: yaw / rudder right (sends B, the game's aircraft scheme). Unbound by default (Classic PC profile: D, Num9).",
+        about: "Pilot seat only: yaw / rudder right (sends B, the game's aircraft scheme). Classic and Modern PC: D, Num9 (Custom: unbound unless set).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_pitch_down",
         aliases: &["flightpitchdown"],
         label: "Aircraft: pitch forward (nose down)",
-        about: "Pilot seat only: left stick forward. Unbound by default (Classic PC profile: Num8, I).",
+        about: "Pilot seat only: left stick forward. Classic and Modern PC: Num8, I (Custom: unbound unless set).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_pitch_up",
         aliases: &["flightpitchup"],
         label: "Aircraft: pitch back (nose up)",
-        about: "Pilot seat only: left stick back (lift off / climb). Unbound by default (Classic PC profile: Num5, K).",
+        about: "Pilot seat only: left stick back (lift off / climb). Classic and Modern PC: Num5, K (Custom: unbound unless set).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_roll_left",
         aliases: &["flightrollleft"],
         label: "Aircraft: roll left",
-        about: "Pilot seat only: left stick left. Unbound by default (Classic PC profile: Num4, J).",
+        about: "Pilot seat only: left stick left. Classic and Modern PC: Num4, J (Custom: unbound unless set).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_roll_right",
         aliases: &["flightrollright"],
         label: "Aircraft: roll right",
-        about: "Pilot seat only: left stick right. Unbound by default (Classic PC profile: Num6, L).",
+        about: "Pilot seat only: left stick right. Classic and Modern PC: Num6, L (Custom: unbound unless set).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_fire",
         aliases: &["flightfire"],
         label: "Aircraft: fire (RB)",
-        about: "Pilot seat only: fire the aircraft's weapons (sends RB, the game's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
+        about: "Pilot seat only: fire the aircraft's weapons (sends RB, the game's aircraft scheme). Classic and Modern PC: Space, Num0 (Custom: unbound unless set).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_gear",
         aliases: &["flightgear"],
         label: "Aircraft: landing gear (L3)",
-        about: "Pilot seat only: landing gear (sends Left Stick click). Unbound by default (Classic PC profile: G).",
+        about: "Pilot seat only: landing gear (sends Left Stick click). Classic and Modern PC: G (Custom: unbound unless set).",
         default_text: "none",
     },
 ];
 
 /// The keys that fly an aircraft from the pilot's seat (`flight_*`,
-/// `flight_gear` in `controls.ini`). All unbound by default (the Modern PC
-/// profile): mouse & keyboard then flies as before, through the on-foot keys.
+/// `flight_gear` in `controls.ini`). The Classic and Modern PC profiles bind
+/// them ([`FLIGHT_PRESET`]); unbound (a Custom file without them), mouse &
+/// keyboard flies through the on-foot keys.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct FlightBinds {
     throttle_up: Vec<u8>,
@@ -1330,7 +1331,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let flight_mouse = custom
             .get("flight_mouse")
             .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("CLANCY_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+            .unwrap_or_else(flight_mouse_default);
         let wheel_radial_panels = custom
             .get("wheel_radial_panels")
             .map(|v| on_off(v))
@@ -1536,6 +1537,31 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// Whether the mouse flies (pitch and roll) in an aircraft's pilot seat
+/// instead of turning the camera (`flight_mouse`, F10).
+pub(crate) fn flight_mouse() -> bool {
+    let _ = load_config();
+    FLIGHT_MOUSE.load(Ordering::Relaxed)
+}
+
+/// `flight_mouse` when `controls.ini` has no line: `CLANCY_FLIGHT_MOUSE`, else off.
+fn flight_mouse_default() -> bool {
+    std::env::var("CLANCY_FLIGHT_MOUSE").is_ok_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Sets `flight_mouse` (F10): at once, and saved to `controls.ini`.
+pub(crate) fn set_flight_mouse(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        FLIGHT_MOUSE.store(on, Ordering::Relaxed);
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("flight_mouse".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "flight_mouse", &[], val);
+    })
+}
+
 pub(crate) fn format_binding(control_key: &str) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
@@ -1658,6 +1684,7 @@ pub(crate) struct ControlsImport {
     pub(crate) wheel_invert: Option<bool>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
     pub(crate) keyboard_driving: Option<bool>,
+    pub(crate) flight_mouse: Option<bool>,
     /// Control key and its checked key text, or `None` to restore the default.
     pub(crate) binds: Vec<(&'static str, Option<String>)>,
 }
@@ -1673,6 +1700,7 @@ impl ControlsImport {
             self.wheel_invert.is_some(),
             self.vehicle_auto_center.is_some(),
             self.keyboard_driving.is_some(),
+            self.flight_mouse.is_some(),
         ]
         .into_iter()
         .filter(|&b| b)
@@ -1730,6 +1758,12 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             s.entries.insert("keyboard_driving".to_owned(), val.to_owned());
             s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
         }
+        if let Some(on) = c.flight_mouse {
+            FLIGHT_MOUSE.store(on, Ordering::Relaxed);
+            let val = if on { "1" } else { "0" };
+            s.entries.insert("flight_mouse".to_owned(), val.to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, "flight_mouse", &[], val);
+        }
         for (key, value) in &c.binds {
             let Some((key, aliases)) = binding_spec(key) else { continue };
             for &alias in aliases {
@@ -1752,8 +1786,8 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
 
 /// A set of key & mouse bindings the F10 Controls tab can switch between.
 ///
-/// `Modern` is the built-in layout (a file without binding keys); `Classic` is the
-/// classic PC action-game layout (`CLASSIC_PRESET`); `Custom` is whatever the file
+/// `Modern` is the built-in layout plus the pilot-seat keys (`MODERN_PRESET`);
+/// `Classic` is the classic PC action-game layout (`CLASSIC_PRESET`); `Custom` is whatever the file
 /// says, and is what any single rebind, clear or hand-edit turns the profile into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
@@ -1795,13 +1829,14 @@ impl Profile {
     fn preset(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Profile::Classic => CLASSIC_PRESET,
-            Profile::Modern | Profile::Custom => &[],
+            Profile::Modern => MODERN_PRESET,
+            Profile::Custom => &[],
         }
     }
 }
 
 /// The key text a `Default:` hint names for `key` under `profile`: the
-/// profile's own value where it sets one, else the built-in (Modern PC) one.
+/// profile's own value where it sets one, else the built-in one.
 pub(crate) fn default_hint_text(profile: Profile, key: &str) -> Option<String> {
     let meta = CONTROLS.iter().find(|m| m.key == key)?;
     let preset = profile
@@ -1875,6 +1910,30 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("flight_fire", "SPACE, NUM0"),
     ("flight_gear", "G"),
 ];
+
+/// The pilot-seat keys (`flight_*`), the same in both presets: they act only in
+/// an aircraft's pilot seat, where they take the key from its other action.
+/// W / S work the throttle, A / D the rudder; IJKL mirror the numpad pitch and
+/// roll so the throttle and the stick can be held together on any keyboard.
+/// [`CLASSIC_PRESET`] lists them too (a test keeps the two the same).
+const FLIGHT_PRESET: &[(&str, &str)] = &[
+    ("flight_throttle_up", "W, NUMADD"),
+    ("flight_throttle_down", "S, NUMSUBTRACT"),
+    ("flight_yaw_left", "A, NUM7"),
+    ("flight_yaw_right", "D, NUM9"),
+    ("flight_pitch_down", "NUM8, I"),
+    ("flight_pitch_up", "NUM5, K"),
+    ("flight_roll_left", "NUM4, J"),
+    ("flight_roll_right", "NUM6, L"),
+    ("flight_fire", "SPACE, NUM0"),
+    ("flight_gear", "G"),
+];
+
+/// The Modern PC layout: the built-in keys (made for the title's Classic
+/// controller layout), and the pilot-seat keys. Without these an aircraft
+/// flew through the on-foot keys: W pushed the nose down and nothing on the
+/// keyboard worked the throttle or the rudder.
+const MODERN_PRESET: &[(&str, &str)] = FLIGHT_PRESET;
 
 /// Preset keys added after `profile = classic` files were already written. A
 /// file that names the profile but not these keys is still that profile:
@@ -2042,9 +2101,10 @@ fn turned_off_by_misread(on: bool, before_vehicle_keys: bool, profile: Profile) 
 
 fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) -> Profile {
     let profile = infer_profile(entries);
-    if profile == Profile::Classic {
+    if profile != Profile::Custom {
         if matches_preset(entries, profile) {
-            // Older Classic files may omit vehicle, puzzle and flight keys.
+            // Older Classic files may omit vehicle, puzzle and flight keys, older
+            // Modern files the flight keys.
             for &(key, value) in profile.preset() {
                 if PRESET_ADDITIONS.contains(&key) && !has_binding(entries, key) {
                     entries.insert(key.to_owned(), value.to_owned());
@@ -2239,6 +2299,8 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.wheel_invert = false;
         s.vehicle_auto_center = default_vehicle_auto_center();
         s.enabled = controls_mode() != ControlsMode::Pad;
+        // The file loses its `flight_mouse` line: the mouse flies as a file without one says.
+        FLIGHT_MOUSE.store(flight_mouse_default(), Ordering::Relaxed);
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
     })
@@ -4454,8 +4516,10 @@ mod tests {
         assert!(!parsed.contains_key("jump") && !parsed.contains_key("horn"));
         assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.5"));
         assert_eq!(infer_profile(&parsed), Profile::Modern);
-        // Modern PC is exactly the default bindings.
-        assert_eq!(build_bindings(&parsed), build_bindings(&HashMap::new()));
+        // Modern PC is the default bindings and the pilot-seat keys.
+        let mut built_in = build_bindings(&HashMap::new());
+        built_in.flight = build_bindings(&preset_entries(Profile::Classic)).flight;
+        assert_eq!(build_bindings(&parsed), built_in);
 
         // Custom keeps the bindings, only names them.
         let mut text = "jump = J\n".to_owned();
@@ -4517,7 +4581,7 @@ mod tests {
         assert_eq!(classic("headlights"), "H");
         assert_eq!(classic("interact"), "none");
         assert_eq!(classic("enter_vehicle"), "F, E");
-        // Modern PC and Custom set no keys of their own: the built-in text stays.
+        // Modern PC sets only the pilot-seat keys, Custom none: the built-in text stays.
         assert_eq!(default_hint_text(Profile::Modern, "sprint"), Some("Shift".to_owned()));
         assert_eq!(default_hint_text(Profile::Modern, "jump"), Some("Space".to_owned()));
         assert_eq!(default_hint_text(Profile::Custom, "walk"), Some("none".to_owned()));
@@ -5165,15 +5229,42 @@ mod tests {
     }
 
     #[test]
-    fn modern_default_binds_no_flight_or_drag_keys() {
+    fn built_in_keys_bind_no_flight_or_drag_keys_and_modern_adds_the_flight_keys() {
+        // The built-in keys (a Custom file that names none): no flight or drag keys.
         let b = build_bindings(&HashMap::new());
         assert!(!b.flight.any());
         assert!(b.left_drag_vks.is_empty() && b.right_drag_vks.is_empty());
-        // An explicitly selected Modern PC profile can omit its bindings.
+        // Modern PC flies with the same keys as Classic PC, and has no drag keys.
+        let modern = build_bindings(&preset_entries(Profile::Modern));
+        assert_eq!(modern.flight, build_bindings(&preset_entries(Profile::Classic)).flight);
+        assert!(modern.left_drag_vks.is_empty() && modern.right_drag_vks.is_empty());
+        assert_eq!(default_hint_text(Profile::Modern, "flight_throttle_up"), Some("W, NumAdd".to_owned()));
+        assert_eq!(default_hint_text(Profile::Custom, "flight_throttle_up"), Some("none".to_owned()));
+        for &(key, value) in FLIGHT_PRESET {
+            assert!(CLASSIC_PRESET.contains(&(key, value)), "{key} differs in Classic PC");
+            assert!(PRESET_ADDITIONS.contains(&key), "{key}: older files take it at load");
+        }
+        // An explicitly selected Modern PC profile can omit its bindings, and
+        // the load writes the flight keys into an older Modern file.
         assert_eq!(infer_profile(&parse_ini_text("profile = modern\n")), Profile::Modern);
-        let mut modern = HashMap::new();
-        modern.insert("profile".to_owned(), "modern".to_owned());
-        assert_eq!(with_preset_additions(&modern, Profile::Modern), modern);
+        let mut text = "sensitivity = 1.5\nprofile = modern\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Modern);
+        let parsed = parse_ini_text(&text);
+        assert_eq!(parsed.get("flight_pitch_up").map(String::as_str), Some("NUM5, K"));
+        assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("1.5"));
+        assert_eq!(build_bindings(&parsed), modern);
+        assert_eq!(infer_profile(&parsed), Profile::Modern);
+        // A Modern file whose flight key was cleared by hand is Custom, as written.
+        let mut cleared = parse_ini_text("profile = modern\nflight_gear = none\n");
+        let mut text = String::new();
+        assert_eq!(load_profile(&mut text, &mut cleared), Profile::Custom);
+        assert!(build_bindings(&cleared).flight.gear.is_empty());
+        // A Custom file without flight keys stays without them.
+        let mut custom = parse_ini_text("profile = custom\njump = J\n");
+        let mut text = String::new();
+        assert_eq!(load_profile(&mut text, &mut custom), Profile::Custom);
+        assert!(!build_bindings(&custom).flight.any());
     }
 
     #[test]
@@ -5295,13 +5386,15 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_modern_removes_flight_and_drag_keys() {
+    fn switching_to_modern_writes_its_flight_keys_and_removes_drag_keys() {
         let mut text = "sensitivity = 2.0\nflight_pitch_down = NUM8\nleft_stick_drag = MOUSE4\nprofile = classic\n".to_owned();
         let mut entries = parse_ini_text(&text);
         apply_profile_to(&mut text, &mut entries, Profile::Modern);
         let parsed = parse_ini_text(&text);
-        assert!(!parsed.contains_key("flight_pitch_down"));
+        assert_eq!(parsed.get("flight_pitch_down").map(String::as_str), Some("NUM8, I"));
+        assert_eq!(parsed.get("flight_throttle_up").map(String::as_str), Some("W, NUMADD"));
         assert!(!parsed.contains_key("left_stick_drag"));
+        assert_eq!(infer_profile(&parsed), Profile::Modern);
         assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.0"));
         apply_profile_to(&mut text, &mut entries, Profile::Classic);
         let parsed = parse_ini_text(&text);
@@ -5371,6 +5464,46 @@ mod tests {
         assert_eq!((lx, ly), (1.0, -1.0));
         // The key and its numpad twin together do not double the stick.
         assert_eq!(fly(&b, &[ks(b'I'), ks(0x68)], 0).4, 1.0);
+    }
+
+    #[test]
+    fn a_reset_flight_key_goes_back_to_the_preset_keys_under_every_profile() {
+        let meta = CONTROLS.iter().find(|m| m.key == "flight_pitch_up").unwrap();
+        for (profile, file) in [
+            (Profile::Custom, "profile = custom\nflight_pitch_up = T\n"),
+            (Profile::Modern, "profile = modern\nflight_pitch_up = T\n"),
+            (Profile::Classic, "profile = classic\nflightpitchup = T\n"),
+        ] {
+            let mut text = file.to_owned();
+            let mut entries = parse_ini_text(&text);
+            reset_in(&mut text, &mut entries, meta, profile);
+            let parsed = parse_ini_text(&text);
+            assert_eq!(parsed.get("flight_pitch_up").map(String::as_str), Some("NUM5, K"), "{profile:?}: {text}");
+            assert!(!parsed.contains_key("flightpitchup"), "{profile:?}");
+            assert_eq!(parsed.get("profile").map(String::as_str), Some(profile.as_str()));
+        }
+    }
+
+    #[test]
+    fn modern_pc_flies_with_the_pilot_seat_keys_not_its_on_foot_ones() {
+        let b = build_bindings(&preset_entries(Profile::Modern));
+        // W / S are the throttle, not the stick (on foot W pushes the nose down).
+        assert_eq!(fly(&b, &[ks(b'W')], 0), (0, 0.0, 1.0, 0.0, 0.0));
+        assert_eq!(fly(&b, &[ks(b'S')], 0), (0, 1.0, 0.0, 0.0, 0.0));
+        // A / D the rudder, with the stick centered.
+        assert_eq!(fly(&b, &[ks(b'A')], 0), (X, 0.0, 0.0, 0.0, 0.0));
+        assert_eq!(fly(&b, &[ks(b'D')], 0), (B, 0.0, 0.0, 0.0, 0.0));
+        // Takeoff: W held, K pulls the nose up; the camera keys stay out of it.
+        let held = [ks(b'W'), ks(b'K')];
+        assert_eq!(fly(&b, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
+        assert_eq!(keyboard_right_stick(&b, &held, 0, true), (0.0, 0.0));
+        // Space fires (RB) instead of its on-foot X, the rudder's button here.
+        assert_eq!(fly(&b, &[ks(0x20)], 0).0, RIGHT_SHOULDER);
+        // G lowers / raises the landing gear.
+        assert_eq!(fly(&b, &[ks(b'G')], 0).0, LEFT_STICK);
+        // F still gets out (Y), Esc still opens the menu.
+        assert_eq!(fly(&b, &[ks(b'F')], 0).0, Y);
+        assert_eq!(fly(&b, &[ks(0x1B)], 0).0, MENU);
     }
 
     #[test]
