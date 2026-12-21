@@ -133,6 +133,13 @@ pub(crate) fn wait_for_writes() {
     }
 }
 
+/// Every update submitted so far written, then no save operation until the
+/// guard goes: for a copy of the saves that sees no version half made and
+/// holds no file a commit renames (`crate::weather`).
+pub(crate) fn hold_saves() -> std::sync::MutexGuard<'static, ()> {
+    saves_lock()
+}
+
 /// An update to write and where its result goes.
 type Write = (Update, std::sync::mpsc::Sender<HRESULT>);
 
@@ -1032,6 +1039,8 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
     let folder = version.dir.file_name().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
     if bytes >= READ_LOGGED {
         tracing::info!(container = %c.name, version = %folder, bytes, "game save: read");
+        // A save loaded: the weather fix starts its look at the story over.
+        crate::weather::loaded(&c.name);
     } else {
         tracing::debug!(container = %c.name, version = %folder, bytes, "game save: read");
     }

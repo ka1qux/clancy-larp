@@ -156,6 +156,12 @@ const CLOCK: usize = 0xab5_cdc0;
 const FLAGS_CAPACITY: usize = 0x9df_7a28;
 const FLAGS_USED: usize = 0x9df_7a2c;
 const FLAGS_ENTRIES: usize = 0x9df_7a30;
+/// The flags' clear: every flag taken away (+0x3b26250: push r14 ; push
+/// rsi ; push rdi ; push rbp ; push rbx). The session's end calls it (its
+/// shutdown routine of mode 0x20, +0x3b26230, registered at +0x58a2b43),
+/// and so does a script's native (+0x3ccf600, through +0x3ce9cc0).
+const CLEAR_FLAGS: usize = 0x3b2_6250;
+const CLEAR_FLAGS_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 /// A byte: a script has said a mission is on (its native writes it,
 /// +0x3e95de0).
 const ON_MISSION: usize = 0x9e4_0e38;
@@ -197,6 +203,10 @@ const PLACED_OTHER_BUILD: u8 = 2;
 const PLACED_DIFFERS: u8 = 3;
 /// Game saves the title has committed in this run (`modules::xgamesave`).
 static SAVES: AtomicU64 = AtomicU64::new(0);
+/// Game saves the title has loaded in this run (`modules::xgamesave`), and
+/// the times the story flags were cleared ([`CLEAR_FLAGS`]).
+static LOADS: AtomicU64 = AtomicU64::new(0);
+static CLEARS: AtomicU64 = AtomicU64::new(0);
 
 static STATE: Mutex<State> = Mutex::new(State::new());
 
@@ -244,6 +254,18 @@ pub fn saved(container: &str) {
     if container.starts_with("SARC") {
         SAVES.fetch_add(1, Relaxed);
     }
+}
+
+/// The title has read a whole game save (`modules::xgamesave`): a load.
+pub fn loaded(container: &str) {
+    if container.starts_with("SARC") {
+        LOADS.fetch_add(1, Relaxed);
+    }
+}
+
+/// At the entry of the flags' clear.
+unsafe extern "C" fn on_flags_cleared(_regs: *mut Regs) {
+    CLEARS.fetch_add(1, Relaxed);
 }
 
 /// Hooks the weather update of the image (BLAKE3 `blake3_hex`, `size` bytes
@@ -311,6 +333,15 @@ unsafe fn place(asked: [bool; 2], blake3_hex: &str, base: usize, size: usize) ->
         Ok(())
     };
     let hooked = hooked.map_err(|e| format!("the weather update not hooked: {e}"));
+    // The weather fix's own: a story it can tell is the loaded save's.
+    let checked = match checked {
+        [Some(Ok(())), rain] if hooked.is_ok() => {
+            // SAFETY: as the update's hook; its first bytes are in `ENTRIES`.
+            let cleared = unsafe { callhook::hook_entry(base + CLEAR_FLAGS, &CLEAR_FLAGS_PROLOGUE, on_flags_cleared) };
+            [Some(cleared.map_err(|e| format!("the story flags' clear not hooked: {e}"))), rain]
+        }
+        other => other,
+    };
     let stands = |checked: Option<Result<(), String>>, name: &str, on: bool, what: &str| {
         let Some(checked) = checked else {
             tracing::info!("{name}: off (its variable), left out");
@@ -360,7 +391,11 @@ const SHARED_BYTES: [Bytes; 2] = [
     (0x334_7004, &[0xc7, 0x46, 0x04, 0, 0, 0, 0], "the atmospheres' count"),
 ];
 
-const USES: [Use; 23] = [
+const USES: [Use; 27] = [
+    (0x3b2_62e6, 6, 2, &[0x8b, 0x3d], FLAGS_CAPACITY, "the flags' clear's capacity read"),
+    (0x3b2_6384, 6, 2, &[0x89, 0x05], FLAGS_USED, "the flags' clear's count write"),
+    (0x3b2_6239, 5, 1, &[0xe8], CLEAR_FLAGS, "the session end's call of the flags' clear"),
+    (0x3ce_9cc0, 5, 1, &[0xe9], CLEAR_FLAGS, "the native's way to the flags' clear"),
     (0x237_0f62, 7, 2, &[0x80, 0x3d], FROZEN, "the update's frozen test"),
     (0x237_0f9b, 7, 2, &[0x83, 0x3d], FORCED_TYPE, "the update's forced type test"),
     (0x237_0976, 6, 2, &[0x8b, 0x05], TRANSITION_FROM, "the scripted transition read"),
@@ -389,7 +424,8 @@ const USES: [Use; 23] = [
 
 /// The first bytes of the functions called, and what the release writes
 /// (-1 and 0, as it is taken to).
-const ENTRIES: [Bytes; 5] = [
+const ENTRIES: [Bytes; 6] = [
+    (CLEAR_FLAGS, &CLEAR_FLAGS_PROLOGUE, "the flags' clear"),
     (HOLD_EXPIRED, &HOLD_EXPIRED_ENTRY, "the expired hold test"),
     (CLEAR_FORCED, &CLEAR_FORCED_ENTRY, "the forced weather's release"),
     (SET_CYCLE_BY_HASH, &SET_CYCLE_BY_HASH_ENTRY, "set-cycle-by-hash"),
@@ -665,15 +701,16 @@ const FROZEN_ALONE: i32 = i32::MAX;
 /// for then would be one the story of that save has not reached, for good.
 #[derive(Debug, Default)]
 struct Settled {
-    seen: Option<(usize, [u32; 2], usize, u32)>,
+    seen: Option<(usize, [u32; 2], usize, u32, u32)>,
     minutes: i64,
     looks: u32,
 }
 
 impl Settled {
-    /// One look: `story` the chapter, the flag table and its capacity.
-    fn look(&mut self, minutes: i64, active: [u32; 2], story: (usize, usize, u32), busy: bool) -> bool {
-        let now = Some((story.0, active, story.1, story.2));
+    /// One look: `story` the chapter, the flag table, its capacity and the
+    /// flags in it.
+    fn look(&mut self, minutes: i64, active: [u32; 2], story: (usize, usize, u32, u32), busy: bool) -> bool {
+        let now = Some((story.0, active, story.1, story.2, story.3));
         let since = minutes - self.minutes;
         self.minutes = minutes;
         if busy || self.seen != now || !(0..=JUMP_MINUTES).contains(&since) {
@@ -684,6 +721,46 @@ impl Settled {
             self.looks = self.looks.saturating_add(1);
         }
         self.looks >= SETTLED_LOOKS
+    }
+}
+
+/// Whether the story flags are the loaded save's own, from the loads and the
+/// flags' clears seen. The title fills the flags from a save as it loads it;
+/// if it did not clear them before, a save of an early chapter loaded after
+/// one of a later chapter would show the later one's, and the season asked
+/// for would be one its story has not reached. So after a load the story is
+/// trusted only where the flags were cleared since the last save in play
+/// (or none was played yet in this run), and a clear with no load (a new
+/// game) leaves flags of the game begun.
+#[derive(Debug)]
+struct Story {
+    seen: (u64, u64),
+    /// The clears counted at the last look of a save in play.
+    in_play: Option<u64>,
+    trusted: bool,
+}
+
+impl Story {
+    const fn new() -> Self {
+        Self { seen: (0, 0), in_play: None, trusted: true }
+    }
+
+    /// One look: the loads and clears counted so far, and whether a save is
+    /// in play ([`Settled`]). Whether a load came since the last look, and
+    /// whether the flags are trusted.
+    fn look(&mut self, loads: u64, clears: u64) -> (bool, bool) {
+        let load = loads != self.seen.0;
+        if load {
+            self.trusted = self.in_play.is_none_or(|before| clears > before);
+        } else if clears != self.seen.1 {
+            self.trusted = true;
+        }
+        self.seen = (loads, clears);
+        (load, self.trusted)
+    }
+
+    fn in_play(&mut self) {
+        self.in_play = Some(self.seen.1);
     }
 }
 
@@ -853,6 +930,9 @@ struct State {
     atmospheres: usize,
     /// The season was said in the log, as it was and as it is.
     season_said: bool,
+    story: Story,
+    /// A story not trusted was said in the log.
+    untrusted_said: bool,
 }
 
 impl State {
@@ -864,6 +944,8 @@ impl State {
             failed: 0,
             flags: Vec::new(),
             settled: Settled { seen: None, minutes: 0, looks: 0 },
+            story: Story::new(),
+            untrusted_said: false,
             atmospheres: 0,
             season_said: false,
         }
@@ -977,7 +1059,7 @@ unsafe fn look(state: &mut State) {
         let seasons = Seasons::read(sets, set_count, &copy)?;
         Ok((step, seasons.ahead(step, active)?, seasons))
     });
-    let (step, want, seasons) = match tables {
+    let (step, mut want, seasons) = match tables {
         Ok(found) => found,
         Err(Skip::NotNow) => return,
         Err(Skip::Differs(why)) => {
@@ -991,7 +1073,30 @@ unsafe fn look(state: &mut State) {
     let held = over >= 0 || hold != 0 || from != -1;
     // SAFETY: the hook is placed, the title's weather thread.
     let busy = unsafe { mission(base, &mut state.atmospheres) };
-    let settled = state.settled.look(clock_minutes(&clock), active, (step, entries, capacity), busy);
+    let (loads, clears) = (LOADS.load(Relaxed), CLEARS.load(Relaxed));
+    let (load, trusted) = state.story.look(loads, clears);
+    if load {
+        // All seen of the save before is of no use: started over.
+        state.session = Session::new();
+        state.settled = Settled::default();
+        state.season_said = false;
+    }
+    let settled = state.settled.look(clock_minutes(&clock), active, (step, entries, capacity, used), busy);
+    if settled {
+        state.story.in_play();
+    }
+    if !trusted {
+        want = None;
+        if settled && !state.untrusted_said {
+            state.untrusted_said = true;
+            tracing::warn!(
+                %date,
+                loads,
+                clears,
+                "weather fix: this save's story flags were not seen cleared before it loaded; its season is left as it is"
+            );
+        }
+    }
     let pin = match forced {
         0.. => forced,
         _ if frozen => FROZEN_ALONE,
@@ -1000,10 +1105,18 @@ unsafe fn look(state: &mut State) {
     let saves = SAVES.load(Relaxed).min(i64::MAX as u64) as i64;
     let seen = Seen { clock, active, want, step, pin, held, frozen, busy, settled, saves };
     let decision = state.session.decide(&seen);
-    if settled && want.is_none() && !state.season_said {
+    if settled && trusted && want.is_none() && !state.season_said {
         state.season_said = true;
         let story = STORY.get(step).map_or("no chapter yet", |c| c.3);
-        tracing::info!(%date, before = %seasons.name(active), after = "the same", story, "weather fix: the save's season, already where the story is or further on");
+        tracing::info!(
+            %date,
+            before = %seasons.name(active),
+            after = "the same",
+            story,
+            loads,
+            clears,
+            "weather fix: the save's season, already where the story is or further on"
+        );
     }
 
     if let Some(why) = decision.release_pin {
@@ -1041,6 +1154,8 @@ unsafe fn look(state: &mut State) {
                 before = %seasons.name(active),
                 after = %seasons.name(now),
                 story = name,
+                loads,
+                clears,
                 "weather fix: the season set to the story's; saves made from here on have it"
             );
         } else {
@@ -1449,7 +1564,7 @@ mod tests {
 
     #[test]
     fn a_save_has_settled_after_looks_of_one_story_with_the_clock_running() {
-        let story = (1, 0x5000, 512);
+        let story = (1, 0x5000, 512, 40);
         let mut s = Settled::default();
         let at = |s: &mut Settled, minutes, active, story, busy| s.look(minutes, active, story, busy);
         assert!(!at(&mut s, 1000, [0, 0], story, false));
@@ -1464,20 +1579,21 @@ mod tests {
         }
         // Anything of another save starts it over: the clock back or far on,
         // the chapter, the season, the story's table; so does a mission.
-        type Look = (i64, [u32; 2], (usize, usize, u32), bool);
-        let other: [Look; 7] = [
+        type Look = (i64, [u32; 2], (usize, usize, u32, u32), bool);
+        let other: [Look; 8] = [
             (900, [0, 0], story, false),
             (1100, [0, 0], story, false),
-            (1006, [0, 0], (0, 0x5000, 512), false),
+            (1006, [0, 0], (0, 0x5000, 512, 40), false),
+            (1006, [0, 0], (1, 0x5000, 512, 41), false),
             (1006, [1, 0], story, false),
-            (1006, [0, 0], (1, 0x6000, 512), false),
-            (1006, [0, 0], (1, 0x5000, 1024), false),
+            (1006, [0, 0], (1, 0x6000, 512, 40), false),
+            (1006, [0, 0], (1, 0x5000, 1024, 40), false),
             (1006, [0, 0], story, true),
         ];
         for (minutes, active, story, busy) in other {
             let mut s = Settled::default();
             for i in 0..=5 {
-                at(&mut s, 1000 + i, [0, 0], (1, 0x5000, 512), false);
+                at(&mut s, 1000 + i, [0, 0], (1, 0x5000, 512, 40), false);
             }
             assert!(!at(&mut s, minutes, active, story, busy), "{minutes} {active:?} {story:?} {busy}");
             assert!(!at(&mut s, minutes + 1, active, story, busy));
@@ -1497,7 +1613,7 @@ mod tests {
                 let (mut session, mut settled) = (Session::new(), Settled::default());
                 let mut look = |minutes: i64, step: usize, active: [u32; 2]| {
                     let m = minutes as i32;
-                    let settled = settled.look(minutes, active, (step, 0x5000, 512), false);
+                    let settled = settled.look(minutes, active, (step, 0x5000, 512, 40), false);
                     let want = seasons.ahead(step, active).unwrap();
                     let d = session.decide(&Seen { active, want, step, settled, ..seen(m, -1, false, 0) });
                     d.set_season.map(|(w, _)| w)
@@ -1516,6 +1632,63 @@ mod tests {
                 assert!(!asked.is_empty() && asked.iter().all(|a| *a == [0, 1]), "{asked:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_story_is_trusted_after_a_load_only_where_the_flags_were_cleared_since_a_save_in_play() {
+        let mut s = Story::new();
+        // The first load of the run: the flags were empty before it.
+        assert_eq!(s.look(1, 0), (true, true));
+        s.in_play();
+        // A second load with no clear: the flags may be the first save's too.
+        assert_eq!(s.look(2, 0), (true, false));
+        s.in_play();
+        assert_eq!(s.look(2, 0), (false, false));
+        // A clear, then a load (or the other way): the loaded save's own.
+        assert_eq!(s.look(2, 1), (false, true));
+        assert_eq!(s.look(3, 1), (true, true));
+        s.in_play();
+        assert_eq!(s.look(4, 1), (true, false));
+        assert_eq!(s.look(4, 2), (false, true));
+        // A clear and a load seen in one look.
+        s.in_play();
+        assert_eq!(s.look(5, 3), (true, true));
+        // A new game: a clear with no load.
+        s.in_play();
+        assert_eq!(s.look(5, 4), (false, true));
+    }
+
+    /// A save of chapter 4 in play, then one of chapter 1 loaded: the flags
+    /// still say chapter 4 if the title did not clear them. No look asks for
+    /// chapter 4's season then, whatever comes, until a clear.
+    #[test]
+    fn a_save_of_an_early_chapter_loaded_after_a_late_one_never_gets_the_late_season() {
+        let seasons = seasons();
+        let (mut session, mut settled, mut story) = (Session::new(), Settled::default(), Story::new());
+        let mut look = |minutes: i64, step: usize, active: [u32; 2], loads: u64, clears: u64| {
+            let (load, trusted) = story.look(loads, clears);
+            if load {
+                (session, settled) = (Session::new(), Settled::default());
+            }
+            let settled = settled.look(minutes, active, (step, 0x5000, 512, 40), false);
+            if settled {
+                story.in_play();
+            }
+            let want = seasons.ahead(step, active).unwrap().filter(|_| trusted);
+            let m = minutes as i32;
+            session.decide(&Seen { active, want, step, settled, ..seen(m, -1, false, 0) }).set_season.map(|(w, _)| w)
+        };
+        // Chapter 4 (autumn's) in play, its season taken.
+        for i in 0..10 {
+            look(600 + i, 0, [3, 0], 1, 0);
+        }
+        // Chapter 1's save loaded, its season winter; the flags not cleared.
+        for i in 0..200 {
+            assert_eq!(look(5000 + i, 0, [0, 0], 2, 0), None, "{i}");
+        }
+        // Cleared and loaded again: its own story, its own season.
+        let asked: Vec<_> = (0..20).filter_map(|i| look(9000 + i, 4, [0, 0], 3, 1)).collect();
+        assert!(!asked.is_empty() && asked.iter().all(|a| *a == [0, 1]), "{asked:?}");
     }
 
     #[test]
@@ -1635,6 +1808,7 @@ mod tests {
         ] {
             assert!(uses().any(|u| u.4 == global), "title+{global:#x} is used unchecked");
         }
+        assert!(ENTRIES.iter().any(|e| e.0 == CLEAR_FLAGS) && uses().filter(|u| u.4 == CLEAR_FLAGS).count() == 2);
         assert!(ENTRIES.iter().any(|e| e.0 == CLEAR_FORCED) && SHARED_BYTES.iter().any(|e| e.0 == WEATHER_UPDATE));
         // The release's two writes are inside the function whose first bytes are checked.
         assert!((CLEAR_FORCED..CLEAR_FORCED + 0x30).contains(&0x237_0e80));

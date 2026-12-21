@@ -12,7 +12,17 @@
 //! those are copied too.
 //!
 //! All or nothing: the copy is made under another name and takes its own
-//! once every file is in it and the saves have not changed meanwhile.
+//! once every file is in it. It is made holding the save module's lock
+//! (`modules::xgamesave::hold_saves`): no version half written is in it, and
+//! no file of it is open while a save is committed. The versions being
+//! made or taken away (`v<N>.new`, `*.gone`) are left out.
+//!
+//! The record is shared with the launcher, so it is changed only under a
+//! lock of both ([`with_record_locked`]): `launcher_weather.ini.lock` beside
+//! it, opened with no sharing (tried again every 50 ms for 10 s); under it
+//! the record is read again, only its own line changed, written to
+//! `launcher_weather.ini.new` and renamed over the record. A `saves_kept`
+//! someone wrote meanwhile is kept, and the copy just made is taken away.
 //! Without a copy, or with one that cannot be recorded, the fix stays off
 //! for the run, with a warning, and the next run tries again. It runs on a
 //! thread of its own, which nothing waits for: until it is done the fix does
@@ -32,6 +42,10 @@ const TRIES: usize = 5;
 const BETWEEN: Duration = Duration::from_secs(3);
 /// The deepest folder followed: a link back into the saves ends here.
 const DEEPEST: usize = 24;
+/// The lock of the record, and how long it is waited for.
+const LOCK: &str = "launcher_weather.ini.lock";
+const LOCK_TRIES: usize = 200;
+const LOCK_WAIT: Duration = Duration::from_millis(50);
 
 static STANDS: AtomicU8 = AtomicU8::new(NOT_BEGUN);
 const NOT_BEGUN: u8 = 0;
@@ -107,50 +121,101 @@ enum Kept {
 /// The saves of the title's data folder `data` copied, unless its record
 /// says they are, and recorded.
 fn keep(data: &Path, stamp: &str, between: Duration) -> Result<Kept, String> {
-    let record = data.join(RECORD);
-    let text = match std::fs::read_to_string(&record) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", record.display())),
-    };
-    if recorded(&text).is_some() {
+    if recorded(&read_record(data)?).is_some() {
         return Ok(Kept::Before);
     }
+    // Recorded under the lock: false where someone else recorded first.
     let write = |kept: &str| {
-        // Beside and renamed over: a record cut short would be no record.
-        let new = data.join(format!("{RECORD}.new"));
-        std::fs::write(&new, with_record(&text, kept))
-            .and_then(|()| std::fs::rename(&new, &record))
-            .map_err(|e| format!("{}: {e}", record.display()))
+        with_record_locked(data, |text| {
+            if recorded(text).is_some() {
+                return Ok(None);
+            }
+            Ok(Some(with_record(text, kept)))
+        })
     };
-    let mut found = files(data)?;
-    if !found.iter().any(|f| f.path.starts_with(PARTS[0])) {
-        write(NONE)?;
-        return Ok(Kept::NoSaves);
-    }
-    // Next to the folder that holds the titles' data folders.
-    let all = data.parent().ok_or("the title's data folder has none above it")?;
-    let backups = all.parent().unwrap_or(all).join("backups");
+    let wrote = |kept: &str, to: Option<&Path>| {
+        let written = write(kept);
+        if !matches!(written, Ok(true))
+            && let Some(to) = to
+        {
+            // Someone else recorded first (a second copy), or not recorded
+            // (one would be made at each start).
+            let _ = std::fs::remove_dir_all(to);
+        }
+        written
+    };
+    let backups = {
+        // Next to the folder that holds the titles' data folders.
+        let all = data.parent().ok_or("the title's data folder has none above it")?;
+        all.parent().unwrap_or(all).join("backups")
+    };
     let mut last = String::new();
     for attempt in 0..TRIES {
         if attempt > 0 {
             std::thread::sleep(between);
-            found = files(data)?;
         }
-        match copy(data, &found, &backups, stamp) {
-            Ok(to) => {
-                if let Err(e) = write(&to.display().to_string()) {
-                    // It would be copied again at each start.
-                    let _ = std::fs::remove_dir_all(&to);
-                    return Err(e);
-                }
-                return Ok(Kept::Now(to));
+        let made = {
+            let _saves = crate::modules::xgamesave::hold_saves();
+            let found = files(data)?;
+            if !found.iter().any(|f| f.path.starts_with(PARTS[0])) {
+                drop(_saves);
+                return match wrote(NONE, None)? {
+                    true => Ok(Kept::NoSaves),
+                    false => Ok(Kept::Before),
+                };
             }
-            Err(Failure::Changed) => last = "the title kept writing them".into(),
+            copy(data, &found, &backups, stamp)
+        };
+        match made {
+            Ok(to) => {
+                return match wrote(&to.display().to_string(), Some(&to))? {
+                    true => Ok(Kept::Now(to)),
+                    false => Ok(Kept::Before),
+                };
+            }
+            Err(Failure::Changed) => last = "the saves kept changing".into(),
             Err(Failure::Error(e)) => last = e,
         }
     }
     Err(last)
+}
+
+fn read_record(data: &Path) -> Result<String, String> {
+    let record = data.join(RECORD);
+    match std::fs::read_to_string(&record) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{}: {e}", record.display())),
+    }
+}
+
+/// The record changed under the lock it shares with the launcher: read
+/// again, `change` given its text, and what it answers written beside and
+/// renamed over (`None`: nothing). Whether it was written.
+fn with_record_locked(data: &Path, change: impl FnOnce(&str) -> Result<Option<String>, String>) -> Result<bool, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock = data.join(LOCK);
+    let mut held = None;
+    for _ in 0..LOCK_TRIES {
+        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&lock) {
+            Ok(file) => {
+                held = Some(file);
+                break;
+            }
+            // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_ACCESS_DENIED: held by the other one.
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33 | 5)) => std::thread::sleep(LOCK_WAIT),
+            Err(e) => return Err(format!("{}: {e}", lock.display())),
+        }
+    }
+    let Some(_held) = held else {
+        return Err(format!("{}: held by another program for 10 s", lock.display()));
+    };
+    let Some(text) = change(&read_record(data)?)? else { return Ok(false) };
+    let (record, new) = (data.join(RECORD), data.join(format!("{RECORD}.new")));
+    std::fs::write(&new, text)
+        .and_then(|()| std::fs::rename(&new, &record))
+        .map_err(|e| format!("{}: {e}", record.display()))?;
+    Ok(true)
 }
 
 /// The value of [`SAVES_KEPT`] in the record's text: the last line of it,
@@ -184,6 +249,14 @@ struct File {
     time: Option<SystemTime>,
 }
 
+/// Whether a file or folder of the saves is a version being made
+/// (`v<N>.new`) or taken away (`*.gone`).
+fn passing(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".gone")
+        || name.strip_suffix(".new").and_then(|v| v.strip_prefix('v')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Every file of the saves, sorted, links and junctions followed.
 fn files(data: &Path) -> Result<Vec<File>, String> {
     fn walk(data: &Path, at: &Path, depth: usize, out: &mut Vec<File>) -> Result<(), String> {
@@ -194,6 +267,10 @@ fn files(data: &Path) -> Result<Vec<File>, String> {
         }
         for entry in std::fs::read_dir(&dir).map_err(|e| error(&dir, e))? {
             let name = entry.map_err(|e| error(&dir, e))?.file_name();
+            // A version being made or taken away is no save (the save module's own names).
+            if passing(&name.to_string_lossy()) {
+                continue;
+            }
             let (path, full) = (at.join(&name), dir.join(&name));
             // (Of what a link leads to, not of the link.)
             let meta = std::fs::metadata(&full).map_err(|e| error(&full, e))?;
@@ -440,6 +517,58 @@ mod tests {
         assert!(home.keep("1").is_err());
         assert!(home.backups().is_empty());
         std::fs::remove_dir(&inside).unwrap();
+    }
+
+    #[test]
+    fn the_record_waits_for_the_launchers_lock_and_keeps_what_it_wrote() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = Home::with_saves("lock");
+        home.put(RECORD, "turned_on = 0\r\n");
+        // The launcher holds the lock, and changes its own line meanwhile.
+        let mut lock = std::fs::OpenOptions::new();
+        lock.write(true).create(true).truncate(false).share_mode(0);
+        let held = lock.open(home.data().join(LOCK)).unwrap();
+        let data = home.data();
+        let launcher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(data.join(RECORD), "turned_on = 1\r\n").unwrap();
+            drop(held);
+        });
+        let Ok(Kept::Now(to)) = home.keep("1") else { panic!("not copied") };
+        launcher.join().unwrap();
+        let text = home.record();
+        assert!(text.contains("turned_on = 1"), "{text}");
+        assert_eq!(recorded(&text), Some(to.to_str().unwrap()));
+        assert!(!home.data().join(format!("{RECORD}.new")).exists());
+    }
+
+    #[test]
+    fn a_copy_recorded_by_the_launcher_meanwhile_is_kept_and_ours_taken_away() {
+        let home = Home::with_saves("raced");
+        let theirs = r"C:\Clancy\backups\before-weather-fix-0";
+        let data = home.data();
+        // As the launcher's write would land between our look and our record.
+        let written = with_record_locked(&data, |text| Ok(Some(with_record(text, theirs)))).unwrap();
+        assert!(written);
+        assert_eq!(home.keep("1"), Ok(Kept::Before));
+        assert!(home.backups().is_empty());
+        let wrote = with_record_locked(&data, |text| Ok(recorded(text).is_none().then(|| with_record(text, "x"))));
+        assert_eq!(wrote, Ok(false));
+        assert_eq!(recorded(&home.record()), Some(theirs));
+    }
+
+    #[test]
+    fn versions_being_made_or_taken_away_are_not_copied() {
+        let home = Home::with_saves("staged");
+        home.put(r"saves\u\SARC0001\v4.new\0", "half");
+        home.put(r"saves\u\SARC0002.gone\v1\0", "old");
+        home.put(r"saves\u\SARC0001\v3.gone", "old");
+        let Ok(Kept::Now(to)) = home.keep("1") else { panic!("not copied") };
+        assert!(to.join(r"saves\u\SARC0001\v3\0").exists());
+        for gone in [r"saves\u\SARC0001\v4.new", r"saves\u\SARC0002.gone", r"saves\u\SARC0001\v3.gone"] {
+            assert!(!to.join(gone).exists(), "{gone}");
+        }
+        assert!(passing("v12.new") && passing("x~1.gone") && !passing("v12") && !passing("vx.new") && !passing("notes.new"));
     }
 
     #[test]

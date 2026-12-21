@@ -627,7 +627,8 @@ impl State {
 
     /// A line where the rain begins and where it is given back, the first 40
     /// of a run (a few an hour come).
-    fn say(&mut self, blend: Option<Blend>) {
+    /// `why` where the rain is not ours: off, or a mission's.
+    fn say(&mut self, blend: Option<Blend>, why: &str) {
         let rains = self.rain.is_some();
         if rains == self.said {
             return;
@@ -643,7 +644,7 @@ impl State {
                 let rain = f32::from_bits(ours);
                 tracing::info!(prev = b.prev, next = b.next, over = b.over, records, rain, "rain fix: a wet weather rains");
             }
-            _ => tracing::info!("rain fix: the rain is the title's own again"),
+            _ => tracing::info!(why, "rain fix: the rain is the title's own again"),
         }
     }
 }
@@ -705,13 +706,14 @@ pub(crate) unsafe fn updated(base: usize) {
     // SAFETY: the caller's promise; the rain's two words are the image's.
     unsafe {
         let tables = tables_now(base).checked(state.tables);
-        let ours = on() && !mission(base, &mut state.manager);
+        let busy = mission(base, &mut state.manager);
+        let ours = on() && !busy;
         let blend = ours.then(|| blend_now(base));
         let rain = AtomicU32::from_ptr((base + RAIN_FX) as *mut u32);
         let kept = AtomicU32::from_ptr((base + RAIN_FX_KEPT) as *mut u32);
         state.update(tables, blend, rain, kept);
         CHANGED.store(state.changed(), Relaxed);
-        state.say(blend);
+        state.say(blend, if !on() { "off" } else if busy { "a mission or a cutscene" } else { "dry" });
     }
 }
 

@@ -34,6 +34,9 @@ cannot be made, the fix stays off for that run and `play.log` says why. The copy
 
 - It never goes past the season of the chapter the story has reached, and never backwards.
 - It is asked for once the same save has been played for about 15 seconds outside missions, not while it loads.
+- After a save is loaded, the story is read again from scratch, and only where the title was seen clearing its story
+  flags since the last save played (or it is the first load of the run). Otherwise the season is left as it is, and
+  `play.log` says `this save's story flags were not seen cleared before it loaded`.
 - `play.log` says it once a run: `weather fix: the season set to the story's ... before=winter, cycle 0 after=spring,
   cycle 1`, or that it was already there.
 
