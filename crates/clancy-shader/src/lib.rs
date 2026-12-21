@@ -198,6 +198,8 @@ pub const LATER_SWITCHES: &[&str] = &[
     "CLANCY_SHADER_MEM_FENCE",
     "CLANCY_SHADER_RANGES",
     "CLANCY_SHADER_LICM",
+    // What the loop-invariant code motion moves from blocks a loop may skip (on unless said off).
+    "CLANCY_SHADER_LICM_CBUF",
     "CLANCY_SHADER_GUARDED",
     "CLANCY_SHADER_HOIST",
     "CLANCY_SHADER_WAVE_UNIFORM",

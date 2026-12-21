@@ -16,6 +16,15 @@
 //! for anything it computes with what holds at the entry. Reads of memory,
 //! wave and quad operations, derivatives, and calls with an effect never
 //! move.
+//!
+//! A constant buffer row at a constant index also moves from anywhere in the
+//! loop ([`licm_cbuf`]), where the view is one the program reads wherever the
+//! loop is entered: a root view (the host always binds memory there, its
+//! buffer of zeros for one the title did not set), or a view another row of
+//! which is read in the loop's header or in a block above the loop that every
+//! way into it passes. The descriptor is then a valid constant buffer view
+//! wherever the loop runs, and a row of it reads the same in every lane and on
+//! every pass; the read only runs where it did not before.
 
 use super::{Bin, Effect, Module, Op, Term, V, for_each_operand, signed, successors};
 
@@ -45,6 +54,32 @@ const SPECULATABLE: &[&str] = &[
 /// (what lives across the loop costs registers).
 const MAX_PER_LOOP: usize = 64;
 
+/// Whether constant buffer rows at constant indices move out of a loop from
+/// blocks it may skip (see the module's text): `CLANCY_SHADER_LICM_CBUF`, on
+/// unless `0`, `off`, `false` or `no` (any case, spaces around it left out;
+/// read once). Only where [`super::LICM`] runs. A translation switch, keyed
+/// only when set (`crate::LATER_SWITCHES`).
+pub(super) fn licm_cbuf() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LICM_CBUF.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| licm_cbuf_asked(std::env::var("CLANCY_SHADER_LICM_CBUF").ok().as_deref()))
+}
+
+/// A `CLANCY_SHADER_LICM_CBUF` value: off for `0`, `off`, `false` or `no`, on for
+/// anything else or none.
+fn licm_cbuf_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`licm_cbuf`], for its thread only.
+    pub(super) static TEST_LICM_CBUF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether block `a` dominates block `b` (`idom` of the tree; a block not
 /// reached is dominated by none).
 pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
@@ -73,9 +108,43 @@ impl Module {
         SPECULATABLE.iter().any(|p| short.starts_with(p)) && !self.is_derivative(short, args)
     }
 
+    /// The handle of a constant buffer row read at a constant index by `i`
+    /// (`dx.op.cbufferLoadLegacy` with a constant row), if it is one.
+    fn constant_row_view(&self, i: u32) -> Option<V> {
+        let Op::Call(_, args) = &self.insts[i as usize].op else { return None };
+        self.cbuffer_view(i).filter(|_| args.get(2).is_some_and(|&r| self.int_k(r).is_some()))
+    }
+
+    /// The handle of a constant buffer row read by `i` (`dx.op.cbufferLoadLegacy`), if it is one.
+    fn cbuffer_view(&self, i: u32) -> Option<V> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+        if self.dx_name(*f).starts_with("cbufferLoadLegacy.") { args.get(1).copied() } else { None }
+    }
+
+    /// Whether handle `h` is a root binding's (made from a binding, or that
+    /// annotated): the host binds memory at every root view a program reads.
+    fn root_bound(&self, h: V) -> bool {
+        let V::Inst(i) = h else { return false };
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return false };
+        match self.dx_name(*f) {
+            "createHandleFromBinding" => true,
+            "annotateHandle" => args.get(1).is_some_and(|&inner| self.root_bound(inner)),
+            _ => false,
+        }
+    }
+
     /// Whether instruction `i` may be computed before its loop (`in_header`:
-    /// it is in the loop's header), its operands aside.
-    fn may_hoist(&self, effects: &[Effect], i: u32, in_header: bool, memo: &mut [Option<bool>]) -> bool {
+    /// it is in the loop's header), its operands aside. `read_views`: with
+    /// [`licm_cbuf`] on, the constant buffer views read wherever the loop is
+    /// entered (the module's text), else `None`.
+    fn may_hoist(
+        &self,
+        effects: &[Effect],
+        i: u32,
+        in_header: bool,
+        memo: &mut [Option<bool>],
+        read_views: Option<&[V]>,
+    ) -> bool {
         if self.class(effects, i) != Effect::Pure {
             return false;
         }
@@ -94,6 +163,10 @@ impl Module {
                 }
                 if in_header || self.is_speculatable_call(short, args) {
                     return true;
+                }
+                // A constant row of a view read wherever the loop is entered.
+                if let (Some(views), Some(h)) = (read_views, self.constant_row_view(i)) {
+                    return self.root_bound(h) || views.contains(&h);
                 }
                 // A heap handle of an index bounded by a constant and the same in every lane of
                 // the group by how it is made is the same valid handle wherever it is made, and
@@ -116,6 +189,7 @@ impl Module {
             return false;
         }
         let effects = self.effects();
+        let cbuf = licm_cbuf();
         let mut changed = false;
         // One loop at a time, innermost first, each with the tree as it is
         // then (a new block before a loop changes it).
@@ -158,7 +232,7 @@ impl Module {
                 break;
             };
             done[header] = true;
-            changed |= self.hoist_out_of(&tree, &effects, header, &in_loop);
+            changed |= self.hoist_out_of(&tree, &effects, header, &in_loop, cbuf);
             if done.len() < self.blocks.len() {
                 done.resize(self.blocks.len(), false);
             }
@@ -167,13 +241,37 @@ impl Module {
     }
 
     /// Moves what may move out of the loop of `header` (blocks `in_loop`);
-    /// whether anything moved.
-    fn hoist_out_of(&mut self, tree: &super::Tree, effects: &[Effect], header: usize, in_loop: &[bool]) -> bool {
+    /// whether anything moved. `cbuf`: [`licm_cbuf`].
+    fn hoist_out_of(
+        &mut self,
+        tree: &super::Tree,
+        effects: &[Effect],
+        header: usize,
+        in_loop: &[bool],
+        cbuf: bool,
+    ) -> bool {
         // The one way in from outside.
         let outside: Vec<usize> = tree.preds[header].iter().copied().filter(|&p| !in_loop[p]).collect();
         let [entering] = outside[..] else {
             return false;
         };
+        // The constant buffer views read wherever the loop is entered: in its
+        // header, or in a block above it that every way into it passes.
+        let read_views: Option<Vec<V>> = cbuf.then(|| {
+            let mut views = Vec::new();
+            for &b in &tree.order {
+                if b == header || (!in_loop[b] && dominates(&tree.idom, b, header)) {
+                    for &i in &self.blocks[b].body {
+                        if let Some(h) = self.cbuffer_view(i)
+                            && !views.contains(&h)
+                        {
+                            views.push(h);
+                        }
+                    }
+                }
+            }
+            views
+        });
         let mut def_block = vec![usize::MAX; self.insts.len()];
         for &b in &tree.order {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
@@ -191,7 +289,7 @@ impl Module {
                 if order.len() >= MAX_PER_LOOP {
                     break;
                 }
-                if !self.may_hoist(effects, i, b == header, &mut memo) {
+                if !self.may_hoist(effects, i, b == header, &mut memo, read_views.as_deref()) {
                     continue;
                 }
                 let mut invariant = true;
@@ -383,5 +481,134 @@ mod tests {
         assert_eq!(l.m.write(), before);
         l.m.optimise_extra(ALL, LICM);
         assert_ne!(l.m.write(), before);
+    }
+
+    /// Where a row of the view is read besides the loop's guarded block.
+    #[derive(Clone, Copy, PartialEq)]
+    enum ReadAt {
+        Nowhere,
+        Before,
+        Header,
+    }
+
+    struct Guarded {
+        m: Module,
+        pre: usize,
+        guarded: usize,
+        /// A row at a constant index, read in `guarded`.
+        row: V,
+        /// A row at the loop's counter, read in `guarded`.
+        moving: V,
+    }
+
+    /// `pre` (a constant buffer view: a root binding's with `root`, else a heap
+    /// slot read from an input; a row of it read when `read` is `Before`),
+    /// `head` (a counter; a row read when `read` is `Header`; to `guarded`
+    /// where an input is not 0, else to `latch`), `guarded` (a row at a
+    /// constant index and one at the counter, stored), `latch` (back to
+    /// `head`, or `exit`).
+    fn a_guarded_loop(read: ReadAt, root: bool) -> Guarded {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let h = m.named_struct("dx.types.Handle", vec![]);
+        let i1 = m.int(1);
+        let in_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let st_ty = m.func_ty(void, vec![i32t, i32t]);
+        let heap_ty = m.func_ty(h, vec![i32t, i32t, i1, i1]);
+        let bind_ty = m.func_ty(h, vec![i32t, i32t, i32t, i1]);
+        let ann_ty = m.func_ty(h, vec![i32t, h, i32t]);
+        let cb_ty = m.func_ty(i32t, vec![i32t, h, i32t]);
+        let main_ty = m.func_ty(void, vec![]);
+        for t in [in_ty, st_ty, heap_ty, bind_ty, ann_ty, cb_ty, main_ty] {
+            m.ptr(t);
+        }
+        let input = m.function("dx.op.loadInput.i32", in_ty, Some(Attr::ReadNone), false);
+        let store = m.function("dx.op.bufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let bind = m.function("dx.op.createHandleFromBinding", bind_ty, Some(Attr::ReadNone), false);
+        let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let cb = m.function("dx.op.cbufferLoadLegacy.i32", cb_ty, Some(Attr::ReadOnly), false);
+        m.function("main", main_ty, None, true);
+        let pre = m.new_block();
+        let (head, guarded, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (zero, one, three, four) = (m.i32(0), m.i32(1), m.i32(3), m.i32(4));
+        let (k59, k216, k217, k218) = (m.i32(59), m.i32(216), m.i32(217), m.i32(218));
+        let no = m.bool(false);
+        let slot = m.call(pre, input, vec![zero, zero]);
+        let take = m.call(pre, input, vec![one, zero]);
+        let made = if root {
+            m.call(pre, bind, vec![k217, zero, zero, no])
+        } else {
+            m.call(pre, heap, vec![k218, slot, no, no])
+        };
+        let view = m.call(pre, ann, vec![k216, made, zero]);
+        let mut seen = zero;
+        if read == ReadAt::Before {
+            seen = m.call(pre, cb, vec![k59, view, zero]);
+        }
+        m.terminate(pre, Term::Br(head));
+        let idx = m.phi(head, i32t);
+        if read == ReadAt::Header {
+            seen = m.call(head, cb, vec![k59, view, zero]);
+        }
+        let go = m.cmp(head, pred::NE, take, zero);
+        m.terminate(head, Term::CondBr(go, guarded, latch));
+        let row = m.call(guarded, cb, vec![k59, view, three]);
+        let moving = m.call(guarded, cb, vec![k59, view, idx]);
+        let sum = m.bin(guarded, Bin::Add, row, moving);
+        let sum = m.bin(guarded, Bin::Add, sum, seen);
+        m.call(guarded, store, vec![idx, sum]);
+        m.terminate(guarded, Term::Br(latch));
+        let next = m.bin(latch, Bin::Add, idx, one);
+        let more = m.cmp(latch, pred::IULT, next, four);
+        m.terminate(latch, Term::CondBr(more, head, exit));
+        m.set_phi(idx, vec![(zero, pre), (next, latch)]);
+        m.call(exit, store, vec![zero, zero]);
+        m.terminate(exit, Term::Ret);
+        Guarded { m, pre, guarded, row, moving }
+    }
+
+    /// [`a_guarded_loop`] after the pass with [`super::licm_cbuf`] at `cbuf`.
+    fn after_licm(read: ReadAt, root: bool, cbuf: bool) -> Guarded {
+        let mut g = a_guarded_loop(read, root);
+        super::TEST_LICM_CBUF.set(Some(cbuf));
+        g.m.licm();
+        super::TEST_LICM_CBUF.set(None);
+        g.m.write();
+        g
+    }
+
+    #[test]
+    fn a_constant_row_of_a_view_read_where_the_loop_is_entered_moves_from_a_block_it_may_skip() {
+        for (read, root) in [(ReadAt::Before, false), (ReadAt::Header, false), (ReadAt::Nowhere, true)] {
+            let g = after_licm(read, root, true);
+            assert_eq!(block_of(&g.m, g.row), Some(g.pre), "read {}, root {root}", read as u8);
+            // A row at the counter changes on every pass.
+            assert_eq!(block_of(&g.m, g.moving), Some(g.guarded));
+        }
+    }
+
+    #[test]
+    fn a_constant_row_of_a_view_not_read_where_the_loop_is_entered_stays() {
+        // A heap slot only read in the block the loop may skip: the descriptor
+        // there may be no constant buffer view where the block does not run.
+        let g = after_licm(ReadAt::Nowhere, false, true);
+        assert_eq!(block_of(&g.m, g.row), Some(g.guarded));
+        // With the switch off, a row of a view read before the loop stays too, and
+        // so does a root view's.
+        for (read, root) in [(ReadAt::Before, false), (ReadAt::Header, false), (ReadAt::Nowhere, true)] {
+            let g = after_licm(read, root, false);
+            assert_eq!(block_of(&g.m, g.row), Some(g.guarded), "read {}, root {root}", read as u8);
+        }
+    }
+
+    #[test]
+    fn the_cbuf_switch_is_on_unless_said_off() {
+        assert!(super::licm_cbuf_asked(None));
+        assert!(super::licm_cbuf_asked(Some("1")) && super::licm_cbuf_asked(Some("")));
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert!(!super::licm_cbuf_asked(Some(off)), "{off}");
+        }
     }
 }
