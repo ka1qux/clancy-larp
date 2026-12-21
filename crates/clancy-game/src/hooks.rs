@@ -1540,7 +1540,8 @@ pub struct ConstantHeapTail {
     /// the units asked, `rax` the cursor its compare-exchange expects.
     pub no_run: crate::subrender::Site,
     /// The allocator finding every word zero (+0xF9FE9, `mov r14d, -1;
-    /// jmp`): made a jump to [`Self::no_run`].
+    /// jmp +0xFA005`): a call to a stub that does the same where it gives
+    /// no block.
     pub all_used: crate::subrender::Site,
     /// The allocator's end (+0xFA09A): `mov [rcx], rax; mov qword [rcx+8],
     /// 0`, its seven pops and `ret`, the block in `rax`.
@@ -1549,6 +1550,15 @@ pub struct ConstantHeapTail {
     /// instructions up to the block's offset in the heap, unchecked. The
     /// detour displaces the first five bytes (`lea rax, [rdx+r8-1]`).
     pub free: crate::subrender::Site,
+    /// The reservation of the regions' placeholder (+0x1E8647A): its
+    /// arguments (`rdx` from `rsi`, the sum of the sizes) and, in its last
+    /// five bytes, the call of `XMemVirtualAlloc`, made a call to a stub
+    /// that asks again without the tail where the reservation with it is
+    /// refused.
+    pub reserve: crate::subrender::Site,
+    /// The title's `XMemVirtualAlloc` (+0x5F3FCC0, a jump through its
+    /// import), which that call names: compared, never written.
+    pub virtual_alloc: crate::subrender::Site,
     /// Offset in the image of the title's record of the last arena's first
     /// byte, and of the sizes of the first and the last arena (u64 each).
     pub last_arena: usize,
@@ -2559,6 +2569,19 @@ const HOOKS: &[Hooks] = &[Hooks {
                     0xE8, 0x04, 0x45, 0x85, 0xC0, 0x7E, 0x37, 0x2B, 0x0D, 0x0A, 0xDE, 0x65, 0x02,
                 ],
             },
+            // sub rsp, 0x30; mov r9d, 7; xor ecx, ecx; mov rdx, rsi;
+            // mov r8d, 0x42000; mov dword [rsp+0x20], 1; xor r15d, r15d;
+            // call XMemVirtualAlloc.
+            reserve: crate::subrender::Site {
+                rva: 0x1E8_647A,
+                old: &[
+                    0x48, 0x83, 0xEC, 0x30, 0x41, 0xB9, 0x07, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x48, 0x89, 0xF2, 0x41, 0xB8,
+                    0x00, 0x20, 0x04, 0x00, 0xC7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xFF, 0xE8, 0x21,
+                    0x98, 0x0B, 0x04,
+                ],
+            },
+            // jmp [rip+disp]: the import.
+            virtual_alloc: crate::subrender::Site { rva: 0x5F3_FCC0, old: &[0xFF, 0x25, 0x92, 0x3D, 0x85, 0x00] },
             last_arena: 0x75D_F150,
             arena_sizes: 0x75D_F170,
         }),
@@ -2783,6 +2806,16 @@ mod tests {
         let disp = i32::from_le_bytes(arguments.old[arguments.old.len() - 4..].try_into().unwrap()) as isize;
         assert_eq!(call.checked_add_signed(disp), Some(0x1E8_6440));
         assert_eq!(reserve.rva, 0x1E8_6440 + 0x1B, "after the prologue");
+        // The reservation's arguments follow the sum, and its call names
+        // the title's XMemVirtualAlloc, as the last arena's part's does.
+        assert_eq!(reserve.rva + reserve.old.len(), t.reserve.rva);
+        let n = t.reserve.old.len();
+        assert_eq!(t.reserve.old[n - 5], 0xE8);
+        let disp = i32::from_le_bytes(t.reserve.old[n - 4..].try_into().unwrap()) as isize;
+        assert_eq!((t.reserve.rva + n).checked_add_signed(disp), Some(t.virtual_alloc.rva));
+        let m = last_part.old.len();
+        let disp = i32::from_le_bytes(last_part.old[m - 4..].try_into().unwrap()) as isize;
+        assert_eq!((last_part.rva + m).checked_add_signed(disp), Some(t.virtual_alloc.rva));
         assert!(last_part.rva > reserve.rva);
         // vmovdqu [rip+disp], xmm6: disp at 4, the instruction 8 bytes.
         let disp = i32::from_le_bytes(record.old[4..8].try_into().unwrap()) as isize;
@@ -2791,8 +2824,10 @@ mod tests {
         let n = t.free.old.len();
         let disp = i32::from_le_bytes(t.free.old[n - 4..].try_into().unwrap()) as isize;
         assert_eq!((t.free.rva + n).checked_add_signed(disp), Some(c.heap));
-        // A short jump written at all_used (`EB 2D`) reaches no_run.
-        assert_eq!(t.all_used.rva + 2 + 0x2D, t.no_run.rva);
+        // all_used's own jump (`EB 14`) goes on at +0xFA005, inside the
+        // allocator before no_run.
+        assert_eq!(&t.all_used.old[6..], &[0xEB, 0x14]);
+        assert_eq!(t.all_used.rva + 8 + 0x14, 0xF_A005);
         // The allocator's end lies after no_run inside the allocator.
         assert!(c.allocator.rva < t.no_run.rva && t.no_run.rva < t.given.rva);
         assert_eq!(*t.given.old.last().unwrap(), 0xC3);
