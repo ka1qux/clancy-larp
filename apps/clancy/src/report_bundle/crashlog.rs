@@ -7,11 +7,6 @@
 /// it later only follows from it.
 pub(crate) const PANIC_LEADS_S: i64 = 60;
 
-/// The most frames of an entry a summary quotes.
-const FRAMES_QUOTED: usize = 12;
-/// The most characters of a line a summary quotes.
-const LINE_QUOTED: usize = 300;
-
 /// One entry of a crash log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -45,6 +40,16 @@ impl Entry {
     /// Whether it is a panic's (`clancy: panic on thread ...`).
     pub(crate) fn is_panic(&self) -> bool {
         self.is_clancy() && self.head()[7..].trim_start().starts_with("panic on thread")
+    }
+
+    /// Whether it is the panic Rust ends the process with after a real one
+    /// (which reached a function that cannot unwind, or a destructor): it
+    /// says nothing of the cause.
+    pub(crate) fn is_second_panic(&self) -> bool {
+        self.is_panic()
+            && self.lines.iter().any(|l| {
+                l.contains("panic in a function that cannot unwind") || l.contains("panic in a destructor during cleanup")
+            })
     }
 
     /// The crash's line without `clancy: `.
@@ -98,14 +103,16 @@ pub(crate) fn by_id<'a>(entries: &'a [Entry], id: &str) -> Option<&'a Entry> {
 }
 
 /// The panic of the same process up to [`PANIC_LEADS_S`] before `crash`
-/// (the newest), when `crash` is not one itself.
+/// (the newest), when `crash` is not a real one itself.
 pub(crate) fn leading_panic<'a>(entries: &'a [Entry], crash: &Entry) -> Option<&'a Entry> {
-    if crash.is_panic() || crash.pid.is_none() {
+    if (crash.is_panic() && !crash.is_second_panic()) || crash.pid.is_none() {
         return None;
     }
     entries
         .iter()
-        .filter(|e| e.is_panic() && e.pid == crash.pid && (0..=PANIC_LEADS_S).contains(&(crash.when - e.when)))
+        .filter(|e| {
+            e.is_panic() && !e.is_second_panic() && e.pid == crash.pid && (0..=PANIC_LEADS_S).contains(&(crash.when - e.when))
+        })
         .max_by_key(|e| e.when)
 }
 
@@ -197,44 +204,12 @@ pub(crate) fn code_name(code: u32) -> Option<&'static str> {
     })
 }
 
-/// Whether a report line is a register dump (`rax ...`, `r8 ...`, `rbx -> ...`),
-/// which a summary leaves to the file.
-fn is_register_line(line: &str) -> bool {
-    let t = line.trim_start();
-    t.starts_with("rax ") || t.starts_with("r8 ") || t.split_once(" -> 0x").is_some_and(|(name, _)| name.len() <= 3 && name.chars().all(|c| c.is_ascii_alphanumeric()))
-}
-
-/// `line` cut to [`LINE_QUOTED`] characters, said where cut.
+/// `line` cut to `most` characters, said where cut.
 pub(crate) fn cut(line: &str, most: usize) -> String {
     match line.char_indices().nth(most) {
         Some((at, _)) => format!("{} [...]", &line[..at]),
         None => line.to_owned(),
     }
-}
-
-/// The entry's lines as a summary quotes them: the crash's line and what
-/// the report says of it, the first [`FRAMES_QUOTED`] frames, and none of
-/// the register dumps; each line at most [`LINE_QUOTED`] characters.
-pub(crate) fn summary_lines(entry: &Entry) -> Vec<String> {
-    let mut frames = 0;
-    let mut out = Vec::new();
-    for line in &entry.lines {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || is_register_line(line) {
-            continue;
-        }
-        if trimmed.starts_with('#') {
-            frames += 1;
-            if frames > FRAMES_QUOTED {
-                continue;
-            }
-        }
-        out.push(cut(line.trim_end(), LINE_QUOTED));
-    }
-    if frames > FRAMES_QUOTED {
-        out.push(format!("  ... {} frames more in crash-entry.txt", frames - FRAMES_QUOTED));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -318,16 +293,18 @@ another program: its own line
     }
 
     #[test]
-    fn a_summary_leaves_the_registers_and_cuts_the_frames() {
-        let all = entries(LOG);
-        assert_eq!(summary_lines(&all[0]), ["clancy: unhandled exception 0xc0000005 at 0x0 (execute 0x0: nothing mapped there)", "  #0  0x0", "  #1  libxell.dll+0xcf51"]);
-        let mut many = all[2].clone();
-        for i in 0..20 {
-            many.lines.push(format!("  #{i} x"));
-        }
-        let lines = summary_lines(&many);
-        assert_eq!(lines.iter().filter(|l| l.trim_start().starts_with('#')).count(), FRAMES_QUOTED);
-        assert_eq!(lines.last().unwrap(), "  ... 11 frames more in crash-entry.txt");
+    fn the_real_panic_is_found_behind_the_one_that_ends_the_run() {
+        let all = entries(
+            "unix time 100, process 7, build v2.0\nclancy: panic on thread \"a\": panicked at crates/x.rs:1:2:\nindex out of bounds: the len is 1 but the index is 2\n\nunix time 100, process 7, build v2.0\nclancy: panic on thread \"a\": panicked at library/core/src/panicking.rs:225:5:\npanic in a function that cannot unwind\n",
+        );
+        let crash = newest(&all).unwrap();
+        assert!(crash.is_second_panic() && !all[0].is_second_panic());
+        assert_eq!(leading_panic(&all, crash), Some(&all[0]));
+        assert_eq!(leading_panic(&all, &all[0]), None, "a real panic is the cause itself");
+    }
+
+    #[test]
+    fn a_long_line_is_cut() {
         assert_eq!(cut(&"é".repeat(5), 3), "ééé [...]");
     }
 }

@@ -128,15 +128,22 @@ pub(crate) fn display_facts(text: &str) -> Vec<String> {
             continue;
         }
         let line = strip_escapes(line);
+        // (Numbers and known words only: the public text quotes them.)
         if line.contains("monitor: the game is shown on it") {
-            push(format!("monitor {}", field(&line, "device").unwrap_or_default()));
+            let device = field(&line, "device").unwrap_or_default();
+            if let Some(n) = device.rsplit("DISPLAY").next().and_then(|n| n.parse::<u32>().ok()) {
+                push(format!("monitor DISPLAY{n}"));
+            }
         } else if line.contains("display mode:") {
-            if let Some(mode) = field(&line, "mode") {
+            let mode = field(&line, "mode").unwrap_or_default();
+            if let Some(mode) = ["borderless", "windowed", "fullscreen", "exclusive"].into_iter().find(|m| *m == mode) {
                 push(format!("display mode {mode}"));
             }
         } else if line.contains("HDR display output queried via DXGI") {
-            let nits = field(&line, "max_nits").unwrap_or_else(|| "?".into());
-            push(format!("HDR asked; the display's peak {nits} nits"));
+            match field(&line, "max_nits").and_then(|n| n.parse::<f32>().ok()) {
+                Some(nits) => push(format!("HDR asked; the display's peak {nits} nits")),
+                None => push("HDR asked".into()),
+            }
         } else if line.contains("swap chain: HDR10") && line.contains("active") {
             push("HDR on (HDR10 swap chain)".into());
         } else if line.contains("Windows display is not in HDR mode") {
@@ -154,43 +161,32 @@ fn level(line: &str) -> Option<&str> {
     words.next().filter(|l| matches!(*l, "WARN" | "ERROR"))
 }
 
-/// The last `most` warnings, errors and crash lines (`clancy: ...`) of a
-/// log's `tail`, oldest first, each as `HH:MM:SS LEVEL message` and cut to
-/// `width` characters; a line said again and again is given once, with
-/// how many times.
-pub(crate) fn last_problems(tail: &str, most: usize, width: usize) -> Vec<String> {
-    let mut picked: Vec<(String, usize)> = Vec::new();
+/// A warning, an error or a crash line (`clancy: ...`) of a log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Problem {
+    /// `HH:MM:SS`; empty for a crash line.
+    pub clock: String,
+    /// `WARN` or `ERROR`; empty for a crash line.
+    pub level: String,
+    /// The part of the runtime and its message, or the crash line.
+    pub text: String,
+}
+
+/// The warnings, errors and crash lines of a log's `tail`, oldest first.
+pub(crate) fn problems(tail: &str) -> Vec<Problem> {
+    let mut found = Vec::new();
     for raw in tail.lines() {
         let line = strip_escapes(raw);
         let line = line.trim_end();
-        let short = if let Some(level) = level(line) {
-            let mut parts = line.splitn(3, char::is_whitespace).filter(|p| !p.is_empty());
-            let time = parts.next().unwrap_or("");
-            let clock = time.get(11..19).unwrap_or(time);
-            let rest = line[line.find(level).map_or(0, |a| a + level.len())..].trim_start();
-            format!("{clock} {level} {rest}")
+        if let Some(level) = level(line) {
+            let time = line.split_whitespace().next().unwrap_or("");
+            let text = line[line.find(level).map_or(0, |a| a + level.len())..].trim_start();
+            found.push(Problem { clock: time.get(11..19).unwrap_or("").to_owned(), level: level.to_owned(), text: text.to_owned() });
         } else if line.starts_with("clancy:") {
-            line.to_owned()
-        } else {
-            continue;
-        };
-        let short = super::crashlog::cut(&short, width);
-        // The same message (after the time) as the last one: counted.
-        let message = |s: &str| s.split_once(' ').map_or(s.to_owned(), |(_, m)| m.to_owned());
-        match picked.last_mut() {
-            Some((last, n)) if message(last) == message(&short) => {
-                *last = short;
-                *n += 1;
-            }
-            _ => picked.push((short, 1)),
+            found.push(Problem { clock: String::new(), level: String::new(), text: line.to_owned() });
         }
     }
-    let skip = picked.len().saturating_sub(most);
-    picked
-        .into_iter()
-        .skip(skip)
-        .map(|(line, n)| if n > 1 { format!("{line} (x{n})") } else { line })
-        .collect()
+    found
 }
 
 /// What a crash dump says of itself: when it was written, the process, the
@@ -295,19 +291,21 @@ mod tests {
     }
 
     #[test]
-    fn the_last_problems_are_taken_once_each() {
+    fn the_problems_of_a_log_are_its_warnings_errors_and_crashes() {
         let tail = "2026-12-15T23:10:20.1Z  INFO a: fine\n\
             2026-12-15T23:10:21.1Z  WARN clancy_gpu::host: slow\n\
-            2026-12-15T23:10:22.1Z  WARN clancy_gpu::host: slow\n\
             \u{1b}[31m2026-12-15T23:10:23.1Z ERROR clancy_gpu::host: device removed\u{1b}[0m\n\
             clancy: host GPU failure: device removed\n\
             some other line\n";
+        let p = |clock: &str, level: &str, text: &str| Problem { clock: clock.into(), level: level.into(), text: text.into() };
         assert_eq!(
-            last_problems(tail, 10, 200),
-            ["23:10:22 WARN clancy_gpu::host: slow (x2)", "23:10:23 ERROR clancy_gpu::host: device removed", "clancy: host GPU failure: device removed"]
+            problems(tail),
+            [
+                p("23:10:21", "WARN", "clancy_gpu::host: slow"),
+                p("23:10:23", "ERROR", "clancy_gpu::host: device removed"),
+                p("", "", "clancy: host GPU failure: device removed"),
+            ]
         );
-        assert_eq!(last_problems(tail, 1, 200), ["clancy: host GPU failure: device removed"]);
-        assert_eq!(last_problems(tail, 10, 12)[0], "23:10:22 WAR [...] (x2)");
     }
 
     /// A minidump's header, its directory and three of its streams.

@@ -450,9 +450,14 @@ enum Command {
         /// Print the crashes there are, newest first (`crash<TAB>id<TAB>build<TAB>line`).
         #[arg(long)]
         list: bool,
-        /// The zip to write (replaced if there is one); default `clancy-crash-<id>.zip` in the logs folder.
+        /// The zip to write; a file that is already there is left alone, and the command
+        /// fails. Default: `clancy-crash-<id>.zip` in the logs folder, or the next free name.
         #[arg(long, value_name = "ZIP", conflicts_with = "list")]
         out: Option<PathBuf>,
+        /// Put the crash dump in the zip too: every thread's stack and the modules' paths, which
+        /// can hold pieces of text from memory. Without this it is left out.
+        #[arg(long, conflicts_with = "list")]
+        with_dump: bool,
         /// The data folder with the titles' `crashes.log` (default: as `zip-logs` finds it).
         #[arg(long, value_name = "DIR")]
         data: Option<PathBuf>,
@@ -789,8 +794,8 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
-        Command::ReportBundle { last: _, crash, list, out, data, logs } => {
-            report_bundle::run(report_bundle::Args { crash, list, out, data, logs })
+        Command::ReportBundle { last: _, crash, list, out, with_dump, data, logs } => {
+            report_bundle::run(report_bundle::Args { crash, list, out, with_dump, data, logs })
         }
         #[cfg(windows)]
         Command::Fetch { url, out, location, size } => fetch::run(&url, out.as_deref(), location, size),
@@ -891,7 +896,7 @@ mod tests {
     fn report_bundle_takes_a_crash_or_the_last_one() {
         for args in [
             &["clancy", "report-bundle"][..],
-            &["clancy", "report-bundle", "--last", "--out", "r.zip"],
+            &["clancy", "report-bundle", "--last", "--with-dump", "--out", "r.zip"],
             &["clancy", "report-bundle", "--crash", "1797521609-8028", "--out", "r.zip", "--data", "d", "--logs", "l"],
             &["clancy", "report-bundle", "--list"],
         ] {

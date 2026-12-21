@@ -1,5 +1,5 @@
 //! The crashes already known by their place, with their issues and the
-//! release that fixed them, so a report says it where the address is read.
+//! release that addressed them, so a report says it where the address is read.
 //!
 //! To add one: a line in [`KNOWN`]. The game's places are of build 1.0.2.1
 //! (`Where::Game`); a place in our own code holds for the one build of
@@ -25,8 +25,9 @@ pub(crate) struct Known {
     pub issues: &'static str,
     /// What it is, in a sentence.
     pub what: &'static str,
-    /// The release that fixed it (`2.0`), if one did.
-    pub fixed_in: Option<&'static str>,
+    /// The release with a change meant to end it (`2.0`), if there is one:
+    /// whether it did, the reports say.
+    pub addressed_in: Option<&'static str>,
 }
 
 /// The known crashes. Newest knowledge first is not needed: a place is in
@@ -36,43 +37,43 @@ pub(crate) const KNOWN: &[Known] = &[
         place: Where::Game(&[0x4f3fc13]),
         issues: "#1476, #1534",
         what: "the game's pool of 48-byte graphics records ran empty in a busy scene and the game wrote a record at address 0",
-        fixed_in: Some("2.0"),
+        addressed_in: Some("2.0"),
     },
     Known {
         place: Where::Game(&[0x2215c35, 0x23cf683]),
         issues: "#1418, #1447, #1548",
         what: "the game stood still for 30 s and its own watchdog closed it: pipelines compiled while loading for the first time, or the graphics card stopped answering during play",
-        fixed_in: None,
+        addressed_in: None,
     },
     Known {
         place: Where::Game(&[0x3de5030]),
         issues: "#426, #1401, #1493, #1495, #1568",
         what: "a read through a null object in the game's script interpreter (a mission's script)",
-        fixed_in: None,
+        addressed_in: None,
     },
     Known {
         place: Where::Game(&[0x3de5cea]),
         issues: "#1287, #1429, #1565",
         what: "a script's call through a null object in the game's script interpreter",
-        fixed_in: None,
+        addressed_in: None,
     },
     Known {
         place: Where::Game(&[0x22106e0]),
         issues: "#1476, #1521",
         what: "the game's own crash handler; the fault before it, named in the crash entry, is the cause",
-        fixed_in: None,
+        addressed_in: None,
     },
     Known {
         place: Where::Game(&[0x4da6315]),
         issues: "#1557",
         what: "the game could not read its own data: the drive stopped answering, or a game file is damaged",
-        fixed_in: None,
+        addressed_in: None,
     },
     Known {
         place: Where::Ours { module: "clancy.exe", build: "v1.9.9", offsets: &[0x556dac] },
         issues: "#1547",
         what: "a read at 0x610 in Clancy's code, called by the game",
-        fixed_in: None,
+        addressed_in: None,
     },
 ];
 
@@ -114,15 +115,12 @@ pub(crate) fn find(place: &Place, build: Option<&str>) -> Option<&'static Known>
 /// What a report says of a known crash, for a crash of Clancy `build`.
 pub(crate) fn note(known: &Known, build: Option<&str>) -> String {
     let head = format!("Known crash ({}): {}.", known.issues, known.what);
-    match known.fixed_in {
+    match known.addressed_in {
         None => format!("{head} Not fixed yet; this report helps."),
-        Some(fixed) => match build.and_then(|b| at_least(b, fixed)) {
-            Some(false) => format!("{head} Fixed in {fixed}: update Clancy."),
-            Some(true) => format!(
-                "{head} Fixed in {fixed}, yet this build ({}) crashed there: a new case.",
-                build.unwrap_or("?")
-            ),
-            None => format!("{head} Fixed in {fixed}."),
+        Some(release) => match build.and_then(|b| at_least(b, release)) {
+            Some(false) => format!("{head} Addressed in {release}: please confirm with it."),
+            Some(true) => format!("{head} Addressed in {release}, and this build still crashed there: this report matters."),
+            None => format!("{head} Addressed in {release}, please confirm."),
         },
     }
 }
@@ -136,14 +134,14 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_crash_is_known_and_fixed_in_2_0() {
+    fn the_pool_crash_is_known_and_addressed_in_2_0() {
         let known = find(&game(0x4f3fc13), Some("v1.11.0")).expect("known");
         assert_eq!(known.issues, "#1476, #1534");
         let old = note(known, Some("v1.11.0-amd"));
-        assert!(old.ends_with("Fixed in 2.0: update Clancy."), "{old}");
+        assert!(old.ends_with("Addressed in 2.0: please confirm with it."), "{old}");
         let new = note(known, Some("v2.0.1"));
-        assert!(new.contains("yet this build (v2.0.1) crashed there"), "{new}");
-        assert!(note(known, None).ends_with("Fixed in 2.0."));
+        assert!(new.contains("this build still crashed there"), "{new}");
+        assert!(note(known, None).ends_with("Addressed in 2.0, please confirm."));
     }
 
     #[test]

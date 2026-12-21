@@ -18,14 +18,31 @@ pub(crate) struct Report {
     pub address: Option<String>,
     /// What is known of it ([`super::known::note`]).
     pub known: Option<String>,
-    /// The crash entry's lines ([`super::crashlog::summary_lines`]).
+    /// The crash entry's lines ([`super::public::entry`]).
     pub entry: Vec<String>,
-    /// The log's last warnings and errors.
+    /// The log's last warnings and errors ([`super::public::log`]).
     pub log: Vec<String>,
     /// The zip's file name, which the player attaches.
     pub zip_name: String,
     /// What is not in the zip and why (`play.log is of a later run`).
     pub missing: Vec<String>,
+    /// Whether the crash dump is in the zip.
+    pub dump: bool,
+}
+
+/// What the player must know before the zip leaves the PC; `dump`: it has
+/// the crash dump.
+pub(crate) fn notice(dump: bool) -> String {
+    let mut text = "The issue is public. What was recognised as personal (names, folders, addresses) was taken out of the zip, \
+        but not everything can be recognised: open it and look before you attach it."
+        .to_owned();
+    if dump {
+        text.push_str(
+            " It has the crash dump: the stacks of every thread of the game's process (other programs' overlays and mods in it \
+             too) and the paths of the loaded modules. It can hold pieces of text from memory that nobody can check by eye.",
+        );
+    }
+    text
 }
 
 /// `text` percent-encoded (unreserved characters kept).
@@ -95,7 +112,9 @@ fn body_with(r: &Report, entry: usize, log: usize) -> String {
     lines.push(String::new());
     lines.push("What was happening in the game: ".into());
     lines.push(String::new());
-    lines.push(format!("(Attach the zip `{}`: drag it into this box.)", r.zip_name));
+    lines.push(format!("(Attach {}: drag it into this box.)", r.zip_name));
+    lines.push(String::new());
+    lines.push(format!("> {}", notice(r.dump)));
     lines.push(String::new());
     lines.push("> Clancy never asks you to paste commands into PowerShell: a comment with `iex (irm ...)` or the like steals passwords, do not run it.".into());
     lines.join("\n") + "\n"
@@ -176,8 +195,9 @@ mod tests {
             known: Some("Known crash (#1534): the pool. Fixed in 2.0: update Clancy.".into()),
             entry: (0..entry).map(|i| format!("  #{i} clancy-image-b99f876b74d4a77f.dll+0x4f3fc13 ```")).collect(),
             log: (0..log).map(|i| format!("23:10:{i:02} WARN clancy_gpu::host: a warning with some words {}", "x".repeat(60))).collect(),
-            zip_name: "clancy-crash-1-2.zip".into(),
+            zip_name: "the zip `clancy-crash-1-2.zip`".into(),
             missing: vec!["play.log is of a later run: not in the zip".into()],
+            dump: false,
         }
     }
 
@@ -201,6 +221,10 @@ mod tests {
         assert!(!b.contains("``` "), "a fence inside a line is broken: {b}");
         assert!(b.contains("_play.log is of a later run: not in the zip_"));
         assert!(b.contains("(Attach the zip `clancy-crash-1-2.zip`"));
+        // It tells the truth of what the zip can hold.
+        assert!(b.contains("not everything can be recognised") && !b.contains("stacks of every thread"));
+        let with = body(&Report { dump: true, ..r }, &t);
+        assert!(with.contains("stacks of every thread") && with.contains("text from memory"), "{with}");
     }
 
     #[test]

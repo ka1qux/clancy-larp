@@ -469,20 +469,27 @@ text and change nothing:
   [docs/environment-variables.md](docs/environment-variables.md)); `cost`:
   the settings catalog's `cost` lines; `report_bundle`: the `report-bundle`
   command below.
-- `clancy.exe report-bundle [--last | --crash <id>] [--out <zip>] [--data <dir>]
-  [--logs <dir>]`: a crash's report in one zip, for an issue: the crash's
-  entry of `crashes.log`, the run's `play.log` and `play-out.log` when they
-  are of that run, the crash dump when it is that crash's, `settings.ini`,
-  `controls.ini`, the hardware and a summary. The user's folder becomes
-  `%USERPROFILE%`; the account's and the PC's names, e-mail and IP addresses
-  are taken out (in the dump, overwritten). It sends nothing: it prints, a
-  `key<TAB>value` a line (a `\`, a line break and a tab in a value written
-  `\\`, `\n` and `\t`), the zip's path (`zip`), the crash's id (`crash`),
-  its place (`address`), the issues of a known crash (`known`), what is in
-  the zip (`in_zip`), an issue's `title` and `body` (markdown, at most 60
-  lines) and `query`, the `title=...&body=...` of the address of a new issue,
-  under 8 KB. `--list` prints the crashes there are instead,
-  `crash<TAB>id<TAB>build<TAB>line`, newest first.
+- `clancy.exe report-bundle [--last | --crash <id>] [--with-dump] [--out <zip>]
+  [--data <dir>] [--logs <dir>]`: a crash's report in one zip, for an issue:
+  the crash's entry of `crashes.log`, the run's `play.log` and `play-out.log`
+  when they are of that run, `settings.ini`, `controls.ini`, the hardware and
+  a summary. The crash dump goes in only with `--with-dump`: it holds every
+  thread's stack and the modules' paths, and can hold pieces of text from
+  memory. Taken out of every file: paths outside Clancy's and the game's
+  folders (`<path>`), the account's and the PC's names, e-mail, IP and MAC
+  addresses and account ids; not everything personal can be recognised, so
+  look into the zip before you attach it. The issue's title and body are made
+  of known fields only. It sends nothing and never writes over a file: with
+  an `--out` that is already there it fails. It prints, a `key<TAB>value` a
+  line (a `\`, a line break and a tab in a value written `\\`, `\n` and
+  `\t`), the zip's path (`zip`), the crash's id (`crash`), its place
+  (`address`), the issues of a known crash (`known`), whether there is a
+  crash dump (`dump_available`) and whether it is in the zip (`dump`), what
+  the player must read first (`notice`), what is in the zip (`in_zip`), an
+  issue's `title` and `body` (markdown, at most 60 lines) and `query`, the
+  `title=...&body=...` of the address of a new issue, under 8 KB. `--list`
+  prints the crashes there are instead, `crash<TAB>id<TAB>build<TAB>line`,
+  newest first.
 The launcher reads and writes the layer's settings through `clancy.exe`, so
 that it and the menu over the game (F10) never disagree. Each prints UTF-8, one
 record a line, its fields apart by tabs; `--lang <tag>` (`en`, `de`, `es`,

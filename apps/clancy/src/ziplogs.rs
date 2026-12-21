@@ -402,7 +402,11 @@ fn mask_after(bytes: &mut [u8], parent: &[u16], width: usize) {
             at += 1;
             continue;
         }
-        let name = at + span;
+        // (The separators of an escaped path are doubled.)
+        let mut name = at + span;
+        while unit(bytes, name).is_some_and(|u| matches!(u, 0x5c | 0x2f)) {
+            name += width;
+        }
         let mut end = name;
         while (end - name) / width < LONGEST_NAME
             && let Some(u) = unit(bytes, end)

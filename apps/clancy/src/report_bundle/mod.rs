@@ -3,19 +3,23 @@
 //!
 //! The zip holds the crash's entry of `crashes.log` (and its process's
 //! others), the run's `play.log` and `play-out.log` when they are of that
-//! run, the crash dump when it is that crash's, `settings.ini` and
-//! `controls.ini`, the hardware (`hardware.txt`) and the summary the issue
-//! quotes (`summary.md`). Every text has the user's folder, the account's
-//! and the PC's names, e-mail and IP addresses taken out ([`redact`]); the
-//! dump has the same names overwritten. Nothing is sent anywhere: the
-//! command writes the zip and prints, a `key<TAB>value` a line, its path,
-//! the issue's title and body (markdown, at most 60 lines) and the query of
-//! the address of a new issue (`title=...&body=...`, under 8 KB). The
-//! launcher opens that address and asks the player to attach the zip.
+//! run, `settings.ini` and `controls.ini`, the hardware (`hardware.txt`)
+//! and the summary the issue quotes (`summary.md`); the crash dump, when it
+//! is that crash's, only with `--with-dump`. What is recognised as personal
+//! is taken out of every file ([`redact`]); not everything can be, and the
+//! `notice` line says so for the player to read first. The issue's title
+//! and body are made of known fields only ([`public`]).
+//!
+//! Nothing is sent anywhere: the command writes the zip and prints, a
+//! `key<TAB>value` a line, its path, the issue's title and body (markdown,
+//! at most 60 lines) and the query of the address of a new issue
+//! (`title=...&body=...`, under 8 KB). The launcher opens that address and
+//! asks the player to attach the zip.
 
 mod body;
 mod crashlog;
 mod known;
+mod public;
 mod redact;
 mod session;
 
@@ -26,7 +30,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crashlog::Entry;
-use redact::Redactor;
+use redact::{Folders, Redactor};
 
 /// The most bytes of a log taken whole; a longer one keeps its first
 /// [`LOG_HEAD`] and its last [`LOG_TAIL`] bytes.
@@ -37,7 +41,7 @@ const LOG_TAIL: u64 = 40 << 20;
 const PROBLEMS_FROM: usize = 2 << 20;
 /// The last warnings and errors the summary quotes.
 const PROBLEMS: usize = 24;
-/// The largest dump taken (the runtime deletes those over 24 MiB).
+/// The largest dump taken (the runtime keeps none over 24 MiB).
 const DUMP_MOST: u64 = 32 << 20;
 /// The newest entries `--list` prints.
 const LISTED: usize = 30;
@@ -49,8 +53,11 @@ pub(crate) struct Args {
     pub crash: Option<String>,
     /// Print the crashes there are instead.
     pub list: bool,
-    /// The zip to write; `None`: `clancy-crash-<id>.zip` in the logs folder.
+    /// The zip to write, which must not be there yet; `None`:
+    /// `clancy-crash-<id>.zip` in the logs folder, or the next free name.
     pub out: Option<PathBuf>,
+    /// Put the crash dump in the zip.
+    pub with_dump: bool,
     /// The data folder (the title's folders with `crashes.log`); `None`: as
     /// `zip-logs` finds it.
     pub data: Option<PathBuf>,
@@ -81,26 +88,37 @@ pub(crate) fn run(args: Args) -> Result<()> {
             root.join("logs")
         }
     });
+    let config = clancy_core::Config::load().ok();
     let data_dirs: Vec<PathBuf> = match &args.data {
         Some(dir) => vec![dir.clone()],
         None => {
-            let configured = clancy_core::Config::load().ok().map(|c| c.data_dir);
             let env_set = clancy_core::config::env_path("CLANCY_DATA_DIR").is_some();
+            let configured = config.as_ref().map(|c| c.data_dir.clone());
             crate::ziplogs::data_dirs(configured, env_set, &root).into_iter().map(|(_, d)| d).collect()
         }
     };
     let titles = title_logs(&data_dirs);
-    let redactor = Redactor::from_env();
+    let redactor = Redactor::from_env(&Folders {
+        clancy: Some(root.clone()),
+        data: data_dirs.clone(),
+        cache: config.as_ref().map(|c| c.cache_dir.clone()),
+        logs: Some(logs_dir.clone()),
+        game: config.as_ref().and_then(|c| c.game_dir.clone()),
+    });
 
     if args.list {
         let mut all: Vec<&Entry> = titles.iter().flat_map(|t| &t.entries).filter(|e| e.is_clancy()).collect();
         all.sort_by_key(|e| std::cmp::Reverse(e.when));
         let mut out = std::io::stdout().lock();
         for e in all.into_iter().take(LISTED) {
-            let head = crashlog::cut(&redactor.text(e.what()), 200);
-            writeln!(out, "crash\t{}\t{}\t{}", e.id(), e.build.as_deref().unwrap_or("-"), body::one_line(&head))?;
+            let build = e.build.as_deref().and_then(public::build);
+            writeln!(out, "crash\t{}\t{}\t{}", e.id(), build.as_deref().unwrap_or("-"), body::one_line(&public::head(e)))?;
         }
         return Ok(());
+    }
+    // Said before the work: a file that is there is never written over.
+    if let Some(out) = args.out.as_ref().filter(|p| p.symlink_metadata().is_ok()) {
+        anyhow::bail!("{} is already there: it was left as it is, choose another name", out.display());
     }
 
     // The crash, and the title's folder it is in.
@@ -155,25 +173,31 @@ pub(crate) fn run(args: Args) -> Result<()> {
     };
     let problems = play_text
         .as_ref()
-        .map(|(text, _)| session::last_problems(&redactor.text(tail_of(text, PROBLEMS_FROM)), PROBLEMS, 240))
+        .map(|(text, _)| public::log(&session::problems(tail_of(text, PROBLEMS_FROM)), PROBLEMS))
         .unwrap_or_default();
     let display_log = play_text.as_ref().map(|(text, _)| session::display_facts(text)).unwrap_or_default();
 
-    // The crash dump, when it is this crash's.
+    // The crash dump, when it is this crash's and it was asked for.
     let dump_path = title_dir.as_ref().map(|d| d.join("crash.dmp"));
     let mut dump_note = None;
+    let mut dump_there = false;
     let dump_taken = match (&dump_path, crash) {
         (None, _) | (_, None) => Taken::No("no crash dump: no crash entry".into()),
         (Some(path), Some(c)) => match fs::metadata(path) {
             Err(_) => Taken::No("no crash dump was written for this crash".into()),
             Ok(m) if m.len() > DUMP_MOST => Taken::No(format!("the crash dump is {} MB, too large", m.len() >> 20)),
             Ok(_) => match fs::read(path) {
-                Err(e) => Taken::No(format!("the crash dump could not be read: {e}")),
+                Err(_) => Taken::No("the crash dump could not be read".into()),
                 Ok(mut bytes) => match session::dump_facts(&bytes) {
                     Some(facts) if session::dump_of(&facts, c.when, c.pid) => {
-                        dump_note = Some(dump_line(&facts, bytes.len()));
-                        redactor.binary(&mut bytes);
-                        Taken::Yes(bytes)
+                        dump_there = true;
+                        if args.with_dump {
+                            dump_note = Some(dump_line(&facts, bytes.len()));
+                            redactor.binary(&mut bytes);
+                            Taken::Yes(bytes)
+                        } else {
+                            Taken::No("there is a crash dump, and it was not asked for (--with-dump)".into())
+                        }
                     }
                     Some(_) => Taken::No("the crash dump there is of another crash".into()),
                     None => Taken::No("crash.dmp is not a crash dump".into()),
@@ -188,36 +212,37 @@ pub(crate) fn run(args: Args) -> Result<()> {
     let cwd = std::env::current_dir().ok();
     let controls = crate::ziplogs::controls_file(explicit.as_deref(), &root, &bin_dir, cwd.as_deref(), title_dir.as_deref());
 
-    // The hardware: the run's log, else as it is now.
+    // The hardware: the run's log, else as it is now; each made again from
+    // its known parts.
     let header = out_text.as_deref().map(session::header_facts).unwrap_or_default();
-    let fact = |key: &str| header.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
-    let mut hardware: Vec<(String, String)> = Vec::new();
-    let mut now_lines: Option<Vec<String>> = None;
-    let mut now = |key: &str| -> Option<String> {
-        let lines = now_lines.get_or_insert_with(crate::header::system_lines_now);
-        lines.iter().find_map(|l| l.strip_prefix(key).filter(|r| r.starts_with("  ")).map(|r| format!("{} (now)", r.trim())))
+    let fact = |key: &str| header.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+    let now_lines = std::cell::OnceCell::new();
+    let known_or_now = |key: &str, made: fn(&str) -> Option<String>| -> String {
+        let now = || {
+            let lines: &Vec<String> = now_lines.get_or_init(crate::header::system_lines_now);
+            lines.iter().find_map(|l| l.strip_prefix(key).filter(|r| r.starts_with("  "))).and_then(|r| made(r.trim())).map(|v| format!("{v} (now)"))
+        };
+        fact(key).and_then(made).or_else(now).unwrap_or_else(|| "unknown".into())
     };
     let this_build = crate::header::build_name();
+    let crash_build = crash.and_then(|c| c.build.as_deref()).and_then(public::build);
     let clancy = fact("clancy")
-        .or_else(|| crash.and_then(|c| c.build.clone()).map(|b| format!("build {b}")))
-        .unwrap_or_else(|| format!("build {this_build} (this clancy.exe; the crash's build is not known)"));
-    hardware.push(("Clancy".into(), clancy));
-    let game = match (fact("build"), fact("console")) {
-        (Some(b), Some(c)) => Some(format!("{b}, {c}")),
-        (b, c) => b.or(c),
-    };
-    if let Some(game) = game {
+        .and_then(public::clancy)
+        .or_else(|| crash_build.clone())
+        .unwrap_or_else(|| format!("{this_build} (this clancy.exe; the crash's build is not known)"));
+    let mut hardware: Vec<(String, String)> = vec![("Clancy".into(), clancy)];
+    if let Some(game) = public::game(fact("build"), fact("console")) {
         hardware.push(("Game".into(), game));
     }
-    let gpu = fact("gpu").or_else(gpu_now).unwrap_or_else(|| "unknown".into());
-    hardware.push(("GPU".into(), gpu));
-    hardware.push(("CPU".into(), fact("cpu").or_else(|| now("cpu")).unwrap_or_else(|| "unknown".into())));
-    hardware.push(("RAM".into(), fact("memory").or_else(|| now("memory")).unwrap_or_else(|| "unknown".into())));
-    hardware.push(("Windows".into(), fact("os").or_else(|| now("os")).unwrap_or_else(|| "unknown".into())));
-    if let Some(resolution) = fact("resolution") {
+    let gpu = fact("gpu").and_then(public::gpu).or_else(|| gpu_now().and_then(|g| public::gpu(&g)).map(|g| format!("{g} (now)")));
+    hardware.push(("GPU".into(), gpu.unwrap_or_else(|| "unknown".into())));
+    hardware.push(("CPU".into(), known_or_now("cpu", public::cpu)));
+    hardware.push(("RAM".into(), known_or_now("memory", public::memory)));
+    hardware.push(("Windows".into(), known_or_now("os", public::windows)));
+    if let Some(resolution) = fact("resolution").and_then(public::resolution) {
         hardware.push(("Resolution".into(), resolution));
     }
-    let outputs: Vec<String> = clancy_gpu::hdr::outputs().iter().map(output_line).collect();
+    let outputs: Vec<String> = clancy_gpu::hdr::outputs().iter().enumerate().map(|(i, o)| output_line(i + 1, o)).collect();
     let mut display: Vec<String> = Vec::new();
     if !outputs.is_empty() {
         display.push(format!("now {}", outputs.join(", ")));
@@ -228,7 +253,6 @@ pub(crate) fn run(args: Args) -> Result<()> {
     if !display.is_empty() {
         hardware.push(("Display".into(), display.join("; ")));
     }
-    let hardware: Vec<(String, String)> = hardware.into_iter().map(|(k, v)| (k, redactor.text(&v))).collect();
 
     // The crash: its place, what is known of it, its lines.
     let id = crash.map_or_else(|| "none".to_owned(), Entry::id);
@@ -237,22 +261,21 @@ pub(crate) fn run(args: Args) -> Result<()> {
         .as_ref()
         .and_then(|p| known::find(p, crash.and_then(|c| c.build.as_deref())))
         .or_else(|| crash.and_then(crashlog::fault_before).and_then(|p| known::find(&p, crash.and_then(|c| c.build.as_deref()))));
-    let known_note = known.map(|k| known::note(k, crash.and_then(|c| c.build.as_deref())));
+    let known_note = known.map(|k| known::note(k, crash_build.as_deref()));
     let code = crash.and_then(crashlog::exception_code);
+    // A panic before it is the cause: of a crash that followed from it, and
+    // of the panic Rust ends the process with.
+    let all_entries: Vec<Entry> = titles.iter().flat_map(|t| t.entries.clone()).collect();
+    let panic = crash.and_then(|c| crashlog::leading_panic(&all_entries, c));
     let mut entry_lines: Vec<String> = Vec::new();
     if let Some(c) = crash {
-        let titles_entries: Vec<Entry> = titles.iter().flat_map(|t| t.entries.clone()).collect();
-        if let Some(panic) = crashlog::leading_panic(&titles_entries, c) {
+        if let Some(panic) = panic {
             entry_lines.push(format!("(a panic of the same process {} s before it:)", c.when - panic.when));
-            entry_lines.extend(crashlog::summary_lines(panic));
+            entry_lines.extend(public::entry(panic));
             entry_lines.push("(then:)".into());
         }
-        entry_lines.extend(crashlog::summary_lines(c));
-        if let Some(code) = code.and_then(crashlog::code_name) {
-            entry_lines.insert(0, format!("(exception: {code})"));
-        }
+        entry_lines.extend(public::entry(c));
     }
-    let entry_lines: Vec<String> = entry_lines.iter().map(|l| redactor.text(l)).collect();
 
     let mut facts = hardware.clone();
     if let Some(c) = crash {
@@ -269,31 +292,47 @@ pub(crate) fn run(args: Args) -> Result<()> {
     if crash.is_none() {
         missing.push("no crash entry in crashes.log: the zip has the last run's logs".into());
     }
-    let out_path = args.out.clone().unwrap_or_else(|| logs_dir.join(format!("clancy-crash-{id}.zip")));
-    let zip_name = out_path.file_name().map_or_else(|| "the zip".into(), |n| n.to_string_lossy().into_owned());
+    let out_path = match &args.out {
+        Some(out) => out.clone(),
+        None => free_path(&logs_dir, &id),
+    };
+    // The name of our making only: another may say who the player is.
+    let zip_name = match &args.out {
+        Some(_) => "the zip the launcher made".to_owned(),
+        None => format!("the zip `{}`", out_path.file_name().unwrap_or_default().to_string_lossy()),
+    };
     let report = body::Report {
         facts,
-        address: place.as_ref().map(crashlog::Place::short),
+        address: place.as_ref().map(public::place),
         known: known_note.clone(),
         entry: entry_lines,
         log: problems,
         zip_name,
         missing,
+        dump: matches!(dump_taken, Taken::Yes(_)),
     };
-    let what = crash.map(|c| redactor.text(&title_what(c)));
+    let cause = crash.map(|c| match panic {
+        Some(panic) if c.is_second_panic() => panic,
+        _ => c,
+    });
+    let what = cause.map(public::head);
     let code_text = code.map(|c| format!("{c:#010x}"));
-    let title = body::title(
-        crash.and_then(|c| c.build.as_deref()).or(Some(this_build)),
+    // (Made of known fields; through the redactor besides.)
+    let title = redactor.text(&body::title(
+        crash_build.as_deref().or(Some(this_build)),
         what.as_deref(),
         report.address.as_deref(),
         code_text.as_deref(),
-    );
-    let text = body::body(&report, &title);
+    ));
+    let text = redactor.text(&body::body(&report, &title));
     let query = body::query(&title, &text);
+    let notice = body::notice(report.dump);
 
     // The zip.
-    entries.push(("summary.md".into(), format!("# {title}\n\n{}", body::full(&report)).into_bytes()));
-    entries.push(("hardware.txt".into(), hardware.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect::<String>().into_bytes()));
+    let summary = format!("> {notice}\n\n# {title}\n\n{}", redactor.text(&body::full(&report)));
+    entries.push(("summary.md".into(), summary.into_bytes()));
+    let hardware: String = hardware.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
+    entries.push(("hardware.txt".into(), redactor.text(&hardware).into_bytes()));
     entries.push(("version.txt".into(), format!("clancy {this_build}, commit {}\n", crate::header::commit()).into_bytes()));
     if let Some(c) = crash {
         let same_run = |e: &Entry| e.pid.is_some() && e.pid == c.pid && (c.when - e.when).abs() < 24 * 3600;
@@ -325,7 +364,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
             entries.push((name.to_owned(), redactor.text(&crate::ziplogs::decode_text(&bytes)).into_bytes()));
         }
     }
-    write_zip_replacing(&out_path, &entries)?;
+    write_new_zip(&out_path, &entries)?;
 
     let mut out = std::io::stdout().lock();
     let mut say = |key: &str, value: &str| writeln!(out, "{key}\t{}", body::one_line(value));
@@ -341,6 +380,8 @@ pub(crate) fn run(args: Args) -> Result<()> {
     for (name, state) in &status {
         say(name, state)?;
     }
+    say("dump_available", if dump_there { "yes" } else { "no" })?;
+    say("notice", &notice)?;
     for (name, _) in &entries {
         say("in_zip", name)?;
     }
@@ -388,13 +429,14 @@ fn read_log(path: &Path) -> Option<(String, Option<i64>)> {
     } else {
         let mut head = vec![0u8; LOG_HEAD as usize];
         file.read_exact(&mut head).ok()?;
-        file.seek(SeekFrom::Start(len - LOG_TAIL)).ok()?;
-        let mut tail = Vec::new();
+        // (From an even byte, and with the head's mark, for a UTF-16 file.)
+        file.seek(SeekFrom::Start((len - LOG_TAIL) & !1)).ok()?;
+        let mark = head.get(..2).filter(|m| matches!(m, [0xff, 0xfe] | [0xfe, 0xff])).map(<[u8]>::to_vec);
+        let mut tail = mark.unwrap_or_default();
         file.read_to_end(&mut tail).ok()?;
-        let mut b = head;
-        b.extend(format!("\n[... {} MB of the log left out here ...]\n", (len - LOG_HEAD - LOG_TAIL) >> 20).bytes());
-        b.extend(tail);
-        b
+        let left = (len - LOG_HEAD - LOG_TAIL) >> 20;
+        let decode = crate::ziplogs::decode_text;
+        return Some((format!("{}\n[... {left} MB of the log left out here ...]\n{}", decode(&head), decode(&tail)), created));
     };
     Some((crate::ziplogs::decode_text(&bytes), created))
 }
@@ -429,22 +471,21 @@ fn tail_of(text: &str, most: usize) -> &str {
 fn gpu_now() -> Option<String> {
     let (name, bytes, vendor, _, _, _, card, _) = clancy_hle::host_adapter()?;
     let driver = card.driver.as_deref().map_or_else(String::new, |d| format!(", driver {d}"));
-    Some(format!("{name} (vendor {vendor:#06x}){driver}, {} MB of its own memory (now)", bytes >> 20))
+    Some(format!("{name} (vendor {vendor:#06x}){driver}, {} MB of its own memory", bytes >> 20))
 }
 
-/// A monitor as the report says it (`DISPLAY1 2560x1440 144 Hz, HDR off`).
-fn output_line(o: &clancy_gpu::hdr::OutputFacts) -> String {
+/// The `n`th monitor as the report says it (`monitor 1 2560x1440 144 Hz, HDR off`).
+fn output_line(n: usize, o: &clancy_gpu::hdr::OutputFacts) -> String {
     let hz = o.refresh_hz.map_or_else(String::new, |hz| format!(" {hz} Hz"));
     let hdr = if o.hdr { format!(", HDR on (peak {:.0} nits)", o.max_nits) } else { ", HDR off".to_owned() };
-    // `\\.\DISPLAY1` as `DISPLAY1`: the backslashes mean nothing to a reader, and markdown eats them.
-    format!("{} {}x{}{hz}{hdr}", o.device.trim_start_matches(['\\', '.']), o.width, o.height)
+    format!("monitor {n} {}x{}{hz}{hdr}", o.width, o.height)
 }
 
 /// What a dump holds, in a line.
 fn dump_line(facts: &session::DumpFacts, bytes: usize) -> String {
     let code = match facts.code {
-        Some(c) if c == clancy_loader::CRASH_DUMP_PANIC => "a panic".to_owned(),
-        Some(c) if c == clancy_loader::CRASH_DUMP_FAILURE => "a failure that ended the run".to_owned(),
+        Some(c) if c == clancy_loader::crashdump::PANIC => "a panic".to_owned(),
+        Some(c) if c == clancy_loader::crashdump::FAILURE => "a failure that ended the run".to_owned(),
         Some(c) => format!("exception {c:#010x}"),
         None => "no exception".to_owned(),
     };
@@ -452,32 +493,51 @@ fn dump_line(facts: &session::DumpFacts, bytes: usize) -> String {
     format!("crash.dmp in the zip ({} KB, of {code}{threads})", bytes.div_ceil(1024))
 }
 
-/// The crash's line for the title: a panic's with its message, which the
-/// line after it holds.
-fn title_what(entry: &Entry) -> String {
-    let what = entry.what().to_owned();
-    if entry.is_panic()
-        && what.ends_with(':')
-        && let Some(message) = entry.lines.iter().skip(1).map(|l| l.trim()).find(|l| !l.is_empty())
-    {
-        return format!("{what} {message}");
-    }
-    what
+/// `clancy-crash-<id>.zip` in `dir`, or the first of `-2`, `-3`... that is
+/// not there.
+fn free_path(dir: &Path, id: &str) -> PathBuf {
+    let first = dir.join(format!("clancy-crash-{id}.zip"));
+    let others = (2..1000).map(|n| dir.join(format!("clancy-crash-{id}-{n}.zip")));
+    std::iter::once(first.clone()).chain(others).find(|p| p.symlink_metadata().is_err()).unwrap_or(first)
 }
 
-/// Writes the zip at `dest` (deflated where that makes an entry smaller),
-/// through a file beside it renamed over any earlier one.
-fn write_zip_replacing(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
+/// Writes the zip at `dest`, a file made here: one already there is an
+/// error and stays as it is. A zip cut short is taken away again.
+fn write_new_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
     }
-    let part = dest.with_extension("zip.part");
-    let _ = fs::remove_file(&part);
-    let written = zip::write(&part, entries).and_then(|()| fs::rename(&part, dest).with_context(|| format!("writing {}", dest.display())));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .with_context(|| format!("{} could not be made (a file already there is left as it is)", dest.display()))?;
+    let written = zip::write(file, entries).with_context(|| format!("writing {}", dest.display()));
     if written.is_err() {
-        let _ = fs::remove_file(&part);
+        // (Ours: made above.)
+        let _ = fs::remove_file(dest);
     }
     written
+}
+
+#[cfg(test)]
+#[test]
+fn a_zip_never_takes_the_place_of_a_file() {
+    let dir = std::env::temp_dir().join(format!("clancy-report-new-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let (mine, part) = (dir.join("contract.docx"), dir.join("contract.zip.part"));
+    fs::write(&mine, "mine").unwrap();
+    fs::write(&part, "mine too").unwrap();
+    let entries = [("a.txt".to_owned(), b"x".to_vec())];
+    assert!(write_new_zip(&mine, &entries).is_err());
+    assert!(write_new_zip(&dir.join("contract.zip"), &entries).is_ok());
+    assert!(write_new_zip(&dir.join("contract.zip"), &entries).is_err(), "not even one of ours");
+    assert_eq!((fs::read(&mine).unwrap(), fs::read(&part).unwrap()), (b"mine".to_vec(), b"mine too".to_vec()));
+    let first = free_path(&dir, "1-2");
+    assert!(first.ends_with("clancy-crash-1-2.zip"));
+    fs::write(&first, "").unwrap();
+    assert!(free_path(&dir, "1-2").ends_with("clancy-crash-1-2-2.zip"));
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 mod zip {
@@ -485,7 +545,6 @@ mod zip {
 
     use anyhow::{Context, Result};
     use std::io::Write;
-    use std::path::Path;
 
     /// An entry's data as it goes in: deflated if that is smaller, with its
     /// method (8 deflate, 0 store).
@@ -501,14 +560,12 @@ mod zip {
         }
     }
 
-    pub(super) fn write(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
+    pub(super) fn write(file: std::fs::File, entries: &[(String, Vec<u8>)]) -> Result<()> {
         let packed: Vec<(u16, Vec<u8>)> = entries.iter().map(|(_, d)| packed(d)).collect();
         let sizes: Vec<(&str, usize)> = entries.iter().zip(&packed).map(|((n, _), (_, p))| (n.as_str(), p.len())).collect();
         // The sizes and the offsets must fit a classic zip.
         crate::ziplogs::validate_zip_sizes(&sizes)?;
-        let mut f = std::io::BufWriter::new(
-            std::fs::OpenOptions::new().write(true).create_new(true).open(dest).with_context(|| format!("creating {}", dest.display()))?,
-        );
+        let mut f = std::io::BufWriter::new(file);
         let mut central = Vec::new();
         let mut offset = 0u32;
         const UTF8_NAMES: u16 = 1 << 11;
@@ -576,9 +633,8 @@ mod zip {
             let text = "a line of a log, said again\n".repeat(500).into_bytes();
             let noise: Vec<u8> = (0..64u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
             let entries = vec![("logs/play.log".to_owned(), text.clone()), ("x.bin".to_owned(), noise.clone())];
-            super::write(&dest, &entries).unwrap();
+            super::write(std::fs::File::create_new(&dest).unwrap(), &entries).unwrap();
             let zip = std::fs::read(&dest).unwrap();
-            assert!(super::write(&dest, &entries).is_err(), "an existing file is not written over");
             std::fs::remove_dir_all(&dir).unwrap();
             let mut at = 0;
             let mut got = Vec::new();
