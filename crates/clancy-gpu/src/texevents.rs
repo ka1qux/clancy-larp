@@ -1772,9 +1772,19 @@ pub(crate) fn left(view: &View) {
 }
 
 /// The entry at `address` is another's, or none, from now on: a staged view
-/// of it (`crate::descriptor::stage`) is made again at its next use.
+/// of it (`crate::descriptor::stage`) is made again at its next use. A mip
+/// handle's, with `CLANCY_MIP_CHANGES_APART` on, apart from the changes of
+/// buffer memory (`stage::mips_changed`).
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    told_as(address, crate::descriptor::stage::mips_apart());
+}
+
+fn told_as(address: u64, mips_apart: bool) {
+    if mips_apart && crate::mips::is_handle(address) {
+        crate::descriptor::stage::mips_changed(&[address]);
+    } else {
+        crate::descriptor::stage::changed(address, address + 1);
+    }
 }
 
 /// Why [`lookup`] found no host texture for a record.
@@ -2882,31 +2892,72 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
-        }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
-    });
-    if made {
+    if with_registry(|r| handle_sent_in(r, handle, hosted)) {
         told(handle);
     }
+}
+
+/// [`handle_sent`] of each of a drain's `sent`, in the order they were
+/// exchanged, all under one lock of the registry, and the handles whose
+/// entry changed told together after it, each once
+/// (`stage::mips_changed`): with `CLANCY_MIP_CHANGES_APART` on
+/// (`Host::mips_send`).
+pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
+    if sent.is_empty() {
+        return;
+    }
+    let mut changed = with_registry(|r| {
+        let mut changed = Vec::new();
+        for (handle, hosted) in sent {
+            // (Nothing waits: none of them is any handle's next entry.)
+            if r.waiting.is_empty() {
+                break;
+            }
+            if handle_sent_in(r, *handle, hosted) {
+                changed.push(*handle);
+            }
+        }
+        changed
+    });
+    // A handle that moved more than once in the drain: only its last entry
+    // can be found from here on.
+    distinct(&mut changed);
+    crate::descriptor::stage::mips_changed(&changed);
+}
+
+/// Under the registry's lock: if `hosted` waits behind `handle`'s entry, it
+/// is the entry from now on, and those that waited before it are passed
+/// over ([`handle_sent`]). Whether the entry changed.
+fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
+    let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
+    let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+    if waiting.is_empty() {
+        r.waiting.remove(&handle);
+    }
+    let Some(entry) = ahead.pop() else { return false };
+    add(HANDLE_PASSED, ahead.len() as u64);
+    for e in ahead {
+        e.hosted.leave();
+    }
+    // (The handle's entry leaves only at its release, which takes
+    // those waiting with it.)
+    let Some(shown) = r.entries.get_mut(&handle) else {
+        entry.hosted.leave();
+        return false;
+    };
+    std::mem::replace(shown, entry).hosted.leave();
+    add(HANDLE_SENT, 1);
+    true
+}
+
+/// Keeps the first of each value of `values`, in order.
+fn distinct(values: &mut Vec<u64>) {
+    if values.len() < 2 {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(values.len());
+    values.retain(|v| seen.insert(*v));
 }
 
 /// The title slots whose host slot shows a texture of the entry at
@@ -5229,6 +5280,111 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod mip_change_tests {
+    use super::*;
+
+    fn hosted() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: Default::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            making: Mutex::new(()),
+            ahead: OnceLock::new(),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            heap: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        })
+    }
+
+    #[test]
+    fn a_handle_is_told_apart_only_with_the_switch_and_an_address_never() {
+        use crate::descriptor::stage;
+        let handle = crate::mips::HANDLE | 8 << 24 | 0x81;
+        // (Other tests tell changes of buffers side by side: the count may
+        // move between two reads, but not every time.)
+        let quiet = (0..64).any(|_| {
+            let before = stage::seq();
+            told_as(handle, true);
+            stage::seq() == before
+        });
+        assert!(quiet, "a handle told apart moved the count every time");
+        let before = stage::seq();
+        told_as(handle, false);
+        assert!(stage::seq() > before);
+        let before = stage::seq();
+        told_as(0x7700_0000, true);
+        assert!(stage::seq() > before);
+    }
+
+    #[test]
+    fn a_sent_texture_becomes_the_entry_only_where_it_waits_and_passes_those_before_it() {
+        let mut registry = Registry::default();
+        let handle = crate::mips::HANDLE | 9 << 24 | 0x91;
+        // One linear RGBA8 level of 64 by 64.
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).expect("a shape of the test's description"));
+        let entry = |hosted: &Arc<Hosted>, serial| {
+            hosted.enter();
+            Entry {
+                key,
+                first: 0,
+                serial,
+                kind: LEVELS,
+                shape: shape.clone(),
+                hosted: hosted.clone(),
+                hash: None,
+                frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            }
+        };
+        let (old, passed, shown, later) = (hosted(), hosted(), hosted(), hosted());
+        registry.entries.insert(handle, entry(&old, 1));
+        registry.waiting.insert(handle, vec![entry(&passed, 2), entry(&shown, 3), entry(&later, 4)]);
+        // Not one that waits: nothing changes.
+        assert!(!handle_sent_in(&mut registry, handle, &hosted()));
+        assert_eq!(registry.entries[&handle].serial, 1);
+        assert_eq!(registry.waiting[&handle].len(), 3);
+        assert!(handle_sent_in(&mut registry, handle, &shown));
+        assert_eq!(registry.entries[&handle].serial, 3);
+        assert_eq!(registry.waiting[&handle].len(), 1);
+        assert!(old.left.load(Relaxed) && passed.left.load(Relaxed));
+        assert!(!shown.left.load(Relaxed) && !later.left.load(Relaxed));
+        // Passed over already.
+        assert!(!handle_sent_in(&mut registry, handle, &passed));
+        assert!(handle_sent_in(&mut registry, handle, &later));
+        assert_eq!(registry.entries[&handle].serial, 4);
+        assert!(registry.waiting.is_empty());
+        assert!(shown.left.load(Relaxed) && !later.left.load(Relaxed));
+        // A handle with no entry: the one sent leaves.
+        let orphan = hosted();
+        registry.waiting.insert(handle + 1, vec![entry(&orphan, 5)]);
+        assert!(!handle_sent_in(&mut registry, handle + 1, &orphan));
+        assert!(orphan.left.load(Relaxed));
+    }
+
+    #[test]
+    fn a_drains_handles_are_told_once_each_in_their_first_order() {
+        let mut few = vec![5, 2, 5, 3, 2];
+        distinct(&mut few);
+        assert_eq!(few, [5, 2, 3]);
+        let mut one = vec![7];
+        distinct(&mut one);
+        assert_eq!(one, [7]);
+        let mut burst: Vec<u64> = (0..6904).map(|i| i % 2048).collect();
+        distinct(&mut burst);
+        assert!(burst.into_iter().eq(0..2048));
     }
 }
 

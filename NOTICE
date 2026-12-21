@@ -967,6 +967,19 @@ code came from:
   credits it to LarpCeption v2 (https://github.com/larpalpatin/LarpCeption,
   commit a5213351 by REA, GPL-3.0), Delusion 2.0.0 by DelusionalWizard and
   larp frontier by cuddlyblanket.
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), commit bc10254
+  (v0.6.2) by skuzadev, after MrHumanRebel's pull request #5698 to larp
+  (https://github.com/larpcity/larp), GPL-3.0-or-later, in 2.0: a mip
+  handle's exchange told to the staged views apart from the changes of
+  buffer memory, by versions of their own in stripes, so the count the draw
+  states' answers of buffer copies stand on does not move and the log of
+  changes is not filled; the index's search for views of handles alone; a
+  view of a handle made while its handle changed found by its version; a
+  drain's exchanges under one lock of the registry and told once each
+  (crates/clancy-gpu/src/descriptor/stage.rs mips_changed, meeting_mips,
+  met_while_made; src/texevents.rs handles_sent; src/host.rs mips_send),
+  behind CLANCY_MIP_CHANGES_APART. Its bound on the search of the log (the
+  log here is as short) and its other streaming work were not taken.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
