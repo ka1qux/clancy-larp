@@ -93,7 +93,6 @@ struct Node {
     addr_prev: u16,
     free_next: u16,
     free_prev: u16,
-    offset: u32,
     size: u32,
 }
 
@@ -101,7 +100,7 @@ impl Node {
     fn read(b: &[u8]) -> Self {
         let u16_at = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
         let u32_at = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-        Self { addr_next: u16_at(0), addr_prev: u16_at(2), free_next: u16_at(4), free_prev: u16_at(6), offset: u32_at(8), size: u32_at(12) }
+        Self { addr_next: u16_at(0), addr_prev: u16_at(2), free_next: u16_at(4), free_prev: u16_at(6), size: u32_at(12) }
     }
 
     /// In neither list: an unused node, or one the free has nothing to do with.
@@ -385,7 +384,7 @@ fn wanted(value: Option<&str>) -> bool {
 /// # Safety
 /// The image of build 1.0.2.1 is mapped at `base`.
 unsafe fn differs(base: usize) -> Option<usize> {
-    let mut sites: Vec<(usize, &[u8])> = vec![(FIRST_FIT, &FIT_ENTRY), (LAST_FIT, &FIT_ENTRY), (FREE, &FREE_ENTRY)];
+    let mut sites: Vec<(usize, &[u8])> = vec![(FIRST_FIT, &FIT_ENTRY[..]), (LAST_FIT, &FIT_ENTRY[..]), (FREE, &FREE_ENTRY[..])];
     sites.extend(LOADS.iter().map(|&(rva, bytes, _)| (rva, bytes)));
     sites.extend(WALKS);
     // SAFETY: inside the mapped image, by contract.
@@ -599,10 +598,11 @@ mod tests {
                 let got = f(2, u64::from(size)) & 0xFF;
                 assert_eq!(got != 0, want.is_some(), "size {size} last {is_last}");
                 if let Some(block) = want {
+                    let offset = |t: &[u8], node: usize| u32::from_le_bytes(t[node * NODE + 8..node * NODE + 12].try_into().unwrap());
                     let before = Node::read(&sound()[usize::from(block) * NODE..]);
+                    let at = if is_last { offset(&sound(), usize::from(block)) + before.size - size } else { offset(&sound(), usize::from(block)) };
                     let owner = Node::read(&t[2 * NODE..]);
-                    let at = if is_last { before.offset + before.size - size } else { before.offset };
-                    assert_eq!((owner.offset, owner.size), (at, size), "size {size} last {is_last}");
+                    assert_eq!((offset(&t, 2), owner.size), (at, size), "size {size} last {is_last}");
                 }
             }
         }

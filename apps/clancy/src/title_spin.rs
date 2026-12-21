@@ -872,8 +872,11 @@ mod tests {
     #[test]
     fn the_multiple_is_the_title_s() {
         let title = |a: u64, b: u64| -> Option<u64> {
+            if a == 0 || b == 0 {
+                return None;
+            }
             let m = a.wrapping_mul(b) / gcd(a, b);
-            (a != 0 && b != 0 && m != 0).then_some(m)
+            (m != 0).then_some(m)
         };
         let some = [1u64, 2, 4, 8, 16, 0x30, 32, 64, 0x60, 128, 4096, 1 << 20, 1 << 40, 1 << 57, 1 << 58, 1 << 63, 3, 12, 100, 0];
         for &a in &some {
