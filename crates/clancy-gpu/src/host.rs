@@ -4032,9 +4032,8 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         // (what is translated from here on depends on the outcome)
-        if clancy_shader::emit::half_check_wanted() {
-            crate::f16check::run(&device);
-        }
+        // (`f16check::run` returns at once unless CLANCY_NATIVE_F16 is asked on an AMD card)
+        crate::f16check::run(&device);
         if let Some(programs) = clancy_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs,

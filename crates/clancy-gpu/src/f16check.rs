@@ -23,8 +23,12 @@ use windows::Win32::Graphics::Direct3D12::{
 /// The longest a run of one program may take: half a million threads, milliseconds on any card.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// Runs the check on `device`, says the outcome in the log and tells the translator.
+/// Runs the check on `device`, says the outcome in the log and tells the translator; only where
+/// it is asked for (`clancy_shader::emit::half_check_wanted`), else nothing at all.
 pub(crate) fn run(device: &ID3D12Device) {
+    if !clancy_shader::emit::half_check_wanted() {
+        return;
+    }
     let since = Instant::now();
     let outcome = check(device);
     let ms = since.elapsed().as_millis() as u64;
@@ -74,6 +78,16 @@ fn check(device: &ID3D12Device) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
+    /// No start pays for the check but an AMD card's with the switch on.
+    #[test]
+    fn only_an_amd_card_with_the_switch_on_runs_it() {
+        use clancy_shader::emit::half_check_wanted_for as wanted;
+        assert!(wanted(true, Some(true)));
+        for (amd, asked) in [(true, None), (true, Some(false)), (false, None), (false, Some(true)), (false, Some(false))] {
+            assert!(!wanted(amd, asked), "amd {amd}, asked {asked:?}");
+        }
+    }
+
     /// The check on this PC's card, as the layer runs it.
     #[test]
     #[ignore = "runs on the PC's card"]

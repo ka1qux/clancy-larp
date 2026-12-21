@@ -662,10 +662,16 @@ fn native_f16_asked() -> Option<bool> {
     switch_asked(&ASKED, "CLANCY_NATIVE_F16")
 }
 
-/// Whether this host's translations wait on [`f16_check`]: an AMD one with `CLANCY_NATIVE_F16`
-/// asked for. Asked after the host is told ([`set_host_amd`]).
+/// Whether this host runs [`f16_check`] at its start: an AMD one with `CLANCY_NATIVE_F16` asked
+/// on (`1`). Without the switch, set off, or on any other card, never: no start pays for it.
+/// Asked after the host is told ([`set_host_amd`]).
 pub fn half_check_wanted() -> bool {
-    lower::host_is_amd() && native_f16_asked() == Some(true)
+    half_check_wanted_for(lower::host_is_amd(), native_f16_asked())
+}
+
+/// [`half_check_wanted`] for a host that is AMD's or not and a switch asked as `asked`.
+pub fn half_check_wanted_for(amd: bool, asked: Option<bool>) -> bool {
+    amd && asked == Some(true)
 }
 
 static HOST_HALF_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

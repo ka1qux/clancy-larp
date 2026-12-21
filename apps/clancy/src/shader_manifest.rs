@@ -95,9 +95,12 @@ pub(crate) fn stand_in_for(p: &HostProfile) {
 }
 
 /// The variables a translation reads besides the host's device: a profile is checked with each
-/// at its default, as players run.
+/// at its default, as players run. The later switches too (unset, they are not in a profile's
+/// settings, so a run with one would write signatures and epochs no player has), and those that
+/// key only the programs they change.
 fn translation_variables() -> impl Iterator<Item = &'static str> {
-    clancy_shader::SWITCHES.iter().copied().chain([
+    clancy_shader::SWITCHES.iter().chain(clancy_shader::LATER_SWITCHES).copied().chain([
+        "CLANCY_TABLE_CBV",
         "CLANCY_CLAMP_HDR",
         "CLANCY_NO_LIVE_QUADS",
         "CLANCY_RT_OMM",
@@ -460,6 +463,17 @@ mod tests {
         // would give every one the same digest).
         let outputs: BTreeSet<u64> = first.iter().map(|d| d.1).collect();
         assert!(outputs.len() > 1, "{first:x?}");
+    }
+
+    #[test]
+    fn a_release_run_refuses_every_switch_of_the_translation() {
+        let refused: BTreeSet<&str> = translation_variables().collect();
+        for name in clancy_shader::SWITCHES.iter().chain(clancy_shader::LATER_SWITCHES) {
+            assert!(refused.contains(name), "{name}");
+        }
+        for name in ["CLANCY_TABLE_CBV", "CLANCY_NATIVE_F16", "CLANCY_AMD_LEGACY_MUL_MIN", "CLANCY_MESH_COUNTS"] {
+            assert!(refused.contains(name), "{name}");
+        }
     }
 
     #[test]

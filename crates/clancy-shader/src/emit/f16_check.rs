@@ -9,7 +9,8 @@
 //! the code settles: which NaN comes out of an operation on two. The driver orders an
 //! operation's operands as it likes, and the card gives the first NaN's payload and sign: the
 //! 32-bit forms themselves give one or the other by the code around them. There both results
-//! must be quiet NaNs, whichever ([`settled`]).
+//! must be quiet NaNs, whichever, where the operands it reads (not the other halves of the
+//! record) hold two NaNs ([`settled`]).
 //!
 //! The records hold every place a conversion to 16 bits decides at: for each half from zero to
 //! infinity its value, the tie with the next one and the floats on either side of that tie, in
@@ -36,8 +37,14 @@ pub const GROUP: usize = 64;
 pub(super) struct Probe {
     pub name: &'static str,
     pub op: HalfOp,
+    /// The input halves each half of the result reads, a bit each: bit 0 the low half of the
+    /// first pair, 1 its high half, 2 and 3 those of the second ([`settled`]).
+    pub reads: [u8; 2],
     pub code: fn(u8) -> Vec<u32>,
 }
+
+/// [`Probe::reads`] of an operation whose result is compared whole.
+const ALL: [u8; 2] = [0b1111, 0b1111];
 
 const fn vgpr(n: u8) -> u16 {
     256 + n as u16
@@ -137,77 +144,77 @@ fn compares(dst: u8) -> Vec<u32> {
 /// (`lower::checked_half_op`) are kept here for the tests, which say why.
 #[rustfmt::skip]
 pub(super) const PROBES: &[Probe] = &[
-    Probe { name: "v_cvt_f16_f32", op: HalfOp::Narrow, code: |d| cleared(d, vec![vop1(0x0A, d, X)]) },
-    Probe { name: "v_cvt_f16_f32 -|y| into the high half", op: HalfOp::Narrow, code: |d| {
+    Probe { name: "v_cvt_f16_f32", op: HalfOp::Narrow, reads: ALL, code: |d| cleared(d, vec![vop1(0x0A, d, X)]) },
+    Probe { name: "v_cvt_f16_f32 -|y| into the high half", op: HalfOp::Narrow, reads: ALL, code: |d| {
         cleared(d, vop3(0x18A, d, [Y, 0, 0], Mods { opsel: 0b1000, abs: 1, neg: 1, ..PLAIN }))
     } },
-    Probe { name: "v_cvt_f16_f32 mul:2 clamp", op: HalfOp::Narrow, code: |d| {
+    Probe { name: "v_cvt_f16_f32 mul:2 clamp", op: HalfOp::Narrow, reads: ALL, code: |d| {
         cleared(d, vop3(0x18A, d, [X, 0, 0], Mods { omod: 1, clamp: true, ..PLAIN }))
     } },
-    Probe { name: "v_mul_f32, v_cvt_f16_f32", op: HalfOp::Narrow, code: |d| then_narrow(vec![vop2(0x08, SPARE, X, 4)], d) },
-    Probe { name: "v_add_f32, v_cvt_f16_f32", op: HalfOp::Narrow, code: |d| then_narrow(vec![vop2(0x03, SPARE, X, 4)], d) },
-    Probe { name: "v_fma_f32, v_cvt_f16_f32", op: HalfOp::Narrow, code: |d| then_narrow(vop3(0x14B, SPARE, [X, Y, X], PLAIN), d) },
-    Probe { name: "v_cvt_f32_f16", op: HalfOp::Widen, code: |d| vec![vop1(0x0B, d, AB)] },
-    Probe { name: "v_cvt_f32_f16 of the high half, negated", op: HalfOp::Widen, code: |d| {
+    Probe { name: "v_mul_f32, v_cvt_f16_f32", op: HalfOp::Narrow, reads: ALL, code: |d| then_narrow(vec![vop2(0x08, SPARE, X, 4)], d) },
+    Probe { name: "v_add_f32, v_cvt_f16_f32", op: HalfOp::Narrow, reads: ALL, code: |d| then_narrow(vec![vop2(0x03, SPARE, X, 4)], d) },
+    Probe { name: "v_fma_f32, v_cvt_f16_f32", op: HalfOp::Narrow, reads: ALL, code: |d| then_narrow(vop3(0x14B, SPARE, [X, Y, X], PLAIN), d) },
+    Probe { name: "v_cvt_f32_f16", op: HalfOp::Widen, reads: ALL, code: |d| vec![vop1(0x0B, d, AB)] },
+    Probe { name: "v_cvt_f32_f16 of the high half, negated", op: HalfOp::Widen, reads: ALL, code: |d| {
         vop3(0x18B, d, [AB, 0, 0], Mods { opsel: 1, neg: 1, ..PLAIN })
     } },
     // (forms a compiler may take for their operand: a signalling NaN then stays one)
-    Probe { name: "v_cvt_f32_f16, v_cvt_f16_f32", op: HalfOp::Narrow, code: |d| then_narrow(vec![vop1(0x0B, SPARE, AB)], d) },
-    Probe { name: "v_mul_f16 by 1.0", op: HalfOp::Arithmetic, code: |d| cleared(d, vop3(0x135, d, [AB, 242, 0], PLAIN)) },
-    Probe { name: "v_add_f16 of 0", op: HalfOp::Arithmetic, code: |d| cleared(d, vop3(0x132, d, [AB, 0x80, 0], PLAIN)) },
-    Probe { name: "v_max_f16 with itself", op: HalfOp::MinMax, code: |d| cleared(d, vop3(0x139, d, [AB, AB, 0], PLAIN)) },
+    Probe { name: "v_cvt_f32_f16, v_cvt_f16_f32", op: HalfOp::Narrow, reads: ALL, code: |d| then_narrow(vec![vop1(0x0B, SPARE, AB)], d) },
+    Probe { name: "v_mul_f16 by 1.0", op: HalfOp::Arithmetic, reads: [0b0001, 0], code: |d| cleared(d, vop3(0x135, d, [AB, 242, 0], PLAIN)) },
+    Probe { name: "v_add_f16 of 0", op: HalfOp::Arithmetic, reads: [0b0001, 0], code: |d| cleared(d, vop3(0x132, d, [AB, 0x80, 0], PLAIN)) },
+    Probe { name: "v_max_f16 with itself", op: HalfOp::MinMax, reads: [0b0001, 0], code: |d| cleared(d, vop3(0x139, d, [AB, AB, 0], PLAIN)) },
     // x * y + a(16), into the low half
-    Probe { name: "v_fma_mixlo_f16", op: HalfOp::Narrow, code: |d| cleared(d, vop3p(0x21, d, [X, Y, AB], 0, 0b100, (0, 0), false)) },
+    Probe { name: "v_fma_mixlo_f16", op: HalfOp::Narrow, reads: ALL, code: |d| cleared(d, vop3p(0x21, d, [X, Y, AB], 0, 0b100, (0, 0), false)) },
     // a(16) * b(16) + c(16), as an f32
-    Probe { name: "v_fma_mix_f32", op: HalfOp::Widen, code: |d| vop3p(0x20, d, [AB, AB, CD], 0b010, 0b111, (0, 0), false) },
-    Probe { name: "v_add_f16", op: HalfOp::Arithmetic, code: |d| both(0x132, d, PLAIN) },
-    Probe { name: "v_sub_f16", op: HalfOp::Arithmetic, code: |d| both(0x133, d, PLAIN) },
-    Probe { name: "v_subrev_f16 |a|, -b clamp", op: HalfOp::Arithmetic, code: |d| {
+    Probe { name: "v_fma_mix_f32", op: HalfOp::Widen, reads: ALL, code: |d| vop3p(0x20, d, [AB, AB, CD], 0b010, 0b111, (0, 0), false) },
+    Probe { name: "v_add_f16", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x132, d, PLAIN) },
+    Probe { name: "v_sub_f16", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x133, d, PLAIN) },
+    Probe { name: "v_subrev_f16 |a|, -b clamp", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| {
         both(0x134, d, Mods { abs: 1, neg: 2, clamp: true, ..PLAIN })
     } },
-    Probe { name: "v_add_f16 -a, b", op: HalfOp::Arithmetic, code: |d| both(0x132, d, Mods { neg: 1, ..PLAIN }) },
-    Probe { name: "v_add_f16 a, -b", op: HalfOp::Arithmetic, code: |d| both(0x132, d, Mods { neg: 2, ..PLAIN }) },
-    Probe { name: "v_add_f16 -a, -b", op: HalfOp::Arithmetic, code: |d| both(0x132, d, Mods { neg: 3, ..PLAIN }) },
-    Probe { name: "v_sub_f16 -a, b", op: HalfOp::Arithmetic, code: |d| both(0x133, d, Mods { neg: 1, ..PLAIN }) },
-    Probe { name: "v_sub_f16 a, -b", op: HalfOp::Arithmetic, code: |d| both(0x133, d, Mods { neg: 2, ..PLAIN }) },
-    Probe { name: "v_sub_f16 -a, -b", op: HalfOp::Arithmetic, code: |d| both(0x133, d, Mods { neg: 3, ..PLAIN }) },
-    Probe { name: "v_subrev_f16 |a|, b", op: HalfOp::Arithmetic, code: |d| both(0x134, d, Mods { abs: 1, ..PLAIN }) },
-    Probe { name: "v_mul_f16 -a, b", op: HalfOp::Arithmetic, code: |d| both(0x135, d, Mods { neg: 1, ..PLAIN }) },
-    Probe { name: "v_mul_f16 a, -|b|", op: HalfOp::Arithmetic, code: |d| both(0x135, d, Mods { neg: 2, abs: 2, ..PLAIN }) },
-    Probe { name: "v_mul_f16 -a, -b", op: HalfOp::Arithmetic, code: |d| both(0x135, d, Mods { neg: 3, ..PLAIN }) },
-    Probe { name: "v_min_f16 -a, b", op: HalfOp::MinMax, code: |d| both(0x13A, d, Mods { neg: 1, ..PLAIN }) },
-    Probe { name: "v_max_f16 |a|, -b", op: HalfOp::MinMax, code: |d| both(0x139, d, Mods { abs: 1, neg: 2, ..PLAIN }) },
-    Probe { name: "v_pk_mul_f16 of both signs", op: HalfOp::Arithmetic, code: |d| vop3p(0x10, d, [AB, CD, 0], 0, 0b11, (0b01, 0b10), false) },
-    Probe { name: "v_mul_f16", op: HalfOp::Arithmetic, code: |d| both(0x135, d, PLAIN) },
-    Probe { name: "v_mul_f16 -a, |b| clamp", op: HalfOp::Arithmetic, code: |d| {
+    Probe { name: "v_add_f16 -a, b", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x132, d, Mods { neg: 1, ..PLAIN }) },
+    Probe { name: "v_add_f16 a, -b", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x132, d, Mods { neg: 2, ..PLAIN }) },
+    Probe { name: "v_add_f16 -a, -b", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x132, d, Mods { neg: 3, ..PLAIN }) },
+    Probe { name: "v_sub_f16 -a, b", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x133, d, Mods { neg: 1, ..PLAIN }) },
+    Probe { name: "v_sub_f16 a, -b", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x133, d, Mods { neg: 2, ..PLAIN }) },
+    Probe { name: "v_sub_f16 -a, -b", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x133, d, Mods { neg: 3, ..PLAIN }) },
+    Probe { name: "v_subrev_f16 |a|, b", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x134, d, Mods { abs: 1, ..PLAIN }) },
+    Probe { name: "v_mul_f16 -a, b", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x135, d, Mods { neg: 1, ..PLAIN }) },
+    Probe { name: "v_mul_f16 a, -|b|", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x135, d, Mods { neg: 2, abs: 2, ..PLAIN }) },
+    Probe { name: "v_mul_f16 -a, -b", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x135, d, Mods { neg: 3, ..PLAIN }) },
+    Probe { name: "v_min_f16 -a, b", op: HalfOp::MinMax, reads: [0b0011, 0], code: |d| both(0x13A, d, Mods { neg: 1, ..PLAIN }) },
+    Probe { name: "v_max_f16 |a|, -b", op: HalfOp::MinMax, reads: [0b0011, 0], code: |d| both(0x139, d, Mods { abs: 1, neg: 2, ..PLAIN }) },
+    Probe { name: "v_pk_mul_f16 of both signs", op: HalfOp::Arithmetic, reads: [0b0101, 0b1010], code: |d| vop3p(0x10, d, [AB, CD, 0], 0, 0b11, (0b01, 0b10), false) },
+    Probe { name: "v_mul_f16", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| both(0x135, d, PLAIN) },
+    Probe { name: "v_mul_f16 -a, |b| clamp", op: HalfOp::Arithmetic, reads: [0b0011, 0], code: |d| {
         both(0x135, d, Mods { abs: 2, neg: 1, clamp: true, ..PLAIN })
     } },
-    Probe { name: "v_pk_add_f16", op: HalfOp::Arithmetic, code: |d| vop3p(0x0F, d, [AB, CD, 0], 0, 0b11, (0b01, 0b10), false) },
-    Probe { name: "v_pk_mul_f16", op: HalfOp::Arithmetic, code: |d| vop3p(0x10, d, [AB, CD, 0], 0b10, 0b01, (0, 0), false) },
-    Probe { name: "v_min_f16", op: HalfOp::MinMax, code: |d| both(0x13A, d, PLAIN) },
-    Probe { name: "v_max_f16", op: HalfOp::MinMax, code: |d| both(0x139, d, PLAIN) },
-    Probe { name: "v_min3_f16", op: HalfOp::MinMax, code: |d| three(0x351, d, PLAIN) },
-    Probe { name: "v_max3_f16", op: HalfOp::MinMax, code: |d| three(0x354, d, PLAIN) },
-    Probe { name: "v_med3_f16", op: HalfOp::MinMax, code: |d| three(0x357, d, PLAIN) },
-    Probe { name: "v_pk_min_f16", op: HalfOp::MinMax, code: |d| vop3p(0x11, d, [AB, CD, 0], 0, 0b11, (0, 0), false) },
-    Probe { name: "v_pk_max_f16", op: HalfOp::MinMax, code: |d| vop3p(0x12, d, [AB, CD, 0], 0, 0b11, (0, 0), false) },
-    Probe { name: "v_cmp_*_f16", op: HalfOp::Compare, code: compares },
-    Probe { name: "v_fract_f16", op: HalfOp::Whole, code: |d| unary(0x5F, d) },
-    Probe { name: "v_trunc_f16", op: HalfOp::Whole, code: |d| unary(0x5D, d) },
-    Probe { name: "v_floor_f16", op: HalfOp::Whole, code: |d| unary(0x5B, d) },
-    Probe { name: "v_ceil_f16", op: HalfOp::Whole, code: |d| unary(0x5C, d) },
-    Probe { name: "v_rndne_f16", op: HalfOp::Whole, code: |d| unary(0x5E, d) },
-    Probe { name: "v_cvt_f16_u16", op: HalfOp::FromInt, code: |d| unary(0x50, d) },
-    Probe { name: "v_cvt_f16_i16", op: HalfOp::FromInt, code: |d| unary(0x51, d) },
-    Probe { name: "v_fma_f16", op: HalfOp::Fused, code: |d| three(0x34B, d, PLAIN) },
-    Probe { name: "v_pk_fma_f16", op: HalfOp::Fused, code: |d| vop3p(0x0E, d, [AB, CD, AB], 0, 0b111, (0, 0), false) },
-    Probe { name: "v_rcp_f16", op: HalfOp::Estimate, code: |d| unary(0x54, d) },
-    Probe { name: "v_sqrt_f16", op: HalfOp::Estimate, code: |d| unary(0x55, d) },
-    Probe { name: "v_rsq_f16", op: HalfOp::Estimate, code: |d| unary(0x56, d) },
-    Probe { name: "v_log_f16", op: HalfOp::Estimate, code: |d| unary(0x57, d) },
-    Probe { name: "v_exp_f16", op: HalfOp::Estimate, code: |d| unary(0x58, d) },
-    Probe { name: "v_sin_f16", op: HalfOp::Estimate, code: |d| unary(0x60, d) },
-    Probe { name: "v_cos_f16", op: HalfOp::Estimate, code: |d| unary(0x61, d) },
+    Probe { name: "v_pk_add_f16", op: HalfOp::Arithmetic, reads: [0b0101, 0b1010], code: |d| vop3p(0x0F, d, [AB, CD, 0], 0, 0b11, (0b01, 0b10), false) },
+    Probe { name: "v_pk_mul_f16", op: HalfOp::Arithmetic, reads: [0b1001, 0b0110], code: |d| vop3p(0x10, d, [AB, CD, 0], 0b10, 0b01, (0, 0), false) },
+    Probe { name: "v_min_f16", op: HalfOp::MinMax, reads: [0b0011, 0], code: |d| both(0x13A, d, PLAIN) },
+    Probe { name: "v_max_f16", op: HalfOp::MinMax, reads: [0b0011, 0], code: |d| both(0x139, d, PLAIN) },
+    Probe { name: "v_min3_f16", op: HalfOp::MinMax, reads: [0b0111, 0], code: |d| three(0x351, d, PLAIN) },
+    Probe { name: "v_max3_f16", op: HalfOp::MinMax, reads: [0b0111, 0], code: |d| three(0x354, d, PLAIN) },
+    Probe { name: "v_med3_f16", op: HalfOp::MinMax, reads: [0b0111, 0], code: |d| three(0x357, d, PLAIN) },
+    Probe { name: "v_pk_min_f16", op: HalfOp::MinMax, reads: [0b0101, 0b1010], code: |d| vop3p(0x11, d, [AB, CD, 0], 0, 0b11, (0, 0), false) },
+    Probe { name: "v_pk_max_f16", op: HalfOp::MinMax, reads: [0b0101, 0b1010], code: |d| vop3p(0x12, d, [AB, CD, 0], 0, 0b11, (0, 0), false) },
+    Probe { name: "v_cmp_*_f16", op: HalfOp::Compare, reads: ALL, code: compares },
+    Probe { name: "v_fract_f16", op: HalfOp::Whole, reads: ALL, code: |d| unary(0x5F, d) },
+    Probe { name: "v_trunc_f16", op: HalfOp::Whole, reads: ALL, code: |d| unary(0x5D, d) },
+    Probe { name: "v_floor_f16", op: HalfOp::Whole, reads: ALL, code: |d| unary(0x5B, d) },
+    Probe { name: "v_ceil_f16", op: HalfOp::Whole, reads: ALL, code: |d| unary(0x5C, d) },
+    Probe { name: "v_rndne_f16", op: HalfOp::Whole, reads: ALL, code: |d| unary(0x5E, d) },
+    Probe { name: "v_cvt_f16_u16", op: HalfOp::FromInt, reads: ALL, code: |d| unary(0x50, d) },
+    Probe { name: "v_cvt_f16_i16", op: HalfOp::FromInt, reads: ALL, code: |d| unary(0x51, d) },
+    Probe { name: "v_fma_f16", op: HalfOp::Fused, reads: [0b0111, 0], code: |d| three(0x34B, d, PLAIN) },
+    Probe { name: "v_pk_fma_f16", op: HalfOp::Fused, reads: [0b0101, 0b1010], code: |d| vop3p(0x0E, d, [AB, CD, AB], 0, 0b111, (0, 0), false) },
+    Probe { name: "v_rcp_f16", op: HalfOp::Estimate, reads: ALL, code: |d| unary(0x54, d) },
+    Probe { name: "v_sqrt_f16", op: HalfOp::Estimate, reads: ALL, code: |d| unary(0x55, d) },
+    Probe { name: "v_rsq_f16", op: HalfOp::Estimate, reads: ALL, code: |d| unary(0x56, d) },
+    Probe { name: "v_log_f16", op: HalfOp::Estimate, reads: ALL, code: |d| unary(0x57, d) },
+    Probe { name: "v_exp_f16", op: HalfOp::Estimate, reads: ALL, code: |d| unary(0x58, d) },
+    Probe { name: "v_sin_f16", op: HalfOp::Estimate, reads: ALL, code: |d| unary(0x60, d) },
+    Probe { name: "v_cos_f16", op: HalfOp::Estimate, reads: ALL, code: |d| unary(0x61, d) },
 ];
 
 /// A console compute program that runs `body` once a record: the record's inputs in v1 to v4,
@@ -289,14 +296,19 @@ pub fn programs() -> Result<Vec<[HostShader; 2]>, ShaderError> {
         .collect()
 }
 
-/// Whether result `w` of `op` in 32 bits and `h` in 16 say the same for the record's inputs: the
-/// same bits, or, of a sum, a product, a minimum or a maximum of two NaNs, a quiet NaN each.
-fn settled(op: HalfOp, inputs: &[u32], w: u32, h: u32) -> bool {
-    let of_two = matches!(op, HalfOp::Arithmetic | HalfOp::MinMax);
+/// Whether result `w` of `p` in 32 bits and `h` in 16 say the same for the record's inputs: each
+/// half of the result the same bits, or, of a sum, a product, a minimum or a maximum whose
+/// operands (those `p.reads` names, of that half) hold two NaNs or more, a quiet NaN in both.
+/// Of one NaN, or none, the half's own bits.
+fn settled(p: &Probe, inputs: &[u32], w: u32, h: u32) -> bool {
+    let of_two = matches!(p.op, HalfOp::Arithmetic | HalfOp::MinMax);
     let halves = |x: u32| [x & 0xFFFF, x >> 16];
-    let nans = inputs[1..3].iter().flat_map(|&x| halves(x)).filter(|h| h & 0x7FFF > 0x7C00).count();
-    w == h
-        || of_two && nans >= 2 && halves(w).into_iter().zip(halves(h)).all(|(w, h)| w == h || w & h & 0x7E00 == 0x7E00)
+    let operands = [inputs[1] & 0xFFFF, inputs[1] >> 16, inputs[2] & 0xFFFF, inputs[2] >> 16];
+    let (w, h) = (halves(w), halves(h));
+    (0..2).all(|k| {
+        let nans = (0..4).filter(|&i| p.reads[k] >> i & 1 != 0 && operands[i] & 0x7FFF > 0x7C00).count();
+        w[k] == h[k] || of_two && nans >= 2 && w[k] & h[k] & 0x7E00 == 0x7E00
+    })
 }
 
 /// What the results of program pair `pair` say, given the records after each form ran: how many
@@ -315,7 +327,7 @@ pub fn compare(pair: usize, wide: &[u32], half: &[u32]) -> Result<usize, String>
             return Err("the records' inputs did not come back".to_owned());
         }
         for (k, p) in probes.iter().enumerate() {
-            if !settled(p.op, &w[..INPUTS], w[INPUTS + k], h[INPUTS + k]) {
+            if !settled(p, &w[..INPUTS], w[INPUTS + k], h[INPUTS + k]) {
                 differ += 1;
                 first.get_or_insert((p.name, *w, h[INPUTS + k], w[INPUTS + k]));
             }
@@ -455,11 +467,23 @@ mod tests {
         // Of two NaNs, whichever, but quiet; of one, its own bits.
         let one = [0, 0x3C00_7E01, 0, 0];
         let two = [0, 0xFE02_7E01, 0, 0];
-        assert!(settled(HalfOp::Arithmetic, &two, 0x7E01, 0xFE02) && settled(HalfOp::MinMax, &two, 0x7E01, 0xFE02));
-        assert!(!settled(HalfOp::Arithmetic, &two, 0x7E01, 0xFC02), "a signalling one");
-        assert!(!settled(HalfOp::Arithmetic, &two, 0x7E01, 0x3C00), "a number");
-        assert!(!settled(HalfOp::Arithmetic, &one, 0x7E01, 0x7E02));
-        assert!(!settled(HalfOp::Widen, &two, 0x7E01, 0xFE02) && !settled(HalfOp::Compare, &two, 1, 0));
+        let probe = |op, reads| Probe { name: "", op, reads, code: |_| Vec::new() };
+        let (sum, min) = (probe(HalfOp::Arithmetic, [0b0011, 0]), probe(HalfOp::MinMax, [0b0011, 0]));
+        assert!(settled(&sum, &two, 0x7E01, 0xFE02) && settled(&min, &two, 0x7E01, 0xFE02));
+        assert!(!settled(&sum, &two, 0x7E01, 0xFC02), "a signalling one");
+        assert!(!settled(&sum, &two, 0x7E01, 0x3C00), "a number");
+        assert!(!settled(&sum, &one, 0x7E01, 0x7E02));
+        assert!(!settled(&probe(HalfOp::Widen, ALL), &two, 0x7E01, 0xFE02));
+        assert!(!settled(&probe(HalfOp::Compare, ALL), &two, 1, 0));
+        // A NaN in a half the operation does not read is no second NaN.
+        let unread = [0, 0x3C00_7E01, 0x7E03, 0];
+        assert!(!settled(&sum, &unread, 0x7E01, 0x7E02));
+        assert!(settled(&probe(HalfOp::Arithmetic, [0b0101, 0]), &unread, 0x7E01, 0x7E03));
+        // Each half of a packed result by its own operands.
+        let packed = probe(HalfOp::Arithmetic, [0b0101, 0b1010]);
+        let lanes = [0, 0x3C00_7E01, 0x3C00_7E02, 0];
+        assert!(settled(&packed, &lanes, 0x3C00_7E01, 0x3C00_7E02));
+        assert!(!settled(&packed, &lanes, 0x3C00_7E01, 0x3C01_7E02), "the high half has no NaN");
         assert!(compare(0, &[], &[]).is_err());
         assert!(compare(99, &wide, &wide).is_err());
     }
@@ -553,7 +577,7 @@ mod tests {
                     .zip(half.as_chunks::<RECORD>().0)
                     .filter(|(w, h)| w[INPUTS] != h[INPUTS])
                     .collect();
-                let unsettled = differ.iter().filter(|(w, h)| !settled(p.op, &w[..INPUTS], w[INPUTS], h[INPUTS])).count();
+                let unsettled = differ.iter().filter(|(w, h)| !settled(p, &w[..INPUTS], w[INPUTS], h[INPUTS])).count();
                 let nans = differ
                     .iter()
                     .filter(|(w, h)| [w[INPUTS], h[INPUTS]].iter().all(|r| r & 0x7FFF > 0x7C00 || r >> 16 & 0x7FFF > 0x7C00))

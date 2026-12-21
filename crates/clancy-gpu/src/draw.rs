@@ -1161,16 +1161,25 @@ enum At {
 const WINDOW: u64 = clancy_shader::emit::TABLE_WINDOW as u64;
 
 /// The start of the [`WINDOW`] every one of `lists` (byte offset, words read)
-/// lies in, each on 16 bytes; none if no one window holds them so.
+/// lies in, each on 16 bytes; none if no one window holds them so. A list of
+/// which nothing is read lies anywhere (the first window where all are so).
 fn window_of(lists: impl Iterator<Item = (u64, usize)>) -> Option<u64> {
     let mut window = None;
+    let mut any = false;
     for (offset, words) in lists {
+        any = true;
+        if words == 0 {
+            continue;
+        }
         let (first, last) = (offset / WINDOW, (offset + words as u64 * 4 - 1) / WINDOW);
         if offset % 16 != 0 || first != last || *window.get_or_insert(first) != first {
             return None;
         }
     }
-    window.map(|w| w * WINDOW)
+    if window.is_none() && !any {
+        return None;
+    }
+    Some(window.unwrap_or(0) * WINDOW)
 }
 
 /// The first place from `offset` (on 256 bytes) on at which `bytes` bytes, at
@@ -2765,6 +2774,9 @@ mod list_window_tests {
         assert_eq!(of(&[(3 * WINDOW, 16384), (3 * WINDOW + 0x40, 2)]), Some(3 * WINDOW));
         assert_eq!(of(&[(0x104, 4)]), None, "not on a row");
         assert_eq!(of(&[]), None);
+        // A list nothing is read of counts nowhere, even past a window's end.
+        assert_eq!(of(&[(0xFF00, 64), (0x1_0000 + 0x40, 0), (0x5, 0)]), Some(0));
+        assert_eq!(of(&[(0x40, 0)]), Some(0));
     }
 
     #[test]
@@ -6517,9 +6529,11 @@ impl State {
         words: &[u32],
         starts: &mut [Placed],
     ) -> Option<usize> {
+        // (the entries the program reads of a list, as its translation counted them:
+        // `clancy_shader::emit` `lists_fit_a_constant_buffer`; none of a table it names nothing of)
         let read = |p: &Placed| {
             let named = plan.tables.iter().find(|t| t.slot == p.slot).map_or(0, |t| t.named.len());
-            p.len.min(named).max(1)
+            p.len.min(named)
         };
         let lie = |starts: &[Placed], chunk| {
             starts.iter().all(|p| p.chunk == chunk).then(|| window_of(starts.iter().map(|p| (p.offset, read(p)))))?
@@ -6543,6 +6557,11 @@ impl State {
                 let mut at = into_window(offset, all as u64 * 4);
                 for p in starts.iter_mut() {
                     let n = take(p);
+                    if n == 0 {
+                        // Read nowhere: where the others are, nothing copied.
+                        (p.chunk, p.offset) = (chunk, at);
+                        continue;
+                    }
                     {
                         let from: &[u32] = match p.source {
                             Source::Table(table) => &self.built_ref(compute, table).words,
