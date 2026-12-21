@@ -22,6 +22,7 @@ use super::*;
 const SWITCHES: &[&str] = &[
     "skip_intro", "screen_size", "vsync", "even_pacing", "hdr", "anisotropy", "amd_texture_distance", "quality_ultra", "first_person", "invert_y", "ds_triggers", "sdl_pads", "native_keys", "mods",
     "perf_panel", "metrics", "weather_fix", "rt_omm", "pipelines_all", "priority", "mmcss", "store_ultimate", "store_vice_city", "update_tests", "save_backup", "memory_check", "close_on_play",
+    "dlss_int8", "dlss_int8_fg",
 ];
 
 /// What an import changes: the launcher's choices and the game's own options, each with the value
@@ -713,6 +714,32 @@ mod tests {
         assert!(app.queued.is_empty());
         assert_eq!((game(&app, "grass_lod").as_str(), game(&app, "cache_folder").as_str()), ("1", "a"));
         assert_eq!(app.dialogs.pop_front().map(|d| d.text), Some(fmt(app.t("set_import_done"), &["4"])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DLSS INT8 loads DLLs: a file never carries it out, and a file that has it changes nothing of it.
+    #[test]
+    fn the_dlss_int8_package_never_goes_out_nor_comes_in() {
+        let (dir, mut app) = window("share-int8");
+        for (k, v) in [("dlss_int8", "on"), ("dlss_int8_mode", "l-int8"), ("dlss_int8_fg", "on")] {
+            app.s.set(k, v);
+        }
+        let out = dir.join("out.ini");
+        app.export_settings_to(&out);
+        app.dialogs.clear();
+        assert!(!std::fs::read_to_string(&out).unwrap().contains("dlss_int8"));
+        for (k, v) in [("dlss_int8", "off"), ("dlss_int8_mode", "auto-performance"), ("dlss_int8_fg", "off")] {
+            app.s.set(k, v);
+        }
+        let file = dir.join("int8.ini");
+        std::fs::write(&file, "[launcher]\nvsync = on\ndlss_int8 = on\ndlss_int8_mode = l-int8\ndlss_int8_fg = on\n").unwrap();
+        app.import_settings_from(&file);
+        // One change (V-Sync); the three of DLSS INT8 are left.
+        assert_eq!(app.dialogs.front().map(|d| d.text.clone()), Some(fmt(app.t("set_import_ask"), &["1", "3"])));
+        yes(&mut app);
+        assert!(app.s.on("vsync"));
+        assert_eq!((app.s.get("dlss_int8"), app.s.get("dlss_int8_mode"), app.s.get("dlss_int8_fg")), ("off", "auto-performance", "off"));
+        assert!(app.queued.is_empty() && app.task.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{cachesize, caps, clean, controls, keymap, nativekeys, deps, donors, mods, optiscaler, options, play, services, transfer};
+use crate::{cachesize, caps, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, services, transfer};
 
 mod brand;
 mod theme;
@@ -97,6 +97,11 @@ enum Work {
     MoveCache(PathBuf, PathBuf),
     /// OptiScaler (or MFG Unlocker) installed in `bin`; NVIDIA Streamline fetched first (`true`).
     OptiScaler(optiscaler::Part, bool),
+    /// The DLSS INT8 package downloaded and installed beside `clancy.exe`; NVIDIA Streamline fetched
+    /// first (`true`), for its frame generation.
+    DlssInt8(bool),
+    /// The DLSS INT8 package taken out (its switch turned off on the Mods page).
+    DlssInt8Off,
     /// The native keyboard and mouse controls set up in the game's folder (`true`) or taken out;
     /// the second: set up by themselves (said only if it failed).
     NativeKeys(bool, bool),
@@ -164,6 +169,8 @@ enum Then {
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
     OptiScaler(optiscaler::Part),
+    /// The DLSS INT8 package downloaded and installed (the Mods page, after its question).
+    DlssInt8,
     /// Clancy's keys: this layout (Classic, Modern) in use, every key replaced by its own.
     KeysProfile(String),
     /// Clancy's keys: every action back to the keys of its layout.
@@ -346,6 +353,8 @@ pub struct App {
     caps_rx: Option<Receiver<Result<caps::Caps, String>>>,
     /// The Controls page's Clancy's keys.
     keys: KeysView,
+    /// PLAY waits for the DLSS INT8 package's files to be checked off the window's thread ([`dlssint8::warm`]).
+    int8_wait: bool,
 }
 
 /// Clancy's keys as last read: the catalogue (shared, not copied at each frame), or why not.
@@ -450,6 +459,33 @@ fn deps_bundle(agility: bool, fsr: bool, dlss_all: bool, nvidia: bool) -> Vec<de
     sets
 }
 
+/// What PLAY waiting for DLSS INT8's files does at a look ([`App::poll`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Int8Next {
+    Wait,
+    /// Given up: Prepare shaders runs.
+    Stop,
+    /// This folder's game was started meanwhile: asked about, as PLAY does.
+    Running,
+    /// PLAY goes on from after the wait.
+    Play,
+}
+
+/// `known`: the files' answer is there; `warming`: their check still runs; `preparing`: Prepare
+/// shaders runs; `running`: this folder's game runs. Once the check has ended PLAY goes on, the
+/// answer there or not (a file that could not be read: no package for this run, said in its log).
+fn int8_next(known: bool, warming: bool, preparing: bool, running: bool) -> Int8Next {
+    if preparing {
+        Int8Next::Stop
+    } else if !known && warming {
+        Int8Next::Wait
+    } else if running {
+        Int8Next::Running
+    } else {
+        Int8Next::Play
+    }
+}
+
 /// The first of what PLAY needs that is missing (its status row's key), as the footer names it:
 /// the layer, the Agility SDK, the game's folder.
 fn first_missing(layer: bool, agility: bool, game: bool) -> Option<&'static str> {
@@ -511,6 +547,8 @@ struct ModsView {
     failures: Vec<mods::Failure>,
     /// OptiScaler in `bin`, as the launcher installed it.
     opti: optiscaler::State,
+    /// The DLSS INT8 package beside `clancy.exe`.
+    int8: dlssint8::State,
 }
 
 impl App {
@@ -590,6 +628,7 @@ impl App {
             caps_error: None,
             caps_rx: None,
             keys: KeysView::default(),
+            int8_wait: false,
             root,
         }
     }
@@ -612,6 +651,31 @@ impl App {
     /// Whether this folder's `clancy.exe` has `name` (version 1 or newer); not while it has not said.
     pub(super) fn has_cap(&self, name: &str) -> bool {
         self.caps.as_ref().is_some_and(|c| c.has(name, 1))
+    }
+
+    /// Whether DLSS INT8 is offered here: this folder's `clancy.exe` loads it, and by the card the
+    /// game runs on ([`dlssint8::offer`]); hidden until both are known.
+    pub(super) fn int8_offer(&self) -> dlssint8::Offer {
+        match &self.hw {
+            Some(hw) if self.has_cap(caps::DLSS_INT8) => dlssint8::offer(&hw.gpu),
+            _ => dlssint8::Offer::Hidden,
+        }
+    }
+
+    /// Whether the DLSS INT8 package makes the generated frames: offered, on, its frame generation
+    /// chosen (MFG Unlocker is then not used).
+    /// What PLAY gives DLSS INT8 ([`dlssint8::Gate`]): the card read, `clancy.exe`'s word, and
+    /// whether its files were checked (from what was read: no file is read here).
+    fn int8_gate(&self, layer: &paths::Layer) -> dlssint8::Gate {
+        dlssint8::Gate {
+            gpu: self.hw.as_ref().map(|h| h.gpu.clone()),
+            cap: self.has_cap(caps::DLSS_INT8),
+            checked: dlssint8::installed_cached(&dlssint8::folder(layer)) == Some(true),
+        }
+    }
+
+    pub(super) fn int8_frames(&self) -> bool {
+        self.int8_offer() == dlssint8::Offer::Here && self.s.on(dlssint8::KEY) && self.s.on(dlssint8::FG_KEY)
     }
 
     /// The monitors of the desktop, asked of Windows again only after a few seconds (the pages and the
@@ -1071,6 +1135,18 @@ impl App {
                     // OptiScaler takes DLSS frame generation's inputs through Streamline: fetched with it.
                     let streamline = part == optiscaler::Part::OptiScaler && !play::has_streamline(self.root.layer.as_ref());
                     self.start_task(Work::OptiScaler(part, streamline));
+                }
+            }
+            Then::DlssInt8 => {
+                if self.task.is_some() {
+                    // Another download under way: the window runs one at a time.
+                    self.say(self.t("why_busy"), Kind::Warning);
+                } else if self.game_running_here() {
+                    self.say(self.t("m_close_game"), Kind::Warning);
+                } else {
+                    // Its frame generation goes through Streamline: fetched with it where asked for.
+                    let streamline = dlssint8::needs_streamline(&self.s, self.root.layer.as_ref());
+                    self.start_task(Work::DlssInt8(streamline));
                 }
             }
             Then::CancelClose => {
@@ -1743,6 +1819,7 @@ impl App {
                 .map(|v| ((*v).to_owned(), if *v == "1.0" { format!("{} ({})", self.num(v), t("v_sens_default")) } else { self.num(v) }))
                 .collect(),
             "audio_lock" => vec![("auto".into(), t("v_auto")), ("on".into(), t("v_on")), ("off".into(), t("v_off"))],
+            "dlss_int8_mode" => dlssint8::MODES.iter().map(|(v, label)| ((*v).to_owned(), t(*label))).collect(),
             "pipeline_wait" => vec![("off".into(), t("v_off_f")), ("4".into(), "4 ms".into()), ("8".into(), "8 ms".into()), ("16".into(), "16 ms".into())],
             _ => Vec::new(),
         };
@@ -1900,8 +1977,18 @@ impl App {
             self.ask(self.t("m_fullscreen_hdr"), Kind::Warning, Then::Play(8));
             return;
         }
+        // 8: DLSS INT8 on and offered: its files are read on a thread of their own the first time
+        // (some 220 MB, never on the window's), and PLAY goes on from 9 once that is done ([`App::poll`]).
+        let int8_dir = dlssint8::folder(&layer);
+        if from <= 8 && self.s.on(dlssint8::KEY) && self.int8_offer() == dlssint8::Offer::Here && dlssint8::installed_cached(&int8_dir).is_none() {
+            dlssint8::warm(int8_dir);
+            self.int8_wait = true;
+            return;
+        }
+        self.int8_wait = false;
         self.save_choices();
-        match play::start(&self.s, &layer) {
+        let gate = self.int8_gate(&layer);
+        match play::start(&self.s, &layer, &gate) {
             // Choices that did not reach the game are said, and the launcher stays to say it.
             Ok(unwritten) if !unwritten.is_empty() => {
                 self.say(fmt(self.t("m_game_not_written"), &[&unwritten.join(", ")]), Kind::Warning);
@@ -1920,6 +2007,8 @@ impl App {
     /// Tools' Prepare: the game started only to make the shaders earlier games used
     /// ([`play::prepare`]), when there is a list of them and the game is not running.
     fn prepare_shaders(&mut self) {
+        // A PLAY waiting for DLSS INT8's files is given up: this runs the game instead.
+        self.int8_wait = false;
         let Some(layer) = self.root.layer.clone() else {
             self.say(self.t("m_no_layer"), Kind::Warning);
             return;
@@ -1937,7 +2026,8 @@ impl App {
             return;
         }
         self.save_choices();
-        match play::prepare(&self.s, &layer) {
+        let gate = self.int8_gate(&layer);
+        match play::prepare(&self.s, &layer, &gate) {
             Ok(child) => self.preparing = Some((child, std::time::Instant::now())),
             Err(e) => self.say(fmt(self.t("m_failed"), &[&e.to_string()]), Kind::Error),
         }
@@ -2073,6 +2163,50 @@ impl App {
                     let _ = tx.send(result.map_err(told));
                 });
             }
+            Work::DlssInt8(streamline) => {
+                let streamline = *streamline;
+                // A download that failed (not reached, not the file expected) and an install that
+                // failed here (a folder not written, a file blocked) are said apart.
+                let [download, local, sl_failed] = ["m_int8_failed", "m_int8_install_failed", "m_int8_sl_failed"].map(|k| self.t(k));
+                std::thread::spawn(move || {
+                    // Streamline first; the package goes in without it where it fails, which is said.
+                    let mut warnings = Vec::new();
+                    if streamline && let Err(e) = deps::install(&layer.bin, deps::Set::Streamline, &p) {
+                        warnings.push(fmt(sl_failed, &[&told(e)]));
+                    }
+                    let result = match dlssint8::install(&layer.bin, &p) {
+                        Ok(_) => Ok(warnings),
+                        Err(dlssint8::Failed::Download(e)) => Err(format!("{download}\n\n{}", told(e))),
+                        Err(dlssint8::Failed::Local(e)) => Err(format!("{local}\n\n{e:#}")),
+                    };
+                    let _ = tx.send(result);
+                });
+            }
+            Work::DlssInt8Off => {
+                let dir = dlssint8::folder(&layer).display().to_string();
+                let [removed, moved, kept, failed] = ["m_int8_removed", "m_int8_moved", "m_int8_kept", "m_os_failed"].map(|k| self.t(k));
+                std::thread::spawn(move || {
+                    let result = dlssint8::remove(&layer.bin)
+                        .map(|r| {
+                            // Nothing was there: nothing to say.
+                            if r.removed.is_empty() && r.moved.is_empty() && r.kept.is_empty() {
+                                return Vec::new();
+                            }
+                            let mut text = fmt(removed, &[&dir]);
+                            if let Some(aside) = &r.aside
+                                && !r.moved.is_empty()
+                            {
+                                text = format!("{text}\n\n{}", fmt(moved, &[&aside.display().to_string(), &r.moved.join(", ")]));
+                            }
+                            if !r.kept.is_empty() {
+                                text = format!("{text}\n\n{}", fmt(kept, &[&r.kept.join(", ")]));
+                            }
+                            vec![text]
+                        })
+                        .map_err(|e| fmt(failed, &[&format!("{e:#}")]));
+                    let _ = tx.send(result);
+                });
+            }
             Work::NativeKeys(on, _) => {
                 let on = *on;
                 let game = PathBuf::from(self.s.get("game_dir").trim());
@@ -2176,9 +2310,36 @@ impl App {
             self.load_catalog();
         }
         self.poll_keys();
+        // PLAY waiting for DLSS INT8's files to be checked: it goes on once they are.
+        if self.int8_wait
+            && let Some(layer) = self.root.layer.clone()
+        {
+            let known = dlssint8::installed_cached(&dlssint8::folder(&layer)).is_some();
+            let warming = dlssint8::warming();
+            // This folder's game started meanwhile (looked for only once the wait is over).
+            let here = if known || !warming { paths::game_processes_of(&layer.exe) } else { Vec::new() };
+            match int8_next(known, warming, self.preparing.is_some(), !here.is_empty()) {
+                Int8Next::Wait => {}
+                Int8Next::Stop => self.int8_wait = false,
+                Int8Next::Running => {
+                    self.int8_wait = false;
+                    self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                }
+                Int8Next::Play => {
+                    self.int8_wait = false;
+                    self.play(ctx, 9);
+                }
+            }
+        }
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
+            // DLSS INT8 on: its files read on a thread of their own, for the Mods page and PLAY.
+            if self.s.on(dlssint8::KEY)
+                && let Some(layer) = &self.root.layer
+            {
+                dlssint8::warm(dlssint8::folder(layer));
+            }
             self.hw = Some(hw);
             self.hw_rx = None;
             // The suggestion of a first start, or of a launcher updated past a change of it:
@@ -2252,6 +2413,36 @@ impl App {
                         (optiscaler::Part::OptiScaler, Ok(_)) => self.say(fmt(self.t("m_os_done"), &[optiscaler::VERSION]), Kind::Info),
                         (optiscaler::Part::Unlocker, Ok(_)) => self.say(fmt(self.t("m_mfg_done"), &[optiscaler::UNLOCKER_VERSION]), Kind::Info),
                         (_, Err(e)) => self.say(fmt(self.t("m_os_failed"), &[&e]), Kind::Warning),
+                    }
+                }
+                (Some(Work::DlssInt8(_)), result) => {
+                    self.mods_view = None;
+                    match result {
+                        Ok(warnings) => {
+                            self.s.set(dlssint8::KEY, "on");
+                            let mut text = fmt(self.t("m_int8_done"), &[dlssint8::VERSION]);
+                            if !warnings.is_empty() {
+                                text = format!("{text}\n\n{}", warnings.join("\n"));
+                            }
+                            self.say(text, if warnings.is_empty() { Kind::Info } else { Kind::Warning });
+                        }
+                        // Not downloaded, not the files expected, or not installed here: the option
+                        // goes off, and the words (made by the task) say which.
+                        Err(e) => {
+                            self.s.set(dlssint8::KEY, "off");
+                            self.say(e, Kind::Warning);
+                        }
+                    }
+                }
+                (Some(Work::DlssInt8Off), result) => {
+                    self.mods_view = None;
+                    match result {
+                        Ok(lines) => {
+                            if let Some(text) = lines.into_iter().next() {
+                                self.say(text, Kind::Info);
+                            }
+                        }
+                        Err(e) => self.say(e, Kind::Warning),
                     }
                 }
                 (Some(Work::NativeKeys(on, quiet)), result) => match result {
@@ -2339,7 +2530,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
-        if keys_busy || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
+        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -3305,6 +3496,78 @@ mod tests {
             ]
         );
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PLAY waiting for DLSS INT8's files: it waits while they are read, gives up for Prepare shaders,
+    /// asks about this folder's game started meanwhile, and goes on once the read has ended, the
+    /// answer there or not (never a wait without end).
+    #[test]
+    fn play_waiting_for_dlss_int8_goes_on_only_when_it_may() {
+        use Int8Next::*;
+        // Prepare shaders runs: never started from the wait, whatever the files.
+        for (known, warming, running) in [(true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
+            assert_eq!(int8_next(known, warming, true, running), Stop, "{known} {warming} {running}");
+        }
+        assert_eq!(int8_next(false, true, false, false), Wait);
+        assert_eq!(int8_next(false, true, false, true), Wait);
+        assert_eq!(int8_next(true, false, false, true), Running);
+        assert_eq!(int8_next(true, true, false, false), Play);
+        // The read ended with no answer (a file held by another program): on, without the package.
+        assert_eq!(int8_next(false, false, false, false), Play);
+        // Prepare shaders drops a waiting PLAY.
+        let (dir, mut app) = folder("int8-wait");
+        app.int8_wait = true;
+        app.prepare_shaders();
+        assert!(!app.int8_wait);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DLSS INT8's download that fails (gone from GitHub, not the file expected) turns the option off
+    /// and says so; one that worked turns it on. Put back to its default (the list of the changed
+    /// options, a reset), it goes off with nothing downloaded nor removed.
+    #[test]
+    fn a_failed_dlss_int8_download_turns_the_option_off() {
+        let (dir, mut app) = folder("int8-task");
+        let ctx = egui::Context::default();
+        let done = |app: &mut App, result: Result<Vec<String>, String>| {
+            let (tx, rx) = channel();
+            tx.send(result).unwrap();
+            app.task = Some(Task { work: Work::DlssInt8(false), progress: Arc::new(Mutex::new(String::new())), done: rx });
+            app.dialogs.clear();
+            app.poll(&ctx);
+            assert!(app.task.is_none());
+        };
+        app.s.set("dlss_int8", "on");
+        let failed = format!("{}\n\nhttps://github.com/x/y/releases/download/z.zip answered 404", app.t("m_int8_failed"));
+        done(&mut app, Err(failed.clone()));
+        assert_eq!(app.s.get("dlss_int8"), "off");
+        assert_eq!(app.dialogs.front().map(|d| d.text.clone()), Some(failed));
+        done(&mut app, Ok(Vec::new()));
+        assert_eq!(app.s.get("dlss_int8"), "on");
+        assert_eq!(app.dialogs.front().map(|d| d.text.clone()), Some(fmt(app.t("m_int8_done"), &[dlssint8::VERSION])));
+        // Streamline that failed is said with it, not dropped.
+        done(&mut app, Ok(vec!["Streamline: answered 503".to_owned()]));
+        assert!(app.dialogs.front().is_some_and(|d| d.kind == Kind::Warning && d.text.ends_with("Streamline: answered 503")));
+        // Its Yes while another download works: said, nothing started.
+        app.dialogs.clear();
+        let (_keep, rx) = channel();
+        app.task = Some(Task { work: Work::Deps(Vec::new()), progress: Arc::new(Mutex::new(String::new())), done: rx });
+        app.s.set("dlss_int8", "off");
+        app.run(Then::DlssInt8, &ctx);
+        assert_eq!(app.dialogs.front().map(|d| d.text.clone()), Some(app.t("why_busy").to_owned()));
+        assert!(matches!(app.task.as_ref().map(|t| &t.work), Some(Work::Deps(_))));
+        app.task = None;
+        app.dialogs.clear();
+        app.dialogs.clear();
+        app.apply_setting("dlss_int8", "off");
+        assert!(!app.s.on("dlss_int8") && app.task.is_none() && app.queued.is_empty() && app.dialogs.is_empty());
+        app.s.set("dlss_int8", "on");
+        app.s.set("dlss_int8_fg", "on");
+        let game = app.s.get("game_dir").to_owned();
+        app.s.reset(&game);
+        assert_eq!((app.s.get("dlss_int8"), app.s.get("dlss_int8_mode"), app.s.get("dlss_int8_fg")), ("off", "auto-performance", "off"));
+        assert!(app.task.is_none() && app.queued.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
