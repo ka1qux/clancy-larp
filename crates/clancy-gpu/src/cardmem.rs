@@ -1132,6 +1132,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = pressure_figures(figures(), clancy_shader::emit::host_is_amd_now()) {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        // The Series S pool's room on a larger card (`crate::pager`), by the system's budget.
+        crate::pager::room_tick(f.budget, f.used, texture_heap_room());
     }
 }
 

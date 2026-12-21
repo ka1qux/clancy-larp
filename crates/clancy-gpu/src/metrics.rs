@@ -45,8 +45,12 @@
 //!   (`mips_asked`, `mips_in`), the time the latter stood below what was
 //!   asked, summed (`mips_wait_ms`), those waiting at the last reading and of
 //!   them for a quarter of a second or more (`mips_open`, `mips_late`); and
-//!   `driving`: 1 while the player is at a vehicle's controls. The last
-//!   columns.
+//!   `driving`: 1 while the player is at a vehicle's controls;
+//! - the streamed pool at the last reading: its use and budget, MB
+//!   (`pool_used_mb`, `pool_budget_mb`), the ceiling the card's room allows a
+//!   Series S pool (`pool_ceiling_mb`, the budget where that is off), and the
+//!   hand-outs refused for its budget since the last line (`pool_refused`).
+//!   The last columns.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

@@ -374,6 +374,7 @@ const BUDGET_TITLES: u8 = 0;
 const BUDGET_ASKED: u8 = 1;
 const BUDGET_AUTO: u8 = 2;
 const BUDGET_RAISED: u8 = 3;
+const BUDGET_ROOM: u8 = 4;
 
 /// [`BUDGET_FROM`] in words, for the refusal line.
 fn budget_from(from: u8) -> &'static str {
@@ -381,6 +382,7 @@ fn budget_from(from: u8) -> &'static str {
         BUDGET_ASKED => "asked for at launch",
         BUDGET_AUTO => "automatic for this card's memory",
         BUDGET_RAISED => "raised for a card of 14 GiB or more (CLANCY_STREAM_POOL_12G)",
+        BUDGET_ROOM => "the title's own, raised by the card's room (CLANCY_SERIES_S_TEXTURE_ROOM)",
         _ => "the title's own",
     }
 }
@@ -574,6 +576,11 @@ fn lower_budget() {
             return;
         }
     }
+    let room_card = (uma == Some(false)).then(|| {
+        let dedicated = host.map_or(0, crate::host::Host::adapter_memory);
+        let named = crate::cardmem::asked();
+        if named != 0 && named < dedicated { named } else { dedicated }
+    });
     let source = if asked != 0 {
         "--stream-budget"
     } else if uma == Some(true) {
@@ -604,6 +611,10 @@ fn lower_budget() {
         }
     };
     if asked == 0 {
+        // The title's budget stands: on a card, it may rise by the card's room.
+        if let Some(card) = room_card {
+            open_room(card);
+        }
         return;
     }
     let t = title();
@@ -1899,8 +1910,8 @@ pub(crate) fn pool_minute() -> Option<PoolMinute> {
         used,
         budget,
         from: budget_from(BUDGET_FROM.load(Relaxed)),
-        base: ELASTIC_BASE.load(Relaxed),
-        most: ELASTIC_MOST.load(Relaxed),
+        base: room_now().map_or(ELASTIC_BASE.load(Relaxed), |(own, _)| own),
+        most: if room_now().is_some() { ROOM_MOST.load(Relaxed) } else { ELASTIC_MOST.load(Relaxed) },
         refused: REFUSED_TOTAL.load(Relaxed),
     })
 }
@@ -1956,6 +1967,209 @@ static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 300;
 
+// ---------------------------------------------------------------------------
+// The Series S pool's room on a larger card.
+//
+// As Series S the title holds its streamed pool to 3977 MB, sized for that
+// console's memory. On a card of 10 GB or more nothing lowers it, and the pool
+// stood full with millions of hand-outs refused a minute while driving, with
+// some 2 GB of the card free (a 12 GB card's log, minute after minute): roads
+// and buildings stayed blurred. `CLANCY_SERIES_S_TEXTURE_ROOM` (on unless an
+// off word) lets the budget rise past the title's own, at most to Series X's
+// ([`SERIES_X_POOL`]), by what the card holds with room to spare: the pool's
+// use and the card's room under the target of the lowest budget the system
+// gave in the last [`ROOM_WINDOW`], less [`ROOM_SPARE`] ([`room_ceiling`]).
+// The title's category budgets are raised with it once, in the same ratio:
+// the pool's budget is what binds. A card the launch sizes as one under 10 GB
+// (`--card-budget`), a budget asked for at launch, Series X's own budget and
+// an integrated GPU are left as they are.
+//
+// The budget follows the ceiling up a step a frame at most ([`ROOM_UP`]) and
+// down only where the ceiling has fallen [`ROOM_BAND`] under it, a smaller
+// step a frame ([`ROOM_DOWN`]), never under the pool's use nor the title's own
+// budget ([`room_next`]): what is loaded stays, and only what is new waits.
+
+/// Series X's pool budget, which the Series S one never rises past.
+pub const SERIES_X_POOL: u64 = 6236 << 20;
+/// The least dedicated memory of a card whose Series S pool may rise.
+const ROOM_LEAST_CARD: u64 = 10 << 30;
+/// Room kept free on the card under the target, past the pool's.
+const ROOM_SPARE: u64 = 512 << 20;
+/// The system's budgets the ceiling goes by: the lowest of this long.
+const ROOM_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+/// The most the budget rises a frame, and falls.
+const ROOM_UP: u64 = 64 << 20;
+const ROOM_DOWN: u64 = 32 << 20;
+/// How far under the budget the ceiling falls before the budget follows it.
+const ROOM_BAND: u64 = 256 << 20;
+
+/// `CLANCY_SERIES_S_TEXTURE_ROOM`: on unless set to an off word. Read once.
+pub fn series_s_texture_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("CLANCY_SERIES_S_TEXTURE_ROOM").is_none() || clancy_core::switch::on("CLANCY_SERIES_S_TEXTURE_ROOM")
+    })
+}
+
+/// Whether the room is on: the title's own budget, and the most it may rise to
+/// (both 0 while off).
+static ROOM_OWN: AtomicU64 = AtomicU64::new(0);
+static ROOM_MOST: AtomicU64 = AtomicU64::new(0);
+/// The budget the room set last, and the ceiling of the last frame.
+static ROOM_NOW: AtomicU64 = AtomicU64::new(0);
+static ROOM_CEILING: AtomicU64 = AtomicU64::new(0);
+/// The system's lowest budget of each second of the window, newest last.
+static ROOM_BUDGETS: Mutex<std::collections::VecDeque<(std::time::Instant, u64)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// The most a Series S pool of `own` bytes may rise to on a card of `card`
+/// bytes in an arena of `arena`, with the switch `on` and the title's mip job
+/// detoured (`clamp`); or why it may not.
+fn room_most(own: u64, card: u64, arena: u64, on: bool, clamp: bool) -> Result<u64, &'static str> {
+    if !on {
+        return Err("off (CLANCY_SERIES_S_TEXTURE_ROOM=0)");
+    }
+    if card < ROOM_LEAST_CARD {
+        return Err("the card has less than 10 GB");
+    }
+    if own == 0 || own >= SERIES_X_POOL {
+        return Err("the title's own budget is Series X's");
+    }
+    if !clamp {
+        return Err("the title's mip job is not detoured to clamp its free pages");
+    }
+    let most = SERIES_X_POOL.min(arena / 4 * 3) & !0xFFFF;
+    if most <= own {
+        return Err("the arena has no room past the title's budget");
+    }
+    Ok(most)
+}
+
+/// The ceiling for a pool of `used` bytes, between `own` and `most`: its use
+/// and the card's room under `target` (that of the window's lowest budget),
+/// the card holding `card` with `heap_room` of it free for the pool's next
+/// textures, less [`ROOM_SPARE`]; in 64 KiB.
+fn room_ceiling(own: u64, most: u64, used: u64, card: u64, heap_room: u64, target: u64) -> u64 {
+    let room = target.saturating_sub(card.saturating_sub(heap_room)).saturating_sub(ROOM_SPARE);
+    (used.saturating_add(room).clamp(own, most)) & !0xFFFF
+}
+
+/// The budget after one frame, from `budget`, toward `ceiling`: up by
+/// [`ROOM_UP`] at most; down by [`ROOM_DOWN`] at most only where the ceiling
+/// is [`ROOM_BAND`] under it, and never under the pool's `used` (in 64 KiB)
+/// nor `own`.
+fn room_next(budget: u64, ceiling: u64, own: u64, used: u64) -> u64 {
+    if ceiling > budget {
+        return budget.saturating_add(ROOM_UP).min(ceiling);
+    }
+    if ceiling.saturating_add(ROOM_BAND) < budget {
+        let floor = ceiling.max(own).max(used.saturating_add(0xFFFF) & !0xFFFF);
+        return budget.saturating_sub(ROOM_DOWN).max(floor).min(budget);
+    }
+    budget
+}
+
+/// The lowest of the window's budgets, with `budget` of `now` in it.
+fn window_low(budgets: &mut std::collections::VecDeque<(std::time::Instant, u64)>, now: std::time::Instant, budget: u64) -> u64 {
+    while budgets.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) > ROOM_WINDOW) {
+        budgets.pop_front();
+    }
+    match budgets.back_mut() {
+        Some((at, low)) if now.saturating_duration_since(*at) < std::time::Duration::from_secs(1) => *low = (*low).min(budget),
+        _ => budgets.push_back((now, budget)),
+    }
+    budgets.iter().map(|b| b.1).min().unwrap_or(budget)
+}
+
+/// At [`lower_budget`] on a card of `card` dedicated bytes whose pool the
+/// title's budget stands for: the room is set up, or the line says why not.
+fn open_room(card: u64) {
+    let t = title();
+    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    let arena = ARENA[1].load(Relaxed) as u64;
+    let most = match room_most(own, card, arena, series_s_texture_room(), FREE_CLAMP.load(std::sync::atomic::Ordering::Acquire)) {
+        Ok(most) => most,
+        Err(why) => {
+            tracing::info!(
+                title_mb = own >> 20,
+                card_mb = card >> 20,
+                "streamed memory: the title's pool budget stands, not raised by the card's room: {why}"
+            );
+            return;
+        }
+    };
+    for i in 0..CATEGORIES {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: the title's ten budgets in its mapped image, as in `lower_budget`.
+        unsafe {
+            let c = at.read_volatile();
+            at.write_volatile(((u128::from(c) * u128::from(most) / u128::from(own)) as u64) & !0xFFFF);
+        }
+    }
+    ROOM_OWN.store(own, Relaxed);
+    ROOM_NOW.store(own, Relaxed);
+    ROOM_CEILING.store(own, Relaxed);
+    ROOM_MOST.store(most, Relaxed);
+    BUDGET_FROM.store(BUDGET_ROOM, Relaxed);
+    tracing::info!(
+        "streamed memory: the title's pool budget of {} MB may rise to {} MB (Series X's at most) by what this card of {} \
+         MB holds with {} MB to spare under the lowest budget of the last {} s; it comes back down, never under what is \
+         loaded, where that room falls (CLANCY_SERIES_S_TEXTURE_ROOM=0: the title's budget)",
+        own >> 20,
+        most >> 20,
+        card >> 20,
+        ROOM_SPARE >> 20,
+        ROOM_WINDOW.as_secs()
+    );
+}
+
+/// One frame of the room (`crate::cardmem`'s pressure tick): the system's
+/// budget, the card's use and the free space in the texture heaps. The new
+/// budget if it moved.
+pub(crate) fn room_tick(budget: u64, card: u64, heap_room: u64) -> Option<u64> {
+    let (own, most) = (ROOM_OWN.load(Relaxed), ROOM_MOST.load(Relaxed));
+    if most == 0 || ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let low = window_low(&mut ROOM_BUDGETS.lock().unwrap_or_else(|e| e.into_inner()), std::time::Instant::now(), budget);
+    let target = crate::cardmem::Figures { budget: low, system: low, used: card }.target();
+    let (used, _) = title_use();
+    let ceiling = room_ceiling(own, most, used, card, heap_room, target);
+    ROOM_CEILING.store(ceiling, Relaxed);
+    let now = ROOM_NOW.load(Relaxed);
+    let next = room_next(now, ceiling, own, used);
+    if next == now {
+        return None;
+    }
+    let l = Locked::take();
+    if next > own {
+        // The mip job's free pages are clamped from the first rise on.
+        RAISED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    l.set_budget(next);
+    ROOM_NOW.store(next, Relaxed);
+    drop(l);
+    Some(next)
+}
+
+/// The room's figures for the counters (`crate::streamwait`): the title's own
+/// budget and the ceiling now; `None` while it is off.
+pub(crate) fn room_now() -> Option<(u64, u64)> {
+    let own = ROOM_OWN.load(Relaxed);
+    (ROOM_MOST.load(Relaxed) != 0).then(|| (own, ROOM_CEILING.load(Relaxed)))
+}
+
+/// The title's pool for the counters: its use, its budget and the hand-outs
+/// refused for the budget since the start; `None` before the arena is open.
+pub(crate) fn pool_now() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 || TITLE.get().is_none() {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some((used, budget, REFUSED_FOR_BUDGET.load(Relaxed)))
+}
+
 /// Whether the elastic budget can rise a step: under `most`, with the card's
 /// use a step under its target.
 fn elastic_grows(budget: u64, most: u64, card: u64, room: u64, target: u64) -> bool {
@@ -1973,7 +2187,8 @@ fn elastic_roof(budget: u64, most: u64, used: u64, card: u64, room: u64, target:
 /// budget is not elastic.
 pub(crate) fn elastic_room(used: u64, budget: u64, card: u64, room: u64, target: u64) -> Option<(bool, u64)> {
     if ELASTIC_BASE.load(Relaxed) == 0 {
-        return None;
+        // The room's ceiling, where it is on: past the budget, a refusal is no shortage.
+        return room_now().map(|(_, ceiling)| (ceiling > budget, ceiling.max(budget)));
     }
     let most = ELASTIC_MOST.load(Relaxed);
     Some((elastic_grows(budget, most, card, room, target), elastic_roof(budget, most, used, card, room, target)))
@@ -3874,5 +4089,85 @@ mod tests {
             g.note(t0 + GIVEN_UP_EVERY, 12 * MIB),
             Some((2 * MIB, Some(GIVEN_UP_EVERY), false))
         );
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+    const OWN: u64 = 3977 * MB;
+
+    #[test]
+    fn only_a_series_s_pool_on_a_card_of_10_gb_or_more_rises_and_never_past_series_x() {
+        let arena = 0x6_0000_0000;
+        assert_eq!(room_most(OWN, 12 << 30, arena, true, true), Ok(SERIES_X_POOL));
+        assert_eq!(room_most(OWN, 10 << 30, arena, true, true), Ok(SERIES_X_POOL));
+        // 8 GB cards (and one played as such with --card-budget) stay as they are.
+        assert!(room_most(OWN, 8 << 30, arena, true, true).is_err());
+        assert!(room_most(OWN, 7178 * MB, arena, true, true).is_err());
+        assert!(room_most(OWN, 12 << 30, arena, false, true).unwrap_err().contains("=0"));
+        assert!(room_most(SERIES_X_POOL, 16 << 30, arena, true, true).is_err());
+        assert!(room_most(OWN, 12 << 30, arena, true, false).is_err());
+        // A small arena: three quarters of it, and none at all where that is under the title's.
+        assert_eq!(room_most(OWN, 12 << 30, 6000 * MB, true, true), Ok(4500 * MB));
+        assert!(room_most(OWN, 12 << 30, 5000 * MB, true, true).is_err());
+    }
+
+    #[test]
+    fn the_ceiling_is_the_use_and_the_cards_room_with_some_to_spare() {
+        // The 12 GB card of the report: budget 11252, in use 9161, 914 free in the texture heaps, pool full.
+        let target = crate::cardmem::Figures { budget: 11252 * MB, system: 11252 * MB, used: 0 }.target();
+        let ceiling = room_ceiling(OWN, SERIES_X_POOL, 3975 * MB, 9161 * MB, 914 * MB, target);
+        assert!(ceiling >= 5800 * MB && ceiling <= SERIES_X_POOL, "{}", ceiling / MB);
+        // No room on the card: the title's own, never under it.
+        assert_eq!(room_ceiling(OWN, SERIES_X_POOL, 3975 * MB, 11_000 * MB, 0, target), OWN);
+        // Much room: Series X's at most.
+        assert_eq!(room_ceiling(OWN, SERIES_X_POOL, 1000 * MB, 2000 * MB, 0, target), SERIES_X_POOL);
+        assert_eq!(room_ceiling(OWN, SERIES_X_POOL, 4001 * MB + 7, 5000 * MB, 0, target) & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn the_budget_rises_by_steps_and_falls_only_past_a_band_and_never_under_whats_loaded() {
+        // Up a step a frame, to the ceiling.
+        assert_eq!(room_next(OWN, 5000 * MB, OWN, OWN), OWN + ROOM_UP);
+        assert_eq!(room_next(4990 * MB, 5000 * MB, OWN, OWN), 5000 * MB);
+        // A ceiling that dips less than the band: nothing moves (no back and forth).
+        assert_eq!(room_next(5000 * MB, 5000 * MB - ROOM_BAND, OWN, 4000 * MB), 5000 * MB);
+        // Past the band: down a small step a frame.
+        assert_eq!(room_next(5000 * MB, 4000 * MB, OWN, 4000 * MB), 5000 * MB - ROOM_DOWN);
+        // Never under the pool's use, nor the title's own.
+        assert_eq!(room_next(4500 * MB, OWN, OWN, 4490 * MB + 1), 4490 * MB + (64 << 10));
+        assert_eq!(room_next(OWN + 10 * MB, 0, OWN, 0), OWN);
+        // A ceiling that settles is reached and held: no oscillation.
+        let mut b = OWN;
+        for _ in 0..100 {
+            b = room_next(b, 5300 * MB, OWN, 4000 * MB);
+        }
+        assert_eq!(b, 5300 * MB);
+        for ceiling in [5200, 5290, 5150, 5300].map(|m| m * MB) {
+            assert_eq!(room_next(b, ceiling, OWN, 4000 * MB), b);
+        }
+    }
+
+    #[test]
+    fn the_window_keeps_the_lowest_budget_of_its_last_30_seconds() {
+        let mut w = std::collections::VecDeque::new();
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        assert_eq!(window_low(&mut w, at(0), 11_000 * MB), 11_000 * MB);
+        assert_eq!(window_low(&mut w, at(5), 9_000 * MB), 9_000 * MB);
+        assert_eq!(window_low(&mut w, at(20), 11_200 * MB), 9_000 * MB);
+        // The dip leaves the window after 30 s.
+        assert_eq!(window_low(&mut w, at(36), 11_100 * MB), 11_100 * MB);
+        assert!(w.len() <= 3);
+        // Within a second, one entry with its lowest.
+        let mut w = std::collections::VecDeque::new();
+        for b in [10, 9, 11] {
+            window_low(&mut w, t0, b * MB);
+        }
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].1, 9 * MB);
     }
 }

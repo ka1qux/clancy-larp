@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 204] = [
+const RUNTIME_ONLY: [&str; 205] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -464,6 +464,9 @@ const RUNTIME_ONLY: [&str; 204] = [
     "CLANCY_DSTORAGE_LATE_BOOST",
     "CLANCY_DSTORAGE_URGENT",
     "CLANCY_DSTORAGE_HELPERS",
+    // Whether a Series S streamed pool rises by the card's room (`crate::pager`):
+    // how much streams, not how a pipeline is made.
+    "CLANCY_SERIES_S_TEXTURE_ROOM",
     // Whether the phone photo readers read an item's block at its row pitch
     // (`apps/clancy` `copyback`): CPU reads, not pipelines.
     "CLANCY_PHOTO_LAYOUT",

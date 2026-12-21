@@ -1307,7 +1307,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
                               half replaced", f.rva),
         }
     }
-    if clancy_hle::pager::stream_pool_12g() {
+    if clancy_hle::pager::stream_pool_12g() || clancy_hle::pager::series_s_texture_room() {
         let f = p.mip_job_alloc;
         // SAFETY: the table is for this exact image, mapped at `base`; the
         // detour compares the entry first, and no title code runs yet.

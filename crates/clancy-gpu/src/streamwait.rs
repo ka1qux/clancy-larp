@@ -18,6 +18,10 @@
 //!   were asked for and came, how long each stayed below what was asked, and
 //!   how many wait now. Not counted: a change answered from a texture on the
 //!   card already, and a drop to fewer levels.
+//! - **The streamed pool** (`crate::pager`): its use and budget, the ceiling
+//!   the card's room allows a Series S pool (`CLANCY_SERIES_S_TEXTURE_ROOM`),
+//!   and the hand-outs refused for its budget: a texture the pool refused is
+//!   not asked of storage at all.
 //! - **The title's own cap** ([`presented`]): the finer sets asked for in each
 //!   frame against the texture upgrades a frame of the title's settings
 //!   (`crate::cardmem::texture_upgrades_setting`). Frames at the cap with short
@@ -265,6 +269,8 @@ struct Counts {
     frames: u64,
     at_cap: u64,
     raised: u64,
+    /// Hand-outs of the streamed pool refused for its budget.
+    refused: u64,
 }
 
 impl Counts {
@@ -278,6 +284,7 @@ impl Counts {
         frames: 0,
         at_cap: 0,
         raised: 0,
+        refused: 0,
     };
 
     fn now() -> Counts {
@@ -291,6 +298,7 @@ impl Counts {
             frames: FRAMES.load(Relaxed),
             at_cap: FRAMES_AT_CAP.load(Relaxed),
             raised: RAISED.load(Relaxed),
+            refused: crate::pager::pool_now().map_or(0, |p| p.2),
         }
     }
 
@@ -307,6 +315,7 @@ impl Counts {
             frames: d(self.frames, before.frames),
             at_cap: d(self.at_cap, before.at_cap),
             raised: d(self.raised, before.raised),
+            refused: d(self.refused, before.refused),
         }
     }
 
@@ -320,10 +329,36 @@ impl Counts {
     }
 }
 
+/// The streamed pool now, MB: its use and budget, and the title's own budget
+/// with the room's ceiling where the room is on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Pool {
+    used: u64,
+    budget: u64,
+    room: Option<(u64, u64)>,
+}
+
+impl Pool {
+    fn now() -> Option<Pool> {
+        let (used, budget, _) = crate::pager::pool_now()?;
+        let room = crate::pager::room_now().map(|(own, ceiling)| (own >> 20, ceiling >> 20));
+        Some(Pool { used: used >> 20, budget: budget >> 20, room })
+    }
+
+    /// For the minute's line, with the refusals of the stretch.
+    fn text(pool: Option<Pool>, refused: u64) -> String {
+        let Some(p) = pool else { return String::new() };
+        let room = p.room.map_or_else(String::new, |(own, ceiling)| {
+            format!(" (the title's own {own} MB, the card's room allows {ceiling})")
+        });
+        format!("; streamed pool {} of {} MB{room}, {refused} hand-outs refused for its budget", p.used, p.budget)
+    }
+}
+
 /// The minute's line: the stretch `c` of `secs`, with the most requests that
-/// waited at once, the most finer sets a frame asked for, the title's cap and
-/// the changes open now (all, late).
-fn text(c: &Counts, secs: f64, most_waiting: u64, most_a_frame: u64, cap: Option<u32>, open: [u64; 2]) -> String {
+/// waited at once, the most finer sets a frame asked for, the title's cap,
+/// the changes open now (all, late) and the streamed pool.
+fn text(c: &Counts, secs: f64, most_waiting: u64, most_a_frame: u64, cap: Option<u32>, open: [u64; 2], pool: Option<Pool>) -> String {
     let mb = c.storage[FILE_BYTES] as f64 / 1e6;
     let busy: u64 = [READ_NS, INFLATE_NS, UNPACK_NS, WRITE_NS, LAND_NS].iter().map(|&i| c.storage[i]).sum();
     let cap = cap.map_or_else(|| "not read".to_owned(), |v| v.to_string());
@@ -334,7 +369,7 @@ fn text(c: &Counts, secs: f64, most_waiting: u64, most_a_frame: u64, cap: Option
          busy on average {:.2}, most waiting at once {most_waiting}{raised}; finer mip sets: {} asked for, {} in, {} let go \
          before; below the mips asked for 50% {:.0} ms, 95% {:.0}, 99% {:.0}, {} over {:.2} s and {} over {:.2} s, {:.1} \
          texture-seconds in all; waiting now {} ({} late); frames that asked for the title's cap of {cap} or more {} of {}, \
-         most in a frame {most_a_frame}",
+         most in a frame {most_a_frame}{}",
         c.storage[DONE],
         quantile(&c.storage_times, 0.5),
         quantile(&c.storage_times, 0.95),
@@ -361,6 +396,7 @@ fn text(c: &Counts, secs: f64, most_waiting: u64, most_a_frame: u64, cap: Option
         open[1],
         c.at_cap,
         c.frames,
+        Pool::text(pool, c.refused),
     )
 }
 
@@ -378,18 +414,19 @@ pub(crate) fn minute() -> String {
     drop(last);
     let most_waiting = MOST_WAITING.swap(WAITING.load(Relaxed), Relaxed);
     let most_a_frame = MOST_A_FRAME.swap(0, Relaxed);
-    if c.storage[DONE] == 0 && c.asked == 0 {
+    if c.storage[DONE] == 0 && c.asked == 0 && c.refused == 0 {
         return String::new();
     }
-    text(&c, secs, most_waiting, most_a_frame, crate::cardmem::texture_upgrades(), open_now())
+    text(&c, secs, most_waiting, most_a_frame, crate::cardmem::texture_upgrades(), open_now(), Pool::now())
 }
 
 /// The CSV's columns ([`Csv`]).
 pub(crate) const COLUMNS: &str = ",ds_done,ds_waiting,ds_wait_ms,ds_queue_ms,ds_read_ms,ds_inflate_ms,ds_unpack_ms,\
-    ds_land_ms,ds_p50_ms,ds_p95_ms,ds_p99_ms,mips_asked,mips_in,mips_wait_ms,mips_open,mips_late,driving";
+    ds_land_ms,ds_p50_ms,ds_p95_ms,ds_p99_ms,mips_asked,mips_in,mips_wait_ms,mips_open,mips_late,driving,pool_used_mb,\
+    pool_budget_mb,pool_ceiling_mb,pool_refused";
 
 /// The CSV's figures from one line to the next. Sums are of the requests and
-/// changes that ended since the last line; the percentiles, and the changes
+/// changes that ended since the last line (and the pool's refusals); the percentiles, and the changes
 /// open and late, are read with the card's memory every some presents
 /// (`crate::metrics`), over the requests that ended since that reading.
 pub(crate) struct Csv {
@@ -397,11 +434,12 @@ pub(crate) struct Csv {
     reading: Counts,
     spread: [f64; 3],
     open: [u64; 2],
+    pool: Option<Pool>,
 }
 
 impl Csv {
     pub(crate) fn new() -> Csv {
-        Csv { line: Counts::ZERO, reading: Counts::ZERO, spread: [0.0; 3], open: [0; 2] }
+        Csv { line: Counts::ZERO, reading: Counts::ZERO, spread: [0.0; 3], open: [0; 2], pool: None }
     }
 
     /// The columns of a line; `read`: the slower figures are read anew.
@@ -411,13 +449,14 @@ impl Csv {
             let c = now.since(&self.reading);
             self.spread = [0.5, 0.95, 0.99].map(|q| quantile(&c.storage_times, q));
             self.open = open_now();
+            self.pool = Pool::now();
             self.reading = now.clone();
         }
         let c = now.since(&self.line);
         self.line = now;
         let s = &c.storage;
         format!(
-            ",{},{},{:.1},{:.1},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},{:.1},{},{},{:.1},{},{},{}",
+            ",{},{},{:.1},{:.1},{:.2},{:.2},{:.2},{:.2},{:.1},{:.1},{:.1},{},{},{:.1},{},{},{},{},{},{},{}",
             s[DONE],
             WAITING.load(Relaxed),
             s[TOTAL_US] as f64 / 1e3,
@@ -435,6 +474,11 @@ impl Csv {
             self.open[0],
             self.open[1],
             u8::from(DRIVING.load(Relaxed)),
+            self.pool.map_or(0, |p| p.used),
+            self.pool.map_or(0, |p| p.budget),
+            // The ceiling where the room is on, else the budget.
+            self.pool.map_or(0, |p| p.room.map_or(p.budget, |r| r.1)),
+            c.refused,
         )
     }
 }
@@ -500,15 +544,22 @@ mod tests {
         c.let_go = 1;
         c.mips_us = 4_700_000;
         (c.frames, c.at_cap) = (1200, 300);
-        let t = text(&c, 60.0, 77, 9, Some(5), [1, 0]);
+        let t = text(&c, 60.0, 77, 9, Some(5), [1, 0], None);
         assert!(t.starts_with("streaming waits: 2000 storage requests, from submit to done 50% 15.4 ms, 95% 15.4, 99% 15.4; "), "{t}");
         assert!(t.contains("in the queue 15.0, read 2.00, inflate 3.00, unpack 0.00, write 0.50, landing 0.50; 500 MB read"), "{t}");
         assert!(t.contains("workers busy on average 0.20, most waiting at once 77; finer mip sets: 12 asked for, 10 in, 1 let go"), "{t}");
         assert!(t.contains("10 over 0.26 s and 1 over 1.05 s, 4.7 texture-seconds in all; waiting now 1 (0 late)"), "{t}");
         assert!(t.ends_with("the title's cap of 5 or more 300 of 1200, most in a frame 9"), "{t}");
         c.raised = 2;
-        let t = text(&c, 60.0, 77, 9, None, [0, 0]);
+        let t = text(&c, 60.0, 77, 9, None, [0, 0], None);
         assert!(t.contains("at once 77, raised for late requests 2 times;") && t.contains("cap of not read"), "{t}");
+        c.refused = 4_000_000;
+        let pool = Pool { used: 3975, budget: 3977, room: None };
+        assert!(text(&c, 60.0, 0, 0, None, [0, 0], Some(pool)).ends_with("; streamed pool 3975 of 3977 MB, 4000000 hand-outs refused for its budget"));
+        let pool = Pool { used: 4800, budget: 5120, room: Some((3977, 5216)) };
+        assert!(text(&c, 60.0, 0, 0, None, [0, 0], Some(pool)).ends_with(
+            "; streamed pool 4800 of 5120 MB (the title's own 3977 MB, the card's room allows 5216), 4000000 hand-outs refused for its budget"
+        ));
     }
 
     #[test]
