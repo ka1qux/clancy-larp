@@ -172,7 +172,7 @@
         "look.start.panel_small_detail.label": "Время кадра и 1% low",
         "look.start.perf_overlay.about": "Размер панели производительности при запуске. F9 во время игры переключает: малая, средняя, большая, выкл.",
         "look.start.perf_overlay.label": "Оверлей FPS при старте (F9)",
-        "look.start.prompts.about": "Какие иконки кнопок показывать в игре: авто по геймпаду, Xbox, PlayStation или клавиши клавиатуры.",
+        "look.start.prompts.about": "Какие иконки кнопок показывать в игре: авто по геймпаду, Xbox Series, Xbox 360, PlayStation 5, PlayStation 4, Nintendo Switch, Steam Deck или клавиши клавиатуры.",
         "look.start.prompts.label": "Иконки кнопок",
         "look.start.sensitivity.about": "Скорость поворота камеры от движения мыши (1 — значение по умолчанию).",
         "look.start.sensitivity.label": "Чувствительность мыши",

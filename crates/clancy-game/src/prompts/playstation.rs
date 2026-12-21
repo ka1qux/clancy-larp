@@ -13,6 +13,12 @@
 //! colour with no disc, and the direction pad
 //! four separate arrows, the pressed ones bright and the others dim. The
 //! sticks' directions keep their pictures.
+//!
+//! The PS4 look ([`playstation4`]) is the same but for the face symbols,
+//! drawn in a DualShock 4's colours. Its Options keeps the PS5's picture:
+//! a pill reading OPTIONS would be 4 to 5 pixels tall in a prompt.
+//! The geometry here also serves the other pads' looks (`super::nintendo`,
+//! `super::xbox`).
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
@@ -82,6 +88,27 @@ const DPAD_GAP: f64 = 0.05;
 const DPAD_PRESSED: [u8; 4] = [0xFF; 4];
 const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
 
+/// The DualShock 4's face symbols' colours: cross blue, circle red, square
+/// pink, triangle green.
+const PS4_CROSS: [u8; 4] = [0x3F, 0x7F, 0xD9, 0xFF];
+const PS4_CIRCLE: [u8; 4] = [0xE2, 0x46, 0x3F, 0xFF];
+const PS4_SQUARE: [u8; 4] = [0xD6, 0x67, 0xB4, 0xFF];
+const PS4_TRIANGLE: [u8; 4] = [0x1D, 0xB3, 0x86, 0xFF];
+/// The lettering on a coloured face button (Xbox 360): white, black where
+/// white does not stand out on its disc ([`gem_letters`]).
+const GEM_LETTERS: [u8; 4] = [0xFF; 4];
+/// A Back or Start arrow's width, as a share of the frame, and its height
+/// as a share of its width.
+const POINTER_WIDTH: f64 = 0.34;
+const POINTER_HEIGHT: f64 = 1.15;
+
+/// Which way a Back or Start arrow points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Side {
+    Left,
+    Right,
+}
+
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Symbol {
@@ -96,6 +123,15 @@ pub(super) enum Symbol {
 pub(super) enum Redraw {
     /// The front shape becomes the symbol.
     Face(Symbol),
+    /// The front shape becomes the symbol, in this colour.
+    FaceIn(Symbol, [u8; 4]),
+    /// The back shape becomes a disc in this colour and the front shape
+    /// the lettering on it, white; the shapes between go (Xbox 360).
+    Gem(&'static str, [u8; 4]),
+    /// The back shape becomes a plain disc and the front shape an arrow
+    /// pointing this way; the shapes between go (Xbox 360 Back and Start).
+    Pointer(Side),
+
     /// Replace a face letter, retaining its original disc.
     FaceLabel(&'static str),
     /// A labelled round button (Switch Plus/Minus).
@@ -143,6 +179,19 @@ fn redraw(controls: &'static [PadControl]) -> Option<Redraw> {
         [C::Menu] => Redraw::Options,
         _ if !controls.is_empty() && controls.iter().all(pad) => Redraw::Dpad(controls),
         _ => return None,
+    })
+}
+
+/// What an icon becomes in the PS4 look: [`redraw`]'s, the face symbols in
+/// the DualShock 4's colours.
+fn redraw4(controls: &'static [PadControl]) -> Option<Redraw> {
+    use PadControl as C;
+    Some(match controls {
+        [C::A] => Redraw::FaceIn(Symbol::Cross, PS4_CROSS),
+        [C::B] => Redraw::FaceIn(Symbol::Circle, PS4_CIRCLE),
+        [C::X] => Redraw::FaceIn(Symbol::Square, PS4_SQUARE),
+        [C::Y] => Redraw::FaceIn(Symbol::Triangle, PS4_TRIANGLE),
+        _ => return redraw(controls),
     })
 }
 
@@ -424,6 +473,21 @@ fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
     contours
 }
 
+/// A filled triangle pointing `side`, `width` wide, its centroid at
+/// `middle`.
+fn pointer(middle: Twips, width: f64, side: Side) -> Contour<Twips> {
+    let [x, y] = middle;
+    let half = width * POINTER_HEIGHT / 2.0;
+    let sign = match side {
+        Side::Left => -1.0,
+        Side::Right => 1.0,
+    };
+    // The centroid is a third of the way from the base to the tip.
+    let base = x - sign * width / 3.0;
+    let tip = base + sign * width;
+    polygon(&[[base, y - half], [tip, y], [base, y + half]], true)
+}
+
 /// The direction pad's arrow for `direction` around `middle`, in a frame
 /// `frame` across: an arm pointing at the middle.
 fn arrow(middle: Twips, frame: f64, direction: PadControl) -> Contour<Twips> {
@@ -574,6 +638,16 @@ fn tag_fill(letters: [u8; 4], colours: &[[u8; 4]]) -> [u8; 4] {
     }
 }
 
+/// The colour of a letter on a disc of `disc`: [`GEM_LETTERS`] where it
+/// stands out ([`READABLE`]), else black.
+pub(super) fn gem_letters(disc: [u8; 4]) -> [u8; 4] {
+    if (lightness(disc) - lightness(GEM_LETTERS)).abs() >= READABLE {
+        GEM_LETTERS
+    } else {
+        [0, 0, 0, 0xFF]
+    }
+}
+
 /// The least difference in [`lightness`] lettering is read on.
 const READABLE: f64 = 96.0;
 
@@ -610,7 +684,30 @@ fn redrawn(
     };
     Some(match redraw {
         Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
+        Redraw::FaceIn(face, colour) => {
+            vec![gfx::shape(front, colour, &rounded(&symbol(face, middle(frame), disc)))?]
+        }
         Redraw::FaceLabel(text) => vec![drawn(&lettering(text, glyphs, room)?.concat())?],
+        Redraw::Gem(text, colour) => {
+            let center = middle(frame);
+            let half = across * 0.30;
+            let room = [center[0] - half, center[1] - half, center[0] + half, center[1] + half];
+            let mut bodies = vec![
+                gfx::shape(back, colour, &rounded(&[circle(center, across / 2.0, true)]))?,
+                gfx::shape(front, gem_letters(colour), &rounded(&lettering(text, glyphs, room)?.concat()))?,
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
+        Redraw::Pointer(side) => {
+            let center = middle(frame);
+            let mut bodies = vec![
+                gfx::shape(back, tag_fill(rgba, &[frame_rgba]), &rounded(&[circle(center, across / 2.0, true)]))?,
+                drawn(&[pointer(center, across * POINTER_WIDTH, side)])?,
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
         Redraw::Button(text) => {
             let center = middle(frame);
             let half = across * 0.30;
@@ -752,6 +849,19 @@ pub(crate) fn playstation(
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
     redraw_as(movie, glyph, "LR123", "PlayStation", redraw)
+}
+
+/// `movie` with PS4 symbols in the known icons: [`playstation`]'s, the face
+/// symbols in the DualShock 4's colours.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws the symbols")
+)]
+pub(crate) fn playstation4(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    redraw_as(movie, glyph, "LR123", "PS4", redraw4)
 }
 
 /// Shared frame-preserving geometry for controller labels and symbols.
@@ -1253,6 +1363,42 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(options([0.0; 2], 1000.0).len(), 4);
+    }
+
+    #[test]
+    fn ps4_draws_the_face_symbols_in_their_colours_and_the_rest_as_the_ps5() {
+        use super::{PS4_CIRCLE, PS4_CROSS, PS4_SQUARE, PS4_TRIANGLE, playstation4};
+        use PadControl as C;
+        let own = title_like();
+        let ps4 = playstation4(&own, &square).unwrap();
+        let ps5 = playstation(&own, &square).unwrap();
+        for (control, colour) in [(C::A, PS4_CROSS), (C::B, PS4_CIRCLE), (C::X, PS4_SQUARE), (C::Y, PS4_TRIANGLE)] {
+            let (four, five) = (look(&ps4, front(control)).unwrap(), look(&ps5, front(control)).unwrap());
+            assert_eq!(four.rgba, Some(colour), "{control:?}");
+            // The PS5's symbol, in another colour.
+            assert_eq!((four.low, four.high), (five.low, five.high), "{control:?}");
+        }
+        // Every other icon, Options included, is drawn as for the PS5.
+        for (number, shapes) in known_icons() {
+            if matches!(controls(number), Some([C::A | C::B | C::X | C::Y])) {
+                continue;
+            }
+            for &shape in &shapes {
+                assert_eq!(look(&ps4, shape), look(&ps5, shape), "icon {number} shape {shape}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gem_letter_is_white_where_it_stands_out_else_black() {
+        use super::gem_letters;
+        const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
+        // The Xbox 360 colours: white on green, red and blue; black on yellow.
+        assert_eq!(gem_letters([0x5D, 0xA8, 0x32, 0xFF]), WHITE);
+        assert_eq!(gem_letters([0xD9, 0x30, 0x2A, 0xFF]), WHITE);
+        assert_eq!(gem_letters([0x1E, 0x6F, 0xC8, 0xFF]), WHITE);
+        assert_eq!(gem_letters([0xE0, 0xA0, 0x10, 0xFF]), BLACK);
+        assert_eq!(gem_letters(WHITE), BLACK);
     }
 
     #[test]

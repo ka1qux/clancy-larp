@@ -29,19 +29,50 @@ pub mod hook;
 mod mouse_icons;
 mod nintendo;
 mod playstation;
+mod xbox;
 
-/// What the icon movie's button pictures become.
+/// What the icon movie's button pictures become. The title has only its
+/// Xbox Series pictures (`None` where a style is optional); every style here
+/// is drawn by the layer into the title's own icon frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
     /// Key caps of the keys the keyboard's stand-in gamepad binds.
     KeyCaps,
-    /// A PlayStation pad's symbols, in the title's own button frames.
+    /// A PS5 pad's (DualSense) symbols, in the title's own button frames.
     PlayStation,
-    /// Nintendo labels in the title's button frames.
+    /// Nintendo Switch labels in the title's button frames.
     Nintendo,
+    /// A PS4 pad's (DualShock 4) symbols, in their colours, and its Options.
+    PlayStation4,
+    /// An Xbox 360 pad's coloured face buttons and its Back and Start.
+    Xbox360,
+    /// A Steam Deck's L1, R1, L2 and R2 on the title's Xbox pictures.
+    SteamDeck,
 }
 
 impl Style {
+    /// Every style, in the order of [`LOOKS`] after the title's own.
+    pub const ALL: [Style; 6] = [
+        Style::KeyCaps,
+        Style::PlayStation,
+        Style::Nintendo,
+        Style::PlayStation4,
+        Style::Xbox360,
+        Style::SteamDeck,
+    ];
+
+    /// What the log calls the pictures of this style.
+    pub fn described(self) -> &'static str {
+        match self {
+            Self::KeyCaps => "keyboard key caps",
+            Self::PlayStation => "PS5 symbols",
+            Self::Nintendo => "Nintendo Switch labels",
+            Self::PlayStation4 => "PS4 symbols",
+            Self::Xbox360 => "Xbox 360 buttons",
+            Self::SteamDeck => "Steam Deck labels",
+        }
+    }
+
     /// `movie` redrawn in this style, its lettering from `glyph`.
     #[cfg_attr(
         not(windows),
@@ -56,7 +87,121 @@ impl Style {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
             Self::Nintendo => nintendo::nintendo(movie, glyph),
+            Self::PlayStation4 => playstation::playstation4(movie, glyph),
+            Self::Xbox360 => xbox::xbox360(movie, glyph),
+            Self::SteamDeck => xbox::steam_deck(movie, glyph),
         }
+    }
+}
+
+/// The words `CLANCY_PROMPTS` and the menu's `prompts` (`menu_style.ini`) take,
+/// each with the value it stands for. The values: `auto`, `xbox` (the title's
+/// own Xbox Series pictures), `xbox360`, `playstation` (PS5), `ps4`,
+/// `nintendo` (Switch), `steamdeck` and `keys`.
+pub const PROMPT_WORDS: &[(&str, &str)] = &[
+    ("auto", "auto"),
+    ("xbox", "xbox"),
+    ("series", "xbox"),
+    ("xbox-series", "xbox"),
+    ("xboxseries", "xbox"),
+    ("xbox-one", "xbox"),
+    ("xboxone", "xbox"),
+    ("xbox360", "xbox360"),
+    ("xbox-360", "xbox360"),
+    ("x360", "xbox360"),
+    ("360", "xbox360"),
+    ("playstation", "playstation"),
+    ("ps", "playstation"),
+    ("ps5", "playstation"),
+    ("playstation5", "playstation"),
+    ("playstation-5", "playstation"),
+    ("dualsense", "playstation"),
+    ("ps4", "ps4"),
+    ("playstation4", "ps4"),
+    ("playstation-4", "ps4"),
+    ("dualshock", "ps4"),
+    ("dualshock4", "ps4"),
+    ("ds4", "ps4"),
+    ("nintendo", "nintendo"),
+    ("switch", "nintendo"),
+    ("switch-pro", "nintendo"),
+    ("nintendo-switch", "nintendo"),
+    ("steamdeck", "steamdeck"),
+    ("steam-deck", "steamdeck"),
+    ("deck", "steamdeck"),
+    ("keys", "keys"),
+    ("keycaps", "keys"),
+    ("keyboard", "keys"),
+    ("kb", "keys"),
+    ("kbm", "keys"),
+    ("mnk", "keys"),
+];
+
+/// The value `word` stands for ([`PROMPT_WORDS`]), case and the spaces
+/// around it aside; `None` for any other word.
+pub fn prompts_value(word: &str) -> Option<&'static str> {
+    let word = word.trim();
+    PROMPT_WORDS
+        .iter()
+        .find(|(said, _)| said.eq_ignore_ascii_case(word))
+        .map(|&(_, value)| value)
+}
+
+/// The style a value of [`PROMPT_WORDS`] draws; `None` for `auto` and
+/// `xbox` (the title's own pictures) and anything else.
+pub fn forced_style(value: &str) -> Option<Style> {
+    Some(match value {
+        "keys" => Style::KeyCaps,
+        "playstation" => Style::PlayStation,
+        "nintendo" => Style::Nintendo,
+        "ps4" => Style::PlayStation4,
+        "xbox360" => Style::Xbox360,
+        "steamdeck" => Style::SteamDeck,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod prompt_words_tests {
+    use super::{PROMPT_WORDS, Style, forced_style, prompts_value};
+
+    #[test]
+    fn each_word_and_alias_stands_for_its_value() {
+        let cases: &[(&str, &[&str])] = &[
+            ("auto", &["auto", " AUTO "]),
+            ("xbox", &["xbox", "series", "xbox-series", "XboxSeries", "xbox-one", "xboxone"]),
+            ("xbox360", &["xbox360", "xbox-360", "x360", "360", " Xbox360\r"]),
+            ("playstation", &["playstation", "ps", "ps5", "playstation5", "playstation-5", "DualSense"]),
+            ("ps4", &["ps4", "PS4", "playstation4", "playstation-4", "dualshock", "dualshock4", "ds4"]),
+            ("nintendo", &["nintendo", "switch", "switch-pro", "nintendo-switch"]),
+            ("steamdeck", &["steamdeck", "steam-deck", "Steam-Deck", "deck"]),
+            ("keys", &["keys", "keycaps", "keyboard", "kb", "kbm", "mnk"]),
+        ];
+        for &(value, words) in cases {
+            for word in words {
+                assert_eq!(prompts_value(word), Some(value), "{word:?}");
+            }
+        }
+        for word in ["", "key", "ps3", "xbox1", "steam", "1"] {
+            assert_eq!(prompts_value(word), None, "{word:?}");
+        }
+        // Every value of the table is one of those above.
+        for (_, value) in PROMPT_WORDS {
+            assert!(cases.iter().any(|(v, _)| v == value), "{value}");
+        }
+    }
+
+    #[test]
+    fn each_value_draws_its_style() {
+        assert_eq!(forced_style("auto"), None);
+        assert_eq!(forced_style("xbox"), None);
+        assert_eq!(forced_style("xbox360"), Some(Style::Xbox360));
+        assert_eq!(forced_style("playstation"), Some(Style::PlayStation));
+        assert_eq!(forced_style("ps4"), Some(Style::PlayStation4));
+        assert_eq!(forced_style("nintendo"), Some(Style::Nintendo));
+        assert_eq!(forced_style("steamdeck"), Some(Style::SteamDeck));
+        assert_eq!(forced_style("keys"), Some(Style::KeyCaps));
+        assert_eq!(forced_style("ps5"), None, "an alias, not a value");
     }
 }
 
@@ -1058,16 +1203,28 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
         Some(Style::Nintendo) => b"platform_nswx",
+        Some(Style::PlayStation4) => b"platform_ps4x",
+        Some(Style::Xbox360) => b"platform_x360",
+        Some(Style::SteamDeck) => b"platform_deck",
     }
 }
 
-/// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 4] = [
+/// The looks in the order of [`LOOK_MARKERS`]: the title's own, then
+/// [`Style::ALL`].
+pub(crate) const LOOKS: [Option<Style>; 7] = [
     None,
     Some(Style::KeyCaps),
     Some(Style::PlayStation),
     Some(Style::Nintendo),
+    Some(Style::PlayStation4),
+    Some(Style::Xbox360),
+    Some(Style::SteamDeck),
 ];
+
+/// A look's place in [`LOOKS`].
+pub(crate) fn look_index(style: Option<Style>) -> usize {
+    LOOKS.iter().position(|&look| look == style).unwrap_or(0)
+}
 
 /// The package prefix of the live icon classes, which show every look and
 /// keep showing the one picked now.
@@ -1083,6 +1240,9 @@ pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
     b"clancy_look.L1",
     b"clancy_look.L2",
     b"clancy_look.L3",
+    b"clancy_look.L4",
+    b"clancy_look.L5",
+    b"clancy_look.L6",
 ];
 
 /// The base of the live icon classes.
@@ -1102,6 +1262,92 @@ pub(crate) fn icon_class(platform: &[u8], number: u32) -> Vec<u8> {
 pub(crate) struct Exported {
     pub(crate) style: Option<Style>,
     pub(crate) numbers: u64,
+}
+
+/// The names the live icons' frame handler uses.
+#[derive(Clone, Copy)]
+struct FrameNames {
+    domain: u32,
+    current_domain: u32,
+    get_definition: u32,
+    probe: u32,
+    visible: u32,
+}
+
+/// clancyFrame(event): the look picked now is the marker the probe gives;
+/// each look's instance (`slots`, one per marker of `markers`, the title's
+/// own first) is visible when it is that look's, the title's own also when
+/// the probe gives no alternate marker. One lookup a frame whatever the
+/// number of looks; a comparison and a `visible` set for each.
+fn frame_handler(names: FrameNames, slots: &[u32], markers: &[u32]) -> Code {
+    let mut code = Code::new()
+        .getlocal(0)
+        .pushscope()
+        .getlex(names.domain)
+        .getproperty(names.current_domain)
+        .pushstring(names.probe)
+        .callproperty(names.get_definition, 1)
+        .setlocal(2);
+    for look in 1..slots.len() {
+        code = code
+            .getlocal(0)
+            .getproperty(slots[look])
+            .getlocal(2)
+            .getlex(markers[look])
+            .strictequals()
+            .setproperty(names.visible);
+    }
+    code = code.getlocal(0).getproperty(slots[0]).pushtrue();
+    for &marker in &markers[1..] {
+        code = code.getlocal(2).getlex(marker).strictequals().not().bitand();
+    }
+    code.convert_b().setproperty(names.visible).returnvoid()
+}
+
+#[cfg(test)]
+mod frame_handler_tests {
+    use super::{FrameNames, LOOKS, frame_handler};
+
+    /// The handler's instructions, by opcode: those it writes, with the
+    /// count of their operands (each one byte here, every name being small).
+    fn instructions(code: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < code.len() {
+            let op = code[at];
+            let operands = match op {
+                0xD0..=0xD3 | 0xD4..=0xD7 | 0x30 | 0x26 | 0x96 | 0xA8 | 0x76 | 0xAC | 0x47 => 0,
+                0x2C | 0x60 | 0x66 | 0x61 => 1,
+                0x46 => 2,
+                other => panic!("opcode {other:#x}"),
+            };
+            out.push(op);
+            at += 1 + operands;
+        }
+        out
+    }
+
+    fn handler(looks: usize) -> Vec<u8> {
+        let names = FrameNames { domain: 1, current_domain: 2, get_definition: 3, probe: 4, visible: 5 };
+        let slots: Vec<u32> = (10..10 + looks as u32).collect();
+        let markers: Vec<u32> = (40..40 + looks as u32).collect();
+        instructions(&frame_handler(names, &slots, &markers).0)
+    }
+
+    #[test]
+    fn the_frame_handler_grows_by_eleven_instructions_a_look_with_one_lookup() {
+        // 13 instructions and 11 per look past the title's own: 46 with the
+        // 4 looks of 1.11, 79 with the 7 of 2.0.
+        for looks in 1..=LOOKS.len() {
+            let ops = handler(looks);
+            assert_eq!(ops.len(), 13 + 11 * (looks - 1), "{looks} looks");
+            // One `getDefinition` a frame, whatever the number of looks.
+            assert_eq!(ops.iter().filter(|&&op| op == 0x46).count(), 1, "{looks} looks");
+            // A `visible` set for each look.
+            assert_eq!(ops.iter().filter(|&&op| op == 0x61).count(), looks, "{looks} looks");
+        }
+        assert_eq!((handler(4).len(), handler(LOOKS.len()).len()), (46, 79));
+    }
 }
 
 /// Defines the live icon classes in `abc`: the markers, the base, and for
@@ -1144,7 +1390,7 @@ fn live_classes(
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation, nintendo): one instance each, added as
+    // constructor(one class per look of LOOKS): one instance each, added as
     // children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
     let mut code = Code::new()
@@ -1182,31 +1428,11 @@ fn live_classes(
         locals: LOOKS.len() as u32 + 1,
         code,
     };
-    // clancyFrame(event): the look picked now is the marker the probe gives;
-    // each look's instance is visible when it is that look's, the Xbox one
-    // also when the probe gives no alternate marker.
-    let mut code = Code::new()
-        .getlocal(0)
-        .pushscope()
-        .getlex(domain)
-        .getproperty(current_domain)
-        .pushstring(probe)
-        .callproperty(get_definition, 1)
-        .setlocal(2);
-    for look in 1..LOOKS.len() {
-        code = code
-            .getlocal(0)
-            .getproperty(slots[look])
-            .getlocal(2)
-            .getlex(markers[look])
-            .strictequals()
-            .setproperty(visible);
-    }
-    code = code.getlocal(0).getproperty(slots[0]).pushtrue();
-    for &marker in &markers[1..] {
-        code = code.getlocal(2).getlex(marker).strictequals().not().bitand();
-    }
-    code = code.convert_b().setproperty(visible).returnvoid();
+    let code = frame_handler(
+        FrameNames { domain, current_domain, get_definition, probe, visible },
+        &slots,
+        &markers,
+    );
     let on_frame = Body {
         parameters: 1,
         max_stack: 6,
@@ -2041,6 +2267,46 @@ mod tests {
                 String::from_utf8_lossy(word)
             );
         }
+    }
+
+    /// The load-time cost of `auto`: drawing every look and combining them,
+    /// with the 4 looks of 1.11 and the 7 of 2.0, on the fixture icon movie
+    /// (smaller than the title's). A measurement, not a check: run alone,
+    /// `cargo test --release -p clancy-game -- --ignored --nocapture auto_cost`.
+    #[test]
+    #[ignore = "a measurement; run alone"]
+    fn auto_cost_of_drawing_and_combining_the_looks() {
+        use std::time::{Duration, Instant};
+
+        use super::playstation::tests::title_like;
+        use super::{Style, with_alternates};
+
+        let own = title_like();
+        let time = |styles: &[Style]| -> (Duration, usize) {
+            let mut runs: Vec<(Duration, usize)> = (0..25)
+                .map(|_| {
+                    let start = Instant::now();
+                    let drawn: Vec<(Option<Style>, Vec<u8>)> =
+                        styles.iter().map(|&style| (Some(style), style.redraw(&own, &square).unwrap())).collect();
+                    let mut looks: Vec<(Option<Style>, &[u8])> = vec![(None, &own)];
+                    looks.extend(drawn.iter().map(|(style, bytes)| (*style, bytes.as_slice())));
+                    let (combined, _) = with_alternates(&own, &looks, true).unwrap();
+                    (start.elapsed(), combined.len())
+                })
+                .collect();
+            runs.sort();
+            runs[runs.len() / 2]
+        };
+        let four = time(&Style::ALL[..3]);
+        let seven = time(&Style::ALL);
+        println!(
+            "auto cost (median of 25): 4 looks {:?}, {} bytes; 7 looks {:?}, {} bytes; movie {} bytes",
+            four.0,
+            four.1,
+            seven.0,
+            seven.1,
+            own.len()
+        );
     }
 
     #[test]
