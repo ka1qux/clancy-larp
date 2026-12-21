@@ -716,7 +716,9 @@ code came from:
   (crates/clancy-gpu/src/dlssint8.rs, CLANCY_DLSS_INT8, CLANCY_DLSS_INT8_DIR,
   CLANCY_DLSS_INT8_FG; apps/clancy/src/mods.rs load_mfg). The NVIDIA-only
   check by the card's own vendor id and the built-in unlocker's exclusion are
-  Clancy's. The commit keeps the original author line.
+  Clancy's. The port's commit is by skuza-oss, under that GitHub account's
+  address; the changes after it are Clancy's. DLSS INT8 is experimental in
+  2.0, off unless the player turns it on.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
