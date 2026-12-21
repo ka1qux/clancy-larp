@@ -290,6 +290,8 @@ mod tests {
             "nv_heap", "nv_heap_crash", "saves_import", "cache_old_seen", "update_check", "update_tests", "save_backup", "memory_check", "close_on_play",
             // What this PC's processor decides.
             "shader_threads",
+            // What the shaders were prepared for here, and PLAY preparing them (it starts the game).
+            "prepared_for", "prepare_asked", "prepare_auto",
         ] {
             assert!(!LAUNCHER_KEYS.contains(&never), "{never} must not be exported");
         }

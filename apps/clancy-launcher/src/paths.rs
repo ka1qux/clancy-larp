@@ -339,6 +339,54 @@ pub fn helper_output(cmd: &mut std::process::Command) -> std::io::Result<std::pr
     child.wait_with_output()
 }
 
+/// [`helper_output`] for a question that changes nothing: the helper ends with the launcher. One
+/// left behind (the card's can take seconds) would be this folder's running game to a launcher
+/// opened right after.
+pub fn question_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    /// Never closed here: Windows closes it as the launcher ends, and its processes with it.
+    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (child, _helper) = spawn_helper(cmd)?;
+    if let Some(job) = *JOB.get_or_init(ending_job) {
+        put_in_job(job, &child);
+    }
+    child.wait_with_output()
+}
+
+/// A job whose processes end when its last handle closes (the handle, as a number to be shared).
+fn ending_job() -> Option<usize> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    // SAFETY: a job of our own without a name, told its limit by a structure of the size given.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size) == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as usize)
+    }
+}
+
+/// Puts `child` in `job` (one that has already ended, or that may not be: left as it is).
+fn put_in_job(job: usize, child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    // SAFETY: the job's handle is open, and the child's as long as `child`.
+    unsafe {
+        AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
+    }
+}
+
 /// [`helper_output`] with a deadline: stdout and stderr read on threads of their own (at most `max`
 /// bytes kept of each, the rest read and dropped, so that the helper never blocks on a full pipe),
 /// and the helper ended where it has not by `deadline` (an error of kind `TimedOut` then).
@@ -761,6 +809,29 @@ pub fn stamp_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A helper that only answers a question ends with the launcher (its job's last handle closed).
+    #[test]
+    fn a_question_left_behind_ends_with_its_job() {
+        let job = ending_job().expect("a job");
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        put_in_job(job, &child);
+        assert!(child.try_wait().unwrap().is_none());
+        // SAFETY: the job's only handle, not used after.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(job as _) };
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                let _ = child.kill();
+                panic!("still running");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 
     /// A game running from another folder is not this folder's (its END GAME, its "close the
     /// game first"); the same program however Windows spells its path is.

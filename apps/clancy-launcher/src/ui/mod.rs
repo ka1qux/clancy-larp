@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{cachesize, caps, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, services, transfer};
+use crate::{cachesize, caps, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, services, transfer};
 
 mod brand;
 mod theme;
@@ -134,6 +134,10 @@ enum Then {
     Profile(Vec<(&'static str, String)>, Vec<(&'static str, String)>),
     /// PLAY again from its check number `n` (see [`App::play`]).
     Play(u8),
+    /// PLAY's question before its first preparation of the shaders: prepared, then the game.
+    PrepareAndPlay,
+    /// The same question: the game without them (offered again at the next PLAY).
+    PlayUnprepared,
     /// This folder's game left running (`pids`), ended; then PLAY goes on.
     EndGame(Vec<u32>),
     /// This folder's running game (`pids`) ended, from the End game button.
@@ -198,6 +202,8 @@ struct Dialog {
     focused: bool,
     /// How far its detail is scrolled (a careful one keeps it, for the keys).
     scroll: f32,
+    /// Its Yes and No in words of their own (none: Yes and No); with them, Escape answers neither.
+    labels: Option<(&'static str, &'static str)>,
 }
 
 /// Where a dialog's boxes go in its text.
@@ -297,8 +303,10 @@ pub struct App {
     donors: (Vec<donors::Donor>, Option<Receiver<Vec<donors::Donor>>>),
     /// The side bar's top supporters were clicked: Support scrolls to its supporters' list.
     scroll_to_donors: bool,
-    /// The game started to prepare its shaders (Tools), while it runs, and when it started.
-    preparing: Option<(std::process::Child, std::time::Instant)>,
+    /// The game started to prepare its shaders (Support, Home, or PLAY), while it runs.
+    preparing: Option<Preparing>,
+    /// What PLAY knows of the shaders to prepare ([`preload`]).
+    prep: PrepView,
     /// The native keyboard and mouse controls were set up once by themselves this session (or
     /// tried): not again until the player asks.
     keys_tried: bool,
@@ -486,6 +494,99 @@ fn int8_next(known: bool, warming: bool, preparing: bool, running: bool) -> Int8
     }
 }
 
+/// The game started to prepare the shaders, as the window looks at it (a stand-in in the tests).
+trait Run {
+    /// Its exit code once it has ended (`Some(None)`: ended without one); `None` while it runs.
+    fn ended(&mut self) -> Option<Option<i32>>;
+    /// Ended at once (Skip, or a stop not taken in time).
+    fn end(&mut self);
+}
+
+impl Run for std::process::Child {
+    fn ended(&mut self) -> Option<Option<i32>> {
+        std::process::Child::try_wait(self).ok().flatten().map(|status| status.code())
+    }
+
+    fn end(&mut self) {
+        let _ = std::process::Child::kill(self);
+    }
+}
+
+/// A stop asked of the preparation (Skip) that it has not taken in this long: it is ended.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A preparation of the shaders under way.
+struct Preparing {
+    run: Box<dyn Run>,
+    began: std::time::Instant,
+    /// PLAY goes on once it has ended (it came from PLAY).
+    then_play: bool,
+    /// What it prepares for: `prepared_for` once it has ended well (not after a Skip it took).
+    stamp: preload::Prepared,
+    /// `clancy.exe` writes its progress and takes a stop ([`caps::PRELOAD_PROGRESS`]).
+    told: bool,
+    /// Where its files are (`logs\`).
+    logs: PathBuf,
+    /// The progress file's last change read, what it said, and the counts' speed.
+    seen: Option<std::time::SystemTime>,
+    progress: Option<preload::Progress>,
+    rate: preload::Rate,
+    /// Skip pressed, and when; and whether the process was ended.
+    stop: Option<std::time::Instant>,
+    ended: bool,
+}
+
+impl Preparing {
+    fn new(run: Box<dyn Run>, then_play: bool, stamp: preload::Prepared, told: bool, logs: PathBuf) -> Preparing {
+        Preparing { run, began: std::time::Instant::now(), then_play, stamp, told, logs, seen: None, progress: None, rate: preload::Rate::default(), stop: None, ended: false }
+    }
+
+    /// The progress file read again where it changed (it is small; a file being rewritten that does
+    /// not read whole is taken at the next change).
+    fn read_progress(&mut self) {
+        let path = self.logs.join(preload::PROGRESS_FILE);
+        let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else { return };
+        if self.seen == Some(modified) {
+            return;
+        }
+        self.seen = Some(modified);
+        if let Some(p) = std::fs::read_to_string(&path).ok().as_deref().and_then(preload::parse_progress) {
+            self.rate.note(self.began.elapsed(), p.made);
+            self.progress = Some(p);
+        }
+    }
+
+    /// The process ended (once).
+    fn end(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            self.run.end();
+        }
+    }
+}
+
+/// What PLAY knows of the shaders to prepare.
+#[derive(Default)]
+struct PrepView {
+    /// The translator's shader key (`clancy.exe shader-key`), asked once on a thread of its own:
+    /// `None` until it answered, empty inside where it has none.
+    key: Option<String>,
+    key_rx: Option<Receiver<Option<String>>>,
+    /// `preload-status` asked for this PLAY (PLAY waits for it), and its answer (`None` inside: none).
+    status_rx: Option<Receiver<Option<preload::Status>>>,
+    status: Option<Option<preload::Status>>,
+    /// PLAY waits for what this `clancy.exe` can do ([`App::load_caps`]).
+    caps_wait: bool,
+    /// This PLAY went past the preparation (declined, skipped, failed or done): not offered again
+    /// before the next press of PLAY.
+    passed: bool,
+    /// The tests' stand-ins: each preparation started, and the games started, in place of clancy.exe.
+    #[cfg(test)]
+    runs: Vec<tests::FakeRun>,
+    #[cfg(test)]
+    games: u32,
+}
+
 /// The first of what PLAY needs that is missing (its status row's key), as the footer names it:
 /// the layer, the Agility SDK, the game's folder.
 fn first_missing(layer: bool, agility: bool, game: bool) -> Option<&'static str> {
@@ -561,7 +662,24 @@ impl App {
         let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg(), system::animations_on());
         app.take_f10_changes();
         app.load_caps();
+        app.load_shader_key();
         app
+    }
+
+    /// The translator's shader key ([`play::shader_key`]), asked on a thread of its own: what the
+    /// shaders are prepared for ([`preload::Prepared`]) before the first PLAY of a version sets
+    /// `shaders_seen`.
+    fn load_shader_key(&mut self) {
+        // The tests' clancy.exe is an empty file: never run.
+        if cfg!(test) {
+            return;
+        }
+        let Some(layer) = self.root.layer.clone() else { return };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(play::shader_key(&layer).map(|k| k.version));
+        });
+        self.prep.key_rx = Some(rx);
     }
 
     /// The window's state for `root`, the hardware coming from `hw_rx`.
@@ -603,6 +721,7 @@ impl App {
             donors: (Vec::new(), None),
             scroll_to_donors: false,
             preparing: None,
+            prep: PrepView::default(),
             keys_tried: false,
             cache_sizes: None,
             cache_sizes_rx: None,
@@ -817,7 +936,7 @@ impl App {
     }
 
     fn say_then(&mut self, text: impl Into<String>, kind: Kind, then: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing, picks: Vec::new(), careful: false, focused: false, scroll: 0.0 });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::Ok, yes: then, no: Then::Nothing, picks: Vec::new(), careful: false, focused: false, scroll: 0.0, labels: None });
     }
 
     /// A question: `yes` follows a Yes, nothing a No.
@@ -826,7 +945,7 @@ impl App {
     }
 
     fn ask_or(&mut self, text: impl Into<String>, kind: Kind, yes: Then, no: Then) {
-        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::YesNo, yes, no, picks: Vec::new(), careful: false, focused: false, scroll: 0.0 });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind, ask: Ask::YesNo, yes, no, picks: Vec::new(), careful: false, focused: false, scroll: 0.0, labels: None });
     }
 
     /// A question with its technical `detail` in small words under it.
@@ -851,16 +970,29 @@ impl App {
     /// (a [`Then::Reco`] or [`Then::Profile`], its changes in the lines' order).
     fn ask_picks(&mut self, text: impl Into<String>, lines: Vec<String>, yes: Then) {
         let picks = lines.into_iter().map(|l| (l, true)).collect();
-        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind: Kind::Question, ask: Ask::YesNo, yes, no: Then::Nothing, picks, careful: false, focused: false, scroll: 0.0 });
+        self.dialogs.push_back(Dialog { text: text.into(), detail: String::new(), kind: Kind::Question, ask: Ask::YesNo, yes, no: Then::Nothing, picks, careful: false, focused: false, scroll: 0.0, labels: None });
+    }
+
+    /// PLAY's question before its first preparation of the shaders: its buttons say what each does,
+    /// Enter is not its yes (its No, "Play without", has the keyboard), Escape answers neither.
+    fn ask_prepare(&mut self) {
+        let labels = (self.t("b_prepare_play"), self.t("b_play_unprepared"));
+        self.ask_or(self.t("m_prepare_ask"), Kind::Question, Then::PrepareAndPlay, Then::PlayUnprepared);
+        if let Some(d) = self.dialogs.back_mut() {
+            d.careful = true;
+            d.labels = Some(labels);
+        }
     }
 
     /// The first dialog waiting, over the window (which takes nothing else meanwhile); what
     /// its answer leads to once answered. Enter is Yes (OK), Escape No, as Windows' box had.
     fn show_dialog(&mut self, ctx: &egui::Context) -> Option<Then> {
         let untick = self.t("reco_untick").to_owned();
-        let (yes_label, no_label) = match self.dialogs.front()?.ask {
-            Ask::Ok => (self.t("b_ok").to_owned(), None),
-            Ask::YesNo => (self.t("b_yes").to_owned(), Some(self.t("b_no").to_owned())),
+        let front = self.dialogs.front()?;
+        let (yes_label, no_label) = match (front.ask, front.labels) {
+            (Ask::Ok, _) => (self.t("b_ok").to_owned(), None),
+            (Ask::YesNo, Some((yes, no))) => (yes.to_owned(), Some(no.to_owned())),
+            (Ask::YesNo, None) => (self.t("b_yes").to_owned(), Some(self.t("b_no").to_owned())),
         };
         let d = self.dialogs.front_mut()?;
         let ok_only = d.ask == Ask::Ok;
@@ -957,6 +1089,7 @@ impl App {
                 }
             });
         });
+        let mut escaped = false;
         if answer.is_none() {
             let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if enter {
@@ -965,10 +1098,15 @@ impl App {
             } else if shown.should_close() && !shown.backdrop_response.clicked() {
                 // Escape (a click beside the box does not answer it).
                 answer = Some(ok_only);
+                escaped = true;
             }
         }
         let yes = answer?;
         let d = self.dialogs.pop_front()?;
+        // Buttons that each do something (PLAY's preparation): Escape is neither.
+        if escaped && d.labels.is_some() {
+            return Some(Then::Nothing);
+        }
         if !yes {
             return Some(d.no);
         }
@@ -1043,8 +1181,23 @@ impl App {
                 self.write_game_options(&game);
             }
             Then::Play(n) => self.play(ctx, n),
+            Then::PrepareAndPlay => {
+                // Asked once: from here on PLAY prepares them first by itself (Skip in the footer).
+                self.s.set("prepare_asked", "1");
+                if !self.begin_prepare(true) {
+                    // Could not start (said): the game as it would have, as at step 9.
+                    self.prep.passed = true;
+                    self.play(ctx, 10);
+                }
+            }
+            Then::PlayUnprepared => {
+                self.prep.passed = true;
+                self.play(ctx, 10);
+            }
             Then::EndGame(pids) => {
                 let left = paths::end_processes(&pids);
+                // Looked for again: the list of a second ago still names it.
+                self.running = (None, Vec::new());
                 if left.is_empty() {
                     self.play(ctx, 4);
                 } else {
@@ -1865,13 +2018,30 @@ impl App {
     // ---- PLAY ----
 
     /// PLAY from its check `from` on: 0 the game's file, 1 the memory, 2 the Agility SDK, 3
-    /// this folder's game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
-    /// Yes goes on from the next check.
+    /// this folder's game already running, 4 NVIDIA's shader heap, 5 the shader notice, 6 Resizable
+    /// BAR, 7 fullscreen with HDR, 8 DLSS INT8's files, 9 the shaders prepared first, 10 this folder's
+    /// game looked for again (after a preparation), then the start. A question stops it; its Yes goes
+    /// on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         let Some(layer) = self.root.layer.clone() else { return };
         // Clancy's keys being written: the game reads the file as it starts.
         if self.keys.write.is_some() {
             return;
+        }
+        // The shaders being prepared, or what is left of them being asked: PLAY goes on after.
+        if self.preparing.is_some() || self.prep.status_rx.is_some() {
+            return;
+        }
+        // Gone on after a wait (DLSS INT8's files, what the cache lacks, a preparation): a download or
+        // an install started meanwhile may be moving this folder's files.
+        if from >= 9 && self.task.is_some() {
+            self.say(self.t("why_busy"), Kind::Warning);
+            return;
+        }
+        // A new press: the preparation is offered again, and what the cache lacks asked again.
+        if from == 0 {
+            self.prep.passed = false;
+            self.prep.status = None;
         }
         // A clean install of this folder under way (another launcher's): its files are moving.
         if from == 0 && clean::locked(&self.root.dir) {
@@ -1886,7 +2056,8 @@ impl App {
             self.say(fmt(self.t(key), &[&gpu, &detail]), Kind::Error);
             return;
         }
-        if from == 0 {
+        // The game's folder, looked at again after a wait: another may have been chosen meanwhile.
+        if from == 0 || from >= 9 {
             match self.game_state() {
                 GameExe::Ok => {}
                 other => {
@@ -1900,6 +2071,8 @@ impl App {
                     return;
                 }
             }
+        }
+        if from == 0 {
             // The packages the game opens first, misplaced, renamed or empty: said before the
             // start, which goes on from a Yes (without them it stops within a second).
             if let Some(problem) = paths::rpf_problem(self.s.get("game_dir")) {
@@ -1952,13 +2125,16 @@ impl App {
         // shader-key`, the translator's version the shader cache keys on): said once.
         if from <= 5
             && let Some(key) = play::shader_key(&layer)
-            && self.s.get("shaders_seen") != key.version
         {
-            let notice = play::shaders_notice(self.s.get("shaders_seen"), &key);
-            self.s.set("shaders_seen", &key.version);
-            if notice {
-                self.say_then(self.t("m_shaders"), Kind::Info, Then::Play(6));
-                return;
+            self.prep.key = Some(key.version.clone());
+            if self.s.get("shaders_seen") != key.version {
+                let notice = play::shaders_notice(self.s.get("shaders_seen"), &key);
+                self.s.set("shaders_seen", &key.version);
+                // Not where PLAY prepares them first (9): its question says it, and the wait goes.
+                if notice && !self.prepare_waits() {
+                    self.say_then(self.t("m_shaders"), Kind::Info, Then::Play(6));
+                    return;
+                }
             }
         }
         // Resizable BAR off: said once (the Status panel keeps it); the game starts all the same.
@@ -1986,9 +2162,22 @@ impl App {
             return;
         }
         self.int8_wait = false;
+        // 9: after an update, a clean install or another driver, the shaders made before the game.
+        if from <= 9 && self.prepare_first(&layer) {
+            return;
+        }
+        // 10: this folder's game looked for again where minutes may have gone by (a preparation, the
+        // wait for DLSS INT8 or for what the cache lacks): never a second game over it.
+        if from >= 9 {
+            let here = paths::game_processes_of(&layer.exe);
+            if !here.is_empty() {
+                self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                return;
+            }
+        }
         self.save_choices();
         let gate = self.int8_gate(&layer);
-        match play::start(&self.s, &layer, &gate) {
+        match self.start_game(&layer, &gate) {
             // Choices that did not reach the game are said, and the launcher stays to say it.
             Ok(unwritten) if !unwritten.is_empty() => {
                 self.say(fmt(self.t("m_game_not_written"), &[&unwritten.join(", ")]), Kind::Warning);
@@ -2004,32 +2193,261 @@ impl App {
         }
     }
 
-    /// Tools' Prepare: the game started only to make the shaders earlier games used
+    /// The game started, with the choices of the pages (in the tests a count, not clancy.exe).
+    #[cfg(not(test))]
+    fn start_game(&mut self, layer: &paths::Layer, gate: &dlssint8::Gate) -> anyhow::Result<Vec<String>> {
+        play::start(&self.s, layer, gate)
+    }
+
+    #[cfg(test)]
+    fn start_game(&mut self, _layer: &paths::Layer, _gate: &dlssint8::Gate) -> anyhow::Result<Vec<String>> {
+        self.prep.games += 1;
+        Ok(Vec::new())
+    }
+
+    /// Support's and Home's Prepare: the game started only to make the shaders earlier games used
     /// ([`play::prepare`]), when there is a list of them and the game is not running.
     fn prepare_shaders(&mut self) {
+        self.begin_prepare(false);
+    }
+
+    /// The shaders being prepared ([`Self::prepare_shaders`], or PLAY's step 9 with `then_play`, the
+    /// game started once it has ended): never with this folder's game open, nor without a list of
+    /// pipelines. Whether it started.
+    fn begin_prepare(&mut self, then_play: bool) -> bool {
         // A PLAY waiting for DLSS INT8's files is given up: this runs the game instead.
         self.int8_wait = false;
+        if self.preparing.is_some() {
+            return false;
+        }
         let Some(layer) = self.root.layer.clone() else {
             self.say(self.t("m_no_layer"), Kind::Warning);
-            return;
+            return false;
         };
         if self.game_state() != GameExe::Ok {
             self.say(self.t("m_folder"), Kind::Warning);
-            return;
+            return false;
         }
-        if !paths::game_processes_of(&layer.exe).is_empty() {
+        if !self.running.1.is_empty() || !paths::game_processes_of(&layer.exe).is_empty() {
             self.say(self.t("m_close_game"), Kind::Warning);
-            return;
+            return false;
         }
         if !play::has_pipeline_list(&self.s, &layer) {
             self.say(self.t("m_prepare_none"), Kind::Info);
-            return;
+            return false;
         }
         self.save_choices();
-        let gate = self.int8_gate(&layer);
-        match play::prepare(&self.s, &layer, &gate) {
-            Ok(child) => self.preparing = Some((child, std::time::Instant::now())),
-            Err(e) => self.say(fmt(self.t("m_failed"), &[&e.to_string()]), Kind::Error),
+        let logs = preload::logs_of(&layer);
+        // An earlier one's stop file would end this one at once.
+        preload::clear(&logs);
+        let (stamp, told) = (self.prepared_now(), self.has_cap(caps::PRELOAD_PROGRESS));
+        match self.spawn_prepare(&layer) {
+            Ok(run) => {
+                self.preparing = Some(Preparing::new(run, then_play, stamp, told, logs));
+                true
+            }
+            Err(e) => {
+                self.say(fmt(self.t("m_failed"), &[&e.to_string()]), Kind::Error);
+                false
+            }
+        }
+    }
+
+    /// The game started to prepare the shaders (in the tests a stand-in, not clancy.exe).
+    #[cfg(not(test))]
+    fn spawn_prepare(&mut self, layer: &paths::Layer) -> anyhow::Result<Box<dyn Run>> {
+        let gate = self.int8_gate(layer);
+        let minimized = self.has_cap(caps::PRELOAD_PROGRESS);
+        Ok(Box::new(play::prepare(&self.s, layer, &gate, minimized)?))
+    }
+
+    #[cfg(test)]
+    fn spawn_prepare(&mut self, _layer: &paths::Layer) -> anyhow::Result<Box<dyn Run>> {
+        let run = tests::FakeRun::default();
+        self.prep.runs.push(run.clone());
+        Ok(Box::new(run))
+    }
+
+    /// What the shaders would be prepared for now: this version, the translator's key (asked at the
+    /// start, or by PLAY; the last one seen until then) and the card's driver with its name (once
+    /// read: another card is another list to make, whatever its driver).
+    fn prepared_now(&self) -> preload::Prepared {
+        let key = self.prep.key.clone().unwrap_or_else(|| self.s.get("shaders_seen").to_owned());
+        let driver = self.hw.as_ref().and_then(|h| h.driver.as_ref().map(|d| format!("{} {}", d.version, h.gpu.trim()).trim_end().to_owned())).unwrap_or_default();
+        preload::Prepared { version: self.root.version.clone(), key, driver }
+    }
+
+    /// `prepared_for` kept before the card was read (its driver empty, which no other driver
+    /// differs from): given this one, where the version and the key are still those.
+    fn fill_prepared_driver(&mut self) {
+        let (kept, now) = (preload::Prepared::parse(self.s.get("prepared_for")), self.prepared_now());
+        if kept.driver.is_empty() && !now.driver.is_empty() && !kept.version.is_empty() && !kept.differs(&now) {
+            self.s.set("prepared_for", preload::Prepared { driver: now.driver, ..kept }.text());
+        }
+    }
+
+    /// What PLAY does about the shaders here ([`preload::due`]), `status` what `preload-status` said
+    /// of the cache. This folder's game is looked for by PLAY's own checks.
+    fn prepare_due_here(&self, layer: &paths::Layer, status: Option<preload::Status>) -> preload::Due {
+        let changed = preload::Prepared::parse(self.s.get("prepared_for")).differs(&self.prepared_now());
+        preload::due(self.s.on("prepare_auto"), play::has_pipeline_list(&self.s, layer), false, changed, status)
+    }
+
+    /// Whether the next PLAY prepares the shaders first, as far as the window knows without asking
+    /// `clancy.exe` (Home's line; the shader notice of a new version left to its question).
+    fn prepare_waits(&self) -> bool {
+        // What the last PLAY was told counts: a cache that cannot be told about is not promised.
+        let said = self.prep.status.flatten();
+        self.preparing.is_none() && self.root.layer.as_ref().is_some_and(|l| self.prepare_due_here(l, said) == preload::Due::Yes)
+    }
+
+    /// PLAY's step 9: the shaders prepared first where they are due. With a `clancy.exe` that says
+    /// what the cache lacks, that is asked first (on a thread of its own; PLAY goes on from 9 once it
+    /// answers). The first time, asked about ([`Self::ask_prepare`]); then started at once, Skip in
+    /// the footer. True: PLAY waits (the answer, the question, or the preparation).
+    fn prepare_first(&mut self, layer: &paths::Layer) -> bool {
+        if self.prep.passed {
+            return false;
+        }
+        let mut said = None;
+        let due = self.prepare_due_here(layer, None) == preload::Due::Yes;
+        // clancy.exe has not said yet what it can do (PLAY right after the start): waited for, or it
+        // would be taken for one without any of it. PLAY goes on from 9 once it has ([`App::poll`]).
+        if due && self.caps_rx.is_some() {
+            self.prep.caps_wait = true;
+            return true;
+        }
+        if due && self.has_cap(caps::PRELOAD_PROGRESS) {
+            let status = self.prep.status;
+            match status {
+                Some(answer) => said = answer,
+                None => {
+                    self.ask_status(layer);
+                    return true;
+                }
+            }
+        }
+        match self.prepare_due_here(layer, said) {
+            preload::Due::No => false,
+            // No list yet, or nothing left to make (ready): kept as prepared for this version and driver.
+            preload::Due::Nothing => {
+                self.s.set("prepared_for", self.prepared_now().text());
+                false
+            }
+            preload::Due::Yes if self.s.get("prepare_asked").is_empty() => {
+                self.ask_prepare();
+                true
+            }
+            preload::Due::Yes => {
+                // Could not start (said): the game starts as it would have.
+                if !self.begin_prepare(true) {
+                    self.prep.passed = true;
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    /// `preload-status` asked on a thread of its own (it reads the list and the cache).
+    fn ask_status(&mut self, layer: &paths::Layer) {
+        if self.prep.status_rx.is_some() {
+            return;
+        }
+        let env = play::helper_environment(&self.s, layer);
+        let layer = layer.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(preload::status(&layer, &env));
+        });
+        self.prep.status_rx = Some(rx);
+    }
+
+    /// The footer's Skip: a `clancy.exe` that takes a stop is asked to (it keeps what it made, and is
+    /// ended if it has not left in [`STOP_GRACE`]); another is ended at once. Not kept as prepared (but
+    /// where it had already finished): the next PLAY offers it again. PLAY, if it came from there, goes on once it has left.
+    fn skip_prepare(&mut self) {
+        let Some(p) = &mut self.preparing else { return };
+        if p.stop.is_some() {
+            return;
+        }
+        p.stop = Some(std::time::Instant::now());
+        if !(p.told && preload::ask_stop(&p.logs).is_ok()) {
+            p.end();
+        }
+    }
+
+    /// The preparation under way: its progress read where it changed, ended [`STOP_GRACE`] after a
+    /// stop not taken, and once it has left: kept as prepared where it ended well (not
+    /// stopped: exit 79, [`preload::EXIT_STOPPED`], or a Skip it took), said, or PLAY goes on (a failure
+    /// said first).
+    fn poll_prepare(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.preparing else { return };
+        if p.told {
+            p.read_progress();
+        }
+        if p.stop.is_some_and(|at| at.elapsed() >= STOP_GRACE) {
+            p.end();
+        }
+        let Some(code) = p.run.ended() else { return };
+        let Some(mut p) = self.preparing.take() else { return };
+        self.running = (None, Vec::new());
+        // Its last lines (`stopped`), written after the read above.
+        if p.told {
+            p.read_progress();
+        }
+        let took = clock(p.began.elapsed());
+        let (then_play, stop, stamp) = (p.then_play, p.stop.is_some(), p.stamp.text());
+        if then_play {
+            self.prep.passed = true;
+        }
+        // A stop asked while it was already finishing ends well (exit 0, all made): that is prepared,
+        // unless its own last line says it stopped.
+        let stopped = p.progress.as_ref().is_some_and(|pr| pr.stopped);
+        // The ended process let go before PLAY looks for this folder's game.
+        drop(p);
+        if code == Some(preload::EXIT_STOPPED) || (stop && (stopped || code != Some(0))) {
+            if then_play {
+                self.play(ctx, 10);
+            }
+        } else if code == Some(0) {
+            self.s.set("prepared_for", stamp);
+            if then_play {
+                self.play(ctx, 10);
+            } else {
+                self.say(fmt(self.t("m_prepared"), &[&took]), Kind::Info);
+            }
+        } else {
+            let code = code.map_or_else(|| "?".to_owned(), |c| format!("{c:#x}"));
+            let text = fmt(self.t("m_prepare_failed"), &[&code]);
+            if then_play {
+                self.say_then(text, Kind::Warning, Then::Play(10));
+            } else {
+                self.say(text, Kind::Warning);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// The preparation in words (the footer, Support's card): stopping; its count and the time left
+    /// where `clancy.exe` says them; else the time it has taken. With the share made where counted.
+    fn prepare_words(&self, p: &Preparing) -> (String, Option<f32>) {
+        if p.stop.is_some() {
+            return (self.t("prep_stopping").to_owned(), None);
+        }
+        match &p.progress {
+            // Past its listing: the count (while it lists, its total grows).
+            Some(pr) if pr.counted() => {
+                let sep = self.lang.thousands();
+                let mut words = fmt(self.t("prep_progress"), &[&paths::thousands(pr.made, sep), &paths::thousands(pr.total, sep)]);
+                if pr.counting()
+                    && let Some(left) = p.rate.left(pr.total)
+                {
+                    words = format!("{words} {}", fmt(self.t("prep_eta"), &[&preload::minutes(left).to_string()]));
+                }
+                (words, Some((pr.made as f32 / pr.total as f32).clamp(0.0, 1.0)))
+            }
+            _ => (fmt(self.t("m_preparing"), &[&clock(p.began.elapsed())]), None),
         }
     }
 
@@ -2263,18 +2681,29 @@ impl App {
                 self.start_task(Work::NativeKeys(true, true));
             }
         }
-        // The shaders' preparation: said when the game it started has left.
-        if let Some((child, began)) = &mut self.preparing
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            let took = clock(began.elapsed());
-            self.preparing = None;
-            if status.success() {
-                self.say(fmt(self.t("m_prepared"), &[&took]), Kind::Info);
-            } else {
-                let code = status.code().map_or_else(|| "?".to_owned(), |c| format!("{c:#x}"));
-                self.say(fmt(self.t("m_prepare_failed"), &[&code]), Kind::Warning);
+        // The shaders' preparation: its progress, and its end (said, or PLAY goes on).
+        self.poll_prepare(ctx);
+        // The translator's shader key, asked at the start.
+        if let Some(rx) = &self.prep.key_rx {
+            match rx.try_recv() {
+                Ok(key) => {
+                    self.prep.key = Some(key.unwrap_or_default());
+                    self.prep.key_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.prep.key_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
+        }
+        // What the cache lacks, asked by PLAY: it goes on from its step 9 (no answer: as without it).
+        let status = self.prep.status_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(said) => Some(said),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        });
+        if let Some(said) = status {
+            self.prep.status_rx = None;
+            self.prep.status = Some(said);
+            self.play(ctx, 9);
         }
         if let Some(rx) = &self.donors.1
             && let Ok(list) = rx.try_recv()
@@ -2303,6 +2732,9 @@ impl App {
                 self.caps_error = Some(e);
             }
             None => {}
+        }
+        if self.caps_rx.is_none() && std::mem::take(&mut self.prep.caps_wait) {
+            self.play(ctx, 9);
         }
         // The button icons' looks come with the settings catalogue: asked for as soon as clancy.exe
         // says it has them, so that Home's list shows them (taken when it comes).
@@ -2342,6 +2774,7 @@ impl App {
             }
             self.hw = Some(hw);
             self.hw_rx = None;
+            self.fill_prepared_driver();
             // The suggestion of a first start, or of a launcher updated past a change of it:
             // offered on Home's block (D1), not asked over the window.
             self.offer_reco();
@@ -2374,8 +2807,9 @@ impl App {
             match (task.map(|t| t.work), result) {
                 (Some(Work::Update(rel)), Ok(_)) => {
                     self.installed(&rel);
-                    // A new clancy.exe: asked again what it can do.
+                    // A new clancy.exe: asked again what it can do, and its shader key.
                     self.load_caps();
+                    self.load_shader_key();
                     if self.close_after {
                         // Asked to close while it copied: closed now (the next start is the new version).
                         self.closing = true;
@@ -2387,6 +2821,7 @@ impl App {
                 (Some(Work::Clean(rel, backup)), Ok(lines)) => {
                     self.installed(&rel);
                     self.load_caps();
+                    self.load_shader_key();
                     let backup = lines.first().cloned().unwrap_or_else(|| backup.display().to_string());
                     self.say_then(fmt(self.t("m_clean_done"), &[&rel.version_text(), &backup]), Kind::Info, Then::Relaunch);
                 }
@@ -2530,7 +2965,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
-        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
+        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -2570,6 +3005,14 @@ impl App {
     /// The window's close held while a clean install or an update works (a launcher closed in the
     /// middle would leave the folder half swapped), with a word why, once.
     fn hold_close(&mut self, ctx: &egui::Context) {
+        // The shaders being prepared: stopped with the launcher (what is made is kept), not left
+        // running minimised with nobody to say so; no game after it.
+        if self.preparing.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            self.skip_prepare();
+            if let Some(p) = &mut self.preparing {
+                p.then_play = false;
+            }
+        }
         if self.closing || self.task.is_none() || !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
@@ -2756,7 +3199,7 @@ impl App {
                 }
             }
         });
-        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && !self.picking()
+        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.preparing.is_none() && self.prep.status_rx.is_none() && self.dialogs.is_empty() && !self.picking()
     }
 }
 
@@ -3856,6 +4299,432 @@ mod tests {
         assert_eq!(app.spare_upscaler().as_deref(), Some("fsr performance"));
         app.use_performance();
         assert_eq!(app.s.get("upscaler"), "fsr performance");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preparation's process as the tests stand it in: it leaves when told to (or once ended),
+    /// and says whether it was ended.
+    #[derive(Clone, Default)]
+    pub(super) struct FakeRun {
+        exit: std::rc::Rc<std::cell::Cell<Option<Option<i32>>>>,
+        killed: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl FakeRun {
+        fn leave(&self, code: i32) {
+            self.exit.set(Some(Some(code)));
+        }
+
+        fn killed(&self) -> bool {
+            self.killed.get()
+        }
+    }
+
+    impl Run for FakeRun {
+        fn ended(&mut self) -> Option<Option<i32>> {
+            self.exit.get()
+        }
+
+        fn end(&mut self) {
+            self.killed.set(true);
+            if self.exit.get().is_none() {
+                self.exit.set(Some(Some(1)));
+            }
+        }
+    }
+
+    /// A folder whose earlier games left a list of pipelines, now at version 2.0.1 (shader key
+    /// `manifest k.2`), its shaders last prepared for 2.0.0 (`manifest k.1`): an update.
+    fn updated(name: &str) -> (PathBuf, App) {
+        let (dir, mut app) = folder(name);
+        let layer = app.root.layer.clone().unwrap();
+        let pipelines = paths::cache_dir(&layer.home, app.s.get("cache_dir")).join("pipelines");
+        std::fs::create_dir_all(&pipelines).unwrap();
+        std::fs::write(pipelines.join("created-pipelines.bin"), b"pipelines").unwrap();
+        app.root.version = "2.0.1".to_owned();
+        app.prep.key = Some("manifest k.2".to_owned());
+        app.caps_rx = None;
+        app.s.set("prepared_for", "2.0.0|manifest k.1|");
+        (dir, app)
+    }
+
+    /// After an update, opening the window starts nothing (Home says PLAY will prepare). PLAY asks
+    /// first, its buttons saying what each does: Enter is "Play without" (the game, nothing kept,
+    /// asked again at the next PLAY), Escape neither; "Prepare and play" prepares, PLAY waits, and
+    /// once it ended well the shaders are kept as prepared and the game starts. From then on it is
+    /// not asked: another driver prepares at once, and a failure is said before the game.
+    #[test]
+    fn play_asks_before_its_first_preparation_then_prepares_and_starts_the_game() {
+        let (dir, mut app) = updated("prepare-play");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        for _ in 0..4 {
+            app.first_frames(&ctx);
+        }
+        assert!(app.prep.runs.is_empty() && app.dialogs.is_empty(), "the window opened prepares nothing");
+        assert!(app.prepare_waits());
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events, ..Default::default() };
+            let mut led = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                if let Some(then) = app.show_dialog(ui.ctx()) {
+                    led = Some(then);
+                }
+            });
+            out.textures_delta.clear();
+            led
+        };
+        let key = |key: egui::Key| {
+            let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            vec![event(true), event(false)]
+        };
+        // PLAY, past its first checks: asked, nothing started.
+        app.play(&ctx, 9);
+        let d = app.dialogs.front().expect("the question");
+        assert_eq!(d.text, app.t("m_prepare_ask"));
+        assert!(d.careful && d.labels == Some((app.t("b_prepare_play"), app.t("b_play_unprepared"))));
+        assert!(matches!((&d.yes, &d.no), (Then::PrepareAndPlay, Then::PlayUnprepared)));
+        assert!(app.prep.runs.is_empty() && app.prep.games == 0);
+        // Enter is its No: the game without them, not kept, the question not taken as answered.
+        assert!(frame(&mut app, Vec::new()).is_none() && frame(&mut app, Vec::new()).is_none());
+        let led = frame(&mut app, key(egui::Key::Enter)).expect("answered");
+        assert!(matches!(led, Then::PlayUnprepared), "Enter said prepare");
+        app.run(led, &ctx);
+        assert_eq!((app.prep.games, app.prep.runs.len()), (1, 0));
+        assert_eq!(app.s.get("prepared_for"), "2.0.0|manifest k.1|");
+        assert!(app.s.get("prepare_asked").is_empty());
+        // The next press of PLAY asks again; Escape answers neither.
+        app.prep.passed = false;
+        app.play(&ctx, 9);
+        assert!(frame(&mut app, Vec::new()).is_none() && frame(&mut app, Vec::new()).is_none());
+        let led = frame(&mut app, key(egui::Key::Escape)).expect("closed");
+        assert!(matches!(led, Then::Nothing), "Escape answered");
+        assert!(app.dialogs.is_empty());
+        assert_eq!((app.prep.games, app.prep.runs.len()), (1, 0));
+        // Prepare and play: started, the game not yet; PLAY waits meanwhile.
+        app.prep.passed = false;
+        app.play(&ctx, 9);
+        let d = app.dialogs.pop_front().expect("asked again");
+        app.run(d.yes, &ctx);
+        assert_eq!(app.s.get("prepare_asked"), "1");
+        assert_eq!(app.prep.runs.len(), 1);
+        assert!(app.preparing.as_ref().is_some_and(|p| p.then_play && !p.told));
+        assert!(!app.prepare_waits(), "Home's line goes while it prepares");
+        app.play(&ctx, 0);
+        app.poll_prepare(&ctx);
+        assert!(app.preparing.is_some() && app.dialogs.is_empty() && app.prep.games == 1);
+        // Ended well: kept as prepared, then the game.
+        app.prep.runs[0].leave(0);
+        app.poll_prepare(&ctx);
+        assert!(app.preparing.is_none() && app.dialogs.is_empty());
+        assert_eq!(app.s.get("prepared_for"), "2.0.1|manifest k.2|");
+        assert_eq!(app.prep.games, 2);
+        // Nothing changed since: the game at once.
+        assert!(!app.prepare_waits());
+        app.prep.passed = false;
+        app.play(&ctx, 9);
+        assert_eq!((app.prep.games, app.prep.runs.len()), (3, 1));
+        // Another driver: not asked again, prepared at once; a failure is said, then the game.
+        let mut pc = card("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080);
+        pc.driver = Some(system::Driver { version: "32.0.15.7000".into(), date: (2026, 12, 1), page: "" });
+        app.hw = Some(pc);
+        app.s.set("prepared_for", "2.0.1|manifest k.2|32.0.15.6094 NVIDIA GeForce RTX 4070");
+        assert!(app.prepare_waits());
+        app.prep.passed = false;
+        app.play(&ctx, 9);
+        assert!(app.dialogs.is_empty() && app.prep.runs.len() == 2);
+        app.prep.runs[1].leave(3);
+        app.poll_prepare(&ctx);
+        let d = app.dialogs.pop_front().expect("the failure said");
+        assert!(d.kind == Kind::Warning && matches!(d.yes, Then::Play(10)));
+        assert_eq!(app.s.get("prepared_for"), "2.0.1|manifest k.2|32.0.15.6094 NVIDIA GeForce RTX 4070", "a failure is not kept");
+        app.run(d.yes, &ctx);
+        assert_eq!(app.prep.games, 4);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Skip: a clancy.exe that takes a stop gets its stop file and is waited for (its exit 79 is no
+    /// failure), another is ended at once; one that has not left in 20 s is ended. A skip is never
+    /// kept as prepared, and PLAY goes on.
+    #[test]
+    fn skip_asks_a_stop_or_ends_the_preparation_and_is_never_kept() {
+        let (dir, mut app) = updated("prepare-skip");
+        let ctx = egui::Context::default();
+        app.s.set("prepare_asked", "1");
+        let logs = preload::logs_of(app.root.layer.as_ref().unwrap());
+        assert!(logs.starts_with(&app.root.layer.as_ref().unwrap().data), "the data folder's logs");
+        let stop = logs.join(preload::STOP_FILE);
+        let start = |app: &mut App, told: bool| {
+            app.caps = Some(caps::Caps::parse(if told { "preload_progress\t1\n" } else { "controls\t1\n" }));
+            app.prep.passed = false;
+            app.prep.status = Some(Some(preload::Status { pending: 300, reason: preload::Reason::Missing }));
+            app.play(&ctx, 9);
+            assert!(app.dialogs.is_empty() && app.preparing.as_ref().is_some_and(|p| p.told == told));
+            app.prep.runs.last().cloned().expect("started")
+        };
+        for told in [true, false] {
+            let games = app.prep.games;
+            let run = start(&mut app, told);
+            app.skip_prepare();
+            assert_eq!(stop.is_file(), told, "the stop file only where it is taken");
+            assert_eq!(run.killed(), !told, "ended at once only where no stop is taken");
+            if told {
+                // It keeps what it made and leaves: PLAY waits for it.
+                app.poll_prepare(&ctx);
+                assert!(app.preparing.is_some() && app.prep.games == games);
+                run.leave(preload::EXIT_STOPPED);
+            }
+            app.poll_prepare(&ctx);
+            assert!(app.preparing.is_none() && app.dialogs.is_empty(), "a stop is no failure");
+            assert_eq!(app.s.get("prepared_for"), "2.0.0|manifest k.1|", "a skip is not kept");
+            assert_eq!(app.prep.games, games + 1, "PLAY goes on");
+            let _ = std::fs::remove_file(&stop);
+        }
+        // A stop not taken in time: ended.
+        let run = start(&mut app, true);
+        app.skip_prepare();
+        app.poll_prepare(&ctx);
+        assert!(!run.killed() && app.preparing.is_some());
+        if let Some(p) = &mut app.preparing {
+            p.stop = std::time::Instant::now().checked_sub(STOP_GRACE);
+        }
+        app.poll_prepare(&ctx);
+        assert!(run.killed() && app.preparing.is_none());
+        assert_eq!(app.s.get("prepared_for"), "2.0.0|manifest k.1|");
+        // The button's preparation, skipped: nothing kept, nothing started after it.
+        let games = app.prep.games;
+        app.caps = Some(caps::Caps::default());
+        app.prepare_shaders();
+        let run = app.prep.runs.last().cloned().unwrap();
+        app.skip_prepare();
+        app.poll_prepare(&ctx);
+        assert!(run.killed() && app.preparing.is_none() && app.dialogs.is_empty());
+        assert_eq!((app.prep.games, app.s.get("prepared_for")), (games, "2.0.0|manifest k.1|"));
+        // Ended well, from the button: kept, said, no game.
+        app.prepare_shaders();
+        app.prep.runs.last().unwrap().leave(0);
+        app.poll_prepare(&ctx);
+        assert_eq!(app.s.get("prepared_for"), "2.0.1|manifest k.2|");
+        assert!(app.dialogs.pop_front().is_some_and(|d| d.kind == Kind::Info) && app.prep.games == games);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PLAY going on after a wait: not over a task started meanwhile, nor into a folder without the
+    /// game chosen meanwhile. Right after the start it waits for what clancy.exe can do.
+    #[test]
+    fn play_goes_on_after_a_wait_only_where_it_still_may() {
+        let (dir, mut app) = updated("prepare-resume");
+        let ctx = egui::Context::default();
+        app.s.set("prepare_asked", "1");
+        // What clancy.exe can do is not known yet: waited for, nothing started as for an older one.
+        let (tx, rx) = channel();
+        app.caps_rx = Some(rx);
+        app.play(&ctx, 9);
+        assert!(app.prep.caps_wait && app.prep.runs.is_empty() && app.prep.games == 0 && app.dialogs.is_empty());
+        tx.send(Err("no answer".to_owned())).unwrap();
+        app.poll(&ctx);
+        assert!(!app.prep.caps_wait && app.prep.runs.len() == 1 && app.preparing.is_some());
+        // Another folder chosen while it prepared: said, no game.
+        let game = app.s.get("game_dir").to_owned();
+        app.s.set("game_dir", dir.join("nothing here").to_string_lossy());
+        app.prep.runs[0].leave(0);
+        app.poll_prepare(&ctx);
+        assert_eq!(app.prep.games, 0);
+        assert!(app.dialogs.pop_front().is_some_and(|d| d.text == app.t("m_folder")));
+        app.s.set("game_dir", game);
+        app.play(&ctx, 10);
+        assert_eq!(app.prep.games, 1);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The launcher closed while it prepares: asked to stop (what is made is kept), no game after it.
+    #[test]
+    fn closing_the_launcher_stops_the_preparation() {
+        let (dir, mut app) = updated("prepare-close");
+        let ctx = egui::Context::default();
+        app.s.set("prepare_asked", "1");
+        app.play(&ctx, 9);
+        assert!(app.preparing.is_some());
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let mut out = ctx.run_ui(input, |ui| app.hold_close(ui.ctx()));
+        out.textures_delta.clear();
+        assert!(app.prep.runs[0].killed(), "an older clancy.exe takes no stop: ended");
+        app.poll_prepare(&ctx);
+        assert!(app.preparing.is_none() && app.prep.games == 0 && app.dialogs.is_empty());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shaders kept as prepared before the card was read take its driver once it is, so that the
+    /// next driver or card is seen; one kept for another version is left as it was.
+    #[test]
+    fn the_driver_read_late_joins_what_was_prepared() {
+        let (dir, mut app) = updated("prepare-driver");
+        let mut pc = card("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080);
+        pc.driver = Some(system::Driver { version: "32.0.15.7000".into(), date: (2026, 12, 1), page: "" });
+        app.hw = Some(pc);
+        app.fill_prepared_driver();
+        assert_eq!(app.s.get("prepared_for"), "2.0.0|manifest k.1|");
+        app.s.set("prepared_for", "2.0.1|manifest k.2|");
+        app.fill_prepared_driver();
+        assert_eq!(app.s.get("prepared_for"), "2.0.1|manifest k.2|32.0.15.7000 NVIDIA GeForce RTX 4070");
+        assert!(!app.prepare_waits());
+        // Another card with the same driver.
+        app.hw.as_mut().unwrap().gpu = "NVIDIA GeForce RTX 5080".to_owned();
+        assert!(app.prepare_waits());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Skip pressed while the preparation was already finishing: it leaves with 0 and all of it made,
+    /// which is kept as prepared; with 0 but its last line saying it stopped, it is not.
+    #[test]
+    fn a_skip_too_late_is_a_preparation_done() {
+        let (dir, mut app) = updated("prepare-late");
+        let ctx = egui::Context::default();
+        app.s.set("prepare_asked", "1");
+        app.caps = Some(caps::Caps::parse("preload_progress\t1\n"));
+        let progress = preload::logs_of(app.root.layer.as_ref().unwrap()).join(preload::PROGRESS_FILE);
+        for (stopped, kept) in [("1", "2.0.0|manifest k.1|"), ("0", "2.0.1|manifest k.2|")] {
+            let games = app.prep.games;
+            app.prep.passed = false;
+            app.prep.status = Some(Some(preload::Status { pending: 300, reason: preload::Reason::Missing }));
+            app.play(&ctx, 9);
+            app.skip_prepare();
+            std::fs::write(&progress, format!("made\t300\ntotal\t300\nphase\tflushing\ndone\t1\nfailed\t0\nstopped\t{stopped}\n")).unwrap();
+            app.prep.runs.last().unwrap().leave(0);
+            app.poll_prepare(&ctx);
+            assert!(app.preparing.is_none() && app.dialogs.is_empty());
+            assert_eq!((app.s.get("prepared_for"), app.prep.games), (kept, games + 1));
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a clancy.exe that says what the cache lacks, PLAY asks it (on its thread) and goes on from
+    /// its answer: nothing left is kept as prepared, a status that cannot tell prepares nothing, no
+    /// answer goes by the version as without it. The switch off never prepares, nor does anything
+    /// with this folder's game open.
+    #[test]
+    fn play_asks_what_the_cache_lacks_and_never_prepares_off_or_over_the_game() {
+        let (dir, mut app) = updated("prepare-status");
+        let ctx = egui::Context::default();
+        app.caps = Some(caps::Caps::parse("preload_progress\t1\n"));
+        // Its answer to come: PLAY waits (a press does nothing), then goes on.
+        let (tx, rx) = channel();
+        app.prep.status_rx = Some(rx);
+        app.play(&ctx, 0);
+        assert_eq!(app.prep.games, 0);
+        tx.send(Some(preload::Status { pending: 0, reason: preload::Reason::Nothing })).unwrap();
+        app.poll(&ctx);
+        assert!(app.prep.status_rx.is_none() && app.prep.runs.is_empty() && app.dialogs.is_empty());
+        assert_eq!(app.prep.games, 1);
+        assert_eq!(app.s.get("prepared_for"), "2.0.1|manifest k.2|", "nothing left: kept");
+        // No card listed (or Wine): it cannot tell, nothing by itself, nothing kept.
+        app.s.set("prepared_for", "2.0.0|manifest k.1|");
+        app.prep.passed = false;
+        app.prep.status = Some(Some(preload::Status { pending: 900, reason: preload::Reason::Unsure }));
+        app.play(&ctx, 9);
+        assert!(app.prep.runs.is_empty() && app.dialogs.is_empty() && app.prep.games == 2);
+        assert_eq!(app.s.get("prepared_for"), "2.0.0|manifest k.1|");
+        // No answer: as without it, the version changed: asked.
+        app.prep.passed = false;
+        app.prep.status = Some(None);
+        app.play(&ctx, 9);
+        assert!(matches!(app.dialogs.pop_front().map(|d| d.yes), Some(Then::PrepareAndPlay)));
+        // The switch off: the game at once, Home says nothing, nothing kept.
+        app.s.set("prepare_auto", "off");
+        assert!(!app.prepare_waits());
+        app.prep.passed = false;
+        app.prep.status = None;
+        app.play(&ctx, 9);
+        assert!(app.prep.runs.is_empty() && app.dialogs.is_empty() && app.prep.games == 3 && app.prep.status_rx.is_none());
+        assert_eq!(app.s.get("prepared_for"), "2.0.0|manifest k.1|");
+        // This folder's game open: neither the button nor PLAY's question starts it.
+        app.s.set("prepare_auto", "on");
+        app.running = (Some(std::time::Instant::now()), vec![4242]);
+        app.prepare_shaders();
+        assert_eq!(app.dialogs.pop_front().map(|d| d.text), Some(app.t("m_close_game").to_owned()));
+        app.run(Then::PrepareAndPlay, &ctx);
+        assert!(app.prep.runs.is_empty() && app.preparing.is_none());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The footer while the shaders are prepared: the time taken before a count, none while it
+    /// lists, then the count, its share and the time left at the speed of the last seconds; the file
+    /// read again only when it changed; Skip in place of the Enter keycap, PLAY waiting.
+    #[test]
+    fn the_footer_counts_the_preparation_and_says_the_time_left() {
+        let (dir, mut app) = updated("prepare-words");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        app.s.set("prepare_asked", "1");
+        app.caps = Some(caps::Caps::parse("preload_progress\t1\n"));
+        app.prep.status = Some(Some(preload::Status { pending: 5000, reason: preload::Reason::Missing }));
+        app.play(&ctx, 9);
+        let logs = preload::logs_of(app.root.layer.as_ref().unwrap());
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join(preload::PROGRESS_FILE);
+        // The file as the runtime writes it, changed at `at` (its time set: a file written twice in
+        // a tick of the clock would keep its time).
+        let put = |text: &str, at: u64| {
+            std::fs::write(&path, text).unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000 + at)).unwrap();
+        };
+        let words = |app: &App| app.preparing.as_ref().map(|p| app.prepare_words(p)).expect("preparing");
+        let taken = app.t("m_preparing").split('{').next().unwrap().to_owned();
+        assert!(words(&app).0.starts_with(&taken) && words(&app).1.is_none());
+        put("made\t0\ntotal\t40\nphase\tlisting\ndone\t0\n", 1);
+        app.poll_prepare(&ctx);
+        assert!(words(&app).0.starts_with(&taken) && words(&app).1.is_none(), "listing: no count");
+        put("made\t1000\ntotal\t5000\nphase\tcompiling\ndone\t0\nfailed\t2\nstopped\t0\n", 2);
+        app.poll_prepare(&ctx);
+        if let Some(p) = &mut app.preparing {
+            // 1,000 made in the last 20 seconds: 50 a second, 4,000 left.
+            p.rate = preload::Rate::default();
+            p.rate.note(std::time::Duration::from_secs(0), 0);
+            p.rate.note(std::time::Duration::from_secs(20), 1000);
+        }
+        assert_eq!(words(&app), ("Preparing shaders: 1,000 / 5,000 (≈ 2 min)".to_owned(), Some(0.2)));
+        // Rewritten with the same time: not read again.
+        put("made\t4000\ntotal\t5000\nphase\tcompiling\ndone\t0\n", 2);
+        app.poll_prepare(&ctx);
+        assert!(words(&app).0.contains("1,000 / 5,000"));
+        // Writing the cache: the count, no time left.
+        put("made\t5000\ntotal\t5000\nphase\tflushing\ndone\t0\n", 3);
+        app.poll_prepare(&ctx);
+        assert_eq!(words(&app), ("Preparing shaders: 5,000 / 5,000".to_owned(), Some(1.0)));
+        // Drawn: the words and Skip, no Enter keycap; PLAY waits.
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 76.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = ui.ctx().clone();
+            app.footer(ui, &c);
+        });
+        fn walk(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => texts.push(t.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, texts)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut texts));
+        out.textures_delta.clear();
+        assert!(texts.iter().any(|t| t.contains("5,000 / 5,000")), "{texts:?}");
+        assert!(texts.iter().any(|t| t == app.t("b_skip")) && texts.iter().any(|t| t == app.t("play_wait")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Enter"), "{texts:?}");
+        // Skip pressed: said as stopping.
+        app.skip_prepare();
+        assert_eq!(words(&app), (app.t("prep_stopping").to_owned(), None));
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

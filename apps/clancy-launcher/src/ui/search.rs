@@ -206,6 +206,7 @@ const ROWS: &[Row] = &[
     row(SUPPORT, "grp_files", "t_saves", "t_saves_note"),
     row(SUPPORT, "grp_cache", "t_cache", "t_cache_note"),
     row(SUPPORT, "grp_cache", "t_prepare", "t_prepare_note"),
+    row(SUPPORT, "grp_cache", "prepare_auto", "prepare_auto_note").sets("prepare_auto"),
     row(SUPPORT, "grp_cache", "cache_folder", "cache_folder_note"),
     row(SUPPORT, "grp_cache", "t_tdr", "t_tdr_note"),
     row(SUPPORT, "grp_settings", "t_share", "t_share_note"),
@@ -1334,6 +1335,23 @@ mod tests {
         assert!(has(&app, "upd_back"));
         app.s.set("prev_version", "1.9.9");
         assert!(!has(&app, "upd_back"), "the version here is no version of before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Support's switch that has PLAY prepare the shaders first is in the index under the cache's
+    /// heading, as the page draws it, a choice with a default to go back to, found by its words.
+    #[test]
+    fn the_switch_that_prepares_the_shaders_first_is_in_the_index() {
+        let (dir, mut app, ctx) = window("prepare-row");
+        app.status_open = true;
+        let items = app.search_items();
+        let row = row_of(&items, app.t("prepare_auto"));
+        assert_eq!((row.page, row.section.as_str()), (SUPPORT, app.t("grp_cache")));
+        assert_eq!(row.source, Source::Setting("prepare_auto"));
+        assert!(finds(&app, "prepare shaders update", app.t("prepare_auto")));
+        // Drawn by Support whether on or off.
+        app.s.set("prepare_auto", "off");
+        pages_match_the_index(&mut app, &ctx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

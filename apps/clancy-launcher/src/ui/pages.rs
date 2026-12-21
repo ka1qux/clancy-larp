@@ -65,6 +65,11 @@ impl App {
                 });
                 ui.add_space(8.0);
             }
+            // After an update or another driver: PLAY prepares the shaders first (never by itself here).
+            if ok && self.prepare_waits() {
+                ui.add(egui::Label::new(RichText::new(self.t("hero_prepare")).font(desc()).color(c::TEXT)).wrap());
+                ui.add_space(8.0);
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let busy = self.preparing.is_some() || self.task.is_some();
