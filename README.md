@@ -458,6 +458,7 @@ text and change nothing:
   prompts	1
   controls	1
   cost	1
+  xess_mfg	1
   ```
 
   `shader_threads`: `CLANCY_SHADER_THREADS`, the most threads that prepare
@@ -466,7 +467,9 @@ text and change nothing:
   prompt looks the settings catalog offers; `controls`: the `controls-*`
   commands below (for the variables, see
   [docs/environment-variables.md](docs/environment-variables.md)); `cost`:
-  the settings catalog's `cost` lines.
+  the settings catalog's `cost` lines; `xess_mfg`: `CLANCY_XESS_FG` takes `3`
+  and `4` on any card (Intel's limit lifted in memory,
+  `CLANCY_XESS_FG_UNLOCK`), and the multiplier changes while the game runs.
 The launcher reads and writes the layer's settings through `clancy.exe`, so
 that it and the menu over the game (F10) never disagree. Each prints UTF-8, one
 record a line, its fields apart by tabs; `--lang <tag>` (`en`, `de`, `es`,
