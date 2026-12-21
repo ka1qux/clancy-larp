@@ -707,6 +707,20 @@ code came from:
   (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
   structure_wide, structure_in; emit/threading.rs decided). The commit keeps
   the original author line.
+- larp (https://github.com/larpcity/larp), GPL-3.0-or-later, in 2.0: commit
+  5617766ad (pull request #371) by ExzoTikStyle, with sanleesam (after
+  skuza-oss/vodka #3802) and vanya890: the 48-byte graphics record pool's
+  taker that finds it empty writes to a scratch line of its thread and puts
+  out the title's "no record" index, and the pool made 40,000 records after
+  the frame heaps' layout, in a verified arena only
+  (apps/clancy/src/record_pool.rs, CLANCY_POOL48, CLANCY_POOL48_SCRATCH; the
+  heap feed's record address in apps/clancy/src/heap_events.rs); commit
+  3208b5d6a (pull request #506) by vanya890: the hook after a call keeps
+  rdx and xmm0 to xmm5 and takes no lock (crates/clancy-loader/src/after.rs).
+  The commits keep the original author lines. The pool's use said once a
+  minute is an idea read in PengVIn
+  (https://iris.radicle.network/z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit bd66bed,
+  by PengVIn, GPL-3.0-or-later), written anew here, no code taken.
 - Credits that were in the code's comments until 2.0, kept here (each under
   the licence it names, GPL-3.0 or GPL-3.0-or-later): from Darner
   (https://git.gtahub.st/TrustNo1/Darner, by TrustNo1 and its contributors,
