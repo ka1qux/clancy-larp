@@ -324,6 +324,7 @@ pub fn run(
     crate::hooks::title_guards(&hash, image.base());
     crate::entry_type::install(&hash, image.base());
     crate::scene_queue::count(&hash, image.base());
+    crate::title_stops::install(&hash, image.base());
     crate::hooks::hair_tile_shadows(&hash, image.base());
     // Job workers woken at the main thread's joins (`CLANCY_JOIN_WAKE`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
