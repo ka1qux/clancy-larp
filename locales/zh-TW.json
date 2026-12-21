@@ -204,6 +204,7 @@
         "look.hdrcal.about": "在這個螢幕上用 HDR10 測試圖設定峰值亮度與紙白亮度，並檢查黑色。所選的值會儲存在上面兩列。",
         "look.hdrcal.black.values": "方塊（從左到右）：{0} 尼特",
         "look.hdrcal.cancelled": "HDR 校正已取消：沒有變更。",
+        "look.hdrcal.closed.windows": "HDR 校正已關閉：Windows 關閉了這個螢幕的 HDR。沒有變更。",
         "look.hdrcal.fact.default": "預設（{0}）",
         "look.hdrcal.fact.display_own": "螢幕本身的值",
         "look.hdrcal.fact.kept": "目前儲存：{0}",

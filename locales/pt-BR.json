@@ -201,6 +201,7 @@
         "look.hdrcal.about": "Padrões de teste em HDR10 para ajustar o brilho de pico e o branco de papel, e conferir o preto, nesta tela. O que você escolher é salvo nas duas linhas acima.",
         "look.hdrcal.black.values": "Quadrados, da esquerda para a direita: {0} nits",
         "look.hdrcal.cancelled": "Calibração de HDR cancelada: nada mudou.",
+        "look.hdrcal.closed.windows": "Calibração de HDR fechada: o Windows desligou o HDR desta tela. Nada mudou.",
         "look.hdrcal.fact.default": "padrão ({0})",
         "look.hdrcal.fact.display_own": "o da tela",
         "look.hdrcal.fact.kept": "Salvo agora: {0}",

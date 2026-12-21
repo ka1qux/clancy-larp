@@ -201,6 +201,7 @@
         "look.hdrcal.about": "Obrazy testowe w HDR10 do ustawienia szczytowej jasności i bieli papieru oraz sprawdzenia czerni na tym ekranie. Wybrane wartości zapisują się w dwóch wierszach powyżej.",
         "look.hdrcal.black.values": "Kwadraty od lewej: {0} nitów",
         "look.hdrcal.cancelled": "Kalibracja HDR anulowana: bez zmian.",
+        "look.hdrcal.closed.windows": "Kalibracja HDR zamknięta: Windows wyłączył HDR na tym ekranie. Bez zmian.",
         "look.hdrcal.fact.default": "domyślne ({0})",
         "look.hdrcal.fact.display_own": "ekranu",
         "look.hdrcal.fact.kept": "Zapisane: {0}",

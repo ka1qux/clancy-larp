@@ -202,6 +202,7 @@
         "look.hdrcal.about": "Immagini di prova in HDR10 per regolare la luminosità di picco e il bianco carta, e controllare il nero, su questo schermo. Le scelte vengono salvate nelle due righe sopra.",
         "look.hdrcal.black.values": "Quadrati, da sinistra a destra: {0} nit",
         "look.hdrcal.cancelled": "Calibrazione HDR annullata: nessuna modifica.",
+        "look.hdrcal.closed.windows": "Calibrazione HDR chiusa: Windows ha disattivato l'HDR di questo schermo. Nessuna modifica.",
         "look.hdrcal.fact.default": "predefinito ({0})",
         "look.hdrcal.fact.display_own": "quello dello schermo",
         "look.hdrcal.fact.kept": "Salvato ora: {0}",

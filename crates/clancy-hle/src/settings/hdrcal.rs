@@ -74,13 +74,15 @@ impl Why {
     }
 }
 
-/// Whether the calibration can be opened: only while the swap chain presents HDR10 (`active`);
-/// else why not, from what Windows says of the display (none: it could not be asked) and whether
-/// HDR10 is asked for by the layer's settings.
+/// Whether the calibration can be opened: only while the swap chain presents HDR10 (`active`) and
+/// Windows has not said the display is in SDR (its HDR switch can be turned off while the game
+/// runs: the swap chain keeps HDR10, and Windows brings the patterns down to SDR, where they mean
+/// nothing); else why not, from what Windows says of the display (none: not read yet, or it could
+/// not be asked) and whether HDR10 is asked for by the layer's settings.
 fn why_not_of(active: bool, windows_hdr: Option<bool>, asked: bool) -> Option<Why> {
     match (active, windows_hdr) {
+        (_, Some(false)) => Some(Why::WindowsOff),
         (true, _) => None,
-        (false, Some(false)) => Some(Why::WindowsOff),
         (false, _) if !asked => Some(Why::LayerOff),
         (false, _) => Some(Why::NotNow),
     }
@@ -97,12 +99,72 @@ fn hdr_asked(s: &State) -> bool {
     clancy_gpu::hdr::hdr_enabled() || row || output
 }
 
-/// Why the calibration cannot be opened now, if it cannot.
+/// Why the calibration cannot be opened now, if it cannot. What Windows says is the last read
+/// ([`menu_opened`], and each second while the calibration shows): DXGI is never asked here, on
+/// the input's thread with the settings' lock held.
 pub(super) fn why_not(s: &State) -> Option<Why> {
-    if clancy_gpu::hdr::hdr_active() {
-        return None;
+    why_not_of(clancy_gpu::hdr::hdr_active(), clancy_gpu::hdr::reported().map(|r| r.hdr), hdr_asked(s))
+}
+
+/// The menu opens: what Windows says of the display read again, and the patterns' pipeline made
+/// if HDR10 is presented, both on threads of their own. The answer is taken by [`poll`].
+pub(super) fn menu_opened() {
+    if cfg!(test) {
+        return;
     }
-    why_not_of(false, clancy_gpu::hdr::reported().map(|r| r.hdr), hdr_asked(s))
+    clancy_gpu::hdr::read_reported();
+    clancy_gpu::overlay::hdrcal::prepare();
+}
+
+/// What a new read of the display does: the calibration closed (Windows turned its HDR off while
+/// it showed), the screen shown again (what it says changed), or nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    Close,
+    Show,
+    Nothing,
+}
+
+fn on_read(calibrating: Option<Option<clancy_gpu::hdr::Reported>>, now: Option<clancy_gpu::hdr::Reported>) -> Read {
+    match calibrating {
+        Some(_) if now.is_some_and(|r| !r.hdr) => Read::Close,
+        Some(was) if was == now || now.is_none() => Read::Nothing,
+        _ => Read::Show,
+    }
+}
+
+/// Windows turned its HDR off while the calibration showed: closed as cancelled (nothing written,
+/// the paper white back), with why.
+fn closed_by_windows(s: &mut State) {
+    if end(s).is_some() {
+        s.menu.note = Some(t("look.hdrcal.closed.windows").to_owned());
+    }
+}
+
+/// At each poll of the input: a read of the display ended since the last poll is taken (the menu's
+/// HDR row and help say it; the calibration closes if Windows turned its HDR off, as cancelled,
+/// with the paper white back). True if the menu is to be shown again.
+pub(super) fn poll(s: &mut State) -> bool {
+    let reads = clancy_gpu::hdr::reported_reads();
+    if reads == s.menu.look.hdr_reads {
+        return false;
+    }
+    s.menu.look.hdr_reads = reads;
+    let now = clancy_gpu::hdr::reported();
+    match on_read(s.menu.look.hdrcal.as_ref().map(|c| c.reported), now) {
+        Read::Close => {
+            tracing::info!(windows = ?now, "settings menu: HDR calibration closed, Windows has the display in SDR");
+            closed_by_windows(s);
+            true
+        }
+        Read::Show => {
+            if let Some(cal) = s.menu.look.hdrcal.as_mut() {
+                cal.reported = now;
+            }
+            true
+        }
+        Read::Nothing => false,
+    }
 }
 
 /// The index of the value of `values` nearest `nits`, by their ratio (a step of 50 at 400 nits is
@@ -166,8 +228,13 @@ pub(super) fn open(s: &mut State) -> Result<(), Why> {
     s.menu.look.choosing = None;
     s.menu.note = None;
     s.menu.look.hdrcal = Some(Cal { step: Step::Peak, peak, white, reported });
-    // (No picture of the menu's card painted before is shown over the calibration.)
+    // (No picture of the menu's card painted after this is shown over the calibration; the one
+    // shown stays until the calibration's card and patterns take its place together.)
     clancy_gpu::overlay::card::retire();
+    // (Made when the menu opened; else now, off this thread.)
+    clancy_gpu::overlay::hdrcal::prepare();
+    // Windows' HDR switch watched while it shows.
+    clancy_gpu::hdr::watch_reported(true);
     tracing::info!(
         peak = value(s, peak),
         paper_white = value(s, white),
@@ -190,6 +257,7 @@ fn preview_white(s: &State) {
 fn end(s: &mut State) -> Option<Cal> {
     let cal = s.menu.look.hdrcal.take()?;
     screen::retire();
+    clancy_gpu::hdr::watch_reported(false);
     let o = &s.opts[cal.white.opt];
     super::ours(o.def.target, o.written());
     Some(cal)
@@ -471,7 +539,10 @@ pub(super) mod tests {
 
     #[test]
     fn it_opens_only_while_hdr10_is_presented_and_says_why_not() {
-        assert_eq!(why_not_of(true, Some(false), false), None);
+        assert_eq!(why_not_of(true, Some(true), false), None);
+        assert_eq!(why_not_of(true, None, false), None, "not read yet: the swap chain decides");
+        // Windows' HDR switch turned off while the game runs: the swap chain still says HDR10.
+        assert_eq!(why_not_of(true, Some(false), true), Some(Why::WindowsOff));
         assert_eq!(why_not_of(false, Some(false), true), Some(Why::WindowsOff));
         assert_eq!(why_not_of(false, Some(true), false), Some(Why::LayerOff));
         assert_eq!(why_not_of(false, None, false), Some(Why::LayerOff));
@@ -480,6 +551,46 @@ pub(super) mod tests {
         for why in [Why::WindowsOff, Why::LayerOff, Why::NotNow] {
             assert_ne!(t(why.key()), why.key(), "{why:?} has its words");
         }
+    }
+
+    /// A read of the display while the calibration shows closes it if Windows has the display in
+    /// SDR, shows it again if what it says changed; with the menu alone, it is shown again.
+    #[test]
+    fn a_read_of_the_display_closes_the_calibration_when_windows_turns_hdr_off() {
+        use clancy_gpu::hdr::Reported;
+        let on = Some(Reported { hdr: true, min: Some(0.05), max: Some(1015.0), max_full: None });
+        let off = Some(Reported { hdr: false, min: None, max: None, max_full: None });
+        let brighter = Some(Reported { max: Some(1450.0), ..on.unwrap() });
+        assert_eq!(on_read(Some(on), off), Read::Close);
+        assert_eq!(on_read(Some(None), off), Read::Close);
+        assert_eq!(on_read(Some(on), on), Read::Nothing);
+        assert_eq!(on_read(Some(on), None), Read::Nothing, "DXGI not asked: what was said stays");
+        assert_eq!(on_read(Some(on), brighter), Read::Show);
+        assert_eq!(on_read(Some(None), on), Read::Show);
+        assert_eq!(on_read(None, off), Read::Show);
+        assert_eq!(on_read(None, None), Read::Show);
+    }
+
+    /// Closed because Windows turned HDR off: nothing written, the paper white back, and why.
+    #[test]
+    fn closed_by_windows_the_paper_white_goes_back() {
+        let _g = crate::settings::test_globals();
+        let mut s = a_state();
+        let white = opt(&s, WHITE_KEY);
+        s.opts[white].wanted = Some(choice(&s, WHITE_KEY, 203.0));
+        s.opts[white].running = s.opts[white].wanted;
+        clancy_gpu::hdr::ask_paper_white(Some(203.0));
+        opened(&mut s, Some(1015.0));
+        act(&mut s, CONFIRM);
+        act(&mut s, RIGHT);
+        assert_eq!(clancy_gpu::hdr::paper_white(), 220.0);
+        closed_by_windows(&mut s);
+        assert!(s.menu.look.hdrcal.is_none());
+        assert_eq!(s.menu.note.as_deref(), Some(t("look.hdrcal.closed.windows")));
+        assert_eq!(s.opts[white].wanted, Some(choice(&s, WHITE_KEY, 203.0)));
+        assert_eq!(clancy_gpu::hdr::paper_white(), 203.0);
+        assert_ne!(t("look.hdrcal.closed.windows"), "look.hdrcal.closed.windows", "it has its words");
+        clancy_gpu::hdr::ask_paper_white(None);
     }
 
     #[test]
@@ -724,9 +835,9 @@ pub(super) mod tests {
                     s.menu.look.hdrcal = Some(c);
                     let screen = screen_of(&s, cal(&s));
                     let name = format!("peak-{tag}-{lang}-{w}x{h}");
-                    std::fs::write(dir.join(format!("{name}-tonemapped.png")), preview_png(&screen, (w, h), 150.0, Preview::Display { clip: 1000.0, white: 1000.0 })).unwrap();
+                    std::fs::write(dir.join(format!("{name}-tonemapped.png")), preview_png(&screen, (w, h), 150.0, Preview::Display { clip: 1000.0, white: 1000.0 }, None)).unwrap();
                     if tag == "b-at" {
-                        std::fs::write(dir.join(format!("{name}-signal.png")), preview_png(&screen, (w, h), 150.0, Preview::Signal)).unwrap();
+                        std::fs::write(dir.join(format!("{name}-signal.png")), preview_png(&screen, (w, h), 150.0, Preview::Signal, None)).unwrap();
                     }
                 }
                 let mut c = s.menu.look.hdrcal.take().unwrap();
@@ -741,8 +852,8 @@ pub(super) mod tests {
                     let pw = screen.nits;
                     assert_eq!(tag, format!("{pw}"), "the picture's name is its paper white");
                     let name = format!("paperwhite-{tag}-{lang}-{w}x{h}");
-                    std::fs::write(dir.join(format!("{name}-tonemapped.png")), preview_png(&screen, (w, h), pw, Preview::Display { clip: 1000.0, white: 400.0 })).unwrap();
-                    std::fs::write(dir.join(format!("{name}-signal.png")), preview_png(&screen, (w, h), pw, Preview::Signal)).unwrap();
+                    std::fs::write(dir.join(format!("{name}-tonemapped.png")), preview_png(&screen, (w, h), pw, Preview::Display { clip: 1000.0, white: 400.0 }, None)).unwrap();
+                    std::fs::write(dir.join(format!("{name}-signal.png")), preview_png(&screen, (w, h), pw, Preview::Signal, None)).unwrap();
                 }
                 let mut c = s.menu.look.hdrcal.take().unwrap();
                 c.white.at = c.white.start;
@@ -750,9 +861,29 @@ pub(super) mod tests {
                 s.menu.look.hdrcal = Some(c);
                 let screen = screen_of(&s, cal(&s));
                 let name = format!("black-{lang}-{w}x{h}");
-                std::fs::write(dir.join(format!("{name}-tonemapped.png")), preview_png(&screen, (w, h), 150.0, Preview::Display { clip: 1000.0, white: 1.5 })).unwrap();
-                std::fs::write(dir.join(format!("{name}-signal.png")), preview_png(&screen, (w, h), 150.0, Preview::Signal)).unwrap();
+                std::fs::write(dir.join(format!("{name}-tonemapped.png")), preview_png(&screen, (w, h), 150.0, Preview::Display { clip: 1000.0, white: 1.5 }, None)).unwrap();
+                std::fs::write(dir.join(format!("{name}-signal.png")), preview_png(&screen, (w, h), 150.0, Preview::Signal, None)).unwrap();
             }
+        }
+        // A 16:9 buffer on a 21:9 window (3440x1440), as the window shows it: the patterns and the
+        // card keep their shape.
+        clancy_core::i18n::set_language(Some("pt-BR"));
+        let (buffer, window) = ((2560, 1440), (3440, 1440));
+        let mut s = a_state();
+        opened(&mut s, Some(1015.0));
+        for step in [Step::Peak, Step::PaperWhite, Step::Black] {
+            let mut c = s.menu.look.hdrcal.take().unwrap();
+            c.step = step;
+            s.menu.look.hdrcal = Some(c);
+            let screen = screen_of(&s, cal(&s));
+            let (tag, white) = match step {
+                Step::Peak => ("peak-b-at", 1000.0),
+                Step::PaperWhite => ("paperwhite-150", 400.0),
+                Step::Black => ("black", 1.5),
+            };
+            let name = format!("{tag}-pt-BR-2560x1440-em-3440x1440");
+            let png = preview_png(&screen, buffer, 150.0, Preview::Display { clip: 1000.0, white }, Some(window));
+            std::fs::write(dir.join(format!("{name}-tonemapped.png")), png).unwrap();
         }
         clancy_core::i18n::set_language(None);
         clancy_gpu::hdr::ask_paper_white(None);

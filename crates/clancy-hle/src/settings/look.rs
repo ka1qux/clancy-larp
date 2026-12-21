@@ -52,6 +52,8 @@ pub(super) struct Place {
     /// The HDR calibration, while it shows over the menu (`super::hdrcal`): it takes the keys,
     /// the mouse and the middle of the output.
     pub(super) hdrcal: Option<super::hdrcal::Cal>,
+    /// The reads of the display (`clancy_gpu::hdr::reported_reads`) taken by `super::hdrcal::poll`.
+    pub(super) hdr_reads: u64,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.

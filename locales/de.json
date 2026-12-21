@@ -205,6 +205,7 @@
         "look.hdrcal.about": "HDR10-Testbilder, um die Spitzenhelligkeit und das Papierweiß einzustellen und das Schwarz zu prüfen, auf diesem Bildschirm. Deine Wahl wird in den beiden Zeilen darüber gespeichert.",
         "look.hdrcal.black.values": "Quadrate, von links nach rechts: {0} Nits",
         "look.hdrcal.cancelled": "HDR-Kalibrierung abgebrochen: nichts geändert.",
+        "look.hdrcal.closed.windows": "HDR-Kalibrierung geschlossen: Windows hat HDR für diesen Bildschirm ausgeschaltet. Nichts geändert.",
         "look.hdrcal.fact.default": "Standard ({0})",
         "look.hdrcal.fact.display_own": "der des Bildschirms",
         "look.hdrcal.fact.kept": "Gespeichert: {0}",

@@ -205,6 +205,7 @@
         "look.hdrcal.about": "Mires de test en HDR10 pour régler la luminosité maximale et le blanc papier, et vérifier le noir, sur cet écran. Vos choix sont enregistrés dans les deux lignes ci-dessus.",
         "look.hdrcal.black.values": "Carrés, de gauche à droite : {0} nits",
         "look.hdrcal.cancelled": "Calibrage HDR annulé : rien n'a changé.",
+        "look.hdrcal.closed.windows": "Calibrage HDR fermé : Windows a désactivé le HDR de cet écran. Rien n'a changé.",
         "look.hdrcal.fact.default": "par défaut ({0})",
         "look.hdrcal.fact.display_own": "celui de l'écran",
         "look.hdrcal.fact.kept": "Enregistré : {0}",

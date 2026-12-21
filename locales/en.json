@@ -202,6 +202,7 @@
         "look.hdrcal.about": "Test patterns in HDR10 for setting the peak brightness and the paper white, and checking the black, on this display. What you choose is saved to the two rows above.",
         "look.hdrcal.black.values": "Squares, left to right: {0} nits",
         "look.hdrcal.cancelled": "HDR calibration cancelled: nothing changed.",
+        "look.hdrcal.closed.windows": "HDR calibration closed: Windows turned HDR off for this display. Nothing changed.",
         "look.hdrcal.fact.default": "default ({0})",
         "look.hdrcal.fact.display_own": "the display's",
         "look.hdrcal.fact.kept": "Saved now: {0}",

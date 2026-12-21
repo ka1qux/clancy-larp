@@ -202,6 +202,7 @@
         "look.hdrcal.about": "Bu ekranda en yüksek parlaklığı ve kağıt beyazını ayarlamak, siyahı kontrol etmek için HDR10 test desenleri. Seçimleriniz yukarıdaki iki satıra kaydedilir.",
         "look.hdrcal.black.values": "Kareler, soldan sağa: {0} nit",
         "look.hdrcal.cancelled": "HDR kalibrasyonu iptal edildi: hiçbir şey değişmedi.",
+        "look.hdrcal.closed.windows": "HDR kalibrasyonu kapatıldı: Windows bu ekranda HDR'yi kapattı. Hiçbir şey değişmedi.",
         "look.hdrcal.fact.default": "varsayılan ({0})",
         "look.hdrcal.fact.display_own": "ekranınki",
         "look.hdrcal.fact.kept": "Kayıtlı: {0}",
