@@ -707,6 +707,14 @@ code came from:
   (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
   structure_wide, structure_in; emit/threading.rs decided). The commit keeps
   the original author line.
+- Darner (https://git.gtahub.st/TrustNo1/Darner), commit ce6bd9ca by
+  Jesper-Andersson, GPL-3.0-or-later, in 2.0: constant buffer rows at
+  constant indices moved out of a loop also from blocks the loop may skip,
+  behind CLANCY_SHADER_LICM_CBUF, here only for views the program reads
+  wherever the loop is entered (crates/clancy-shader/src/emit/bitcode/opt/
+  licm.rs licm_cbuf, may_hoist, hoist_out_of). Its loop-invariant pass itself
+  was not taken: this translator has its own (CLANCY_SHADER_LICM). The
+  commit keeps the original author line.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
