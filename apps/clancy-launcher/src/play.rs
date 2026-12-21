@@ -574,6 +574,48 @@ fn title_data(s: &Settings, layer: &Layer) -> Option<PathBuf> {
     crate::paths::title_id(s.get("game_dir")).map(|id| layer.data.join(id))
 }
 
+/// The draw distances the Light profile and the suggestion on small and weak cards wrote before 2.0,
+/// all three at once: what neither does any more (they made things come in as the player moved).
+const OLD_LIGHT: [(&str, &str); 3] = [("object_detail_distance", "0.75"), ("grass_lod", "0.5"), ("texture_distance_all", "0.75")];
+
+/// Once, for settings from before 2.0 (`launcher.ini` with no `distances_version`): the title's
+/// `settings.ini` with all three distances as [`OLD_LIGHT`] has them is put back to the title's own,
+/// and said in `logs\launcher.log`. Any other mix was the player's and stays. Saved to `ini`; a file
+/// that could not be written is tried again at the next start.
+pub fn distances_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
+    use crate::settings::DISTANCES_VERSION;
+    if s.get("distances_version") == DISTANCES_VERSION {
+        return;
+    }
+    if let Some(l) = layer
+        && let Some(data) = title_data(s, l)
+    {
+        let file = data.join("settings.ini");
+        let text = crate::options::read_text(&file);
+        let number = |v: &str| v.trim().parse::<f64>().ok();
+        let old = OLD_LIGHT.iter().all(|(k, v)| crate::options::value_in(&text, k).is_some_and(|now| number(&now).is_some() && number(&now) == number(v)));
+        if old {
+            let back: Vec<(&str, String)> = OLD_LIGHT.iter().map(|(k, _)| (*k, "default".to_owned())).collect();
+            if crate::options::set_values(&file, &back).is_err() {
+                return;
+            }
+            launcher_log(&l.home, "the draw distances of the old Light profile (0.75, 0.5, 0.75) put back to the game's own");
+        }
+    }
+    s.set("distances_version", DISTANCES_VERSION);
+    let _ = s.save(ini);
+}
+
+/// A line in `logs\launcher.log`: what the launcher changed by itself.
+fn launcher_log(home: &Path, what: &str) {
+    use std::io::Write;
+    let logs = home.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("launcher.log")) {
+        let _ = write!(f, "{} {what}\r\n", crate::paths::stamp_now());
+    }
+}
+
 /// The weather fix turned on once for settings from before it was the default (`launcher.ini` with no
 /// `weather_version`), and saved to `ini`. Not where this title's data says it was already: an older
 /// launcher in between dropped the version, and a choice made since is the player's.
@@ -1805,6 +1847,48 @@ mod tests {
         let text = written_text(before, [(&one("vsync", "off"), true), (&one("prompts", "xbox"), false), (&one("invert_y", "1"), true)]);
         let at = |k: &str| crate::options::value_in(&text, k);
         assert_eq!((at("settings.vsync").as_deref(), at("menu.prompts").as_deref(), at("controls.invert_y").as_deref()), (Some("off"), Some("auto"), Some("1")));
+    }
+
+    /// The old Light profile's three distances, all of them, go back to the game's own once; any other
+    /// mix stays, and a version said does nothing.
+    #[test]
+    fn the_old_light_distances_go_back_once() {
+        let d = scratch("distances");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let layer = layer_in(&d, false, false);
+        let data = layer.data.join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        let ini = d.join("launcher.ini");
+        let file = data.join("settings.ini");
+        let old = || Settings::parse(&format!("game_dir = {}\r\n", game.display()));
+        let at = |k: &str| crate::options::value_in(&crate::options::read_text(&file), k);
+        for (text, back) in [
+            ("object_detail_distance = 0.75\ngrass_lod = 0.50\ntexture_distance_all = 0.75\nvsync = on\n", true),
+            ("object_detail_distance = 0.75\ngrass_lod = 1\ntexture_distance_all = 0.75\n", false),
+            ("object_detail_distance = 1.5\ngrass_lod = 0.5\ntexture_distance_all = 0.75\n", false),
+            ("grass_lod = 0.5\n", false),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let mut s = old();
+            assert!(s.get("distances_version").is_empty());
+            distances_back_once(&mut s, Some(&layer), &ini);
+            assert_eq!(s.get("distances_version"), crate::settings::DISTANCES_VERSION);
+            assert_eq!(at("object_detail_distance").as_deref() == Some("default"), back, "{text}");
+            assert_eq!(at("grass_lod").as_deref() == Some("default"), back, "{text}");
+            if back {
+                assert_eq!(at("vsync").as_deref(), Some("on"));
+                assert!(std::fs::read_to_string(d.join("logs").join("launcher.log")).unwrap().contains("Light"));
+            }
+            // Once: the same file again is left alone.
+            std::fs::write(&file, "object_detail_distance = 0.75\ngrass_lod = 0.5\ntexture_distance_all = 0.75\n").unwrap();
+            distances_back_once(&mut s, Some(&layer), &ini);
+            assert_eq!(at("grass_lod").as_deref(), Some("0.5"));
+        }
+        // A new install has the version: nothing done.
+        assert_eq!(Settings::default().get("distances_version"), crate::settings::DISTANCES_VERSION);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Turned on once; an older launcher that drops the version does not have it turned on again over
