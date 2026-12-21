@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{cachesize, clean, keymap, nativekeys, deps, donors, mods, optiscaler, options, play, services, transfer};
+use crate::{cachesize, caps, clean, controls, keymap, nativekeys, deps, donors, mods, optiscaler, options, play, services, transfer};
 
 mod brand;
 mod theme;
@@ -164,6 +164,10 @@ enum Then {
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
     OptiScaler(optiscaler::Part),
+    /// Clancy's keys: this layout (Classic, Modern) in use, every key replaced by its own.
+    KeysProfile(String),
+    /// Clancy's keys: every action back to the keys of its layout.
+    KeysResetAll,
 }
 
 /// A question or a note, shown in the launcher's own window. Not Windows' message box:
@@ -334,6 +338,48 @@ pub struct App {
     close_tries: u32,
     /// The close asked for during an update's copy: the window closes once it is done.
     close_after: bool,
+    /// What this folder's `clancy.exe` says it can do (`None` until it has answered), why it did not
+    /// answer at all (it did not start, or not end in time: no word on what it can do), and the
+    /// answer being asked for (at the start, again after an update or a clean install, or a retry).
+    caps: Option<caps::Caps>,
+    caps_error: Option<String>,
+    caps_rx: Option<Receiver<Result<caps::Caps, String>>>,
+    /// The Controls page's Clancy's keys.
+    keys: KeysView,
+}
+
+/// Clancy's keys as last read: the catalogue (shared, not copied at each frame), or why not.
+type KeysRead = Result<std::rc::Rc<controls::Catalog>, Vec<controls::ControlError>>;
+
+/// A read of Clancy's keys: the catalogue, or what `clancy.exe` said was wrong.
+type KeysAnswer = Result<controls::Catalog, Vec<controls::ControlError>>;
+
+/// The Controls page's Clancy's keys ([`controls`]): the catalogue of a language as `clancy.exe`
+/// gave it (or why not), the read and the write under way (on threads of their own), the action
+/// waiting for a key, and what the last change said.
+#[derive(Default)]
+struct KeysView {
+    /// Kept behind an `Rc`: each frame takes it as it draws, without copying it.
+    cat: Option<(Lang, KeysRead)>,
+    rx: Option<(Lang, Receiver<KeysAnswer>)>,
+    /// A read again was asked for while one was under way: it is started once that one ends.
+    again_after: bool,
+    /// A modifier pressed while waiting for a key, taken only at its release ([`controls::capture`]).
+    pending: Option<egui::Key>,
+    /// The data folder and the game folder the catalogue was read for: read again where they change.
+    place: Option<(PathBuf, String)>,
+    /// A write under way, and the layout before it (a change to Custom is said).
+    write: Option<(Receiver<controls::Outcome>, String)>,
+    /// The action waiting for a key, and whether every key and button was let go since (so that
+    /// the click that started it is not taken).
+    wait: Option<(String, bool)>,
+    /// What the last change said, and whether it is a warning.
+    note: Option<(String, bool)>,
+    /// The game ran (F10 may have changed the keys): read again once it has left.
+    stale: bool,
+    /// The writes asked for, kept in place of running clancy.exe (the tests').
+    #[cfg(test)]
+    sent: Vec<controls::Edit>,
 }
 
 /// What mends a row that is off: the link after its reason, or a Home block's button.
@@ -476,6 +522,7 @@ impl App {
         });
         let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg(), system::animations_on());
         app.take_f10_changes();
+        app.load_caps();
         app
     }
 
@@ -539,8 +586,32 @@ impl App {
             closing: false,
             close_tries: 0,
             close_after: false,
+            caps: None,
+            caps_error: None,
+            caps_rx: None,
+            keys: KeysView::default(),
             root,
         }
+    }
+
+    /// What this folder's `clancy.exe` can do, asked on a thread of its own (with the game's
+    /// environment); the window goes on meanwhile, every section that needs it hidden.
+    pub(super) fn load_caps(&mut self) {
+        let Some(layer) = self.root.layer.clone() else { return };
+        if self.caps_rx.is_some() {
+            return;
+        }
+        let env = play::helper_environment(&self.s, &layer);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(caps::load(&layer, &env));
+        });
+        self.caps_rx = Some(rx);
+    }
+
+    /// Whether this folder's `clancy.exe` has `name` (version 1 or newer); not while it has not said.
+    pub(super) fn has_cap(&self, name: &str) -> bool {
+        self.caps.as_ref().is_some_and(|c| c.has(name, 1))
     }
 
     /// The monitors of the desktop, asked of Windows again only after a few seconds (the pages and the
@@ -1020,6 +1091,8 @@ impl App {
                 self.closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Then::KeysProfile(id) => self.write_keys(controls::Edit::Profile(id)),
+            Then::KeysResetAll => self.write_keys(controls::Edit::Reset(controls::ALL.to_owned())),
             Then::Relaunch => {
                 let _ = self.s.save(&self.root.ini());
                 self.saved = self.s.clone();
@@ -1527,7 +1600,16 @@ impl App {
             .into_iter()
             .map(|(v, l)| (v.to_owned(), l))
             .collect(),
-            "prompts" => vec![("auto".into(), t("v_prompts_auto")), ("xbox".into(), t("v_xbox")), ("playstation".into(), t("v_playstation")), ("nintendo".into(), t("v_nintendo")), ("keys".into(), t("v_keys"))],
+            "prompts" => self.prompt_choices(),
+            // The most threads that compile shaders: automatic (the layer's count), even numbers
+            // up to this PC's logical processors, then all of them.
+            "shader_threads" => {
+                let all = self.logical_threads();
+                let mut v = vec![("0".to_owned(), t("v_auto"))];
+                v.extend((2..all).step_by(2).map(|n| (n.to_string(), n.to_string())));
+                v.push((all.to_string(), fmt(&t("v_threads_all"), &[&all.to_string()])));
+                v
+            }
             "window_mode" => vec![("borderless".into(), t("v_borderless")), ("fullscreen".into(), t("v_fullscreen")), ("windowed".into(), t("v_windowed"))],
             // The monitors of the desktop: the primary first (Windows' own choice), then each by
             // its number, size and name.
@@ -1667,6 +1749,42 @@ impl App {
         pairs.into_iter().unzip()
     }
 
+    /// The button icons' looks (`prompts`): the settings catalogue's, with its words, where this
+    /// `clancy.exe` offers them ([`caps::PROMPTS`]); else the five of before. While that is not
+    /// known yet (the answer or the catalogue on their way) the look chosen is offered too, so that
+    /// a page drawn meanwhile does not take it for an unknown one (put back to Automatic).
+    fn prompt_choices(&self) -> Vec<(String, String)> {
+        let t = |k: &str| self.t(k).to_owned();
+        let mut five: Vec<(String, String)> =
+            vec![("auto".into(), t("v_prompts_auto")), ("xbox".into(), t("v_xbox")), ("playstation".into(), t("v_playstation")), ("nintendo".into(), t("v_nintendo")), ("keys".into(), t("v_keys"))];
+        let waiting = match &self.caps {
+            None => self.root.layer.is_some(),
+            Some(c) if c.has(caps::PROMPTS, 1) => match &self.opts.cat {
+                Some((l, Some(cat))) if *l == self.lang => {
+                    let opt = cat.tabs.iter().flat_map(|tab| &tab.sections).flat_map(|s| &s.opts).find(|o| o.key == "prompts" && !o.values.is_empty());
+                    if let Some(opt) = opt {
+                        return opt.values.clone();
+                    }
+                    false
+                }
+                Some((l, None)) if *l == self.lang => false,
+                _ => true,
+            },
+            Some(_) => false,
+        };
+        let now = self.s.get("prompts");
+        if waiting && !now.is_empty() && !five.iter().any(|(v, _)| v == now) {
+            five.push((now.to_owned(), now.to_owned()));
+        }
+        five
+    }
+
+    /// The logical processors of this PC, as the hardware read gives them (Windows' count until then).
+    fn logical_threads(&self) -> u32 {
+        let read = self.hw.as_ref().map_or(0, |h| h.threads);
+        if read > 0 { read } else { std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX)) }
+    }
+
     // ---- PLAY ----
 
     /// PLAY from its check `from` on: 0 the game's file, 1 the memory, 2 the Agility SDK, 3
@@ -1674,6 +1792,10 @@ impl App {
     /// Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         let Some(layer) = self.root.layer.clone() else { return };
+        // Clancy's keys being written: the game reads the file as it starts.
+        if self.keys.write.is_some() {
+            return;
+        }
         // A clean install of this folder under way (another launcher's): its files are moving.
         if from == 0 && clean::locked(&self.root.dir) {
             self.say(self.t("m_clean_busy"), Kind::Warning);
@@ -2025,6 +2147,35 @@ impl App {
         {
             self.donors = (list, None);
         }
+        // What clancy.exe can do; a thread that ended without an answer is no answer.
+        let answer = self.caps_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(said) => Some(said),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("no answer".to_owned())),
+        });
+        match answer {
+            Some(Ok(said)) => {
+                self.caps_rx = None;
+                self.caps_error = None;
+                // Another clancy.exe (an update): its catalogues are read again.
+                if self.caps.as_ref().is_some_and(|before| *before != said) {
+                    self.keys = KeysView::default();
+                    self.opts.cat = None;
+                }
+                self.caps = Some(said);
+            }
+            Some(Err(e)) => {
+                self.caps_rx = None;
+                self.caps_error = Some(e);
+            }
+            None => {}
+        }
+        // The button icons' looks come with the settings catalogue: asked for as soon as clancy.exe
+        // says it has them, so that Home's list shows them (taken when it comes).
+        if self.has_cap(caps::PROMPTS) && self.opts.cat.as_ref().is_none_or(|(l, _)| *l != self.lang) {
+            self.load_catalog();
+        }
+        self.poll_keys();
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
@@ -2062,6 +2213,8 @@ impl App {
             match (task.map(|t| t.work), result) {
                 (Some(Work::Update(rel)), Ok(_)) => {
                     self.installed(&rel);
+                    // A new clancy.exe: asked again what it can do.
+                    self.load_caps();
                     if self.close_after {
                         // Asked to close while it copied: closed now (the next start is the new version).
                         self.closing = true;
@@ -2072,6 +2225,7 @@ impl App {
                 }
                 (Some(Work::Clean(rel, backup)), Ok(lines)) => {
                     self.installed(&rel);
+                    self.load_caps();
                     let backup = lines.first().cloned().unwrap_or_else(|| backup.display().to_string());
                     self.say_then(fmt(self.t("m_clean_done"), &[&rel.version_text(), &backup]), Kind::Info, Then::Relaunch);
                 }
@@ -2172,6 +2326,11 @@ impl App {
         {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
+        // The game running, whatever page is shown: F10 may change Clancy's keys meanwhile, which
+        // are read again once it has left.
+        if !self.running.1.is_empty() {
+            self.keys.stale = true;
+        }
         // Left open, the launcher looks for a newer version again (every few hours, and when the
         // window comes back to the front): on a thread of its own, like the first look.
         let look = self.recheck_at(std::time::Instant::now(), ctx.input(|i| i.focused));
@@ -2179,7 +2338,8 @@ impl App {
             self.start_check(false);
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        if self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
+        let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
+        if keys_busy || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -2386,8 +2546,9 @@ impl App {
             self.open_search(ctx);
         }
         let play = enter_plays(ctx);
-        // Over the search the page keys are not taken (nor Enter: it is the box's).
-        let searching = self.search.open || self.changed.open;
+        // Over the search the page keys are not taken (nor Enter: it is the box's); nor while Clancy's
+        // keys wait for a key (Enter or Ctrl may be the one taken).
+        let searching = self.search.open || self.changed.open || self.keys.wait.is_some();
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt && !searching {
                 let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
@@ -2463,6 +2624,10 @@ impl eframe::App for App {
         // The mods folders read again when the Mods page is next shown.
         if PAGES[self.page].0 != "game_mods" {
             self.mods_view = None;
+        }
+        // Clancy's keys wait for a key only on their page.
+        if PAGES[self.page].0 != "controls" {
+            self.keys.wait = None;
         }
         if enter && self.root.layer.is_some() {
             self.play(&ctx, 0);
@@ -3144,7 +3309,7 @@ mod tests {
     }
 
     /// A PC for a test: a card of `vram` GB on a `w` x `h` screen, with nothing read of its driver.
-    fn card(gpu: &str, vram: f64, w: u32, h: u32) -> Hardware {
+    pub(super) fn card(gpu: &str, vram: f64, w: u32, h: u32) -> Hardware {
         Hardware {
             gpu: gpu.into(),
             cpu: String::new(),

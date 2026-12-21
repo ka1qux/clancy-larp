@@ -927,6 +927,12 @@ pub(super) fn segments(ui: &mut egui::Ui, id: &str, labels: &[&str], sel: Option
 /// way. Its height is one of the two controls' heights: CTL_H_SM for a `height` up to it,
 /// CTL_H for any taller.
 pub(super) fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
+    button_said(ui, s, s, primary, min_width, height)
+}
+
+/// [`button`] that a screen reader says as `said` (its words and what they are about: "Change:
+/// Jump" where many rows have a Change).
+pub(super) fn button_said(ui: &mut egui::Ui, s: &str, said: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     let enabled = ui.is_enabled();
     let height = if height <= CTL_H_SM { CTL_H_SM } else { CTL_H };
     let font = strong();
@@ -934,7 +940,7 @@ pub(super) fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, 
     // Drawn here, so that its colour follows the pointer before it is painted: under it a red
     // button goes darker, keeping its words' contrast.
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, s));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, said));
     let (down, hover) = (resp.is_pointer_button_down_on(), resp.hovered());
     let (fill, color) = match (primary, enabled) {
         (true, true) if down => (c::ACCENT_DOWN, c::WHITE),
@@ -987,12 +993,18 @@ pub(super) fn medal_colour(n: usize) -> Color32 {
     }
 }
 
-/// A key cap (a key's name on a rounded key), clicked to change it; `waiting` lights it.
+/// A key cap (a key's name on a rounded key), clicked to change it; `waiting` lights it. A cap of
+/// no key (`known` false) is in SUB, which keeps AA contrast on the field.
 pub(super) fn keycap(ui: &mut egui::Ui, s: &str, waiting: bool, known: bool) -> egui::Response {
+    keycap_said(ui, s, s, waiting, known)
+}
+
+/// [`keycap`] that a screen reader says as `said` (the action and its key: "Jump: Space").
+pub(super) fn keycap_said(ui: &mut egui::Ui, s: &str, said: &str, waiting: bool, known: bool) -> egui::Response {
     let font = strong();
     let w = text_width(ui, s, font.clone()).max(30.0) + 22.0;
     let (r, resp) = ui.allocate_exact_size(vec2(w, CTL_H_SM), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), s));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), said));
     let p = ui.painter();
     let fill = if resp.hovered() { c::FIELD_HOVER } else { c::FIELD };
     p.rect_filled(r, CornerRadius::same(R_SM), fill);
@@ -1001,7 +1013,7 @@ pub(super) fn keycap(ui: &mut egui::Ui, s: &str, waiting: bool, known: bool) -> 
     if waiting {
         p.rect_stroke(r, CornerRadius::same(R_SM), Stroke::new(1.5, c::ACCENT), StrokeKind::Inside);
     }
-    paint_text(ui, r.center(), Align2::CENTER_CENTER, s, font, if known { c::TEXT } else { c::DIM });
+    paint_text(ui, r.center(), Align2::CENTER_CENTER, s, font, if known { c::TEXT } else { c::SUB });
     if resp.has_focus() {
         focus_ring(ui, r, R_SM);
     }
