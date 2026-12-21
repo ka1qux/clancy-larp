@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 195] = [
+const RUNTIME_ONLY: [&str; 196] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -510,6 +510,9 @@ const RUNTIME_ONLY: [&str; 195] = [
     // Whether the settings menu and the pipelines' progress are 2.0's painted cards
     // (`crate::overlay::cards`): what the overlay draws, not the title's pipelines.
     "CLANCY_MENU_CARD",
+    // The room of the title's scene queue (`apps/clancy` `scene_queue`): where an array of
+    // the title's lies, not a pipeline.
+    "CLANCY_SCENE_QUEUE_ROOM",
     // Whether a pack's entry with no type is passed over (`apps/clancy` `entry_type`):
     // the title's reading of its files, not a pipeline.
     "CLANCY_ENTRY_TYPE_GUARD",

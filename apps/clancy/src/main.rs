@@ -54,6 +54,7 @@ mod photodump;
 mod pieces;
 mod record_pool;
 mod run;
+mod scene_queue;
 mod shader;
 mod shader_manifest;
 mod subrender;
