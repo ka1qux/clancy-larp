@@ -927,6 +927,11 @@ code came from:
   followed from its first change on was seen in VGLALALA's vodka-rdna
   a757f2b (crates/larp-gpu/src/xefg.rs, GPL-3.0-or-later), written anew.
   XeLL's wait at the game tick follows Teagar's report (issue #912).
+- tequila (https://github.com/neon-agi/tequila), commit 6fd0212 (v3.1.1) by
+  neon-agi, GPL-3.0-or-later, in 2.0: XeSS frame generation switched on again
+  only after two frames with inputs, and before its inputs are tagged, and
+  XeLL left without its wait, rewritten, behind CLANCY_XESS_FG_STEADY, off
+  (crates/clancy-gpu/src/xefg.rs Steady, resumes, pause).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
