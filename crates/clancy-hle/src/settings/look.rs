@@ -49,8 +49,6 @@ pub(super) struct Place {
     /// The card keeps the row picked in sight (moved by the keys), or leaves the list where
     /// the wheel put it.
     follow: bool,
-    /// What of the card the pointer is over.
-    pub(super) hover: Option<card::Hit>,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -395,7 +393,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 if act & CONFIRM != 0 {
                     if !armed {
                         s.menu.note = Some(t("look.restart.again").to_owned());
-                    } else if !super::extra::restart() {
+                    } else if !restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
                     }
                 }
@@ -990,7 +988,6 @@ fn card_of(s: &mut State, v: View) -> card::Menu {
         picked: v.picked,
         scroll: s.menu.look.card_scroll[tab],
         follow: s.menu.look.follow,
-        hover: s.menu.look.hover,
         help_title: v.help_title,
         help_text: v.help_text,
         notes: v.notes,
@@ -1063,13 +1060,14 @@ fn row_of_line(s: &State, line: usize) -> Option<usize> {
 pub(super) fn on_mouse(s: &mut State, event: Mouse, hit: Option<card::Hit>) -> bool {
     use card::Hit;
     let look = &mut s.menu.look;
-    look.pad = false;
+    // (A click or the wheel: the foot shows the keyboard's keys. A move does not: a pad player
+    // brushing the mouse keeps the pad's buttons.)
+    if event != Mouse::Move {
+        look.pad = false;
+    }
     match event {
-        Mouse::Move => {
-            let changed = look.hover != hit;
-            look.hover = hit;
-            changed
-        }
+        // The pointer's light is the overlay's (`card::hover`): nothing is painted again.
+        Mouse::Move => false,
         Mouse::Wheel(delta) if delta != 0 => {
             if look.choosing.is_some() {
                 act_on(s, if delta > 0 { UP } else { DOWN });
@@ -1118,7 +1116,7 @@ pub(super) fn on_mouse(s: &mut State, event: Mouse, hit: Option<card::Hit>) -> b
                     s.menu.look.choosing = None;
                     if let Some(row) = row_of_line(s, line) {
                         pick_row(s, row);
-                        act_on(s, CONFIRM);
+                        click_value(s, row);
                     }
                 }
                 Some(Hit::Choice(j)) if look.choosing.is_some() => {
@@ -1136,12 +1134,63 @@ pub(super) fn on_mouse(s: &mut State, event: Mouse, hit: Option<card::Hit>) -> b
     }
 }
 
-/// The tab's row `row` picked, as the keys would leave it.
+/// Starts the game again (`super::extra::restart`); under test, counted instead.
+fn restart() -> bool {
+    #[cfg(test)]
+    {
+        tests::RESTARTS.with(|n| n.set(n.get() + 1));
+        false
+    }
+    #[cfg(not(test))]
+    super::extra::restart()
+}
+
+/// The tab's row `row` picked, as the keys would leave it. The line under the menu stays with
+/// the row it is about (the restart's "again" waits for the second click on it).
 fn pick_row(s: &mut State, row: usize) {
     let tab = s.menu.look.tab;
     s.menu.look.row.resize(tab + 1, 0);
+    if s.menu.look.row[tab] != row {
+        s.menu.note = None;
+    }
     s.menu.look.row[tab] = row;
-    s.menu.note = None;
+}
+
+/// Whether the tab's row is drawn as a switch, and on: an option whose values are off and on
+/// (with one of them chosen), a start option of off and on, keyboard driving.
+fn switch_of(s: &State, item: Item) -> Option<bool> {
+    match item {
+        Item::Opt(o) if s.opts[o].env.is_none() => {
+            let opt = &s.opts[o];
+            let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
+            opt.wanted.filter(|_| texts == ["off", "on"]).map(|i| i == 1)
+        }
+        Item::Start(i) if !super::extra::locked(i) => {
+            let o = &super::extra::STARTS[i];
+            let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
+            off_on.then(|| o.values[super::extra::selection(s, i).index].0 == "1")
+        }
+        Item::KeyboardDriving => Some(mouse::keyboard_driving_wanted()),
+        _ => None,
+    }
+}
+
+/// A click on the value of the tab's row `row` (picked): a switch drawn goes to its other side,
+/// written out; any other value does what Enter does (a list opens, an action runs).
+fn click_value(s: &mut State, row: usize) {
+    let tabs = tabs(s);
+    let Some(&item) = rows(&tabs[s.menu.look.tab.min(tabs.len() - 1)]).get(row) else {
+        return;
+    };
+    match (item, switch_of(s, item)) {
+        (Item::Opt(o), Some(on)) => {
+            s.menu.note = None;
+            s.menu.look.follow = true;
+            menu::change(s, o, Some(usize::from(!on)));
+        }
+        (_, Some(_)) => act_on(s, RIGHT),
+        _ => act_on(s, CONFIRM),
+    }
 }
 
 fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
@@ -2407,6 +2456,91 @@ pub(super) mod tests {
         }
     }
 
+    thread_local! {
+        /// The restarts asked for on this thread ([`restart`]).
+        pub(super) static RESTARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The line of the tab's row `item`.
+    fn line_of(s: &State, item: Item) -> usize {
+        let list = rows(&tabs(s)[s.menu.look.tab]);
+        let row = list.iter().position(|&i| i == item).expect("the row");
+        (0..400).find(|&l| row_of_line(s, l) == Some(row)).expect("its line")
+    }
+
+    /// Two clicks on the restart's value restart the game, as two presses of Enter do; a click
+    /// on another row in between starts over.
+    #[test]
+    fn two_clicks_on_restart_restart_the_game() {
+        use card::Hit;
+        let mut s = a_state();
+        let line = line_of(&s, Item::Restart);
+        RESTARTS.with(|n| n.set(0));
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+        assert_eq!(s.menu.note.as_deref(), Some(t("look.restart.again")));
+        assert_eq!(RESTARTS.with(|n| n.get()), 0);
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+        assert_eq!(RESTARTS.with(|n| n.get()), 1);
+        // Asked again, then another row picked: the next click asks again.
+        on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line)));
+        on_mouse(&mut s, Mouse::Click, Some(Hit::Row(line - 1)));
+        on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line)));
+        assert_eq!(RESTARTS.with(|n| n.get()), 1);
+        assert_eq!(s.menu.note.as_deref(), Some(t("look.restart.again")));
+    }
+
+    /// A click on a switch drawn goes to its other side, written out; with the default chosen the
+    /// row is a list (its default stays reachable): the click opens it. Enter and the reset key
+    /// do as before.
+    #[test]
+    fn a_click_on_a_switch_turns_it_over() {
+        use card::Hit;
+        let mut s = a_state();
+        let o = s.opts.iter().position(|o| o.def.key == "vignette").expect("vignette");
+        let line = line_of(&s, Item::Opt(o));
+        assert_eq!(switch_of(&s, Item::Opt(o)), None, "the default: no switch drawn");
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+        assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (Some(0), None), "the list opens on the default");
+        on_mouse(&mut s, Mouse::Click, Some(Hit::Choice(2)));
+        assert_eq!(s.opts[o].wanted, Some(1));
+        assert_eq!(switch_of(&s, Item::Opt(o)), Some(true));
+        for want in [Some(0), Some(1), Some(0)] {
+            assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+            assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (None, want));
+        }
+        // Enter on the row opens the list of three, as before; Space takes the default.
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.look.choosing, Some(1));
+        act_on(&mut s, BACK);
+        act_on(&mut s, RESET);
+        assert_eq!(s.opts[o].wanted, None);
+    }
+
+    /// The card in the languages whose letters are not Latin's or are longer, painted by the
+    /// game's code from the menu's own rows, into `CLANCY_OVERLAY_PREVIEW` (nothing without it).
+    #[test]
+    #[ignore = "writes pictures to look at: CLANCY_OVERLAY_PREVIEW=<folder> cargo test -p clancy-hle f10_card_languages_preview -- --ignored"]
+    fn f10_card_languages_preview() {
+        let Some(dir) = std::env::var_os("CLANCY_OVERLAY_PREVIEW") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("the folder");
+        for lang in ["en", "de", "ru", "pl", "zh-CN"] {
+            clancy_core::i18n::set_language(Some(lang));
+            for (tab, output) in [(0, (1920u32, 1080u32)), (0, (1280, 720)), (4, (1920, 1080))] {
+                let mut s = a_state();
+                s.menu.look.tab = tab;
+                act_on(&mut s, DOWN);
+                act_on(&mut s, DOWN);
+                let v = view(&mut s);
+                let m = card_of(&mut s, v);
+                let hover = Some(card::Hit::Row(m.picked + 2));
+                let png = card::preview_png(&m, output, hover);
+                std::fs::write(dir.join(format!("f10-{lang}-tab{tab}-{}x{}.png", output.0, output.1)), png).expect("written");
+            }
+        }
+        clancy_core::i18n::set_language(None);
+    }
+
     /// The card's line of each row of the tab is that row, as the list has them.
     #[test]
     fn a_line_of_the_card_is_the_row_the_keys_would_pick() {
@@ -2471,8 +2605,9 @@ pub(super) mod tests {
         // A tab, the hover, the keys at the foot.
         assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Tab(2))));
         assert_eq!(s.menu.look.tab, 2);
-        assert!(on_mouse(&mut s, Mouse::Move, Some(Hit::Tab(1))));
-        assert!(!on_mouse(&mut s, Mouse::Move, Some(Hit::Tab(1))), "the same hover paints nothing again");
+        s.menu.look.pad = true;
+        assert!(!on_mouse(&mut s, Mouse::Move, Some(Hit::Tab(1))), "a move paints nothing (the overlay lights it)");
+        assert!(s.menu.look.pad, "a move keeps the pad's buttons at the foot");
         assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Button(2))));
         assert_eq!(s.menu.look.tab, 3);
         assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Button(0))));

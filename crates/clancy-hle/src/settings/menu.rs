@@ -565,8 +565,7 @@ pub(super) fn close(s: &mut State) {
         &s.menu.last_vks,
         Instant::now(),
     ));
-    s.menu.look.hover = None;
-    // (The card's, which also takes off a picture of it being painted.)
+    // (The card's, which also takes off a picture of it being painted, and its light.)
     overlay::card::hide();
 }
 
@@ -581,7 +580,10 @@ pub fn mouse(event: super::look::Mouse, client: (i32, i32), client_size: (u32, u
     if !s.menu.open || classic(s) || !overlay::cards() {
         return false;
     }
-    let hit = overlay::card::point(client, client_size).and_then(overlay::card::hit);
+    let point = overlay::card::point(client, client_size);
+    // The light under the pointer is drawn by the overlay at the next present, with nothing
+    // painted again.
+    let hit = overlay::card::hover(point);
     if super::look::on_mouse(s, event, hit) && s.menu.open {
         show(s);
     }

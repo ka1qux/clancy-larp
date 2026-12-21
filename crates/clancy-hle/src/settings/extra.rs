@@ -663,6 +663,8 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// Starts clancy again with the same command line and ends this run. The
 /// variables `clancy run` set from the menu's file are left out, so the new
 /// run reads that file again. False if the new run could not be started.
+// (Under test the menu counts its restarts instead: `look::restart`.)
+#[cfg_attr(test, allow(dead_code))]
 pub(super) fn restart() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
