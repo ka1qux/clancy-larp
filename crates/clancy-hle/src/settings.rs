@@ -23,6 +23,7 @@ mod cost;
 mod display;
 mod extra;
 mod file;
+mod hdrcal;
 mod look;
 mod menu;
 mod script;

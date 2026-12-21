@@ -560,6 +560,9 @@ pub(super) fn close(s: &mut State) {
     s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
+    // The HDR calibration closes with the menu, as cancelled (its patterns off, the paper white
+    // back to the row's).
+    super::hdrcal::close(s);
     s.menu.note = None;
     s.menu.swallow = Some(Swallow::start(
         s.menu.held,
@@ -579,6 +582,14 @@ pub fn mouse(event: super::look::Mouse, client: (i32, i32), client_size: (u32, u
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    // The HDR calibration over the menu: its own card, whatever the menu's look.
+    if s.menu.open && s.menu.look.hdrcal.is_some() {
+        let hit = overlay::hdrcal::hover(overlay::hdrcal::point(client, client_size));
+        if super::hdrcal::on_mouse(s, event, hit) && s.menu.open {
+            show(s);
+        }
+        return true;
+    }
     if !s.menu.open || classic(s) || !overlay::cards() {
         return false;
     }

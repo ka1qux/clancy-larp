@@ -49,6 +49,9 @@ pub(super) struct Place {
     /// The card keeps the row picked in sight (moved by the keys), or leaves the list where
     /// the wheel put it.
     follow: bool,
+    /// The HDR calibration, while it shows over the menu (`super::hdrcal`): it takes the keys,
+    /// the mouse and the middle of the output.
+    pub(super) hdrcal: Option<super::hdrcal::Cal>,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -72,6 +75,8 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// Opens the HDR calibration (`super::hdrcal`); dimmed while HDR10 is not presented.
+    HdrCalibrate,
 }
 
 struct Section {
@@ -92,7 +97,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["*console", "+output", "+display_mode", "resolution", "frame_rate", "vsync", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
+            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits", "*hdr_calibrate"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
@@ -205,6 +210,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
+                            if k == "*hdr_calibrate" {
+                                return Some(Item::HdrCalibrate);
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -303,12 +311,17 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Restart | Item::Export | Item::Import | Item::HdrCalibrate => {}
     }
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
+    // The HDR calibration over the menu takes every key while it shows.
+    if s.menu.look.hdrcal.is_some() {
+        super::hdrcal::act(s, act);
+        return;
+    }
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
@@ -387,6 +400,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Import) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::start_import(s));
+                }
+            }
+            Some(Item::HdrCalibrate) => {
+                if act & CONFIRM != 0
+                    && let Err(why) = super::hdrcal::open(s)
+                {
+                    s.menu.note = Some(t(why.key()).to_owned());
                 }
             }
             Some(Item::Restart) => {
@@ -658,6 +678,14 @@ fn view(s: &mut State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::HdrCalibrate => Line::Row {
+                    label: t("look.hdrcal.label").to_owned(),
+                    value: t("look.hdrcal.value").to_owned(),
+                    values: vec![t("look.hdrcal.value").to_owned()],
+                    control: Control::Choice,
+                    dim: super::hdrcal::why_not(s).is_some(),
+                    pending: false,
+                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::vehicle::keyboard_driving();
@@ -789,6 +817,12 @@ fn view(s: &mut State) -> View {
             Vec::new(),
             Vec::new(),
         ),
+        Some(Item::HdrCalibrate) => {
+            // Why it is dimmed (a warning), then what Windows says of the display (plain).
+            let mut notes: Vec<String> = super::hdrcal::why_not(s).map(|why| t(why.key()).to_owned()).into_iter().collect();
+            notes.extend(super::hdrcal::windows_line().map(|line| format!("\t{line}")));
+            (t("look.hdrcal.label").to_owned(), t("look.hdrcal.about").to_owned(), Vec::new(), notes)
+        }
         Some(Item::KeyboardDriving) => (
             t("controls.keyboard_driving.label").to_owned(),
             t("controls.about.keyboard_driving").to_owned(),
@@ -1271,6 +1305,10 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 pub(super) fn show(s: &mut State) -> bool {
     if s.opts.is_empty() {
         return false;
+    }
+    if s.menu.look.hdrcal.is_some() {
+        super::hdrcal::show(s);
+        return true;
     }
     let v = view(s);
     if clancy_gpu::overlay::cards() {
@@ -2269,7 +2307,8 @@ pub(super) mod tests {
     fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
-        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
+        // (And the calibration's button after the rows it sets.)
+        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits", "*hdr_calibrate"][..]));
         assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"][..]));
         for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze", "motion_blur"] {
             assert!(clancy_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
@@ -2536,6 +2575,23 @@ pub(super) mod tests {
         act_on(&mut s, BACK);
         act_on(&mut s, RESET);
         assert_eq!(s.opts[o].wanted, None);
+    }
+
+    /// The HDR calibration's row: in a run that does not present HDR10 (a test's), Enter or a
+    /// click on it opens nothing and says why, and the row is dimmed.
+    #[test]
+    fn the_hdr_calibration_row_says_why_it_cannot_open() {
+        use card::Hit;
+        let mut s = a_state();
+        let line = line_of(&s, Item::HdrCalibrate);
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+        assert!(s.menu.look.hdrcal.is_none());
+        let why = s.menu.note.clone().expect("why not");
+        assert!(["look.hdrcal.off.windows", "look.hdrcal.off.layer", "look.hdrcal.off.restart"].iter().any(|k| t(k) == why), "{why}");
+        let v = view(&mut s);
+        assert!(matches!(&v.lines[v.picked], Line::Row { dim: true, .. }));
+        assert_eq!(v.help_title, upper(t("look.hdrcal.label"), v.chinese));
+        assert!(v.notes.first().is_some_and(|n| *n == why), "{:?}", v.notes);
     }
 
     /// The card in the languages whose letters are not Latin's or are longer, painted by the
