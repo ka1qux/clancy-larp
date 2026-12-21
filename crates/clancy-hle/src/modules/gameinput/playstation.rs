@@ -1074,7 +1074,7 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{hid_paths, model, pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1132,6 +1132,36 @@ pub(crate) fn touchpad_map_enabled() -> bool {
 #[cfg(windows)]
 pub(super) fn present() -> bool {
     mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
+}
+
+/// The PlayStation pad connected now, read from the HID device paths alone:
+/// a DualSense before a DualShock 4 when both are (see [`first_kind`]).
+/// None with `CLANCY_DUALSENSE=0`.
+#[cfg(windows)]
+pub(super) fn present_kind() -> Option<Sony> {
+    if mode() == Mode::Off {
+        return None;
+    }
+    first_kind(hid_paths().iter().filter_map(|path| in_path(&String::from_utf16_lossy(path))))
+}
+
+/// Of the pads found, the one the prompts at the start picture: a
+/// DualSense before a DualShock 4.
+pub(super) fn first_kind(found: impl IntoIterator<Item = Sony>) -> Option<Sony> {
+    found.into_iter().fold(None, |best, pad| match (best, pad) {
+        (Some(Sony::DualSense), _) | (_, Sony::DualSense) => Some(Sony::DualSense),
+        _ => Some(pad),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_dualsense_goes_before_a_dualshock_4_at_the_start() {
+    use Sony::{DualSense, DualShock4};
+    assert_eq!(first_kind([]), None);
+    assert_eq!(first_kind([DualShock4]), Some(DualShock4));
+    assert_eq!(first_kind([DualShock4, DualSense]), Some(DualSense));
+    assert_eq!(first_kind([DualSense, DualShock4]), Some(DualSense));
 }
 
 /// The PlayStation pad a HID device path names by its vendor and product
@@ -1343,6 +1373,14 @@ mod host {
         if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
             pad.rumble = (low, high);
         }
+    }
+
+    /// Which pad the open connection `id` (from [`pads_into`]) is, by its
+    /// path; `None` once it went.
+    pub(in super::super) fn model(id: u64) -> Option<super::Sony> {
+        let pads = lock();
+        let pad = pads.iter().find(|pad| pad.id == id)?;
+        super::in_path(&String::from_utf16_lossy(&pad.path))
     }
 
     /// Stops rumble motors and releases DualSense adaptive triggers (`0x05`) on

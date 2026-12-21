@@ -259,10 +259,16 @@ pub enum LastInput {
     KeyboardMouse,
     /// A host pad read through XInput or an unclassified SDL pad.
     Pad,
-    /// A DualSense or DualShock 4 read over native HID.
+    /// A DualSense (or DualSense Edge) read over native HID or SDL.
     PlayStationPad,
     /// A Switch Pro or paired Joy-Con identified by SDL.
     NintendoPad,
+    /// A DualShock 4 read over native HID or SDL.
+    PlayStation4Pad,
+    /// An Xbox 360 pad identified by SDL.
+    Xbox360Pad,
+    /// A Steam Deck's own controls identified by SDL.
+    SteamDeckPad,
 }
 
 /// [`LastInput`] as a number; 0 until anything is used.
@@ -275,6 +281,9 @@ impl LastInput {
             Self::Pad => 2,
             Self::PlayStationPad => 3,
             Self::NintendoPad => 4,
+            Self::PlayStation4Pad => 5,
+            Self::Xbox360Pad => 6,
+            Self::SteamDeckPad => 7,
         }
     }
 
@@ -284,6 +293,9 @@ impl LastInput {
             2 => Some(Self::Pad),
             3 => Some(Self::PlayStationPad),
             4 => Some(Self::NintendoPad),
+            5 => Some(Self::PlayStation4Pad),
+            6 => Some(Self::Xbox360Pad),
+            7 => Some(Self::SteamDeckPad),
             _ => None,
         }
     }
@@ -301,10 +313,108 @@ pub fn last_input() -> Option<LastInput> {
 #[cfg(test)]
 #[test]
 fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
-    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad, LastInput::NintendoPad] {
+    for input in [
+        LastInput::Pad,
+        LastInput::KeyboardMouse,
+        LastInput::PlayStationPad,
+        LastInput::NintendoPad,
+        LastInput::PlayStation4Pad,
+        LastInput::Xbox360Pad,
+        LastInput::SteamDeckPad,
+    ] {
         assert_eq!(LastInput::from_code(input.code()), Some(input));
     }
     assert_eq!(LastInput::from_code(0), None);
+}
+
+/// Microsoft's and Valve's USB vendor ids.
+const MICROSOFT: u16 = 0x045E;
+const VALVE: u16 = 0x28DE;
+/// The Xbox 360 pads' product ids under Microsoft's vendor id: the wired
+/// pad, the wireless one and the wireless receivers for Windows. Many
+/// third-party and virtual XInput pads show the wired pad's id as well.
+const XBOX_360: [u16; 5] = [0x028E, 0x028F, 0x0291, 0x02A1, 0x0719];
+/// The Steam Deck's own controls.
+const STEAM_DECK: u16 = 0x1205;
+/// The pad Steam Input shows for a pad it remaps (any pad, on any PC).
+const STEAM_VIRTUAL: u16 = 0x11FF;
+
+/// The kind of pad a USB vendor and product id name, for the prompts that
+/// follow the device used (`CLANCY_PROMPTS=auto`); `None` for any other
+/// pad. `on_steam_deck` ([`on_steam_deck`]): Steam Input's own pad counts
+/// as the Deck's controls, which it stands for there.
+pub fn pad_kind(vendor: u16, product: u16, on_steam_deck: bool) -> Option<LastInput> {
+    if let Some(sony) = playstation::Sony::of(vendor, product) {
+        return Some(match sony {
+            playstation::Sony::DualSense => LastInput::PlayStationPad,
+            playstation::Sony::DualShock4 => LastInput::PlayStation4Pad,
+        });
+    }
+    match (vendor, product) {
+        (MICROSOFT, p) if XBOX_360.contains(&p) => Some(LastInput::Xbox360Pad),
+        (VALVE, STEAM_DECK) => Some(LastInput::SteamDeckPad),
+        (VALVE, STEAM_VIRTUAL) if on_steam_deck => Some(LastInput::SteamDeckPad),
+        _ => None,
+    }
+}
+
+/// Whether this runs on a Steam Deck: Steam sets `SteamDeck=1` for the
+/// games it starts there.
+pub fn on_steam_deck() -> bool {
+    std::env::var_os("SteamDeck").is_some_and(|v| v == "1")
+}
+
+/// The PlayStation pad connected now, read from the HID device paths
+/// alone, for the prompts at the start: a DualSense before a DualShock 4
+/// when both are; `None` with none (or with `CLANCY_DUALSENSE=0`).
+pub fn playstation_pad_kind() -> Option<LastInput> {
+    playstation::present_kind().map(|sony| match sony {
+        playstation::Sony::DualSense => LastInput::PlayStationPad,
+        playstation::Sony::DualShock4 => LastInput::PlayStation4Pad,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn each_pad_kind_is_told_by_its_vendor_and_product() {
+    use LastInput as L;
+    for (vendor, product, kind) in [
+        (0x054C, 0x0CE6, L::PlayStationPad),  // DualSense
+        (0x054C, 0x0DF2, L::PlayStationPad),  // DualSense Edge
+        (0x054C, 0x05C4, L::PlayStation4Pad), // DualShock 4
+        (0x054C, 0x09CC, L::PlayStation4Pad), // DualShock 4, second revision
+        (0x054C, 0x0BA0, L::PlayStation4Pad), // its wireless adapter
+        (0x045E, 0x028E, L::Xbox360Pad),
+        (0x045E, 0x028F, L::Xbox360Pad),
+        (0x045E, 0x0291, L::Xbox360Pad),
+        (0x045E, 0x02A1, L::Xbox360Pad),
+        (0x045E, 0x0719, L::Xbox360Pad),
+        (0x28DE, 0x1205, L::SteamDeckPad),
+    ] {
+        for on_deck in [false, true] {
+            assert_eq!(pad_kind(vendor, product, on_deck), Some(kind), "{vendor:04x}:{product:04x}");
+        }
+    }
+    // Xbox One and Series pads, a Steam Controller, other vendors: none.
+    for (vendor, product) in [
+        (0x045E, 0x0B12),
+        (0x045E, 0x0B13),
+        (0x045E, 0x02D1),
+        (0x045E, 0x02EA),
+        (0x045E, 0x0B00),
+        (0x28DE, 0x1102),
+        (0x28DE, 0x1142),
+        (0x057E, 0x2009),
+        (0x054C, 0x0268),
+        (0, 0),
+    ] {
+        for on_deck in [false, true] {
+            assert_eq!(pad_kind(vendor, product, on_deck), None, "{vendor:04x}:{product:04x}");
+        }
+    }
+    // Steam Input's pad is the Deck's only on a Deck.
+    assert_eq!(pad_kind(0x28DE, 0x11FF, true), Some(L::SteamDeckPad));
+    assert_eq!(pad_kind(0x28DE, 0x11FF, false), None);
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -1974,7 +2084,10 @@ mod host {
                 ps_slot(slot, ps_id);
                 observe_host_pad(slot, &ps_pad);
                 if ps_pad.pressed() {
-                    note_input(LastInput::PlayStationPad);
+                    note_input(match super::playstation::model(ps_id) {
+                        Some(super::playstation::Sony::DualShock4) => LastInput::PlayStation4Pad,
+                        _ => LastInput::PlayStationPad,
+                    });
                 }
                 return Some(ps_pad);
             }
