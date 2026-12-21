@@ -3163,6 +3163,10 @@ struct ShownMeter {
     /// uneven pacing players see (#1479, #607), which one list of all steps hides.
     into_generated: Vec<u32>,
     into_kept: Vec<u32>,
+    /// The changes from one of those times to the next, in the order shown, and the last time:
+    /// what shows as uneven motion (the host's line has the same of the title's presents).
+    steps: Vec<u32>,
+    last_us: Option<u32>,
     skipped: u64,
     /// Microseconds from the title's present until the card had made the first generated
     /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
@@ -3179,6 +3183,8 @@ impl ShownMeter {
             last: None,
             into_generated: Vec::new(),
             into_kept: Vec::new(),
+            steps: Vec::new(),
+            last_us: None,
             skipped: 0,
             made_after: Vec::new(),
             capped: 0,
@@ -3210,6 +3216,9 @@ impl ShownMeter {
                 Shown::Generated(_) => self.into_generated.push(us),
                 Shown::Kept => self.into_kept.push(us),
             }
+            if let Some(was) = self.last_us.replace(us) {
+                self.steps.push(was.abs_diff(us));
+            }
         }
         if now.duration_since(self.since) >= Self::EVERY {
             if let Some(line) = self.summary(now.duration_since(self.since)) {
@@ -3218,6 +3227,7 @@ impl ShownMeter {
             self.since = now;
             self.into_generated.clear();
             self.into_kept.clear();
+            self.steps.clear();
             self.skipped = 0;
             self.made_after.clear();
             self.capped = 0;
@@ -3236,6 +3246,8 @@ impl ShownMeter {
         let mut all: Vec<u32> = self.into_generated.iter().chain(&self.into_kept).copied().collect();
         let (median, p95, p99, longest) =
             (percentile(&mut all, 0.5), percentile(&mut all, 0.95), percentile(&mut all, 0.99), percentile(&mut all, 1.0));
+        let (step_median, step_p95, step_p99) =
+            (percentile(&mut self.steps, 0.5), percentile(&mut self.steps, 0.95), percentile(&mut self.steps, 0.99));
         let waits = self.made_after.len() as u32 + self.capped;
         let made = if waits == 0 {
             String::new()
@@ -3250,6 +3262,7 @@ impl ShownMeter {
         Some(format!(
             "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
              between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
+             change from one to the next: median {step_median:.1} ms, 95th percentile {step_p95:.1}, 99th {step_p99:.1}; \
              median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
             self.skipped
         ))
@@ -3281,6 +3294,7 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     }
     let line = even.summary(ms(500)).unwrap();
     assert!(line.contains("median into a generated one 12.5 ms, into the title's 12.5 ms"), "{line}");
+    assert!(line.contains("change from one to the next: median 0.0 ms, 95th percentile 0.0, 99th 0.0"), "{line}");
     // The #1479 pattern: the generated picture 2 ms after the title's, then 23 ms to the next.
     let mut uneven = ShownMeter::new();
     uneven.since = t;
@@ -3293,6 +3307,7 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     }
     let line = uneven.summary(ms(500)).unwrap();
     assert!(line.contains("median into a generated one 2.0 ms, into the title's 23.0 ms"), "{line}");
+    assert!(line.contains("change from one to the next: median 21.0 ms, 95th percentile 21.0, 99th 21.0"), "{line}");
     // What this machine showed (FSR 2x, title frames 30 ms apart): the generated picture's
     // Present call right at the title's present, 1 ms after the title's picture before it, but
     // made 14 ms later. Counted when made, the steps are 15 and 15 ms, not 1 and 29.
