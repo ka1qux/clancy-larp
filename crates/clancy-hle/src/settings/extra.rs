@@ -64,7 +64,17 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "prompts",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("nintendo", "Nintendo"), ("keys", "look.prompts.keys")],
+        // The values of `clancy_game::prompts::PROMPT_WORDS`; the pads' names are not translated.
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("xbox", "Xbox Series"),
+            ("xbox360", "Xbox 360"),
+            ("playstation", "PlayStation 5"),
+            ("ps4", "PlayStation 4"),
+            ("nintendo", "Nintendo Switch"),
+            ("steamdeck", "Steam Deck"),
+            ("keys", "look.prompts.keys"),
+        ],
         first: Some("CLANCY_PROMPTS"),
     },
     Start {
@@ -386,12 +396,7 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
             "gamepad" | "controller" => find("pad"),
             _ => None,
         },
-        "prompts" => match lower.as_str() {
-            "switch" | "switch-pro" => find("nintendo"),
-            "ps" | "ps5" | "dualsense" => find("playstation"),
-            "mnk" | "kbm" | "keyboard" => find("keys"),
-            _ => None,
-        },
+        "prompts" => clancy_game::prompts::prompts_value(&lower).and_then(find),
         "display_mode" => super::display::mode_named(&lower).and_then(find),
         "panel_scale" | "panel_opacity" => find(lower.trim_end_matches('%').trim()),
         "panel_corner" => find(&lower.replace('_', "-")),
@@ -1021,6 +1026,22 @@ mod tests {
         assert_eq!(val("prompts", "xbox"), Some("xbox"));
         assert_eq!(val("prompts", "ps5"), Some("playstation"));
         assert_eq!(val("prompts", "keyboard"), Some("keys"));
+        for (raw, value) in [
+            ("xbox360", "xbox360"),
+            ("x360", "xbox360"),
+            ("ps4", "ps4"),
+            ("DualShock4", "ps4"),
+            ("steamdeck", "steamdeck"),
+            ("steam-deck", "steamdeck"),
+            ("deck", "steamdeck"),
+            ("series", "xbox"),
+        ] {
+            assert_eq!(val("prompts", raw), Some(value), "{raw}");
+        }
+        // Every word the variable takes is a value of the row.
+        for (word, value) in clancy_game::prompts::PROMPT_WORDS {
+            assert_eq!(val("prompts", word), Some(*value), "{word}");
+        }
 
         assert_eq!(val("advisor", "1"), Some("0"));
         assert_eq!(val("advisor", "true"), Some("0"));

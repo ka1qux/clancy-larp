@@ -1465,8 +1465,8 @@ pub struct Hooks {
     /// `CLANCY_SUBRENDER_ORDER` and `CLANCY_SUBRENDER_BOOST`).
     pub phase_order: Option<PhaseOrder>,
     /// The heap the title takes per-instance shader constants from, read
-    /// (never written) by `apps/clancy` `constant_heap`
-    /// (`CLANCY_CONSTANT_HEAP_WATCH`).
+    /// by `apps/clancy` `constant_heap` (`CLANCY_CONSTANT_HEAP_WATCH`), and
+    /// the code its tail changes (`CLANCY_CONSTANT_HEAP_TAIL`).
     pub constant_heap: Option<ConstantHeap>,
 }
 
@@ -1481,8 +1481,8 @@ pub struct Hooks {
 /// start) and every unit from the first to where its search stopped, and
 /// hands out the 16 bytes before the heap, which no caller checks. With
 /// every word zero (+0xF9FE9, `mov r14d, -1`) it searches again from unit
-/// -1, reading that far word. Only the globals are named here: what reads
-/// them writes nothing.
+/// -1, reading that far word. The watch reads the globals and writes
+/// nothing; the tail ([`ConstantHeapTail`]) changes the code named there.
 #[derive(Debug, Clone, Copy)]
 pub struct ConstantHeap {
     /// The allocator (+0xF9F00): its pushes and the load of the unit count,
@@ -1500,6 +1500,69 @@ pub struct ConstantHeap {
     /// Offset in the image of the byte the heap's start (+0x5ACF0E0) sets
     /// once the heap and its bitmap are made.
     pub made: usize,
+    /// Where a block the heap has no room for comes from instead
+    /// (`apps/clancy` `constant_heap::tail`).
+    pub tail: Option<ConstantHeapTail>,
+}
+
+/// The constant heap's tail: room after the title's last graphics arena for
+/// the blocks its heap has none for.
+///
+/// The title hands the card a block of the heap as a 32-bit offset into one
+/// buffer, made at its address over its graphics regions
+/// (+0x1E86440: region 3 and the two arenas, as wide as their reservation
+/// less the first two regions), which the layer feeds as part of the
+/// graphics heap. The regions' maker (+0x5C5FF00) passes the arenas' sizes
+/// from `xmm6`: the first's in `r9`, the last's on the stack at
+/// `[rsp+0x20]`. Asked a last arena larger by the tail there, the
+/// reservation function reserves, pages, maps and covers with that buffer
+/// the tail too (its sum and its part for the last arena read the stack
+/// argument), while the title's record of the sizes, stored from `xmm6`
+/// after the call, keeps the arena's own size, so nothing the title lays
+/// out moves or reaches the tail.
+///
+/// Every site is compared with the image before anything is written.
+#[derive(Debug, Clone, Copy)]
+pub struct ConstantHeapTail {
+    /// The last arena's size stored as the call's fifth argument,
+    /// `vpextrq [rsp+0x20], xmm6, 1` (+0x5C5FFAF): replaced by a call to a
+    /// stub that stores it and adds the tail.
+    pub last_size: crate::subrender::Site,
+    /// Compared, never written: the arguments' code around [`Self::last_size`]
+    /// up to the call of the reservation function (+0x5C5FFAA); the record
+    /// of the sizes from `xmm6` (+0x5C5FFDF, into `arena_sizes`); the
+    /// reservation's sum of its five sizes, the last from the stack
+    /// (+0x1E8645B); and the reservation's part for the last arena, its size
+    /// from the stack and the call of `XMemVirtualAlloc` (+0x1E8664A).
+    pub checked: [crate::subrender::Site; 4],
+    /// The allocator where its second pass found no run (+0xFA018,
+    /// `mov r8d, -1; mov r14d, r15d`): `rcx` is where the block goes, `rdx`
+    /// the units asked, `rax` the cursor its compare-exchange expects.
+    pub no_run: crate::subrender::Site,
+    /// The allocator finding every word zero (+0xF9FE9, `mov r14d, -1;
+    /// jmp +0xFA005`): a call to a stub that does the same where it gives
+    /// no block.
+    pub all_used: crate::subrender::Site,
+    /// The allocator's end (+0xFA09A): `mov [rcx], rax; mov qword [rcx+8],
+    /// 0`, its seven pops and `ret`, the block in `rax`.
+    pub given: crate::subrender::Site,
+    /// The free (+0x4FB0330), `(block, bytes, unit)`: its first
+    /// instructions up to the block's offset in the heap, unchecked. The
+    /// detour displaces the first five bytes (`lea rax, [rdx+r8-1]`).
+    pub free: crate::subrender::Site,
+    /// The reservation of the regions' placeholder (+0x1E8647A): its
+    /// arguments (`rdx` from `rsi`, the sum of the sizes) and, in its last
+    /// five bytes, the call of `XMemVirtualAlloc`, made a call to a stub
+    /// that asks again without the tail where the reservation with it is
+    /// refused.
+    pub reserve: crate::subrender::Site,
+    /// The title's `XMemVirtualAlloc` (+0x5F3FCC0, a jump through its
+    /// import), which that call names: compared, never written.
+    pub virtual_alloc: crate::subrender::Site,
+    /// Offset in the image of the title's record of the last arena's first
+    /// byte, and of the sizes of the first and the last arena (u64 each).
+    pub last_arena: usize,
+    pub arena_sizes: usize,
 }
 
 /// `frame_run_render_phases` (title+0x43C38A0) and the recording threads'
@@ -2453,6 +2516,75 @@ const HOOKS: &[Hooks] = &[Hooks {
         heap: 0x760_E158,
         bitmap: 0x760_E170,
         made: 0x760_E1E0,
+        tail: Some(ConstantHeapTail {
+            last_size: crate::subrender::Site { rva: 0x5C5_FFAF, old: &[0xC4, 0xE3, 0xF9, 0x16, 0x74, 0x24, 0x20, 0x01] },
+            checked: [
+                // vmovq r9, xmm6; vpextrq [rsp+0x20], xmm6, 1; mov rbx, r15;
+                // imul rbx, r14; mov r8, rbx; call +0x1E86440.
+                crate::subrender::Site {
+                    rva: 0x5C5_FFAA,
+                    old: &[
+                        0xC4, 0xC1, 0xF9, 0x7E, 0xF1, 0xC4, 0xE3, 0xF9, 0x16, 0x74, 0x24, 0x20, 0x01, 0x4C, 0x89, 0xFB,
+                        0x49, 0x0F, 0xAF, 0xDE, 0x49, 0x89, 0xD8, 0xE8, 0x7A, 0x64, 0x22, 0xFC,
+                    ],
+                },
+                // vmovdqu [rip+disp], xmm6: into the record of the sizes.
+                crate::subrender::Site { rva: 0x5C5_FFDF, old: &[0xC5, 0xFA, 0x7F, 0x35, 0x89, 0xF1, 0x97, 0x01] },
+                // lea rdi, [rdx+rcx]; lea rsi, [r8+r9]; mov r13, r9; mov r12, r8;
+                // mov r14, rcx; mov [rbp+0x10], rdx; add rsi, rdi; add rsi, [rbp+0x80].
+                crate::subrender::Site {
+                    rva: 0x1E8_645B,
+                    old: &[
+                        0x48, 0x8D, 0x3C, 0x0A, 0x4B, 0x8D, 0x34, 0x08, 0x4D, 0x89, 0xCD, 0x4D, 0x89, 0xC4, 0x49, 0x89,
+                        0xCE, 0x48, 0x89, 0x55, 0x10, 0x48, 0x01, 0xFE, 0x48, 0x03, 0xB5, 0x80, 0x00, 0x00, 0x00,
+                    ],
+                },
+                // mov rbx, [rbp+0x80]; mov rcx, [rbp+8]; mov r9d, 0x27;
+                // mov r8d, 0x20406000; mov dword [rsp+0x20], 0x2004; mov rdx, rbx;
+                // call XMemVirtualAlloc.
+                crate::subrender::Site {
+                    rva: 0x1E8_664A,
+                    old: &[
+                        0x48, 0x8B, 0x9D, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x4D, 0x08, 0x41, 0xB9, 0x27, 0x00, 0x00,
+                        0x00, 0x41, 0xB8, 0x00, 0x60, 0x40, 0x20, 0xC7, 0x44, 0x24, 0x20, 0x04, 0x20, 0x00, 0x00, 0x48,
+                        0x89, 0xDA, 0xE8, 0x4F, 0x96, 0x0B, 0x04,
+                    ],
+                },
+            ],
+            no_run: crate::subrender::Site { rva: 0xF_A018, old: &[0x41, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x45, 0x89, 0xFE] },
+            all_used: crate::subrender::Site { rva: 0xF_9FE9, old: &[0x41, 0xBE, 0xFF, 0xFF, 0xFF, 0xFF, 0xEB, 0x14] },
+            given: crate::subrender::Site {
+                rva: 0xF_A09A,
+                old: &[
+                    0x48, 0x89, 0x01, 0x48, 0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C,
+                    0x41, 0x5E, 0x41, 0x5F, 0xC3,
+                ],
+            },
+            // lea rax, [rdx+r8-1]; neg r8; and r8, rax; add r8, 0xF; shr r8, 4;
+            // test r8d, r8d; jle; sub ecx, [rip+disp] (the heap's first byte).
+            free: crate::subrender::Site {
+                rva: 0x4FB_0330,
+                old: &[
+                    0x4A, 0x8D, 0x44, 0x02, 0xFF, 0x49, 0xF7, 0xD8, 0x49, 0x21, 0xC0, 0x49, 0x83, 0xC0, 0x0F, 0x49, 0xC1,
+                    0xE8, 0x04, 0x45, 0x85, 0xC0, 0x7E, 0x37, 0x2B, 0x0D, 0x0A, 0xDE, 0x65, 0x02,
+                ],
+            },
+            // sub rsp, 0x30; mov r9d, 7; xor ecx, ecx; mov rdx, rsi;
+            // mov r8d, 0x42000; mov dword [rsp+0x20], 1; xor r15d, r15d;
+            // call XMemVirtualAlloc.
+            reserve: crate::subrender::Site {
+                rva: 0x1E8_647A,
+                old: &[
+                    0x48, 0x83, 0xEC, 0x30, 0x41, 0xB9, 0x07, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x48, 0x89, 0xF2, 0x41, 0xB8,
+                    0x00, 0x20, 0x04, 0x00, 0xC7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xFF, 0xE8, 0x21,
+                    0x98, 0x0B, 0x04,
+                ],
+            },
+            // jmp [rip+disp]: the import.
+            virtual_alloc: crate::subrender::Site { rva: 0x5F3_FCC0, old: &[0xFF, 0x25, 0x92, 0x3D, 0x85, 0x00] },
+            last_arena: 0x75D_F150,
+            arena_sizes: 0x75D_F170,
+        }),
     }),
 }];
 
@@ -2654,5 +2786,50 @@ mod tests {
         let next = f.rva + f.entry.len();
         assert_eq!(next.checked_add_signed(disp), Some(c.bitmap + 0xC), "mov r9d, [units]");
         assert_eq!((c.heap, c.bitmap, c.made), (0x760_E158, 0x760_E170, 0x760_E1E0));
+    }
+
+    /// The tail's sites agree with each other and with the globals: the
+    /// replaced store lies inside the checked arguments' code, the record's
+    /// store and the free's load name the arena sizes and the heap, and the
+    /// two places that find no room are a short jump apart.
+    #[test]
+    fn the_constant_heap_tails_sites_are_consistent() {
+        let c = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.constant_heap)
+            .expect("1.0.2.1 constant heap entry");
+        let t = c.tail.expect("1.0.2.1 constant heap tail");
+        let [arguments, record, reserve, last_part] = t.checked;
+        let at = t.last_size.rva - arguments.rva;
+        assert_eq!(&arguments.old[at..at + t.last_size.old.len()], t.last_size.old);
+        // The call after the arguments names the reservation function.
+        let call = arguments.rva + arguments.old.len();
+        let disp = i32::from_le_bytes(arguments.old[arguments.old.len() - 4..].try_into().unwrap()) as isize;
+        assert_eq!(call.checked_add_signed(disp), Some(0x1E8_6440));
+        assert_eq!(reserve.rva, 0x1E8_6440 + 0x1B, "after the prologue");
+        // The reservation's arguments follow the sum, and its call names
+        // the title's XMemVirtualAlloc, as the last arena's part's does.
+        assert_eq!(reserve.rva + reserve.old.len(), t.reserve.rva);
+        let n = t.reserve.old.len();
+        assert_eq!(t.reserve.old[n - 5], 0xE8);
+        let disp = i32::from_le_bytes(t.reserve.old[n - 4..].try_into().unwrap()) as isize;
+        assert_eq!((t.reserve.rva + n).checked_add_signed(disp), Some(t.virtual_alloc.rva));
+        let m = last_part.old.len();
+        let disp = i32::from_le_bytes(last_part.old[m - 4..].try_into().unwrap()) as isize;
+        assert_eq!((last_part.rva + m).checked_add_signed(disp), Some(t.virtual_alloc.rva));
+        assert!(last_part.rva > reserve.rva);
+        // vmovdqu [rip+disp], xmm6: disp at 4, the instruction 8 bytes.
+        let disp = i32::from_le_bytes(record.old[4..8].try_into().unwrap()) as isize;
+        assert_eq!((record.rva + 8).checked_add_signed(disp), Some(t.arena_sizes));
+        // sub ecx, [rip+disp] closes the free's bytes: the heap's first byte.
+        let n = t.free.old.len();
+        let disp = i32::from_le_bytes(t.free.old[n - 4..].try_into().unwrap()) as isize;
+        assert_eq!((t.free.rva + n).checked_add_signed(disp), Some(c.heap));
+        // all_used's own jump (`EB 14`) goes on at +0xFA005, inside the
+        // allocator before no_run.
+        assert_eq!(&t.all_used.old[6..], &[0xEB, 0x14]);
+        assert_eq!(t.all_used.rva + 8 + 0x14, 0xF_A005);
+        // The allocator's end lies after no_run inside the allocator.
+        assert!(c.allocator.rva < t.no_run.rva && t.no_run.rva < t.given.rva);
+        assert_eq!(*t.given.old.last().unwrap(), 0xC3);
     }
 }
