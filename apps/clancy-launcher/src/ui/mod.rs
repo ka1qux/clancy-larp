@@ -1,6 +1,5 @@
-//! The window: the header (name, version, status, language), the pages on the left (Game,
-//! Display, Quality, Controls, Advanced, Mods, Tools), the footer (close on play, PLAY), as
-//! `launcher.ps1` drew them, and the work behind them (the update check, the downloads, the
+//! The window: the side bar (the name, the version, the pages, Settings' gear, the supporters), the
+//! page, some with sub-tabs ([`parts_of`]), the footer (the status, PLAY), and the work behind them (the update check, the downloads, the
 //! update) on threads of their own so that the window is never held.
 
 use std::collections::VecDeque;
@@ -24,11 +23,14 @@ mod frame;
 mod page_game;
 mod page_display;
 mod page_quality;
+mod page_performance;
 mod page_controls;
 mod page_options;
-mod page_advanced;
+mod page_saves;
 mod page_mods;
-mod page_tools;
+mod page_support;
+mod page_settings;
+mod page_supporters;
 mod pages;
 mod search;
 mod share;
@@ -39,14 +41,51 @@ use search::Search;
 use search::changed::ChangedView;
 use widgets::*;
 
-/// The pages: id, text key, glyph.
-const PAGES: [(&str, &str, char); 5] = [
+/// The pages: id, text key, glyph. The side bar has a row for the first [`NAV`]; Settings is opened
+/// by its gear, the supporters by their card.
+const PAGES: [(&str, &str, char); 9] = [
     ("home", "tab_home", '\u{E80F}'),
     ("graphics", "tab_graphics", '\u{E7F4}'),
+    ("performance", "tab_performance", '\u{EC4A}'),
     ("controls", "tab_controls", '\u{E962}'),
+    ("saves", "tab_saves", '\u{E74E}'),
     ("game_mods", "tab_game_mods", '\u{E7FC}'),
     ("support", "tab_support", '\u{E90F}'),
+    ("settings", "tab_settings", '\u{E713}'),
+    ("supporters", "tab_supporters", '\u{EB51}'),
 ];
+
+/// How many of [`PAGES`], from the first, have a row on the side bar.
+const NAV: usize = 7;
+
+/// The pages' places in [`PAGES`].
+const HOME: usize = 0;
+const GRAPHICS: usize = 1;
+const PERFORMANCE: usize = 2;
+const CONTROLS: usize = 3;
+const SAVES: usize = 4;
+const MODS: usize = 5;
+const SUPPORT: usize = 6;
+const SETTINGS: usize = 7;
+const SUPPORTERS: usize = 8;
+
+/// The sub-tabs of Graphics, then of Controls, in the order of [`parts_of`].
+const PART_IMAGE: usize = 0;
+const PART_UPSCALING: usize = 1;
+const PART_QUALITY: usize = 2;
+const PART_MORE: usize = 3;
+const PART_GENERAL: usize = 0;
+const PART_KEYS: usize = 1;
+const PART_GAMEPAD: usize = 2;
+
+/// The names (text keys) of a page's sub-tabs, in order; none for a page without.
+fn parts_of(page: usize) -> &'static [&'static str] {
+    match page {
+        GRAPHICS => &["part_image", "part_upscaling", "part_quality", "part_f10"],
+        CONTROLS => &["part_general", "part_keys", "part_gamepad"],
+        _ => &[],
+    }
+}
 
 enum Check {
     Idle,
@@ -66,7 +105,7 @@ enum Check {
 
 impl Check {
     /// The newer version known, also while a look for a still newer one is under way: the pages
-    /// keep it (the dot, the block, Home's card, Support's buttons) until that look answers.
+    /// keep it (the dots, the block, Home's card, Settings' buttons) until that look answers.
     fn release(&self) -> Option<&Release> {
         match self {
             Check::New(r) => Some(r),
@@ -100,7 +139,7 @@ enum Work {
     /// The DLSS INT8 package downloaded and installed beside `clancy.exe`; NVIDIA Streamline fetched
     /// first (`true`), for its frame generation.
     DlssInt8(bool),
-    /// The DLSS INT8 package taken out (its switch turned off on the Mods page).
+    /// The DLSS INT8 package taken out (its switch turned off on Graphics).
     DlssInt8Off,
     /// The native keyboard and mouse controls set up in the game's folder (`true`) or taken out;
     /// the second: set up by themselves (said only if it failed).
@@ -123,13 +162,13 @@ enum Then {
     Deps(Vec<deps::Set>),
     /// The saves of a folder beside, copied in (`Some`) or declined.
     Saves(Option<PathBuf>),
-    /// The saves of a folder chosen on the Tools page (a [`play::saves_source`]) put in place
+    /// The saves of a folder chosen on the Saves page (a [`play::saves_source`]) put in place
     /// of these, which are backed up first.
     ImportSaves(PathBuf),
     /// A save of another console, looked at and wanted ([`App::console_save`]).
     ConsoleSave(PathBuf),
     /// The title's data copied from the folder used before into the one chosen for it, which
-    /// has none (the Tools page's data folder).
+    /// has none (the Saves page's data folder).
     CopyData(PathBuf, PathBuf),
     /// The last crash, reported (its crash and its time as shown).
     Report(services::Crash, String),
@@ -163,7 +202,7 @@ enum Then {
     /// The shader cache's contents moved to the folder just chosen.
     MoveCache(PathBuf, PathBuf),
     Reset,
-    /// Every game option (F10) back to its default (Support).
+    /// Every game option (F10) back to its default (Settings).
     ResetGame,
     /// The changes of an import of settings applied ([`share`]).
     ImportSettings(share::Import),
@@ -176,9 +215,9 @@ enum Then {
     ForceClose,
     /// Windows' Performance Options opened (its Advanced tab has the page file).
     VirtualMemory,
-    /// OptiScaler (or MFG Unlocker) downloaded and installed (the Mods page).
+    /// OptiScaler (or MFG Unlocker) downloaded and installed (Graphics).
     OptiScaler(optiscaler::Part),
-    /// The DLSS INT8 package downloaded and installed (the Mods page, after its question).
+    /// The DLSS INT8 package downloaded and installed (Graphics, after its question).
     DlssInt8,
     /// Clancy's keys: this layout (Classic, Modern) in use, every key replaced by its own.
     KeysProfile(String),
@@ -264,12 +303,14 @@ pub struct App {
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
+    /// Each page's sub-tab ([`parts_of`]), as it was left while the launcher is open.
+    subs: [usize; PAGES.len()],
     frames: u32,
     check: Check,
     /// When the last look for a newer version ended, whatever it found (or that it failed): the
     /// open launcher looks again from it ([`update::Recheck`]).
     checked: Option<std::time::Instant>,
-    /// When the last look that got an answer ended: what Support says "checked ... ago" of.
+    /// When the last look that got an answer ended: what Settings says "checked ... ago" of.
     looked: Option<std::time::Instant>,
     /// The window had the keyboard's focus at the last frame (its return to the front starts a look).
     focused: bool,
@@ -280,7 +321,7 @@ pub struct App {
     /// The folder picker's answer, while it is open (on a thread of its own).
     /// A folder dialog's answer, and the setting it is for (`game_dir`, `cache_dir`).
     folder_rx: Option<(Receiver<Option<PathBuf>>, &'static str)>,
-    /// The file dialog of Support's Settings, while it is open (it reads a file it was given for an
+    /// The file dialog of Settings' export and import, while it is open (it reads a file it was given for an
     /// import on its own thread too), and what it came back with.
     settings_rx: Option<Receiver<Option<share::Picked>>>,
     /// The monitors as Windows lists them, asked again after a few seconds ([`App::displays_now`]).
@@ -289,7 +330,8 @@ pub struct App {
     power: (Option<std::time::Instant>, Option<&'static str>),
     /// When RivaTuner was last looked for, and whether it runs beside OptiScaler's frame generation.
     rtss: (Option<std::time::Instant>, bool),
-    /// The Mods page's list, read when the page is shown (again after a change or Refresh).
+    /// The mods' list and what is installed for frame generation, read when a page that shows them
+    /// (Mods, Graphics' upscaling) is shown (again after a change or Refresh).
     mods_view: Option<ModsView>,
     /// The Game options page: what it shows, and the catalogue being asked for.
     opts: OptionsView,
@@ -306,16 +348,14 @@ pub struct App {
     /// The supporters' running line of the side bar (empty: none to show), and the list being
     /// fetched (on a thread of its own, once, beside the update check).
     donors: (Vec<donors::Donor>, Option<Receiver<Vec<donors::Donor>>>),
-    /// The side bar's top supporters were clicked: Support scrolls to its supporters' list.
-    scroll_to_donors: bool,
-    /// The game started to prepare its shaders (Support, Home, or PLAY), while it runs.
+    /// The game started to prepare its shaders (Performance, Home, or PLAY), while it runs.
     preparing: Option<Preparing>,
     /// What PLAY knows of the shaders to prepare ([`preload`]).
     prep: PrepView,
     /// The native keyboard and mouse controls were set up once by themselves this session (or
     /// tried): not again until the player asks.
     keys_tried: bool,
-    /// The shader caches' sizes (Support), and the thread measuring them.
+    /// The shader caches' sizes (Performance), and the thread measuring them.
     cache_sizes: Option<cachesize::Sizes>,
     cache_sizes_rx: Option<Receiver<cachesize::Sizes>>,
     /// Removing the old pipeline folders was offered this session.
@@ -337,9 +377,9 @@ pub struct App {
     rate_other: bool,
     /// Windows shows animations: the supporters' list may move.
     motion: bool,
-    /// The page of this visit, and the notes shown in a box on it because it is their first
-    /// (kept in `notes_seen` at once, still boxed until the page is left).
-    visit: (usize, Vec<&'static str>),
+    /// The page and the sub-tab of this visit, and the notes shown in a box on it because it is their
+    /// first (kept in `notes_seen` at once, still boxed until the page is left).
+    visit: ((usize, usize), Vec<&'static str>),
     /// The search box (Ctrl+K): its words, its results, what it gives the keyboard back to.
     search: Search,
     /// The options changed from their default, kept as a list (the side bar's "Changed (N)"), and
@@ -348,7 +388,7 @@ pub struct App {
     /// Downloads and installs that a choice asked for (an import, the list of changed options) while
     /// another was under way: the window runs one task at a time, these start in their turn.
     queued: VecDeque<Work>,
-    /// Support's list of the published versions.
+    /// Settings' list of the published versions.
     versions: VersionsView,
     /// The clean install's or the update's control (cancel, swap begun) and its download's folder,
     /// while it works; the window's close let through (asked and confirmed); the closes asked for
@@ -644,7 +684,7 @@ struct OptionsView {
     error: Option<String>,
 }
 
-/// Support's "Other versions": open or not, the published versions read (and when: kept
+/// Settings' "Other versions": open or not, the published versions read (and when: kept
 /// [`update::LIST_FRESH`]), the read under way, what it failed with, and a version asked for
 /// before the list came (the card's "Back to").
 #[derive(Default)]
@@ -656,7 +696,7 @@ struct VersionsView {
     want: Option<String>,
 }
 
-/// What the Mods page shows of the mods folders.
+/// What the pages show of the mods folders and of the frame generation tools.
 #[derive(Clone, Default)]
 struct ModsView {
     dirs: Vec<PathBuf>,
@@ -718,6 +758,7 @@ impl App {
             hw: None,
             hw_rx,
             page,
+            subs: [0; PAGES.len()],
             frames: 0,
             check,
             checked: None,
@@ -737,7 +778,6 @@ impl App {
             tdr: (None, None),
             last_crash: None,
             donors: (Vec::new(), None),
-            scroll_to_donors: false,
             preparing: None,
             prep: PrepView::default(),
             keys_tried: false,
@@ -752,7 +792,7 @@ impl App {
             upd_scroll: false,
             rate_other: false,
             motion,
-            visit: (page, Vec::new()),
+            visit: ((page, 0), Vec::new()),
             search: Search::default(),
             changed: ChangedView::default(),
             queued: VecDeque::new(),
@@ -864,7 +904,7 @@ impl App {
             }
             Fix::Browse => self.browse_game_dir(),
             Fix::Home => {
-                self.page = 0;
+                self.page = HOME;
                 self.status_open = true;
                 self.status_scroll = true;
             }
@@ -2148,7 +2188,7 @@ impl App {
             match self.game_state() {
                 GameExe::Ok => {}
                 other => {
-                    self.page = 0;
+                    self.page = HOME;
                     let msg = match other {
                         GameExe::Empty(n) => fmt(self.t("m_game_empty"), &[&paths::format_bytes(n)]),
                         GameExe::Cloud => self.t("m_game_cloud").to_owned(),
@@ -2178,7 +2218,7 @@ impl App {
             && let Some((w, block)) = system::memory_check(self.lang)
         {
             // Under 32 GB the game runs out of memory for sure: not started; Windows' page file
-            // settings offered (Tools, Memory check turns the check off).
+            // settings offered (Support, Memory check turns the check off).
             if block {
                 self.ask(w, Kind::Error, Then::VirtualMemory);
             } else {
@@ -2190,7 +2230,7 @@ impl App {
         // (D1): they are downloaded from a Yes (with FSR, and DLSS on an NVIDIA card, where
         // missing), and PLAY is pressed again once they are here.
         if from <= 2 && !play::has_agility(Some(&layer)) {
-            self.page = 0;
+            self.page = HOME;
             self.status_open = true;
             let sets = self.missing_sets();
             self.ask_detail(self.t("m_deps_first"), self.t("m_deps_first_detail"), Kind::Question, Then::Deps(sets));
@@ -2307,7 +2347,7 @@ impl App {
         Ok(Vec::new())
     }
 
-    /// Support's and Home's Prepare: the game started only to make the shaders earlier games used
+    /// Performance's and Home's Prepare: the game started only to make the shaders earlier games used
     /// ([`play::prepare`]), when there is a list of them and the game is not running.
     fn prepare_shaders(&mut self) {
         self.begin_prepare(false);
@@ -2547,7 +2587,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// The preparation in words (the footer, Support's card): stopping; its count and the time left
+    /// The preparation in words (the footer, Performance's card): stopping; its count and the time left
     /// where `clancy.exe` says them; else the time it has taken. With the share made where counted.
     fn prepare_words(&self, p: &Preparing) -> (String, Option<f32>) {
         if p.stop.is_some() {
@@ -2895,7 +2935,7 @@ impl App {
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
-            // DLSS INT8 on: its files read on a thread of their own, for the Mods page and PLAY.
+            // DLSS INT8 on: its files read on a thread of their own, for Graphics and PLAY.
             if self.s.on(dlssint8::KEY)
                 && let Some(layer) = &self.root.layer
             {
@@ -2908,7 +2948,7 @@ impl App {
             // offered on Home's block (D1), not asked over the window.
             self.offer_reco();
             // Every pipeline held does not fit a card under 10 GB: off there, and not offered
-            // (Advanced shows it greyed out).
+            // (Performance shows it greyed out).
             if self.hw.as_ref().is_some_and(system::holds_few_pipelines) {
                 self.s.set("pipelines_all", "off");
             }
@@ -3106,7 +3146,7 @@ impl App {
         }
     }
 
-    /// An install that worked: the version it replaced kept for Support's "Back to", written at
+    /// An install that worked: the version it replaced kept for Settings' "Back to", written at
     /// once (the relaunch writes the choices again, this with them).
     fn installed(&mut self, rel: &Release) {
         // The same version again (Reinstall): there is no version of before.
@@ -3192,8 +3232,10 @@ impl App {
         }
     }
 
-    /// Support's list of the published versions open as the window shows (`--versions`, for a picture).
+    /// Settings open as the window shows, with its list of the published versions (`--versions`, for a
+    /// picture).
     pub fn open_versions(&mut self) {
+        self.page = SETTINGS;
         self.versions.open = true;
     }
 
@@ -3332,21 +3374,94 @@ impl App {
         let searching = self.search.open || self.changed.open || self.keys.wait.is_some();
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt && !searching {
-                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
-                for (n, k) in keys.iter().enumerate() {
+                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7];
+                // As many as the side bar's rows.
+                for (n, k) in keys.iter().take(NAV).enumerate() {
                     if i.key_pressed(*k) {
                         self.page = n;
                     }
                 }
                 if i.key_pressed(egui::Key::PageDown) {
-                    self.page = (self.page + 1) % PAGES.len();
+                    // From a page that has no row: the first.
+                    self.page = if self.page >= NAV { HOME } else { (self.page + 1) % NAV };
                 }
                 if i.key_pressed(egui::Key::PageUp) {
-                    self.page = (self.page + PAGES.len() - 1) % PAGES.len();
+                    self.page = (self.page.min(NAV) + NAV - 1) % NAV;
                 }
             }
         });
         play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.preparing.is_none() && !self.prep.asking() && self.dialogs.is_empty() && !self.picking()
+    }
+
+    /// A page's sub-tabs in a strip, over what each holds: the one open, as this frame's click
+    /// leaves it.
+    fn sub_tabs(&mut self, ui: &mut egui::Ui, page: usize) -> usize {
+        let names: Vec<&str> = parts_of(page).iter().map(|k| self.t(k)).collect();
+        if let Some(n) = tab_strip(ui, &names, self.subs[page]) {
+            self.subs[page] = n;
+            // Its first frame is drawn where the strip is; the next at the top.
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(SP_SM);
+        self.subs[page]
+    }
+
+    /// The page on a rounded panel of its own, lifted off the window's ground; at its top when it (or
+    /// its sub-tab) is not the one of the frame before.
+    fn page_panel(&mut self, ui: &mut egui::Ui) {
+        // A page left ends its visit: its first-visit boxes are plain notes from then on, and the mods
+        // folders are read again when they are next shown.
+        let here = (self.page, self.subs[self.page]);
+        let moved = self.visit.0 != here;
+        if moved {
+            self.visit = (here, Vec::new());
+            self.mods_view = None;
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
+            egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                if moved {
+                    area = area.vertical_scroll_offset(0.0);
+                }
+                area.show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 22, top: 0, bottom: 20 }).show(ui, |ui| {
+                        // No wider than CONTENT_W, at the left: a row's title and its control in one glance.
+                        ui.set_width(ui.available_width().clamp(360.0, CONTENT_W));
+                        self.draw_page(ui);
+                    });
+                });
+            });
+        });
+        self.stop_captures_elsewhere();
+    }
+
+    /// The open page: its title (Home has its block in its place) and what it holds.
+    fn draw_page(&mut self, ui: &mut egui::Ui) {
+        let (id, name, _) = PAGES[self.page];
+        if self.page != HOME {
+            page_title(ui, self.t(name), self.t(&format!("sub_{id}")));
+        }
+        match self.page {
+            HOME => self.page_home(ui),
+            GRAPHICS => self.page_graphics(ui),
+            PERFORMANCE => self.page_performance(ui),
+            CONTROLS => self.page_controls(ui),
+            SAVES => self.page_saves(ui),
+            MODS => self.page_game_mods(ui),
+            SUPPORT => self.page_support(ui),
+            SETTINGS => self.page_settings(ui),
+            _ => self.page_supporters(ui),
+        }
+    }
+
+    /// A key is waited for (the native controls' or Clancy's) only while its editor is in sight: the
+    /// Controls page, on its keys.
+    fn stop_captures_elsewhere(&mut self) {
+        if (self.page, self.subs[self.page]) != (CONTROLS, PART_KEYS) {
+            self.key_wait = None;
+            self.keys.wait = None;
+        }
     }
 }
 
@@ -3370,46 +3485,10 @@ impl eframe::App for App {
         // then the footer (the status and PLAY) under the page.
         egui::Panel::left("nav").exact_size(nav_w).resizable(false).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.nav(ui));
         egui::Panel::bottom("footer").exact_size(76.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx));
-        // A page left ends its visit: its first-visit boxes are plain notes from then on.
-        if self.visit.0 != self.page {
-            self.visit = (self.page, Vec::new());
-            forget_sections(&ctx);
-        }
-        next_sections(&ctx);
-        // The page on a rounded panel of its own, lifted off the window's ground.
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
-            egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 22, top: 0, bottom: 20 }).show(ui, |ui| {
-                    // No wider than CONTENT_W, at the left: a row's title and its control in one glance.
-                    ui.set_width(ui.available_width().clamp(360.0, CONTENT_W));
-                    let id = PAGES[self.page].0;
-                    if id != "home" {
-                        page_title(ui, self.t(PAGES[self.page].1), self.t(&format!("sub_{id}")));
-                    }
-                    match self.page {
-                        0 => self.page_home(ui),
-                        1 => self.page_graphics(ui),
-                        2 => self.page_controls(ui),
-                        3 => self.page_game_mods(ui),
-                        _ => self.page_support(ui),
-                    }
-                });
-            });
-            });
-        });
+        self.page_panel(ui);
         // What the search asked of the page: its light, or its search for the row, goes on.
         after_page(&ctx);
         self.s.set("last_tab", PAGES[self.page].0);
-        // The mods folders read again when the Mods page is next shown.
-        if PAGES[self.page].0 != "game_mods" {
-            self.mods_view = None;
-        }
-        // Clancy's keys wait for a key only on their page.
-        if PAGES[self.page].0 != "controls" {
-            self.keys.wait = None;
-        }
         if enter && self.root.layer.is_some() {
             self.play(&ctx, 0);
         }
@@ -3536,7 +3615,7 @@ mod tests {
         assert!(d.ask == Ask::YesNo);
         assert!(matches!(&d.yes, Then::Deps(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr]));
         assert!(matches!(d.no, Then::Nothing));
-        assert_eq!(app.page, 0);
+        assert_eq!(app.page, HOME);
         assert!(app.status_open);
         // The download (as its thread would end it): said, and PLAY waits for the player.
         app.dialogs.clear();
@@ -3683,6 +3762,126 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A page opens at its top, and so does a sub-tab, wherever the one before was scrolled to.
+    #[test]
+    fn a_page_and_a_sub_tab_open_at_their_top() {
+        let (dir, mut app) = folder("scroll-top");
+        app.opts.cat = Some((Lang::En, None));
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        // Where the page's title is after so many frames of the page (none: out of sight).
+        let clock = std::cell::Cell::new(0.0);
+        let title = |app: &mut App, frames: usize| {
+            fn find(shape: &egui::epaint::Shape, words: &str) -> Option<f32> {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.job.text == words => Some(t.pos.y),
+                    egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, words)),
+                    _ => None,
+                }
+            }
+            let words = app.t(PAGES[app.page].1);
+            let mut at = None;
+            for _ in 0..frames {
+                clock.set(clock.get() + 0.1);
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(716.0, 480.0))), time: Some(clock.get()), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| app.page_panel(ui));
+                at = out.shapes.iter().find_map(|s| find(&s.shape, words));
+                out.textures_delta.clear();
+            }
+            at
+        };
+        let scroll = |app: &mut App, to: &str| {
+            set_goto(&ctx, Goto { title: app.t(to).to_owned(), ..Goto::default() });
+            let at = title(app, 4);
+            clear_goto(&ctx);
+            at
+        };
+        app.page = GRAPHICS;
+        let top = title(&mut app, 3).expect("the title at the top");
+        assert_ne!(scroll(&mut app, "exposure"), Some(top), "the page did not scroll");
+        // Another page: at its top in its first frame.
+        app.page = PERFORMANCE;
+        assert_eq!(title(&mut app, 1), Some(top));
+        app.page = GRAPHICS;
+        assert_eq!(title(&mut app, 1), Some(top));
+        // Another sub-tab of the page scrolled down: the same.
+        assert_ne!(scroll(&mut app, "exposure"), Some(top));
+        app.subs[GRAPHICS] = PART_QUALITY;
+        assert_eq!(title(&mut app, 1), Some(top));
+        // The sub-tab is kept while other pages are looked at.
+        app.page = HOME;
+        title(&mut app, 1);
+        app.page = GRAPHICS;
+        title(&mut app, 1);
+        assert_eq!(app.subs[GRAPHICS], PART_QUALITY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key editor waits for a key only while it is in sight: leaving Controls stops it, and so does
+    /// leaving its Keys sub-tab.
+    #[test]
+    fn leaving_the_keys_stops_the_wait_for_a_key() {
+        let (dir, mut app) = folder("wait-elsewhere");
+        app.opts.cat = Some((Lang::En, None));
+        app.caps = Some(caps::Caps::parse("controls\t1\n"));
+        super::page_controls::tests::with_keys(&mut app);
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        let frame = |app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(716.0, 640.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.page_panel(ui));
+            out.textures_delta.clear();
+        };
+        for (page, part) in [(CONTROLS, PART_GENERAL), (CONTROLS, PART_GAMEPAD), (GRAPHICS, PART_UPSCALING)] {
+            app.page = CONTROLS;
+            app.subs[CONTROLS] = PART_KEYS;
+            app.keys.wait = Some(("jump".to_owned(), true));
+            frame(&mut app);
+            assert_eq!(app.keys.wait, Some(("jump".to_owned(), true)), "stopped while its editor is in sight");
+            app.key_wait = Some((0, true));
+            app.page = page;
+            app.subs[page] = part;
+            frame(&mut app);
+            assert_eq!((app.keys.wait.clone(), app.key_wait), (None, None), "page {page}, sub-tab {part}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ctrl and a number opens the side bar's rows, Ctrl+Page Down and Up go through them round; from
+    /// a page that has none (Settings, the supporters) they go to the first and the last.
+    #[test]
+    fn the_page_keys_go_through_the_side_bars_rows() {
+        let (dir, mut app) = folder("page-keys");
+        app.opts.cat = Some((Lang::En, None));
+        let ctx = egui::Context::default();
+        let press = |app: &mut App, key: egui::Key| {
+            let ctrl = egui::Modifiers::CTRL;
+            let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: ctrl };
+            let input = egui::RawInput { events: vec![egui::Event::ModifiersChanged(ctrl), event(true), event(false)], ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.keys(ui.ctx());
+            });
+            out.textures_delta.clear();
+            app.page
+        };
+        assert_eq!(press(&mut app, egui::Key::Num7), SUPPORT);
+        assert_eq!(press(&mut app, egui::Key::PageDown), HOME);
+        assert_eq!(press(&mut app, egui::Key::PageUp), SUPPORT);
+        for page in [SETTINGS, SUPPORTERS] {
+            app.page = page;
+            assert_eq!(press(&mut app, egui::Key::PageDown), HOME);
+            app.page = page;
+            assert_eq!(press(&mut app, egui::Key::PageUp), SUPPORT);
+        }
+        // The list of versions is on Settings.
+        app.open_versions();
+        assert!(app.page == SETTINGS && app.versions.open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// D3: a note that came from support is a box at its page's first visit only.
     #[test]
     fn a_support_note_is_a_box_at_the_first_visit_only() {
@@ -3703,7 +3902,7 @@ mod tests {
         assert_eq!(app.s.get("notes_seen"), "pad");
         assert_eq!(app.visit.1, vec!["pad"]);
         // Another visit: a plain note.
-        app.visit = (2, Vec::new());
+        app.visit = ((CONTROLS, PART_GAMEPAD), Vec::new());
         draw(&mut app);
         assert!(app.visit.1.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -3778,7 +3977,7 @@ mod tests {
     }
 
     /// R1: a look that cannot reach GitHub gives back the newer version known (the dot, the block,
-    /// Home's card stay; Support's buttons too), however it was asked for; and its time is stamped.
+    /// Home's card stay; Settings' buttons too), however it was asked for; and its time is stamped.
     #[test]
     fn a_failed_look_gives_back_the_new_version_known() {
         use std::time::{Duration, Instant};
@@ -4405,7 +4604,7 @@ mod tests {
             for _ in 0..2 {
                 let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))), ..Default::default() };
                 let mut out = ctx.run_ui(input, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| app.page_quality(ui));
+                    egui::ScrollArea::vertical().show(ui, |ui| app.upscaling(ui));
                 });
                 out.textures_delta.clear();
             }

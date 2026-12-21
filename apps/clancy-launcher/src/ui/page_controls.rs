@@ -4,25 +4,42 @@ use super::*;
 
 impl App {
     pub(super) fn page_controls(&mut self, ui: &mut egui::Ui) {
+        match self.sub_tabs(ui, CONTROLS) {
+            PART_GENERAL => self.controls_general(ui),
+            PART_KEYS => self.controls_keys(ui),
+            _ => self.controls_gamepad(ui),
+        }
+    }
+
+    /// Controls' General: what the game takes, the mouse, and the game's own control options (F10).
+    fn controls_general(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("grp_input"), true);
         let native = play::native_keys_active(&self.s);
         // Off while the native controls (Mods) are on, saying so.
         let off: Off = native.then_some(("input_native", None));
         self.picker_card_off(ui, "input", "input", if native { "" } else { "input_note" }, off);
         self.toggle_card(ui, "first_person", "first_person", "first_person_note", true);
-        // The native controls' keys, while that mod (Mods) is on.
-        if native {
-            head(ui, self.t("grp_keys"), false);
+        head(ui, self.t("grp_mouse"), false);
+        self.picker_card(ui, "mouse_sens", "sens", "", true);
+        self.toggle_card(ui, "invert_y", "invert", "invert_note", true);
+        self.game_options(ui, true);
+    }
+
+    /// Controls' Keys: the native controls' keys, while that mod (Mods) is on, and Clancy's.
+    fn controls_keys(&mut self, ui: &mut egui::Ui) {
+        if play::native_keys_active(&self.s) {
+            head(ui, self.t("grp_keys"), true);
             self.foot(ui, "keys_note");
             self.key_editor(ui);
         } else {
             self.key_wait = None;
         }
         self.clancy_keys(ui);
-        head(ui, self.t("grp_mouse"), false);
-        self.picker_card(ui, "mouse_sens", "sens", "", true);
-        self.toggle_card(ui, "invert_y", "invert", "invert_note", true);
-        head(ui, self.t("grp_pad"), false);
+    }
+
+    /// Controls' Gamepad: the DualSense's triggers and other controllers through SDL3.
+    fn controls_gamepad(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_pad"), true);
         // Under SDL the DualSense's trigger effects and light bar are not sent: the switch is off there.
         let sdl = self.s.on("sdl_pads");
         self.toggle_card_off(ui, "ds_triggers", "triggers", if sdl { "" } else { "triggers_note" }, sdl.then_some(("triggers_sdl", None)));
@@ -36,9 +53,7 @@ impl App {
         // in a box at the page's first visit, a note after (D3). The download's progress is in
         // the footer.
         self.first_visit_note(ui, "pad", "pad_note");
-        self.game_options(ui, true);
     }
-
 
     /// The native controls' keys: a key cap per function, clicked to take the next key pressed.
     fn key_editor(&mut self, ui: &mut egui::Ui) {
@@ -1085,7 +1100,7 @@ pub(super) mod tests {
         let (dir, mut app) = folder("ck-cores");
         let ctx = context();
         let title = app.t("shader_threads").to_owned();
-        let drawn = |app: &mut App| frame_of(app, &ctx, 900.0, Vec::new(), App::page_advanced).0.into_iter().any(|(heading, t)| !heading && t == title);
+        let drawn = |app: &mut App| frame_of(app, &ctx, 900.0, Vec::new(), App::page_performance).0.into_iter().any(|(heading, t)| !heading && t == title);
         app.caps = Some(caps::Caps::default());
         assert!(!drawn(&mut app));
         app.caps = Some(caps::Caps::parse("shader_threads\t1\n"));
@@ -1099,7 +1114,7 @@ pub(super) mod tests {
         assert_eq!(app.choices("shader_threads").0, ["0", "2", "4", "6", "7"]);
         // A number of another PC (an imported file, another processor): automatic.
         app.s.set("shader_threads", "32");
-        frame_of(&mut app, &ctx, 900.0, Vec::new(), App::page_advanced);
+        frame_of(&mut app, &ctx, 900.0, Vec::new(), App::page_performance);
         assert_eq!(app.s.get("shader_threads"), "0");
         let _ = std::fs::remove_dir_all(&dir);
     }

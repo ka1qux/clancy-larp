@@ -23,98 +23,14 @@ pub(super) fn focus_ring(ui: &egui::Ui, rect: Rect, radius: u8) {
     ui.painter().rect_stroke(rect.expand(2.0), CornerRadius::same(radius.saturating_add(2)), Stroke::new(2.0, c::FOCUS), StrokeKind::Inside);
 }
 
-/// A section heading: its name in spaced capitals, with air above. It is noted for the page's
-/// "jump to" line ([`jump_bar`]) and scrolled to when that line asked for it.
+/// A section heading: its name in spaced capitals, with air above.
 pub(super) fn head(ui: &mut egui::Ui, s: &str, first: bool) {
     ui.add_space(if first { SP_XS } else { SP_XXL });
     let mut job = egui::text::LayoutJob::default();
     job.append(&s.to_uppercase(), 0.0, egui::TextFormat { font_id: cond(10.0), color: c::SUB, extra_letter_spacing: 0.6, ..Default::default() });
     let r = ui.label(job);
     seek(ui, s, r.rect, true);
-    let ctx = ui.ctx();
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<String>>(sections_now()).push(s.to_owned()));
-    if ctx.data(|d| d.get_temp::<String>(jump_asked()).is_some_and(|asked| asked == s)) {
-        ctx.data_mut(|d| d.remove_temp::<String>(jump_asked()));
-        // A little air above it, as it is laid out.
-        ui.scroll_to_rect(r.rect.with_min_y(r.rect.top() - SP_LG), Some(Align::Min));
-    }
     ui.add_space(SP_SM);
-}
-
-/// Where the headings drawn this frame are noted, and the last frame's (what the "jump to"
-/// line, drawn before them, can offer), and the heading asked for.
-fn sections_now() -> egui::Id {
-    egui::Id::unique("sections_now")
-}
-fn sections_before() -> egui::Id {
-    egui::Id::unique("sections_before")
-}
-fn jump_asked() -> egui::Id {
-    egui::Id::unique("jump_asked")
-}
-
-/// A new frame of the page: the headings noted in the one before are the ones to jump to.
-pub(super) fn next_sections(ctx: &egui::Context) {
-    ctx.data_mut(|d| {
-        let now = d.remove_temp::<Vec<String>>(sections_now()).unwrap_or_default();
-        d.insert_temp(sections_before(), now);
-    });
-}
-
-/// A page left: its headings are not offered to the next one.
-pub(super) fn forget_sections(ctx: &egui::Context) {
-    ctx.data_mut(|d| {
-        d.remove_temp::<Vec<String>>(sections_now());
-        d.remove_temp::<Vec<String>>(sections_before());
-        d.remove_temp::<String>(jump_asked());
-    });
-}
-
-/// A line of small links under a long page's title, one to each of its headings (noted in the
-/// frame before): a click scrolls to it. `label` is the line's lead ("Jump to"). The links' places.
-pub(super) fn jump_bar(ui: &mut egui::Ui, label: &str) -> Vec<Rect> {
-    let ctx = ui.ctx().clone();
-    // A heading asked for and not found (it went away) is dropped.
-    ctx.data_mut(|d| d.remove_temp::<String>(jump_asked()));
-    let seen = ctx.data(|d| d.get_temp::<Vec<String>>(sections_before())).unwrap_or_default();
-    if seen.is_empty() {
-        // The page's first frame: its headings are known after it, so one more is drawn.
-        ctx.request_repaint();
-        return Vec::new();
-    }
-    if seen.len() < 2 {
-        return Vec::new();
-    }
-    let mut places = Vec::new();
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = vec2(SP_XS, 0.0);
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(label).font(small()).color(c::SUB)).extend());
-            // The links in a column of their own after the lead, so a second line starts under
-            // the first link.
-            ui.horizontal_wrapped(|ui| for name in &seen {
-                // A link of the height of a small control, its words underlined under the pointer
-                // and the keyboard's focus.
-                let width = (text_width(ui, name, small()) + SP_MD).ceil();
-                let (r, resp) = ui.allocate_exact_size(vec2(width, CTL_H_SM), Sense::click());
-                places.push(r);
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, name));
-                let lit = resp.hovered() || resp.has_focus();
-                let words = paint_text(ui, pos2(r.left() + SP_SM, r.center().y), Align2::LEFT_CENTER, name, small(), c::TEXT);
-                if lit {
-                    ui.painter().hline(words.x_range(), words.bottom(), Stroke::new(1.0, c::TEXT));
-                }
-                if resp.has_focus() {
-                    focus_ring(ui, r, R_SM);
-                }
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    ctx.data_mut(|d| d.insert_temp(jump_asked(), name.clone()));
-                }
-            });
-        });
-    });
-    ui.add_space(SP_SM);
-    places
 }
 
 /// Where the search sent the player ([`super::search`]): the row (or heading) to scroll to and
@@ -929,6 +845,39 @@ pub(super) fn segments(ui: &mut egui::Ui, id: &str, labels: &[&str], sel: Option
     clicked
 }
 
+/// Tabs side by side, on more lines where they do not fit in one: the open one (`open`, its place in
+/// `names`) in red, the others in the field's colours. The tab clicked, if it is not the open one.
+pub(super) fn tab_strip(ui: &mut egui::Ui, names: &[&str], open: usize) -> Option<usize> {
+    const TAB_H: f32 = 30.0;
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        for (n, name) in names.iter().enumerate() {
+            let font = strong();
+            let width = (text_width(ui, name, font.clone()) + 2.0 * ui.spacing().button_padding.x).ceil();
+            let (rect, resp) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
+            let on = n == open;
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, name));
+            // Small white words: the red that keeps them readable (4.97:1).
+            let fill = if on {
+                c::ACCENT_SMALL
+            } else if resp.hovered() {
+                c::FIELD_HOVER
+            } else {
+                c::FIELD
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(R_MD), fill);
+            paint_text(ui, rect.center(), Align2::CENTER_CENTER, name, font, if on { c::WHITE } else { c::SUB });
+            if resp.has_focus() {
+                focus_ring(ui, rect, R_MD);
+            }
+            if resp.clicked() && !on {
+                clicked = Some(n);
+            }
+        }
+    });
+    clicked
+}
+
 /// A button: the accent's (`primary`) or the fields' colours, words in the same font either
 /// way. Its height is one of the two controls' heights: CTL_H_SM for a `height` up to it,
 /// CTL_H for any taller.
@@ -1416,69 +1365,53 @@ mod tests {
         assert_eq!(tips_up(&ctx), 0);
     }
 
-    /// 3.5: the headings drawn are offered to the page's "jump to" line the frame after, and a jump
-    /// asked for is taken by its heading.
+    /// The strip's tabs are tabs to a screen reader, by their names; a click opens one, and one on the
+    /// open one is nothing; the keyboard reaches them and opens one.
     #[test]
-    fn headings_are_noted_and_a_jump_is_taken_by_its_own() {
-        let ctx = egui::Context::default();
-        super::super::theme::fonts(&ctx, false);
-        let page = |ui: &mut egui::Ui| {
-            head(ui, "Window and picture", true);
-            head(ui, "Frames and light", false);
-        };
-        run(&ctx, Vec::new(), page);
-        next_sections(&ctx);
-        let seen = ctx.data(|d| d.get_temp::<Vec<String>>(sections_before())).unwrap_or_default();
-        assert_eq!(seen, ["Window and picture", "Frames and light"]);
-        // A heading is asked for: only it takes the jump.
-        ctx.data_mut(|d| d.insert_temp(jump_asked(), "Frames and light".to_owned()));
-        run(&ctx, Vec::new(), |ui| head(ui, "Window and picture", true));
-        assert!(ctx.data(|d| d.get_temp::<String>(jump_asked())).is_some());
-        run(&ctx, Vec::new(), |ui| head(ui, "Frames and light", false));
-        assert!(ctx.data(|d| d.get_temp::<String>(jump_asked())).is_none());
-        // A page left: nothing of it is offered, nor asked for.
-        ctx.data_mut(|d| d.insert_temp(jump_asked(), "x".to_owned()));
-        forget_sections(&ctx);
-        assert!(ctx.data(|d| d.get_temp::<Vec<String>>(sections_before())).is_none());
-        assert!(ctx.data(|d| d.get_temp::<String>(jump_asked())).is_none());
-    }
-
-    /// 3.5: a click on the "jump to" line's link scrolls the page to its heading.
-    #[test]
-    fn a_click_on_a_jump_link_scrolls_to_its_heading() {
+    fn a_strips_tabs_are_opened_by_the_pointer_and_the_keyboard() {
         let ctx = egui::Context::default();
         super::super::theme::fonts(&ctx, false);
         super::super::theme::style(&ctx);
-        // Where the second heading is on the screen.
-        let (places, second) = (std::cell::RefCell::new(Vec::new()), std::cell::Cell::new(0.0));
+        ctx.enable_accesskit();
+        let names = ["Image", "Upscaling", "Quality"];
+        let open = std::cell::Cell::new(0);
+        // What the strip has for a screen reader: each tab's name and its middle.
         let frame = |events: Vec<egui::Event>| {
-            next_sections(&ctx);
-            run(&ctx, events, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    *places.borrow_mut() = jump_bar(ui, "Jump to");
-                    head(ui, "Window and picture", true);
-                    ui.add_space(1200.0);
-                    second.set(ui.cursor().top());
-                    head(ui, "Frames and light", false);
-                    ui.add_space(1200.0);
-                });
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                if let Some(n) = tab_strip(ui, &names, open.get()) {
+                    open.set(n);
+                }
             });
+            out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
+            let mut tabs = Vec::new();
+            for (_, n) in nodes.iter().filter(|(_, n)| n.role() == egui::Role::Tab) {
+                let b = n.bounds().expect("a place");
+                tabs.push((n.label().unwrap_or_default().to_owned(), pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)));
+            }
+            // In the order they are drawn, left to right.
+            tabs.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+            tabs
         };
         frame(Vec::new());
-        frame(Vec::new());
-        assert_eq!(places.borrow().len(), 2, "a link for each heading");
-        assert!(second.get() > 1200.0, "{}", second.get());
-        // A click on the second link (moved to, pressed, let go).
-        let at = places.borrow()[1].center();
-        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        frame(vec![egui::Event::PointerMoved(at)]);
-        frame(vec![button(true)]);
-        frame(vec![button(false)]);
-        // The scroll is animated (a third of a second at most): a few dozen frames.
-        for _ in 0..60 {
-            frame(Vec::new());
+        let tabs = frame(Vec::new());
+        assert_eq!(tabs.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), names);
+        let button = |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for n in [2, 2, 1] {
+            let at = tabs[n].1;
+            frame(vec![egui::Event::PointerMoved(at)]);
+            frame(vec![button(at, true)]);
+            frame(vec![button(at, false)]);
+            assert_eq!(open.get(), n);
         }
-        assert!(second.get() < 300.0, "the second heading stayed at {}", second.get());
+        // Tab goes to the first; Space opens it.
+        frame(vec![tab()]);
+        frame(Vec::new());
+        assert!(ctx.memory(|m| m.focused()).is_some(), "Tab reached nothing");
+        let space = |pressed| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        frame(vec![space(true), space(false)]);
+        assert_eq!(open.get(), 0);
     }
 
     #[test]

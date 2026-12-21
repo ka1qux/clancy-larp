@@ -1,4 +1,4 @@
-//! The Quality page.
+//! Graphics' profiles, its upscaling and its quality.
 
 use super::*;
 
@@ -108,7 +108,8 @@ impl App {
         }
     }
 
-    pub(super) fn page_quality(&mut self, ui: &mut egui::Ui) {
+    /// The anti-aliasing, the upscaler and the frame generation.
+    pub(super) fn upscaling(&mut self, ui: &mut egui::Ui) {
         let fsr = play::has_fsr(self.root.layer.as_ref());
         // The shortcuts take DLSS on an NVIDIA card that has it here (as the profiles and the
         // suggestion do), FSR elsewhere.
@@ -255,7 +256,11 @@ impl App {
         if system::offers_amd_texture_distance(self.hw.as_ref()) {
             self.toggle_card(ui, "amd_texture_distance", "tex_distance", "tex_distance_note", true);
         }
-        head(ui, self.t("grp_memory"), false);
+    }
+
+    /// The textures and the card's memory, and the ultra quality.
+    pub(super) fn quality(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_memory"), true);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         self.picker_card(ui, "stream_budget", "budget", "budget_note", true);
         self.picker_card(ui, "texture_upgrades", "upgrades", "upgrades_note", true);
@@ -271,6 +276,17 @@ impl App {
         }
     }
 
+    /// The ray tracing's one choice of the launcher.
+    pub(super) fn ray_tracing(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_rt"), false);
+        // A card the layer uses no micromaps on: the switch grey and off, saying why; what was
+        // chosen stays saved. Not told without the Agility SDK, whose runtime reports the tier.
+        if self.hw.as_ref().is_some_and(|h| h.omm == Some(false)) && play::has_agility(self.root.layer.as_ref()) {
+            na_row(ui, self.t("rt_omm"), self.t("rt_omm_no"));
+        } else {
+            self.toggle_card(ui, "rt_omm", "rt_omm", "rt_omm_note", true);
+        }
+    }
 }
 
 /// Whether the layer runs the upscaler `chosen` (`<family> <mode>`), given FSR's files (`fsr`) and

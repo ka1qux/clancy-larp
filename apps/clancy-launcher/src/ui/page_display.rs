@@ -1,4 +1,4 @@
-//! The Display page.
+//! Graphics' window and picture.
 
 use super::*;
 

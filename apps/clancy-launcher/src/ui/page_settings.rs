@@ -1,46 +1,22 @@
-//! The Tools page.
+//! The Settings page (the side bar's gear): the updates, the launcher's language, its choices as a
+//! file, and this launcher.
 
 use super::*;
 
 impl App {
-    /// Windows' GPU timeout: how long a card may take before Windows resets it (the run then
-    /// ends with a device removal), read from the registry; raised to 10 s, or back to Windows'
-    /// own, by `clancy.exe tdr` run as Administrator.
-    pub(super) fn tdr_card(&mut self, ui: &mut egui::Ui, bw: f32) {
-        let now = *self.tdr.0.get_or_insert_with(paths::tdr_delay);
-        let note = fmt(self.t("t_tdr_note"), &[&now.unwrap_or(2).to_string()]);
-        let busy = self.tdr.1.is_some();
-        let mut run: Option<&'static str> = None;
-        card_help(ui, self.t("t_tdr"), Help { note: &note, more: self.more_of("t_tdr_note"), link: None }, None, |ui| {
-            ui.add_enabled_ui(!busy && now.is_none_or(|s| s < 10), |ui| {
-                if button(ui, self.t("b_tdr_raise"), false, bw, 32.0).clicked() {
-                    run = Some("tdr --delay 10");
-                }
-            });
-            if now.is_some() {
-                ui.add_enabled_ui(!busy, |ui| {
-                    if button(ui, self.t("b_tdr_reset"), false, bw, 32.0).clicked() {
-                        run = Some("tdr --reset");
-                    }
-                });
-            }
-        });
-        if let (Some(args), Some(layer)) = (run, &self.root.layer) {
-            let exe = layer.exe.clone();
-            let (tx, rx) = channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(paths::run_elevated(&exe, args));
-            });
-            self.tdr.1 = Some(rx);
-        } else if run.is_some() {
-            self.say(self.t("m_no_layer"), Kind::Warning);
-        }
+    pub(super) fn page_settings(&mut self, ui: &mut egui::Ui) {
+        // The version and its updates first: where a player comes to see which one this is, and
+        // to look for a newer one.
+        self.update_section(ui);
+        head(ui, self.t("grp_launcher_lang"), false);
+        self.language_row(ui);
+        self.launcher_groups(ui);
     }
 
-    /// Support's top: the version installed, what the last look for a newer one found and when,
+    /// Settings' top: the version installed, what the last look for a newer one found and when,
     /// and the button to look now (with a new one found, its notes and its update), then the test
     /// channel's switch. It shows the state and the action; Home keeps its own card for a new
-    /// version, and the red dot of the side bar leads there.
+    /// version, and the red dots of the side bar lead to both.
     pub(super) fn update_section(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("t_update"), true);
         let title = self.t("upd_installed");
@@ -155,7 +131,7 @@ impl App {
         }
     }
 
-    /// Support's "Other versions", under the version card: the published versions, newest first,
+    /// Settings' "Other versions", under the version card: the published versions, newest first,
     /// each with its day, "test" for a test build and the one installed marked, and what it offers
     /// (the update, going back to it, installing it again). Test builds show with the test channel
     /// on. The list is read when it opens and kept ten minutes (GitHub's API allows few reads).
@@ -250,116 +226,10 @@ impl App {
         }
     }
 
-    pub(super) fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_report", "b_reset", "b_import", "b_set_export", "b_set_import", "b_tdr_raise", "b_tdr_reset", "b_donate", "donate_kofi", "b_pix_copy"];
-        let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
-        let layer = self.root.layer.clone();
-        // The game's last crash, with what to try for its kind and the report.
-        if self.last_crash.as_ref().is_none_or(|(read, _)| read.elapsed() >= std::time::Duration::from_secs(3)) {
-            self.last_crash = Some((std::time::Instant::now(), services::last_crash(layer.as_ref())));
-        }
-        let crash = self.last_crash.as_ref().and_then(|(_, crash)| crash.clone());
-        if let Some(crash) = crash {
-            head(ui, self.t("grp_crash"), false);
-            let when = paths::local_time(crash.when);
-            let mut what = crash.what.clone();
-            if what.chars().count() > 160 {
-                what = what.chars().take(160).collect::<String>() + "...";
-            }
-            let note = format!("{when}: {what}\n\n{}", self.t(services::crash_hint(&crash.what)));
-            let mut report = false;
-            card(ui, self.t("t_last_crash"), &note, true, |ui| {
-                report = button(ui, self.t("b_report"), false, bw, 32.0).clicked();
-            });
-            if report {
-                // What the log holds at the click, not what the page showed a moment ago.
-                let crash = services::last_crash(layer.as_ref()).unwrap_or(crash);
-                let when = paths::local_time(crash.when);
-                self.report(&crash, &when);
-            }
-        }
-        head(ui, self.t("grp_files"), false);
-        self.toggle_card(ui, "save_backup", "save_backup", "save_backup_note", true);
-        self.data_folder_card(ui, bw);
-        self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
+    /// The choices as a file, and this launcher: its window, its defaults, its page.
+    fn launcher_groups(&mut self, ui: &mut egui::Ui) {
+        let bw = self.buttons_w(ui, &["b_set_import", "b_set_export", "b_reset", "b_open"]);
         let mut act = "";
-        card(ui, self.t("t_logs"), self.t("t_logs_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "logs";
-            }
-        });
-        card(ui, self.t("t_zip"), self.t("t_zip_note"), true, |ui| {
-            if button(ui, self.t("b_zip"), false, bw, 32.0).clicked() {
-                act = "zip";
-            }
-        });
-        card_help(ui, self.t("t_saves"), self.help_of("t_saves_note", None), None, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "saves";
-            }
-            if button(ui, self.t("b_import"), false, bw, 32.0).clicked() {
-                act = "import";
-            }
-        });
-        // A save of a PlayStation 5 or an Xbox, where clancy.exe takes one.
-        if self.has_cap(caps::SAVE_IMPORT) {
-            let why = self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None });
-            card_help(ui, self.t("csave"), self.help_of("csave_note", None), why, |ui| {
-                if button(ui, self.t("csave_file"), false, bw, 32.0).clicked() {
-                    act = "console_file";
-                }
-                if button(ui, self.t("csave_folder"), false, bw, 32.0).clicked() {
-                    act = "console_folder";
-                }
-            });
-        }
-        // The shader caches: Clancy's (this version's and the old ones'), the driver's, and the
-        // preparation of the shaders.
-        head(ui, self.t("grp_cache"), false);
-        let comma = self.comma();
-        let sizes = self.cache_sizes.clone();
-        let note = match &sizes {
-            None => self.t("cache_measuring").to_owned(),
-            Some(z) => fmt(self.t("t_cache_sizes"), &[&cachesize::gb(z.total_mb, comma), &cachesize::gb(z.total_mb.saturating_sub(z.old_mb), comma), &cachesize::gb(z.old_mb, comma)]),
-        };
-        card(ui, self.t("t_cache"), &format!("{note}. {}", self.t("t_cache_note")), true, |ui| {
-            if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
-                act = "cache";
-            }
-            let old = sizes.as_ref().is_some_and(|z| !z.old.is_empty());
-            if ui.add_enabled_ui(old, |ui| button(ui, self.t("b_clear_old"), false, bw, 32.0)).inner.clicked() {
-                act = "cache_old";
-            }
-        });
-        if let Some(z) = &sizes
-            && !z.drivers.is_empty()
-        {
-            // Those under 100 MB are not named (they are emptied with the others).
-            let big: Vec<_> = z.drivers.iter().filter(|(_, _, mb)| *mb >= 100).collect();
-            let shown = if big.is_empty() { z.drivers.iter().collect() } else { big };
-            let list = shown.iter().map(|(name, _, mb)| format!("{name} {} GB", cachesize::gb(*mb, comma))).collect::<Vec<_>>().join(" · ");
-            let note = format!("{list}. {}", self.t("t_driver_cache_note"));
-            card_help(ui, self.t("t_driver_cache"), Help { note: &note, more: self.more_of("t_driver_cache_note"), link: None }, None, |ui| {
-                if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
-                    act = "driver_cache";
-                }
-            });
-        }
-        // Off while it runs (its time as the reason) or while a download works.
-        let preparing = self.preparing.as_ref().map(|p| self.prepare_words(p).0);
-        let why = match &preparing {
-            Some(text) => Some(Why { text, fix: None }),
-            None => self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None }),
-        };
-        card_help(ui, self.t("t_prepare"), self.help_of("t_prepare_note", None), why, |ui| {
-            if button(ui, self.t("b_prepare"), false, bw, 32.0).clicked() {
-                act = "prepare";
-            }
-        });
-        // PLAY preparing them first after an update or another driver (it asks the first time).
-        self.toggle_card(ui, "prepare_auto", "prepare_auto", "prepare_auto_note", true);
-        self.cache_folder_card(ui, bw);
-        self.tdr_card(ui, bw);
         // The choices as a `.ini` to share: written out, or read in (what changes is asked first).
         head(ui, self.t("grp_settings"), false);
         card_help(ui, self.t("t_share"), self.help_of("t_share_note", None), None, |ui| {
@@ -395,105 +265,12 @@ impl App {
                 act = "page";
             }
         });
-        card_help(ui, self.t("t_donate"), self.help_of("t_donate_note", None), None, |ui| {
-            // The controls run from the right edge: PIX's page, the PIX code, then Ko-fi's.
-            if button(ui, self.t("b_donate"), false, bw, 32.0).on_hover_text(self.t("donate_tip")).clicked() {
-                act = "donate";
-            }
-            if button(ui, self.t("b_pix_copy"), false, bw, 32.0).clicked() {
-                act = "pix";
-            }
-            if button(ui, self.t("donate_kofi"), false, bw, 32.0).on_hover_text(self.t("donate_kofi_tip")).clicked() {
-                act = "kofi";
-            }
-        });
-        // The update's progress is in the footer, whatever the page (the updates are Support's top).
-        if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
-            self.say(self.t("m_no_layer"), Kind::Warning);
-            return;
-        }
         match act {
-            "logs" | "saves" => {
-                if let Some(l) = layer {
-                    let d = l.home.join(if act == "logs" { "logs" } else { "data" });
-                    let _ = std::fs::create_dir_all(&d);
-                    paths::open(&d.display().to_string());
-                }
-            }
-            "zip" => {
-                if let Some(l) = layer
-                    && services::log_zip(&l).is_none()
-                {
-                    self.say(self.t("m_no_zip"), Kind::Warning);
-                }
-            }
-            "cache_old" => {
-                if let Some(z) = &self.cache_sizes {
-                    let ask = fmt(self.t("m_cache_old_ask"), &[&cachesize::gb(z.old_mb, self.comma())]);
-                    self.ask(ask, Kind::Question, Then::RemoveOld(z.old.clone()));
-                }
-            }
-            "driver_cache" => {
-                if let Some(z) = &self.cache_sizes {
-                    let total: u64 = z.drivers.iter().map(|(_, _, mb)| mb).sum();
-                    let ask = fmt(self.t("m_driver_ask"), &[&cachesize::gb(total, self.comma())]);
-                    self.ask(ask, Kind::Question, Then::ClearDriver(z.drivers.iter().map(|(_, d, _)| d.clone()).collect()));
-                }
-            }
-            "cache" => {
-                if let Some(l) = layer {
-                    if self.game_running_here() {
-                        self.say(self.t("m_close_game"), Kind::Warning);
-                    } else {
-                        let dir = paths::cache_dir(&l.home, self.s.get("cache_dir"));
-                        // The size measured in the background (`cachesize`), not counted again here.
-                        let mb = self.cache_sizes.as_ref().map_or_else(|| "?".to_owned(), |z| z.total_mb.to_string());
-                        let ask = fmt(self.t("m_clear"), &[&mb]);
-                        self.ask(ask, Kind::Question, Then::ClearCache(dir));
-                    }
-                }
-            }
-            "import" => {
-                // A backup is the likeliest pick: the dialog opens on the backups folder.
-                if self.game_running_here() {
-                    self.say(self.t("m_close_game"), Kind::Warning);
-                } else if let Some((layer, _)) = self.title_data()
-                    && !self.picking()
-                {
-                    let backups = layer.home.join("backups");
-                    let start = if backups.is_dir() { backups } else { self.root.dir.clone() };
-                    let (tx, rx) = channel();
-                    let (title, start) = (self.t("import_pick").to_owned(), start.display().to_string());
-                    std::thread::spawn(move || {
-                        let _ = tx.send(paths::pick_folder(&title, &start, false));
-                    });
-                    self.folder_rx = Some((rx, "import"));
-                }
-            }
-            "console_file" | "console_folder" => {
-                if self.game_running_here() {
-                    self.say(self.t("m_close_game"), Kind::Warning);
-                } else if self.title_data().is_some() && !self.picking() {
-                    let (tx, rx) = channel();
-                    let (title, folder) = (self.t("csave_pick").to_owned(), act == "console_folder");
-                    std::thread::spawn(move || {
-                        let _ = tx.send(if folder { paths::pick_folder(&title, "", false) } else { paths::pick_any_file(&title) });
-                    });
-                    self.folder_rx = Some((rx, "console_save"));
-                }
-            }
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
             "reset_game" => self.ask_reset_game(),
             "set_export" => self.pick_settings_file(true),
             "set_import" => self.pick_settings_file(false),
             "page" => paths::open(paths::REPO_URL),
-            "donate" => paths::open(paths::DONATE_URL),
-            "kofi" => paths::open(paths::KOFI_URL),
-            "prepare" => self.prepare_shaders(),
-            "pix" => {
-                ui.ctx().copy_text(paths::PIX_CODE.to_owned());
-                self.say(self.t("m_pix_copied"), Kind::Info);
-            }
             _ => {}
         }
     }
@@ -595,7 +372,7 @@ mod tests {
         }
     }
 
-    /// L4: the card at the top of Support is drawn in each state, at the narrowest and the widest
+    /// L4: the card at the top of Settings is drawn in each state, at the narrowest and the widest
     /// the page runs: the version in it, the state in words, when it was (only after an answer),
     /// the button to look now, a new version's two buttons only where there is one (and while a
     /// look for a newer is under way); the rows noted for the search are the same in all.
@@ -734,7 +511,7 @@ mod tests {
     /// L4: the old entry lower on the page is gone: the page has one place to look for a new
     /// version and one switch for the test builds.
     #[test]
-    fn support_has_one_update_entry_and_it_is_the_first_thing_on_the_page() {
+    fn settings_has_one_update_entry_and_it_is_the_first_thing_on_the_page() {
         let (dir, mut app) = folder("update-once");
         let ctx = egui::Context::default();
         fonts(&ctx, false);
@@ -743,7 +520,7 @@ mod tests {
         ctx.data_mut(|d| d.remove_temp::<Vec<(bool, String)>>(drawn_id()));
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))), ..Default::default() };
         let mut out = ctx.run_ui(input, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| app.page_support(ui));
+            egui::ScrollArea::vertical().show(ui, |ui| app.page_settings(ui));
         });
         let said: Vec<String> = words(&out).0.into_iter().map(|(w, _)| w).collect();
         out.textures_delta.clear();
@@ -756,7 +533,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Support's list of versions, drawn from a list read: each version once with its day, the
+    /// Settings' list of versions, drawn from a list read: each version once with its day, the
     /// action that fits it (update, back to it, reinstall), test builds only with the channel on
     /// but the one installed; the card's "Other versions" and "Back to" are noted for the search.
     #[test]
