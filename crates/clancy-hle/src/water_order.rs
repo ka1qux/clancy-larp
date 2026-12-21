@@ -49,8 +49,10 @@
 //!
 //! **Fallbacks, each counted on the `water order:` line (every 150 frame
 //! swaps when a count changed).** The first record past `SET_CAP` (128) commits
-//! the set as it stands (in order, under both locks) and leaves the rest of
-//! the pass to the title. Sets before the first rotation, while rotations
+//! the set as it stands and then that record, in order, under both locks,
+//! into the generation open then (a waiting set found by a stall goes
+//! first); every later record of that pass is appended the same way, one at
+//! a time under both locks, as it arrives. Sets before the first rotation, while rotations
 //! have stopped (two swaps without one: loads, pauses), or while a set
 //! already waits are appended at once, as the title would; a waiting set
 //! found by a stall is appended first. A waiting set whose rotation came
@@ -93,8 +95,9 @@ const BANKS: [usize; 2] = [0x2d2f0, 0x65300];
 /// Bytes of a submitted record that `0xED0890` reads (its highest read is a
 /// qword at `0xA0`).
 const RECORD: usize = 0xb0;
-/// Records one water pass may hold back; the first one past it commits the
-/// set as it stands and the rest of the pass takes the title's path.
+/// Records one water pass may hold back; from the first one past it, the
+/// set as it stands and each later record are appended at once, in order,
+/// under both managers' locks.
 const SET_CAP: usize = 128;
 /// In the title's thread-local block: the id its lock routine writes as the owner.
 const GUEST_ID: usize = 0x1454;
@@ -2470,6 +2473,39 @@ mod tests {
             assert!(!gate.is_active());
             assert_eq!(gate.sink.latched.load(Relaxed), 1);
             assert_eq!(gate.sink.dropped.load(Relaxed), 1);
+        }
+    }
+
+    /// The handoff as the hooks make it: each thread takes the title's lock
+    /// (a plain mutex here) and then the gate, which must always let it in,
+    /// see what the holder before it wrote, and drop nothing when the first
+    /// holder leaves a set waiting that the second takes.
+    #[test]
+    fn shared_gate_handoff_under_the_guest_lock_publishes_the_state() {
+        for _ in 0..RACES {
+            let gate = test_gate();
+            let guest = Mutex::new(());
+            let payload = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..2 {
+                    s.spawn(|| {
+                        let _guest = guest.lock().expect("guest lock");
+                        let mut g = gate.enter(true).expect("the guest lock serializes enter");
+                        // Relaxed: the guest lock orders it, as the title's lock orders the hooks.
+                        let prev = payload.load(Relaxed) as u64;
+                        payload.store(prev as usize + 1, Relaxed);
+                        assert_eq!(g.state().seq, prev, "must see the prior holder's writes");
+                        g.state().seq = prev + 1;
+                        g.state().waiting = prev == 0;
+                    });
+                }
+            });
+            assert!(gate.is_active());
+            assert_eq!(gate.sink.latched.load(Relaxed), 0);
+            assert_eq!(gate.sink.dropped.load(Relaxed), 0);
+            let state = gate.state.lock().expect("state");
+            assert_eq!(state.seq, 2);
+            assert!(!state.waiting);
         }
     }
 

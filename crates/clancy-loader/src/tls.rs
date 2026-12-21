@@ -42,6 +42,11 @@ pub fn title_tls_index() -> Option<u32> {
 /// no static TLS, or on a thread whose TLS array or block is not allocated;
 /// never another slot, since slot 0 belongs to another module and a title
 /// offset there lands past that module's block.
+///
+/// Call it only on a thread that runs the title's code (one of its own
+/// threads, inside a hook): the slot is read without a bound, and the TLS
+/// array of a thread that started before the image was mapped can be
+/// shorter than the title's index.
 pub fn title_tls_block() -> Option<usize> {
     let index = title_tls_index()?;
     let array: usize;
