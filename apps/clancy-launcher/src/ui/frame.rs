@@ -135,16 +135,19 @@ impl App {
 
     pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
-        // The mark and the name, the version under them.
+        // The mark and the name, the version under them, and where it is made.
         let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.top() + 26.0), vec2(28.0, 34.0));
         super::brand::paint_mark(ui.painter(), mark);
         let name = paint_text(ui, pos2(mark.right() + 12.0, mark.center().y - 3.0), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
-        paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
+        let version = paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
+        // The stamp: Portuguese to its own, English to everyone else.
+        let made = if self.lang == Lang::Pt { "Feito no Brasil" } else { "Made in Brazil" };
+        paint_text(ui, pos2(version.left(), version.bottom()), Align2::LEFT_TOP, made, FontId::new(pt(7.5), small().family), c::DIM);
         // The search, under the mark: a field's look, its word and its key (Ctrl+K opens the same box),
         // and beside it the button of the options changed from their default.
         let ctx = ui.ctx().clone();
         self.refresh_changed(&ctx);
-        let line = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 22.0), vec2(rect.width() - 26.0, 36.0));
+        let line = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 34.0), vec2(rect.width() - 26.0, 36.0));
         let search = Rect::from_min_max(line.min, pos2(line.right() - CHANGED_W - CHANGED_GAP, line.bottom()));
         let changed = Rect::from_min_max(pos2(line.right() - CHANGED_W, line.top()), line.max);
         let resp = ui.interact(search, ui.scope_id().with("search"), Sense::click()).on_hover_text(self.t("search_tip"));
