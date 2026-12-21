@@ -341,9 +341,11 @@ pub fn helper_output(cmd: &mut std::process::Command) -> std::io::Result<std::pr
 
 /// [`helper_output`] for a question that changes nothing: the helper ends with the launcher. One
 /// left behind (the card's can take seconds) would be this folder's running game to a launcher
-/// opened right after.
+/// opened right after. Ended by itself after `QUESTION`: no answer then.
 pub fn question_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
     use std::process::Stdio;
+    /// Far past what an answer takes, for one that hangs in the driver.
+    const QUESTION: std::time::Duration = std::time::Duration::from_secs(30);
     /// Never closed here: Windows closes it as the launcher ends, and its processes with it.
     static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -351,7 +353,7 @@ pub fn question_output(cmd: &mut std::process::Command) -> std::io::Result<std::
     if let Some(job) = *JOB.get_or_init(ending_job) {
         put_in_job(job, &child);
     }
-    child.wait_with_output()
+    output_within(child, QUESTION, 64 << 10)
 }
 
 /// A job whose processes end when its last handle closes (the handle, as a number to be shared).
@@ -392,6 +394,13 @@ fn put_in_job(job: usize, child: &std::process::Child) {
 /// and the helper ended where it has not by `deadline` (an error of kind `TimedOut` then).
 pub fn helper_output_within(cmd: &mut std::process::Command, deadline: std::time::Duration, max: usize) -> std::io::Result<std::process::Output> {
     use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (child, _helper) = spawn_helper(cmd)?;
+    output_within(child, deadline, max)
+}
+
+/// [`helper_output_within`]'s wait, for a `child` started with its output piped.
+fn output_within(mut child: std::process::Child, deadline: std::time::Duration, max: usize) -> std::io::Result<std::process::Output> {
     fn drain<R: std::io::Read + Send + 'static>(stream: Option<R>, max: usize) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut kept = Vec::new();
@@ -409,8 +418,6 @@ pub fn helper_output_within(cmd: &mut std::process::Command, deadline: std::time
             kept
         })
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child, _helper) = spawn_helper(cmd)?;
     let out = drain(child.stdout.take(), max);
     let err = drain(child.stderr.take(), max);
     let start = std::time::Instant::now();

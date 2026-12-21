@@ -565,6 +565,13 @@ impl Preparing {
     }
 }
 
+impl PrepView {
+    /// PLAY waits for `clancy.exe` (what it can do, or what the cache lacks): no second press.
+    fn asking(&self) -> bool {
+        self.caps_wait || self.status_rx.is_some()
+    }
+}
+
 /// What PLAY knows of the shaders to prepare.
 #[derive(Default)]
 struct PrepView {
@@ -2029,12 +2036,12 @@ impl App {
             return;
         }
         // The shaders being prepared, or what is left of them being asked: PLAY goes on after.
-        if self.preparing.is_some() || self.prep.status_rx.is_some() {
+        if self.preparing.is_some() || self.prep.asking() {
             return;
         }
         // Gone on after a wait (DLSS INT8's files, what the cache lacks, a preparation): a download or
         // an install started meanwhile may be moving this folder's files.
-        if from >= 9 && self.task.is_some() {
+        if from >= 8 && self.task.is_some() {
             self.say(self.t("why_busy"), Kind::Warning);
             return;
         }
@@ -2057,7 +2064,7 @@ impl App {
             return;
         }
         // The game's folder, looked at again after a wait: another may have been chosen meanwhile.
-        if from == 0 || from >= 9 {
+        if from == 0 || from >= 8 {
             match self.game_state() {
                 GameExe::Ok => {}
                 other => {
@@ -2168,7 +2175,7 @@ impl App {
         }
         // 10: this folder's game looked for again where minutes may have gone by (a preparation, the
         // wait for DLSS INT8 or for what the cache lacks): never a second game over it.
-        if from >= 9 {
+        if from >= 8 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
                 self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
@@ -2312,7 +2319,7 @@ impl App {
         let mut said = None;
         let due = self.prepare_due_here(layer, None) == preload::Due::Yes;
         // clancy.exe has not said yet what it can do (PLAY right after the start): waited for, or it
-        // would be taken for one without any of it. PLAY goes on from 9 once it has ([`App::poll`]).
+        // would be taken for one without any of it. PLAY goes on from 8 (DLSS INT8 is one of them) once it has ([`App::poll`]).
         if due && self.caps_rx.is_some() {
             self.prep.caps_wait = true;
             return true;
@@ -2412,6 +2419,8 @@ impl App {
             }
         } else if code == Some(0) {
             self.s.set("prepared_for", stamp);
+            // The card may have been read meanwhile.
+            self.fill_prepared_driver();
             if then_play {
                 self.play(ctx, 10);
             } else {
@@ -2695,7 +2704,8 @@ impl App {
             }
         }
         // What the cache lacks, asked by PLAY: it goes on from its step 9 (no answer: as without it).
-        let status = self.prep.status_rx.as_ref().and_then(|rx| match rx.try_recv() {
+        // Not while Clancy's keys are being written: PLAY would be dropped.
+        let status = self.prep.status_rx.as_ref().filter(|_| self.keys.write.is_none()).and_then(|rx| match rx.try_recv() {
             Ok(said) => Some(said),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
@@ -2733,8 +2743,8 @@ impl App {
             }
             None => {}
         }
-        if self.caps_rx.is_none() && std::mem::take(&mut self.prep.caps_wait) {
-            self.play(ctx, 9);
+        if self.caps_rx.is_none() && self.keys.write.is_none() && std::mem::take(&mut self.prep.caps_wait) {
+            self.play(ctx, 8);
         }
         // The button icons' looks come with the settings catalogue: asked for as soon as clancy.exe
         // says it has them, so that Home's list shows them (taken when it comes).
@@ -3199,7 +3209,7 @@ impl App {
                 }
             }
         });
-        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.preparing.is_none() && self.prep.status_rx.is_none() && self.dialogs.is_empty() && !self.picking()
+        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.preparing.is_none() && !self.prep.asking() && self.dialogs.is_empty() && !self.picking()
     }
 }
 
@@ -4525,6 +4535,9 @@ mod tests {
         app.caps_rx = Some(rx);
         app.play(&ctx, 9);
         assert!(app.prep.caps_wait && app.prep.runs.is_empty() && app.prep.games == 0 && app.dialogs.is_empty());
+        // A second press meanwhile is no second PLAY.
+        app.play(&ctx, 0);
+        assert!(app.prep.caps_wait && app.dialogs.is_empty() && app.prep.games == 0);
         tx.send(Err("no answer".to_owned())).unwrap();
         app.poll(&ctx);
         assert!(!app.prep.caps_wait && app.prep.runs.len() == 1 && app.preparing.is_some());
