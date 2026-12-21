@@ -510,9 +510,11 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    // Before the lock: the workers that make textures ahead are started by
-    // the run's first call here, not under the locks at its first texture.
+    // Before the lock: the workers that make textures ahead, and the burst
+    // helpers, are started by the run's first call here, not under the locks
+    // at its first texture nor on the thread that submits at its first burst.
     ahead_thread();
+    burst_helpers();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
 }
@@ -700,7 +702,9 @@ fn helpers_for(usable: usize, asked: Option<&str>) -> (usize, Option<bool>) {
     }
 }
 
-/// The helpers' queue, started at the first burst; `None`: no helper.
+/// The helpers' queue and how many helpers started (the share handed over
+/// counts those, not those asked for), started by the run's first call into
+/// this module beside the threads ahead ([`with_mips`]); `None`: no helper.
 fn burst_helpers() -> Option<&'static (Arc<crate::workers::Workers<Vec<Weak<Hosted>>>>, usize)> {
     static HELPERS: OnceLock<Option<(Arc<crate::workers::Workers<Vec<Weak<Hosted>>>>, usize)>> = OnceLock::new();
     HELPERS
@@ -729,7 +733,7 @@ fn burst_helpers() -> Option<&'static (Arc<crate::workers::Workers<Vec<Weak<Host
                     HELPED[2].fetch_add(u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX), Relaxed);
                 },
             );
-            let started = workers.as_ref().map_or(0, |_| wanted);
+            let started = workers.as_ref().map_or(0, |(_, started)| *started);
             tracing::info!(
                 helpers = started,
                 usable,
@@ -738,7 +742,7 @@ fn burst_helpers() -> Option<&'static (Arc<crate::workers::Workers<Vec<Weak<Host
                  from the front (CLANCY_TEXTURE_HELPERS; by default none on 8 logical processors or fewer, one on \
                  12 or fewer, two on 16 or fewer, three above)"
             );
-            workers.map(|w| (w, started))
+            workers
         })
         .as_ref()
 }
@@ -805,6 +809,9 @@ pub(crate) fn burst(ops: &[Op]) {
     if ops.len() < BURST_FROM / 2 {
         return;
     }
+    // No helper (8 logical processors or fewer, or `CLANCY_TEXTURE_HELPERS=0`):
+    // no look at the ops on the thread that submits.
+    let Some((helpers, count)) = burst_helpers() else { return };
     let textures = ops.iter().rev().flat_map(|op| match op {
         Op::Copy { from, into, .. } => [Some(into), Some(from)],
         Op::Upload { into, .. } => [Some(into), None],
@@ -814,7 +821,6 @@ pub(crate) fn burst(ops: &[Op]) {
     if pending.len() < BURST_FROM {
         return;
     }
-    let Some((helpers, count)) = burst_helpers() else { return };
     let share = helpers_share(pending.len(), *count);
     let no_place = give_helpers(&pending, share, |batch| helpers.push(batch));
     for (counter, n) in BURSTS.iter().zip([1, pending.len() as u64, share as u64, no_place]) {
@@ -3637,12 +3643,14 @@ mod burst_tests {
         static BATCHES_DONE: AtomicUsize = AtomicUsize::new(0);
         static MADE_BY_HELPERS: AtomicUsize = AtomicUsize::new(0);
         let helpers = 3;
-        let queue = crate::workers::start_exactly("burst-test", helpers, Some(64), || {}, |batch: Vec<Weak<Tex>>| {
+        let work = |batch: Vec<Weak<Tex>>| {
             let (made, _) = help(&batch, |t: &Tex| t.by.get().is_some(), |t| t.make("helper"));
             MADE_BY_HELPERS.fetch_add(made as usize, Ordering::Relaxed);
             BATCHES_DONE.fetch_add(1, Ordering::Relaxed);
-        })
-        .unwrap();
+        };
+        let (queue, started) =
+            crate::workers::start_exactly("burst-test", helpers, Some(64), || {}, work).unwrap();
+        assert_eq!(started, helpers);
         let textures: Vec<Arc<Tex>> =
             (0..256).map(|_| Arc::new(Tex { by: OnceLock::new(), makes: AtomicUsize::new(0) })).collect();
         // The drain's order is front to back; the helpers get the back part, last first.
