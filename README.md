@@ -590,7 +590,7 @@ clancy.exe controls-reset --data '<data folder>' all
 | `encrypted` | Only encrypted saves it cannot open (a PlayStation 5 save not yet decrypted) |
 | `bad_save` | A story save whose own checks fail |
 | `no_free_slot` | Fewer free story slots than saves to install |
-| `config` | The data folder cannot be found (`CLANCY_DATA_DIR`, `clancy.toml`), or several save folders with none the game's own |
+| `config` | The data folder cannot be found (`CLANCY_DATA_DIR`, `clancy.toml`), or several folders of saves with none the game's own |
 | `backup` | The saves could not be backed up; nothing installed |
 | `write` | A slot could not be written |
 

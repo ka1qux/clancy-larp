@@ -467,8 +467,10 @@ pub fn placed(data: &[u8], placement: &Placement) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// The bytes after an encrypted block's header for a packed block of `packed` bytes: padded
-/// to 16 bytes (a whole block of padding when already a multiple), then the 32 bytes after it.
+/// The bytes after an encrypted save's header for a packed block of `packed` bytes: the
+/// padding, then 32 bytes. The title's padding routine (+0x4C117E0, build 1.0.2.1) always
+/// adds `16 - (packed & 15)` bytes, each of that value: 1 to 16, a whole block when `packed`
+/// is a multiple of 16 (its reader, +0x4C11810, takes 16 as well).
 pub fn sealed_len(packed: usize) -> usize {
     (packed & !15) + 16 + 32
 }

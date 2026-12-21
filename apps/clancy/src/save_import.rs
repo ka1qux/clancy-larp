@@ -300,8 +300,9 @@ pub fn zip_entries_within(zip: &[u8], limits: Limits) -> Result<Source, &'static
         }
         let data_at = local + 30 + le16(local_header, 26).unwrap_or(0) + le16(local_header, 28).unwrap_or(0);
         let data = zip.get(data_at..data_at + packed as usize).ok_or("entry cut short")?;
-        // Only the first bytes decide whether the entry is read whole.
         let bytes = match method {
+            // Its two sizes agree before anything is copied.
+            0 if packed != size => return Err("stored entry of two sizes"),
             0 => data.to_vec(),
             _ => inflate(data, size as usize).ok_or("entry does not inflate")?,
         };
@@ -476,20 +477,26 @@ pub fn saves(source: &mut Source) -> Result<Vec<Found>, Failure> {
 }
 
 /// The folder of the title's provider for its saves under its data folder `title`, as the
-/// title opens it: the service configuration's folder already there when there is one; with
-/// none, or among several, the title's own; several without the title's own are refused (the
-/// save could land where the title does not read).
+/// title opens it: the title's own service configuration's when it is there; else the one
+/// that holds containers (an empty leftover is not taken for it); with none, the title's own,
+/// yet to be made; several without the title's own are refused (the save could land where the
+/// title does not read).
 pub fn provider_root(title: &Path, id: u32) -> Result<PathBuf, Failure> {
     let saves = title.join("saves");
     let own = outside::provider_root(&saves, &format!("00000000-0000-0000-0000-0000{id:08x}"));
+    if own.is_dir() {
+        return Ok(own);
+    }
+    let folders = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir).map(|d| d.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
+    };
+    // A container's folder is its name, `~` and a hash.
+    let holds = |dir: &Path| folders(dir).iter().any(|c| c.file_name().is_some_and(|n| n.to_string_lossy().contains('~')));
     let user = own.parent().map(Path::to_path_buf).unwrap_or_default();
-    let present: Vec<PathBuf> = std::fs::read_dir(&user)
-        .map(|dir| dir.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_dir()).collect())
-        .unwrap_or_default();
+    let present: Vec<PathBuf> = folders(&user).into_iter().filter(|p| holds(p)).collect();
     match present.as_slice() {
-        [only] => Ok(only.clone()),
         [] => Ok(own),
-        _ if own.is_dir() => Ok(own),
+        [only] => Ok(only.clone()),
         many => Err(fail(
             codes::CONFIG,
             format!("{} save folders in {} and none is the title's own ({}); cannot tell which the game reads", many.len(), user.display(), own.display()),
@@ -535,37 +542,56 @@ fn unix_now() -> u32 {
 /// only its newest five of those, and this one has to outlast the starts that follow (the
 /// game's next autosave writes over the one there now). Nothing removes it. `None` when there
 /// are no saves.
+///
+/// The folder is claimed by its creation, so two imports at once never share one, and removed
+/// again when the copy fails: one that is there is whole. Links are followed ([`copy_tree`]),
+/// since the title and the import write through them.
 pub fn backup(title: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
-    let parts: Vec<&str> = ["saves", "storage"].into_iter().filter(|p| title.join(p).is_dir()).collect();
+    // One that is there and cannot be followed (a broken link) fails in the copy.
+    let parts: Vec<&str> = ["saves", "storage"].into_iter().filter(|p| std::fs::symlink_metadata(title.join(p)).is_ok()).collect();
     if parts.is_empty() {
         return Ok(None);
     }
+    std::fs::create_dir_all(backups)?;
     let mut to = backups.join(format!("import-{stamp}"));
     let mut n = 2;
-    while to.exists() {
+    while let Err(e) = std::fs::create_dir(&to) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
         to = backups.join(format!("import-{stamp}-{n}"));
         n += 1;
     }
     for p in parts {
-        copy_tree(&title.join(p), &to.join(p))?;
+        if let Err(e) = copy_tree(&title.join(p), &to.join(p), &mut Vec::new()) {
+            let _ = std::fs::remove_dir_all(&to);
+            return Err(e);
+        }
     }
     Ok(Some(to))
 }
 
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let kind = e.file_type()?;
-        if kind.is_symlink() {
-            continue;
-        }
-        if kind.is_dir() {
-            copy_tree(&e.path(), &to.join(e.file_name()))?;
+/// `from` copied to `to`, its links followed as the launcher's own backup does: what a link
+/// leads to is copied, never passed over. A link that leads nowhere, or back to a folder being
+/// copied (`above`, their real paths), is an error, with its path.
+fn copy_tree(from: &Path, to: &Path, above: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let at = |path: &Path, e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let real = std::fs::canonicalize(from).map_err(|e| at(from, e))?;
+    if above.contains(&real) {
+        return Err(at(from, std::io::Error::other("a link back to a folder above it")));
+    }
+    above.push(real);
+    std::fs::create_dir_all(to).map_err(|e| at(to, e))?;
+    for e in std::fs::read_dir(from).map_err(|e| at(from, e))? {
+        let e = e.map_err(|e| at(from, e))?;
+        let path = e.path();
+        if std::fs::metadata(&path).map_err(|e| at(&path, e))?.is_dir() {
+            copy_tree(&path, &to.join(e.file_name()), above)?;
         } else {
-            std::fs::copy(e.path(), to.join(e.file_name()))?;
+            std::fs::copy(&path, to.join(e.file_name())).map_err(|e| at(&path, e))?;
         }
     }
+    above.pop();
     Ok(())
 }
 
@@ -1071,9 +1097,12 @@ mod tests {
         let user = title.join("saves").join("0009000000000001");
         let own = user.join("00000000-0000-0000-0000-00007952987a");
         assert_eq!(provider_root(&title, 0x7952_987A).unwrap(), own);
+        // An empty leftover is not where the game reads; one that holds containers is.
         std::fs::create_dir_all(user.join("other-a")).unwrap();
+        assert_eq!(provider_root(&title, 0x7952_987A).unwrap(), own);
+        std::fs::create_dir_all(user.join("other-a").join("Player~333dc56ddffd8ea0")).unwrap();
         assert_eq!(provider_root(&title, 0x7952_987A).unwrap(), user.join("other-a"));
-        std::fs::create_dir_all(user.join("other-b")).unwrap();
+        std::fs::create_dir_all(user.join("other-b").join("SARC0001~f3a9b5e1a0576e49")).unwrap();
         assert_eq!(provider_root(&title, 0x7952_987A).unwrap_err().code, codes::CONFIG);
         std::fs::create_dir_all(&own).unwrap();
         assert_eq!(provider_root(&title, 0x7952_987A).unwrap(), own);
@@ -1102,6 +1131,11 @@ mod tests {
         assert_eq!(zip_entries_within(&archive, Limits { entries: 2, ..small }).unwrap_err(), "too many entries");
         let twice = zip(&[("a/SARC0001", &save, false, None), ("A/sarc0001", &jsav(14), false, None)]);
         assert_eq!(zip_entries(&twice).unwrap_err(), "two entries of one name");
+        // A stored entry whose two sizes differ.
+        let mut stored = zip(&[("x", &block, false, None)]);
+        let directory = stored.len() - 22 - (46 + 1);
+        stored[directory + 24..directory + 28].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(zip_entries(&stored).unwrap_err(), "stored entry of two sizes");
         // An entry that says it is smaller than its stream does not inflate past what it says.
         let mut lying = zip(&[("x", &block, true, None)]);
         let directory = lying.len() - 22 - (46 + 1);
@@ -1141,19 +1175,80 @@ mod tests {
         let folder = base.join("export");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("SARC0002"), jsav(9)).unwrap();
-        // A junction needs no privilege; a symbolic link may not be allowed.
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(folder.join("j"))
-            .arg(&outside_dir)
-            .output()
-            .is_ok_and(|o| o.status.success());
+        junction(&folder.join("j"), &outside_dir);
         let source = read_source(&folder).unwrap();
         assert_eq!(source.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["SARC0002"]);
-        if made {
-            assert_eq!(source.skipped, [("j".to_owned(), "link")]);
-            std::fs::remove_dir(folder.join("j")).unwrap();
-        }
+        assert_eq!(source.skipped, [("j".to_owned(), "link")]);
+        std::fs::remove_dir(folder.join("j")).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A junction (it needs no privilege, as a symbolic link may).
+    #[cfg(windows)]
+    fn junction(link: &Path, to: &Path) {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(to).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    }
+
+    /// Saves kept elsewhere through a junction are in the backup, the autosave the note speaks
+    /// of among them; a junction that leads nowhere or back up stops the import before
+    /// anything is written, with no half backup left.
+    #[cfg(windows)]
+    #[test]
+    fn the_backup_follows_links_or_stops_the_import() {
+        let base = scratch("backuplink");
+        let title = base.join("data").join("7952987A");
+        let user = title.join("saves").join("0009000000000001");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let own = user.join("00000000-0000-0000-0000-00007952987a");
+        junction(&own, &elsewhere);
+        let auto = outside::install(&own, "SARC0015", "SARC0015", &[(DATA_BLOB, b"auto"), (HEADER_BLOB, b"head")]).unwrap();
+        let container = auto.file_name().unwrap().to_owned();
+        let file = base.join("SARC0001");
+        std::fs::write(&file, jsav(20)).unwrap();
+        let lines = import(&request(file.clone(), &base, false)).unwrap();
+        assert_eq!(lines_with(&lines, "note").len(), 1);
+        let kept = PathBuf::from(lines_with(&lines, "backup")[0].split('\t').nth(1).unwrap());
+        let copy = kept.join("saves").join("0009000000000001").join("00000000-0000-0000-0000-00007952987a").join(&container);
+        assert_eq!(std::fs::read(copy.join("v1").join("0")).unwrap(), b"auto");
+
+        // Back to a folder above it, then nowhere: refused, no slot and no backup more.
+        let entries = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+        let (slots, backups) = (entries(&elsewhere), entries(&base.join("backups")));
+        let link = title.join("saves").join("loop");
+        junction(&link, &title.join("saves"));
+        let failure = import(&request(file.clone(), &base, false)).unwrap_err();
+        assert_eq!(failure.code, codes::BACKUP);
+        assert!(failure.reason.contains("a link back to a folder above it"), "{}", failure.reason);
+        std::fs::remove_dir(&link).unwrap();
+        let gone = base.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        junction(&title.join("storage"), &gone);
+        std::fs::remove_dir(&gone).unwrap();
+        assert_eq!(import(&request(file, &base, false)).unwrap_err().code, codes::BACKUP);
+        assert_eq!((entries(&elsewhere), entries(&base.join("backups"))), (slots, backups));
+        std::fs::remove_dir(title.join("storage")).unwrap();
+        std::fs::remove_dir(&own).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Imports at the same second, at once, each get a backup folder of their own.
+    #[test]
+    fn backups_at_once_never_share_a_folder() {
+        let base = scratch("atonce");
+        let title = base.join("title");
+        std::fs::create_dir_all(title.join("saves")).unwrap();
+        std::fs::write(title.join("saves").join("x"), b"x").unwrap();
+        let backups = base.join("backups");
+        let made: Vec<PathBuf> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| backup(&title, &backups, "s").unwrap().unwrap())).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let distinct: std::collections::HashSet<_> = made.iter().collect();
+        assert_eq!(distinct.len(), 8, "{made:?}");
+        assert!(made.iter().all(|d| d.join("saves").join("x").is_file()));
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
