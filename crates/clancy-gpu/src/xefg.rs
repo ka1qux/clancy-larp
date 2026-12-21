@@ -326,6 +326,8 @@ struct Running {
     frame_ms: f32,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// Frames in a row with inputs since generation was last paused ([`resumes`]).
+    streak: u32,
     meter: Meter,
 }
 
@@ -384,7 +386,9 @@ impl Meter {
                 self.over_100,
                 self.untagged,
                 self.pauses,
-                if ticked() {
+                if !steady().xell_waits() {
+                    "XeLL does not wait".to_owned()
+                } else if ticked() {
                     "XeLL waits before the game tick".to_owned()
                 } else {
                     format!(
@@ -540,6 +544,13 @@ pub(crate) fn swap_chain(
     }
     let nvidia = crate::host::host().is_some_and(|h| h.reports_nvidia());
     let at_tick = xell_at_tick();
+    let steady = steady();
+    if steady != Steady::Off {
+        tracing::info!(
+            xell_waits = steady.xell_waits(),
+            "XeSS frame generation: resumes after two frames with inputs, switched on before its inputs are tagged"
+        );
+    }
     XELL.store(xell, Release);
     TICKED.store(at_tick, Release);
     CARRIES.store(at_tick || !nvidia, Release);
@@ -559,6 +570,7 @@ pub(crate) fn swap_chain(
         rhythm: pace::Rhythm::default(),
         frame_ms: 0.0,
         slept: None,
+        streak: 0,
         meter: Meter::new(),
     });
     PRESENTS.store(true, Relaxed);
@@ -575,6 +587,44 @@ fn xell_at_tick() -> bool {
 
 fn at_tick(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `CLANCY_XESS_FG_STEADY`: how generation starts again after a pause, and whether XeLL waits at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Steady {
+    /// As before: generation on again at the first frame with inputs, switched on after its inputs are tagged, and
+    /// XeLL's wait at every frame.
+    Off,
+    /// On again only after two frames in a row with inputs, switched on before they are tagged (nothing is tagged
+    /// while it is off); XeLL still waits.
+    Resume,
+    /// As `Resume`, and XeLL is given its markers only: latency reduction stays on, `xellSleep` is never called.
+    All,
+}
+
+impl Steady {
+    fn parse(value: Option<&str>) -> Steady {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "true" | "yes" | "all") => Steady::All,
+            Some("resume") => Steady::Resume,
+            _ => Steady::Off,
+        }
+    }
+
+    fn xell_waits(self) -> bool {
+        self != Steady::All
+    }
+}
+
+fn steady() -> Steady {
+    static STEADY: OnceLock<Steady> = OnceLock::new();
+    *STEADY.get_or_init(|| Steady::parse(std::env::var("CLANCY_XESS_FG_STEADY").ok().as_deref()))
+}
+
+/// Whether a frame with inputs, the `streak`-th in a row, is to be generated from: at once while generation runs,
+/// after a pause only from the second (a menu or a video ends with a frame or two of another kind).
+fn resumes(running: bool, streak: u32) -> bool {
+    running || streak >= 2
 }
 
 /// XeLL's context, for the title's update and submit threads: not behind [`RUNNING`]'s lock, which the presenting
@@ -672,7 +722,7 @@ fn begun() -> std::sync::MutexGuard<'static, [(u64, u64, bool); 16]> {
 /// XeLL's wait before `frame`, its first call with that number: just before the frame's input is read. The time it
 /// took in microseconds, where it was asked.
 pub(crate) fn sleep_before(frame: u64) -> Option<u64> {
-    if !ticked() {
+    if !ticked() || !steady().xell_waits() {
         return None;
     }
     let started = std::time::Instant::now();
@@ -821,12 +871,12 @@ pub(crate) fn tag(
     if !follow_menu(api, r) {
         // The last inputs are let go of.
         drop(crate::dlssfg::take_for_xefg());
-        set_enabled(api, r, false);
+        pause(api, r);
         return None;
     }
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
-        set_enabled(api, r, false);
+        pause(api, r);
         return None;
     };
     let want = (if input.depth_inverted { INIT_INVERTED_DEPTH } else { 0 })
@@ -837,8 +887,19 @@ pub(crate) fn tag(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(made = r.flags, frame = want, "XeSS frame generation: the frame's motion vectors or depth are of another kind; presented as they are (said once)");
         }
-        set_enabled(api, r, false);
+        pause(api, r);
         return None;
+    }
+    r.streak = r.streak.saturating_add(1);
+    // Whether generation ran into this frame: its history starts again where it did not.
+    let ran = r.enabled;
+    let steady = steady() != Steady::Off;
+    if steady {
+        if !resumes(r.enabled, r.streak) {
+            // Nothing tagged while it is off: Intel's swap chain wants to be on before its inputs are tagged.
+            return None;
+        }
+        set_enabled(api, r, true);
     }
     let tag = |kind: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
@@ -855,7 +916,7 @@ pub(crate) fn tag(
         projection,
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
-        reset_history: u32::from(input.reset || !r.enabled),
+        reset_history: u32::from(input.reset || !ran),
         // Known where the pace is ours; 0: not given.
         frame_render_time: if r.paces && r.multiplier > 2 { r.frame_ms } else { 0.0 },
     };
@@ -880,18 +941,26 @@ pub(crate) fn tag(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(code, "XeSS frame generation: a frame could not be tagged; presented as it is (said once)");
         }
-        set_enabled(api, r, false);
+        pause(api, r);
         // Some may have been tagged (recorded into the list) before the failure.
         return Some([input.depth, input.vectors]);
     }
     r.tagged = true;
-    set_enabled(api, r, true);
+    if !steady {
+        set_enabled(api, r, true);
+    }
     Some([input.depth, input.vectors])
+}
+
+/// Generation paused for this frame: with `CLANCY_XESS_FG_STEADY`, it runs again after two frames with inputs.
+fn pause(api: &Api, r: &mut Running) {
+    r.streak = 0;
+    set_enabled(api, r, false);
 }
 
 /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
 fn sleep(api: &Api, r: &mut Running) {
-    if r.slept != Some(r.id) {
+    if r.slept != Some(r.id) && steady().xell_waits() {
         let started = std::time::Instant::now();
         // SAFETY: a live XeLL context.
         unsafe { (api.xell_sleep)(r.xell, r.id) };
@@ -964,7 +1033,7 @@ pub(crate) fn after_present() {
         if SAID.fetch_add(1, Relaxed) < 20 {
             tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
         }
-        set_enabled(api, r, false);
+        pause(api, r);
         return;
     }
     if status.frames_presented > 1 {
@@ -1015,7 +1084,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{at_tick, live};
+    use super::{Steady, at_tick, live, resumes};
 
     #[test]
     fn the_menu_is_followed_once_it_is_changed() {
@@ -1046,6 +1115,27 @@ mod tests {
         assert_eq!(live(4, at_start, 0, &mut follows), 0);
         let mut new_start = false;
         assert_eq!(live(4, 0, 0, &mut new_start), 4, "what a state of its own would have done");
+    }
+
+    #[test]
+    fn the_steady_key_is_off_unless_asked() {
+        assert_eq!(Steady::parse(None), Steady::Off);
+        assert_eq!(Steady::parse(Some("0")), Steady::Off);
+        assert_eq!(Steady::parse(Some("")), Steady::Off);
+        assert_eq!(Steady::parse(Some(" 1 ")), Steady::All);
+        assert_eq!(Steady::parse(Some("On")), Steady::All);
+        assert_eq!(Steady::parse(Some("resume")), Steady::Resume);
+        assert!(Steady::Off.xell_waits() && Steady::Resume.xell_waits() && !Steady::All.xell_waits());
+    }
+
+    /// After a pause the first frame with inputs is not generated from; the second is. While it runs, every one.
+    #[test]
+    fn generation_resumes_from_the_second_frame_with_inputs() {
+        assert!(!resumes(false, 0));
+        assert!(!resumes(false, 1));
+        assert!(resumes(false, 2));
+        assert!(resumes(false, 9));
+        assert!(resumes(true, 1));
     }
 
     #[test]
