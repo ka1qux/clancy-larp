@@ -3402,6 +3402,9 @@ pub(crate) fn report(frames: f64) {
         LIVE_CHANGES.load(Relaxed),
         FOLLOWED.load(Relaxed),
     );
+    if let Some(xess) = crate::xess::report() {
+        tracing::debug!("  upscaler: {xess}");
+    }
 }
 
 #[cfg(test)]

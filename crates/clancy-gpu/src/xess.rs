@@ -357,12 +357,11 @@ fn input_size(render: [u32; 2], range: &Range) -> [u32; 2] {
     [0, 1].map(|i| render[i].clamp(range.least[i], range.most[i].max(range.least[i])))
 }
 
-/// What a context is made for: the output, XeSS's flags and the quality setting.
+/// What a context is made for: the output and XeSS's flags (its quality setting goes with its range).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
     output: [u32; 2],
     flags: u32,
-    quality: i32,
 }
 
 /// An XeSS context, made and initialized, with what its last execution was told. Let go when the last share goes:
@@ -485,7 +484,7 @@ fn make(api: &Api, render: [u32; 2], output: [u32; 2], flags: u32) -> Option<Run
         flags = format_args!("{flags:#x}"),
         "XeSS: a context made"
     );
-    Some(Runtime { handle: handle as usize, key: Key { output, flags, quality }, range, told: Mutex::new(Told::default()) })
+    Some(Runtime { handle: handle as usize, key: Key { output, flags }, range, told: Mutex::new(Told::default()) })
 }
 
 fn once_failed(what: &str, code: i32) {
@@ -674,6 +673,7 @@ pub(crate) fn dispatch(side: &Side, a: &Asked, title_list: This) -> u32 {
 }
 
 /// The words of the upscaler's report line: XeSS's counts since the start, once it has made a context.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn report() -> Option<String> {
     let made = MADE.load(Relaxed);
     (made != 0).then(|| {
