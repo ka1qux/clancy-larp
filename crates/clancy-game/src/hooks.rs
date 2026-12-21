@@ -1249,6 +1249,15 @@ pub struct RecordPool {
     pub records_at: usize,
     pub stride_at: usize,
     pub record: usize,
+    /// In Q, as the maker writes it: the bytes that mark a record taken
+    /// (a pointer; bit 0 of a record's byte), the free list's head (u64,
+    /// its low 17 bits the first free record, `0x1FFFF` none), the count
+    /// of records (u32), and a mark (u32) with its value.
+    pub taken_at: usize,
+    pub head_at: usize,
+    pub count_at: usize,
+    pub mark_at: usize,
+    pub mark: u32,
 }
 
 /// TEMPORARY (phone audio): the title's speech functions, detoured in a
@@ -2363,6 +2372,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             records_at: 16,
             stride_at: 32,
             record: 48,
+            // The maker's stores (+0xCC12E3 to +0xCC137D).
+            taken_at: 0,
+            head_at: 0x18,
+            count_at: 0x24,
+            mark_at: 0x28,
+            mark: 0x606B_D817,
         },
         draw_record_at: 0x60,
         draw_record: 92,

@@ -19,10 +19,18 @@
 //! its unused tail. `CLANCY_POOL48` names the count, from the title's
 //! 20,000 to 40,000, the most a frame's list of records let go of holds
 //! (`0` keeps the title's).
+//!
+//! A thread of ours counts the records taken (a byte each in the title's
+//! pool, copied through the kernel, which fails without a fault where a
+//! page is gone) four times a second and says once a minute the most taken
+//! and the fewest free of the minute, how often the pool was empty, and how
+//! many rebuilds were held back and records written to scratch. A warning
+//! says when the pool is empty, once for each fall. It only reads.
 
 use std::cell::UnsafeCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use clancy_game::hooks::RecordPool;
 
@@ -87,6 +95,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("graphics records: the pool is left as the title has it: {e}");
         return;
     }
+    watch(base, r);
     if std::env::var_os(SCRATCH_SWITCH).is_some() && !clancy_core::switch::on(SCRATCH_SWITCH) {
         tracing::info!("graphics records: a taker with no record writes at address 0, as the title does ({SCRATCH_SWITCH}=0)");
     } else {
@@ -217,6 +226,234 @@ pub(crate) fn taken_stub(none: usize, publish: &[u8], overflow: usize) -> Vec<u8
     code.extend(publish); // mov [rsi], eax; mov rax, rdi
     code.push(0xC3); // ret
     code
+}
+
+/// How often the pool is counted, and how often a line says what the
+/// counts were.
+const SAMPLE_EVERY: Duration = Duration::from_millis(250);
+const LINE_EVERY: Duration = Duration::from_secs(60);
+
+/// The bytes of the pool object the watch reads.
+const OBJECT: usize = 0x30;
+
+/// The free list's end mark, in the low 17 bits of its head; no count the
+/// title makes reaches it.
+const END: u64 = 0x1_FFFF;
+
+/// Once the pool was said to be empty, it is said again only after this
+/// many thousandths of it were free.
+const REARM_PERMILLE: u64 = 100;
+
+/// The pool object's words the watch reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Object {
+    pub taken_at: usize,
+    pub head: u64,
+    pub stride: u32,
+    pub count: u32,
+    pub mark: u32,
+}
+
+impl Object {
+    /// The words of the bytes copied from the pool object.
+    pub(crate) fn read(bytes: &[u8; OBJECT], r: &RecordPool) -> Self {
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        Self {
+            taken_at: u64_at(r.taken_at) as usize,
+            head: u64_at(r.head_at),
+            stride: u32_at(r.stride_at),
+            count: u32_at(r.count_at),
+            mark: u32_at(r.mark_at),
+        }
+    }
+
+    /// Whether the words are of a pool the title's maker made.
+    pub(crate) fn plausible(&self, r: &RecordPool) -> bool {
+        self.mark == r.mark
+            && self.stride as usize == r.record
+            && self.taken_at != 0
+            && self.count != 0
+            && u64::from(self.count) < END
+    }
+
+    /// Whether the free list is at its end mark: no record is free.
+    pub(crate) fn empty(&self) -> bool {
+        self.head & END == END
+    }
+}
+
+/// The records taken: the bytes whose bit 0 is set.
+pub(crate) fn taken(bytes: &[u8]) -> u32 {
+    bytes.iter().filter(|&&b| b & 1 != 0).count() as u32
+}
+
+/// What a minute of counts found.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Minute {
+    pub counts: u32,
+    pub most_taken: u32,
+    pub empty: u32,
+}
+
+impl Minute {
+    pub(crate) fn add(&mut self, taken: u32, empty: bool) {
+        self.counts += 1;
+        self.most_taken = self.most_taken.max(taken);
+        self.empty += u32::from(empty);
+    }
+}
+
+/// Whether the pool's emptiness may be said: once for each fall, again
+/// only after a tenth of the pool was free.
+#[derive(Debug)]
+pub(crate) struct Alarm {
+    armed: bool,
+}
+
+impl Default for Alarm {
+    fn default() -> Self {
+        Self { armed: true }
+    }
+}
+
+impl Alarm {
+    /// `Some(true)` when the pool has just run dry, `Some(false)` when it
+    /// is free enough again after that, else `None`.
+    pub(crate) fn sample(&mut self, free: u32, count: u32, empty: bool) -> Option<bool> {
+        if (empty || free == 0) && self.armed {
+            self.armed = false;
+            return Some(true);
+        }
+        if !self.armed && !empty && u64::from(free) * 1000 >= u64::from(count) * REARM_PERMILLE {
+            self.armed = true;
+            return Some(false);
+        }
+        None
+    }
+}
+
+fn percent(n: u32, of: u32) -> f64 {
+    if of == 0 { 0.0 } else { f64::from(n) * 100.0 / f64::from(of) }
+}
+
+/// Copies `out` from `addr` of our own process through the kernel: false,
+/// with no fault, where the bytes are not all readable.
+fn copy(addr: usize, out: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if addr == 0 || out.is_empty() || addr.checked_add(out.len()).is_none() {
+        return false;
+    }
+    let mut done = 0;
+    // SAFETY: the destination is `out`; the kernel checks the source.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as _, out.as_mut_ptr().cast(), out.len(), &mut done) };
+    ok != 0 && done == out.len()
+}
+
+/// The pool object as it is now, if the global names one the maker made.
+///
+/// # Safety
+/// `base` is the mapped image of the build `r` is for.
+unsafe fn object(base: usize, r: &RecordPool) -> Option<(usize, Object)> {
+    // SAFETY: a global of the title's image, aligned; the maker stores it
+    // once.
+    let at = unsafe { ((base + r.pool) as *const usize).read_volatile() };
+    let mut bytes = [0u8; OBJECT];
+    if at == 0 || !copy(at, &mut bytes) {
+        return None;
+    }
+    let o = Object::read(&bytes, r);
+    o.plausible(r).then_some((at, o))
+}
+
+/// Starts the watch of the pool, on a thread of its own at low priority.
+fn watch(base: usize, r: RecordPool) {
+    let spawned = std::thread::Builder::new().name("clancy-record-pool".into()).spawn(move || {
+        crate::constant_heap::lower_priority();
+        // SAFETY: the image stays mapped for the process's life.
+        unsafe { run(base, r) }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("graphics records: the pool is not watched, its thread did not start: {e}");
+    }
+}
+
+/// The watch's loop.
+///
+/// # Safety
+/// `base` is the mapped image of the build `r` is for, mapped for the
+/// process's life.
+unsafe fn run(base: usize, r: RecordPool) {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut said: Option<(usize, u32)> = None;
+    let mut minute = Minute::default();
+    let mut alarm = Alarm::default();
+    let mut since = Instant::now();
+    let mut held_then = crate::heap_events::records_waited();
+    let mut scratch_then = refused();
+    loop {
+        std::thread::sleep(SAMPLE_EVERY);
+        // SAFETY: by the contract.
+        let Some((at, o)) = (unsafe { object(base, &r) }) else {
+            continue;
+        };
+        bytes.resize(o.count as usize, 0);
+        if !copy(o.taken_at, &mut bytes) {
+            continue;
+        }
+        // The same pool after the copy, or the count says nothing.
+        // SAFETY: by the contract.
+        let Some((again, after)) = (unsafe { object(base, &r) }) else {
+            continue;
+        };
+        if (again, after.taken_at, after.count) != (at, o.taken_at, o.count) {
+            continue;
+        }
+        let used = taken(&bytes).min(o.count);
+        let free = o.count - used;
+        let empty = after.empty();
+        if said != Some((at, o.count)) {
+            said = Some((at, o.count));
+            tracing::info!(
+                "graphics records: watched, a pool of {} records of {} bytes (the title's {})",
+                o.count,
+                r.record,
+                r.stock
+            );
+        }
+        minute.add(used, empty);
+        match alarm.sample(free, o.count, empty) {
+            Some(true) => tracing::warn!(
+                "graphics records: the pool is empty ({used} of {} records taken); rebuilds wait for the records a frame lets go of",
+                o.count
+            ),
+            Some(false) => tracing::info!(
+                "graphics records: records free again ({free} of {}, {:.1}%)",
+                o.count,
+                percent(free, o.count)
+            ),
+            None => {}
+        }
+        if since.elapsed() >= LINE_EVERY {
+            since = Instant::now();
+            let (held_now, scratch_now) = (crate::heap_events::records_waited(), refused());
+            let m = std::mem::take(&mut minute);
+            tracing::info!(
+                "graphics records: {used} of {} taken ({:.1}%), {free} free; in the last minute the most taken {} ({:.1}%), the fewest free {}, empty at {} of {} counts, rebuilds held back {}, writes to scratch {}",
+                o.count,
+                percent(used, o.count),
+                m.most_taken,
+                percent(m.most_taken, o.count),
+                o.count.saturating_sub(m.most_taken),
+                m.empty,
+                m.counts,
+                held_now - held_then,
+                scratch_now - scratch_then
+            );
+            (held_then, scratch_then) = (held_now, scratch_now);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -477,5 +714,87 @@ mod tests {
                 }
             })
         });
+    }
+
+    fn object_bytes(taken_at: u64, head: u64, stride: u32, count: u32, mark: u32) -> [u8; OBJECT] {
+        let mut b = [0u8; OBJECT];
+        b[0..8].copy_from_slice(&taken_at.to_le_bytes());
+        b[8..16].copy_from_slice(&0xAAAA_0000u64.to_le_bytes());
+        b[16..24].copy_from_slice(&0xAAAA_0000u64.to_le_bytes());
+        b[0x18..0x20].copy_from_slice(&head.to_le_bytes());
+        b[0x20..0x24].copy_from_slice(&stride.to_le_bytes());
+        b[0x24..0x28].copy_from_slice(&count.to_le_bytes());
+        b[0x28..0x2C].copy_from_slice(&mark.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn the_object_is_read_as_the_maker_writes_it() {
+        let r = pool();
+        assert_eq!((r.records_at, r.stride_at), (0x10, 0x20));
+        let o = Object::read(&object_bytes(0x5000, 0x0003_0000_0000_0007, 48, 40_000, r.mark), &r);
+        assert_eq!(o, Object { taken_at: 0x5000, head: 0x0003_0000_0000_0007, stride: 48, count: 40_000, mark: r.mark });
+        assert!(o.plausible(&r));
+        assert!(!o.empty());
+        assert!(Object { head: 0xABCD_0000_0001_FFFF, ..o }.empty());
+        for bad in [
+            Object { mark: 0, ..o },
+            Object { stride: 32, ..o },
+            Object { taken_at: 0, ..o },
+            Object { count: 0, ..o },
+            Object { count: 0x1_FFFF, ..o },
+        ] {
+            assert!(!bad.plausible(&r), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_is_taken_when_its_bytes_low_bit_is_set() {
+        assert_eq!(taken(&[1, 0, 3, 2, 0xFF, 0xFE]), 3);
+        assert_eq!(taken(&[]), 0);
+        assert_eq!(taken(&[1; 40_000]), 40_000);
+    }
+
+    #[test]
+    fn a_minute_keeps_the_most_taken_and_the_empty_counts() {
+        let mut m = Minute::default();
+        m.add(100, false);
+        m.add(40_000, true);
+        m.add(30_000, false);
+        assert_eq!(m, Minute { counts: 3, most_taken: 40_000, empty: 1 });
+        assert_eq!(std::mem::take(&mut m).most_taken, 40_000);
+        assert_eq!(m, Minute::default());
+    }
+
+    #[test]
+    fn an_empty_pool_is_said_once_a_fall() {
+        let mut a = Alarm::default();
+        assert_eq!(a.sample(500, 1000, false), None);
+        assert_eq!(a.sample(0, 1000, true), Some(true));
+        assert_eq!(a.sample(0, 1000, true), None);
+        assert_eq!(a.sample(50, 1000, false), None, "below a tenth free");
+        assert_eq!(a.sample(3, 1000, true), None, "the head at its end mark: the same fall");
+        assert_eq!(a.sample(100, 1000, false), Some(false));
+        assert_eq!(a.sample(100, 1000, false), None);
+        assert_eq!(a.sample(0, 1000, false), Some(true), "none free by the bytes");
+    }
+
+    /// A count of the pool's bytes as the watch makes it, copy and count:
+    /// cheap at four times a second.
+    #[test]
+    fn a_count_is_cheap() {
+        let source: Vec<u8> = (0..40_000u32).map(|i| (i.wrapping_mul(0x9E37_79B9) >> 31) as u8).collect();
+        let mut copied = vec![0u8; source.len()];
+        let began = Instant::now();
+        let passes = 200;
+        let mut last = 0;
+        for _ in 0..passes {
+            assert!(copy(source.as_ptr() as usize, &mut copied));
+            last = taken(std::hint::black_box(&copied));
+        }
+        let each = began.elapsed() / passes;
+        assert_eq!(last, source.iter().filter(|&&b| b & 1 != 0).count() as u32);
+        println!("record pool count of 40,000 bytes: {} us", each.as_micros());
+        assert!(each < Duration::from_millis(20), "{each:?} a count");
     }
 }

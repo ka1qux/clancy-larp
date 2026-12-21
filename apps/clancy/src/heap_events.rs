@@ -1172,6 +1172,12 @@ extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a
 /// Rebuilds the 48-byte record pool could not give a record to ([`record_rebuilt`]).
 static RECORDS_KEPT: AtomicU64 = AtomicU64::new(0);
 
+/// The rebuilds held back so far because the record pool was empty (the
+/// record pool's watch says how many a minute).
+pub(crate) fn records_waited() -> u64 {
+    RECORDS_KEPT.load(Ordering::Relaxed)
+}
+
 /// In the record pool's descriptor: the word whose low 17 bits are the head
 /// of its free list (`0x1FFFF`: the end mark, no free record).
 const RECORD_POOL_HEAD_AT: usize = 0x18;
