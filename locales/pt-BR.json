@@ -20,7 +20,7 @@
         "autoconfig.effect.upscaler": "Outro upscaler, o desta placa: bordas e movimento ficam um pouco diferentes.",
         "autoconfig.note.close": "Cerca de {0} fps: no limite da meta, pode não se manter em lugares mais pesados.",
         "autoconfig.note.costs_other": "Os custos foram medidos numa RX 7800 XT a 2560x1440, uma rodada cada. Neste PC ({0}, {1}) eles são uma estimativa.",
-        "autoconfig.note.costs_same": "Os custos foram medidos neste modelo de placa e nesta resolução, uma rodada cada: outros lugares do jogo custam diferente.",
+        "autoconfig.note.costs_same": "Os custos foram medidos neste modelo de placa e nesta resolução (RX 7800 XT, 2560x1440), uma rodada cada: outros lugares do jogo custam diferente.",
         "autoconfig.note.cpu": "Aqui o processador ou o jogo segura o fps: baixar opções gráficas não o aumentaria.",
         "autoconfig.note.cpu_unknown": "Com a placa aliviada, o processador pode segurar o fps abaixo do previsto.",
         "autoconfig.note.fg_not_counted": "A geração de quadros estava ligada: os fps aqui são os quadros do próprio jogo, sem contar os gerados.",

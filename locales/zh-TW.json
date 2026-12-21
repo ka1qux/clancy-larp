@@ -23,7 +23,7 @@
         "autoconfig.effect.upscaler": "換用適合這張顯示卡的升頻技術：邊緣和動態看起來略有不同。",
         "autoconfig.note.close": "約 {0} fps：剛好在目標邊緣，在負載更高的地方可能維持不住。",
         "autoconfig.note.costs_other": "這些開銷是在 RX 7800 XT、2560x1440 下各測一次得到的。在這台電腦上（{0}，{1}）只是估計。",
-        "autoconfig.note.costs_same": "這些開銷是在這一型號的顯示卡和這一解析度下各測一次得到的：遊戲中其他地方的開銷會不同。",
+        "autoconfig.note.costs_same": "這些開銷是在這一型號的顯示卡和這一解析度（RX 7800 XT、2560x1440）下各測一次得到的：遊戲中其他地方的開銷會不同。",
         "autoconfig.note.cpu": "這裡是處理器或遊戲本身限制了影格率：降低圖形選項不會提高影格率。",
         "autoconfig.note.cpu_unknown": "顯示卡負擔減輕後，處理器可能使影格率低於預測值。",
         "autoconfig.note.fg_not_counted": "影格生成當時為開啟狀態：這裡的 fps 是遊戲本身的影格，不計入生成的影格。",

@@ -24,7 +24,7 @@
         "autoconfig.effect.upscaler": "换用适合这张显卡的超分辨率：边缘和动态看起来略有不同。",
         "autoconfig.note.close": "约 {0} fps：刚好在目标边缘，在负载更高的地方可能保持不住。",
         "autoconfig.note.costs_other": "这些开销是在 RX 7800 XT、2560x1440 下各测一次得到的。在这台电脑上（{0}，{1}）只是估计。",
-        "autoconfig.note.costs_same": "这些开销是在这一型号的显卡和这一分辨率下各测一次得到的：游戏中其他地方的开销会不同。",
+        "autoconfig.note.costs_same": "这些开销是在这一型号的显卡和这一分辨率（RX 7800 XT、2560x1440）下各测一次得到的：游戏中其他地方的开销会不同。",
         "autoconfig.note.cpu": "这里是处理器或游戏本身限制了帧率：降低图形选项不会提高帧率。",
         "autoconfig.note.cpu_unknown": "显卡负担减轻后，处理器可能使帧率低于预测值。",
         "autoconfig.note.fg_not_counted": "帧生成当时处于开启状态：这里的 fps 是游戏自身的帧，不计入生成的帧。",

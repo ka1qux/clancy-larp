@@ -21,7 +21,7 @@
         "autoconfig.effect.upscaler": "Another upscaler, the one for this card: edges and motion look a little different.",
         "autoconfig.note.close": "About {0} fps: on the edge of the target, it may not hold in heavier places.",
         "autoconfig.note.costs_other": "The costs were measured on an RX 7800 XT at 2560x1440, one run each. On this PC ({0}, {1}) they are an estimate.",
-        "autoconfig.note.costs_same": "The costs were measured on this card’s model at this resolution, one run each: other places in the game cost otherwise.",
+        "autoconfig.note.costs_same": "The costs were measured on this card’s model at this resolution (RX 7800 XT, 2560x1440), one run each: other places in the game cost otherwise.",
         "autoconfig.note.cpu": "The processor or the game holds the frame rate here: lower graphics options would not raise it.",
         "autoconfig.note.cpu_unknown": "With the card freed, the processor may hold the frame rate below the prediction.",
         "autoconfig.note.fg_not_counted": "Frame generation was on: the frame rates here are the game’s own frames, and generated ones are not counted.",

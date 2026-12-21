@@ -24,7 +24,7 @@
         "autoconfig.effect.upscaler": "Ein anderer Upscaler, der für diese Karte: Kanten und Bewegung sehen etwas anders aus.",
         "autoconfig.note.close": "Etwa {0} fps: am Rand des Ziels, an aufwendigeren Orten hält es vielleicht nicht.",
         "autoconfig.note.costs_other": "Die Kosten wurden auf einer RX 7800 XT bei 2560x1440 gemessen, je ein Lauf. Auf diesem PC ({0}, {1}) sind sie eine Schätzung.",
-        "autoconfig.note.costs_same": "Die Kosten wurden auf diesem Kartenmodell bei dieser Auflösung gemessen, je ein Lauf: Andere Orte im Spiel kosten anders.",
+        "autoconfig.note.costs_same": "Die Kosten wurden auf diesem Kartenmodell bei dieser Auflösung (RX 7800 XT, 2560x1440) gemessen, je ein Lauf: Andere Orte im Spiel kosten anders.",
         "autoconfig.note.cpu": "Hier begrenzt der Prozessor oder das Spiel die Bildrate: Niedrigere Grafikoptionen würden sie nicht erhöhen.",
         "autoconfig.note.cpu_unknown": "Ist die Karte entlastet, kann der Prozessor die Bildrate unter der Vorhersage halten.",
         "autoconfig.note.fg_not_counted": "Die Bildgenerierung war an: Die Bildraten hier sind die eigenen Bilder des Spiels, generierte zählen nicht.",

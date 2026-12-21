@@ -21,7 +21,7 @@
         "autoconfig.effect.upscaler": "Başka bir ölçekleyici, bu kartınki: kenarlar ve hareket biraz farklı görünür.",
         "autoconfig.note.close": "Yaklaşık {0} fps: hedefin sınırında, daha ağır yerlerde korunamayabilir.",
         "autoconfig.note.costs_other": "Maliyetler 2560x1440’ta bir RX 7800 XT üzerinde, birer turda ölçüldü. Bu bilgisayarda ({0}, {1}) bunlar bir tahmindir.",
-        "autoconfig.note.costs_same": "Maliyetler bu kart modelinde ve bu çözünürlükte, birer turda ölçüldü: oyunun başka yerleri farklı tutar.",
+        "autoconfig.note.costs_same": "Maliyetler bu kart modelinde ve bu çözünürlükte (RX 7800 XT, 2560x1440), birer turda ölçüldü: oyunun başka yerleri farklı tutar.",
         "autoconfig.note.cpu": "Burada kare hızını işlemci ya da oyun sınırlıyor: grafik seçeneklerini düşürmek onu artırmaz.",
         "autoconfig.note.cpu_unknown": "Kart rahatlayınca işlemci, kare hızını tahminin altında tutabilir.",
         "autoconfig.note.fg_not_counted": "Kare üretimi açıktı: buradaki fps oyunun kendi kareleridir, üretilenler sayılmaz.",

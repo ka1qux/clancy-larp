@@ -20,7 +20,7 @@
         "autoconfig.effect.upscaler": "Inny upscaler, właściwy dla tej karty: krawędzie i ruch wyglądają nieco inaczej.",
         "autoconfig.note.close": "Około {0} fps: na granicy celu, w cięższych miejscach może się nie utrzymać.",
         "autoconfig.note.costs_other": "Koszty zmierzono na RX 7800 XT w 2560x1440, po jednym przebiegu. Na tym komputerze ({0}, {1}) są szacunkiem.",
-        "autoconfig.note.costs_same": "Koszty zmierzono na tym modelu karty w tej rozdzielczości, po jednym przebiegu: inne miejsca w grze kosztują inaczej.",
+        "autoconfig.note.costs_same": "Koszty zmierzono na tym modelu karty w tej rozdzielczości (RX 7800 XT, 2560x1440), po jednym przebiegu: inne miejsca w grze kosztują inaczej.",
         "autoconfig.note.cpu": "Tutaj liczbę klatek ogranicza procesor lub gra: niższe opcje grafiki jej nie zwiększą.",
         "autoconfig.note.cpu_unknown": "Po odciążeniu karty procesor może utrzymać liczbę klatek poniżej przewidywanej.",
         "autoconfig.note.fg_not_counted": "Generowanie klatek było włączone: podane fps to własne klatki gry, bez generowanych.",

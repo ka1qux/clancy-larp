@@ -22,7 +22,7 @@
         "autoconfig.effect.upscaler": "Otro escalador, el de esta tarjeta: los bordes y el movimiento se ven un poco distintos.",
         "autoconfig.note.close": "Unos {0} fps: al límite del objetivo, puede no mantenerse en lugares más pesados.",
         "autoconfig.note.costs_other": "Los costes se midieron en una RX 7800 XT a 2560x1440, una prueba cada uno. En este PC ({0}, {1}) son una estimación.",
-        "autoconfig.note.costs_same": "Los costes se midieron en este modelo de tarjeta y a esta resolución, una prueba cada uno: otros lugares del juego cuestan distinto.",
+        "autoconfig.note.costs_same": "Los costes se midieron en este modelo de tarjeta y a esta resolución (RX 7800 XT, 2560x1440), una prueba cada uno: otros lugares del juego cuestan distinto.",
         "autoconfig.note.cpu": "Aquí el procesador o el juego limita los fps: bajar opciones gráficas no los subiría.",
         "autoconfig.note.cpu_unknown": "Con la tarjeta más libre, el procesador puede limitar los fps por debajo de lo previsto.",
         "autoconfig.note.fg_not_counted": "La generación de fotogramas estaba activada: los fps de aquí son los fotogramas del propio juego, sin contar los generados.",
