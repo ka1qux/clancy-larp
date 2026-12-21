@@ -65,6 +65,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("metrics", "off"),
     ("pipelines_all", "off"),
     ("pipeline_wait", "off"),
+    // The most threads that compile shaders (`CLANCY_SHADER_THREADS`): 0 is the layer's own count.
+    ("shader_threads", "0"),
     ("priority", "on"),
     ("mmcss", "on"),
     ("priority_version", PRIORITY_VERSION),

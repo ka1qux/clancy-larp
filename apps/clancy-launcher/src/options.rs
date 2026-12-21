@@ -122,7 +122,7 @@ pub fn parse(text: &str) -> Option<Catalog> {
 }
 
 /// The language `clancy.exe` is asked for, for one of the launcher's.
-fn clancy_language(code: &str) -> &str {
+pub fn clancy_language(code: &str) -> &str {
     if code == "pt" { "pt-BR" } else { code }
 }
 

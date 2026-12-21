@@ -339,6 +339,47 @@ pub fn helper_output(cmd: &mut std::process::Command) -> std::io::Result<std::pr
     child.wait_with_output()
 }
 
+/// [`helper_output`] with a deadline: stdout and stderr read on threads of their own (at most `max`
+/// bytes kept of each, the rest read and dropped, so that the helper never blocks on a full pipe),
+/// and the helper ended where it has not by `deadline` (an error of kind `TimedOut` then).
+pub fn helper_output_within(cmd: &mut std::process::Command, deadline: std::time::Duration, max: usize) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    fn drain<R: std::io::Read + Send + 'static>(stream: Option<R>, max: usize) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let Some(mut stream) = stream else { return kept };
+            let mut buf = [0u8; 8192];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = max.saturating_sub(kept.len());
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+            }
+            kept
+        })
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child, _helper) = spawn_helper(cmd)?;
+    let out = drain(child.stdout.take(), max);
+    let err = drain(child.stderr.take(), max);
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
 /// [`std::process::Command::status`] for a helper (see [`spawn_helper`]).
 pub fn helper_status(cmd: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
     let (mut child, _helper) = spawn_helper(cmd)?;

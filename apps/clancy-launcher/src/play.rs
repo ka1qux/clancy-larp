@@ -829,6 +829,11 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.get("pipeline_wait") != "off" {
         set(&mut e, "CLANCY_PIPELINE_WAIT_MS", s.get("pipeline_wait").into());
     }
+    // The most threads that compile shaders (Advanced), in the game and in Prepare shaders alike;
+    // 0 leaves the layer's own count.
+    if let Some(n) = shader_threads(s.get("shader_threads")) {
+        set(&mut e, "CLANCY_SHADER_THREADS", n.to_string());
+    }
     // The Mods page's switch: no mod of the mods folders loaded (`clancy.exe`'s `load_mods`).
     if !s.on("mods") {
         set(&mut e, "CLANCY_NO_MODS", "1".into());
@@ -859,6 +864,35 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         }
     }
     e
+}
+
+/// The shader threads a choice asks for: a number over 0; `0` (automatic) and anything else none.
+pub fn shader_threads(value: &str) -> Option<u32> {
+    value.trim().parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+/// The environment of the game's start ([`environment`]) for a command `clancy.exe` runs for the
+/// launcher (the keys' catalogue and their writes, what it can do): it finds the game's files as
+/// the game does (`CLANCY_GAME_DIR`, `CLANCY_DATA_DIR`). What is only for a running game is left
+/// out: the metrics file (a command must not start one), the process priority and the Games task.
+pub fn helper_environment(s: &Settings, layer: &Layer) -> Vec<(String, String)> {
+    const GAME_ONLY: [&str; 3] = ["CLANCY_METRICS", "CLANCY_PRIORITY", "CLANCY_MMCSS"];
+    let mut e = environment(s, layer, crate::paths::title_id(s.get("game_dir")).is_some(), &crate::paths::stamp_now());
+    e.retain(|(k, _)| !GAME_ONLY.iter().any(|g| k.eq_ignore_ascii_case(g)));
+    e
+}
+
+/// `cmd` with the environment `env`, as the game gets it: the launcher's own `CLANCY_*` variables
+/// are not passed on, only those of `env`.
+pub fn with_environment(cmd: &mut std::process::Command, env: &[(String, String)]) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("CLANCY_") {
+            cmd.env_remove(&k);
+        }
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
 }
 
 /// The game's command line after `clancy.exe`.
@@ -980,14 +1014,7 @@ fn launch(s: &Settings, layer: &Layer, preload: bool) -> anyhow::Result<(Vec<Str
     let mut cmd = std::process::Command::new(&layer.exe);
     cmd.args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
     // The launcher's own CLANCY_* variables are not passed on: only what it sets.
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().to_ascii_uppercase().starts_with("CLANCY_") {
-            cmd.env_remove(&k);
-        }
-    }
-    for (k, v) in &env {
-        cmd.env(k, v);
-    }
+    with_environment(&mut cmd, &env);
     let child = cmd.spawn()?;
     Ok((unwritten, child))
 }
@@ -1472,6 +1499,41 @@ mod tests {
         s.set("mods", "off");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         assert!(e.iter().any(|(n, v)| n == "CLANCY_NO_MODS" && v == "1"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The cores for compiling shaders (Advanced) reach the game, and Prepare shaders (the same
+    /// environment, [`launch`]), only where a number of them was chosen: 0 is the layer's own count.
+    #[test]
+    fn the_shader_threads_are_passed_only_when_not_automatic() {
+        let d = scratch("shader-threads");
+        let layer = layer_in(&d, false, false);
+        let threads = |s: &Settings| environment(s, &layer, true, "20260101-000000").into_iter().find(|(n, _)| n == "CLANCY_SHADER_THREADS").map(|(_, v)| v);
+        let mut s = Settings::default();
+        assert_eq!(s.get("shader_threads"), "0");
+        assert_eq!(threads(&s), None);
+        s.set("shader_threads", "4");
+        assert_eq!(threads(&s).as_deref(), Some("4"));
+        s.set("shader_threads", "16");
+        assert_eq!(threads(&s).as_deref(), Some("16"));
+        // Not a number (a hand-edited file): automatic.
+        for odd in ["", "all", "-2", "0"] {
+            s.set("shader_threads", odd);
+            assert_eq!(threads(&s), None, "{odd:?}");
+        }
+        // The commands the launcher asks of clancy.exe get the same environment.
+        s.set("shader_threads", "6");
+        assert!(helper_environment(&s, &layer).iter().any(|(n, v)| n == "CLANCY_SHADER_THREADS" && v == "6"));
+        // But not what only a running game takes: the metrics file, the priority, the Games task.
+        s.set("metrics", "on");
+        s.set("priority", "on");
+        s.set("mmcss", "on");
+        s.set("extra", "CLANCY_METRICS=x.csv");
+        let game = environment(&s, &layer, true, "20260101-000000");
+        assert!(["CLANCY_METRICS", "CLANCY_PRIORITY", "CLANCY_MMCSS"].iter().all(|k| game.iter().any(|(n, _)| n == k)));
+        let helper = helper_environment(&s, &layer);
+        assert!(!helper.iter().any(|(n, _)| ["CLANCY_METRICS", "CLANCY_PRIORITY", "CLANCY_MMCSS"].contains(&n.as_str())), "{helper:?}");
+        assert!(helper.iter().any(|(n, _)| n == "CLANCY_DATA_DIR"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
