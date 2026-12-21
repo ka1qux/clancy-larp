@@ -1,30 +1,51 @@
-//! The Mods page.
+//! The Mods page, and the frame generation tools of Graphics (OptiScaler, MFG Unlocker, DLSS INT8).
 
 use super::*;
 
 impl App {
-    /// The mods `clancy.exe` loads from its mods folders, each with its switch (a mod turned off
-    /// is renamed to `.off`), the switch for all of them, and the folder.
-    pub(super) fn page_mods(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn page_game_mods(&mut self, ui: &mut egui::Ui) {
+        match self.root.layer.clone() {
+            Some(layer) => {
+                self.native_keys_card(ui);
+                self.mods_group(ui, &layer);
+            }
+            None => banner(ui, self.t("m_no_layer"), true),
+        }
+        self.store_group(ui);
+    }
+
+    /// What is in the mods folders and what is installed for frame generation, read once a visit of
+    /// the page that shows it (again after a change).
+    fn mods_seen(&mut self, layer: &paths::Layer) -> ModsView {
+        if let Some(v) = &self.mods_view {
+            return v.clone();
+        }
+        let dirs = mods::dirs(layer);
+        let list = mods::list(&dirs);
+        let log = std::fs::read(layer.home.join("logs").join("play.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin), int8: dlssint8::state(&layer.bin) };
+        self.mods_view = Some(v.clone());
+        v
+    }
+
+    /// The frame generation tools, at the end of Graphics' upscaling: OptiScaler, MFG Unlocker and
+    /// DLSS INT8.
+    pub(super) fn frame_tools(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_fg_tools"), false);
         let Some(layer) = self.root.layer.clone() else {
             banner(ui, self.t("m_no_layer"), true);
             return;
         };
-        let view = match &self.mods_view {
-            Some(v) => v.clone(),
-            None => {
-                let dirs = mods::dirs(&layer);
-                let list = mods::list(&dirs);
-                let log = std::fs::read(layer.home.join("logs").join("play.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin), int8: dlssint8::state(&layer.bin) };
-                self.mods_view = Some(v.clone());
-                v
-            }
-        };
+        let view = self.mods_seen(&layer);
         self.optiscaler_cards(ui, &layer, &view.opti);
         let unlocker = view.opti.manifest.unlocker.is_some() || !view.opti.foreign_unlocker.is_empty();
         self.dlss_int8_cards(ui, &layer, &view.int8, unlocker);
-        self.native_keys_card(ui);
+    }
+
+    /// The mods `clancy.exe` loads from its mods folders, each with its switch (a mod turned off
+    /// is renamed to `.off`), the switch for all of them, and the folder.
+    fn mods_group(&mut self, ui: &mut egui::Ui, layer: &paths::Layer) {
+        let view = self.mods_seen(layer);
         head(ui, self.t("grp_mods"), false);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
         let keys = ["b_open", "b_refresh"];
@@ -69,7 +90,7 @@ impl App {
         }
         match act {
             "open" => {
-                let dir = mods::main_dir(&layer);
+                let dir = mods::main_dir(layer);
                 let _ = std::fs::create_dir_all(&dir);
                 paths::open(&dir.display().to_string());
             }
@@ -94,7 +115,6 @@ impl App {
     /// installed: it can always be turned off.
     pub(super) fn optiscaler_cards(&mut self, ui: &mut egui::Ui, layer: &paths::Layer, st: &optiscaler::State) {
         use optiscaler::Part;
-        head(ui, self.t("grp_fg_tools"), true);
         let busy = self.task.is_some();
         let (on_word, off_word) = (self.t("on"), self.t("off"));
         let installed = st.manifest.optiscaler.is_some();
@@ -305,7 +325,7 @@ impl App {
     /// The native keyboard and mouse controls, an optional mod for keyboard and mouse players
     /// (with them the game does not switch to a controller): set up or taken out by the switch.
     fn native_keys_card(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_native_keys"), false);
+        head(ui, self.t("grp_native_keys"), true);
         let was = self.s.on("native_keys");
         // Off while PLAY lacks something (Home's status, linked) or a download works.
         let off: Off = if !self.ok() {
@@ -322,5 +342,36 @@ impl App {
             self.keys_tried = true;
             self.start_task(Work::NativeKeys(self.s.on("native_keys"), false));
         }
+    }
+
+    /// What the offline store says is owned.
+    fn store_group(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_store"), false);
+        self.toggle_card(ui, "store_ultimate", "store_ultimate", "store_ultimate_note", true);
+        self.toggle_card(ui, "store_vice_city", "store_vice_city", "store_vice_city_note", true);
+        let mut store_owned = self.s.get("store_owned").to_owned();
+        let mut store_focused = false;
+        let owned = egui::Frame::new()
+            .fill(c::CARD)
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(egui::Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(self.t("store_owned_title")).font(title_font()));
+                ui.add(egui::Label::new(RichText::new(self.t("store_owned_note")).font(desc()).color(c::SUB)).wrap());
+                ui.add_space(6.0);
+                let resp = ui.add_sized(
+                    vec2(ui.available_width(), 32.0),
+                    egui::TextEdit::singleline(&mut store_owned)
+                        .hint_text(self.t("store_owned_hint"))
+                        .font(body())
+                        .align(Align2::LEFT_CENTER)
+                        .margin(vec2(10.0, 6.0)),
+                );
+                store_focused = resp.has_focus();
+            });
+        seek(ui, self.t("store_owned_title"), owned.response.rect, false);
+        ui.add_space(4.0);
+        self.s.set("store_owned", if store_focused { store_owned.as_str() } else { store_owned.trim() });
     }
 }
