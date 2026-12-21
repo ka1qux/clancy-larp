@@ -5294,6 +5294,7 @@ mod mip_change_tests {
             made: OnceLock::new(),
             making: Mutex::new(()),
             ahead: OnceLock::new(),
+            ahead_by: AtomicU8::new(Maker::Ahead as u8),
             kind: MIP_HANDLE,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
