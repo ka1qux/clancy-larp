@@ -21,8 +21,11 @@ mod windows {
     /// The exit code the crashed process ends with (the device's removal).
     const EXIT: u32 = 0x887A_0005;
     /// The names of the DLLs a mod takes in a game's folder.
-    const MOD_NAMES: [&str; 8] =
-        ["dxgi.dll", "version.dll", "winmm.dll", "dinput8.dll", "winhttp.dll", "vcruntime140.dll", "bcryptprimitives.dll", "dbghelp.dll"];
+    /// `ucrtbase.dll` too: the C runtime's API sets lead to it, and it is no known DLL.
+    const MOD_NAMES: [&str; 9] = [
+        "dxgi.dll", "version.dll", "winmm.dll", "dinput8.dll", "winhttp.dll", "vcruntime140.dll", "bcryptprimitives.dll",
+        "dbghelp.dll", "ucrtbase.dll",
+    ];
 
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();

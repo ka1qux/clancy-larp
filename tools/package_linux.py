@@ -50,7 +50,7 @@ def main():
         mode, _, blob = meta.split()
         files[path] = (git(repo, "cat-file", "blob", blob), int(mode, 8))
     files["README-LINUX.md"] = (git(repo, "show", f"{rev}:docs/linux.md"), 0o100644)
-    for must in ("bin/clancy.exe", "linux/run.sh", "linux/setup.sh", "LICENSE", "NOTICE"):
+    for must in ("bin/clancy.exe", "bin/clancy-crash-dump.exe", "linux/run.sh", "linux/setup.sh", "LICENSE", "NOTICE"):
         if must not in files:
             sys.exit(f"missing from the package: {must}")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

@@ -69,7 +69,7 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateEventW, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess, GetProcessId, HIGH_PRIORITY_CLASS,
     INFINITE, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_BASIC_INFORMATION,
-    PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME,
+    PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME,
     PROCESS_TERMINATE, PROCESS_VM_READ, ResumeThread, STARTUPINFOEXW, SetEvent, SetThreadPriority,
     THREAD_PRIORITY_TIME_CRITICAL, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
@@ -96,10 +96,9 @@ pub const HELPER: &str = "crash-dump";
 /// The only file name the helper writes (with `.part` while it does).
 const DUMP_NAME: &str = "crash.dmp";
 /// What the helper may do to the crashed process: read it, suspend and
-/// end it, and put it in a job.
+/// end it, and put it in a job; nothing more (not take its handles).
 const RIGHTS: u32 = PROCESS_QUERY_INFORMATION
     | PROCESS_VM_READ
-    | PROCESS_DUP_HANDLE
     | PROCESS_SUSPEND_RESUME
     | PROCESS_TERMINATE
     | PROCESS_SET_QUOTA;

@@ -380,8 +380,9 @@ impl Redactor {
         while let Some(c) = line[at..].chars().next() {
             let mut next = at + c.len_utf8();
             let free = !before.is_some_and(|b| b.is_ascii_alphanumeric() || (sep(c) && (sep(b) || matches!(b, '.' | '_' | ')'))));
-            // An address's `//host/` is no path, save a file's (`file://host/`).
-            let url = before == Some(':') && line[at..].starts_with("//") && !line[..at].to_ascii_lowercase().ends_with("file:");
+            // A web address's `//host/` is no path; any other's is (`file:`, `smb:`, `ftp:`...).
+            let web = ["http:", "https:"].iter().any(|s| line[..at].to_ascii_lowercase().ends_with(s));
+            let url = before == Some(':') && line[at..].starts_with("//") && web;
             let free = free && !url;
             if free && let Some(body) = path_start(line, at) {
                 if let Some((root, to)) = self.roots.iter().find_map(|r| Some((r, r.end(line, at)?))) {
@@ -413,7 +414,9 @@ fn name_end(line: &str, at: usize, name: &[Letter], anywhere: bool) -> Option<us
             continue;
         }
         let Some(&(w, foreign)) = next else {
-            return (anywhere || !letter(c) || last.is_lowercase() && c.is_uppercase()).then_some(end);
+            // (A word also ends where small letters follow capitals: `KAIQUhelper`.)
+            let case_turns = last.is_lowercase() && c.is_uppercase() || last.is_uppercase() && c.is_lowercase();
+            return (anywhere || !letter(c) || case_turns).then_some(end);
         };
         if fold(c) != w && !(foreign && c == '\u{fffd}') {
             return None;
@@ -737,6 +740,7 @@ mod tests {
             ("share //NAS-CASA/Jogos/GTA V ok", "share <path>"),
             ("share //NAS-CASA/Jogos/x.rpf ok", "share <path> ok"),
             ("at file://NAS-CASA/share/x.ini", "at file:<path>"),
+            ("at smb://NAS-CASA/Jogos/x.rpf ok", "at smb:<path> ok"),
             (r"Breakpad:c:\code\xbox\a.cc:12:said", "Breakpad:<path>:12:said"),
             (r"%APPDATA%\Maria\x.ini", "<path>"),
             (r"folder D:\Maria Silva", "folder <path>"),
@@ -790,6 +794,9 @@ mod tests {
         assert_eq!(r.text("alice2024 Alice_x _ALICE 7QK2M1"), "<user>2024 <user>_x _<user> <pc>");
         assert_eq!(r.text("Alicea Malice desktop"), "Alicea Malice desktop");
         assert_eq!(r.text("AliceMod.asi Malice"), "<user>Mod.asi Malice");
+        // A one-word name in capitals glued to small letters.
+        let k = Redactor::new(Some(r"C:\Users\kaiqu"), None, None, &Folders::default());
+        assert_eq!(k.text("KAIQUhelper.dll JOAOmod kaiquhelper"), "<user>helper.dll JOAOmod kaiquhelper");
         // A name of several words, written together, wherever it stands.
         let m = Redactor::new(Some(r"C:\Users\majos"), Some("Maria José"), Some("PC-DA-MARIA"), &Folders::default());
         for (line, want) in [
