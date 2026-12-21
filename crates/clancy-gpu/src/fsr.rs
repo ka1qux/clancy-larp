@@ -168,6 +168,10 @@ pub fn prepare(library: ffx::Library) -> Result<String, String> {
             if ffx::versions(library, ffx::CREATE_UPSCALE).is_empty() {
                 return Err(format!("the FidelityFX runtime offers no upscaler on this device ({line})"));
             }
+            if library == ffx::Library::Amd {
+                // The versions listed, the upscaler library is loaded: FSR 4's model, if asked.
+                crate::fsr4model::install();
+            }
             Ok(line)
         })
         .clone()
@@ -472,6 +476,8 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
         }
     };
     memory("right before the upscaler's FidelityFX context is made");
+    // FSR 4's support checks asked so far: those asked while it is made say its model.
+    let checks_before = crate::fsr4model::asked_so_far();
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
     let mut result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
@@ -507,6 +513,7 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
     CREATED.fetch_add(1, Relaxed);
     crate::sessionwatch::made(crate::sessionwatch::Made::Upscaler, 0);
     let running = ffx::provider(library, &mut context);
+    let held = context_memory(api, &mut context);
     tracing::info!(
         flags = format_args!("{:#x}", create.flags),
         title_flags = format_args!("{:#x}", title.flags),
@@ -520,8 +527,15 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
+        context_mb = held.map_or("?".to_owned(), |[total, _]| format!("{:.1}", total as f64 / 1048576.0)),
+        aliasable_mb = held.map_or("?".to_owned(), |[_, aliasable]| format!("{:.1}", aliasable as f64 / 1048576.0)),
         "{name}: the title's upscaler context made"
     );
+    if library == ffx::Library::Amd
+        && let Some(line) = crate::fsr4model::report(checks_before, context)
+    {
+        tracing::info!("FSR 4 model: {line}");
+    }
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
     (Context { runtime: Some(Arc::new(Runtime {
             library,
@@ -530,6 +544,24 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
             max_render: title.max_render,
             max_upscale: title.max_upscale,
         })) }, ffx::OK)
+}
+
+/// `ffxQueryDescUpscaleGetGPUMemoryUsage`: what a context holds of the
+/// card's memory, written to `usage` (`FfxApiEffectMemoryUsage`: the total,
+/// and the part that may be aliased, in bytes).
+#[repr(C)]
+struct GpuMemory {
+    header: Header,
+    usage: *mut [u64; 2],
+}
+
+/// The card memory a made context holds (total, aliasable), as the runtime
+/// answers; None where it does not.
+fn context_memory(api: &ffx::Api, context: &mut ffx::Context) -> Option<[u64; 2]> {
+    let mut usage = [0u64; 2];
+    let mut q = GpuMemory { header: Header::new(ffx::QUERY_UPSCALE_GPU_MEMORY), usage: &mut usage };
+    // SAFETY: a context the runtime made and a description of the type it names, alive for the call.
+    (unsafe { (api.query)(context, &mut q.header) } == ffx::OK).then_some(usage)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
