@@ -336,10 +336,11 @@ mod tests {
         buf[start + 9 * 0x30 + 0x0F] = 0;
         buf[start + 8 * 0x30 + 0x0F] = 0;
         let all = records(&h, reader(&buf, h.buffer)).unwrap();
-        let (kill, left) = oldest(&all, 0x60);
+        // Eight live records of 0x30: down to six, the two oldest live go.
+        let (kill, left) = oldest(&all, 0x30 * 6);
         assert_eq!(kill, [all[7].0, all[6].0]);
-        assert_eq!(left, 0x60 * 3);
-        let (kill, left) = oldest(&all, 0x60 * 2);
+        assert_eq!(left, 0x30 * 6);
+        let (kill, left) = oldest(&all, 0x60);
         assert_eq!((kill.len(), left), (6, 0x60));
     }
 
