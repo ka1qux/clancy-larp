@@ -312,13 +312,10 @@ pub fn xess_hint() -> String {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
-    // Intel's swap chain generates in this run (`crate::xefg`, chosen at the start): the F10 entries for frame
-    // generation wait until a run without it.
+    // Intel's swap chain generates in this run (`crate::xefg`, chosen at the start) and follows the count; the other
+    // generators wait until a run without it.
     if crate::xefg::presents() {
-        return match crate::xefg::status() {
-            Some((version, shown)) => clancy_core::i18n::format("status.xess_on", &[&version, &shown]),
-            None => clancy_core::i18n::text("status.xess_waiting").to_owned(),
-        };
+        return crate::xefg::menu_status();
     }
     let asked = asked();
     if asked == 0 {
@@ -1076,7 +1073,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`), Intel's (`crate::xefg`),
     // and Reflex 2 Frame Warp (`crate::latewarp`) take the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::on() && !crate::latewarp::active() {
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::takes_inputs() && !crate::latewarp::active() {
         return;
     }
     let _zone = clancy_tracy::zone!("frame generation: copy the frame's inputs");

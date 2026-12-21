@@ -50,6 +50,11 @@
 //! and out of the loading screen) a present can come out of order, and
 //! vkd3d-proton then leaves it without a number.
 //!
+//! While Intel's XeSS frame generation presents, its latency library (XeLL) needs the same things, the
+//! same way, on any card: a wait before the input is read and the same six markers, by the number the
+//! frame is presented under. It is given them here in the driver's place ([`To::Xell`],
+//! `crate::xefg`), and Reflex is off: only one of the two may hold the title.
+//!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
 //! settings, at the start and from its menu while the title runs. What is
@@ -153,6 +158,9 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
+    if crate::xefg::carries() {
+        return clancy_core::i18n::text("status.reflex_xell").to_owned();
+    }
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         return clancy_core::i18n::text("status.reflex_next_frame").to_owned();
@@ -208,11 +216,44 @@ fn effective_mode(
 /// The mode asked for; at least on while NVIDIA frame generation (Streamline
 /// or direct NGX DLSS-G) generates frames, which needs Reflex.
 fn wanted_now() -> u8 {
+    if crate::xefg::carries() {
+        return Mode::Off as u8;
+    }
     let is_nvidia = crate::host::host().is_some_and(|h| h.reports_nvidia());
     let streamline_fg = crate::slfg::live() && crate::dlssfg::asked_count() != 0;
     let ngx_fg = is_nvidia && crate::dlssfg::ngx_fg_active();
     let guard_tripped = SLEEP_GUARD_TRIPPED.load(Relaxed);
     effective_mode(WANTED.load(Relaxed), is_nvidia, streamline_fg, ngx_fg, guard_tripped)
+}
+
+/// What is given the wait and the markers.
+#[derive(Clone, Copy)]
+enum To {
+    Driver(&'static Api),
+    /// Intel's XeLL (`crate::xefg`), or its count of the time to the present alone.
+    Xell,
+}
+
+fn to() -> Option<To> {
+    if !crate::xefg::carries() {
+        return api().map(To::Driver);
+    }
+    // On from before Intel's swap chain was made: off now.
+    if ACTIVE.load(Relaxed) {
+        give(Mode::Off as u8);
+    }
+    Some(To::Xell)
+}
+
+/// `frame` begins with no tick of its own, or with one from before XeLL was there: XeLL has its wait and an empty
+/// simulation all the same, or it would not know the number.
+fn begin_late(to: To, frame: u64) {
+    if matches!(to, To::Xell) && !crate::xefg::has_begun(frame) {
+        crate::xefg::sleep_before(frame);
+        crate::xefg::begins(frame, false);
+        mark(to, frame, Kind::SimulationStart);
+        mark(to, frame, Kind::SimulationEnd);
+    }
 }
 
 fn api() -> Option<&'static Api> {
@@ -405,7 +446,11 @@ pub fn handle_window_message(message: u32) -> bool {
     }
 }
 
-fn mark(api: &Api, frame: u64, kind: Kind) {
+fn mark(to: To, frame: u64, kind: Kind) {
+    let api = match to {
+        To::Driver(api) => api,
+        To::Xell => return crate::xefg::marker(frame, kind as u32),
+    };
     if api.streamline {
         if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
             REFUSED.fetch_add(1, Relaxed);
@@ -446,43 +491,69 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    let Some(to) = to() else { return };
     let frame = number();
-    if sleep_enabled() && !SLEEP_GUARD_TRIPPED.load(Relaxed) {
-        let _zone = clancy_tracy::zone!("Reflex: the driver's sleep before the game tick");
-        let before = Instant::now();
-        let refused = if api.streamline {
-            crate::slfg::reflex_sleep(frame) != 0
-        } else {
-            // SAFETY: the host device.
-            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
-        };
-        if refused {
-            REFUSED.fetch_add(1, Relaxed);
-        }
-        let us = before.elapsed().as_micros() as u64;
-        slept(us);
-        let prev = LONG_SLEEP_STREAK.load(Relaxed);
-        let (next, trip) = sleep_guard_step(prev, us);
-        LONG_SLEEP_STREAK.store(next, Relaxed);
-        if trip && !SLEEP_GUARD_TRIPPED.swap(true, Relaxed) {
-            tracing::warn!(
-                streak = next,
-                last_ms = us / 1000,
-                streamline_fg = crate::slfg::live(),
-                "Reflex: pre-tick sleep exceeded 250 ms 3 times in a row; disabling Reflex sleep for this session"
-            );
+    match to {
+        To::Driver(api) => driver_sleep(api, frame),
+        To::Xell => {
+            let _zone = clancy_tracy::zone!("XeLL's wait before the game tick");
+            if let Some(us) = crate::xefg::sleep_before(frame) {
+                slept(us);
+                if too_long(us) {
+                    crate::xefg::untick();
+                    tracing::warn!(
+                        last_ms = us / 1000,
+                        "XeLL: its wait before the game tick was over 250 ms 3 times in a row; it waits at the present for the rest of this session"
+                    );
+                }
+            }
+            crate::xefg::begins(frame, true);
         }
     }
     TICK.store(frame, Relaxed);
-    mark(api, frame, Kind::SimulationStart);
-    ping(api, frame);
+    mark(to, frame, Kind::SimulationStart);
+    ping(to, frame);
+}
+
+/// Counts a wait of `us` microseconds for the sleep guard: whether it is the one that trips it.
+fn too_long(us: u64) -> bool {
+    let (next, trip) = sleep_guard_step(LONG_SLEEP_STREAK.load(Relaxed), us);
+    LONG_SLEEP_STREAK.store(if trip { 0 } else { next }, Relaxed);
+    trip
+}
+
+/// The driver's sleep before `frame`, unless it is turned off.
+fn driver_sleep(api: &Api, frame: u64) {
+    if !sleep_enabled() || SLEEP_GUARD_TRIPPED.load(Relaxed) {
+        return;
+    }
+    let _zone = clancy_tracy::zone!("Reflex: the driver's sleep before the game tick");
+    let before = Instant::now();
+    let refused = if api.streamline {
+        crate::slfg::reflex_sleep(frame) != 0
+    } else {
+        // SAFETY: the host device.
+        unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
+    };
+    if refused {
+        REFUSED.fetch_add(1, Relaxed);
+    }
+    let us = before.elapsed().as_micros() as u64;
+    slept(us);
+    if too_long(us) && !SLEEP_GUARD_TRIPPED.swap(true, Relaxed) {
+        tracing::warn!(
+            streak = SLEEP_GUARD_LIMIT,
+            last_ms = us / 1000,
+            streamline_fg = crate::slfg::live(),
+            "Reflex: pre-tick sleep exceeded 250 ms 3 times in a row; disabling Reflex sleep for this session"
+        );
+    }
 }
 
 /// Marks a latched `PC_Latency_Stats_Ping` on `frame`, once.
-fn ping(api: &Api, frame: u64) {
-    if PENDING_PING.swap(false, AcqRel) {
-        mark(api, frame, Kind::PcLatencyPing);
+fn ping(to: To, frame: u64) {
+    if matches!(to, To::Driver(_)) && PENDING_PING.swap(false, AcqRel) {
+        mark(to, frame, Kind::PcLatencyPing);
         PINGS.fetch_add(1, Relaxed);
     }
 }
@@ -498,9 +569,9 @@ fn slept(us: u64) {
 pub fn tick_end() {
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
-        && let Some(api) = api()
+        && let Some(to) = to()
     {
-        mark(api, frame, Kind::SimulationEnd);
+        mark(to, frame, Kind::SimulationEnd);
     }
 }
 
@@ -524,7 +595,7 @@ pub fn frame_posted(token: u64) {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
-    if !ACTIVE.load(Relaxed) {
+    if !ACTIVE.load(Relaxed) && !crate::xefg::carries() {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
@@ -539,21 +610,22 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
-    let Some(api) = api() else { return };
+    let Some(to) = to() else { return };
     let frame = {
         let mut submitting = submitting();
         let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
         submitting.current = Some(frame);
         frame.0
     };
-    mark(api, frame, Kind::SubmitStart);
+    begin_late(to, frame);
+    mark(to, frame, Kind::SubmitStart);
 }
 
 /// Per-present marker state separating submission end (`SubmitEnd`) from the
 /// swap chain call (`PresentStart` / `PresentEnd`).
 ///
 /// Inactive (`frame == 0`) whenever the host is non-NVIDIA or Reflex is off,
-/// keeping non-NVIDIA present paths untouched.
+/// keeping non-NVIDIA present paths untouched, unless XeLL takes the markers.
 pub(crate) struct Present {
     frame: u64,
     submit_ended: bool,
@@ -618,39 +690,39 @@ impl Present {
 
     pub(crate) fn submit_end(&mut self) {
         if let Some(kind) = self.mark_submit_end()
-            && let Some(api) = api()
+            && let Some(to) = to()
         {
-            mark(api, self.frame, kind);
+            mark(to, self.frame, kind);
         }
     }
 
     pub(crate) fn swap_start(&mut self) {
         let (kinds, len) = self.mark_swap_start();
         if len != 0
-            && let Some(api) = api()
+            && let Some(to) = to()
         {
             for kind in kinds[..len].iter().flatten() {
                 if *kind == Kind::PresentStart {
-                    ping(api, self.frame);
+                    ping(to, self.frame);
                 }
-                mark(api, self.frame, *kind);
+                mark(to, self.frame, *kind);
             }
         }
     }
 
     pub(crate) fn swap_end(&mut self) {
         if let Some(kind) = self.mark_swap_end()
-            && let Some(api) = api()
+            && let Some(to) = to()
         {
-            mark(api, self.frame, kind);
+            mark(to, self.frame, kind);
         }
     }
 
     pub(crate) fn finish(mut self) {
         if let Some(kind) = self.finish_markers()
-            && let Some(api) = api()
+            && let Some(to) = to()
         {
-            mark(api, self.frame, kind);
+            mark(to, self.frame, kind);
         }
     }
 }
@@ -659,15 +731,17 @@ impl Present {
 /// [`crate::slfg::before_present`] sees [`presenting`], while deferring
 /// `SubmitEnd` until copy submission and `PresentStart`/`PresentEnd` around
 /// `swap_chain.Present`. Returns [`Present::inactive`] on non-NVIDIA hosts
-/// or when Reflex is off.
+/// or when Reflex is off, unless XeLL takes the markers.
 pub(crate) fn present_begin() -> Present {
-    if !crate::host::host().is_some_and(|h| h.reports_nvidia()) {
+    if !crate::xefg::carries() && !crate::host::host().is_some_and(|h| h.reports_nvidia()) {
         return Present::inactive();
     }
-    if api().is_none() {
-        return Present::inactive();
-    }
+    let Some(to) = to() else { return Present::inactive() };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    if matches!(to, To::Xell) && !crate::xefg::has_begun(frame) {
+        begin_late(to, frame);
+        mark(to, frame, Kind::SubmitStart);
+    }
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     PRESENTING.store(frame, Relaxed);
     Present {
@@ -679,11 +753,11 @@ pub(crate) fn present_begin() -> Present {
 }
 
 /// The number of the frame being presented (0: none, Reflex inactive), for
-/// Streamline's tags of it (`crate::slfg`).
+/// Streamline's tags of it (`crate::slfg`) and XeSS's (`crate::xefg`).
 static PRESENTING: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn presenting() -> u64 {
-    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
+    if ACTIVE.load(Relaxed) || crate::xefg::carries() { PRESENTING.load(Relaxed) } else { 0 }
 }
 
 /// The log's lines of what was counted since the last, while the mode is
@@ -696,6 +770,19 @@ pub(crate) fn line() {
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
     let longest = LONGEST_US.swap(0, Relaxed);
+    if crate::xefg::carries() {
+        if sleeps != 0 {
+            tracing::info!(
+                "  XeLL: {} waits before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {}, with one of their own {}",
+                sleeps,
+                slept as f64 / 1e3 / sleeps as f64,
+                longest as f64 / 1e3,
+                OF_A_TICK.swap(0, Relaxed),
+                OF_THEIR_OWN.swap(0, Relaxed),
+            );
+        }
+        return;
+    }
     if !ACTIVE.load(Relaxed) {
         return;
     }
@@ -842,6 +929,70 @@ mod tests {
         };
         assert_eq!(early.finish_markers(), Some(Kind::SubmitEnd));
         assert_eq!(early.finish_markers(), None);
+    }
+
+    /// Two frames on their way at once, as in the title: the second's tick runs while the first is submitted and
+    /// presented. XeLL gets for each number its wait first, then the six markers in order, and the present is made
+    /// under the number of its own tick.
+    #[test]
+    fn xell_gets_its_wait_and_markers_where_the_frame_is() {
+        use super::{frame_built, frame_posted, present_begin, presenting, submit_begin, tick_begin, tick_end};
+        let xell = crate::xefg::testing::Taking::new();
+        let present = || {
+            let mut p = present_begin();
+            assert!(p.is_active());
+            let id = presenting() as u32;
+            p.submit_end();
+            p.swap_start();
+            p.swap_end();
+            p.finish();
+            id
+        };
+        let first = || -> u32 { xell.taken()[0].0 };
+
+        // Frame a: its tick alone.
+        tick_begin();
+        frame_built();
+        let taken = xell.taken();
+        let a = taken[0].0;
+        assert_eq!(taken, [(a, None), (a, Some(0))]);
+        tick_end();
+        assert_eq!(xell.taken(), [(a, Some(1))]);
+        // The render thread takes a; b's tick begins before a is submitted.
+        frame_posted(0);
+        tick_begin();
+        frame_built();
+        let b = first();
+        assert!(b > a);
+        submit_begin();
+        assert_eq!(xell.taken(), [(a, Some(2))]);
+        tick_end();
+        frame_posted(0);
+        assert_eq!(xell.taken(), [(b, Some(1))]);
+        assert_eq!(present(), a);
+        assert_eq!(xell.taken(), [(a, Some(3)), (a, Some(4)), (a, Some(5))]);
+        submit_begin();
+        assert_eq!(present(), b);
+        assert_eq!(xell.taken(), [2, 3, 4, 5].map(|k| (b, Some(k))));
+
+        // A frame no tick built (a loading screen): the wait and an empty simulation where it is submitted.
+        frame_posted(0);
+        submit_begin();
+        let c = present();
+        assert!(c > b);
+        let all = [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)];
+        assert_eq!(xell.taken(), all.map(|k| (c, k)));
+        // And one presented again with no submission.
+        let d = present();
+        assert!(d > c);
+        assert_eq!(xell.taken(), all.map(|k| (d, k)));
+
+        // Given up on: nothing more goes to XeLL here, and the frames are still told apart.
+        crate::xefg::untick();
+        tick_begin();
+        tick_end();
+        assert!(present() > d);
+        assert_eq!(xell.taken(), []);
     }
 
     #[test]
