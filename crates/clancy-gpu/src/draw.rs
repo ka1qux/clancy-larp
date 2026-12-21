@@ -579,9 +579,10 @@ impl Asker {
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 
-/// Draw states' memos with answers emptied by a change of the count within
-/// a frame ([`Memo::at`]), since the start; counted only with the metrics'
-/// CSV on (`crate::descriptor::stage::counting`).
+/// Draw states' memos of buffer copies emptied (each memo once, whatever it
+/// held) by a change of the count within a frame ([`Memo::at`]), since the
+/// start; counted only with the metrics' CSV on
+/// (`crate::descriptor::stage::counting`).
 static MEMO_DROPS: AtomicU64 = AtomicU64::new(0);
 
 /// [`MEMO_DROPS`].
@@ -619,8 +620,9 @@ impl Memo {
     }
 
     /// Its answers stand at count `seq` and frame `frame`: emptied if
-    /// either moved. Answers dropped by a change of the count are counted
-    /// for the metrics' CSV ([`memo_drops`]).
+    /// either moved. A memo that held any and is emptied by a change of
+    /// the count within its frame is counted once for the metrics' CSV
+    /// ([`memo_drops`]).
     fn at(&mut self, seq: u64, frame: u64) {
         if seq == self.seq && frame == self.frame {
             return;

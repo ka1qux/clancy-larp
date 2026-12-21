@@ -40,8 +40,9 @@
 //!   handles' among them unless told apart); `log_lock_us`: the time the
 //!   staged views' makings and the passes over heaps' buffer views spent at
 //!   the lock of the log of those changes, waiting included, summed over
-//!   threads; `memo_drops`: draw states' answers of buffer copies dropped
-//!   within a frame by a change of that count. The last columns.
+//!   threads; `memo_drops`: draw states' memos of buffer copies emptied
+//!   within a frame by a change of that count (each memo once, whatever it
+//!   held). The last columns.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

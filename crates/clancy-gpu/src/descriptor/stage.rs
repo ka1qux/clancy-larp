@@ -654,7 +654,9 @@ pub(crate) fn mips_changed(handles: &[u64]) {
     if handles.is_empty() {
         return;
     }
-    MIPS_TOLD.fetch_add(handles.len() as u64, Relaxed);
+    if COUNTING.load(Relaxed) {
+        MIPS_TOLD.fetch_add(handles.len() as u64, Relaxed);
+    }
     count_n(N::MipChanges, handles.len() as u64);
     for &handle in handles {
         debug_assert!(crate::mips::is_handle(handle));
@@ -712,12 +714,13 @@ fn met_while_made(range: (u64, u64), stamp: u64, mip: Option<u64>) -> bool {
 /// Measuring aid (`crate::metrics`, the CSV's last columns): mip handle
 /// changes told (either way), and the time spent at the log of changes'
 /// lock by those asking it ([`met_since`], [`changes_in`]), waiting
-/// included. The time is taken only while [`count_changes`] is on.
+/// included. Both are counted only while [`count_changes`] is on: no shared
+/// count is written otherwise.
 static MIPS_TOLD: AtomicU64 = AtomicU64::new(0);
 static LOG_NS: AtomicU64 = AtomicU64::new(0);
 static COUNTING: AtomicBool = AtomicBool::new(false);
 
-/// Turns the time at the log's lock on (`crate::metrics`, with a CSV).
+/// Turns the measuring aid on (`crate::metrics`, with a CSV).
 pub(crate) fn count_changes() {
     COUNTING.store(true, Relaxed);
 }
@@ -767,7 +770,7 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
-    if crate::mips::is_handle(start) {
+    if crate::mips::is_handle(start) && COUNTING.load(Relaxed) {
         MIPS_TOLD.fetch_add(1, Relaxed);
     }
     {
@@ -2907,6 +2910,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_texture_view_placed_at_a_handle_is_a_view_of_a_handle() {
+        let h = handle(11, 0x73);
+        let placed = |unordered: bool, kind: u32, at: u64| {
+            let mut resource = [0; 14];
+            resource[0] = kind;
+            // (A buffer's length, read by `range`.)
+            resource[4] = 256;
+            let mut desc = [0; 16];
+            desc[10] = at as u32;
+            desc[11] = (at >> 32) as u32;
+            View::Placed(unordered, resource, desc)
+        };
+        const TEXTURE_2D: u32 = 3;
+        assert_eq!(mip_handle(&placed(false, TEXTURE_2D, h)), Some(h));
+        // A buffer view whose address has the handle's bit: not a handle's view.
+        assert_eq!(mip_handle(&placed(false, BUFFER, h)), None);
+        // A texture at an address of memory, and an unordered view at a handle.
+        assert_eq!(mip_handle(&placed(false, TEXTURE_2D, 0x7800_0000)), None);
+        assert_eq!(mip_handle(&placed(true, TEXTURE_2D, h)), None);
+        // Views of resources and constants: none.
+        assert_eq!(mip_handle(&View::Constant(h, 256)), None);
+    }
+
+    #[test]
     fn the_mip_search_finds_what_the_range_search_finds_of_each_handle() {
         let base = handle(1, 0);
         let next = handle(2, 0);
@@ -3016,26 +3043,13 @@ mod tests {
     }
 
     #[test]
-    fn mip_changes_from_many_threads_lose_no_version() {
-        // Handles of one stripe, told from 8 threads at once, in batches,
-        // while another thread looks as makings do: each change moves the
-        // stripe's version once (no lock guards it), and a making that
-        // began before them finds them.
+    fn mip_versions_told_from_many_threads_lose_no_change() {
+        // Handles of one stripe, told from 8 threads at once, in batches:
+        // each change moves the stripe's version once (no lock guards it),
+        // and a making that began before them all finds them.
         let first = handle(6, 0x61);
         let stripe = MIP_VERSIONS.len() as u64;
         let before = mip_version(first).load(SeqCst);
-        let stop = Arc::new(AtomicBool::new(false));
-        let maker = {
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                while !stop.load(SeqCst) {
-                    let version = mip_version(first).load(SeqCst);
-                    let stamp = seq();
-                    std::thread::yield_now();
-                    std::hint::black_box(met_while_made((first, first + 1), stamp, Some(version)));
-                }
-            })
-        };
         let tellers: Vec<_> = (0..8u64)
             .map(|t| {
                 std::thread::spawn(move || {
@@ -3049,12 +3063,86 @@ mod tests {
         for t in tellers {
             t.join().unwrap();
         }
-        stop.store(true, SeqCst);
-        maker.join().unwrap();
         // 8 threads, 500 rounds, one or two handles of the stripe each.
         assert_eq!(mip_version(first).load(SeqCst) - before, 8 * (250 + 250 * 2));
-        // A making that began before them all finds them.
         assert!(met_while_made((first, first + 1), seq(), Some(before)));
+    }
+
+    #[test]
+    fn a_view_put_in_place_while_its_handle_changes_never_stays_answering() {
+        // A making of a view of handle `h` that read the handle's version
+        // before its change, and puts the view in place as `take_entry`
+        // does (under the index's lock: the look, the index, the key) while
+        // another thread tells the change. Either the look finds the change
+        // and nothing is put in place, or the change finds the view in the
+        // index and clears its key: no key of the old texture stays.
+        const ROUNDS: u32 = 600;
+        let i = PAGE as u32 * 900 + 10;
+        let h = handle(10, 0x63);
+        let generation = 4;
+        let key = u64::from(generation | TEXTURE) << 32 | 21;
+        let e = PLACED_TABLE.entry(i).unwrap();
+        // Of every three rounds: the view put first, the change told first,
+        // and both let go at once.
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let making = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let mut put = Vec::new();
+                for round in 0..ROUNDS {
+                    // Before the making.
+                    let stamp = seq();
+                    let version = mip_version(h).load(SeqCst);
+                    gate.wait();
+                    if round % 3 == 1 {
+                        gate.wait();
+                    }
+                    {
+                        let mut ranged = RANGED_ENTRIES.lock().unwrap();
+                        let ranged = ranged.get_or_insert_with(Ranged::default);
+                        let met = met_while_made((h, h + 1), stamp, Some(version));
+                        if !met {
+                            ranged.insert(i, generation, h, h + 1);
+                            PLACED_TABLE.made(i).unwrap().key.store(key, SeqCst);
+                        }
+                        put.push(!met);
+                    }
+                    if round % 3 == 0 {
+                        gate.wait();
+                    }
+                    // The round's end, and the next one's beginning.
+                    gate.wait();
+                    gate.wait();
+                }
+                put
+            })
+        };
+        let mut left = Vec::new();
+        for round in 0..ROUNDS {
+            gate.wait();
+            if round % 3 == 0 {
+                gate.wait();
+            }
+            mips_changed(&[h]);
+            if round % 3 == 1 {
+                gate.wait();
+            }
+            gate.wait();
+            left.push(e.key.swap(0, SeqCst));
+            if let Some(ranged) = RANGED_ENTRIES.lock().unwrap().as_mut() {
+                ranged.remove(i);
+            }
+            gate.wait();
+        }
+        let put = making.join().unwrap();
+        for (round, (left, put)) in left.into_iter().zip(put).enumerate() {
+            assert_eq!(left, 0, "round {round}: a view of the old texture still answers (put in place: {put})");
+            match round % 3 {
+                0 => assert!(put, "round {round}: put before the change"),
+                1 => assert!(!put, "round {round}: put after the change it did not see"),
+                _ => {}
+            }
+        }
     }
 
     #[test]
