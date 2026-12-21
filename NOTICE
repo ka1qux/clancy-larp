@@ -718,7 +718,7 @@ code came from:
   (shaders/replace/2561af9577c47289.compute.hlsl; apps/clancy/build.rs;
   crates/clancy-gpu/src/shader_replace.rs wave_width; src/arc.rs wave_any).
   Its quad reads and its bound on the highest light were not taken. The
-  commit keeps the original author line.
+  commit keeps the author line of e96ce0c0, where that form comes from.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
