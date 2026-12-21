@@ -98,6 +98,16 @@
 // - the stride of each idxen buffer view and the 4 x F32 type of each typed view are the translation's;
 // - the host's two waves are threads 0-31 and 32-63, in order: what the meetings' dwords and the first lane
 //   at 0x3818 rest on, as do the quads of the samples and quad reads.
+//
+// Host waves of any width (CLANCY_WAVE_ANY, the build's own variant, which the layer takes on an Intel card):
+// no [WaveSize(32)], so the driver runs the group in waves of the width it picks (8, 16, 32 or 64 lanes; an
+// Intel card's compiler, held to 32, spilled this program's registers and kept a large scratch allocation for
+// it). Host wave h is threads h W to h W + W - 1 (W = WaveGetLaneCount(), h = SV_GroupIndex / W), 64 / W
+// of them, at most 8: each meeting has 8 dwords, one a host wave, and its readers OR (or take the minimum,
+// the maximum, the first wave with a lane) over the 64 / W written. The quad reads stay WaveReadLaneAt of
+// the quad's lanes (lane & ~3), the same at every width. Every value is the two-wave form's.
+// Written for W of 8 to 64 only (W = 4 would write past a meeting's 8 dwords, W = 128 read none): the layer
+// takes this form only on a host whose wave widths are all in that range (crates/clancy-gpu arc.rs).
 
 #include "view_heap_layout.hlsli"
 
@@ -130,6 +140,30 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
+#ifdef CLANCY_WAVE_ANY
+// The meetings of up to 8 host waves (h = SV_GroupIndex / WaveGetLaneCount()), 8 dwords each, in dwords of
+// their own as below; the word loop's ORs alternate between two sets of 8 by the word's parity.
+static const uint MEET_1CC = 0u;    // 0x1cc: [h] whether a lane of host wave h is in EXEC
+static const uint MEET_24C = 8u;    // 0x24c
+static const uint MEET_33C = 16u;   // 0x33c
+static const uint MEET_13B4 = 24u;  // 0x13b4
+static const uint MEET_352C = 32u;  // 0x352c
+static const uint MEET_BINS = 40u;  // 0x36a0-0x3820: [6 h + 0] min, + 1 max, + 2 any, + 3..5 the first lane's three values
+static const uint MEET_OR = 88u;    // 0x38dc: [8 (word & 1) + h] the OR of host wave h's mask words
+groupshared uint meet[104];
+
+// The OR of a meeting's dwords, one a host wave.
+uint meet_any(uint at)
+{
+    uint waves = 64u / WaveGetLaneCount();
+    uint any = 0u;
+    for (uint h = 0u; h < waves; ++h)
+    {
+        any |= meet[at + h];
+    }
+    return any;
+}
+#else
 // The meetings of the two host waves (h = SV_GroupIndex >> 5), each in dwords of its own, so that none is
 // written again after its barrier and no barrier follows the reads; the word loop's ORs alternate between two
 // sets by the word's parity.
@@ -141,6 +175,7 @@ static const uint MEET_352C = 8u;   // 0x352c
 static const uint MEET_BINS = 10u;  // 0x36a0-0x3820: [6 h + 0] min, + 1 max, + 2 any, + 3..5 the first lane's three values
 static const uint MEET_OR = 22u;    // 0x38dc: [2 (word & 1) + h] the OR of host wave h's mask words
 groupshared uint meet[26];
+#endif
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -156,7 +191,11 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main()
 {
     uint _91 = gl_LocalInvocationIndex;
+#ifdef CLANCY_WAVE_ANY
+    uint _280 = _91 / WaveGetLaneCount();
+#else
     uint _280 = _91 >> 5u;
+#endif
     uint4 _96 = ud[1u];
     uint _97 = _96.y;
     uint _255 = _96.x;
@@ -284,8 +323,13 @@ void comp_main()
         bool _373 = _372 > _297;
         meet[MEET_1CC + _280] = uint(WaveActiveAnyTrue(!(!_373)));
         GroupMemoryBarrierWithGroupSync();
+#ifdef CLANCY_WAVE_ANY
+        uint _378 = meet_any(MEET_1CC);
+        uint _379 = 0u;
+#else
         uint _378 = meet[MEET_1CC];
         uint _379 = meet[MEET_1CC + 1u];
+#endif
         if (!((_378 | _379) == 0u))
         {
             uint _390 = asuint(asfloat(uint4(_151, _151, _151, heap_ByteAddressBuffer(_120).Load<uint>(((min(_119, 2147483584u) >> 2u) + 3u) * 4 + 0))).w);
@@ -320,8 +364,13 @@ void comp_main()
             bool _481 = 6u < _479;
             meet[MEET_24C + _280] = uint(WaveActiveAnyTrue(!(_373 ? (_480 || _481) : true)));
             GroupMemoryBarrierWithGroupSync();
+#ifdef CLANCY_WAVE_ANY
+            uint _488 = meet_any(MEET_24C);
+            uint _489 = 0u;
+#else
             uint _488 = meet[MEET_24C];
             uint _489 = meet[MEET_24C + 1u];
+#endif
             if (!((_488 | _489) == 0u))
             {
                 bool _495 = _373 && (_480 ? false : (!_481));
@@ -349,8 +398,13 @@ void comp_main()
                 bool _603 = _373 ? (_480 || (_481 || (_527 || _531))) : true;
                 meet[MEET_33C + _280] = uint(WaveActiveAnyTrue(!_603));
                 GroupMemoryBarrierWithGroupSync();
+#ifdef CLANCY_WAVE_ANY
+                uint _607 = meet_any(MEET_33C);
+                uint _608 = 0u;
+#else
                 uint _607 = meet[MEET_33C];
                 uint _608 = meet[MEET_33C + 1u];
+#endif
                 if (!((_607 | _608) == 0u))
                 {
                     bool _615 = _373 && (_480 ? false : (_481 ? false : (_527 ? false : (!_531))));
@@ -2563,8 +2617,13 @@ void comp_main()
                     uint _3650 = _615 ? 0u : _3217;
                     meet[MEET_13B4 + _280] = uint(WaveActiveAnyTrue(!_3323));
                     GroupMemoryBarrierWithGroupSync();
+#ifdef CLANCY_WAVE_ANY
+                    uint _3654 = meet_any(MEET_13B4);
+                    uint _3655 = 0u;
+#else
                     uint _3654 = meet[MEET_13B4];
                     uint _3655 = meet[MEET_13B4 + 1u];
+#endif
                     uint _18702;
                     uint _18703;
                     uint _18704;
@@ -5274,8 +5333,13 @@ void comp_main()
                         bool _10562 = _10560 <= _10561;
                         meet[MEET_352C + _280] = uint(WaveActiveAnyTrue(!(_373 ? (_480 || (_481 || (_527 || (_531 || (_3294 || (_3297 || (!_10562))))))) : true)));
                         GroupMemoryBarrierWithGroupSync();
+#ifdef CLANCY_WAVE_ANY
+                        uint _10574 = meet_any(MEET_352C);
+                        uint _10575 = 0u;
+#else
                         uint _10574 = meet[MEET_352C];
                         uint _10575 = meet[MEET_352C + 1u];
+#endif
                         uint _16016;
                         uint _16017;
                         uint _16018;
@@ -5367,7 +5431,14 @@ void comp_main()
                             // read at 0x3818-0x3820 (-log2(e) times v69, v68, v67: _8098, _8083, _8070). Each host wave gives its
                             // own and its first lane's; the console's first lane is the lower host wave's when it has one.
                             bool _bins_lane = _10584 && (0u != _10889);
+#ifdef CLANCY_WAVE_ANY
+                            // The first lane of this host wave with _bins_lane (a wave of 64 has its upper half in .y); none: any
+                            // lane, whose values no reader takes (the wave's any is 0).
+                            uint4 _bins_ballot = WaveActiveBallot(_bins_lane);
+                            uint _bins_first = ((_bins_ballot.x != 0u) ? firstbitlow(_bins_ballot.x) : (32u + firstbitlow(_bins_ballot.y))) & (WaveGetLaneCount() - 1u);
+#else
                             uint _bins_first = firstbitlow(WaveActiveBallot(_bins_lane).x) & 31u;
+#endif
                             float _bins_f0 = asfloat(_8098);
                             precise float _bins_p0 = (-1.44269502162933349609375f) * _bins_f0;
                             float _bins_f1 = asfloat(_8083);
@@ -5381,9 +5452,26 @@ void comp_main()
                             meet[MEET_BINS + 6u * _280 + 4u] = WaveReadLaneAt(asuint((_bins_f1 == 0.0f) ? 0.0f : _bins_p1), _bins_first);
                             meet[MEET_BINS + 6u * _280 + 5u] = WaveReadLaneAt(asuint((_bins_f2 == 0.0f) ? 0.0f : _bins_p2), _bins_first);
                             GroupMemoryBarrierWithGroupSync();
+#ifdef CLANCY_WAVE_ANY
+                            // Over the host waves: the minimum, the maximum, whether any has a lane, and the first that has one.
+                            uint _10866 = 4294967295u;
+                            uint _10871 = 0u;
+                            uint _bins_any = 0u;
+                            uint _bins_from = MEET_BINS;
+                            for (uint _bins_h = 0u; _bins_h < 64u / WaveGetLaneCount(); ++_bins_h)
+                            {
+                                uint _bins_at = MEET_BINS + 6u * _bins_h;
+                                _10866 = min(_10866, meet[_bins_at]);
+                                _10871 = max(_10871, meet[_bins_at + 1u]);
+                                uint _bins_has = meet[_bins_at + 2u];
+                                _bins_from = ((_bins_any == 0u) && (_bins_has != 0u)) ? _bins_at : _bins_from;
+                                _bins_any |= _bins_has;
+                            }
+#else
                             uint _10866 = min(meet[MEET_BINS], meet[MEET_BINS + 6u]);
                             uint _10871 = max(meet[MEET_BINS + 1u], meet[MEET_BINS + 7u]);
                             uint _bins_from = (meet[MEET_BINS + 2u] != 0u) ? MEET_BINS : (MEET_BINS + 6u);
+#endif
                             uint _10891 = _10584 ? (_10871 >> 5u) : _10520;
                             uint _10892 = _10866 >> 5u;
                             uint _10893 = _10584 ? _10892 : _10529;
@@ -5391,7 +5479,11 @@ void comp_main()
                             bool _10895 = 0u != _10889;
                             // 0x3764-0x377c: a lane in EXEC at 0x3778 is a lane of _10584 with a non-zero word when the lowest word
                             // is not above the highest; for every lane of _10584, _10894 is that test.
+#ifdef CLANCY_WAVE_ANY
+                            uint _10909 = (((_10866 >> 5u) <= (_10871 >> 5u)) && (_bins_any != 0u)) ? 1u : 0u;
+#else
                             uint _10909 = (((_10866 >> 5u) <= (_10871 >> 5u)) && ((meet[MEET_BINS + 2u] | meet[MEET_BINS + 8u]) != 0u)) ? 1u : 0u;
+#endif
                             uint _10910 = 0u;
                             uint _19664;
                             uint _19665;
@@ -5533,10 +5625,17 @@ void comp_main()
                                     {
                                         _11177 = asuint(heap_Buffer_float4(_10882).Load(min((_11157 + _11127), 134217727u)).x);
                                     }
+#ifdef CLANCY_WAVE_ANY
+                                    meet[MEET_OR + 8u * (_11157 & 1u) + _280] = WaveActiveBitOr(_11161 ? _11177 : 0u);
+                                    GroupMemoryBarrierWithGroupSync();
+                                    uint _11180 = meet_any(MEET_OR + 8u * (_11157 & 1u));
+                                    uint _11181 = 0u;
+#else
                                     meet[MEET_OR + 2u * (_11157 & 1u) + _280] = WaveActiveBitOr(_11161 ? _11177 : 0u);
                                     GroupMemoryBarrierWithGroupSync();
                                     uint _11180 = meet[MEET_OR + 2u * (_11157 & 1u)];
                                     uint _11181 = meet[MEET_OR + 2u * (_11157 & 1u) + 1u];
+#endif
                                     uint _11183 = _11157 << 5u;
                                     uint _11184 = _10866 - _11183;
                                     uint _11186 = (int(_11184) < int(0u)) ? _11184 : 0u;
@@ -10028,7 +10127,9 @@ void comp_main()
     }
 }
 
+#ifndef CLANCY_WAVE_ANY
 [WaveSize(32)]
+#endif
 [numthreads(64, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {

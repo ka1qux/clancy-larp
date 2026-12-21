@@ -199,7 +199,7 @@ fn built_in(meta: &ControlMeta) -> String {
     shown(&meta.default_text.split(',').filter_map(|part| parse_vk(part.trim())).collect::<Vec<_>>())
 }
 
-/// The action's keys under profile `p` (Classic PC's preset, else built in).
+/// The action's keys under profile `p` (its preset's where it names the action, else built in).
 fn preset_keys(p: Profile, meta: &ControlMeta) -> String {
     p.preset()
         .iter()
@@ -598,6 +598,12 @@ mod tests {
             let preset: Vec<&str> = lines.iter().filter(|l| l[0] == "preset" && l[1] == p).map(|l| l[2]).collect();
             assert_eq!(preset, CONTROLS.iter().map(|m| m.key).collect::<Vec<_>>(), "{p}");
         }
+        // Both presets fly with the same pilot-seat keys.
+        for meta in CONTROLS.iter().filter(|m| m.key.starts_with("flight_")) {
+            let keys = |p: &str| lines.iter().find(|l| l[0] == "preset" && l[1] == p && l[2] == meta.key).unwrap()[3];
+            assert_ne!(keys("modern"), "none", "{}", meta.key);
+            assert_eq!(keys("modern"), keys("classic"), "{}", meta.key);
+        }
         let current: Vec<&str> = lines.iter().filter(|l| l[0] == "current").map(|l| l[1]).collect();
         assert_eq!(current.len(), CONTROLS.len());
         // A new file is Classic PC's: the current keys are its preset's.
@@ -646,6 +652,7 @@ mod tests {
     #[test]
     fn modern_presets_have_no_conflicts_and_a_shared_key_is_one() {
         assert!(conflicts(&HashMap::new()).is_empty());
+        assert!(conflicts(&super::super::preset_entries(Profile::Modern)).is_empty());
         let entries = parse_ini_text("jump = G\nwalk = G\nhorn = G\nflight_gear = G\ncover = LShift\nsprint = Shift\n");
         let found = conflicts(&entries);
         assert!(found.contains(&("jump", "walk", b'G')), "{found:?}");

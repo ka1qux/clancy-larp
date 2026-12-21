@@ -96,7 +96,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.vehicle", &["*keyboard_driving", "+flight_mouse"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
@@ -1934,20 +1934,29 @@ pub(super) mod tests {
             assert!(selection(s, sens).selected(one));
             // The first F10 save converts the UTF-16 fixture to UTF-8.
             assert!(std::fs::read_to_string(path).unwrap().starts_with(untouched));
-            for key in ["invert_y", "wheel_invert", "vehicle_auto_center"] {
+            for key in ["invert_y", "wheel_invert", "vehicle_auto_center", "flight_mouse"] {
                 assert!(selection(s, start(key).unwrap()).selected(0), "{key} from controls.ini");
             }
-            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto")] {
+            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto"), ("flight_mouse", "1")] {
                 let i = start(key).unwrap();
                 let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
                 set_to(s, Item::Start(i), choice);
                 assert!(selection(s, i).selected(choice), "{key}");
             }
+            // The mouse flies at once, not at the next start.
+            assert!(mouse::flight_mouse());
             mouse::rebind_control("jump", b'Q').unwrap();
             let after = std::fs::read_to_string(path).unwrap();
             assert!(after.starts_with(untouched));
-            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
+            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto", "flight_mouse = 1"] {
                 assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
+            }
+            // Reset to defaults takes the line away, and the row and the mouse follow at once.
+            if std::env::var_os("CLANCY_FLIGHT_MOUSE").is_none() {
+                mouse::reset_defaults().unwrap();
+                assert!(!mouse::flight_mouse());
+                assert!(selection(s, start("flight_mouse").unwrap()).selected(0));
+                assert!(!std::fs::read_to_string(path).unwrap().contains("flight_mouse"));
             }
         });
     }
@@ -2033,6 +2042,19 @@ pub(super) mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn the_vehicle_section_has_the_mouse_flight_row() {
+        let controls = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.controls").expect("controls tab");
+        let vehicle = controls.1.iter().find(|(section, _)| *section == "look.section.vehicle").expect("vehicle section");
+        assert!(vehicle.1.contains(&"+flight_mouse"));
+        let i = super::super::extra::start("flight_mouse").expect("a start option");
+        assert!(super::super::extra::live_now(&super::super::extra::STARTS[i]));
+        // Every catalog has every key (checked in clancy-core); English has these.
+        for key in ["look.start.flight_mouse.label", "look.start.flight_mouse.about", "controls.saved.flight_mouse"] {
+            assert!(clancy_core::i18n::lookup(key).is_some(), "{key}");
+        }
     }
 
     fn row(label: &str, control: Control) -> Line {

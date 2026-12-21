@@ -10,9 +10,10 @@
 //!   the mouse's left / right buttons are the right / left shoulders.
 //!   `gameinput::mouse` applies it; [`seat`] tells it where the player sits.
 //! - Pilot-seat flight keys (`flight_*` / `flight_gear` in `controls.ini`,
-//!   bound by the Classic PC controls profile, unbound by default): in the
-//!   pilot's seat of a plane or helicopter the keys send the game's aircraft
-//!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
+//!   bound by the Classic and Modern PC controls profiles, unbound in a
+//!   Custom file without them): in the pilot's seat of a plane or helicopter
+//!   the keys send the game's aircraft pad inputs (W / S throttle, A / D
+//!   rudder, numpad or IJKL pitch and roll, ...);
 //!   [`seat`]'s `AircraftPilot` turns them on.
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
 //!   or `CLANCY_VEHICLE_AUTO_CENTER=0`): the call to the follow camera's
@@ -65,7 +66,8 @@ const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
 const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
 /// The vehicle's model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a
-/// vehicle's; `u32 [+0x1dc]` its type (1 plane, 5 helicopter, 6 blimp).
+/// vehicle's; `u32 [+0x1dc]` its type (`0=car, 1=plane, 2=quad, 5=heli,
+/// 6=blimp, 7=bike, 8=bicycle, 9..=11=boat, 12..=13=train`).
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
@@ -380,6 +382,7 @@ pub fn seat() -> Seat {
     let reason;
     let mut ped_handle = 0u32;
     let mut vehicle_handle = 0u32;
+    let mut veh_type = None;
     let seat = if base == 0 {
         reason = "hook_not_installed";
         Seat::None
@@ -403,13 +406,10 @@ pub fn seat() -> Seat {
                     }
                     Some(veh) => {
                         vehicle_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+                        veh_type = vehicle_model_type(veh);
                         if is_driver_of(base, veh, player) {
                             reason = "driver";
-                            if is_aircraft(veh) {
-                                Seat::AircraftPilot
-                            } else {
-                                Seat::Driver
-                            }
+                            classify_driver_seat(veh_type)
                         } else {
                             reason = "not_driver_or_seat_component_unavailable";
                             Seat::Passenger
@@ -421,8 +421,12 @@ pub fn seat() -> Seat {
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(
+        // Info, not debug: a release build's play.log keeps info only, and a
+        // report about driving or flying needs to show where the player sat.
+        // It is written only on a change, a few lines a session.
+        tracing::info!(
             ?seat,
+            ?veh_type,
             reason,
             ped_handle = %format!("{ped_handle:#010x}"),
             vehicle_handle = %format!("{vehicle_handle:#010x}"),
@@ -480,7 +484,8 @@ pub fn is_cinematic_camera_active() -> bool {
         unsafe { cinematic_camera_active_in(base) }
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
-        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+        // Info for the same reason as the seat line: once a change, not a frame.
+        tracing::info!(cinematic = active, director, "vehicle controls: cinematic camera changed");
     }
     active
 }
@@ -668,12 +673,23 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
     }
 }
 
+/// The seat at the wheel of a vehicle of model type `veh_type`: the pilot's
+/// of a plane, helicopter or blimp, else the driver's.
+fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
+    match veh_type {
+        Some(t) if t <= 31 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => Seat::AircraftPilot,
+        _ => Seat::Driver,
+    }
+}
+
+/// The vehicle's model type (`u32 [model_info + 0x1dc]`), if its model is a vehicle's.
+///
 /// # Safety
 /// `veh` may be any value.
-unsafe fn is_aircraft(veh: u64) -> bool {
+unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
-        return false;
+        return None;
     }
     // SAFETY: the vehicle's model info, pointer-checked.
     unsafe {
@@ -681,10 +697,9 @@ unsafe fn is_aircraft(veh: u64) -> bool {
         if !ptr_ok(model_info)
             || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
-            return false;
+            return None;
         }
-        let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
     }
 }
 
@@ -749,7 +764,7 @@ mod tests {
 
     #[test]
     fn helicopter_model_uses_aircraft_controls() {
-        // is_aircraft clears the vehicle pointer's low four flag bits.
+        // vehicle_model_type clears the vehicle pointer's low four flag bits.
         #[repr(align(16))]
         struct Vehicle([u8; 0x30]);
 
@@ -759,9 +774,22 @@ mod tests {
         write_u64(&mut vehicle.0, 0x20, model.as_ptr() as u64);
         for (vehicle_type, aircraft) in [(0, false), (1, true), (5, true), (6, true), (9, false)] {
             model[VEH_MODEL_TYPE_OFF as usize / 4] = vehicle_type;
-            // SAFETY: vehicle and model cover the offsets read by is_aircraft.
-            assert_eq!(unsafe { is_aircraft(vehicle.0.as_ptr() as u64) }, aircraft);
+            // SAFETY: vehicle and model cover the offsets read by vehicle_model_type.
+            let seat = classify_driver_seat(unsafe { vehicle_model_type(vehicle.0.as_ptr() as u64) });
+            assert_eq!(seat == Seat::AircraftPilot, aircraft);
         }
+    }
+
+    #[test]
+    fn classify_driver_seat_separates_aircraft_from_land_and_water_vehicles() {
+        for air in [1, 5, 6] {
+            assert_eq!(classify_driver_seat(Some(air)), Seat::AircraftPilot);
+        }
+        for other in [0, 2, 7, 8, 9, 10, 11, 12, 13] {
+            assert_eq!(classify_driver_seat(Some(other)), Seat::Driver);
+        }
+        assert_eq!(classify_driver_seat(None), Seat::Driver);
+        assert_eq!(classify_driver_seat(Some(99)), Seat::Driver);
     }
 
     #[test]

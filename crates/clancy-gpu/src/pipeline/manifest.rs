@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 186] = [
+const RUNTIME_ONLY: [&str; 188] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -184,6 +184,7 @@ const RUNTIME_ONLY: [&str; 186] = [
     "CLANCY_PROMPTS",
     "CLANCY_MOUSE_CAMERA",
     "CLANCY_KEYBOARD_DRIVING",
+    "CLANCY_FLIGHT_MOUSE",
     "CLANCY_VEHICLE_AUTO_CENTER",
     // Whether prebuilt ray tracing structures are compacted (`crate::rt`): no pipeline changes.
     "CLANCY_RT_COMPACT_PREBUILT",
@@ -391,6 +392,7 @@ const RUNTIME_ONLY: [&str; 186] = [
     "CLANCY_LIST_CUT_MESH",
     "CLANCY_COMMAND_MEMORY",
     "CLANCY_D3D12_BACKGROUND",
+    "CLANCY_ARC_ATOMIC64",
     // Whether the title's reactive and transparency masks are given to FSR
     // (`crate::fsr`): an upscaler's input, not how a pipeline is made.
     "CLANCY_FSR_MASKS",
