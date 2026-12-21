@@ -443,8 +443,10 @@ pub(crate) struct Stage {
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
-    /// It reads its view tables through lists (`t<SLOT_TABLES>`).
+    /// It reads its view tables through lists (`t<SLOT_TABLES>`); those as the constant buffer
+    /// `b<SLOT_TABLES>` (`CLANCY_TABLE_CBV`).
     pub(crate) lists: bool,
+    pub(crate) lists_cbv: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -570,7 +572,8 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || host.root_cbvs.contains(&SLOT_TABLES),
+            lists_cbv: host.root_cbvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,

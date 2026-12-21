@@ -1112,6 +1112,17 @@ pub(crate) fn report() {
     );
     if !phases_all.is_empty() {
         phases_all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
+    // `CLANCY_CARD_PHASES_CSV=<file>`: each report appended, its queues' sums and its render
+    // phases, for a reader that averages the reports of a stretch of the run (`clancy benchmark`).
+    if let Some(path) = std::env::var_os("CLANCY_CARD_PHASES_CSV").filter(|p| !p.is_empty()) {
+        static REPORTS: AtomicU64 = AtomicU64::new(0);
+        let n = REPORTS.fetch_add(1, Ordering::Relaxed) + 1;
+        let queue_rows = [("graphics", queues[0].0), ("compute", queues[1].0)].map(|(name, ms)| (ms, 0.0, 0.0, name.to_owned()));
+        let text = phases_csv(n, frames, &queue_rows, &phases_all);
+        let _ = append_phases(&path, &text);
+    }
+    if !phases_all.is_empty() {
         let by_phase: Vec<String> = phases_all
             .iter()
             .map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})"))
@@ -1132,6 +1143,34 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// The lines one report adds to `CLANCY_CARD_PHASES_CSV` (the header goes in only when the file
+/// is new): `report,frames,kind,ms_per_frame,stretches_per_frame,longest_ms,name`, a `queue` line
+/// for each queue's sum (no stretches or longest), then a `phase` line for each render phase.
+fn phases_csv(report: u64, frames: f64, queues: &[(f64, f64, f64, String)], phases: &[(f64, f64, f64, String)]) -> String {
+    let mut text = String::new();
+    let rows = queues.iter().map(|q| ("queue", q)).chain(phases.iter().map(|p| ("phase", p)));
+    for (kind, (ms, n, longest, name)) in rows {
+        text.push_str(&format!(
+            "{report},{frames:.0},{kind},{ms:.4},{n:.2},{longest:.4},\"{}\"\n",
+            name.replace(['"', '\r', '\n'], "'")
+        ));
+    }
+    text
+}
+
+/// Appends `text` to the file at `path`, after the header when the file is new or empty.
+fn append_phases(path: &std::ffi::OsStr, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut all = String::new();
+    if file.metadata()?.len() == 0 {
+        all.push_str("report,frames,kind,ms_per_frame,stretches_per_frame,longest_ms,name\n");
+    }
+    all.push_str(text);
+    // One write a report: a reader polling the file sees whole reports (or a torn last line).
+    file.write_all(all.as_bytes())
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
@@ -1377,6 +1416,34 @@ mod owner_landed_tests {
         for name in [REFUSED, UNSENT, UNLANDED] {
             assert!(summed(name).is_none(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod phases_csv_tests {
+    use super::{append_phases, phases_csv};
+
+    #[test]
+    fn a_report_appends_its_queues_then_its_phases_under_one_header() {
+        let queues = [(30.5, 0.0, 0.0, "graphics".to_owned()), (4.25, 0.0, 0.0, "compute".to_owned())];
+        let phases = [(12.5, 3.0, 4.75, "phase 35: \"gbuffer\"".to_owned())];
+        let text = phases_csv(7, 300.0, &queues, &phases);
+        assert_eq!(
+            text,
+            "7,300,queue,30.5000,0.00,0.0000,\"graphics\"\n7,300,queue,4.2500,0.00,0.0000,\"compute\"\n\
+             7,300,phase,12.5000,3.00,4.7500,\"phase 35: 'gbuffer'\"\n"
+        );
+        let dir = std::env::temp_dir().join(format!("clancy-phases-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("phases.csv");
+        let _ = std::fs::remove_file(&path);
+        append_phases(path.as_os_str(), &text).unwrap();
+        append_phases(path.as_os_str(), &phases_csv(8, 300.0, &queues[..1], &[])).unwrap();
+        let read = std::fs::read_to_string(&path).unwrap();
+        assert!(read.starts_with("report,frames,kind,ms_per_frame,stretches_per_frame,longest_ms,name\n7,"), "{read}");
+        assert_eq!(read.matches("report,frames").count(), 1);
+        assert!(read.ends_with("8,300,queue,30.5000,0.00,0.0000,\"graphics\"\n"), "{read}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

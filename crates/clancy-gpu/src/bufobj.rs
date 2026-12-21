@@ -24,7 +24,8 @@
 //! owns, and title memory's bytes go up to it ahead of the next
 //! submission; the whole object goes up again at each close of a write
 //! lock on it (`tex_unlock` at entry, mode other than read), seen opened or
-//! not. Nothing asks the write watch, refreshes, snapshots, compares or
+//! not (with `CLANCY_BUFOBJ_PAGES`, the pages of it that changed:
+//! `crate::pagesums`). Nothing asks the write watch, refreshes, snapshots, compares or
 //! writes back for it. Its range is not the GPU's: title memory stays the
 //! truth, for the title and for the layer's own readers of it. A list
 //! that reads it while a write lock on it is open is noted
@@ -151,6 +152,11 @@ pub(crate) struct Object {
     events: AtomicU64,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
+    /// A list declared it among what a program that stores by address may
+    /// write ([`directory_declared`]). For good: that list may run any time
+    /// after, and again, so what the copy holds beside the title's bytes is
+    /// known at no later close.
+    by_address: AtomicBool,
     /// Its memory is the caller's (the creation's memory field), not
     /// allocated by the creation: its release is seen at `gbuf_release`,
     /// which names it, not at `gbuf_release_parts`.
@@ -191,6 +197,7 @@ impl Object {
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
             by_api,
+            by_address: AtomicBool::new(false),
             borrowed,
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -203,6 +210,12 @@ impl Object {
     /// Whether it is in the class still.
     pub(crate) fn in_class(&self) -> bool {
         self.left.load(Relaxed) == 0
+    }
+
+    /// Whether nothing but its uploads writes its copy: in the class, and no
+    /// program that stores by address may have reached it.
+    pub(crate) fn only_uploads_write(&self) -> bool {
+        self.in_class() && !self.by_address.load(Relaxed)
     }
 
     /// Whether a write lock on it is open now.
@@ -994,22 +1007,30 @@ pub(crate) enum Sent {
 /// `object`'s bytes, `bytes` (read from title memory now), go up to its
 /// copy for `why` (counted; the check takes their hash).
 pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
+    sent_of(object, why, bytes.len() as u64, bytes);
+}
+
+/// [`sent`] of which only `up` bytes went to the card, the rest being there
+/// (`crate::pagesums`). (`bytes`: used by diagnostics builds alone.)
+pub(crate) fn sent_of(object: &Object, why: Sent, up: u64, bytes: &[u8]) {
     let (n, b) = match why {
         Sent::First => (FIRST_USES, FIRST_BYTES),
         Sent::Close => (CLOSES, CLOSE_BYTES),
     };
     add(n, 1);
-    add(b, bytes.len() as u64);
+    add(b, up);
     #[cfg(feature = "diagnostics")]
     check::sent(object, bytes);
     #[cfg(not(feature = "diagnostics"))]
-    let _ = object;
+    let _ = (object, bytes);
 }
 
 /// A list of a program that stores by address declared every copy in the
 /// by-address directory written, and one is an object's (`crate::memory`):
-/// not acted on, counted.
-pub(crate) fn directory_declared() {
+/// `object` stays in its class (counted), and from now on goes up whole at
+/// every close ([`Object::by_address`]).
+pub(crate) fn directory_declared(object: &Object) {
+    object.by_address.store(true, Relaxed);
     add(DIRECTORY, 1);
 }
 

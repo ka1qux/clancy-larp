@@ -134,9 +134,21 @@ fn profile_of((vendor, device): (u32, u32)) -> Option<&'static str> {
     }
 }
 
-/// The vendor and device ids of the first high-performance adapter that is not software: the
-/// card's own ids (`crate::realcard`), not the ones DXGI may give for a disguised card.
+/// The name of the card the host will pick (as [`first_card_is_rdna4`] finds it).
+pub(crate) fn first_card_name() -> Option<String> {
+    let name = first_card_desc()?.Description;
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    Some(String::from_utf16_lossy(&name[..end]))
+}
+
+/// The vendor and device ids of [`first_card_desc`].
 fn first_card() -> Option<(u32, u32)> {
+    first_card_desc().map(|d| (d.VendorId, d.DeviceId))
+}
+
+/// The first high-performance adapter that is not software, with the card's own ids
+/// (`crate::realcard`), not the ones DXGI may give for a disguised card.
+fn first_card_desc() -> Option<windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6};
     // SAFETY: plain DXGI enumeration; nothing is kept.
     unsafe {
@@ -148,7 +160,7 @@ fn first_card() -> Option<(u32, u32)> {
             if d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
                 continue;
             }
-            return Some((d.VendorId, d.DeviceId));
+            return Some(d);
         }
     }
     None

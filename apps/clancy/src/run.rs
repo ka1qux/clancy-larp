@@ -284,6 +284,8 @@ pub fn run(
     clancy_hle::modules::d3d12x::stacks_at_stall(clancy_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // Before any hook, as the recording threads' arrays below.
+    crate::scene_queue::room(&hash, image.base());
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     // After the recording threads (their count, and their detour of the
@@ -323,6 +325,9 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::title_guards(&hash, image.base());
+    crate::entry_type::install(&hash, image.base());
+    crate::scene_queue::count(&hash, image.base());
+    crate::title_stops::install(&hash, image.base());
     crate::hooks::hair_tile_shadows(&hash, image.base());
     // Job workers woken at the main thread's joins (`CLANCY_JOIN_WAKE`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

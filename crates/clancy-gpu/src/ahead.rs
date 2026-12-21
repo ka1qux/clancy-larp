@@ -231,7 +231,7 @@ static WORKER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::
 fn below_normal() {
     use windows::Win32::System::Threading::{
         GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        THREAD_SET_LIMITED_INFORMATION,
+        THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION,
     };
     if WORKER.load(Relaxed) == 0 {
         // SAFETY: a handle of this thread, kept for the process's life.
@@ -239,8 +239,23 @@ fn below_normal() {
             WORKER.store(h.0 as isize, Relaxed);
         }
     }
+    let priority = if LATE.load(Relaxed) { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
     // SAFETY: the calling thread's own priority.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+}
+
+/// Storage requests are late now ([`late`]).
+static LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While storage requests are late (`clancy_hle` dstorage's catching up, off
+/// unless asked for), the thread of ours runs at normal priority: a mip's
+/// landing waits for the upload memory it makes. It goes back below normal at
+/// the end of its job ([`below_normal`]), never in the middle of one: a title
+/// thread may wait for that job ([`hurry`]).
+pub fn late(now: bool) {
+    if LATE.swap(now, Relaxed) != now && now {
+        hurry();
+    }
 }
 
 /// A title thread waits for what the thread of ours makes: it runs at

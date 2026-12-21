@@ -42,6 +42,9 @@ pub enum Target {
     Upscaler,
     /// NVIDIA DLSS Ray Reconstruction (`clancy_gpu::dlssd`): 0 off, 1 on.
     DlssRr,
+    /// Which FSR 4 model AMD's library runs (`clancy_gpu::fsr::ask_fsr4_model`): 0 its own
+    /// pick (auto), 1 INT8, 2 INT8 for RX 6000, 3 Lite.
+    Fsr4Model,
     /// Title RT denoiser patch mode (`clancy_hle::settings::title_denoisers`):
     /// 0 on (default), 1 reflections (spatial filters off), 2 reflections raw
     /// (reflection filters + reflection temporal history off, GI preserved),
@@ -124,6 +127,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::DlssRr => Some("off"),
+            Target::Fsr4Model => Some("auto"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
@@ -162,6 +166,7 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::Fsr4Model
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
@@ -238,6 +243,10 @@ pub const UPSCALER_OWN_AT_START: &str = "a change to or from the title's own ups
 /// `shadow_alpha_tinted_shadows` from off to on while playing and crashed
 /// at once reading address 8 there; another crashed there right after
 /// `shadow_long_shadows` and `shadow_particle_shadows` were switched.
+/// Why the FSR 4 model waits for the next start: it is put in AMD's library once, when FSR is
+/// made ready (`clancy_gpu::fsr4model::install`), and the contexts made since keep theirs.
+pub const FSR4_MODEL_AT_START: &str = "AMD's library is given the model once, when FSR is made ready at start";
+
 pub const SHADOW_TEXTURE_AT_START: &str =
     "the title makes the texture these shadows read only at start; switched while it runs, it crashed";
 
@@ -480,6 +489,17 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("CLANCY_UPSCALER_SCALE"),
     },
     Setting {
+        key: "fsr4_model",
+        page: Page::Picture,
+        label: "FSR 4 model (experimental)",
+        about: "Experimental: which of the FSR 4 models in AMD's library upscales the picture. The default leaves AMD's own pick for the card and changes nothing. Lite, INT8 for RX 6000 and INT8 take different card time. They were not tried on an RX 6000 card, and their pictures were not compared side by side. AMD RX 6000, RX 7000 and RX 9000 cards, while FSR 4 runs.",
+        target: Target::Fsr4Model,
+        // The texts CLANCY_FSR4_MODEL takes.
+        choices: &[c("int8", 1.0), c("int8-rdna2", 2.0), c("lite", 3.0)],
+        when: When::Start(FSR4_MODEL_AT_START),
+        env: Some("CLANCY_FSR4_MODEL"),
+    },
+    Setting {
         key: "dlss_rr",
         page: Page::Picture,
         label: "DLSS Ray Reconstruction (Experimental)",
@@ -586,15 +606,28 @@ pub const SETTINGS: &[Setting] = &[
         label: "HDR paper white (nits)",
         about: "How bright the SDR parts (the HUD and the menus) are on an HDR10 output. Works immediately without restarting.",
         target: Target::HdrPaperWhite,
+        // Steps fine enough for the HDR calibration (`clancy_hle::settings::hdrcal`), which picks
+        // one of them; the values of 1.x are all kept.
         choices: &[
             c("80", 80.0),
+            c("90", 90.0),
             c("100", 100.0),
+            c("110", 110.0),
             c("120", 120.0),
+            c("130", 130.0),
+            c("140", 140.0),
             c("150", 150.0),
+            c("160", 160.0),
+            c("175", 175.0),
+            c("190", 190.0),
             c("203", 203.0),
+            c("220", 220.0),
             c("250", 250.0),
+            c("275", 275.0),
             c("300", 300.0),
+            c("350", 350.0),
             c("400", 400.0),
+            c("450", 450.0),
             c("500", 500.0),
         ],
         when: When::Now,
@@ -606,13 +639,34 @@ pub const SETTINGS: &[Setting] = &[
         label: "HDR peak brightness (nits)",
         about: "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
         target: Target::HdrPeakNits,
+        // Steps fine enough for the HDR calibration, as the paper white's; the values of 1.x kept.
         choices: &[
+            c("250", 250.0),
+            c("300", 300.0),
+            c("350", 350.0),
             c("400", 400.0),
+            c("450", 450.0),
+            c("500", 500.0),
+            c("550", 550.0),
             c("600", 600.0),
+            c("650", 650.0),
+            c("700", 700.0),
+            c("750", 750.0),
             c("800", 800.0),
+            c("850", 850.0),
+            c("900", 900.0),
+            c("950", 950.0),
             c("1000", 1000.0),
+            c("1100", 1100.0),
+            c("1200", 1200.0),
+            c("1300", 1300.0),
+            c("1400", 1400.0),
             c("1500", 1500.0),
+            c("1600", 1600.0),
+            c("1800", 1800.0),
             c("2000", 2000.0),
+            c("2500", 2500.0),
+            c("3000", 3000.0),
             c("4000", 4000.0),
         ],
         when: When::Start("the display is told to the title once, at start"),
@@ -1063,6 +1117,14 @@ mod picture_effect_tests {
         assert!(peak.choices.iter().all(|c| (200.0..=10_000.0).contains(&c.value)));
         for s in [hdr, white, peak] {
             assert!(!s.target.in_block());
+        }
+        // The calibration steps through them in order; a value a 1.x file kept is still one.
+        for (s, old) in [(white, &[80.0, 100.0, 120.0, 150.0, 203.0, 250.0, 300.0, 400.0, 500.0][..]), (peak, &[400.0, 600.0, 800.0, 1000.0, 1500.0, 2000.0, 4000.0][..])] {
+            assert!(s.choices.windows(2).all(|w| w[0].value < w[1].value), "{} in order", s.key);
+            assert!(s.choices.iter().all(|c| c.text == format!("{}", c.value)), "{}: a choice's text is its number", s.key);
+            for v in old {
+                assert!(s.choices.iter().any(|c| c.value == *v), "{} lost {v}", s.key);
+            }
         }
     }
 }

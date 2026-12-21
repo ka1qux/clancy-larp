@@ -42,8 +42,12 @@ macro_rules! eprintln {
 
 mod ab;
 mod ahead;
+pub use ahead::late as upload_ahead_late;
 mod metrics;
-pub use metrics::note_aim;
+pub use metrics::{note_aim, on as metrics_on};
+/// Processor time and bytes in the places whose switches are compared (`CLANCY_CPU_COUNTS`).
+pub mod cpucounts;
+pub mod streamwait;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -82,6 +86,8 @@ pub mod mips;
 mod gpudetile;
 pub mod monitor;
 mod bufobj;
+/// Which pages of a buffer object changed since they last went up.
+mod pagesums;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
@@ -124,8 +130,9 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod f16check;
 mod perf_flags;
-pub use perf_flags::opt_fence_wait;
+pub use perf_flags::{global_table_locks, global_table_locks_ever, opt_fence_wait};
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -190,6 +197,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+mod warm_release;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;

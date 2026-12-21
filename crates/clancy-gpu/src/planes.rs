@@ -320,7 +320,7 @@ impl Pass {
 /// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
 /// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
 /// already matches within 1% (all 16:9 monitors) or when `CLANCY_STRETCH=1` is set.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+pub(crate) fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
         return None;
     }

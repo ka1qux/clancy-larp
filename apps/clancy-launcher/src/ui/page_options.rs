@@ -1,4 +1,5 @@
-//! The Game options page (the F10 catalogue).
+//! The game's own options (the F10 catalogue): the More options sub-tab of Graphics, the end of
+//! Controls' general one, and Graphics' distances and crowd.
 
 use super::*;
 
@@ -99,20 +100,25 @@ impl App {
         }
     }
 
-    /// The game's own options (F10's) at the end of a page (1.9: they were a page of their own):
-    /// on Graphics every tab of F10 but its Controls, by F10's tabs; on Controls (`controls`)
-    /// that tab's options alone.
+    /// The game's own options (F10's): on Graphics, in a sub-tab, every tab of F10 but its Controls, by
+    /// F10's tabs; on Controls (`controls`) that tab's options alone, at the end of its general ones.
     pub(super) fn game_options(&mut self, ui: &mut egui::Ui, controls: bool) {
         let (cat, files) = match self.options_ready(ui) {
             Ok(ready) => ready,
             Err(Some(key)) => {
                 if !controls {
-                    head(ui, self.t("grp_game_options"), false);
+                    head(ui, self.t("grp_game_options"), true);
                     banner(ui, self.t(key), true);
                 }
                 return;
             }
-            Err(None) => return,
+            Err(None) => {
+                // Asked of clancy.exe: the sub-tab has nothing else to show meanwhile.
+                if !controls {
+                    self.foot(ui, "ck_loading");
+                }
+                return;
+            }
         };
         let not_written = self.t("opt_not_written");
         let is_controls = |t: &options::Tab| t.id == CONTROLS_TAB;
@@ -132,7 +138,7 @@ impl App {
         } else {
             mine.first().copied().unwrap_or(first_tab)
         };
-        head(ui, self.t(if controls { "grp_game_controls" } else { "grp_game_options" }), false);
+        head(ui, self.t(if controls { "grp_game_controls" } else { "grp_game_options" }), !controls);
         // Standing words, not states: the section's notes (D3; boxes are for what is true now).
         self.foot(ui, "opt_intro");
         if !controls {
@@ -141,24 +147,13 @@ impl App {
             self.foot(ui, "opt_keep_default");
             self.opts.tab = at;
         }
-        // F10's tabs, as buttons that wrap.
+        // F10's tabs.
         ui.add_space(4.0);
         if !controls {
-            ui.horizontal_wrapped(|ui| {
-                for &n in &mine {
-                    let tab = &cat.tabs[n];
-                    let sel = self.opts.tab == n;
-                    let b = egui::Button::new(RichText::new(&tab.name).font(strong()).color(if sel { c::WHITE } else { c::SUB }))
-                        // Small white words: the red that keeps them readable (4.97:1).
-                        .fill(if sel { c::ACCENT_SMALL } else { c::FIELD })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(vec2(0.0, 30.0));
-                    if ui.add(b).clicked() {
-                        self.opts.tab = n;
-                    }
-                }
-            });
+            let names: Vec<&str> = mine.iter().map(|&n| cat.tabs[n].name.as_str()).collect();
+            if let Some(picked) = tab_strip(ui, &names, mine.iter().position(|&n| n == at).unwrap_or(0)) {
+                self.opts.tab = mine[picked];
+            }
         }
         ui.add_space(6.0);
         let tab = &cat.tabs[if controls { at } else { self.opts.tab }];

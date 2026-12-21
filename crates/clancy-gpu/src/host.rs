@@ -4031,6 +4031,9 @@ fn create() -> windows::core::Result<Host> {
                 );
             }
         }
+        // (what is translated from here on depends on the outcome)
+        // (`f16check::run` returns at once unless CLANCY_NATIVE_F16 is asked on an AMD card)
+        crate::f16check::run(&device);
         if let Some(programs) = clancy_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs,
@@ -7604,6 +7607,48 @@ fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
 }
 
 static LINE: Mutex<Line> = Mutex::new(Line::new());
+
+/// Submissions sent ahead ([`Host::execute_late`]) one at a time, from
+/// their send to the end of their wait for fewer lists in the air, when
+/// that wait is made without the submission lock
+/// ([`crate::perf_flags::most_wait_unlocked`]): the cap of [`LATE_MOST`]
+/// then holds for them as it did with the lock held, and only the
+/// present's copy (one list) and what is not sent ahead go by meanwhile.
+static LATE_ONE: Mutex<()> = Mutex::new(());
+/// The most host lists seen in the air, and the times a submission waited
+/// for fewer.
+static LISTS_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MOST_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Lists past [`LATE_MOST`] that are said in the log.
+const MOST_SLACK: usize = 64;
+
+/// Whether `lists` in the air, with `peak` the most seen before, is a new
+/// peak past the cap and its slack, to be said in the log.
+fn past_the_cap(peak: usize, lists: usize) -> bool {
+    lists > peak && lists > LATE_MOST + MOST_SLACK && (peak <= LATE_MOST + MOST_SLACK || lists >= peak + MOST_SLACK)
+}
+
+/// `lists` host lists are in the air now.
+fn in_air(lists: usize) {
+    let peak = LISTS_PEAK.fetch_max(lists, Ordering::Relaxed);
+    if past_the_cap(peak, lists) {
+        tracing::warn!(
+            "submissions: {lists} host lists in the air, more than the {LATE_MOST} allowed; their descriptor slots and upload memory are held until they land (CLANCY_MOST_WAIT_UNLOCKED=0 waits with the submission lock held)"
+        );
+    }
+}
+
+/// A submission waits for fewer than [`LATE_MOST`] lists in the air: said
+/// the 1st, 2nd, 4th... time.
+fn most_wait() {
+    let n = MOST_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            "submissions: {LATE_MOST} host lists or more in the air; the submitting thread waits for fewer ({n} times so far, the most at once {})",
+            LISTS_PEAK.load(Ordering::Relaxed)
+        );
+    }
+}
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -8630,6 +8675,62 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
 }
 
 #[cfg(test)]
+mod unlock_around_tests {
+    use super::{LATE_MOST, MOST_SLACK, past_the_cap, unlock_around};
+
+    #[test]
+    fn a_peak_past_the_cap_is_said_once_and_then_each_slack_further() {
+        let edge = LATE_MOST + MOST_SLACK;
+        assert!(!past_the_cap(0, LATE_MOST + 1));
+        assert!(!past_the_cap(0, edge));
+        assert!(past_the_cap(0, edge + 1));
+        assert!(past_the_cap(LATE_MOST, edge + 1));
+        assert!(!past_the_cap(edge + 1, edge + 2));
+        assert!(!past_the_cap(edge + 1, edge + 1));
+        assert!(past_the_cap(edge + 1, edge + 1 + MOST_SLACK));
+        assert!(!past_the_cap(edge + 50, edge + 10));
+    }
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn the_wait_runs_once_with_or_without_the_lock() {
+        for ahead in [true, false] {
+            let lock = Mutex::new(());
+            let mut waits = 0;
+            unlock_around(lock.lock().unwrap(), ahead, || {
+                waits += 1;
+                assert_eq!(lock.try_lock().is_ok(), ahead);
+            });
+            assert_eq!(waits, 1);
+            assert!(lock.try_lock().is_ok());
+        }
+    }
+
+    /// Two submitting threads: what each sends is put in order under the
+    /// lock, so the one that takes it during the other's wait is behind it,
+    /// and the first sends again only once its wait has ended.
+    #[test]
+    fn a_submission_made_during_the_wait_is_behind_the_waiting_one() {
+        let sent = Mutex::new(Vec::new());
+        let (landed, lands) = mpsc::channel();
+        std::thread::scope(|threads| {
+            let mut held = sent.lock().unwrap();
+            held.push("first");
+            threads.spawn(|| {
+                sent.lock().unwrap().push("other queue");
+                landed.send(()).unwrap();
+            });
+            // The other's submission is what ends this wait: with the lock
+            // held it would never end.
+            unlock_around(held, true, || lands.recv_timeout(Duration::from_secs(10)).unwrap());
+            sent.lock().unwrap().push("second");
+        });
+        assert_eq!(*sent.lock().unwrap(), ["first", "other queue", "second"]);
+    }
+}
+
+#[cfg(test)]
 mod late_signal_tests {
     use super::{Late, Line, settle_late_signal};
     use crate::object::{self, S_OK, This};
@@ -8922,6 +9023,32 @@ fn warm_plane_pipelines() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    line_wait(why, true, done);
+}
+
+/// Lets go of the submission lock `held` ahead of `wait` (`ahead`) or
+/// behind it.
+///
+/// Ahead is as good for the order of submissions: the caller's lists are on
+/// the queue and in the line of flights already, both done under the lock,
+/// so whoever takes it next comes behind them either way; and the caller
+/// itself goes on (to its next submission, a signal, its return to the
+/// title) only after `wait`, as before. What ends the wait, the thread that
+/// lands flights, never takes the lock.
+fn unlock_around<G>(held: G, ahead: bool, wait: impl FnOnce()) {
+    if ahead {
+        drop(held);
+        wait();
+    } else {
+        wait();
+        drop(held);
+    }
+}
+
+/// [`relay_wait`], by a caller that holds the submission lock (`locked`) or
+/// has let it go: only the first stops the clock of the lock's holder
+/// ([`working`]), which may be another thread's by now.
+fn line_wait(why: usize, locked: bool, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
@@ -8931,7 +9058,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if line.line.iter().any(|item| matches!(item, Late::Run(f) if f.queue == crate::queues::COMPUTE)) {
         crate::queues::settled();
     }
-    let was_working = working(false);
+    let was_working = locked && working(false);
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
@@ -8942,7 +9069,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     drop(line);
     drop(zone);
     stood(waiting);
-    working(was_working);
+    if locked {
+        working(was_working);
+    }
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
@@ -9861,14 +9990,9 @@ impl Host {
                 });
             }
             for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                let (to, from) = (&send.copy.buffer, &send.upload);
+                copies.extend(send.copies().map(|(offset, at, len)| CopyRef { class, to, from, offset, at, len }));
             }
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
@@ -9993,13 +10117,17 @@ impl Host {
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
                 .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
+                .flat_map(|send| {
+                    let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                    let (to, from) = (&send.copy.buffer, &send.upload);
+                    send.copies().map(move |(offset, at, len)| CopyUp {
+                        class,
+                        to: to.clone(),
+                        from: from.clone(),
+                        offset,
+                        at,
+                        len,
+                    })
                 })
                 .collect();
             self.copy_send(number, &copies);
@@ -12690,6 +12818,8 @@ impl Host {
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
+        let ahead = crate::perf_flags::most_wait_unlocked();
+        let _one = ahead.then(|| LATE_ONE.lock().unwrap_or_else(|e| e.into_inner()));
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, true, false, queue, after)
@@ -12723,6 +12853,7 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += order.len();
+            in_air(*flying);
             items.push(Late::Run(Flight {
                 number: sent.number,
                 queue: sent.queue,
@@ -12743,16 +12874,19 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
-        if most {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
-        } else {
+        if !most {
             LINE_MOVED.notify_one();
         }
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
+        unlock_around(submitted, ahead, || {
+            if most {
+                most_wait();
+                // Until there are fewer, not until there are none.
+                line_wait(WHY_MOST, !ahead, |line| line.lists < LATE_MOST);
+            }
+        });
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -12807,6 +12941,7 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += 1;
+            in_air(*flying);
             items.push(Late::Run(Flight {
                 number,
                 queue: sent.queue,
@@ -17195,8 +17330,10 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         self.line_frames += 1;
+        crate::streamwait::presented();
         crate::metrics::presented(crate::frame::current());
         crate::ab::presented(|_, _, _| {});
+        crate::cpucounts::presented();
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
@@ -18651,7 +18788,7 @@ impl Host {
                 if reflex.is_active() {
                     reflex.swap_start();
                 }
-                presented(p.swap_chain.Present(present_interval(), present_flags()));
+                presented(crate::warm_release::present(|| p.swap_chain.Present(present_interval(), present_flags())));
                 if reflex.is_active() {
                     reflex.swap_end();
                 }

@@ -13,6 +13,14 @@
 //!    unread by the pixel stage (or all `kind == 0` when depth-only), and
 //!    trimming unused columns, then dropping dead DXIL `store*Output` calls
 //!    prior to `Shader::finish` optimization & `PSV0`/`OSG1`/`PSG1` emission.
+//!
+//! Not in use: no pipeline asks for a linked stage, on any host, whatever [`mesh_link_enabled`]
+//! says. What that takes: a mesh pipeline made from the pair ([`link_mesh_for_signature`] with
+//! the pixel stage's [`pixel_signature_key`], and [`link_pixel`]), its root signature and binds
+//! laid out from the linked stages; the linked translations kept under a key that holds the pixel
+//! signature too (the shader cache keys a program alone, and one mesh program goes with many
+//! pixel ones); and the same choice where a stage's code is made again, in the quad mask variant
+//! and beside a replaced stage.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
