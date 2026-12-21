@@ -3,7 +3,7 @@
 //! (an `ASAV` data blob, or a folder of containers) installed as a new story slot of the title's
 //! saves, for the launcher. Nothing is overwritten: the save goes to the first free slot
 //! (`SARC0000` to `SARC0014`; 15 is the autosave's), after the title's saves are copied to
-//! `backups\saves-<stamp>` as the launcher's own backup does.
+//! `backups\import-<stamp>`, which nothing removes.
 //!
 //! The source is only read. An archive is read in memory, never extracted: its entries' names
 //! choose nothing on disk, and links, encrypted entries and names that leave the archive are
@@ -12,9 +12,11 @@
 //! Output, UTF-8, one record a line, fields apart by tabs: `dry_run 1` first with
 //! `--dry-run`; `found <entry> <kind> <name> <completion>` for each save taken (kind
 //! `ps5_decrypted`, `ps5_plain`, `xbox_plain`, `xbox_encrypted`); `skipped <entry> <why>`;
-//! `backup <folder>` (`-` with no saves to keep); `slot <container> <folder>` for each save
-//! installed (with `--dry-run`, where it would go); `done <count>` last. A failure prints
-//! `error <code> <reason>` and exits with 1, nothing written ([`codes`]).
+//! `backup <folder>` (`-` with no saves to keep); `note autosave <text>` when the autosave's
+//! slot holds a save (the game's next autosave writes over it); `slot <container> <folder>` for
+//! each save installed (with `--dry-run`, where it would go); `done <count>` last. A failure
+//! prints `error <code> <reason>` and exits with 1, no slot left written ([`codes`]): a slot
+//! installed before a later one failed is removed again.
 
 use std::path::{Path, PathBuf};
 
@@ -135,6 +137,7 @@ pub fn read_source(path: &Path) -> Result<Source, Failure> {
 fn read_folder(root: &Path) -> Result<Source, Failure> {
     let mut source = Source::default();
     let mut seen = 0usize;
+    let mut kept = 0u64;
     let walk = walkdir::WalkDir::new(root).follow_links(false).max_depth(MAX_DEPTH).sort_by_file_name();
     for entry in walk {
         let entry = entry.map_err(|e| fail(codes::READ, e.to_string()))?;
@@ -162,6 +165,10 @@ fn read_folder(root: &Path) -> Result<Source, Failure> {
         prefix.truncate(n);
         if !wanted(&prefix) {
             continue;
+        }
+        kept += len;
+        if kept > MAX_ARCHIVE {
+            return Err(fail(codes::READ, format!("more than {} MiB of saves in {}", MAX_ARCHIVE >> 20, root.display())));
         }
         let bytes = std::fs::read(entry.path()).map_err(|e| fail(codes::READ, format!("{name}: {e}")))?;
         source.entries.push(Entry { name, bytes });
@@ -209,19 +216,38 @@ fn inside(name: &str) -> bool {
         && !name.split(['/', '\\']).any(|part| part == "..")
 }
 
-/// The entries of a zip worth reading, in memory. Stored and deflated entries only; links,
-/// encrypted entries, names outside the archive and entries past the limits are skipped.
+/// What an archive may hold: bytes of one entry, bytes of all its entries unpacked, entries.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub file: u64,
+    pub total: u64,
+    pub entries: usize,
+}
+
+const LIMITS: Limits = Limits { file: MAX_FILE, total: MAX_ARCHIVE, entries: MAX_FILES };
+
+/// The entries of a zip worth reading, in memory, within [`LIMITS`].
 pub fn zip_entries(zip: &[u8]) -> Result<Source, &'static str> {
+    zip_entries_within(zip, LIMITS)
+}
+
+/// The entries of a zip worth reading, in memory. Stored and deflated entries only; links,
+/// encrypted entries, names outside the archive and entries past `limits.file` are skipped. Two
+/// entries of one name (case ignored) refuse the archive. Each entry's unpacked size counts
+/// against `limits.total` before it is inflated, and the inflate writes into a buffer of that
+/// size and one byte, so a stream that runs past what its entry says stops there.
+pub fn zip_entries_within(zip: &[u8], limits: Limits) -> Result<Source, &'static str> {
     // The end of the central directory: its signature within the last 64 KiB and 22 bytes.
     let tail = zip.len().saturating_sub(0xFFFF + 22);
     let end = (tail..zip.len().saturating_sub(21)).rev().find(|&i| zip[i..i + 4] == *b"PK\x05\x06").ok_or("no zip directory")?;
     let count = le16(zip, end + 10).ok_or("cut short")?;
     let mut at = le32(zip, end + 16).ok_or("cut short")? as usize;
-    if count > MAX_FILES {
+    if count > limits.entries {
         return Err("too many entries");
     }
     let mut source = Source::default();
     let mut total = 0u64;
+    let mut names = std::collections::HashSet::new();
     for _ in 0..count {
         let header = zip.get(at..at + 46).ok_or("directory cut short")?;
         if header[..4] != *b"PK\x01\x02" {
@@ -242,6 +268,9 @@ pub fn zip_entries(zip: &[u8]) -> Result<Source, &'static str> {
         if name.ends_with('/') {
             continue;
         }
+        if !names.insert(name.to_lowercase()) {
+            return Err("two entries of one name");
+        }
         // A Unix host's mode in the high half: a symbolic link.
         let link = made_by_host == 3 && (attributes >> 16) & 0o170_000 == 0o120_000;
         let why = if link {
@@ -252,7 +281,7 @@ pub fn zip_entries(zip: &[u8]) -> Result<Source, &'static str> {
             Some("encrypted entry")
         } else if method != 0 && method != 8 {
             Some("unsupported method")
-        } else if size > MAX_FILE || packed > MAX_ARCHIVE || size == u64::from(u32::MAX) {
+        } else if size > limits.file || packed > limits.total || size == u64::from(u32::MAX) {
             Some("too large")
         } else {
             None
@@ -260,6 +289,10 @@ pub fn zip_entries(zip: &[u8]) -> Result<Source, &'static str> {
         if let Some(why) = why {
             source.skipped.push((name, why));
             continue;
+        }
+        total += size;
+        if total > limits.total {
+            return Err("unpacks past the limit");
         }
         let local_header = zip.get(local..local + 30).ok_or("entry cut short")?;
         if local_header[..4] != *b"PK\x03\x04" {
@@ -274,10 +307,6 @@ pub fn zip_entries(zip: &[u8]) -> Result<Source, &'static str> {
         };
         if bytes.len() as u64 != size || crate::ziplogs::crc32(&bytes) != crc {
             return Err("entry fails its CRC");
-        }
-        total += size;
-        if total > MAX_ARCHIVE {
-            return Err("unpacks past the limit");
         }
         if wanted(&bytes) {
             source.entries.push(Entry { name, bytes });
@@ -372,7 +401,23 @@ pub fn saves(source: &mut Source) -> Result<Vec<Found>, Failure> {
     let mut found = Vec::new();
     let mut hashes = std::collections::HashSet::new();
     let mut encrypted = Vec::new();
+    let mut passed = Vec::new();
     for e in source.entries.iter().filter(|e| is_newest(e)) {
+        // A version not yet committed (`v<N>.new`, a save cut short) or a container being
+        // deleted (`.gone`), as the title's own saves leave them.
+        let folders = e.folder().split('/');
+        if let Some(why) = folders.fold(None, |why, part| {
+            why.or(if part.ends_with(".new") {
+                Some("unfinished version")
+            } else if part.ends_with(".gone") {
+                Some("deleted container")
+            } else {
+                None
+            })
+        }) {
+            passed.push((e.name.clone(), why));
+            continue;
+        }
         let kind = gamesave::kind(&e.bytes);
         let (label, what) = match kind {
             Kind::Jsav => {
@@ -415,6 +460,7 @@ pub fn saves(source: &mut Source) -> Result<Vec<Found>, Failure> {
         })?;
         found.push(found_save);
     }
+    source.skipped.extend(passed);
     if !found.is_empty() {
         source.skipped.extend(encrypted.into_iter().map(|name| (name, "encrypted")));
     } else {
@@ -429,9 +475,11 @@ pub fn saves(source: &mut Source) -> Result<Vec<Found>, Failure> {
     Ok(found)
 }
 
-/// The folder of the title's provider for its saves under its data folder `title` (as the
-/// title opens it: the service configuration's folder already there, else the title's own).
-pub fn provider_root(title: &Path, id: u32) -> PathBuf {
+/// The folder of the title's provider for its saves under its data folder `title`, as the
+/// title opens it: the service configuration's folder already there when there is one; with
+/// none, or among several, the title's own; several without the title's own are refused (the
+/// save could land where the title does not read).
+pub fn provider_root(title: &Path, id: u32) -> Result<PathBuf, Failure> {
     let saves = title.join("saves");
     let own = outside::provider_root(&saves, &format!("00000000-0000-0000-0000-0000{id:08x}"));
     let user = own.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -439,8 +487,13 @@ pub fn provider_root(title: &Path, id: u32) -> PathBuf {
         .map(|dir| dir.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_dir()).collect())
         .unwrap_or_default();
     match present.as_slice() {
-        [only] => only.clone(),
-        _ => own,
+        [only] => Ok(only.clone()),
+        [] => Ok(own),
+        _ if own.is_dir() => Ok(own),
+        many => Err(fail(
+            codes::CONFIG,
+            format!("{} save folders in {} and none is the title's own ({}); cannot tell which the game reads", many.len(), user.display(), own.display()),
+        )),
     }
 }
 
@@ -478,17 +531,19 @@ fn unix_now() -> u32 {
 }
 
 /// The title's saves (`saves` and `storage` of its data folder) copied into
-/// `backups\saves-<stamp>` (`-2` and on when taken), as the launcher's backup before a start.
-/// `None` when there are none.
+/// `backups\import-<stamp>` (`-2` and on when taken). Not `saves-<stamp>`: the launcher keeps
+/// only its newest five of those, and this one has to outlast the starts that follow (the
+/// game's next autosave writes over the one there now). Nothing removes it. `None` when there
+/// are no saves.
 pub fn backup(title: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
     let parts: Vec<&str> = ["saves", "storage"].into_iter().filter(|p| title.join(p).is_dir()).collect();
     if parts.is_empty() {
         return Ok(None);
     }
-    let mut to = backups.join(format!("saves-{stamp}"));
+    let mut to = backups.join(format!("import-{stamp}"));
     let mut n = 2;
     while to.exists() {
-        to = backups.join(format!("saves-{stamp}-{n}"));
+        to = backups.join(format!("import-{stamp}-{n}"));
         n += 1;
     }
     for p in parts {
@@ -543,7 +598,7 @@ pub fn import(request: &Request) -> Result<Vec<String>, Failure> {
     for f in &found {
         out.push(format!("found\t{}\t{}\t{}\t{:.2}", clean(&f.entry), f.kind, clean(&f.details.text()), f.details.completion));
     }
-    let root = provider_root(&request.title, request.id);
+    let root = provider_root(&request.title, request.id)?;
     let slots = free_slots(&root, found.len())?;
     let mut placed = Vec::new();
     for (f, slot) in found.iter().zip(&slots) {
@@ -551,8 +606,17 @@ pub fn import(request: &Request) -> Result<Vec<String>, Failure> {
         let blobs = f.blobs(&placement).map_err(|why| fail(codes::BAD_SAVE, format!("{}: {why}", f.entry)))?;
         placed.push((placement, blobs));
     }
+    // The game goes on from the newest save, the one imported, and its next autosave takes
+    // the autosave's slot: the one there now is then only in the backup.
+    let autosave = outside::taken(&root, &container_name(AUTOSAVE_SLOT)).then(|| {
+        format!(
+            "note\tautosave\tthe game's next autosave writes over the autosave there now ({}); it is kept in the backup",
+            container_name(AUTOSAVE_SLOT)
+        )
+    });
     if request.dry_run {
         out.push("backup\t-".to_owned());
+        out.extend(autosave);
         for (p, _) in &placed {
             out.push(format!("slot\t{}\t{}", p.container, clean(&root.display().to_string())));
         }
@@ -562,13 +626,40 @@ pub fn import(request: &Request) -> Result<Vec<String>, Failure> {
     let kept = backup(&request.title, &request.backups, &request.stamp)
         .map_err(|e| fail(codes::BACKUP, format!("{}: {e}", request.backups.display())))?;
     out.push(format!("backup\t{}", kept.map_or("-".to_owned(), |k| clean(&k.display().to_string()))));
-    for (p, (data, header)) in &placed {
-        let dir = outside::install(&root, &p.container, &p.container, &[(DATA_BLOB, data), (HEADER_BLOB, header)])
-            .map_err(|e| fail(codes::WRITE, format!("{}: {e}", p.container)))?;
+    out.extend(autosave);
+    let dirs = install_all(&placed, |p, data, header| {
+        outside::install(&root, &p.container, &p.container, &[(DATA_BLOB, data), (HEADER_BLOB, header)])
+    })?;
+    for ((p, _), dir) in placed.iter().zip(dirs) {
         out.push(format!("slot\t{}\t{}", p.container, clean(&dir.display().to_string())));
     }
     out.push(format!("done\t{}", placed.len()));
     Ok(out)
+}
+
+/// The slot of the game's autosave.
+const AUTOSAVE_SLOT: u32 = 15;
+
+/// Each placed save installed with `install`, all or none: when one fails, the containers this
+/// call installed before it are removed again (their folders were made by it, empty before)
+/// and the failure is returned. The folders made, in order.
+fn install_all(
+    placed: &[(Placement, (Vec<u8>, [u8; gamesave::HEADER_BLOB]))],
+    mut install: impl FnMut(&Placement, &[u8], &[u8]) -> std::io::Result<PathBuf>,
+) -> Result<Vec<PathBuf>, Failure> {
+    let mut made: Vec<PathBuf> = Vec::new();
+    for (p, (data, header)) in placed {
+        match install(p, data, header) {
+            Ok(dir) => made.push(dir),
+            Err(e) => {
+                let undone = made.iter().filter(|dir| std::fs::remove_dir_all(dir).is_ok()).count();
+                let left = made.len() - undone;
+                let tail = if left == 0 { String::new() } else { format!("; {left} slot(s) installed before it could not be removed") };
+                return Err(fail(codes::WRITE, format!("{}: {e}{tail}", p.container)));
+            }
+        }
+    }
+    Ok(made)
 }
 
 /// The request for the command's arguments: the data folder given, else the configured one
@@ -719,7 +810,7 @@ mod tests {
     fn a_ps5_zip_is_installed_in_the_first_free_slot_after_a_backup() {
         let base = scratch("ps5");
         let title = base.join("data").join("7952987A");
-        let root = provider_root(&title, 0x7952_987A);
+        let root = provider_root(&title, 0x7952_987A).unwrap();
         // Slot 0 is taken by a save of the player's.
         let theirs = outside::install(&root, "SARC0000", "SARC0000", &[(DATA_BLOB, b"mine"), (HEADER_BLOB, b"head")]).unwrap();
         let save = jsav(1);
@@ -733,7 +824,7 @@ mod tests {
 
         let lines = import(&request(file, &base, false)).unwrap();
         assert_eq!(lines_with(&lines, "found"), ["found\tPPSA01547/SARC0001\tps5_decrypted\tCompany Cars\t70.29"]);
-        let backup = base.join("backups").join("saves-20261221-120000");
+        let backup = base.join("backups").join("import-20261221-120000");
         assert_eq!(lines_with(&lines, "backup"), [format!("backup\t{}", backup.display())]);
         assert!(backup.join("saves").join("0009000000000001").is_dir());
         let slot = lines_with(&lines, "slot");
@@ -771,7 +862,7 @@ mod tests {
         assert_eq!(failure.code, codes::NO_FREE_SLOT);
         assert_eq!(std::fs::read_dir(base.join("backups")).unwrap().count(), backups, "no backup for a refused import");
         // The autosave's slot is never taken.
-        let root = provider_root(&title, 0x7952_987A);
+        let root = provider_root(&title, 0x7952_987A).unwrap();
         assert!(!outside::taken(&root, "SARC0015"));
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -879,6 +970,143 @@ mod tests {
         bad_crc[30 + 10 + 20] ^= 1;
         assert_eq!(zip_entries(&bad_crc).unwrap_err(), "entry fails its CRC");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// An encrypted Xbox save from another slot goes through the whole import with its block
+    /// as it was; with an autosave there, the output says the next autosave writes over it.
+    #[test]
+    fn an_encrypted_xbox_save_is_imported_whole_and_the_autosave_note_is_given() {
+        let base = scratch("sealed");
+        let title = base.join("data").join("7952987A");
+        let root = provider_root(&title, 0x7952_987A).unwrap();
+        outside::install(&root, "SARC0015", "SARC0015", &[(DATA_BLOB, b"auto"), (HEADER_BLOB, b"head")]).unwrap();
+        let plain = gamesave::plain(&jsav(10), &Details::named("Sealed"), &Placement { container: "SARC0007".into(), slot: 7, time: 5 }).unwrap();
+        let mut sealed = plain[..gamesave::HEADER].to_vec();
+        sealed.extend(std::iter::repeat_n(0x3C, gamesave::sealed_len(100)));
+        sealed[0x10..0x14].copy_from_slice(&0x180u32.to_le_bytes());
+        sealed[0x18..0x1C].copy_from_slice(&((gamesave::HEADER + 100) as u32).to_le_bytes());
+        let len = sealed.len() as u32;
+        sealed[0x168..0x16C].copy_from_slice(&len.to_le_bytes());
+        let sum = gamesave::header_checksum(&sealed);
+        sealed[0x160..0x164].copy_from_slice(&sum.to_le_bytes());
+        let file = base.join("0");
+        std::fs::write(&file, &sealed).unwrap();
+        let lines = import(&request(file, &base, false)).unwrap();
+        assert_eq!(lines_with(&lines, "found"), ["found\t0\txbox_encrypted\tSealed\t0.00"]);
+        assert_eq!(lines_with(&lines, "note").len(), 1);
+        assert!(lines_with(&lines, "note")[0].starts_with("note\tautosave\t"));
+        assert!(lines_with(&lines, "backup")[0].contains("import-20261221-120000"));
+        let dir = root.join(gamesave_dir(&lines));
+        let data = std::fs::read(dir.join("v1").join("0")).unwrap();
+        assert_eq!(data[gamesave::HEADER..], sealed[gamesave::HEADER..]);
+        gamesave::check(&data, &std::fs::read(dir.join("v1").join("1")).unwrap()).unwrap();
+        assert_eq!(u32::from_le_bytes(data[0x15C..0x160].try_into().unwrap()), 0);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn gamesave_dir(lines: &[String]) -> String {
+        lines_with(lines, "slot")[0].split('\t').nth(2).unwrap().rsplit(['/', '\\']).next().unwrap().to_owned()
+    }
+
+    /// All or nothing: a later slot that fails takes the earlier ones of the same import away.
+    #[test]
+    fn a_failed_slot_undoes_the_slots_installed_before_it() {
+        let base = scratch("undo");
+        let root = base.join("root");
+        let placed: Vec<(Placement, (Vec<u8>, [u8; gamesave::HEADER_BLOB]))> = (0..3)
+            .map(|slot| {
+                let p = Placement { container: container_name(slot), slot, time: 1 };
+                let data = gamesave::plain(&jsav(slot as u8), &Details::named("U"), &p).unwrap();
+                let header = gamesave::header_blob(&data);
+                (p, (data, header))
+            })
+            .collect();
+        let mut calls = 0;
+        let failure = install_all(&placed, |p, data, header| {
+            calls += 1;
+            if calls == 3 {
+                return Err(std::io::Error::other("disk full"));
+            }
+            outside::install(&root, &p.container, &p.container, &[(DATA_BLOB, data), (HEADER_BLOB, header)])
+        })
+        .unwrap_err();
+        assert_eq!(failure.code, codes::WRITE);
+        assert!(failure.reason.starts_with("SARC0002: disk full"), "{}", failure.reason);
+        for slot in 0..3 {
+            assert!(!outside::taken(&root, &container_name(slot)), "slot {slot} left behind");
+        }
+        let dirs = install_all(&placed, |p, data, header| {
+            outside::install(&root, &p.container, &p.container, &[(DATA_BLOB, data), (HEADER_BLOB, header)])
+        })
+        .unwrap();
+        assert_eq!(dirs.len(), 3);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A version not committed (`v<N>.new`) and a container being deleted (`.gone`) are passed
+    /// over, never taken as a save.
+    #[test]
+    fn unfinished_and_deleted_containers_are_passed_over() {
+        let base = scratch("unfinished");
+        let good = gamesave::plain(&jsav(11), &Details::named("Good"), &Placement { container: "SARC0001".into(), slot: 1, time: 1 }).unwrap();
+        let other = gamesave::plain(&jsav(12), &Details::named("Half"), &Placement { container: "SARC0001".into(), slot: 1, time: 2 }).unwrap();
+        let export = base.join("export");
+        for (folder, data) in [("SARC0001~a/v2", &good), ("SARC0001~a/v3.new", &other), ("SARC0002~b.gone/v1", &other)] {
+            std::fs::create_dir_all(export.join(folder)).unwrap();
+            std::fs::write(export.join(folder).join("0"), data).unwrap();
+        }
+        let lines = import(&request(export, &base, true)).unwrap();
+        assert_eq!(lines_with(&lines, "found"), ["found\tSARC0001~a/v2/0\txbox_plain\tGood\t0.00"]);
+        let skipped = lines_with(&lines, "skipped");
+        assert!(skipped.contains(&"skipped\tSARC0001~a/v3.new/0\tunfinished version"), "{skipped:?}");
+        assert!(skipped.contains(&"skipped\tSARC0002~b.gone/v1/0\tdeleted container"), "{skipped:?}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The provider's folder: the one there, the title's own among several, else refused.
+    #[test]
+    fn the_provider_folder_is_the_titles_or_refused() {
+        let base = scratch("provider");
+        let title = base.join("7952987A");
+        let user = title.join("saves").join("0009000000000001");
+        let own = user.join("00000000-0000-0000-0000-00007952987a");
+        assert_eq!(provider_root(&title, 0x7952_987A).unwrap(), own);
+        std::fs::create_dir_all(user.join("other-a")).unwrap();
+        assert_eq!(provider_root(&title, 0x7952_987A).unwrap(), user.join("other-a"));
+        std::fs::create_dir_all(user.join("other-b")).unwrap();
+        assert_eq!(provider_root(&title, 0x7952_987A).unwrap_err().code, codes::CONFIG);
+        std::fs::create_dir_all(&own).unwrap();
+        assert_eq!(provider_root(&title, 0x7952_987A).unwrap(), own);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The zip's limits: an entry past the file limit is skipped, entries whose sizes add up
+    /// past the total are refused before they are inflated, too many entries and two of one
+    /// name refuse the archive.
+    #[test]
+    fn a_zip_past_its_limits_is_refused() {
+        let save = jsav(13);
+        let small = Limits { file: 1 << 20, total: 1 << 20, entries: 8 };
+        let big = vec![b'J'; 3000];
+        let archive = zip(&[("big.bin", &big, true, None), ("a/SARC0001", &save, false, None)]);
+        let tight = Limits { file: 2000, ..small };
+        let source = zip_entries_within(&archive, tight).unwrap();
+        assert_eq!(source.skipped, [("big.bin".to_owned(), "too large")]);
+        assert_eq!(source.entries.len(), 1);
+        // Three entries of 1,000 bytes against a total of 2,500: refused at the third, before it
+        // is inflated (a stream that says less than it holds stops at what it says).
+        let block = vec![b'x'; 1000];
+        let archive = zip(&[("1", &block, true, None), ("2", &block, true, None), ("3", &block, true, None)]);
+        assert_eq!(zip_entries_within(&archive, Limits { total: 2500, ..small }).unwrap_err(), "unpacks past the limit");
+        assert!(zip_entries_within(&archive, Limits { total: 3000, ..small }).is_ok());
+        assert_eq!(zip_entries_within(&archive, Limits { entries: 2, ..small }).unwrap_err(), "too many entries");
+        let twice = zip(&[("a/SARC0001", &save, false, None), ("A/sarc0001", &jsav(14), false, None)]);
+        assert_eq!(zip_entries(&twice).unwrap_err(), "two entries of one name");
+        // An entry that says it is smaller than its stream does not inflate past what it says.
+        let mut lying = zip(&[("x", &block, true, None)]);
+        let directory = lying.len() - 22 - (46 + 1);
+        lying[directory + 24..directory + 28].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(zip_entries(&lying).unwrap_err(), "entry does not inflate");
     }
 
     /// A real PlayStation 5 tool's folder or zip (`CLANCY_TEST_PS5_SAVE`, a local path never

@@ -561,18 +561,25 @@ clancy.exe controls-reset --data '<data folder>' all
   `SARC0014`; 15 is the autosave's) under the title's saves in the data
   folder (`--data`, else `CLANCY_DATA_DIR`), dated now so the game sees it
   as the newest; nothing is overwritten. Before writing, the title's
-  `saves` and `storage` are copied to `saves-<stamp>` in `--backups` (else
-  `backups` beside the data folder), as the launcher's own backup. The
-  source is only read: a zip is read in memory, never extracted, and its
-  links, encrypted entries and names outside it are passed over; a folder's
-  links are not followed. Close the game first. It prints, one record a
-  line, its fields apart by tabs: `dry_run 1` (with `--dry-run`, which
-  writes nothing), `source <path>`, `skipped <entry> <why>`, `found <entry>
-  <kind> <name> <completion>` (kind `ps5_decrypted`, `ps5_plain`,
-  `xbox_plain` or `xbox_encrypted`), `backup <folder>` (`-` with no saves
-  to keep), `slot <container> <folder>` and `done <count>`, and exits with
-  0. On failure it prints `error <code> <reason in English>` and exits with
-  1, having written nothing:
+  `saves` and `storage` are copied to `import-<stamp>` in `--backups` (else
+  `backups` beside the data folder), which nothing removes (the launcher's
+  rotation keeps only its five newest `saves-*`). The game goes on from the
+  imported save, and its next autosave writes over the autosave there now
+  (`SARC0015`): the output then says so in a `note` line, which the
+  launcher shows; the autosave before it stays in the backup. The source is
+  only read: a zip is read in memory, never extracted, and its links,
+  encrypted entries and names outside it are passed over (two entries of
+  one name refuse it); a folder's links are not followed, nor are versions
+  never committed (`v<N>.new`) or containers being deleted (`.gone`) taken.
+  Close the game first. It prints, one record a line, its fields apart by
+  tabs: `dry_run 1` (with `--dry-run`, which writes nothing), `source
+  <path>`, `skipped <entry> <why>`, `found <entry> <kind> <name>
+  <completion>` (kind `ps5_decrypted`, `ps5_plain`, `xbox_plain` or
+  `xbox_encrypted`), `backup <folder>` (`-` with no saves to keep), `note
+  autosave <text>` (when the autosave's slot holds a save), `slot
+  <container> <folder>` and `done <count>`, and exits with 0. On failure it
+  prints `error <code> <reason in English>` and exits with 1, no slot left
+  written (a slot installed before a later one failed is removed again):
 
 | Code | Meaning |
 |---|---|
@@ -583,7 +590,7 @@ clancy.exe controls-reset --data '<data folder>' all
 | `encrypted` | Only encrypted saves it cannot open (a PlayStation 5 save not yet decrypted) |
 | `bad_save` | A story save whose own checks fail |
 | `no_free_slot` | Fewer free story slots than saves to install |
-| `config` | The data folder cannot be found (`CLANCY_DATA_DIR`, `clancy.toml`) |
+| `config` | The data folder cannot be found (`CLANCY_DATA_DIR`, `clancy.toml`), or several save folders with none the game's own |
 | `backup` | The saves could not be backed up; nothing installed |
 | `write` | A slot could not be written |
 
