@@ -454,9 +454,9 @@ mod tests {
     fn compare_moves_a_word_only_by_the_loaders_move() {
         let file = [9u8, 1, 2, 3, 4, 5, 6, 7, 8, 10];
         let mut memory = file;
-        let word = u64::from_le_bytes(file[1..9].try_into().unwrap()).wrapping_add(0x20000);
+        let word = u64::from_le_bytes(file[1..9].try_into().unwrap()).wrapping_add(0x40000);
         memory[1..9].copy_from_slice(&word.to_le_bytes());
-        assert_eq!(compare(&memory, &file, 0x20000, 0..10), None);
+        assert_eq!(compare(&memory, &file, 0x40000, 0..10), None);
         // Not moved: one bit.
         assert!(compare(&memory, &file, 0, 0..10).is_some_and(|d| d.bits == 1 && d.bytes == 1));
         assert_eq!(compare(&file, &file, 0, 0..10), None);
