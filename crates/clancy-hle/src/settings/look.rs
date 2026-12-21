@@ -539,7 +539,6 @@ impl ListLayout {
 struct View {
     chinese: bool,
     title: String,
-    playtime: Option<String>,
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
@@ -924,7 +923,6 @@ fn view(s: &mut State) -> View {
     View {
         chinese,
         title: t("look.title").to_owned(),
-        playtime: menu::playtime_line(s),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
@@ -981,7 +979,6 @@ fn card_of(s: &mut State, v: View) -> card::Menu {
         })
         .collect();
     card::Menu {
-        playtime: v.playtime,
         tabs: v.tabs,
         tab,
         lines,
@@ -1887,11 +1884,6 @@ fn paint_menu(v: &View, w: u32, h: u32, skip_covered: bool) -> Option<(u32, u32,
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    if let Some(line) = &v.playtime {
-        let font = (BODY_FACE, geo.px(24.0), 400);
-        let x = geo.x(1884.0) - c.width(line, font);
-        c.text(x, geo.y(45.0), line, font, WHITE);
-    }
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -2323,7 +2315,6 @@ pub(super) mod tests {
             layout: ListLayout::new(&lines, 1, 0.0),
             chinese: false,
             title: "CLANCY SETTINGS".into(),
-            playtime: Some("Session 0:15   Total 2:30".into()),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines,

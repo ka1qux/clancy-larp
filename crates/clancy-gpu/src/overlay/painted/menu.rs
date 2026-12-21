@@ -1,6 +1,6 @@
 //! The settings menu (F10) as a card, in the performance panels' look: a dark translucent box
 //! with rounded corners against the right edge of the output, as tall as the output less a margin.
-//! At its top the build in Clancy's red and the play time, the menu's title, and its tabs as
+//! At its top the build in Clancy's red, the menu's title, and its tabs as
 //! rounded tags that wrap onto a second line; then the list of the tab's rows (a section's heading
 //! small and spaced with a hairline, a row's label at the left and its value at the right, a switch
 //! or the value between two arrows); under the list what the row picked does, and at the foot the
@@ -84,7 +84,6 @@ pub struct Words {
 /// What the card shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
-    pub playtime: Option<String>,
     pub tabs: Vec<String>,
     pub tab: usize,
     pub lines: Vec<Line>,
@@ -341,7 +340,7 @@ pub(super) fn paint(m: &Menu, output: (u32, u32)) -> (Canvas, Shown) {
     let inner = right - left;
     pen.hit((0.0, 0.0, WIDTH, tall), Hit::Card);
 
-    // The build in Clancy's red, the play time, and the cross that closes the menu.
+    // The build in Clancy's red, and the cross that closes the menu.
     let mut y = PAD_TOP;
     let baseline = y + 10.0;
     let name = pen.wide(BRAND, "CLANCY");
@@ -354,10 +353,6 @@ pub(super) fn paint(m: &Menu, output: (u32, u32)) -> (Canvas, Shown) {
         pen.c.polyline(&[((cx + a.0) * k, (cy + a.1) * k), ((cx + b.0) * k, (cy + b.1) * k)], &[cross], 1.5 * k, 1.0);
     }
     pen.hit(close, Hit::Close);
-    if let Some(time) = &m.playtime {
-        let time = pen.fit(SMALL, time, inner - name - 70.0);
-        pen.write(right - 24.0, baseline, SMALL, LABEL, Align::Right, &time);
-    }
     y += 20.0;
 
     // The title.
@@ -1045,7 +1040,6 @@ pub(super) mod tests {
             *dim = true;
         }
         Menu {
-            playtime: Some("Session 0:42   Total 31:05".into()),
             tabs: ["DISPLAY", "CONTROLS", "HUD", "MEMORY", "UPSCALING", "FRAMES", "QUALITY", "SHADOWS", "TEXTURES", "WATER"]
                 .iter()
                 .map(|t| (*t).to_owned())

@@ -150,7 +150,6 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
-    playtime: Option<crate::playtime::Minutes>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -373,6 +372,7 @@ fn post_close_step(
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+    publish_playtime(Instant::now());
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -544,7 +544,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if act != 0 {
         act_on(s, act);
     }
-    if s.menu.open && (act != 0 || s.menu.playtime != crate::playtime::minutes(now)) {
+    if s.menu.open && act != 0 {
         show(s);
     }
     true
@@ -1276,27 +1276,25 @@ fn show_controls(s: &State) {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    show_rows(rows, s);
+    show_rows(rows);
 }
 
-pub(super) fn playtime_line(s: &State) -> Option<String> {
-    let minutes = s.menu.playtime?;
-    let time = |minutes: u64| format!("{}:{:02}", minutes / 60, minutes % 60);
-    let total = minutes.total.map_or_else(|| "?".to_owned(), time);
-    Some(clancy_core::i18n::format("menu.playtime", &[&time(minutes.session), &total]))
-}
 
-fn show_rows(mut rows: Vec<Row>, s: &State) {
-    if let Some(line) = playtime_line(s) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Dim)]));
-    }
+fn show_rows(rows: Vec<Row>) {
     overlay::show(Panel { columns: COLUMNS, rows });
+}
+
+/// The play time to the performance panels (F9), which show it at their top: at each poll of
+/// the input, a few loads and stores. The settings menu (F10) does not show it.
+fn publish_playtime(now: Instant) {
+    if let Some(m) = crate::playtime::minutes(now) {
+        overlay::perf::set_playtime(m.session, m.total);
+    }
 }
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &mut State) {
-    s.menu.playtime = crate::playtime::minutes(Instant::now());
     if !classic(s) && super::look::show(s) {
         return;
     }
@@ -1455,7 +1453,7 @@ fn show_classic(s: &State) {
         clancy_core::i18n::text("menu.hints.browse")
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    show_rows(rows, s);
+    show_rows(rows);
 }
 
 #[cfg(test)]
