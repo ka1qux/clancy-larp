@@ -327,7 +327,13 @@ pub(super) fn info_tip(ui: &mut egui::Ui, more: &str, line_h: f32) -> egui::Resp
     if resp.has_focus() {
         focus_ring(ui, disc, 10);
     }
-    // Esc puts the tip away, for as long as the pointer or the focus stays on the "i".
+    tip_on(ui, resp, lit, more)
+}
+
+/// `more` in a tip over `resp` (`lit`: under the pointer or with the keyboard's focus): on the
+/// pointer, and for as long as the keyboard has it; Esc puts it away until both have left.
+fn tip_on(ui: &egui::Ui, resp: egui::Response, lit: bool, more: &str) -> egui::Response {
+    // Esc puts the tip away, for as long as the pointer or the focus stays on it.
     let put_away = resp.id.with("put_away");
     let ctx = ui.ctx().clone();
     let mut away = ctx.data(|d| d.get_temp::<bool>(put_away)).unwrap_or(false);
@@ -1053,6 +1059,150 @@ pub(super) fn banner_action(ui: &mut egui::Ui, s: &str, warn: bool, action: Opti
     clicked
 }
 
+/// The words of an option's cost ([`cost_shown`]), in the launcher's language: the card's time,
+/// its memory, the processor's time and the memory by their short names (the meter's) and in
+/// full (the tip's, a screen reader's); the four levels; and the marks.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CostWords {
+    pub short: [&'static str; 4],
+    pub names: [&'static str; 4],
+    /// None, low, medium, high.
+    pub levels: [&'static str; 4],
+    /// `{0}: {1}`: a name and what it is.
+    pub pair: &'static str,
+    /// `Cost ({0})`, with `measured` or `estimated`.
+    pub head: &'static str,
+    pub measured: &'static str,
+    pub estimated: &'static str,
+    /// `Measured: {0}`, the number measured.
+    pub measured_note: &'static str,
+}
+
+/// An option's cost as its row shows it: the four levels by their short names (the meter), the
+/// tip's lines and what a screen reader says.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CostShown {
+    pub levels: [options::Level; 4],
+    pub short: [&'static str; 4],
+    pub tip: String,
+    pub said: String,
+}
+
+/// `cost` in words: "Cost (estimated)", each resource with its level, the catalogue's text and,
+/// where it was measured, the number with "Measured"; then, of `also` (a second option's line:
+/// the frame generator chosen), its number with "Measured" alone, where it was measured (its
+/// text is that option's generic one).
+pub(super) fn cost_shown(w: &CostWords, cost: &options::Cost, also: Option<&options::Cost>) -> CostShown {
+    let levels = [cost.gpu, cost.vram, cost.cpu, cost.ram];
+    let pairs: Vec<String> = w.names.iter().zip(levels).map(|(&name, level)| fmt(w.pair, &[name, w.levels[level.bars()]])).collect();
+    let head = fmt(w.head, &[if cost.measured { w.measured } else { w.estimated }]);
+    let measured = |c: &options::Cost| match &c.number {
+        Some(n) if c.measured => fmt(w.measured_note, &[n.as_str()]),
+        _ => String::new(),
+    };
+    let mut tip = vec![head.clone(), pairs.join(" \u{00B7} ")];
+    let mut said = vec![format!("{head}: {}.", pairs.join(", "))];
+    for line in [cost.text.clone(), measured(cost), also.map(measured).unwrap_or_default()] {
+        if !line.trim().is_empty() {
+            tip.push(line.clone());
+            said.push(line);
+        }
+    }
+    CostShown { levels, short: w.short, tip: tip.join("\n"), said: said.join(" ") }
+}
+
+/// The cost meter's bars (three a resource, as many lit as its level): their width, the space
+/// between them and their heights; the space after a resource's name and between two resources.
+const BAR_W: f32 = 3.0;
+const BAR_GAP: f32 = 2.0;
+const BAR_H: [f32; 3] = [5.0, 8.0, 11.0];
+const NAME_GAP: f32 = 4.0;
+const PART_GAP: f32 = 10.0;
+/// The room around the meter's words and bars, inside its own place: its hover's ground and its
+/// focus ring stay in it (and so in the row).
+const METER_PAD: egui::Vec2 = vec2(6.0, 3.0);
+
+/// The size of [`cost_meter`] with these short names (its room around them counted).
+pub(super) fn cost_meter_size(ui: &egui::Ui, short: &[&str; 4]) -> egui::Vec2 {
+    let bars = 3.0 * BAR_W + 2.0 * BAR_GAP;
+    let w = short.iter().map(|s| text_width(ui, s, small()) + NAME_GAP + bars).sum::<f32>() + 3.0 * PART_GAP;
+    let h = ui.fonts_mut(|f| f.row_height(&small())).max(BAR_H[2] + 2.0);
+    vec2(w, h) + 2.0 * METER_PAD
+}
+
+/// An option's cost in one line: GPU, VRAM, CPU and RAM by their short names in SUB, each with
+/// three rising bars, as many lit (TEXT) as its level; none lit is no cost. Never red: red is
+/// for what acts or failed here. The keyboard reaches it and a screen reader reads it in words;
+/// its tip (the pointer's or the focus's) has the text and the number measured.
+pub(super) fn cost_meter(ui: &mut egui::Ui, shown: &CostShown) -> egui::Response {
+    let font = small();
+    let size = cost_meter_size(ui, &shown.short);
+    let (place, resp) = ui.allocate_exact_size(size, Sense::focusable_noninteractive());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, enabled, &shown.said));
+    let lit = resp.hovered() || resp.has_focus();
+    // The hover's ground 2 points inside its place, and the focus ring (2 points out of that) on
+    // its edge: neither runs past it.
+    let around = place.shrink(2.0);
+    if lit {
+        ui.painter().rect_filled(around, CornerRadius::same(R_SM), c::FIELD_HOVER);
+    }
+    if resp.has_focus() {
+        focus_ring(ui, around, R_SM);
+    }
+    let rect = place.shrink2(METER_PAD);
+    let (name_color, on, off) = if enabled { (c::SUB, c::TEXT, c::FIELD_LINE) } else { (c::DIM, c::DIM, c::LINE) };
+    // The bars stand on the line's middle and a half of the tallest below it.
+    let floor = rect.center().y + BAR_H[2] / 2.0;
+    let mut x = rect.left();
+    for (name, level) in shown.short.iter().zip(shown.levels) {
+        paint_text(ui, pos2(x, rect.center().y), Align2::LEFT_CENTER, name, font.clone(), name_color);
+        x += text_width(ui, name, font.clone()) + NAME_GAP;
+        for (n, h) in BAR_H.iter().enumerate() {
+            let bar = Rect::from_min_max(pos2(x, floor - h), pos2(x + BAR_W, floor));
+            ui.painter().rect_filled(bar, CornerRadius::same(1), if n < level.bars() { on } else { off });
+            x += BAR_W + BAR_GAP;
+        }
+        x += PART_GAP - BAR_GAP;
+    }
+    tip_on(ui, resp, lit, &shown.tip)
+}
+
+/// A row's control (`control`, which gives the cost of the value it has once drawn, a change made
+/// in it this frame counted) with the cost's meter under it, on the control's side: measured with
+/// it, so that the row puts both under its words where they do not fit beside them. A value with
+/// no cost keeps the meter's room, so that the row keeps its height and its place (beside or under
+/// the words) whatever is chosen. With no costs (`words` none: `clancy.exe` gives none) the
+/// control alone, as it was. The meter's place (or its room's).
+pub(super) fn with_cost(ui: &mut egui::Ui, words: Option<CostWords>, control: impl FnOnce(&mut egui::Ui) -> Option<CostShown>) -> Option<Rect> {
+    let Some(words) = words else {
+        control(ui);
+        return None;
+    };
+    let outer = *ui.layout();
+    let spacing = ui.spacing().item_spacing;
+    let column = Layout::top_down(if outer.prefer_right_to_left() { Align::Max } else { Align::Min });
+    ui.with_layout(column, |ui| {
+        // The space between the control and the meter alone: the control keeps the row's own.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // The control in its own line as before (from the right beside the words, from the left
+        // under them).
+        let h = ui.spacing().interact_size.y;
+        let shown = ui
+            .allocate_ui_with_layout(vec2(ui.available_width(), h), outer, |ui| {
+                ui.spacing_mut().item_spacing = spacing;
+                control(ui)
+            })
+            .inner;
+        ui.add_space(SP_XS);
+        Some(match shown {
+            Some(s) => cost_meter(ui, &s).rect,
+            None => ui.allocate_exact_size(cost_meter_size(ui, &words.short), Sense::hover()).0,
+        })
+    })
+    .inner
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1392,5 +1542,151 @@ mod tests {
             after.push(now.join(" "));
         }
         assert_eq!(after, ["off default default", "default off default", "default default off"]);
+    }
+
+    fn cost_words() -> CostWords {
+        CostWords {
+            short: ["GPU", "VRAM", "CPU", "RAM"],
+            names: ["Card", "Card memory", "Processor", "Memory"],
+            levels: ["none", "low", "medium", "high"],
+            pair: "{0}: {1}",
+            head: "Cost ({0})",
+            measured: "measured",
+            estimated: "estimated",
+            measured_note: "Measured: {0}",
+        }
+    }
+
+    fn cost(levels: [options::Level; 4], number: Option<&str>, text: &str) -> options::Cost {
+        let [gpu, vram, cpu, ram] = levels;
+        options::Cost { gpu, vram, cpu, ram, measured: number.is_some(), number: number.map(str::to_owned), text: text.to_owned() }
+    }
+
+    /// A cost in words: its levels by name, its text, the number with its mark where it was
+    /// measured (never where it was not), and a second option's line by that option's name.
+    #[test]
+    fn a_cost_is_said_in_words() {
+        use options::Level::*;
+        let w = cost_words();
+        let measured = cost([High, Medium, None, Low], Some("~660 MB of card memory at 1080p."), "The size the picture is drawn at.");
+        let shown = cost_shown(&w, &measured, Option::None);
+        assert_eq!(shown.levels, [High, Medium, None, Low]);
+        assert_eq!(shown.short, ["GPU", "VRAM", "CPU", "RAM"]);
+        assert_eq!(shown.tip, "Cost (measured)\nCard: high \u{00B7} Card memory: medium \u{00B7} Processor: none \u{00B7} Memory: low\nThe size the picture is drawn at.\nMeasured: ~660 MB of card memory at 1080p.");
+        assert_eq!(shown.said, "Cost (measured): Card: high, Card memory: medium, Processor: none, Memory: low. The size the picture is drawn at. Measured: ~660 MB of card memory at 1080p.");
+        let estimated = cost([Medium, Medium, Low, Low], Option::None, "Makes extra pictures.");
+        let shown = cost_shown(&w, &estimated, Option::None);
+        assert!(shown.tip.starts_with("Cost (estimated)\n") && !shown.tip.contains("Measured"), "{}", shown.tip);
+        // The generator chosen, measured: its number alone, not its generic text.
+        let generator = cost([Medium, Medium, Low, Low], Some("~119 MB of card memory (AMD card)."), "Which frame generator: see its cost.");
+        let shown = cost_shown(&w, &estimated, Some(&generator));
+        assert!(shown.tip.ends_with("Makes extra pictures.\nMeasured: ~119 MB of card memory (AMD card)."), "{}", shown.tip);
+        assert!(!shown.tip.contains("see its cost") && !shown.said.contains("see its cost"), "{}", shown.tip);
+        assert!(shown.tip.starts_with("Cost (estimated)"), "the head is the option's own");
+        // One only estimated adds nothing.
+        let guessed = cost([Medium, Medium, Low, Low], Option::None, "Which frame generator: see its cost.");
+        assert_eq!(cost_shown(&w, &estimated, Some(&guessed)), cost_shown(&w, &estimated, Option::None));
+    }
+
+    /// The meter goes under its control, on its side, and with it under the words where the row is
+    /// narrow: never over the control nor the words, never out of the row. A value with no cost
+    /// keeps its room: the row's height and its place stay.
+    #[test]
+    fn the_cost_meter_never_runs_into_the_control_nor_the_words() {
+        use options::Level::*;
+        let ctx = egui::Context::default();
+        super::super::theme::fonts(&ctx, false);
+        super::super::theme::style(&ctx);
+        let shown = cost_shown(&cost_words(), &cost([High, High, Low, None], Option::None, "x"), Option::None);
+        let values = ["a", "b"].map(str::to_owned);
+        let title = "A title of some length";
+        fn painted(shape: &egui::epaint::Shape, text: &str, out: &mut Vec<Rect>) {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.job.text == text => out.push(t.visual_bounding_rect()),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| painted(s, text, out)),
+                _ => {}
+            }
+        }
+        for width in [900.0, 520.0, 300.0] {
+            let (control, meter, row, words) = (std::cell::Cell::new(Rect::NOTHING), std::cell::Cell::new(Option::None), std::cell::Cell::new(Rect::NOTHING), std::cell::RefCell::new(Vec::new()));
+            // "a" has a cost, "b" none.
+            let mut drawn = Vec::new();
+            for value in ["a", "b", "a"] {
+                let mut now = value.to_owned();
+                // Two frames for the row to settle (beside its words or under them).
+                for _ in 0..3 {
+                    let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 600.0))), ..Default::default() };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        card_help(ui, title, Help::note("A note of what it does."), Option::None, |ui| {
+                            meter.set(with_cost(ui, Some(cost_words()), |ui| {
+                                picker(ui, "cost row", &values, &values, &mut now, CTL_W);
+                                control.set(ui.min_rect());
+                                (now == "a").then(|| shown.clone())
+                            }));
+                        });
+                        row.set(ui.min_rect());
+                    });
+                    words.borrow_mut().clear();
+                    out.shapes.iter().for_each(|s| painted(&s.shape, title, &mut words.borrow_mut()));
+                    out.textures_delta.clear();
+                }
+                let (control, meter) = (control.get(), meter.get().expect("a meter or its room"));
+                let words = words.borrow()[0];
+                assert!(meter.top() >= control.bottom() && !meter.intersects(control), "{width}: {meter:?} over {control:?}");
+                assert!(!meter.intersects(words), "{width}: {meter:?} over the title {words:?}");
+                assert!(meter.left() >= -0.5 && meter.right() <= width + 0.5, "{width}: {meter:?} out of the row");
+                if width < 400.0 {
+                    assert!(control.top() > words.bottom(), "{width}: the control under the words");
+                } else {
+                    assert!(meter.left() > words.right() && (meter.right() - control.right()).abs() < 1.0, "{width}: beside, at the control's right");
+                }
+                drawn.push((control, meter, row.get()));
+            }
+            // The value with no cost: the same places, the same height of the row.
+            assert!(drawn.windows(2).all(|w| w[0] == w[1]), "{width}: {drawn:?}");
+        }
+    }
+
+    /// The keyboard reaches the meter, its focus shows, and so does its tip; Esc puts it away.
+    #[test]
+    fn the_cost_meter_shows_its_tip_to_the_keyboard() {
+        use options::Level::*;
+        let ctx = egui::Context::default();
+        super::super::theme::fonts(&ctx, false);
+        let shown = cost_shown(&cost_words(), &cost([Low, Low, None, None], Option::None, "x"), Option::None);
+        let place = std::cell::Cell::new(Option::None);
+        let draw = |ui: &mut egui::Ui| {
+            place.set(with_cost(ui, Some(cost_words()), |ui| {
+                ui.label("control");
+                Some(shown.clone())
+            }));
+        };
+        let frame = |events: Vec<egui::Event>| run(&ctx, events, draw);
+        frame(Vec::new());
+        frame(vec![tab()]);
+        frame(Vec::new());
+        frame(Vec::new());
+        assert!(ctx.memory(|m| m.focused()).is_some(), "Tab reached nothing");
+        assert!(tips_up(&ctx) >= 1, "no tip while the meter has the keyboard");
+        // The focus ring and the hover's ground stay in the meter's place (and so in the row).
+        fn painted(shape: &egui::epaint::Shape, out: &mut Vec<Rect>) {
+            match shape {
+                egui::epaint::Shape::Rect(r) if r.stroke.color == c::FOCUS || r.fill == c::FIELD_HOVER => out.push(r.rect),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| painted(s, out)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, draw);
+        let mut lit = Vec::new();
+        out.shapes.iter().for_each(|s| painted(&s.shape, &mut lit));
+        out.textures_delta.clear();
+        let place = place.get().expect("a meter");
+        assert_eq!(lit.len(), 2, "its ground and its ring: {lit:?}");
+        assert!(lit.iter().all(|r| place.expand(0.01).contains_rect(*r)), "{lit:?} out of {place:?}");
+        frame(vec![esc()]);
+        frame(Vec::new());
+        frame(Vec::new());
+        assert_eq!(tips_up(&ctx), 0, "the tip stayed after Esc");
     }
 }

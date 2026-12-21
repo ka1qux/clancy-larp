@@ -81,11 +81,16 @@ impl App {
         // A list that is steps of one number (a field of view, a scale, a budget) is a slider.
         let steps = slider_steps(&values);
         let default_word = self.t("b_default");
+        let costs = self.cost_words();
         card_help(ui, title.unwrap_or(&opt.name), Help { note: &note, more: &more, link: None }, None, |ui| {
-            changed = match &steps {
-                Some(steps) => step_slider(ui, &values, &labels, steps, &mut cur, default_word),
-                None => picker(ui, &format!("opt_{}", opt.key), &values, &labels, &mut cur, 250.0),
-            };
+            // Its cost under it, at the value it has now.
+            with_cost(ui, costs, |ui| {
+                changed = match &steps {
+                    Some(steps) => step_slider(ui, &values, &labels, steps, &mut cur, default_word),
+                    None => picker(ui, &format!("opt_{}", opt.key), &values, &labels, &mut cur, 250.0),
+                };
+                Some(cost_shown(&costs?, opt.cost_of(&cur)?, None))
+            });
         });
         if changed {
             let not_written = self.t("opt_not_written");
@@ -229,6 +234,251 @@ impl App {
         }
         if let Some(e) = &self.opts.error {
             banner(ui, e, true);
+        }
+    }
+}
+
+/// What a row of the launcher's own needs to show the cost of the value it has
+/// ([`App::row_cost`]).
+pub(super) struct RowCost<'a> {
+    words: CostWords,
+    cat: &'a options::Catalog,
+    s: &'a Settings,
+    fsr: bool,
+    dlss: bool,
+}
+
+impl RowCost<'_> {
+    /// The words of the costs (the meter's room is kept by them where a value has none).
+    pub(super) fn words(&self) -> CostWords {
+        self.words
+    }
+
+    /// The cost of the launcher's `setting` at `value`: the game option it writes at that value
+    /// ([`options::cost_of_setting`]), as the catalogue gives it; none where that is not sure.
+    pub(super) fn at(&self, setting: &str, value: &str) -> Option<CostShown> {
+        let of = options::cost_of_setting(setting, value, self.s, self.fsr, self.dlss)?;
+        let (cost, also) = self.cat.cost_for(&of)?;
+        Some(cost_shown(&self.words, cost, also))
+    }
+}
+
+impl App {
+    /// The words of the costs, where this folder's `clancy.exe` gives costs ([`caps::COST`]);
+    /// without, no row shows one.
+    pub(super) fn cost_words(&self) -> Option<CostWords> {
+        if !self.has_cap(caps::COST) {
+            return None;
+        }
+        let t = |k: &str| self.t(k);
+        Some(CostWords {
+            short: [t("cost_gpu"), t("cost_vram"), t("cost_cpu"), t("cost_ram")],
+            names: [t("cost_gpu_name"), t("cost_vram_name"), t("cost_cpu_name"), t("cost_ram_name")],
+            levels: [t("cost_none"), t("cost_low"), t("cost_medium"), t("cost_high")],
+            pair: t("cost_pair"),
+            head: t("cost_head"),
+            measured: t("cost_measured"),
+            estimated: t("cost_estimated"),
+            measured_note: t("cost_measured_note"),
+        })
+    }
+
+    /// For the row of the launcher's `setting`: what it needs to show its cost, where it has one
+    /// ([`options::COST_ROWS`]), `clancy.exe` gives costs and F10's catalogue of this language is
+    /// here (Graphics asks for it); else `None`, and the row is as it was.
+    pub(super) fn row_cost(&self, setting: &str) -> Option<RowCost<'_>> {
+        if !options::COST_ROWS.iter().any(|(k, _)| *k == setting) {
+            return None;
+        }
+        let words = self.cost_words()?;
+        let Some((lang, Some(cat))) = &self.opts.cat else { return None };
+        if *lang != self.lang {
+            return None;
+        }
+        // What the upscaler runs by: asked only by the rows that depend on it (files looked for).
+        let (fsr, dlss) = if matches!(setting, "upscaler" | "sharpening" | "frame_generation") {
+            let layer = self.root.layer.as_ref();
+            (play::has_fsr(layer), play::dlss_answers(layer, self.has_nvidia))
+        } else {
+            (false, false)
+        };
+        Some(RowCost { words, cat, s: &self.s, fsr, dlss })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::folder;
+    use super::*;
+
+    /// F10's catalogue with costs: an option of its own page (the shadows) and one the launcher
+    /// writes (the textures, on Graphics).
+    const CATALOG: &str = "catalog\t1\n\
+        tab\tlook.tab.display\tDisplay\n\
+        section\tlook.section.image\tImage\n\
+        option\tsettings\timage\tshadow_quality\treset\tdefault\tShadows\tSharper shadows.\n\
+        value\tdefault\tTitle\n\
+        value\tlow\tLow\n\
+        value\thigh\tHigh\n\
+        cost\tshadow_quality\t*\thigh\tmedium\tnone\tnone\testimated\t-\tShadows take card time.\n\
+        cost\tshadow_quality\tdefault\tmedium\tlow\tnone\tnone\testimated\t-\tShadows take card time.\n\
+        cost\tshadow_quality\tlow\tlow\tnone\tnone\tnone\testimated\t-\tShadows take card time.\n\
+        option\tsettings\timage\ttexture_detail\tstart\tfull\tTextures\tTexture detail.\n\
+        value\tfull\tFull\n\
+        value\t1 level down\tOne level down\n\
+        value\t2 levels down\tTwo levels down\n\
+        cost\ttexture_detail\t*\tnone\thigh\tnone\tnone\testimated\t-\tTexture memory.\n\
+        cost\ttexture_detail\t1 level down\tnone\tmedium\tnone\tnone\testimated\t-\tTexture memory.\n\
+        cost\ttexture_detail\t2 levels down\tnone\tnone\tnone\tnone\testimated\t-\tTexture memory.\n\
+        option\tsettings\timage\tupscaler_mode\tstart\tdefault\tUpscaler mode\tThe size it is drawn at.\n\
+        value\tdefault\tTitle\n\
+        value\tquality\tQuality\n\
+        cost\tupscaler_mode\t*\thigh\thigh\tnone\tnone\testimated\t-\tThe size it is drawn at.\n";
+
+    /// `app` with F10's catalogue (no clancy.exe asked) and its game folder's title id (so that
+    /// F10's files are found).
+    fn with_catalog(app: &mut App) {
+        let game = PathBuf::from(app.s.get("game_dir"));
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        app.opts.cat = Some((app.lang, Some(options::parse(CATALOG).expect("a catalogue"))));
+    }
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        ctx
+    }
+
+    /// The words a frame painted and how many bars of the cost meters it lit.
+    type Painted = (Vec<(String, Rect)>, usize);
+
+    /// A frame of `draw` (900 wide), after two to settle in.
+    fn settled(app: &mut App, ctx: &egui::Context, draw: fn(&mut App, &mut egui::Ui)) -> Painted {
+        fn walk(shape: &egui::epaint::Shape, words: &mut Vec<(String, Rect)>, lit: &mut usize) {
+            match shape {
+                egui::epaint::Shape::Text(t) => words.push((t.galley.job.text.clone(), t.visual_bounding_rect())),
+                egui::epaint::Shape::Rect(r) if r.fill == c::TEXT && (r.rect.width() - 3.0).abs() < 0.01 && r.rect.height() < 12.0 => *lit += 1,
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, words, lit)),
+                _ => {}
+            }
+        }
+        let mut painted = (Vec::new(), 0);
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 1600.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| draw(&mut *app, ui));
+            painted = (Vec::new(), 0);
+            out.shapes.iter().for_each(|s| walk(&s.shape, &mut painted.0, &mut painted.1));
+            out.textures_delta.clear();
+        }
+        painted
+    }
+
+    fn f10(app: &mut App, ui: &mut egui::Ui) {
+        app.game_options(ui, false);
+    }
+
+    fn textures(app: &mut App, ui: &mut egui::Ui) {
+        app.picker_card(ui, "texture_detail", "texture", "texture_note", true);
+    }
+
+    fn both(app: &mut App, ui: &mut egui::Ui) {
+        textures(app, ui);
+        f10(app, ui);
+    }
+
+    /// Not known yet, or an older clancy.exe: no meter, and the rows drawn as before; one that gives
+    /// costs: a meter on F10's row and on the launcher's row that writes a game option.
+    #[test]
+    fn the_cost_is_shown_only_where_clancy_exe_gives_it() {
+        let (dir, mut app) = folder("cost-caps");
+        with_catalog(&mut app);
+        let ctx = context();
+        let vram = app.t("cost_vram");
+        let meters = |p: &Painted| p.0.iter().filter(|(w, _)| w == vram).count();
+        app.caps = None;
+        let none = settled(&mut app, &ctx, both);
+        assert_eq!((meters(&none), none.1), (0, 0));
+        assert!(app.row_cost("texture_detail").is_none());
+        app.caps = Some(caps::Caps::parse("controls\t1\nprompts\t1\n"));
+        let older = settled(&mut app, &ctx, both);
+        assert_eq!(older, none, "the rows as they were");
+        app.caps = Some(caps::Caps::parse("controls\t1\ncost\t1\n"));
+        let costed = settled(&mut app, &ctx, both);
+        assert_eq!(meters(&costed), 2, "F10's row and the launcher's");
+        assert!(costed.1 > 0);
+        // Only the rows that write a game option.
+        assert!(app.row_cost("texture_detail").is_some() && app.row_cost("anisotropy").is_none() && app.row_cost("quality_ultra").is_none());
+        // A catalogue of another language (the launcher's changed, its own not come yet): none.
+        app.lang = Lang::Pt;
+        assert!(app.row_cost("texture_detail").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cost is that of the value chosen now: the launcher's choice, and F10's in its file.
+    #[test]
+    fn the_cost_follows_the_value_chosen() {
+        let (dir, mut app) = folder("cost-value");
+        with_catalog(&mut app);
+        let ctx = context();
+        app.caps = Some(caps::Caps::parse("cost\t1\n"));
+        // The launcher's textures: the default (`*`, its memory high), then each level's own line.
+        for (value, lit) in [("full", 3), ("1 level down", 2), ("2 levels down", 0)] {
+            app.s.set("texture_detail", value);
+            assert_eq!(settled(&mut app, &ctx, textures).1, lit, "{value}");
+        }
+        // F10's shadows, as their file has them: its own line, `*`, the `default` line.
+        let files = options::Files::of(app.root.layer.as_ref().unwrap(), app.s.get("game_dir")).unwrap();
+        std::fs::create_dir_all(files.settings.parent().unwrap()).unwrap();
+        for (value, lit) in [("low", 1), ("high", 3 + 2), ("default", 2 + 1)] {
+            std::fs::write(&files.settings, format!("[image]\r\nshadow_quality = {value}\r\n")).unwrap();
+            app.opts.read = None;
+            assert_eq!(settled(&mut app, &ctx, f10).1, lit, "{value}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The upscaler's cost only where the layer upscales: DLSS's files on an AMD card (no NVIDIA, no
+    /// OptiScaler) are no DLSS, and without FSR the game is told `off`; FSR's files take its place.
+    #[test]
+    fn the_upscalers_cost_is_shown_only_where_it_runs() {
+        let (dir, mut app) = folder("cost-dlss");
+        with_catalog(&mut app);
+        app.caps = Some(caps::Caps::parse("cost\t1\n"));
+        let bin = app.root.layer.as_ref().unwrap().bin.clone();
+        std::fs::create_dir_all(bin.join("dlss")).unwrap();
+        std::fs::write(bin.join("dlss").join("nvngx_dlss.dll"), b"").unwrap();
+        let shown = |app: &App, value: &str| app.row_cost("upscaler").and_then(|c| c.at("upscaler", value)).is_some();
+        app.has_nvidia = false;
+        assert!(!shown(&app, "dlss quality"), "DLSS's files on an AMD card: off");
+        app.has_nvidia = true;
+        assert!(shown(&app, "dlss quality"), "on an NVIDIA card: DLSS");
+        // FSR here: DLSS on the AMD card runs as FSR in the same mode.
+        app.has_nvidia = false;
+        std::fs::create_dir_all(bin.join("fsr")).unwrap();
+        std::fs::write(bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"").unwrap();
+        assert!(shown(&app, "dlss quality") && shown(&app, "fsr quality"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The resources and levels are written in every language, and the meter keeps within the
+    /// column of the controls (a list's width) in each.
+    #[test]
+    fn the_cost_words_are_in_every_language_and_the_meter_fits() {
+        let ctx = egui::Context::default();
+        fonts(&ctx, true);
+        let own = ["cost_cpu_name", "cost_estimated", "cost_gpu_name", "cost_head", "cost_high", "cost_low", "cost_measured", "cost_measured_note", "cost_medium", "cost_none", "cost_ram_name", "cost_vram_name"];
+        for lang in Lang::ALL {
+            if lang != Lang::En {
+                for key in own {
+                    assert_ne!(text(lang, key), text(Lang::En, key), "{}: {key}", lang.code());
+                }
+            }
+            let short = ["cost_gpu", "cost_vram", "cost_cpu", "cost_ram"].map(|k| text(lang, k));
+            let mut width = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| width = cost_meter_size(ui, &short).x);
+            out.textures_delta.clear();
+            assert!(width > 0.0 && width <= CTL_W, "{}: {width}", lang.code());
         }
     }
 }

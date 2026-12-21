@@ -45,6 +45,95 @@ pub struct Opt {
     pub help: String,
     /// Each value as kept and as shown.
     pub values: Vec<(String, String)>,
+    /// What it costs (the catalogue's `cost` lines): by a value as kept, `*` (its dearest) or
+    /// `default` (its default value); see [`Opt::cost_of`].
+    pub costs: Vec<(String, Cost)>,
+}
+
+impl Opt {
+    /// What the option costs at `value`: its own line, else (`value` its default) the `default`
+    /// line, else the `*` line; `None` where the catalogue gave none.
+    pub fn cost_of(&self, value: &str) -> Option<&Cost> {
+        let line = |v: &str| self.costs.iter().find(|(at, _)| at.eq_ignore_ascii_case(v)).map(|(_, c)| c);
+        let own = if value == "*" { None } else { line(value) };
+        own.or_else(|| if value.eq_ignore_ascii_case(&self.default) { line("default") } else { None }).or_else(|| line("*"))
+    }
+
+    /// Whether `value` is one of the option's (or its default).
+    fn has_value(&self, value: &str) -> bool {
+        self.default.eq_ignore_ascii_case(value) || self.values.iter().any(|(k, _)| k.eq_ignore_ascii_case(value))
+    }
+}
+
+/// How much of a resource an option takes: none, low, medium, high (as many of three bars).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl Level {
+    fn parse(s: &str) -> Option<Level> {
+        match s.trim() {
+            "none" => Some(Level::None),
+            "low" => Some(Level::Low),
+            "medium" => Some(Level::Medium),
+            "high" => Some(Level::High),
+            _ => None,
+        }
+    }
+
+    /// How many of three bars it lights (0 to 3).
+    pub fn bars(self) -> usize {
+        self as usize
+    }
+}
+
+/// What an option at a value costs: the card's time, its memory, the processor's time and the
+/// memory; whether it was measured, then the number in words; and a short text. The words are
+/// in the language the catalogue was asked in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cost {
+    pub gpu: Level,
+    pub vram: Level,
+    pub cpu: Level,
+    pub ram: Level,
+    pub measured: bool,
+    pub number: Option<String>,
+    pub text: String,
+}
+
+/// A `cost` line's fields (after `cost`): `<key> <value or * or default> <gpu> <vram> <cpu> <ram>
+/// <measured|estimated> <number or -> <text>`; `None` for a line that is not one (a level or a
+/// source not known, a measured line without its number).
+fn cost_line(f: &[&str]) -> Option<(String, String, Cost)> {
+    let [key, value, gpu, vram, cpu, ram, source, number, text] = f else { return None };
+    let (key, value) = (key.trim(), value.trim());
+    if key.is_empty() || value.is_empty() {
+        return None;
+    }
+    let measured = match source.trim() {
+        "measured" => true,
+        "estimated" => false,
+        _ => return None,
+    };
+    let number = Some(number.trim()).filter(|n| !n.is_empty() && *n != "-").map(str::to_owned);
+    if measured && number.is_none() {
+        return None;
+    }
+    let cost = Cost {
+        gpu: Level::parse(gpu)?,
+        vram: Level::parse(vram)?,
+        cpu: Level::parse(cpu)?,
+        ram: Level::parse(ram)?,
+        measured,
+        // An estimate has no number: one given anyway is not shown as measured.
+        number: if measured { number } else { None },
+        text: text.trim().to_owned(),
+    };
+    Some((key.to_owned(), value.to_owned(), cost))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +162,129 @@ pub struct Catalog {
     pub tabs: Vec<Tab>,
 }
 
+impl Catalog {
+    /// The option of `settings.ini` named `key`: the one with costs where the catalogue has it twice.
+    pub fn setting(&self, key: &str) -> Option<&Opt> {
+        let mut named = self.tabs.iter().flat_map(|t| &t.sections).flat_map(|s| &s.opts).filter(|o| o.store == Store::Settings && o.key == key);
+        let first = named.next()?;
+        if !first.costs.is_empty() {
+            return Some(first);
+        }
+        named.find(|o| !o.costs.is_empty()).or(Some(first))
+    }
+
+    /// The last option read named `key` (a `cost` line follows its option's `value` lines).
+    fn last_named(&mut self, key: &str) -> Option<&mut Opt> {
+        self.tabs.iter_mut().rev().flat_map(|t| t.sections.iter_mut().rev()).flat_map(|s| s.opts.iter_mut().rev()).find(|o| o.key == key)
+    }
+
+    /// The cost a row of the launcher shows ([`cost_of_setting`]): its option's at its value, where
+    /// the catalogue has that value for it; with the second option's own line for its value where
+    /// the catalogue has one that was measured (its number alone is added: its text is the
+    /// generic one of that option).
+    pub fn cost_for(&self, of: &CostOf) -> Option<(&Cost, Option<&Cost>)> {
+        let opt = self.setting(of.key)?;
+        if !opt.has_value(&of.value) {
+            return None;
+        }
+        let cost = opt.cost_of(&of.value)?;
+        let also = of.also.and_then(|(key, value)| {
+            let o = self.setting(key)?;
+            o.costs.iter().find(|(at, _)| at.eq_ignore_ascii_case(value)).map(|(_, c)| c).filter(|c| c.measured && c.number.is_some())
+        });
+        Some((cost, also))
+    }
+}
+
+/// The settings of the launcher whose rows show a cost, and the option of `settings.ini` each
+/// writes at each Play ([`crate::play::menu_choices`]). The others write none, or more than one
+/// option (the ultra quality), or one whose cost says nothing (the language).
+pub const COST_ROWS: [(&str, &str); 8] = [
+    ("upscaler", "upscaler_mode"),
+    ("sharpening", "upscaler_sharpening"),
+    ("frame_generation", "frame_generation"),
+    ("resolution", "resolution"),
+    ("frame_rate", "frame_rate"),
+    ("texture_detail", "texture_detail"),
+    ("texture_upgrades", "texture_upgrades_a_frame"),
+    ("vsync", "vsync"),
+];
+
+/// The upscaler's modes, as `upscaler_mode` keeps them.
+const UPSCALER_MODES: [&str; 6] = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"];
+
+/// The frame generations written to `settings.ini` (as [`crate::play::menu_choices`] writes them):
+/// the launcher's choice, the generator and the factor. Intel's goes by variable, the file's
+/// frame generation off: not here.
+const FRAME_GENERATIONS: [(&str, &str, &str); 7] = [
+    ("dlss 2x", "dlss", "2x"),
+    ("dlss 3x", "dlss", "3x"),
+    ("dlss 4x", "dlss", "4x"),
+    ("fsr 2x", "fsr", "2x"),
+    ("mvfg 2x", "mvfg", "2x"),
+    ("mvfg 3x", "mvfg", "3x"),
+    ("mvfg 4x", "mvfg", "4x"),
+];
+
+/// The game option a row of the launcher shows the cost of, at the value it writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CostOf {
+    pub key: &'static str,
+    pub value: String,
+    /// A second option whose own line for this value (never its `*`) the tip adds: the frame
+    /// generator chosen, whose cost is that generator's and no other's.
+    pub also: Option<(&'static str, &'static str)>,
+}
+
+/// What the launcher's setting `setting` at `value` writes as one game option's one value, for
+/// its row's cost (`s` the other choices; `fsr` whether FSR's files are here, `dlss` whether DLSS
+/// answers here, [`crate::play::dlss_answers`]: its files and an NVIDIA card or OptiScaler).
+/// `None` where it writes none, or what it writes is not sure from here: then no cost is shown
+/// rather than a wrong one.
+pub fn cost_of_setting(setting: &str, value: &str, s: &Settings, fsr: bool, dlss: bool) -> Option<CostOf> {
+    let key = COST_ROWS.iter().find(|(k, _)| *k == setting)?.1;
+    // The layer upscales (and so takes the frame generation and the sharpening) by DLSS where it
+    // answers, else by FSR in the same mode, else not at all (`off` in the file), as
+    // `play::menu_choices` falls back.
+    let runs = |up: &str| if up.starts_with("dlss ") { dlss || fsr } else { up.starts_with("fsr ") && fsr };
+    let plain = |v: &str| Some(CostOf { key, value: v.to_owned(), also: None });
+    match setting {
+        "upscaler" => {
+            let mode = value.strip_prefix("dlss ").or_else(|| value.strip_prefix("fsr "))?;
+            // Native as Series S runs as quality after a stop at boot (`play::upscaler_for_console`).
+            let either = mode == "native" && s.get("console") == "series-s";
+            if !runs(value) || !UPSCALER_MODES.contains(&mode) || either {
+                return None;
+            }
+            plain(mode)
+        }
+        "sharpening" => {
+            if !runs(s.get("upscaler")) {
+                return None;
+            }
+            plain(value)
+        }
+        "frame_generation" => {
+            // Without the upscaler the layer turns it off whatever was chosen.
+            if !runs(s.get("upscaler")) {
+                return None;
+            }
+            if value == "off" {
+                return plain("off");
+            }
+            let &(_, generator, factor) = FRAME_GENERATIONS.iter().find(|(v, _, _)| *v == value)?;
+            Some(CostOf { key, value: factor.to_owned(), also: Some(("frame_generator", generator)) })
+        }
+        // The monitor's own size is asked of Windows, and goes by variable where the game's list
+        // has it not.
+        "resolution" => (value == "default" || crate::system::RES_SIZES.contains(&value)).then(|| plain(value)).flatten(),
+        // A rate not among the menu's steps goes by variable ("default" in the file): the
+        // catalogue has no such value, and [`Catalog::cost_for`] shows nothing for it.
+        "frame_rate" => plain(&crate::play::frame_rate(value).to_string()),
+        _ => plain(value),
+    }
+}
+
 /// The catalogue's format this launcher reads (`catalog <n>`, its first line).
 const FORMAT: &str = "1";
 
@@ -82,7 +294,7 @@ pub fn parse(text: &str) -> Option<Catalog> {
     let mut cat = Catalog::default();
     let mut format = None;
     for line in text.lines() {
-        let f: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
+        let f: Vec<&str> = line.trim_start_matches('\u{feff}').trim_end_matches('\r').split('\t').collect();
         match f.as_slice() {
             ["catalog", n] => format = Some(*n),
             ["tab", id, name] => cat.tabs.push(Tab { id: (*id).into(), name: (*name).into(), sections: Vec::new() }),
@@ -109,11 +321,21 @@ pub fn parse(text: &str) -> Option<Catalog> {
                     name: (*name).into(),
                     help: (*help).into(),
                     values: Vec::new(),
+                    costs: Vec::new(),
                 });
             }
             ["value", kept, shown] => {
                 let opt = cat.tabs.last_mut()?.sections.last_mut()?.opts.last_mut()?;
                 opt.values.push(((*kept).into(), (*shown).into()));
+            }
+            // What an option costs: a line that is not one, or for an option not read, is passed
+            // over (the catalogue stays good without it).
+            ["cost", rest @ ..] => {
+                if let Some((key, value, cost)) = cost_line(rest)
+                    && let Some(opt) = cat.last_named(&key)
+                {
+                    opt.costs.push((value, cost));
+                }
             }
             _ => {}
         }
@@ -460,5 +682,235 @@ mod tests {
         }
         s.set("quality_ultra", "off");
         assert!(!managed(&s).contains(&"water_quality"));
+    }
+
+    /// A catalogue with costs, as `clancy.exe settings-catalog` gives them (the lines of
+    /// `upscaler_mode` of the format's own example), its lines ending in CRLF and a byte order mark
+    /// before the first.
+    const COSTED: &str = "\u{FEFF}catalog\t1\r\n\
+        tab\tlook.tab.display\tDisplay\r\n\
+        section\tlook.section.image\tImage\r\n\
+        option\tsettings\tpicture\tupscaler_mode\tstart\tdefault\tUpscaler mode\tThe size the picture is drawn at.\r\n\
+        value\tdefault\tTitle\r\n\
+        value\tnative\tNative\r\n\
+        value\tquality\tQuality\r\n\
+        value\tperformance\tPerformance\r\n\
+        value\tultra performance\tUltra performance\r\n\
+        cost\tupscaler_mode\t*\thigh\thigh\tnone\tnone\tmeasured\tRender targets: ~985 MB of card memory at 1080p (players' logs).\tThe size the picture is drawn at before it is enlarged.\r\n\
+        cost\tupscaler_mode\tdefault\tmedium\tmedium\tnone\tnone\tmeasured\tRender targets: ~607 MB of card memory at 1080p, against ~985 MB native (players' logs).\tThe size the picture is drawn at before it is enlarged.\r\n\
+        cost\tupscaler_mode\tnative\thigh\thigh\tnone\tnone\tmeasured\tRender targets: ~985 MB of card memory at 1080p (players' logs).\tThe size the picture is drawn at before it is enlarged.\r\n\
+        cost\tupscaler_mode\tquality\tmedium\tmedium\tnone\tnone\tmeasured\tRender targets: ~660 MB of card memory at 1080p, against ~985 MB native (players' logs).\tThe size the picture is drawn at before it is enlarged.\r\n\
+        cost\tupscaler_mode\tultra performance\tnone\tnone\tnone\tnone\tmeasured\tRender targets: ~560 MB of card memory at 1080p, against ~985 MB native (players' logs).\tThe size the picture is drawn at before it is enlarged.\r\n\
+        option\tsettings\tpicture\tlanguage\tstart\tdefault\tLanguage\tThe game's language.\r\n\
+        value\tdefault\tTitle\r\n\
+        value\ten\tEnglish\r\n\
+        cost\tlanguage\t*\tnone\tnone\tnone\tnone\testimated\t-\tChanges nothing the card or the processor does.\r\n\
+        section\tlook.section.frames\tFrames\r\n\
+        option\tsettings\tframes\tframe_generation\tstart\tdefault\tFrame generation\tExtra pictures.\r\n\
+        value\tdefault\tTitle\r\n\
+        value\toff\tOff\r\n\
+        value\t2x\t2x\r\n\
+        value\t3x\t3x\r\n\
+        cost\tframe_generation\t*\thigh\tmedium\tlow\tlow\testimated\t-\tMakes extra pictures between the game's frames.\r\n\
+        cost\tframe_generation\tdefault\tnone\tnone\tnone\tnone\testimated\t-\tMakes extra pictures between the game's frames.\r\n\
+        cost\tframe_generation\toff\tnone\tnone\tnone\tnone\testimated\t-\tMakes extra pictures between the game's frames.\r\n\
+        cost\tframe_generation\t2x\tmedium\tmedium\tlow\tlow\testimated\t-\tMakes extra pictures between the game's frames.\r\n\
+        option\tsettings\tframes\tframe_generator\tstart\tdefault\tFrame generator\tWhich one.\r\n\
+        value\tdefault\tTitle\r\n\
+        value\tfsr\tFSR\r\n\
+        value\tdlss\tDLSS\r\n\
+        cost\tframe_generator\t*\tmedium\tmedium\tlow\tlow\testimated\t-\tWhich frame generator: see its cost.\r\n\
+        cost\tframe_generator\tfsr\tmedium\tmedium\tlow\tlow\tmeasured\tThis generator's own memory in a player's log: ~119 MB of card memory (AMD card).\tWhich frame generator: see its cost.\r\n\
+        option\tsettings\tframes\tframe_rate\tnow\tdefault\tFrame rate\tThe cap.\r\n\
+        value\tdefault\tTitle\r\n\
+        value\t30\t30\r\n\
+        value\t60\t60\r\n\
+        cost\tframe_rate\t*\thigh\tnone\thigh\tnone\testimated\t-\tA higher cap makes more frames.\r\n\
+        cost\tframe_rate\t30\tnone\tnone\tnone\tnone\testimated\t-\tA higher cap makes more frames.\r\n";
+
+    fn opt<'a>(cat: &'a Catalog, key: &str) -> &'a Opt {
+        cat.setting(key).unwrap_or_else(|| panic!("no {key}"))
+    }
+
+    #[test]
+    fn the_cost_lines_are_read_with_their_option() {
+        let cat = parse(COSTED).expect("read, its byte order mark and CRLF too");
+        let mode = opt(&cat, "upscaler_mode");
+        assert_eq!(mode.values.len(), 5, "a cost line is no value");
+        assert_eq!(mode.costs.len(), 5);
+        let (at, quality) = &mode.costs[3];
+        assert_eq!(at, "quality");
+        assert_eq!((quality.gpu, quality.vram, quality.cpu, quality.ram), (Level::Medium, Level::Medium, Level::None, Level::None));
+        assert!(quality.measured);
+        assert_eq!(quality.number.as_deref(), Some("Render targets: ~660 MB of card memory at 1080p, against ~985 MB native (players' logs)."));
+        assert_eq!(quality.text, "The size the picture is drawn at before it is enlarged.");
+        // An estimate: no number.
+        let language = opt(&cat, "language").cost_of("en").expect("its *");
+        assert!(!language.measured && language.number.is_none());
+        assert_eq!(language.text, "Changes nothing the card or the processor does.");
+        // Each to its own option: none of the language's on the mode, none of the generator's on the generation.
+        assert!(mode.costs.iter().all(|(_, c)| c.measured));
+        assert_eq!(opt(&cat, "frame_generator").costs.len(), 2);
+        assert_eq!((Level::None.bars(), Level::Low.bars(), Level::Medium.bars(), Level::High.bars()), (0, 1, 2, 3));
+    }
+
+    #[test]
+    fn a_values_cost_is_its_own_line_then_the_defaults_then_the_dearest() {
+        let cat = parse(COSTED).unwrap();
+        let mode = opt(&cat, "upscaler_mode");
+        let gpu = |v: &str| mode.cost_of(v).map(|c| c.gpu);
+        // Its own line.
+        assert_eq!(gpu("quality"), Some(Level::Medium));
+        assert_eq!(gpu("ultra performance"), Some(Level::None));
+        assert_eq!(gpu("native"), Some(Level::High));
+        // The default value: the `default` line.
+        assert_eq!(gpu("default"), Some(Level::Medium));
+        // A value with no line of its own: `*`.
+        assert_eq!(gpu("performance"), Some(Level::High));
+        assert_eq!(mode.cost_of("*").map(|c| c.gpu), Some(Level::High));
+        // The case of a value as kept is not the catalogue's to keep.
+        assert_eq!(gpu("Quality"), Some(Level::Medium));
+        // The default named by its value: the `default` line before `*`.
+        let mut named = mode.clone();
+        named.default = "performance".into();
+        assert_eq!(named.cost_of("performance").map(|c| c.gpu), Some(Level::Medium));
+        // An option with no cost line: none.
+        let gamma = &parse(SAMPLE).unwrap().tabs[0].sections[0].opts[0];
+        assert!(gamma.costs.is_empty() && gamma.cost_of("1.2").is_none());
+    }
+
+    #[test]
+    fn a_bad_cost_line_is_passed_over_and_the_catalogue_kept() {
+        let bad = [
+            // A level or a source not known.
+            "cost\tupscaler_mode\tbalanced\thuge\tlow\tnone\tnone\testimated\t-\tx",
+            "cost\tupscaler_mode\tbalanced\tlow\tlow\tnone\tnone\tguessed\t-\tx",
+            // Measured without its number.
+            "cost\tupscaler_mode\tbalanced\tlow\tlow\tnone\tnone\tmeasured\t-\tx",
+            // Too few fields, or too many.
+            "cost\tupscaler_mode\tbalanced\tlow\tlow\tnone",
+            "cost\tupscaler_mode\tbalanced\tlow\tlow\tnone\tnone\testimated\t-\tx\ty",
+            // No value, or no key; an option not in the catalogue.
+            "cost\tupscaler_mode\t\tlow\tlow\tnone\tnone\testimated\t-\tx",
+            "cost\t\tbalanced\tlow\tlow\tnone\tnone\testimated\t-\tx",
+            "cost\tno_such_option\t*\tlow\tlow\tnone\tnone\testimated\t-\tx",
+            "cost",
+        ];
+        let text = COSTED.replace("option\tsettings\tpicture\tlanguage", &format!("{}\r\noption\tsettings\tpicture\tlanguage", bad.join("\r\n")));
+        let cat = parse(&text).expect("still a catalogue");
+        assert_eq!(cat, parse(COSTED).unwrap(), "nothing of the bad lines");
+        // A cost line before any option: passed over, not the end of the catalogue.
+        let early = COSTED.replace("tab\tlook.tab.display", "cost\tlanguage\t*\thigh\thigh\thigh\thigh\testimated\t-\tx\r\ntab\tlook.tab.display");
+        assert_eq!(parse(&early), parse(COSTED));
+        // An estimate given a number anyway: kept, without it.
+        let numbered = COSTED.replace("estimated\t-\tChanges nothing", "estimated\t~5 MB\tChanges nothing");
+        assert_eq!(opt(&parse(&numbered).unwrap(), "language").cost_of("en").unwrap().number, None);
+    }
+
+    /// The table of the launcher's rows: what each writes (as `play::menu_choices` writes it) is the
+    /// option and the value whose cost it shows; where that is not sure, none.
+    #[test]
+    fn a_launcher_row_shows_the_cost_of_what_it_writes() {
+        let s = Settings::default();
+        let of = |setting: &str, value: &str, s: &Settings, fsr: bool, dlss: bool| cost_of_setting(setting, value, s, fsr, dlss).map(|c| (c.key, c.value, c.also));
+        // The upscaler: its mode, by DLSS or by FSR in its place; none without either, nor for the game's own.
+        assert_eq!(of("upscaler", "fsr quality", &s, true, false), Some(("upscaler_mode", "quality".into(), None)));
+        assert_eq!(of("upscaler", "dlss ultra performance", &s, true, false), Some(("upscaler_mode", "ultra performance".into(), None)));
+        assert_eq!(of("upscaler", "dlss balanced", &s, false, true), Some(("upscaler_mode", "balanced".into(), None)));
+        assert_eq!(of("upscaler", "fsr quality", &s, false, true), None);
+        assert_eq!(of("upscaler", "dlss quality", &s, false, false), None);
+        assert_eq!(of("upscaler", "game taa", &s, true, true), None);
+        assert_eq!(of("upscaler", "fsr sideways", &s, true, true), None);
+        // Native as Series S may run as quality: not sure, none.
+        let mut series_s = Settings::default();
+        series_s.set("console", "series-s");
+        assert_eq!(of("upscaler", "fsr native", &series_s, true, true), None);
+        assert_eq!(of("upscaler", "fsr quality", &series_s, true, true), Some(("upscaler_mode", "quality".into(), None)));
+        // Frame generation: its factor, the generator for the tip; none without the upscaler, nor for Intel's.
+        let mut up = Settings::default();
+        up.set("upscaler", "fsr performance");
+        assert_eq!(of("frame_generation", "dlss 3x", &up, true, false), Some(("frame_generation", "3x".into(), Some(("frame_generator", "dlss")))));
+        assert_eq!(of("frame_generation", "fsr 2x", &up, true, false), Some(("frame_generation", "2x".into(), Some(("frame_generator", "fsr")))));
+        assert_eq!(of("frame_generation", "off", &up, true, false), Some(("frame_generation", "off".into(), None)));
+        assert_eq!(of("frame_generation", "xess 2x", &up, true, false), None);
+        assert_eq!(of("frame_generation", "fsr 2x", &up, false, false), None);
+        up.set("upscaler", "game taa");
+        assert_eq!(of("frame_generation", "fsr 2x", &up, true, true), None);
+        assert_eq!(of("sharpening", "0.4", &up, true, true), None);
+        up.set("upscaler", "dlss quality");
+        assert_eq!(of("sharpening", "0.4", &up, false, true), Some(("upscaler_sharpening", "0.4".into(), None)));
+        // The resolution: the game's list's sizes and its own; the monitor's is not known here.
+        assert_eq!(of("resolution", "1920x1080", &s, true, true), Some(("resolution", "1920x1080".into(), None)));
+        assert_eq!(of("resolution", "default", &s, true, true), Some(("resolution", "default".into(), None)));
+        assert_eq!(of("resolution", "monitor", &s, true, true), None);
+        // The others as they are; a setting that writes no one option: none.
+        assert_eq!(of("texture_upgrades", "20", &s, true, true), Some(("texture_upgrades_a_frame", "20".into(), None)));
+        assert_eq!(of("quality_ultra", "on", &s, true, true), None);
+        assert_eq!(of("language", "en", &s, true, true), None);
+        // What `play::menu_choices` writes for the rows that need no upscaler: the same option and value.
+        let mut s = Settings::default();
+        for (setting, value) in [("resolution", "2560x1440"), ("frame_rate", "30"), ("frame_rate", "60"), ("texture_detail", "1 level down"), ("texture_upgrades", "40"), ("vsync", "on")] {
+            s.set(setting, value);
+            let (file, _) = crate::play::menu_choices(&s, None);
+            let c = cost_of_setting(setting, value, &s, false, false).expect(setting);
+            let written = file.iter().find(|(k, _)| *k == c.key).map(|(_, v)| v.as_str());
+            assert_eq!(written, Some(c.value.as_str()), "{setting} = {value}");
+        }
+        // Every option a row names is one the launcher writes (and so not among F10's rows).
+        for (_, key) in COST_ROWS {
+            assert!(managed(&s).contains(&key), "{key}");
+        }
+    }
+
+    /// The cost a row shows is the catalogue's for the value written, and only for a value the
+    /// catalogue has; the generator's own line is added for the generator chosen, never its `*`.
+    #[test]
+    fn a_launcher_rows_cost_comes_from_the_catalogue() {
+        let cat = parse(COSTED).unwrap();
+        let s = Settings::default();
+        let gpu = |setting: &str, value: &str| cost_of_setting(setting, value, &s, true, true).and_then(|of| cat.cost_for(&of).map(|(c, _)| c.gpu));
+        // It changes with the value.
+        assert_eq!(gpu("upscaler", "fsr quality"), Some(Level::Medium));
+        assert_eq!(gpu("upscaler", "fsr ultra performance"), Some(Level::None));
+        assert_eq!(gpu("upscaler", "fsr native"), Some(Level::High));
+        // A rate the menu has not (by variable): none; one it has: its own.
+        assert_eq!(gpu("frame_rate", "30"), Some(Level::None));
+        assert_eq!(gpu("frame_rate", "60"), Some(Level::High));
+        assert_eq!(gpu("frame_rate", "75"), None);
+        // An option the catalogue has not: none.
+        assert_eq!(gpu("texture_detail", "full"), None);
+        let mut up = Settings::default();
+        up.set("upscaler", "fsr performance");
+        let fg = |cat: &Catalog, value: &str| cost_of_setting("frame_generation", value, &up, true, true).and_then(|of| cat.cost_for(&of).map(|(c, also)| (c.gpu, also.and_then(|a| a.number.clone()))));
+        // FSR's: its own measured line.
+        let fsr_number = Some("This generator's own memory in a player's log: ~119 MB of card memory (AMD card).".to_owned());
+        assert_eq!(fg(&cat, "fsr 2x"), Some((Level::Medium, fsr_number)));
+        // DLSS's: no line of its own here, so nothing of another's (not the `*`).
+        assert_eq!(fg(&cat, "dlss 3x"), Some((Level::High, None)));
+        assert_eq!(fg(&cat, "off"), Some((Level::None, None)));
+        // A generator's own line that is only an estimate adds nothing (its text is the generic one).
+        let estimated = parse(&COSTED.replace("cost\tframe_generator\tfsr\t", "cost\tframe_generator\tdlss\tmedium\tmedium\tlow\tlow\testimated\t-\tWhich frame generator: see its cost.\r\ncost\tframe_generator\tfsr\t")).unwrap();
+        assert_eq!(opt(&estimated, "frame_generator").costs.len(), 3);
+        assert_eq!(fg(&estimated, "dlss 3x"), Some((Level::High, None)));
+        assert_eq!(fg(&estimated, "fsr 2x").and_then(|(_, n)| n), Some("This generator's own memory in a player's log: ~119 MB of card memory (AMD card).".to_owned()));
+    }
+
+    /// An option of `settings.ini` named twice: the one with costs is the one a row's cost is read from.
+    #[test]
+    fn of_an_option_named_twice_the_one_with_costs_is_taken() {
+        let twice = COSTED.replace(
+            "option\tsettings\tframes\tframe_rate\t",
+            "option\tsettings\tframes\tlanguage\tstart\tdefault\tLanguage again\tWithout costs.\r\nvalue\tdefault\tTitle\r\noption\tsettings\tframes\tframe_rate\t",
+        );
+        let cat = parse(&twice).unwrap();
+        assert_eq!(opt(&cat, "language").name, "Language", "the one with costs, though read first");
+        let without_first = COSTED
+            .replace("cost\tlanguage\t*\tnone\tnone\tnone\tnone\testimated\t-\tChanges nothing the card or the processor does.\r\n", "")
+            .replace("option\tsettings\tframes\tframe_rate\t", "option\tsettings\tframes\tlanguage\tstart\tdefault\tLanguage again\tWith costs.\r\nvalue\tdefault\tTitle\r\ncost\tlanguage\t*\tlow\tnone\tnone\tnone\testimated\t-\tx\r\noption\tsettings\tframes\tframe_rate\t");
+        let cat = parse(&without_first).unwrap();
+        assert_eq!(opt(&cat, "language").name, "Language again", "the one with costs, though read second");
+        // None with costs: the first.
+        let none = parse(&COSTED.replace("cost\tlanguage\t*\tnone\tnone\tnone\tnone\testimated\t-\tChanges nothing the card or the processor does.\r\n", "")).unwrap();
+        assert_eq!(opt(&none, "language").name, "Language");
     }
 }
