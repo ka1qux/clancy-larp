@@ -468,6 +468,7 @@ m_update = ¿Actualizar Clancy de v{0} a v{1}?\n\nEl zip (unos {2} MB) viene de 
 m_update_bad = La actualización no se instaló: {0}
 m_update_done = Clancy ya está en v{0}. El lanzador se abre de nuevo.
 m_update_wait = Actualizando: la ventana se cierra sola en unos segundos.
+m_weather_no_id = La corrección del clima queda desactivada: sin MicrosoftGame.config en la carpeta del juego no se pueden copiar antes tus partidas guardadas.
 m_weather_off = No se pudieron copiar tus partidas guardadas antes de la primera partida con la corrección del clima ({0}), así que esta vez va sin ella. El próximo JUGAR lo intenta otra vez.
 mem_check = Comprobación de memoria
 mem_check_note = Antes de JUGAR: el juego no se inicia con menos de 40 GB entre RAM y archivo de paginación.\nDesactivada: sin comprobación (el juego puede cerrarse por falta de memoria).

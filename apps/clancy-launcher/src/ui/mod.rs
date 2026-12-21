@@ -364,6 +364,8 @@ pub struct App {
     caps: Option<caps::Caps>,
     caps_error: Option<String>,
     caps_rx: Option<Receiver<Result<caps::Caps, String>>>,
+    /// Said this session that the weather fix is off without the title's id.
+    weather_said: bool,
     /// The Controls page's Clancy's keys.
     keys: KeysView,
     /// PLAY waits for the DLSS INT8 package's files to be checked off the window's thread ([`dlssint8::warm`]).
@@ -597,7 +599,7 @@ struct PrepView {
     runs: Vec<tests::FakeRun>,
     #[cfg(test)]
     games: u32,
-    /// Whether the last of them had the weather fix.
+    /// Whether the last of them had what settings.ini says of the weather fix.
     #[cfg(test)]
     weather: bool,
 }
@@ -699,8 +701,9 @@ impl App {
 
     /// The window's state for `root`, the hardware coming from `hw_rx`.
     fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool, motion: bool) -> App {
-        let s = Settings::load(&root.ini());
+        let mut s = Settings::load(&root.ini());
         root.with_data(s.get("data_dir"));
+        play::turn_weather_on_once(&mut s, root.layer.as_ref(), &root.ini());
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
         let last = s.get("last_tab");
         let last = pages::page_of_old(last).unwrap_or(last);
@@ -763,6 +766,7 @@ impl App {
             caps_rx: None,
             keys: KeysView::default(),
             int8_wait: false,
+            weather_said: false,
             root,
         }
     }
@@ -1483,13 +1487,13 @@ impl App {
             return;
         }
         let Some(layer) = self.root.layer.clone() else { return };
+        play::weather_saves_changing_in(&layer.data);
         let code = services::robocopy(&folder.join("data"), &layer.data, &["/E"]);
         if code >= 8 {
             self.say(fmt(self.t("m_saves_failed"), &[&format!("robocopy {code}")]), Kind::Warning);
             return;
         }
         self.s.set("saves_import", "done");
-        self.s.set("weather_backup", "");
         self.say(self.t("m_saves_copied"), Kind::Info);
     }
 
@@ -1498,6 +1502,7 @@ impl App {
         if !self.saves_free() {
             return;
         }
+        play::weather_saves_changing_in(to);
         let code = services::robocopy(from, to, &["/E"]);
         if code >= 8 {
             self.say(fmt(self.t("m_saves_failed"), &[&format!("robocopy {code}")]), Kind::Warning);
@@ -1547,10 +1552,10 @@ impl App {
         }
         let Some((layer, data)) = self.title_data() else { return };
         let backups = layer.home.join("backups");
+        // Other saves: theirs are copied too before a game with the weather fix.
+        play::weather_saves_changing(&data);
         match play::replace_saves(from, &data, &backups, &paths::stamp_now()) {
             Ok(kept) => {
-                // Other saves: theirs are copied too before a game with the weather fix.
-                self.s.set("weather_backup", "");
                 let mut text = self.t("m_import_done").to_owned();
                 if let Some(kept) = kept {
                     text = format!("{text}\n\n{}", fmt(self.t("m_import_kept"), &[&kept.display().to_string()]));
@@ -1585,6 +1590,9 @@ impl App {
             }
         };
         if brought {
+            if let Some(layer) = &self.root.layer {
+                play::weather_saves_changing_in(&layer.data);
+            }
             let mut text = self.t("csave_done").to_owned();
             if let Some(kept) = &r.backup {
                 text = format!("{text}\n\n{}", fmt(self.t("csave_kept"), &[kept]));
@@ -2256,17 +2264,19 @@ impl App {
         }
         // The saves of before the weather fix, copied once; without that copy this game goes without it
         // (the choice stays, and the next PLAY tries again).
-        let kept = self.keep_saves_before_weather(&layer);
+        let without = match play::keep_saves_before_weather(&self.s, &layer, &paths::stamp_now()) {
+            Ok(()) => None,
+            Err(play::NoWeather::NotCopied(e)) => Some(fmt(self.t("m_weather_off"), &[&e])),
+            // Said once a session: it is so at every PLAY.
+            Err(play::NoWeather::NoId) => (!std::mem::replace(&mut self.weather_said, true)).then(|| self.t("m_weather_no_id").to_owned()),
+        };
         self.save_choices();
         let gate = self.int8_gate(&layer);
-        let wanted = self.s.get("weather_fix").to_owned();
-        if kept != Ok(true) {
-            self.s.set("weather_fix", "off");
-        }
         let started = self.start_game(&layer, &gate);
-        self.s.set("weather_fix", wanted);
-        if let (Ok(_), Err(e)) = (&started, &kept) {
-            self.say(fmt(self.t("m_weather_off"), &[e]), Kind::Warning);
+        play::weather_settled(&self.s, &layer, &self.root.ini());
+        let stays = started.is_ok() && without.is_some();
+        if let Some(text) = without.filter(|_| stays) {
+            self.say(text, Kind::Warning);
         }
         match started {
             // Choices that did not reach the game are said, and the launcher stays to say it.
@@ -2274,7 +2284,7 @@ impl App {
                 self.say(fmt(self.t("m_game_not_written"), &[&unwritten.join(", ")]), Kind::Warning);
             }
             Ok(_) => {
-                if self.s.on("close_on_play") && kept.is_ok() {
+                if self.s.on("close_on_play") && !stays {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -2282,19 +2292,6 @@ impl App {
                 self.say(fmt(self.t("m_failed"), &[&e.to_string()]), Kind::Error);
             }
         }
-    }
-
-    /// Before the first game with the weather fix: the saves copied to a folder of their own
-    /// ([`play::backup_before_weather`]). Whether this game may have it (`false`: this game's saves
-    /// cannot be told, no id of the title), or why the copy failed.
-    fn keep_saves_before_weather(&mut self, layer: &paths::Layer) -> Result<bool, String> {
-        if !self.s.on("weather_fix") || self.s.get("weather_backup") == "done" {
-            return Ok(true);
-        }
-        let Some(id) = paths::title_id(self.s.get("game_dir")) else { return Ok(false) };
-        play::backup_before_weather(&layer.data.join(id), &layer.home.join("backups"), &paths::stamp_now()).map_err(|e| e.to_string())?;
-        self.s.set("weather_backup", "done");
-        Ok(true)
     }
 
     /// The game started, with the choices of the pages (in the tests a count, not clancy.exe).
@@ -2306,7 +2303,7 @@ impl App {
     #[cfg(test)]
     fn start_game(&mut self, _layer: &paths::Layer, _gate: &dlssint8::Gate) -> anyhow::Result<Vec<String>> {
         self.prep.games += 1;
-        self.prep.weather = self.s.on("weather_fix");
+        self.prep.weather = !play::weather_withheld(&self.s, _layer);
         Ok(Vec::new())
     }
 
@@ -3105,11 +3102,8 @@ impl App {
             return;
         }
         self.s.set("prev_version", self.root.version.as_str());
-        // An older version, with no game played yet with the weather fix: it would have it on with no
-        // copy of the saves (that is this version's). Off there, and turned on again back here.
-        if update::order_of(&self.root.version).is_some_and(|here| rel.order < here) && self.s.on("weather_fix") && self.s.get("weather_backup") != "done" {
-            self.s.set("weather_fix", "off");
-            self.s.set("weather_version", "");
+        if update::order_of(&self.root.version).is_some_and(|here| rel.order < here) {
+            play::weather_before_older(&mut self.s, self.root.layer.as_ref());
         }
         self.save_choices();
     }
@@ -3503,6 +3497,8 @@ mod tests {
         // No hardware thread (it would run clancy.exe), no NVIDIA, no animations.
         let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false, false, false);
         app.s.set("game_dir", game.display().to_string());
+        // The tests' game has no MicrosoftGame.config: its word on the weather fix is a test's own.
+        app.weather_said = true;
         app.s.set("memory_check", "off");
         app.s.set("update_check", "off");
         app.s.set("saves_import", "done");
@@ -4685,7 +4681,15 @@ mod tests {
         let (dir, mut app) = folder("weather-first");
         let ctx = egui::Context::default();
         let game = PathBuf::from(app.s.get("game_dir"));
-        if paths::title_id(app.s.get("game_dir")).is_none() {
+        {
+            // Without the title's id: off, said once.
+            app.weather_said = false;
+            for said in [true, false] {
+                app.play(&ctx, 10);
+                assert!(!app.prep.weather);
+                assert_eq!(app.dialogs.pop_front().is_some_and(|d| d.text == app.t("m_weather_no_id")), said);
+            }
+            app.prep.games = 0;
             std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
         }
         let id = paths::title_id(app.s.get("game_dir")).expect("the title's id");
@@ -4699,27 +4703,29 @@ mod tests {
         std::fs::write(&backups, b"").unwrap();
         app.play(&ctx, 10);
         assert_eq!((app.prep.games, app.prep.weather), (1, false));
-        assert!(app.s.on("weather_fix") && app.s.get("weather_backup").is_empty());
+        assert!(app.s.on("weather_fix"));
         assert!(app.dialogs.pop_front().is_some_and(|d| d.kind == Kind::Warning));
         std::fs::remove_file(&backups).unwrap();
         // The next PLAY: copied, on; the one after copies nothing more.
         for games in [2, 3] {
             app.play(&ctx, 10);
             assert_eq!((app.prep.games, app.prep.weather, copies()), (games, true, 1));
-            assert!(app.dialogs.is_empty() && app.s.get("weather_backup") == "done");
+            assert!(app.dialogs.is_empty());
         }
         // Another data folder: its saves are copied too.
         let other = dir.join("other").join("data");
         std::fs::create_dir_all(other.join(paths::title_id(app.s.get("game_dir")).unwrap()).join("saves")).unwrap();
         app.data_folder_chosen(other);
-        assert!(app.s.get("weather_backup").is_empty());
         app.dialogs.clear();
-        app.s.set("weather_backup", "done");
-        // Turned off by the player: off.
+        // Turned off by the player: nothing to copy; on again: these are copied.
         app.s.set("weather_fix", "off");
         app.play(&ctx, 10);
-        assert_eq!((app.prep.weather, copies()), (false, 1));
-        assert!(!app.s.on("weather_fix"));
+        assert_eq!(copies(), 1);
+        assert!(!app.s.on("weather_fix") && app.dialogs.is_empty());
+        app.s.set("weather_fix", "on");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        app.play(&ctx, 10);
+        assert_eq!((app.prep.weather, copies()), (true, 2));
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

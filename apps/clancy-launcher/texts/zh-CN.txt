@@ -468,6 +468,7 @@ m_update = 将 Clancy 从 v{0} 更新到 v{1}？\n\nzip（约 {2} MB）来自本
 m_update_bad = 更新未安装：{0}
 m_update_done = Clancy 已更新到 v{0}。启动器将重新打开。
 m_update_wait = 正在更新：窗口会在几秒内自行关闭。
+m_weather_no_id = 天气修复保持关闭：游戏文件夹中没有 MicrosoftGame.config，无法事先复制你的存档。
 m_weather_off = 首次启用天气修复前无法复制你的存档（{0}），因此本次游戏不启用它。下次点击开始游戏时会重试。
 mem_check = 内存检查
 mem_check_note = 开始游戏前：内存与分页文件合计低于 40 GB 时不启动游戏。\n关闭：不检查（游戏可能因内存不足而关闭）。

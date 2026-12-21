@@ -17,9 +17,8 @@ pub const PRIORITY_VERSION: &str = "1";
 /// button), where before 1.9.2 it closed by default.
 pub const STAY_VERSION: &str = "1";
 
-/// The weather fix is on by default since 2.0; settings saved before are turned on once, and a choice
-/// made after that stays. The saves are copied before the first game with it (`weather_backup`,
-/// [`crate::play::backup_before_weather`]): it changes the season they keep.
+/// The weather fix is on by default since 2.0; settings saved before (with no `weather_version`) are
+/// turned on once, and a choice made after that stays ([`crate::play::turn_weather_on_once`]).
 pub const WEATHER_VERSION: &str = "1";
 
 /// Every key with its default, in the order they are written.
@@ -63,8 +62,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("audio_lock", "auto"),
     ("weather_fix", "on"),
     ("weather_version", WEATHER_VERSION),
-    // `done` once the saves of before it are kept, or where it was already on.
-    ("weather_backup", ""),
     ("cache_dir", ""),
     ("data_dir", ""),
     ("cache_old_seen", "0"),
@@ -121,7 +118,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 pub const RESET_KEEPS: &[&str] = &[
     "ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version", "notes_seen", "prev_version",
     "prepared_for", "prepare_asked",
-    "weather_version", "weather_backup",
+    "weather_version",
 ];
 
 /// The default of `key`; `None` for a key the launcher does not keep.
@@ -161,8 +158,7 @@ impl Settings {
         let mut prompts_version = None;
         let mut priority_version = None;
         let mut stay_version = None;
-        let mut weather_version = None;
-        let mut weather_on = false;
+        let (mut known, mut weather_version) = (false, false);
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -179,20 +175,13 @@ impl Settings {
             if key == "stay_version" {
                 stay_version = Some(value.trim());
             }
-            if key == "weather_version" {
-                weather_version = Some(value.trim());
-            }
-            if key == "weather_fix" && value.trim() == "on" {
-                weather_on = true;
-            }
+            known |= default_of(key).is_some();
+            weather_version |= key == "weather_version";
             s.set(key, value.trim());
         }
-        // Saved before 2.0: the weather fix, off then by default and always written, is turned on
-        // once. Where it was on, the saves already have what it does: no copy of them "before" it.
-        if weather_version != Some(WEATHER_VERSION) {
-            s.set("weather_fix", "on");
-            s.set("weather_version", WEATHER_VERSION);
-            s.set("weather_backup", if weather_on { "done" } else { "" });
+        // Saved before 2.0: no version of it, for the window to turn it on once.
+        if known && !weather_version {
+            s.set("weather_version", "");
         }
         // Written before 1.7.4 (see [`PROMPTS_VERSION`]): `xbox`, the old default, becomes `auto`.
         if prompts_version != Some(PROMPTS_VERSION) {
@@ -312,25 +301,15 @@ mod tests {
     }
 
     #[test]
-    fn the_weather_fix_is_turned_on_once_for_a_file_from_before() {
+    fn a_file_from_before_the_weather_fixs_default_says_so() {
         let new = Settings::default();
-        assert!(new.on("weather_fix") && new.get("weather_backup").is_empty());
-        // Before 2.0 it was off by default and always written: on once, the saves still to be copied.
-        for text in ["weather_fix = off\r\n", "game_dir = C:\\g\r\n"] {
-            let old = Settings::parse(text);
-            assert!(old.on("weather_fix") && old.get("weather_backup").is_empty(), "{text}");
-            assert_eq!(old.get("weather_version"), WEATHER_VERSION);
-        }
-        // On already: nothing "before" it left to copy.
-        assert_eq!(Settings::parse("weather_fix = on\r\n").get("weather_backup"), "done");
-        // Turned off since: kept, and what was copied is not forgotten by a Reset.
+        assert!(new.on("weather_fix") && new.get("weather_version") == WEATHER_VERSION);
+        let old = Settings::parse("weather_fix = off\r\n");
+        assert!(!old.on("weather_fix") && old.get("weather_version").is_empty());
+        // Turned off since: kept.
         let mut s = Settings::default();
         s.set("weather_fix", "off");
-        s.set("weather_backup", "done");
-        let mut back = Settings::parse(&s.text());
-        assert_eq!(back, s);
-        back.reset("C:\\g");
-        assert!(back.on("weather_fix") && back.get("weather_backup") == "done");
+        assert_eq!(Settings::parse(&s.text()), s);
     }
 
     #[test]

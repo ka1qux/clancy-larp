@@ -468,6 +468,7 @@ m_update = Clancy v{0} sürümünden v{1} sürümüne güncellensin mi?\n\nZip (
 m_update_bad = Güncelleme kurulmadı: {0}
 m_update_done = Clancy artık v{0}. Başlatıcı yeniden açılıyor.
 m_update_wait = Güncelleniyor: pencere birkaç saniye içinde kendiliğinden kapanır.
+m_weather_no_id = Hava düzeltmesi kapalı kalıyor: oyun klasöründe MicrosoftGame.config olmadan kayıtlarınız önceden kopyalanamaz.
 m_weather_off = Hava düzeltmesiyle ilk oyundan önce kayıtlarınız kopyalanamadı ({0}), bu yüzden bu oyun onsuz çalışıyor. Sonraki OYNA yeniden dener.
 mem_check = Bellek denetimi
 mem_check_note = OYNA'dan önce: RAM ve disk belleği dosyası toplamı 40 GB'ın altındaysa oyun başlamaz.\nKapalı: denetim yok (oyun bellek yetersizliğinden kapanabilir).
