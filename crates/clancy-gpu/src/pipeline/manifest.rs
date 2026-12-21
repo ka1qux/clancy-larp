@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 196] = [
+const RUNTIME_ONLY: [&str; 197] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -187,6 +187,7 @@ const RUNTIME_ONLY: [&str; 196] = [
     "CLANCY_MOUSE_CAMERA",
     "CLANCY_KEYBOARD_DRIVING",
     "CLANCY_FLIGHT_MOUSE",
+    "CLANCY_WHEEL_MENU_KEYS",
     "CLANCY_VEHICLE_AUTO_CENTER",
     // The water disturbers' order (`clancy_hle::water_order`): hooks on the
     // title's CPU code that order its disturber records and count reads. It
@@ -1219,6 +1220,7 @@ mod tests {
             ("CLANCY_PROMPTS", "playstation"),
             ("CLANCY_MOUSE_CAMERA", "direct"),
             ("CLANCY_KEYBOARD_DRIVING", "1"),
+            ("CLANCY_WHEEL_MENU_KEYS", "0"),
             ("CLANCY_VEHICLE_AUTO_CENTER", "0"),
         ] {
             let mut recording = base.clone();

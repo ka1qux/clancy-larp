@@ -40,6 +40,16 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = crate::namehash::joaat("hud_quick_select");
 const HUD_PAUSE_MENU: u32 = crate::namehash::joaat("pause_menu");
 const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
+const HUD_CELLPHONE: u32 = crate::namehash::joaat("cellphone");
+const HUD_PHONE: u32 = crate::namehash::joaat("phone");
+/// Shown while the phone's camera is open, when `cellphone` goes. Its name
+/// is not known.
+const HUD_PHONE_CAMERA: u32 = 0x85f4_84de;
+/// Two more of the title's UI states (a mode, and the dialogs' manager with
+/// its own at `+0x14`). What each value stands for is not known: only
+/// `CLANCY_LOG_HUD` shows them.
+const UI_MODE: usize = 0x0745_3ed0;
+const UI_DIALOGS: usize = 0x09e2_4df8;
 
 /// Radians per mouse count at `sensitivity = 1.0` (the default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -52,6 +62,9 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image when it is the known build, look hook or not (0: not): for
+/// [`hud_screen`], which only reads.
+static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -480,31 +493,37 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
-                // SAFETY: each pointer is checked before it is read through.
-                unsafe {
-                    let comp = ((entry + 8) as *const u64).read_unaligned();
-                    if !ptr_ok(comp) {
-                        return false;
-                    }
-                    let vtbl = (comp as *const u64).read_unaligned();
-                    if !ptr_ok(vtbl)
-                        || ((vtbl + 0x28) as *const u64).read_unaligned()
-                            != (base + HUD_STD_STATE_VFN) as u64
-                    {
-                        return false;
-                    }
-                    if ((comp + 0x3a) as *const u8).read() != 2
-                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
-                    {
-                        return false;
-                    }
-                    let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                    return (vis & 2) != 0 || (vis & 1) == 0;
-                }
+                // SAFETY: the entry lies in the caller's table.
+                return unsafe { hud_entry_visible(base, entry) };
             }
         }
     }
     false
+}
+
+/// Whether the component of the HUD table's `entry` is shown.
+///
+/// # Safety
+/// `entry` lies in the table [`hud_table`] gave for `base`.
+unsafe fn hud_entry_visible(base: usize, entry: u64) -> bool {
+    // SAFETY: each pointer is checked before it is read through.
+    unsafe {
+        let comp = ((entry + 8) as *const u64).read_unaligned();
+        if !ptr_ok(comp) {
+            return false;
+        }
+        let vtbl = (comp as *const u64).read_unaligned();
+        if !ptr_ok(vtbl)
+            || ((vtbl + 0x28) as *const u64).read_unaligned() != (base + HUD_STD_STATE_VFN) as u64
+        {
+            return false;
+        }
+        if ((comp + 0x3a) as *const u8).read() != 2 || ((comp + 0x38) as *const u16).read_unaligned() != 0 {
+            return false;
+        }
+        let vis = ((comp + 0x34) as *const u32).read_unaligned();
+        (vis & 2) != 0 || (vis & 1) == 0
+    }
 }
 
 /// The HUD table, when it is there: `(entries, count)`.
@@ -551,16 +570,108 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// A screen of the title's that reads the pad while the player stays in the
+/// vehicle's seat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HudScreen {
+    #[default]
+    None,
+    Phone,
+    /// A shop's menu (a workshop's too) or the pause menu.
+    Menu,
+}
+
+/// The screen the title's HUD shows, read from its components: `None` on
+/// another build, or when they cannot be read.
+///
+/// The title asks the same two components whether a menu is up
+/// (`0x1427899b0`: `pause_menu`, then `shop_menu`).
+pub fn hud_screen() -> HudScreen {
+    let base = IMAGE.load(Ordering::Acquire);
+    if base == 0 {
+        return HudScreen::None;
+    }
+    // SAFETY: `IMAGE` is set only for the known build.
+    unsafe {
+        if *LOG_HUD {
+            log_hud(base);
+        }
+        hud_screen_in(base)
+    }
+}
+
+/// # Safety
+/// `base` is the known build's image, or a test's stand-in for it.
+unsafe fn hud_screen_in(base: usize) -> HudScreen {
+    // SAFETY: the caller's promise; the table is checked by `hud_table`.
+    unsafe {
+        let Some((entries, count)) = hud_table(base) else { return HudScreen::None };
+        let shown = |hash| hud_comp_visible(base, entries, count, hash);
+        if shown(HUD_SHOP_MENU) || shown(HUD_PAUSE_MENU) {
+            HudScreen::Menu
+        } else if shown(HUD_CELLPHONE) || shown(HUD_PHONE) || shown(HUD_PHONE_CAMERA) {
+            HudScreen::Phone
+        } else {
+            HudScreen::None
+        }
+    }
+}
+
+/// `CLANCY_LOG_HUD=1` (off by default): with keyboard driving, at the wheel,
+/// one log line each time the HUD components shown change, by name hash, to
+/// find the ones a screen brings.
+static LOG_HUD: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("CLANCY_LOG_HUD").is_ok_and(|v| v.trim() == "1"));
+
+/// The hashes only in `now`, and those only in `before` (both sorted).
+fn hud_changes(before: &[u32], now: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let only = |a: &[u32], b: &[u32]| a.iter().filter(|h| b.binary_search(h).is_err()).copied().collect();
+    (only(now, before), only(before, now))
+}
+
+/// # Safety
+/// `base` is the known build's image.
+unsafe fn log_hud(base: usize) {
+    static LAST: Mutex<(Vec<u32>, u32, u32)> = Mutex::new((Vec::new(), 0, 0));
+    // SAFETY: the known build's `.data`; pointers checked, entries in the checked table.
+    let (now, mode, dialogs) = unsafe {
+        let Some((entries, count)) = hud_table(base) else { return };
+        let mut now: Vec<u32> = (0..count)
+            .map(|i| entries + (i * 16) as u64)
+            .filter(|&entry| hud_entry_visible(base, entry))
+            .map(|entry| (entry as *const u32).read_unaligned())
+            .collect();
+        now.sort_unstable();
+        let manager = ((base + UI_DIALOGS) as *const u64).read_unaligned();
+        let dialogs = if ptr_ok(manager) { ((manager + 0x14) as *const u32).read_unaligned() } else { 0 };
+        (now, ((base + UI_MODE) as *const u32).read_unaligned(), dialogs)
+    };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if (&last.0, last.1, last.2) == (&now, mode, dialogs) {
+        return;
+    }
+    let (shown, gone) = hud_changes(&last.0, &now);
+    let hex = |v: &[u32]| v.iter().map(|h| format!("{h:#010x}")).collect::<Vec<_>>().join(" ");
+    tracing::info!(shown = %hex(&shown), gone = %hex(&gone), mode, dialogs, "HUD at the wheel (CLANCY_LOG_HUD)");
+    *last = (now, mode, dialogs);
+}
+
 /// Places the look hook when `CLANCY_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !*WANTED {
+    if !mouse::mnk_enabled() {
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
+    if found == LOOK_PULL_PROLOGUE {
+        IMAGE.store(base, Ordering::Release);
+    }
+    if !*WANTED {
+        return;
+    }
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
             ?found,
@@ -601,6 +712,68 @@ mod tests {
         assert_eq!(super::HUD_QUICK_SELECT, 0x2c79_0e9c);
         assert_eq!(super::HUD_PAUSE_MENU, 0x01c4_6ad2);
         assert_eq!(super::HUD_SHOP_MENU, 0x4ce0_2008);
+        assert_eq!(super::HUD_CELLPHONE, 0xc44a_10d7);
+        assert_eq!(super::HUD_PHONE, 0x515f_8e76);
+    }
+
+    #[test]
+    fn the_screen_over_the_wheel_is_read_from_the_hud_and_none_when_it_cannot_be() {
+        use super::*;
+        let mut image = vec![0u8; UI_HUD_MGR + 16];
+        let base = image.as_ptr() as usize;
+        // SAFETY (here and below): the stand-in covers the manager's slot.
+        assert_eq!(unsafe { hud_screen_in(base) }, HudScreen::None, "no manager");
+
+        // The table's components, sorted by hash, each hidden at first.
+        let mut hashes = [HUD_PAUSE_MENU, HUD_QUICK_SELECT, HUD_SHOP_MENU, HUD_PHONE, HUD_CELLPHONE];
+        hashes.sort_unstable();
+        let mut vtable = [0u64; 8];
+        vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
+        let mut comps = [[0u64; 8]; 5];
+        let set = |comp: &mut [u64; 8], state: u64, visible: u64| {
+            // `+0x34` visibility, `+0x38` 0, `+0x3a` the state (2: ready).
+            comp[6] = visible << 32;
+            comp[7] = state << 16;
+        };
+        for comp in &mut comps {
+            comp[0] = vtable.as_ptr() as u64;
+            set(comp, 2, 1);
+        }
+        let mut entries = [[0u64; 2]; 5];
+        for (i, hash) in hashes.iter().enumerate() {
+            entries[i] = [u64::from(*hash), comps[i].as_ptr() as u64];
+        }
+        let mut manager = [0u64; 6];
+        manager[4] = entries.as_ptr() as u64;
+        manager[5] = entries.len() as u64;
+        image[UI_HUD_MGR..UI_HUD_MGR + 8].copy_from_slice(&(manager.as_ptr() as u64).to_ne_bytes());
+        let at = |hash| hashes.iter().position(|&h| h == hash).unwrap();
+        let read = |comps: &[[u64; 8]; 5]| {
+            std::hint::black_box(comps);
+            unsafe { hud_screen_in(base) }
+        };
+        assert_eq!(read(&comps), HudScreen::None, "all hidden");
+        // The radio / weapon wheel is no menu.
+        set(&mut comps[at(HUD_QUICK_SELECT)], 2, 2);
+        assert_eq!(read(&comps), HudScreen::None);
+        set(&mut comps[at(HUD_CELLPHONE)], 2, 2);
+        assert_eq!(read(&comps), HudScreen::Phone);
+        set(&mut comps[at(HUD_SHOP_MENU)], 2, 2);
+        assert_eq!(read(&comps), HudScreen::Menu, "a shop's menu goes before the phone");
+        // Not ready yet: not shown.
+        set(&mut comps[at(HUD_SHOP_MENU)], 1, 2);
+        assert_eq!(read(&comps), HudScreen::Phone);
+        // A component of another kind is not read.
+        comps[at(HUD_CELLPHONE)][0] = 0;
+        assert_eq!(read(&comps), HudScreen::None);
+        set(&mut comps[at(HUD_PAUSE_MENU)], 2, 0);
+        assert_eq!(read(&comps), HudScreen::Menu);
+    }
+
+    #[test]
+    fn hud_changes_names_what_came_and_what_went() {
+        assert_eq!(super::hud_changes(&[1, 2, 5], &[2, 3, 5, 9]), (vec![3, 9], vec![1]));
+        assert_eq!(super::hud_changes(&[], &[]), (vec![], vec![]));
     }
 
     #[test]
