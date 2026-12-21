@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use clancy_game::hooks::{Function, HeapEvents, ViewItems};
+use clancy_game::hooks::{Function, HeapEvents, RecordPool, ViewItems};
 use clancy_hle::heapfeed::{self, Event};
 
 /// The build's table and the image's base, set before the first detour is
@@ -306,7 +306,7 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
+         material setter ran {}, waiting for a setter of the bound material {}; record pool writes to scratch {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -315,6 +315,7 @@ fn print_seen() {
         n(ASYNC_KICK_ALLOCATED),
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
+        crate::record_pool::refused(),
     );
 }
 
@@ -1194,6 +1195,24 @@ unsafe fn record_pool_empty(pool: usize) -> bool {
     }
 }
 
+/// The address of the record a rebuild's `result` names, inside the
+/// records' `bytes` from `records`: none for the "no record" index (the
+/// record the title keeps for sets with none, unchanged: a taker that found
+/// the pool empty wrote to a scratch instead) or past the records.
+fn record_address(r: &RecordPool, result: u64, none: u32, records: usize, stride: usize, bytes: usize) -> Option<usize> {
+    let index = result & r.index_mask;
+    if index == u64::from(none) & r.index_mask || records == 0 || stride < r.record {
+        return None;
+    }
+    let offset = (index as usize).checked_mul(stride)?;
+    if offset.checked_add(r.record)? > bytes {
+        return None;
+    }
+    let address = records.checked_add(offset)?;
+    address.checked_add(r.record)?;
+    Some(address)
+}
+
 /// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
 /// record is read at entry; then the function, and the record it wrote, by
 /// the index it returns (passed back).
@@ -1228,16 +1247,18 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
     }
     let result = original(set);
     if writes {
-        // SAFETY: the title's global, the pool's descriptor (read only when
-        // not 0): its records' base and stride.
+        // SAFETY: the records' size and the "no record" index are set
+        // before rebuilds start; the pool's descriptor (read only when not
+        // 0) gives the records' base and stride.
         unsafe {
             let pool: usize = global(image + r.pool);
             if pool != 0 {
                 let records: usize = load(pool + r.records_at);
                 let stride = load::<u32>(pool + r.stride_at) as usize;
-                let index = (result & r.index_mask) as usize;
-                if records != 0 {
-                    heapfeed::written(records + index * stride, r.record, Event::RecordPool);
+                let bytes = global::<u32>(image + r.bytes) as usize;
+                let none = global::<u32>(image + r.none);
+                if let Some(address) = record_address(r, result, none, records, stride, bytes) {
+                    heapfeed::written(address, r.record, Event::RecordPool);
                 }
             }
         }
@@ -1618,6 +1639,22 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod record_pool_tests {
     use super::record_pool_head_empty;
+
+    #[test]
+    fn record_writes_stay_inside_the_records_and_skip_the_no_record_index() {
+        let r = clancy_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.heap_events)
+            .expect("1.0.2.1 heap events")
+            .record_pool;
+        let address = |index, bytes| super::record_address(&r, index, 77, 0x1000, 48, bytes);
+        assert_eq!(address(19_999, 960_000), Some(0x1000 + 959_952));
+        assert_eq!(address(20_000, 960_000), None);
+        assert_eq!(address(0x8000_0000 | 39_999, 1_920_000), Some(0x1000 + 1_919_952));
+        assert_eq!(address(40_000, 1_920_000), None);
+        assert_eq!(address(0x8000_0000 | 77, 1_920_000), None);
+        assert_eq!(address(0x1_FFFF, 1_920_000), None);
+        assert_eq!(super::record_address(&r, 1, 77, usize::MAX - 60, 48, 960_000), None);
+    }
 
     #[test]
     fn record_pool_head_marks_the_end_of_its_free_list() {

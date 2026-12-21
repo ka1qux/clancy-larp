@@ -50,6 +50,7 @@ mod nvprofile;
 mod phase_order;
 mod photodump;
 mod pieces;
+mod record_pool;
 mod run;
 mod shader;
 mod shader_manifest;

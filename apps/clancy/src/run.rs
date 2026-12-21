@@ -349,6 +349,9 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    // The 48-byte record pool: a scratch for a taker with none, and the pool
+    // made larger after the frame heaps' layout (`CLANCY_POOL48`).
+    crate::record_pool::install(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     // The constant heap's free units, counted on a thread of its own (`CLANCY_CONSTANT_HEAP_WATCH`).
     crate::constant_heap::watch(&hash, image.base());
