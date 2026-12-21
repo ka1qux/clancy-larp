@@ -82,6 +82,14 @@ pub(super) const SP_XXL: f32 = 32.0;
 pub(super) const R_SM: u8 = 6;
 pub(super) const R_MD: u8 = 8;
 pub(super) const R_LG: u8 = 14;
+/// The least room a row's words keep beside its controls: with less (a narrow window, a long
+/// language, wide buttons), the controls go under the words instead of over them.
+pub(super) const MIN_WORDS: f32 = 160.0;
+/// The least a path's field keeps beside its buttons; with less, the buttons go under it.
+pub(super) const FIELD_MIN: f32 = 220.0;
+/// How much more room than it needs a line put under takes before it goes side by side again
+/// (a width at the edge would switch it at every frame).
+pub(super) const STACK_SLACK: f32 = 40.0;
 /// The widest a row's note runs (about 90 characters), however wide the window.
 pub(super) const NOTE_W: f32 = 600.0;
 /// The widest a page runs (left aligned), so that a row's title and its control stay in one
