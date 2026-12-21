@@ -231,21 +231,29 @@ pub(super) fn look() {
     if !policy.raises() {
         return;
     }
-    let running: [u64; SLOTS] = RUNNING.each_ref().map(|r| r.load(Ordering::Relaxed));
-    let oldest = running.iter().copied().chain([WAITING.load(Ordering::Relaxed)]).filter(|&s| s != 0).min();
-    let now = clock(Instant::now());
-    let age = oldest.map(|since| Duration::from_micros(now.saturating_sub(since)));
-    let want = wanted(policy, age);
-    let due = || {
+    // The workers' requests now, and whether that moves the priorities: looked at once without
+    // the lock (most looks stop there), and again under it, so that what is set is never what a
+    // looker saw before another set the priorities since.
+    let snapshot = || {
+        let running: [u64; SLOTS] = RUNNING.each_ref().map(|r| r.load(Ordering::Relaxed));
+        let oldest = running.iter().copied().chain([WAITING.load(Ordering::Relaxed)]).filter(|&s| s != 0).min();
+        let now = clock(Instant::now());
+        let age = oldest.map(|since| Duration::from_micros(now.saturating_sub(since)));
+        let want = wanted(policy, age);
         let at = Level::of(NOW.load(Ordering::Relaxed));
         let held = Duration::from_micros(now.saturating_sub(SET_AT.load(Ordering::Relaxed)));
-        moves(at, want, held, age).then_some(at)
+        moves(at, want, held, age).then_some((running, now, want, at))
     };
-    if due().is_none() {
+    if snapshot().is_none() {
         return;
     }
-    let Ok(_setting) = SETTING.try_lock() else { return };
-    let Some(at) = due() else { return };
+    // A looker that panicked holding the lock left nothing half set that the next one does not set again.
+    let _setting = match SETTING.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let Some((running, now, want, at)) = snapshot() else { return };
     NOW.store(want as u8, Ordering::Relaxed);
     SET_AT.store(now, Ordering::Relaxed);
     let boosted = if want == Level::Above { oldest_running(&running) } else { Vec::new() };

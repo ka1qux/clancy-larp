@@ -633,9 +633,10 @@ struct Lanes {
     /// Submitted reads no worker has taken, over every lane.
     waiting: usize,
     /// The least bytes to a status entry go first (`CLANCY_DSTORAGE_URGENT`,
-    /// [`catchup`]), and the reads started so.
+    /// [`catchup`]), and the reads started so in each class: each class's
+    /// every [`catchup::OLDEST_EVERY`]th takes its oldest read.
     urgent: bool,
-    turns: u64,
+    turns: [u64; PRIORITY_CLASSES],
 }
 
 /// A queue's requests in the scheduler.
@@ -781,7 +782,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     lane_now: [0; PRIORITY_CLASSES],
                     waiting: 0,
                     urgent: catchup::policy().urgent,
-                    turns: 0,
+                    turns: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -1050,10 +1051,11 @@ impl Lanes {
         let staged = self.staged;
         let staging = self.staging;
         let urgent = self.urgent;
-        let oldest = self.turns % catchup::OLDEST_EVERY == catchup::OLDEST_EVERY - 1;
+        let turns = self.turns;
+        let oldest = |class: usize| turns[class] % catchup::OLDEST_EVERY == catchup::OLDEST_EVERY - 1;
         // Within a class: the lane that has started the fewest bytes; on
         // request, the one nearest its next status entry, or the oldest read.
-        let order = |l: &Lane| match (urgent, oldest) {
+        let order = |l: &Lane| match (urgent, oldest(l.class)) {
             (false, _) => l.clock,
             (true, false) => l.bytes_to_status(),
             (true, true) => 0,
@@ -1123,7 +1125,7 @@ impl Lanes {
         self.lane_now[class] = lane.clock;
         lane.clock += size;
         self.waiting -= 1;
-        self.turns += 1;
+        self.turns[class] += 1;
         self.waiting_changed();
         Some(Job {
             lane: id,
@@ -2578,7 +2580,7 @@ mod queue_tests {
             lane_now: [0; PRIORITY_CLASSES],
             waiting: 0,
             urgent: false,
-            turns: 0,
+            turns: [0; PRIORITY_CLASSES],
         }
     }
 
@@ -2798,6 +2800,24 @@ mod queue_tests {
         close(queue);
         release(queue);
         release(array);
+    }
+
+    #[test]
+    fn each_class_counts_its_own_turns_for_its_oldest_read() {
+        let mut lanes = test_lanes(1 << 30);
+        lanes.urgent = true;
+        lanes.lanes.insert(1, Lane::new(1, 100));
+        lanes.lanes.insert(2, Lane::new(2, 100));
+        for _ in 0..6 {
+            push_read(&mut lanes, 1, 1 << 20);
+            push_read(&mut lanes, 2, 1 << 20);
+        }
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(lanes.turns[2] + lanes.turns[3], 12);
+        assert_eq!((lanes.turns[2], lanes.turns[3]), (6, 6));
+        assert_eq!((lanes.turns[0], lanes.turns[1]), (0, 0));
     }
 
     #[test]

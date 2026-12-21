@@ -249,21 +249,12 @@ static LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 
 /// While storage requests are late (`clancy_hle` dstorage's catching up, off
 /// unless asked for), the thread of ours runs at normal priority: a mip's
-/// landing waits for the upload memory it makes.
+/// landing waits for the upload memory it makes. It goes back below normal at
+/// the end of its job ([`below_normal`]), never in the middle of one: a title
+/// thread may wait for that job ([`hurry`]).
 pub fn late(now: bool) {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-    if LATE.swap(now, Relaxed) == now {
-        return;
-    }
-    if now {
+    if LATE.swap(now, Relaxed) != now && now {
         hurry();
-        return;
-    }
-    let h = WORKER.load(Relaxed);
-    if h != 0 {
-        // SAFETY: as in `hurry`.
-        let _ = unsafe { SetThreadPriority(HANDLE(h as *mut core::ffi::c_void), THREAD_PRIORITY_BELOW_NORMAL) };
     }
 }
 
