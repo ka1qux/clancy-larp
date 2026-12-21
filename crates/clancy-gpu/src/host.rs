@@ -3992,6 +3992,10 @@ fn create() -> windows::core::Result<Host> {
                 );
             }
         }
+        // (what is translated from here on depends on the outcome)
+        if clancy_shader::emit::half_check_wanted() {
+            crate::f16check::run(&device);
+        }
         if let Some(programs) = clancy_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs,

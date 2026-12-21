@@ -353,6 +353,10 @@ enum Command {
         /// Translate each profile twice and stop if any program comes out otherwise.
         #[arg(long)]
         check: bool,
+        /// Translate with the translator switches of the environment, to see which programs one
+        /// changes: against the digests a run without it left in a copy of the folder (`--dir`).
+        #[arg(long)]
+        switches: bool,
         /// Only the first N containers by hash (to try the tool: the manifest then covers
         /// only those).
         #[arg(long, value_name = "N")]
@@ -673,9 +677,10 @@ fn main() -> Result<()> {
             dir,
             profiles,
             check,
+            switches,
             limit,
             jobs,
-        } => shader_manifest::run(paths, dir, profiles, check, limit, jobs.map(std::num::NonZeroUsize::get)),
+        } => shader_manifest::run(paths, dir, profiles, check, switches, limit, jobs.map(std::num::NonZeroUsize::get)),
         Command::ShaderKey => {
             shader_manifest::print_key();
             Ok(())

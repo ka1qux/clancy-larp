@@ -1500,6 +1500,124 @@ mod gpu {
             }
         }
 
+        /// The legacy multiply's one compare against its two, bit for bit (of two NaN factors, a NaN
+        /// each, whichever: the driver orders a product's factors as it likes): every pair of the
+        /// values with something particular about them (zeros, denormals and the least normals,
+        /// infinities, quiet and signalling NaNs, in both signs) and half a million pairs of any
+        /// bits, one factor in eight a zero or a denormal; on the card and on WARP.
+        #[test]
+        fn one_compare_in_the_legacy_multiply_gives_the_bits_of_two() {
+            use crate::emit::f16_check::{GROUP, RECORD, record_program};
+            let special: Vec<u32> = [
+                0x0000_0000, 0x0000_0001, 0x0000_0002, 0x0000_1234, 0x0040_0000, 0x007F_FFFF, 0x0080_0000, 0x0080_0001,
+                0x00FF_FFFF, 0x0100_0000, 0x1F80_0000, 0x2000_0000, 0x3F00_0000, 0x3F7F_FFFF, 0x3F80_0000, 0x4049_0FDB,
+                0x5F80_0000, 0x7F00_0000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7F81_2345, 0x7FBF_FFFF, 0x7FC0_0000,
+                0x7FC1_2345, 0x7FFF_FFFF,
+            ]
+            .into_iter()
+            .flat_map(|x: u32| [x, x | 0x8000_0000])
+            .collect();
+            let mut pairs: Vec<[u32; 2]> = special.iter().flat_map(|&a| special.iter().map(move |&b| [a, b])).collect();
+            let mut x = 0x2545_F491_4F6C_DD1Du64;
+            let mut next = || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 16) as u32
+            };
+            while pairs.len() < 1 << 19 {
+                let small = |r: u32, v: u32| if r & 7 == 0 { v & if r & 8 == 0 { 0x8000_0000 } else { 0x807F_FFFF } } else { v };
+                let (r, a, b) = (next(), next(), next());
+                pairs.push([small(r, a), small(r >> 8, b)]);
+            }
+            pairs.resize(pairs.len().next_multiple_of(GROUP), [0; 2]);
+            let mut records = vec![0u32; pairs.len() * RECORD];
+            for (r, p) in records.as_chunks_mut::<RECORD>().0.iter_mut().zip(&pairs) {
+                (r[0], r[3]) = (p[0], p[1]);
+            }
+            // v_mul_legacy_f32 v8, v1, v4; v9, -|v1|, |v4| (VOP3, for its modifiers); v_mac_legacy_f32
+            // v10 += v1 * v4 from 1.0; v_mul_legacy_f32 v11, -v1, v4
+            let body = [
+                0x35 << 26 | 0x107 << 16 | 11,
+                1 << 29 | u32::from(vgpr(4)) << 9 | u32::from(vgpr(1)),
+                vop2(0x07, 8, 4, vgpr(1)),
+                0x35 << 26 | 0x107 << 16 | 0b11 << 8 | 9,
+                1 << 29 | u32::from(vgpr(4)) << 9 | u32::from(vgpr(1)),
+                vop1(0x01, 10, 242),
+                vop2(0x06, 10, 4, vgpr(1)),
+            ];
+            let shader = |one: bool| {
+                let was = crate::emit::lower::TEST_LEGACY_MUL_MIN.replace(Some(one));
+                let made = with_float_bits(0, || record_program(&body, 4)).expect("translates");
+                crate::emit::lower::TEST_LEGACY_MUL_MIN.set(was);
+                made
+            };
+            let (two, one) = (shader(false), shader(true));
+            assert_ne!(two.dxil, one.dxil);
+            for s in [&two, &one] {
+                if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                    v.validate(&mut s.dxil.clone()).expect("DXIL validation failed");
+                }
+            }
+            let _one = super::super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            for (label, warp) in [("card", false), ("WARP", true)] {
+                let Ok(host) = device(warp) else {
+                    eprintln!("no SM 6.6 {label} device; skipped");
+                    continue;
+                };
+                let run = |s| host.run_records(s, &records, std::time::Duration::from_secs(60)).expect(label);
+                let (got, want) = (run(&one), run(&two));
+                let mut kinds = [0usize; 4];
+                let mut other_nan = 0;
+                for (g, w) in got.as_chunks::<RECORD>().0.iter().zip(want.as_chunks::<RECORD>().0) {
+                    let nan = |v: u32| v & 0x7FFF_FFFF > 0x7F80_0000;
+                    for k in 4..8 {
+                        let either = [w[0], w[3], w[k], g[k]].into_iter().all(nan);
+                        assert!(g[k] == w[k] || either, "{label}: {:08x} {:08x}, product {k}: {:08x}, {:08x}", w[0], w[3], g[k], w[k]);
+                        other_nan += usize::from(g[k] != w[k]);
+                    }
+                    let [a, b] = [w[0], w[3]].map(|v| v & 0x7FFF_FFFF);
+                    kinds[0] += usize::from(a == 0 || b == 0);
+                    kinds[1] += usize::from((1..0x80_0000).contains(&a) || (1..0x80_0000).contains(&b));
+                    kinds[2] += usize::from(a > 0x7F80_0000 || b > 0x7F80_0000);
+                    kinds[3] += usize::from(w[4] == 0);
+                }
+                eprintln!(
+                    "{label}: {} pairs the same ({} with a zero, {} with a denormal, {} with a NaN; {} products +0; the other NaN of two in {other_nan} products)",
+                    pairs.len(), kinds[0], kinds[1], kinds[2], kinds[3]
+                );
+                // The rule itself: a zero beside anything gives +0.
+                for w in want.as_chunks::<RECORD>().0.iter().filter(|w| w[0] << 1 == 0 || w[3] << 1 == 0) {
+                    assert_eq!((w[4], w[5]), (0, 0), "{label}: {:08x} {:08x}", w[0], w[3]);
+                }
+            }
+        }
+
+        /// A constant factor keeps the two compares (the driver folds the constant's), as does a
+        /// host that is not AMD's.
+        #[test]
+        fn one_compare_only_where_the_program_computes_both_factors() {
+            let made = |one: Option<bool>, amd: bool, body: &[u32]| {
+                let was = crate::emit::lower::TEST_LEGACY_MUL_MIN.replace(one);
+                let host = crate::emit::lower::TEST_HOST_AMD.replace(Some(amd));
+                let dxil = with_float_bits(0, || build_valu_cs(body).dxil);
+                crate::emit::lower::TEST_HOST_AMD.set(host);
+                crate::emit::lower::TEST_LEGACY_MUL_MIN.set(was);
+                dxil
+            };
+            let dynamic = [vop2(0x07, 0, 2, vgpr(1))];
+            let constant = [vop2(0x07, 0, 1, 244)]; // by 2.0
+            let square = [vop2(0x07, 0, 1, vgpr(1))];
+            assert_ne!(made(Some(true), true, &dynamic), made(Some(false), true, &dynamic));
+            for body in [&constant, &square] {
+                assert_eq!(made(Some(true), true, body), made(Some(false), true, body));
+            }
+            if std::env::var_os("CLANCY_AMD_LEGACY_MUL_MIN").is_none() {
+                assert_eq!(made(None, false, &dynamic), made(Some(false), false, &dynamic), "not AMD's: as it was");
+                assert_eq!(made(None, true, &dynamic), made(Some(false), true, &dynamic), "nor AMD's, unasked");
+            }
+        }
+
         #[test]
         fn med3_bit2_matches_baseline_for_all_permutations_and_edge_cases() {
             let single_cases: Vec<[u32; 4]> = EDGE_F32.iter().map(|&a| [a, 0, 0, 0]).collect();

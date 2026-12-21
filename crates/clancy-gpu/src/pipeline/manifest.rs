@@ -960,6 +960,11 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     if clancy_shader::emit::clamp_hdr_enabled() {
         hash.update(b"clamp_hdr");
     }
+    // 16-bit operations an AMD card passed the check for (`crate::f16check`): the outcome, which
+    // the switch's value below does not say; only where on, as above.
+    if clancy_shader::emit::native_f16() == clancy_shader::emit::NativeF16::Checked {
+        hash.update(b"native_f16_checked");
+    }
     // Functions returning from one block (under Wine), as the shader cache hashes it.
     hash.update(&[u8::from(clancy_shader::emit::single_return())]);
     hash.update(&clancy_shader::emit::shader_opt().to_le_bytes());

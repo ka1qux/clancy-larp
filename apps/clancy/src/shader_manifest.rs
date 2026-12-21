@@ -87,6 +87,9 @@ pub(crate) fn stand_in_for(p: &HostProfile) {
     emit::set_host_amd(p.amd);
     emit::set_host_rdna2(p.rdna2);
     emit::set_host_nvidia(p.nvidia);
+    // (a card that passed the check of its 16-bit operations: read only where
+    // `CLANCY_NATIVE_F16` asks for them, `--switches`)
+    emit::set_host_half_checked(p.amd);
     emit::set_single_return(false);
     clancy_hle::translate_as_host(p.views - 1);
 }
@@ -298,6 +301,7 @@ pub fn run(
     dir: PathBuf,
     names: Vec<String>,
     check: bool,
+    switches: bool,
     limit: Option<usize>,
     jobs: Option<usize>,
 ) -> Result<()> {
@@ -305,7 +309,14 @@ pub fn run(
         bail!("the release check runs in a release build: a diagnostics build translates some programs otherwise");
     }
     let set: Vec<&str> = translation_variables().filter(|v| std::env::var_os(v).is_some()).collect();
-    if !set.is_empty() {
+    if switches {
+        // (What a manifest of these would say holds for no player: never the release's.)
+        if dir.canonicalize().is_ok_and(|d| d.ends_with("crates/clancy-shader/translation")) {
+            bail!("--switches compares, it makes no release's manifest: give a folder of its own with --dir");
+        }
+        let asked = std::env::vars().filter(|(name, _)| name.starts_with("CLANCY_"));
+        println!("switches     {}", asked.map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join(" "));
+    } else if !set.is_empty() {
         bail!("unset {set:?} first: every profile is checked with the translator's defaults");
     }
     let profiles: Vec<&HostProfile> = if names.is_empty() {

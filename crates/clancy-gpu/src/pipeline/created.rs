@@ -1717,23 +1717,30 @@ mod tests {
     /// Writes the translation (DXIL container) of the programs named in `CLANCY_DUMP_PROGRAMS` (16-hex
     /// hashes, commas; `all-compute` for every compute program) from the cache in `CLANCY_LIST_BENCH_DIR`
     /// to `CLANCY_DUMP_OUT\<hash>.<stage>.dxil`, translated as on an AMD host with 64-lane waves (an RX 9000
-    /// or RX 7000). For compiling them offline with AMD's compiler (RGA) to find one that crashes it.
+    /// or RX 7000), or as on an NVIDIA one with `CLANCY_DUMP_NVIDIA=1`, under the translator switches set,
+    /// each checked by the DXIL validator where there is one. For compiling them offline with AMD's
+    /// compiler (RGA) to find one that crashes it, and to see what a switch makes of them.
     #[test]
     #[ignore = "offline: CLANCY_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn dump_translations_for_an_amd_host() {
-        use clancy_shader::emit::{set_host_amd, set_host_max_wave, set_host_rdna2, translate};
+        use clancy_shader::emit::validator::Validator;
+        use clancy_shader::emit::{SLOT_TABLES, set_host_amd, set_host_half_checked, set_host_max_wave, set_host_nvidia, set_host_rdna2, translate};
         let (Some(dir), Some(out)) = (std::env::var_os("CLANCY_LIST_BENCH_DIR"), std::env::var_os("CLANCY_DUMP_OUT")) else { return };
         let (dir, out) = (std::path::PathBuf::from(dir), std::path::PathBuf::from(out));
         std::fs::create_dir_all(&out).unwrap();
-        set_host_amd(true);
+        let nvidia = std::env::var_os("CLANCY_DUMP_NVIDIA").is_some_and(|v| v == "1");
+        set_host_nvidia(nvidia);
+        set_host_amd(!nvidia);
+        set_host_half_checked(!nvidia);
         set_host_rdna2(false);
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
         // CLANCY_DUMP_WAVE=32 translates as with `wave_lanes = 32` (the RX 9000 workaround).
-        let wave = std::env::var("CLANCY_DUMP_WAVE").ok().and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(64);
+        let wave = std::env::var("CLANCY_DUMP_WAVE").ok().and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(if nvidia { 32 } else { 64 });
         set_host_max_wave(wave);
         let wanted = std::env::var("CLANCY_DUMP_PROGRAMS").unwrap_or_default().to_ascii_lowercase();
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
         let (stored, _) = ListedShaders::new(&bytes);
-        let (mut written, mut failed) = (0usize, 0usize);
+        let (mut written, mut failed, mut invalid) = (0usize, 0usize, 0usize);
         for (short, (_, container, _)) in &stored.0 {
             let short = format!("{short:016x}");
             // `all`: every program of the cache; `all-compute`: its compute programs.
@@ -1748,6 +1755,13 @@ mod tests {
                         continue;
                     }
                     std::fs::write(out.join(format!("{short}.{stage}.dxil")), &t.dxil).unwrap();
+                    if let Some(Err(why)) = validator.as_mut().map(|v| v.validate(&mut t.dxil.clone())) {
+                        invalid += 1;
+                        println!("{short} {stage}: not valid: {}", why.lines().next().unwrap_or_default());
+                    }
+                    if t.root_cbvs.contains(&SLOT_TABLES) {
+                        println!("{short} {stage}: its table lists as constants (raw too: {})", t.root_srvs.contains(&SLOT_TABLES));
+                    }
                     written += 1;
                 }
                 Err(e) => {
@@ -1756,7 +1770,7 @@ mod tests {
                 }
             }
         }
-        println!("written {written}, not translated {failed}, programs in the cache {}", stored.0.len());
+        println!("written {written}, not translated {failed}, not valid {invalid} (checked: {}), programs in the cache {}", validator.is_some(), stored.0.len());
     }
 
     /// Which of the pixel programs named in device-removed reports are in the live-quads form,

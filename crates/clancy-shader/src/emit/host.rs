@@ -66,6 +66,28 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// Where [`Host::run_records`] gives a shader its table's list ([`super::SLOT_TABLES`]).
+pub(super) struct Lists {
+    /// The buffer that holds it, as dwords, and the list's byte offset there.
+    pub words: Vec<u32>,
+    pub at: u32,
+    /// The byte offset there of what the shader sees of it as a constant buffer.
+    pub window: u64,
+    /// The heap's view of the records; every other view is null.
+    pub view: u32,
+}
+
+impl Lists {
+    const VIEWS: u32 = 8;
+}
+
+/// A list of zeros at the start: the records' view is the heap's first.
+impl Default for Lists {
+    fn default() -> Self {
+        Lists { words: vec![0; 1 << 14], at: 0, window: 0, view: 0 }
+    }
+}
+
 impl Host {
     /// The default adapter, or WARP with `CLANCY_WARP=1`.
     pub fn new() -> Result<Self, String> {
@@ -496,6 +518,164 @@ impl Host {
         let _zone = clancy_tracy::zone!("pipeline: create (mesh)");
         // SAFETY: the stream points at live data and outlives the call.
         unsafe { device.CreatePipelineState(&desc) }.map_err(err)
+    }
+
+    /// Runs `shader` ([`super::f16_check`]'s programs) once over `records`, a thread each, and
+    /// gives the records back with its results in them. On a queue of its own; `Err` too when it
+    /// takes longer than `wait` (what the card still uses then stays allocated).
+    pub fn run_records(&self, shader: &HostShader, records: &[u32], wait: std::time::Duration) -> Result<Vec<u32>, String> {
+        self.run_records_in(shader, records, wait, &Lists::default())
+    }
+
+    /// [`Host::run_records`], with the stage's table list where `lists` puts it.
+    pub(super) fn run_records_in(
+        &self,
+        shader: &HostShader,
+        records: &[u32],
+        wait: std::time::Duration,
+        lists: &Lists,
+    ) -> Result<Vec<u32>, String> {
+        use super::f16_check::{GROUP, RECORD};
+        let device = &self.device;
+        let groups = (records.len() / (GROUP * RECORD)) as u32;
+        if groups == 0 || groups > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION || !records.len().is_multiple_of(GROUP * RECORD) {
+            return Err("records that are no whole number of groups".to_owned());
+        }
+        let bytes = size_of_val(records) as u64;
+        let buffer = |bytes: u64, kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, flags| -> Result<ID3D12Resource, String> {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: valid descriptions and out pointer.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.map_err(err)?;
+            made.ok_or_else(|| "no buffer".to_owned())
+        };
+        let moved = |r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: a borrowed pointer the barrier never releases.
+                    pResource: unsafe { std::mem::transmute_copy(r) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: from,
+                    StateAfter: to,
+                }),
+            },
+        };
+        let (root, pso) = self.compute_pipeline(shader)?;
+        let none = D3D12_RESOURCE_FLAG_NONE;
+        let up = buffer(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, none)?;
+        let card = buffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
+        let back = buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, none)?;
+        // The host's tables as the shader finds them: no stride and no shift.
+        let zeros = buffer(1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, none)?;
+        let listed = buffer(size_of_val(&lists.words[..]) as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, none)?;
+        // SAFETY: D3D12 calls on live objects with valid descriptions; the mapped ranges are the
+        // buffers' own; what the list uses outlives its run (waited for, or let go of for good).
+        unsafe {
+            for (to, from) in [(&up, records), (&zeros, &[0u32; 1 << 14][..]), (&listed, &lists.words[..])] {
+                let mut at = std::ptr::null_mut();
+                to.Map(0, None, Some(&mut at)).map_err(err)?;
+                std::ptr::copy_nonoverlapping(from.as_ptr(), at.cast::<u32>(), from.len());
+                to.Unmap(0, None);
+            }
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .map_err(err)?;
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(err)?;
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Lists::VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(err)?;
+            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: records.len() as u32,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            for k in 0..Lists::VIEWS {
+                let at = heap.GetCPUDescriptorHandleForHeapStart().ptr + k as usize * step;
+                // (a null view at the others: reads zeros, drops writes)
+                let shown = (k == lists.view).then_some(&card);
+                device.CreateUnorderedAccessView(shown, None, Some(&view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at });
+            }
+            // (from the common state by promotion)
+            list.CopyBufferRegion(&card, 0, &up, 0, bytes);
+            list.ResourceBarrier(&[moved(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            // Root views after the user data, by slot then kind ([`Host::root_signature_for`]).
+            let views = shader.root_cbvs.iter().map(|&r| (r, 0)).chain(shader.root_srvs.iter().map(|&r| (r, 1)));
+            let mut views: Vec<(u8, u8)> = views.collect();
+            if !shader.root_uavs.is_empty() {
+                return Err("a root view the check does not bind".to_owned());
+            }
+            views.sort_unstable();
+            views.dedup();
+            for (param, (slot, kind)) in (1u32..).zip(views) {
+                let at = match (slot, kind) {
+                    (super::SLOT_TABLES, 0) => listed.GetGPUVirtualAddress() + lists.window,
+                    (super::SLOT_TABLES, _) => listed.GetGPUVirtualAddress(),
+                    _ => zeros.GetGPUVirtualAddress(),
+                };
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, at),
+                    _ => list.SetComputeRootShaderResourceView(param, at),
+                }
+            }
+            // The table's list, by its place; 0 for every other user-data dword (the first group).
+            let mut user = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in shader.user_data.iter().filter(|u| u.root == crate::native::RootType::Table) {
+                user[u.index as usize] = lists.at * 8;
+            }
+            list.SetComputeRoot32BitConstants(0, user.len() as u32, user.as_ptr().cast(), 0);
+            list.Dispatch(groups, 1, 1);
+            list.ResourceBarrier(&[moved(&card, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &card, 0, bytes);
+            list.Close().map_err(err)?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+            queue.Signal(&fence, 1).map_err(err)?;
+            let since = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if since.elapsed() > wait {
+                    std::mem::forget((up, card, back, zeros, listed));
+                    std::mem::forget((queue, alloc, list, heap, root, pso, fence));
+                    return Err(format!("the card did not finish within {wait:?}"));
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            device.GetDeviceRemovedReason().map_err(|e| format!("device removed: {e}"))?;
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).map_err(err)?;
+            let out = std::slice::from_raw_parts(at.cast::<u32>(), records.len()).to_vec();
+            back.Unmap(0, None);
+            Ok(out)
+        }
     }
 }
 
