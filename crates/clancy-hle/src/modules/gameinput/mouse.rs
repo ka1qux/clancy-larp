@@ -3092,6 +3092,22 @@ fn menu_mouse(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: 
     Some(taken && !matches!(event, crate::settings::MenuMouse::Move))
 }
 
+/// A click of the left button at `lparam` (in the client area): on the performance warning
+/// showing, it closes it (`clancy_gpu::overlay::warnings::click`).
+#[cfg(windows)]
+fn warning_click(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT::default();
+    // SAFETY: the window the message is for, and our stack value.
+    if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
+        return false;
+    }
+    let size = ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32);
+    let at = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+    clancy_gpu::overlay::warnings::click(at, size)
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -3110,6 +3126,11 @@ pub fn handle_window_message(
         false
     };
     if pad_cursor::handle(hwnd, message, wparam, lparam) {
+        return true;
+    }
+    // A click on a performance warning closes it while the pointer is free (the menu open, the
+    // mouse let go with F6, the keyboard and mouse off); the title does not see that click.
+    if message == wm::WM_LBUTTONDOWN && !owns_capture(target) && warning_click(hwnd, lparam) {
         return true;
     }
     if !mnk_enabled() {

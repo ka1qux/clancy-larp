@@ -1214,6 +1214,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     clancy_tracy::title_thread_name("title: records lists");
     raise_recording_thread();
+    crate::overlay::warnings::note_recording_thread();
     let _zone = clancy_tracy::zone!("list: reset");
     // A deferred list is translated through its last recording first, and
     // what those records held let go.

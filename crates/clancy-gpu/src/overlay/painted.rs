@@ -13,6 +13,7 @@ pub mod menu;
 pub(crate) mod notice;
 mod paint;
 mod small;
+pub(crate) mod warning;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -418,6 +419,54 @@ mod tests {
                 std::fs::write(dir.join(format!("pipelines-compiling-{lang}-{w}x{h}.png")), notice::preview_png(1873, 4210, false, (w, h)))
                     .expect("written");
             }
+        }
+        clancy_core::i18n::set_language(None);
+    }
+
+    /// The performance warnings' cards over a scene, painted by the code the game paints them
+    /// with: each warning alone, and the card memory's under the pipelines' progress, in English
+    /// and Brazilian Portuguese (and German and Chinese, the longest and the other letters), at
+    /// 1280x720 and 1920x1080 (and 3840x2160 in English). Written as PNG files into the folder
+    /// `CLANCY_WARNINGS_PREVIEW` names (nothing is written without it); the time to paint a card
+    /// printed (`--nocapture`).
+    #[test]
+    #[ignore = "writes pictures to look at: CLANCY_WARNINGS_PREVIEW=<folder> cargo test --release -p clancy-gpu warnings_preview -- --ignored --nocapture"]
+    fn warnings_preview() {
+        let Some(dir) = std::env::var_os("CLANCY_WARNINGS_PREVIEW") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("the folder");
+        for lang in ["en", "pt-BR", "de", "zh-CN"] {
+            clancy_core::i18n::set_language(Some(lang));
+            let sizes: &[(u32, u32)] = if lang == "en" { &[(1280, 720), (1920, 1080), (3840, 2160)] } else { &[(1280, 720), (1920, 1080)] };
+            for &(w, h) in sizes {
+                for (name, kind, sample) in super::super::warnings::preview_cards() {
+                    let words = super::super::warnings::words(kind, &sample);
+                    let png = warning::preview_png(&words, None, (w, h));
+                    std::fs::write(dir.join(format!("{name}-{lang}-{w}x{h}.png")), png).expect("written");
+                    if name == "vram-full" {
+                        let png = warning::preview_png(&words, Some((1873, 4210)), (w, h));
+                        std::fs::write(dir.join(format!("{name}-under-pipelines-{lang}-{w}x{h}.png")), png).expect("written");
+                    }
+                }
+            }
+        }
+        clancy_core::i18n::set_language(Some("en"));
+        for (w, h) in [(1920u32, 1080u32), (3840, 2160)] {
+            let cards = super::super::warnings::preview_cards();
+            let words = super::super::warnings::words(cards[0].1, &cards[0].2);
+            let mut times: Vec<f64> = (0..15)
+                .map(|_| {
+                    let t = Instant::now();
+                    let c = warning::paint(&words, h);
+                    std::hint::black_box(straight(&c.px));
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            let c = warning::paint(&words, h);
+            println!("{w}x{h}: a warning's card {:.2} ms to paint (median of 15), {}x{} px blended", times[7], c.w, c.h);
         }
         clancy_core::i18n::set_language(None);
     }

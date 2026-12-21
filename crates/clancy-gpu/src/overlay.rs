@@ -1,8 +1,8 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`clancy_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! (`crate::pipeline`) in the middle of the top, and the performance
+//! warnings ([`warnings`]) under it, each shown and hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -19,6 +19,7 @@ pub mod perf;
 mod sensors;
 mod painted;
 pub mod panels;
+pub mod warnings;
 
 /// The settings menu (F10) as a painted card at the right of the output, with the mouse
 /// (`painted/menu.rs`); and whether the menu and the pipelines' progress are painted cards.
@@ -150,15 +151,18 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and under
+/// that (a performance warning, [`show_ready_warning`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Warning = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+/// In the order they are drawn: the top's before the warning's, which goes under it.
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Warning];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -260,6 +264,9 @@ enum Anchor {
     Top,
     /// In the corner the panels' menu chose (the performance panels).
     Corner,
+    /// In the middle of the top, under the picture at the top while one shows (a performance
+    /// warning, under the pipelines' progress).
+    BelowTop,
 }
 
 /// The margin a painted card keeps from the output's edges: 14 pixels of a screen 941 high.
@@ -276,7 +283,19 @@ fn anchored(anchor: Anchor, (w, h): (u32, u32), (width, height): (u32, u32)) -> 
         Anchor::Right => (room_x.saturating_sub(margin), room_y / 2),
         Anchor::Top => (room_x / 2, margin.min(room_y)),
         Anchor::Corner => panels::place((w, h), (width, height), margin),
+        Anchor::BelowTop => (room_x / 2, below_top(TOP_BOTTOM.load(Ordering::Relaxed), height).min(room_y)),
     }
+}
+
+/// How far down the output the picture at the top ends at the present that drew it last, 0 while
+/// none shows: the warning goes under it.
+static TOP_BOTTOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Where a picture under the top's goes down an output `height` high, the top's ending at
+/// `top_bottom` (0: none shows): a margin below it, or the top's own margin.
+fn below_top(top_bottom: u32, height: u32) -> u32 {
+    let margin = card_margin(height);
+    if top_bottom == 0 { margin } else { top_bottom + margin / 2 }
 }
 
 /// The output's size at the last present that drew a panel, as `width << 32 | height` (0: none).
@@ -300,6 +319,16 @@ pub struct Placed {
 }
 
 static PLACED: Mutex<Option<Placed>> = Mutex::new(None);
+/// Where the warning was last put ([`Placed`]), for a click on it.
+static WARNING_PLACED: Mutex<Option<Placed>> = Mutex::new(None);
+
+/// Where the warning was last put, while one shows.
+pub(crate) fn warning_placed() -> Option<Placed> {
+    if !SLOTS[Place::Warning as usize].shown.load(Ordering::Acquire) {
+        return None;
+    }
+    *WARNING_PLACED.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Where the picture in the middle was last put, while one shows.
 pub fn placed() -> Option<Placed> {
@@ -327,7 +356,7 @@ fn cards_from(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -378,6 +407,16 @@ pub(crate) fn show_ready_at_top(ready: std::sync::Arc<Ready>) {
     put_content(Place::Top, Content::Ready(ready, Anchor::Top));
 }
 
+/// Shows under the top, from the next present on, the picture `ready` (a performance warning).
+pub(crate) fn show_ready_warning(ready: std::sync::Arc<Ready>) {
+    put_content(Place::Warning, Content::Ready(ready, Anchor::BelowTop));
+}
+
+/// Shows no warning from the next present on.
+pub(crate) fn hide_warning() {
+    take_away(Place::Warning);
+}
+
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
@@ -408,6 +447,7 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+    TOP_BOTTOM.store(0, Ordering::Relaxed);
 }
 
 /// Whether a panel is to be drawn.
@@ -1194,7 +1234,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1225,6 +1265,8 @@ mod copy {
         for &place in &PLACES {
             if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
                 record_one(host, list, back, format, texel, width, height, place, &mut buffers);
+            } else if place == Place::Top {
+                super::TOP_BOTTOM.store(0, std::sync::atomic::Ordering::Relaxed);
             }
         }
         (!buffers.is_empty()).then_some(buffers)
@@ -1276,7 +1318,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Warning => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1413,11 +1455,9 @@ mod copy {
             (Place::Middle, None) => ((width - f.Width) / 2, (height - f.Height) / 2),
             (Place::Corner, None) => super::panels::place((f.Width, f.Height), (width, height), inset),
             (Place::Top, None) => ((width - f.Width) / 2, inset),
+            (Place::Warning, None) => ((width - f.Width) / 2, super::below_top(0, height)),
         };
-        if place == Place::Middle {
-            *super::PLACED.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(super::Placed { output: (width, height), at: (x, y), size: (f.Width, f.Height) });
-        }
+        placed(place, (width, height), (x, y), (f.Width, f.Height));
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1457,13 +1497,24 @@ mod copy {
         let anchor = d.anchor.unwrap_or(if place == Place::Corner { Anchor::Corner } else { Anchor::Centre });
         let at = anchored(anchor, (f.Width, f.Height), (width, height));
         let mut light = None;
+        placed(place, (width, height), at, (f.Width, f.Height));
         if place == Place::Middle {
-            *super::PLACED.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(super::Placed { output: (width, height), at, size: (f.Width, f.Height) });
             light = super::lit(*super::LIGHT.lock().unwrap_or_else(|e| e.into_inner()), d.painted, (f.Width, f.Height));
         }
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), light)
             .then(|| buffer.clone())
+    }
+
+    /// The picture at `place` was put at `at` of an output `output` large, `size` large there:
+    /// kept for the mouse over the menu and the warning, and the top's bottom for the warning.
+    fn placed(place: Place, output: (u32, u32), at: (u32, u32), size: (u32, u32)) {
+        let p = Some(super::Placed { output, at, size });
+        match place {
+            Place::Middle => *super::PLACED.lock().unwrap_or_else(|e| e.into_inner()) = p,
+            Place::Warning => *super::WARNING_PLACED.lock().unwrap_or_else(|e| e.into_inner()) = p,
+            Place::Top => super::TOP_BOTTOM.store(at.1 + size.1, std::sync::atomic::Ordering::Relaxed),
+            Place::Corner => {}
+        }
     }
 
 }
