@@ -46,13 +46,16 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod job_contexts;
 mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod phase_order;
+mod phase_room;
 mod photodump;
 mod pieces;
+mod queue_put;
 mod record_pool;
 mod run;
 mod save_import;
