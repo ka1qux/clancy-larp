@@ -11,12 +11,18 @@
 //! is that of a 1920 x 1080 reference, scaled and kept in a 16:9 area in
 //! the middle. M switches to the classic panel; if the picture cannot be
 //! painted the classic panel is shown instead.
+//!
+//! In 2.0 the same rows are shown as a card at the right of the output, in the
+//! performance panels' look (`clancy_gpu::overlay::card`), and the mouse
+//! picks a row, changes its value, turns the tabs and scrolls the list
+//! ([`on_mouse`]); `CLANCY_MENU_CARD=0` brings back the picture above.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
 use clancy_game::settings::{Page, When};
+use clancy_gpu::overlay::card;
 
 use crate::modules::gameinput::mouse;
 
@@ -38,6 +44,13 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    /// The card's list's scroll per tab (its reference units), as last asked.
+    card_scroll: Vec<f32>,
+    /// The card keeps the row picked in sight (moved by the keys), or leaves the list where
+    /// the wheel put it.
+    follow: bool,
+    /// What of the card the pointer is over.
+    pub(super) hover: Option<card::Hit>,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -303,6 +316,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     s.menu.look.row.resize(n, 0);
     s.menu.look.tab = s.menu.look.tab.min(n - 1);
     let tab = s.menu.look.tab;
+    // The keys keep the row picked in sight, from where the list shows now.
+    s.menu.look.card_scroll.resize(n, 0.0);
+    if !s.menu.look.follow
+        && let Some((now, _)) = card::scroll_of(tab)
+    {
+        s.menu.look.card_scroll[tab] = now;
+    }
+    s.menu.look.follow = true;
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
@@ -939,6 +960,190 @@ fn view(s: &mut State) -> View {
     }
 }
 
+/// The card for the menu as `v` shows it.
+fn card_of(s: &mut State, v: View) -> card::Menu {
+    let tab = v.tab;
+    s.menu.look.card_scroll.resize(v.tabs.len(), 0.0);
+    let lines = v
+        .lines
+        .into_iter()
+        .map(|l| match l {
+            Line::Heading(title) => card::Line::Heading(title),
+            Line::Row { label, value, values, control, dim, pending } => card::Line::Row {
+                label,
+                value,
+                values,
+                control: match control {
+                    Control::Switch(on) => card::Control::Switch(on),
+                    Control::Choice => card::Control::Choice,
+                },
+                dim,
+                pending,
+            },
+        })
+        .collect();
+    card::Menu {
+        playtime: v.playtime,
+        tabs: v.tabs,
+        tab,
+        lines,
+        picked: v.picked,
+        scroll: s.menu.look.card_scroll[tab],
+        follow: s.menu.look.follow,
+        hover: s.menu.look.hover,
+        help_title: v.help_title,
+        help_text: v.help_text,
+        notes: v.notes,
+        foot_note: v.foot_note,
+        choosing: v.choosing,
+        pad: v.pad,
+        ask_reset: v.ask_reset,
+        see: v.see,
+        text: v.text,
+        words: card::Words {
+            title: t("look.title_card").to_owned(),
+            buttons: [
+                (t("look.foot.reset_all").to_owned(), 'Y'),
+                (t("look.foot.reset_default").to_owned(), 'X'),
+                (t("look.foot.switch_tab").to_owned(), 'T'),
+                (t("look.foot.select").to_owned(), 'A'),
+                (t("look.foot.back").to_owned(), 'B'),
+            ],
+            reset_title: t("look.reset.title").to_owned(),
+            reset_text: t("look.reset.text").to_owned(),
+            yes: t("look.reset.yes").to_owned(),
+            all: t("look.reset.all").to_owned(),
+            no: t("look.reset.no").to_owned(),
+            on: t("menu.choice.on").to_owned(),
+            off: t("menu.choice.off").to_owned(),
+        },
+    }
+}
+
+/// What the mouse did over the window while the menu shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mouse {
+    /// It moved.
+    Move,
+    /// The left button went down.
+    Click,
+    /// The wheel turned, in its steps of 120 (more than 0: away from the player).
+    Wheel(i32),
+}
+
+/// The actions of the keys at the card's foot, as [`card::Words::buttons`] has them.
+const FOOT_ACTIONS: [u32; 5] = [RESET_ALL, RESET, NEXT_PAGE, CONFIRM, BACK];
+/// The answers to the reset question: the tab, every tab, no.
+const RESET_ACTIONS: [u32; 3] = [CONFIRM, RESET, BACK];
+/// The list scrolls this many rows at a step of the wheel.
+const WHEEL_ROWS: f32 = 3.0;
+
+/// The row (an index into the tab's rows) of the tab's list's line `line`: the list is each
+/// section's heading, then its rows.
+fn row_of_line(s: &State, line: usize) -> Option<usize> {
+    let tabs = tabs(s);
+    let tab = &tabs[s.menu.look.tab.min(tabs.len() - 1)];
+    let mut at = 0;
+    let mut row = 0;
+    for section in &tab.sections {
+        at += 1;
+        for _ in &section.items {
+            if at == line {
+                return Some(row);
+            }
+            at += 1;
+            row += 1;
+        }
+    }
+    None
+}
+
+/// The card's share of what the mouse did, with the pointer over `hit` of the card (none: off
+/// it). True if the menu is to be shown again.
+pub(super) fn on_mouse(s: &mut State, event: Mouse, hit: Option<card::Hit>) -> bool {
+    use card::Hit;
+    let look = &mut s.menu.look;
+    look.pad = false;
+    match event {
+        Mouse::Move => {
+            let changed = look.hover != hit;
+            look.hover = hit;
+            changed
+        }
+        Mouse::Wheel(delta) if delta != 0 => {
+            if look.choosing.is_some() {
+                act_on(s, if delta > 0 { UP } else { DOWN });
+                return true;
+            }
+            if look.ask_reset || hit.is_none() {
+                return false;
+            }
+            let tab = look.tab;
+            look.card_scroll.resize(tab + 1, 0.0);
+            let shown = card::scroll_of(tab);
+            let from = if look.follow { shown.map_or(look.card_scroll[tab], |s| s.0) } else { look.card_scroll[tab] };
+            let most = shown.map_or(f32::MAX, |s| s.1);
+            let to = (from - delta as f32 / 120.0 * WHEEL_ROWS * card::ROW).clamp(0.0, most.max(0.0));
+            look.follow = false;
+            let changed = to != look.card_scroll[tab];
+            look.card_scroll[tab] = to;
+            changed
+        }
+        Mouse::Wheel(_) => false,
+        Mouse::Click => {
+            match hit {
+                Some(Hit::Close) => menu::close(s),
+                Some(Hit::Tab(i)) => {
+                    let n = tabs(s).len();
+                    let look = &mut s.menu.look;
+                    look.choosing = None;
+                    look.tab = i.min(n - 1);
+                    look.follow = true;
+                    s.menu.note = None;
+                }
+                Some(Hit::Row(line)) => {
+                    look.choosing = None;
+                    if let Some(row) = row_of_line(s, line) {
+                        pick_row(s, row);
+                    }
+                }
+                Some(Hit::Arrow(line, right)) => {
+                    s.menu.look.choosing = None;
+                    if let Some(row) = row_of_line(s, line) {
+                        pick_row(s, row);
+                        act_on(s, if right { RIGHT } else { LEFT });
+                    }
+                }
+                Some(Hit::Value(line)) => {
+                    s.menu.look.choosing = None;
+                    if let Some(row) = row_of_line(s, line) {
+                        pick_row(s, row);
+                        act_on(s, CONFIRM);
+                    }
+                }
+                Some(Hit::Choice(j)) if look.choosing.is_some() => {
+                    look.choosing = Some(j);
+                    act_on(s, CONFIRM);
+                }
+                Some(Hit::Button(i)) => act_on(s, FOOT_ACTIONS[i.min(FOOT_ACTIONS.len() - 1)]),
+                Some(Hit::Reset(i)) if look.ask_reset => act_on(s, RESET_ACTIONS[i.min(RESET_ACTIONS.len() - 1)]),
+                // Off the list of values open under a row: it closes.
+                _ if look.choosing.is_some() => look.choosing = None,
+                _ => return false,
+            }
+            true
+        }
+    }
+}
+
+/// The tab's row `row` picked, as the keys would leave it.
+fn pick_row(s: &mut State, row: usize) {
+    let tab = s.menu.look.tab;
+    s.menu.look.row.resize(tab + 1, 0);
+    s.menu.look.row[tab] = row;
+    s.menu.note = None;
+}
+
 fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
     s.opts.iter().find(|o| o.def.key == key)
 }
@@ -1013,6 +1218,10 @@ pub(super) fn show(s: &mut State) -> bool {
         return false;
     }
     let v = view(s);
+    if clancy_gpu::overlay::cards() {
+        card::show(card_of(s, v));
+        return true;
+    }
     // A first painting here, small, tells whether GDI paints at all.
     if paint(&v, 320, 180).is_none() {
         return false;
@@ -2183,6 +2392,94 @@ pub(super) mod tests {
         act_on(&mut state, PREV_PAGE);
         let back = view(&mut state);
         assert_eq!((back.picked, back.layout.scroll), (up.picked, up.layout.scroll));
+    }
+
+    fn a_state() -> State {
+        use crate::settings::{Opt, SETTINGS, file};
+        State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None }).collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    /// The card's line of each row of the tab is that row, as the list has them.
+    #[test]
+    fn a_line_of_the_card_is_the_row_the_keys_would_pick() {
+        let mut s = a_state();
+        for tab in 0..3 {
+            s.menu.look.tab = tab;
+            let v = view(&mut s);
+            let mut n = 0;
+            for (i, line) in v.lines.iter().enumerate() {
+                match line {
+                    Line::Row { .. } => {
+                        assert_eq!(row_of_line(&s, i), Some(n), "tab {tab} line {i}");
+                        n += 1;
+                    }
+                    Line::Heading(_) => assert_eq!(row_of_line(&s, i), None, "tab {tab} line {i}"),
+                }
+            }
+            assert_eq!(row_of_line(&s, v.lines.len()), None);
+        }
+    }
+
+    /// The mouse picks a row, changes its value by an arrow or from its list, turns the tabs and
+    /// scrolls the list; the keys bring the row picked back in sight.
+    #[test]
+    fn the_mouse_picks_changes_turns_and_scrolls() {
+        use card::Hit;
+        let mut s = a_state();
+        let list = rows(&tabs(&s)[0]);
+        // An option of the first tab with more than two values, and its line.
+        let (row, o) = list
+            .iter()
+            .enumerate()
+            .find_map(|(r, i)| match *i {
+                Item::Opt(o) if s.opts[o].def.choices.len() > 2 => Some((r, o)),
+                _ => None,
+            })
+            .expect("an option with a list");
+        let line = (0..200).find(|&l| row_of_line(&s, l) == Some(row)).expect("its line");
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Row(line))));
+        assert_eq!(s.menu.look.row[0], row);
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Arrow(line, true))));
+        assert_eq!(s.opts[o].wanted, Some(0));
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Arrow(line, false))));
+        assert_eq!(s.opts[o].wanted, None);
+        // The value opens the list; a value of it is taken.
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
+        assert_eq!(s.menu.look.choosing, Some(0));
+        assert!(on_mouse(&mut s, Mouse::Wheel(-120), Some(Hit::Card)));
+        assert_eq!(s.menu.look.choosing, Some(1));
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Choice(2))));
+        assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (None, Some(1)));
+        // A click off the list open closes it and changes nothing.
+        on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line)));
+        assert!(on_mouse(&mut s, Mouse::Click, None));
+        assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (None, Some(1)));
+        // The wheel scrolls the list and lets the row picked go out of sight; a key brings it back.
+        assert!(on_mouse(&mut s, Mouse::Wheel(-240), Some(Hit::Card)));
+        assert!(s.menu.look.card_scroll[0] > 0.0 && !s.menu.look.follow);
+        assert!(!on_mouse(&mut s, Mouse::Wheel(-120), None), "the wheel off the card");
+        act_on(&mut s, DOWN);
+        assert!(s.menu.look.follow);
+        // A tab, the hover, the keys at the foot.
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Tab(2))));
+        assert_eq!(s.menu.look.tab, 2);
+        assert!(on_mouse(&mut s, Mouse::Move, Some(Hit::Tab(1))));
+        assert!(!on_mouse(&mut s, Mouse::Move, Some(Hit::Tab(1))), "the same hover paints nothing again");
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Button(2))));
+        assert_eq!(s.menu.look.tab, 3);
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Button(0))));
+        assert!(s.menu.look.ask_reset);
+        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Reset(2))));
+        assert!(!s.menu.look.ask_reset);
+        assert!(!s.menu.look.pad);
     }
 
     #[test]

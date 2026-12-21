@@ -210,9 +210,15 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Whether the classic panel is shown. In 2.0 (`clancy_gpu::overlay::cards`) the card is the
+/// menu unless the menu file asks for the classic panel; before, the classic panel was unless
+/// the file asked for the new look.
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    classic_of(value(s, "style").as_deref(), clancy_gpu::overlay::cards())
+}
+
+fn classic_of(style: Option<&str>, cards: bool) -> bool {
+    if cards { style == Some("classic") } else { style != Some("new") }
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -559,7 +565,27 @@ pub(super) fn close(s: &mut State) {
         &s.menu.last_vks,
         Instant::now(),
     ));
-    overlay::hide();
+    s.menu.look.hover = None;
+    // (The card's, which also takes off a picture of it being painted.)
+    overlay::card::hide();
+}
+
+/// What the mouse did over the window (`crate::modules::gameinput::mouse`), the pointer at
+/// `client` in a client area `client_size` large. True if the menu took it (the card shows):
+/// the title is to get nothing of it.
+pub fn mouse(event: super::look::Mouse, client: (i32, i32), client_size: (u32, u32)) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    if !s.menu.open || classic(s) || !overlay::cards() {
+        return false;
+    }
+    let hit = overlay::card::point(client, client_size).and_then(overlay::card::hit);
+    if super::look::on_mouse(s, event, hit) && s.menu.open {
+        show(s);
+    }
+    true
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -1254,6 +1280,8 @@ fn show(s: &mut State) {
     if !classic(s) && super::look::show(s) {
         return;
     }
+    // No picture of the card painted before is shown over the classic panel.
+    overlay::card::retire();
     show_classic(s);
 }
 
@@ -1408,6 +1436,23 @@ fn show_classic(s: &State) {
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     show_rows(rows, s);
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::classic_of;
+
+    /// In 2.0 the card is the menu unless the classic panel is asked for; before, the classic
+    /// panel was unless the new look was.
+    #[test]
+    fn the_card_is_the_menu_unless_the_classic_panel_is_asked_for() {
+        assert!(!classic_of(None, true));
+        assert!(!classic_of(Some("new"), true));
+        assert!(classic_of(Some("classic"), true));
+        assert!(classic_of(None, false));
+        assert!(!classic_of(Some("new"), false));
+        assert!(classic_of(Some("classic"), false));
+    }
 }
 
 #[cfg(test)]
