@@ -286,15 +286,33 @@ pub(crate) fn resolution(line: &str) -> Option<String> {
     })
 }
 
-/// A place in code as the public text has it: a module's plain file name.
+/// Modules the public text may name: the game's own and the libraries it
+/// ships, Clancy's, Windows', the graphics drivers' and the upscalers' and
+/// frame generators', and a few mods seen in many reports. Any other name
+/// may be the player's (`MariaJoseMod.asi`): it is written `<module>`.
+const KNOWN_MODULES: &[&str] = &[
+    "clancy.exe", "clancy-crash-dump.exe", "ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "win32u.dll",
+    "gdi32.dll", "gdi32full.dll", "combase.dll", "ole32.dll", "rpcrt4.dll", "sechost.dll", "advapi32.dll", "ucrtbase.dll",
+    "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "dbghelp.dll", "winmm.dll", "dxgi.dll",
+    "d3d11.dll", "d3d12.dll", "d3d12core.dll", "d3d12sdklayers.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll",
+    "dwmapi.dll", "xinput1_4.dll", "hid.dll", "setupapi.dll", "winhttp.dll", "bcrypt.dll", "bcryptprimitives.dll",
+    "amdxc64.dll", "amdxx64.dll", "amdenc64.dll", "atidxx64.dll", "nvwgf2umx.dll", "nvgpucomp64.dll", "nvldumdx.dll",
+    "nvpresent64.dll", "nvngx.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll", "sl.interposer.dll", "sl.common.dll",
+    "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "libxess.dll", "libxess_fg.dll", "libxell.dll",
+    "amd_fidelityfx_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll",
+    "amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_loader_xbox.dll", "xboxbvhbuilder.dll", "bink2scarlett.dll",
+    "libhttpclient.gdk.dll", "rtsshooks64.dll", "gameoverlayrenderer64.dll", "vise-menu.asi", "xefgunlock.asi",
+    "mfgunlocker.asi", "mfgunlocker.dll", "optiscaler.asi", "nvapi64.dll", "igxelpicd64.dll", "igd12umd64.dll",
+];
+
+/// A place in code as the public text has it: a module's name only when it
+/// is a known one ([`KNOWN_MODULES`], the game's copy), else `<module>`.
 pub(crate) fn place(place: &Place) -> String {
-    let plain = place.module.as_deref().is_none_or(|m| {
-        let ending = m.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-        m.len() <= 64
-            && m.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            && matches!(ending.as_str(), "dll" | "exe" | "asi" | "drv")
+    let known = place.module.as_deref().is_none_or(|m| {
+        let m = m.to_ascii_lowercase();
+        KNOWN_MODULES.contains(&m.as_str()) || place.game_build().is_some_and(|b| b.len() == 16 && b.bytes().all(|c| c.is_ascii_hexdigit()))
     });
-    if plain { place.short() } else { format!("(a module)+{:#x}", place.offset) }
+    if known { place.short() } else { format!("<module>+{:#x}", place.offset) }
 }
 
 /// An exception's line: its code, its place, and what an access violation
@@ -450,12 +468,27 @@ mod tests {
                 "unhandled exception 0xc0000005 (access violation) at +0x4f3fc13: write 0x10, nothing mapped there",
                 "  code c4 c1 7a 11",
                 "  #0  +0x4f3fc13",
-                "  #1  hook.asi+0x34",
+                "  #1  <module>+0x34",
                 "  (3 more lines in the zip's crash-entry.txt)",
             ]
         );
         let e = one("clancy: unhandled exception 0x80000003 at x.dll+0x1\n  the fault before it: clancy: first-chance exception 0xc0000005 at clancy.exe+0x2d (read 0xffffffffffffffff: Ana)");
         assert_eq!(entry(&e)[1], "  the fault before it: first-chance exception 0xc0000005 (access violation) at clancy.exe+0x2d: read 0xffffffffffffffff");
+    }
+
+    #[test]
+    fn only_known_modules_are_named() {
+        let at = |m: &str| place(&Place { module: Some(m.into()), offset: 0x1234 });
+        assert_eq!(at("MariaJoseMod.asi"), "<module>+0x1234");
+        assert_eq!(at("MariaPhotos.exe"), "<module>+0x1234");
+        assert_eq!(at("clancy-image-notahash.dll"), "<module>+0x1234");
+        assert_eq!(at("clancy-image-b99f876b74d4a77f.dll"), "+0x1234");
+        assert_eq!(at("D3D12Core.dll"), "D3D12Core.dll+0x1234");
+        assert_eq!(at("clancy.exe"), "clancy.exe+0x1234");
+        assert_eq!(place(&Place { module: None, offset: 0x10 }), "0x10");
+        // In the title too, by the crash's place.
+        let e = one("clancy: unhandled exception 0xc0000005 at MariaJoseMod.asi+0x1234 (read 0x0: nothing mapped there)");
+        assert_eq!(head(&e), "unhandled exception 0xc0000005 (access violation) at <module>+0x1234: read 0x0, nothing mapped there");
     }
 
     #[test]

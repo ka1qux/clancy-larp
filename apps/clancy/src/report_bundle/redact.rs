@@ -32,11 +32,13 @@ const GENERIC_NAMES: [&str; 32] = [
 
 /// The shortest name or word of a name that is masked.
 const SHORTEST_NAME: usize = 3;
+/// The shortest name of several words written together (`MariaJose`) that is
+/// masked also inside other words (`xXmariajoseXx`).
+const SHORTEST_JOINED: usize = 6;
 
 /// The words right before a number of four parts that make it a version
 /// (`driver 31.0.15.522`), whole words only.
-const VERSION_WORDS: [&str; 14] =
-    ["version", "ver", "v", "build", "driver", "sdk", "dll", "dlss", "fsr", "xess", "streamline", "fidelityfx", "runtime", "windows"];
+const VERSION_WORDS: [&str; 10] = ["version", "ver", "v", "build", "driver", "dlss", "fsr", "xess", "streamline", "fidelityfx"];
 
 /// Four-part versions that are not addresses: the game's build.
 const NOT_ADDRESSES: [&str; 1] = ["1.0.2.1"];
@@ -78,7 +80,9 @@ type Letter = (char, bool);
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Redactor {
     profile: Option<String>,
-    names: Vec<(Vec<Letter>, &'static str)>,
+    /// A name's letters, what stands for it, and whether it is masked also
+    /// inside other words.
+    names: Vec<(Vec<Letter>, &'static str, bool)>,
     roots: Vec<Root>,
 }
 
@@ -150,7 +154,7 @@ impl Redactor {
     pub(crate) fn new(profile: Option<&str>, user: Option<&str>, computer: Option<&str>, folders: &Folders) -> Self {
         let profile = profile.map(str::trim).filter(|p| !p.is_empty());
         let folder = profile.and_then(|p| p.trim_end_matches(sep).rsplit(sep).next());
-        let mut names: Vec<(Vec<Letter>, &'static str)> = Vec::new();
+        let mut names: Vec<(Vec<Letter>, &'static str, bool)> = Vec::new();
         for (name, with) in [(user, "<user>"), (folder, "<user>"), (computer, "<pc>")] {
             let Some(name) = name.map(str::trim) else { continue };
             // The whole name, its words, and its words without their digits.
@@ -161,13 +165,21 @@ impl Redactor {
                     continue;
                 }
                 let letters: Vec<Letter> = word.chars().map(|c| (fold(c), !c.is_ascii())).collect();
-                if !names.iter().any(|(n, _)| *n == letters) {
-                    names.push((letters, with));
+                if !names.iter().any(|(n, _, _)| *n == letters) {
+                    names.push((letters, with, false));
                 }
+            }
+            // Its words written together, wherever they stand.
+            let words: Vec<&str> = name.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
+            let joined: String = words.concat();
+            if words.len() >= 2 && joined.chars().count() >= SHORTEST_JOINED {
+                let letters: Vec<Letter> = joined.chars().map(|c| (fold(c), !c.is_ascii())).collect();
+                names.retain(|(n, _, _)| *n != letters);
+                names.push((letters, with, true));
             }
         }
         // The longest first: a whole name before its words.
-        names.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+        names.sort_by_key(|(n, _, _)| std::cmp::Reverse(n.len()));
         let mut roots = Vec::new();
         let clancy = folders.clancy.iter().map(|p| (p, "<clancy>"));
         let data = folders.data.iter().map(|p| (p, "<data>"));
@@ -343,8 +355,14 @@ impl Redactor {
         let mut before: Option<char> = None;
         let mut at = 0;
         while let Some(c) = line[at..].chars().next() {
-            let free = !before.is_some_and(letter);
-            let hit = free.then(|| self.names.iter().find_map(|(name, with)| Some((name_end(line, at, name)?, *with)))).flatten();
+            // A word starts after no letter, or at a capital after a small
+            // letter (`MariaJose`).
+            let free = !before.is_some_and(letter) || before.is_some_and(char::is_lowercase) && c.is_uppercase();
+            let hit = self
+                .names
+                .iter()
+                .filter(|(_, _, anywhere)| free || *anywhere)
+                .find_map(|(name, with, anywhere)| Some((name_end(line, at, name, *anywhere)?, *with)));
             if let Some((to, with)) = hit {
                 found.push(Found { from: at, to, with, kind: Kind::Other });
                 before = line[..to].chars().next_back();
@@ -362,6 +380,9 @@ impl Redactor {
         while let Some(c) = line[at..].chars().next() {
             let mut next = at + c.len_utf8();
             let free = !before.is_some_and(|b| b.is_ascii_alphanumeric() || (sep(c) && (sep(b) || matches!(b, '.' | '_' | ')'))));
+            // An address's `//host/` is no path, save a file's (`file://host/`).
+            let url = before == Some(':') && line[at..].starts_with("//") && !line[..at].to_ascii_lowercase().ends_with("file:");
+            let free = free && !url;
             if free && let Some(body) = path_start(line, at) {
                 if let Some((root, to)) = self.roots.iter().find_map(|r| Some((r, r.end(line, at)?))) {
                     found.push(Found { from: at, to, with: root.label, kind: Kind::Root });
@@ -380,10 +401,11 @@ impl Redactor {
 
 /// Where the name ends in `line` if it stands at `at`: the letters alike
 /// (case, accents), and no letter after it.
-fn name_end(line: &str, at: usize, name: &[Letter]) -> Option<usize> {
+fn name_end(line: &str, at: usize, name: &[Letter], anywhere: bool) -> Option<usize> {
     let mut wanted = name.iter();
     let mut next = wanted.next();
     let mut end = at;
+    let mut last = ' ';
     for (i, c) in line[at..].char_indices() {
         // An accent written as a character of its own.
         if ('\u{300}'..='\u{36f}').contains(&c) && i > 0 {
@@ -391,11 +413,12 @@ fn name_end(line: &str, at: usize, name: &[Letter]) -> Option<usize> {
             continue;
         }
         let Some(&(w, foreign)) = next else {
-            return (!letter(c)).then_some(end);
+            return (anywhere || !letter(c) || last.is_lowercase() && c.is_uppercase()).then_some(end);
         };
         if fold(c) != w && !(foreign && c == '\u{fffd}') {
             return None;
         }
+        last = c;
         end = at + i + c.len_utf8();
         next = wanted.next();
     }
@@ -482,6 +505,11 @@ fn path_start(line: &str, at: usize) -> Option<usize> {
             return Some(at + body);
         }
         return None;
+    }
+    if b[0] == b'/' && b.get(1) == Some(&b'/') {
+        // A share written with `/` (`//NAS/Jogos/x`).
+        let host = rest[2..].chars().take_while(|&c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '$')).map(char::len_utf8).sum::<usize>();
+        return (host > 0 && b.get(2 + host) == Some(&b'/')).then_some(at + 2);
     }
     if b[0] == b'/' {
         let first = rest[1..].chars().take_while(|&c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-')).map(char::len_utf8).sum::<usize>();
@@ -706,6 +734,10 @@ mod tests {
             (r"open \\\\nas\\fotos\\x.png failed", "open <path> failed"),
             (r"\\?\C:\Users\Bob\x.log", r"\\?\<path>"),
             (r"in /home/bob/.wine/x.log now", "in <path> now"),
+            ("share //NAS-CASA/Jogos/GTA V ok", "share <path>"),
+            ("share //NAS-CASA/Jogos/x.rpf ok", "share <path> ok"),
+            ("at file://NAS-CASA/share/x.ini", "at file:<path>"),
+            (r"Breakpad:c:\code\xbox\a.cc:12:said", "Breakpad:<path>:12:said"),
             (r"%APPDATA%\Maria\x.ini", "<path>"),
             (r"folder D:\Maria Silva", "folder <path>"),
             (r"folder D:\Maria Silva: not there", "folder <path>: not there"),
@@ -744,7 +776,7 @@ mod tests {
             r"on \\.\DISPLAY1 now",
             "breadcrumbs (done/count, list) and/or 3/4",
             "read-write 0x7ff8a0 at 13:46:13 the frame",
-            "clancy_gpu::host: https://github.com/x/y",
+            "clancy_gpu::host: https://github.com/x/y and http://a.b/c/d",
             "[a\\nb]",
         ] {
             assert_eq!(r.text(line), line, "{line}");
@@ -757,6 +789,17 @@ mod tests {
         assert_eq!(r.text("signed in as alice on DESKTOP-7QK2M1."), "signed in as <user> on <pc>.");
         assert_eq!(r.text("alice2024 Alice_x _ALICE 7QK2M1"), "<user>2024 <user>_x _<user> <pc>");
         assert_eq!(r.text("Alicea Malice desktop"), "Alicea Malice desktop");
+        assert_eq!(r.text("AliceMod.asi Malice"), "<user>Mod.asi Malice");
+        // A name of several words, written together, wherever it stands.
+        let m = Redactor::new(Some(r"C:\Users\majos"), Some("Maria José"), Some("PC-DA-MARIA"), &Folders::default());
+        for (line, want) in [
+            ("player = MariaJose", "player = <user>"),
+            ("xXmariajoseXx MariaJ0se", "xX<user>Xx <user>J0se"),
+            ("MariaJoseMod.asi MariaPhotos.exe", "<user>Mod.asi <user>Photos.exe"),
+            ("majos PC-DA-MARIA", "<user> <pc>"),
+        ] {
+            assert_eq!(m.text(line), want, "{line}");
+        }
         let j = Redactor::new(Some(r"C:\Users\joaos"), Some("João Silva"), Some("JOAO-PC"), &Folders::default());
         for (line, want) in [
             ("JOÃO SILVA", "<user>"),
@@ -786,6 +829,7 @@ mod tests {
             ("recv=83.12.4.9", "recv=<ip>"),
             ("peer:83.12.4.9 ip:83.12.4.9:3074", "peer:<ip> ip:<ip>:3074"),
             ("driver update from 83.12.4.9", "driver update from <ip>"),
+            ("runtime: 52.112.4.3 sdk 83.12.4.9 windows 10.0.0.5 dll 83.12.4.10", "runtime: <ip> sdk <ip> windows <ip> dll <ip>"),
             ("host83.12.4.9 [83.12.4.9] /83.12.4.9", "host<ip> [<ip>] /<ip>"),
             ("::ffff:83.12.4.9", "<ip>"),
             ("v6 fe80::1c2b:3d4e:5f60:7a8b%12 and 2001:db8:0:0:0:0:2:1", "v6 <ip> and <ip>"),

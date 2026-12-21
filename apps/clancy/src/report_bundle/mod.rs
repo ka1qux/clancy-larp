@@ -116,7 +116,10 @@ pub(crate) fn run(args: Args) -> Result<()> {
         }
         return Ok(());
     }
-    // Said before the work: a file that is there is never written over.
+    // Said before the work: only a new `.zip`, never a file that is there.
+    if let Some(why) = args.out.as_deref().and_then(refused_out) {
+        anyhow::bail!("{}: {why}", args.out.as_deref().unwrap_or(Path::new("")).display());
+    }
     if let Some(out) = args.out.as_ref().filter(|p| p.symlink_metadata().is_ok()) {
         anyhow::bail!("{} is already there: it was left as it is, choose another name", out.display());
     }
@@ -491,6 +494,41 @@ fn dump_line(facts: &session::DumpFacts, bytes: usize) -> String {
     };
     let threads = facts.threads.map_or_else(String::new, |t| format!(", {t} threads"));
     format!("crash.dmp in the zip ({} KB, of {code}{threads})", bytes.div_ceil(1024))
+}
+
+/// Why `out` is not a zip this command writes: it must end in `.zip`, name
+/// no device (`CON`, `NUL`, `COM1`... which Windows takes in any folder) and
+/// no stream of a file (`notes.txt:x`).
+fn refused_out(out: &Path) -> Option<&'static str> {
+    let text = out.to_string_lossy();
+    let name = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem[3..].chars().all(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')));
+    let drive = text.as_bytes().get(1) == Some(&b':') && text.as_bytes()[0].is_ascii_alphabetic();
+    let colon = text.char_indices().any(|(i, c)| c == ':' && !(drive && i == 1));
+    if text.starts_with(r"\\.\") || text.starts_with(r"\\?\") || text.starts_with("//./") || device {
+        Some("a device, not a file")
+    } else if colon {
+        Some("a stream of a file, not a file")
+    } else if !name.to_ascii_lowercase().ends_with(".zip") || name.len() <= 4 {
+        Some("the report is a .zip: give a name that ends in .zip")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_zip_file_is_written() {
+    for bad in ["CON", "nul", r"C:\x\NUL.zip", "com1.zip", "LPT9", "conout$", r"\\.\x.zip", "notes.txt:x", r"C:\a\b.zip:s", "a.txt", ".zip", "report"] {
+        assert!(refused_out(Path::new(bad)).is_some(), "{bad}");
+    }
+    for good in [r"C:\Users\x\report.zip", "out.ZIP", r"logs\clancy-crash-1-2.zip", "console.zip", "com10.zip"] {
+        assert_eq!(refused_out(Path::new(good)), None, "{good}");
+    }
 }
 
 /// `clancy-crash-<id>.zip` in `dir`, or the first of `-2`, `-3`... that is
