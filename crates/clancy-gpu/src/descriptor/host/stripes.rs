@@ -2,8 +2,7 @@
 //! original 64 low-bit locks. Modes 1 and 2 hash the slot into at most 1024 and
 //! 16384 cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
 
-// Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
-// 74ff043. The mapping is fixed for each heap's entire lifetime. Every
+// The mapping is fixed for each heap's entire lifetime. Every
 // reader, writer, eviction check and try-lock must choose the same stripe.
 pub(super) struct Stripes {
     bits: u32,

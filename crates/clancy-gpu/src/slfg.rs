@@ -1,7 +1,6 @@
 //! DLSS Frame Generation and Reflex through NVIDIA Streamline: the second
-//! frame generation backend, ported from Darner (`darner-gpu::streamline`,
-//! its Linux/NVIDIA fork "ultimate"), where it is the path that shows
-//! generated frames under Proton.
+//! frame generation backend, the path that shows generated frames under
+//! Proton.
 //!
 //! `CLANCY_FG_BACKEND` picks the backend of DLSS frame generation:
 //!

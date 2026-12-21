@@ -1,4 +1,4 @@
-//! The settings menu's new look, as Darner's F1 menu draws it: the whole
+//! The settings menu's new look: the whole
 //! picture in a plum gradient, the tabs along the top, the rows of the tab
 //! on the left and what the row picked does on the right. The rows, their
 //! values and what changing them does are the menu's (`super::menu`); this
@@ -558,7 +558,7 @@ fn upper(text: &str, chinese: bool) -> String {
     if chinese { text.to_owned() } else { text.to_uppercase() }
 }
 
-/// The sizes of the new look's text: kept value, message key, scale (as Darner's).
+/// The sizes of the new look's text: kept value, message key, scale.
 const TEXTS: [(&str, &str, f32); 4] =
     [("small", "look.text.small", 1.0), ("medium", "look.text.medium", 1.12), ("large", "look.text.large", 1.25), ("xlarge", "look.text.xlarge", 1.4)];
 
@@ -1487,7 +1487,7 @@ fn draw_control(
             c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
-            // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
+            // The value, its place in the list ("1 / 4"), then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
             let at = values.iter().position(|v| v == value);
@@ -1634,7 +1634,7 @@ fn paint_menu(v: &View, w: u32, h: u32, skip_covered: bool) -> Option<(u32, u32,
         let x = geo.x(1884.0) - c.width(line, font);
         c.text(x, geo.y(45.0), line, font, WHITE);
     }
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
+    // The tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
     // is in sight. The keys that turn the tabs at both ends.
@@ -2217,7 +2217,7 @@ pub(super) mod tests {
         assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
     }
 
-    /// A picture of the look in `CLANCY_MENU_SHOT` (a .ppm file), to compare with Darner's.
+    /// A picture of the look in `CLANCY_MENU_SHOT` (a .ppm file), to compare by eye.
     #[test]
     #[ignore = "writes a picture; run with CLANCY_MENU_SHOT"]
     fn look_picture() {

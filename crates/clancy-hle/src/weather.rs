@@ -48,15 +48,7 @@
 //! gone, without a fault) and only the copies are looked at, with their
 //! sizes capped.
 //!
-//! Credits. Portions are ported from `lowbit/ps5-gta6-weather`
-//! (GPL-3.0-only; the stale lock and season state machine, the expired
-//! hold), by way of boludoz's port to this build (PR 4458). The hook, the
-//! address checks and the season asked through the title's own function
-//! are FIocker's (PR 3744), after "Weather fix" 3.3 of VI-Patch by ZiZc3,
-//! TaPiOn- and idarius, who found the story flags and the seasons they
-//! stand for. The forward-only season and the release through the title's
-//! own function follow `sov87/clancy-weather-fix` (GPL-3.0-or-later), which
-//! maxdoorman ported in PR 3715. See `docs/weather.md`.
+//! See `docs/weather.md`.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};

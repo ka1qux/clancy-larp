@@ -1,6 +1,5 @@
 //! `clancy nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
 //!
-//! Ported from Darner (`nvprofile.rs`, GPL-3.0-or-later).
 //! The driver keeps the compiled code of every pipeline in a heap of 512 MiB by default.
 //! Setting `0x001ABC0F` to 1024 or 2048 MiB prevents `0x887A0005` (`-2005270523`) Device Lost
 //! crashes without needing NVIDIA Profile Inspector manually.

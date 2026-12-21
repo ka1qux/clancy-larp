@@ -1212,7 +1212,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>, execute:
 /// by writing to address 0 (`+0x23cf683`, which reads as a crash); clancy
 /// feeds the heartbeat while a draw waits for its pipeline, but a stall
 /// elsewhere (stream-in, a long driver call) still trips it. In
-/// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at
+/// another build every run on an RTX 5060 Laptop that ended at
 /// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
 /// set again every half second, as the title may clear it while it starts.
 /// Off by default: with it a real hang stays a hang instead of ending.

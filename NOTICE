@@ -707,6 +707,45 @@ code came from:
   (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
   structure_wide, structure_in; emit/threading.rs decided). The commit keeps
   the original author line.
+- Credits that were in the code's comments until 2.0, kept here (each under
+  the licence it names, GPL-3.0 or GPL-3.0-or-later): from Darner
+  (https://git.gtahub.st/TrustNo1/Darner, by TrustNo1 and its contributors,
+  release v2026.12.04.01 and later commits), the call hooks
+  (crates/clancy-loader/src/callhook.rs), the mouse look hook and the radial
+  wheel check (crates/clancy-hle/src/mousehook.rs), the map's mouse
+  (mapmouse.rs), the vehicle seat read and auto-center bypass (vehicle.rs),
+  the dark title bar (theme.rs), the key caps' glyphs
+  (crates/clancy-game/src/prompts/font.rs), the NVIDIA profile
+  (apps/clancy/src/nvprofile.rs), DLSS frame generation through Streamline
+  (crates/clancy-gpu/src/slfg.rs, from its Linux/NVIDIA fork "ultimate"), the
+  descriptor lock stripes (710852a, after ReVIctory 74ff043), the hot-block
+  guard (de5c6f678, CLANCY_GUARD_HOT), the compiler threads' deeper stacks
+  (0a7cc751e), the static sampler order (with its Wine version in larp's pull
+  request #1008), the overlay's see-through pass, the settings menu's look,
+  the native ultrawide output profile, the mouse's radial deadzone curve and
+  smoothing, the interface's scissors (with DexNom) and the menu share after
+  Zettrox's cgbj-controller-hold patch for the Z-ROX trainer; the author's
+  own panels for VIctory and Darner (crates/clancy-gpu/src/overlay/painted);
+  from jaxe (MrEikka, v2026.12.06.14, and its amd snapshot 09023980 by way of
+  RedHex 9ef8e0d3), Anti-Lag 2 (crates/clancy-gpu/src/antilag.rs), the list
+  of pipelines the driver's compiler crashed on, stray samplers kept out of
+  view heaps, the root SRV state fix on RDNA 2 and XeSS frame generation's
+  inputs; larp-amd's pull request 639 (the texture barriers around XeSS frame
+  generation's copies); larp #6419 (the 48-byte record pool found empty);
+  Victory-xmem's pull request #466 by vMohammad24 (the range allocator
+  fixes); lobomfz/VIctory-xmem #273 (DualSense haptics, light bar and trigger
+  effects); C-GDev's fork pull request 613, after XCL's #1053, as carried in
+  CuteBooty/victory-8gb and lobomfz/VIctory-xmem (Bink, the VICTORY_ switches
+  renamed CLANCY_); ToLIManl/VIctory-Hydra ecbd78be7 (the LOD scale's places
+  and globals); VIctory 4243a96a and cool_fox's 9a6c829d6 (integer typed
+  buffer views marked in the table of strides); victory-gpu (the interface-less
+  capture); ReVIctory (the ultrawide, interface root and pause map patches of
+  its resolution.rs and pull request #49; the commit headroom, 8446de9);
+  VIctory (the constrained-before-quiesced delivery, the saves' recovery
+  rule); VIctory Bogdy v2.4.0 (the Ultra global illumination repair and the
+  texture distance, as above); VIctory-NVIDIA (the watchdog's quit flag, #1428,
+  and its report of stalls before +0x23cf683); and maxdoorman's pull request
+  3715 for the weather fix, with sov87's clancy-weather-fix (as above).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

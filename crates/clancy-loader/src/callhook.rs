@@ -1,7 +1,3 @@
-//! Ported from Darner (crates/darner-loader/src/callhook.rs, GPL-3.0, TrustNo1,
-//! git.gtahub.st/trustno1/Darner, release v2026.12.04.01) for the native mouse camera
-//! (`clancy_hle::mousehook`). Unchanged but for this note.
-//!
 //! Small hooks in the title's code: a `call rel32` redirected to a thunk
 //! (call-site redirect), or a function entry turned into a jump to one
 //! (entry hook). Same mechanism as the static TLS redirect (`crate::tls`):

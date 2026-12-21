@@ -1224,7 +1224,7 @@ fn record_address(r: &RecordPool, result: u64, none: u32, records: usize, stride
 /// the index it returns (passed back).
 ///
 /// When the 48-byte record pool is empty, the title's allocator returns 0
-/// and the function writes the new record at address 0 (larp#6419). Then
+/// and the function writes the new record at address 0. Then
 /// the set keeps its record for now: its rebuild word stays negative, so a
 /// later call rebuilds it once a record is freed.
 extern "system" fn record_rebuilt(set: usize) -> u64 {
@@ -1241,7 +1241,7 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
         let kept = RECORDS_KEPT.fetch_add(1, Ordering::Relaxed);
         if kept == 0 || kept.is_power_of_two() {
             tracing::warn!(
-                "graphics records: the title's 48-byte record pool is empty; a rebuild waits for a freed record instead of a write at address 0 (larp#6419; {} so far)",
+                "graphics records: the title's 48-byte record pool is empty; a rebuild waits for a freed record instead of a write at address 0 ({} so far)",
                 kept + 1
             );
         }

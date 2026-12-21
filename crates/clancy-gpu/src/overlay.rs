@@ -741,7 +741,7 @@ pub(crate) use copy::record;
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
-/// buffer (after Darner's see-through pass, host/overlay.rs).
+/// buffer.
 mod blend {
     use std::sync::{Mutex, OnceLock};
 

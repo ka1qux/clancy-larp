@@ -201,7 +201,7 @@ const TEXTURE_DISTANCE_KEY: &str = "texture_distance_all";
 /// the option is at the game's default or 1: 1.5, textures detailed further away, for more of the
 /// card's memory. Off by default: only `CLANCY_AMD_TEXTURE_DISTANCE=1` (or `on`, `true`) asks for
 /// it, the launcher's "Sharper distant textures" option. `None` on other cards, before the device
-/// is made, or not asked for. After VIctory Bogdy v2.4.0's default for AMD cards of 11 GB and more.
+/// is made, or not asked for. The default for AMD cards of 11 GB and more.
 fn raised_texture_distance() -> Option<f64> {
     texture_distance_for(clancy_gpu::host_card(), texture_distance_switched_off())
 }
