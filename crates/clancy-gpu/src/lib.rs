@@ -102,6 +102,7 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+mod fsr4model;
 mod fsrfg;
 mod xefg;
 mod mvfg;

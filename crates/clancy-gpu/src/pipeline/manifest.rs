@@ -134,6 +134,8 @@ const RUNTIME_ONLY: [&str; 192] = [
     "CLANCY_ENTITY_FAULT",
     "CLANCY_EVEN_PACING",
     "CLANCY_FSR_VERSION",
+    // FSR 4's model (`crate::fsr4model`): which provider AMD's upscaler library runs, no pipeline of the layer's.
+    "CLANCY_FSR4_MODEL",
     "CLANCY_ALIAS_SHARE",
     "CLANCY_ALIAS_BYTES",
     "CLANCY_ANTILAG2",
