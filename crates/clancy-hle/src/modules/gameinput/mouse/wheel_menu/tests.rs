@@ -119,7 +119,10 @@ fn under_the_phone_the_vehicle_still_drives_and_ctrl_goes_back_at_once() {
         );
     }
     // The tap has no Ctrl left to press B a second time.
-    assert_eq!(ctrl_bound_bits(cfg, &wheel_keys_under_phone(cfg, &keys(&[LCTRL, W])), 0), 0);
+    assert_eq!(ctrl_bound_bits_under_phone(cfg, &keys(&[LCTRL, W])), 0);
+    // A Ctrl that only leans (Modern) still taps.
+    let modern = preset(Profile::Modern);
+    assert_eq!(ctrl_bound_bits_under_phone(&modern, &keys(&[LCTRL])), ctrl_bound_bits(&modern, &keys(&[LCTRL]), 0));
 }
 
 #[test]
@@ -195,6 +198,29 @@ fn gas_brake_and_steering_held_when_the_menu_closes_drive_at_once() {
             assert_eq!(k.at(Place::Wheel, &[S], 0).left_trigger, 1.0);
         }
     }
+}
+
+#[test]
+fn a_handbrake_key_of_its_own_held_when_the_menu_closes_brakes_at_once() {
+    // A key that presses A only at the wheel.
+    let mut k = Keyboard::new(custom("handbrake = B"));
+    let b = [b'B'];
+    assert_eq!(k.at(Place::Wheel, &b, 0).buttons & A, A);
+    assert_eq!(k.at(Place::Menu, &b, 0).buttons & A, 0);
+    assert_eq!(k.at(Place::Wheel, &b, 0).buttons & A, A, "from the workshop's menu");
+    // Paused with it held, and back.
+    let paused = Place::Wheel.next(false, false, HudScreen::None, false);
+    k.at(paused, &b, 0);
+    assert_eq!(k.at(Place::Wheel, &b, 0).buttons & A, A, "from the pause menu");
+    // Pressed in the menu and held as it closes.
+    k.at(Place::Menu, &[], 0);
+    k.at(Place::Menu, &b, 0);
+    assert_eq!(k.at(Place::Wheel, &b, 0).buttons & A, A);
+    // In the cinematic camera it is not the handbrake, and waits.
+    k.cinematic = true;
+    k.at(Place::Menu, &[], 0);
+    k.at(Place::Menu, &b, 0);
+    assert_eq!(k.at(Place::Wheel, &b, 0), NOTHING);
 }
 
 #[test]

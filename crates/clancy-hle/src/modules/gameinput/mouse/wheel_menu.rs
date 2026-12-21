@@ -13,7 +13,7 @@
 //!
 //! A key that was down before the change does not act in its new meaning
 //! until it is pressed again ([`Carried`]); one that drives (gas, brake,
-//! steering) acts at once when the vehicle is given back.
+//! steering, the handbrake) acts at once when the vehicle is given back.
 //!
 //! `CLANCY_WHEEL_MENU_KEYS=0` turns all of it off.
 
@@ -67,7 +67,7 @@ impl Place {
         }
     }
 
-    fn from_the_wheel(self) -> bool {
+    pub(super) fn from_the_wheel(self) -> bool {
         matches!(self, Place::Wheel | Place::Phone | Place::Menu)
     }
 }
@@ -93,9 +93,10 @@ impl Pressed {
             || stick(self.left_y, before.left_y)
     }
 
-    /// At the wheel: gas, brake or steering.
+    /// At the wheel: gas, brake, steering or the handbrake (A there,
+    /// whatever key a layout gives it).
     fn drives(&self) -> bool {
-        self.left_trigger > 0.0 || self.right_trigger > 0.0 || self.left_x != 0.0
+        self.left_trigger > 0.0 || self.right_trigger > 0.0 || self.left_x != 0.0 || self.buttons & A != 0
     }
 }
 
@@ -110,10 +111,18 @@ fn goes_back(cfg: &Bindings, key: &KeyState) -> bool {
         && ![&cfg.horn_vks, &cfg.radio_vks, &cfg.headlights_vks].iter().any(|vks| vks.iter().any(|&vk| is(vk)))
 }
 
-/// The keys that keep their meaning at the wheel under the phone: all but
-/// the ones that go back.
-pub(super) fn wheel_keys_under_phone(cfg: &Bindings, keys: &[KeyState]) -> Vec<KeyState> {
-    keys.iter().filter(|k| !goes_back(cfg, k)).copied().collect()
+/// Whether one of the keys that keep their meaning at the wheel under the
+/// phone (all but the ones that go back) is `vk`.
+fn held_under_phone(cfg: &Bindings, keys: &[KeyState], vk: u8) -> bool {
+    keys.iter().any(|k| !goes_back(cfg, k) && key_held(std::slice::from_ref(k), vk))
+}
+
+/// [`ctrl_bound_bits`] under the phone: of the keys that lean only.
+pub(super) fn ctrl_bound_bits_under_phone(cfg: &Bindings, keys: &[KeyState]) -> u32 {
+    cfg.buttons
+        .iter()
+        .filter(|&&(vk, _)| is_ctrl_vk(vk) && held_under_phone(cfg, keys, vk))
+        .fold(0, |all, &(_, bit)| all | bit)
 }
 
 /// The pad's buttons, triggers and left stick for the keys and mouse buttons
@@ -171,7 +180,7 @@ pub(super) fn pressed(
     }
     if place == Place::Phone && keys.iter().any(|k| goes_back(cfg, k)) {
         p.buttons |= B;
-        p.left_y = lean(&wheel_keys_under_phone(cfg, keys));
+        p.left_y = f32::from(held_under_phone(cfg, keys, 0x10)) - f32::from(held_under_phone(cfg, keys, 0x11));
     }
     p
 }

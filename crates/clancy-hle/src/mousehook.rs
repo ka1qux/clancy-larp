@@ -40,11 +40,8 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = crate::namehash::joaat("hud_quick_select");
 const HUD_PAUSE_MENU: u32 = crate::namehash::joaat("pause_menu");
 const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
+/// The phone: the component the title itself asks for (`0x143d3c471`).
 const HUD_CELLPHONE: u32 = crate::namehash::joaat("cellphone");
-const HUD_PHONE: u32 = crate::namehash::joaat("phone");
-/// Shown while the phone's camera is open, when `cellphone` goes. Its name
-/// is not known.
-const HUD_PHONE_CAMERA: u32 = 0x85f4_84de;
 /// Two more of the title's UI states (a mode, and the dialogs' manager with
 /// its own at `+0x14`). What each value stands for is not known: only
 /// `CLANCY_LOG_HUD` shows them.
@@ -609,7 +606,7 @@ unsafe fn hud_screen_in(base: usize) -> HudScreen {
         let shown = |hash| hud_comp_visible(base, entries, count, hash);
         if shown(HUD_SHOP_MENU) || shown(HUD_PAUSE_MENU) {
             HudScreen::Menu
-        } else if shown(HUD_CELLPHONE) || shown(HUD_PHONE) || shown(HUD_PHONE_CAMERA) {
+        } else if shown(HUD_CELLPHONE) {
             HudScreen::Phone
         } else {
             HudScreen::None
@@ -662,12 +659,15 @@ unsafe fn log_hud(base: usize) {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !mouse::mnk_enabled() {
-        return;
-    }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
+    // Whether or not the keyboard and mouse are on yet: [`hud_screen`] only reads.
     if found == LOOK_PULL_PROLOGUE {
         IMAGE.store(base, Ordering::Release);
+    } else {
+        tracing::warn!(
+            ?found,
+            "keys at the wheel: the title's look function differs (another build?): its menus over the wheel are not read"
+        );
     }
     if !*WANTED {
         return;
@@ -713,7 +713,6 @@ mod tests {
         assert_eq!(super::HUD_PAUSE_MENU, 0x01c4_6ad2);
         assert_eq!(super::HUD_SHOP_MENU, 0x4ce0_2008);
         assert_eq!(super::HUD_CELLPHONE, 0xc44a_10d7);
-        assert_eq!(super::HUD_PHONE, 0x515f_8e76);
     }
 
     #[test]
@@ -725,7 +724,7 @@ mod tests {
         assert_eq!(unsafe { hud_screen_in(base) }, HudScreen::None, "no manager");
 
         // The table's components, sorted by hash, each hidden at first.
-        let mut hashes = [HUD_PAUSE_MENU, HUD_QUICK_SELECT, HUD_SHOP_MENU, HUD_PHONE, HUD_CELLPHONE];
+        let mut hashes = [HUD_PAUSE_MENU, HUD_QUICK_SELECT, HUD_SHOP_MENU, crate::namehash::joaat("phone"), HUD_CELLPHONE];
         hashes.sort_unstable();
         let mut vtable = [0u64; 8];
         vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
@@ -755,6 +754,9 @@ mod tests {
         assert_eq!(read(&comps), HudScreen::None, "all hidden");
         // The radio / weapon wheel is no menu.
         set(&mut comps[at(HUD_QUICK_SELECT)], 2, 2);
+        assert_eq!(read(&comps), HudScreen::None);
+        // Only the component the title asks for is the phone.
+        set(&mut comps[at(crate::namehash::joaat("phone"))], 2, 2);
         assert_eq!(read(&comps), HudScreen::None);
         set(&mut comps[at(HUD_CELLPHONE)], 2, 2);
         assert_eq!(read(&comps), HudScreen::Phone);

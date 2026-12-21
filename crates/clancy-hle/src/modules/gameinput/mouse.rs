@@ -4060,7 +4060,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         let screens = wheel_menu::enabled();
         let hud = if screens && driving { crate::mousehook::hud_screen() } else { HudScreen::None };
         let was = carried.place;
-        let place = was.next(driving, flying, hud, !screens || crate::vehicle::playing());
+        // In play matters only for a seat that reads as none after the wheel.
+        let playing = !screens || driving || flying || !was.from_the_wheel() || crate::vehicle::playing();
+        let place = was.next(driving, flying, hud, playing);
         let changed = carried.step(place, keys, mb, |place, keys, mb| {
             wheel_menu::pressed(&cfg, keys, mb, place, false, cinematic, direct_active)
         });
@@ -4102,10 +4104,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         match place {
             Place::Wheel => buttons |= tap.step(ctrl_bound_bits(&cfg, keys, mb), super::now()),
             // A Ctrl that goes back does so while held, not as a tap.
-            Place::Phone => {
-                let leaning = wheel_menu::wheel_keys_under_phone(&cfg, keys);
-                buttons |= tap.step(ctrl_bound_bits(&cfg, &leaning, mb), super::now());
-            }
+            Place::Phone => buttons |= tap.step(wheel_menu::ctrl_bound_bits_under_phone(&cfg, keys), super::now()),
             Place::Foot | Place::Flight | Place::Menu => *tap = CtrlTap::default(),
         }
     }
