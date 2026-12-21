@@ -1028,6 +1028,30 @@ pub(crate) fn small_card() -> Option<bool> {
     (memory != 0).then_some(memory < SMALL_CARD)
 }
 
+/// `CLANCY_SMALL_CARD_PACK=1`: on a small card ([`small_card`]) the host copies' freed ranges
+/// are placed again (`CLANCY_SLAB_REUSE`) and streamed geometry gets its card memory in chunks
+/// of 2 MB (`CLANCY_GEOMETRY_CHUNK_MB`), each only where its own variable is not set. Off by
+/// default until an in-game A/B on 8 GB; `Some(false)` with it off, on any card; `None` while
+/// the card is not known (a reader then keeps its own default and asks again).
+pub(crate) fn small_card_pack() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_SMALL_CARD_PACK");
+        if on {
+            tracing::info!(
+                "card memory: on a small card, freed copy ranges placed again and geometry in 2 MB chunks (CLANCY_SMALL_CARD_PACK)"
+            );
+        }
+        on
+    });
+    pack_for(asked, small_card())
+}
+
+/// [`small_card_pack`] for the switch `asked` and the card's [`small_card`] answer `small`.
+fn pack_for(asked: bool, small: Option<bool>) -> Option<bool> {
+    if asked { small } else { Some(false) }
+}
+
 /// The card's memory as a small card is told by: the card's own (`adapter`), or the launch's
 /// budget (`named`, 0 for none) where it is lower or the card's is not known (0).
 fn card_memory_of(adapter: u64, named: u64) -> u64 {
@@ -1772,6 +1796,18 @@ mod spill_tests {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn small_card_pack_is_off_unless_asked_and_waits_for_the_card() {
+        // Off: off on every card, known or not.
+        for small in [None, Some(true), Some(false)] {
+            assert_eq!(pack_for(false, small), Some(false));
+        }
+        // Asked: only on a small card, and not settled before the card is known.
+        assert_eq!(pack_for(true, Some(true)), Some(true));
+        assert_eq!(pack_for(true, Some(false)), Some(false));
+        assert_eq!(pack_for(true, None), None);
+    }
 
     #[test]
     fn a_look_is_read_with_its_own_room() {
