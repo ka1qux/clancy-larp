@@ -29,7 +29,7 @@
 //! warns of an entry whose name differs. Any other value warns and is on. Off
 //! with the blobs off (`CLANCY_PIPELINE_BLOBS=0`) or kept in process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
@@ -602,6 +602,34 @@ struct State {
     entries: Entries,
     /// Changed since the file was read or written.
     dirty: bool,
+    /// The stamp ([`STAMP`]) does not name this run's executable and identity
+    /// (missing, older, or a write of it failed): written at the next save even
+    /// with the manifest unchanged ([`flush_loaded`]). Without it a stamp lost
+    /// once (a kill between the manifest and the stamp, a failed write) kept
+    /// `clancy preload-status` at `new-build` for as long as the manifest held.
+    stamp_due: bool,
+}
+
+impl Loaded {
+    /// The manifest at `path` for a run of `identity` and the executable `exe`:
+    /// its entries if it is this identity's (else none, written anew at the next
+    /// change), and whether its stamp is due. With what was found, for the log.
+    fn open(mode: Mode, path: PathBuf, identity: [u8; IDENTITY], exe: [u8; 32]) -> (Loaded, &'static str) {
+        let (entries, found) = match std::fs::read(&path) {
+            Ok(bytes) => match decode(&bytes, &identity) {
+                Some(entries) => (entries, "this build's"),
+                None => (Entries::new(), STALE),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
+                (Entries::new(), "unreadable")
+            }
+        };
+        let stamped = std::fs::read_to_string(path.with_file_name(STAMP)).ok().and_then(|text| read_stamp(&text));
+        let stamp_due = stamped != Some((exe, identity));
+        (Loaded { mode, path, identity, exe, state: Mutex::new(State { entries, dirty: false, stamp_due }) }, found)
+    }
 }
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
@@ -630,20 +658,8 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some((identity, exe)) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), STALE),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
-        }
-    };
-    let count = entries.len();
-    let loaded = Loaded { mode, path, identity, exe, state: Mutex::new(State { entries, dirty: false }) };
+    let (loaded, found) = Loaded::open(mode, dir.join(FILE), identity, exe);
+    let count = state(&loaded).entries.len();
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -681,9 +697,14 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// 32 lower-case hex digits is not kept. A name that holds this run's own
 /// static sampler places (`run_own`, `super::samplers::take_run_own`) is not
 /// kept either, and drops the key's entry: a later run never reads that blob,
-/// and would pass the pipeline over for an older one of another name.
+/// and would pass the pipeline over for an older one of another name. A
+/// preload cannot make such a pipeline ahead, so `preload-status` is told
+/// (`super::prepare::note_unmade`).
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
+    if run_own {
+        super::prepare::note_unmade(key, "its blob is this run's alone (a static sampler not in the list)");
+    }
     let mut state = state(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
         state.dirty = true;
@@ -735,38 +756,85 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
-    let loaded = MANIFEST.get()?;
+    flush_loaded(MANIFEST.get()?)
+}
+
+/// [`flush`] of `loaded`: the manifest if it changed, then its stamp if the
+/// manifest was written or the stamp is due ([`State::stamp_due`]). The number
+/// of entries; `None` when neither is to be written. A write that fails is
+/// tried again at the next save.
+fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let (entries, count) = {
         let mut state = state(loaded);
-        if !state.dirty {
+        if !state.dirty && !state.stamp_due {
             return None;
         }
+        let entries = state.dirty.then(|| state.entries.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>());
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        state.stamp_due = false;
+        (entries, state.entries.len())
     };
-    let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
-    match write_whole(&loaded.path, &bytes) {
-        Ok(()) => {
-            // After the manifest: a stamp left from before it (a kill between the two) names
-            // another identity, and `clancy preload-status` then counts every pipeline.
-            if let Err(e) = write_whole(&loaded.path.with_file_name(STAMP), stamp_text(&loaded.exe, &loaded.identity).as_bytes()) {
-                tracing::debug!(error = %e, "pipeline warm manifest: its stamp for preload-status not written");
-            }
-            tracing::debug!(
-                entries = count,
-                skipped = SKIPPED.load(Ordering::Relaxed),
-                mismatched = MISMATCHED.load(Ordering::Relaxed),
-                "pipeline warm manifest: written"
-            );
-            Some(Ok(count))
+    if let Some(entries) = entries {
+        if let Err(e) = write_whole(&loaded.path, &encode(&loaded.identity, entries)) {
+            let mut state = state(loaded);
+            state.dirty = true;
+            state.stamp_due = true;
+            return Some(Err(e));
         }
-        Err(e) => {
-            state(loaded).dirty = true;
-            Some(Err(e))
-        }
+        tracing::debug!(
+            entries = count,
+            skipped = SKIPPED.load(Ordering::Relaxed),
+            mismatched = MISMATCHED.load(Ordering::Relaxed),
+            "pipeline warm manifest: written"
+        );
     }
+    // After the manifest: a stamp left from before it (a kill between the two) names another
+    // identity, and `clancy preload-status` counts every pipeline until this one is written.
+    if let Err(e) = write_whole(&loaded.path.with_file_name(STAMP), stamp_text(&loaded.exe, &loaded.identity).as_bytes()) {
+        state(loaded).stamp_due = true;
+        tracing::debug!(error = %e, "pipeline warm manifest: its stamp for preload-status not written (tried again at the next save)");
+        return Some(Err(e));
+    }
+    Some(Ok(count))
+}
+
+/// Beside the manifest, written at the end of a whole preload run
+/// (`super::prepare::save_unmade`): the listed pipelines that run left with no
+/// blob on disk for good (left out, `warm-bad.txt`, not translated, refused,
+/// no cached blob from the driver), each with why, under the stamp's lines, so
+/// that `clancy preload-status` does not count them as still to make. Read
+/// only with the stamp's executable and identity ([`read_unmade`]).
+pub(super) const UNMADE: &str = "warm-unmade-v1.txt";
+
+/// [`UNMADE`]'s text: the stamp's lines ([`stamp_text`]), then
+/// `unmade\t<key>\t<why>` a line each, by key.
+fn unmade_text(exe: &[u8; 32], identity: &[u8; IDENTITY], unmade: &[(String, String)]) -> String {
+    let mut text = stamp_text(exe, identity);
+    let mut sorted: Vec<&(String, String)> = unmade.iter().collect();
+    sorted.sort();
+    for (key, why) in sorted {
+        let why = why.replace(['\t', '\r', '\n'], " ");
+        text.push_str(&format!("unmade\t{key}\t{why}\n"));
+    }
+    text
+}
+
+/// Writes [`UNMADE`] beside this run's manifest, whole; `None` without a manifest.
+pub(crate) fn write_unmade(unmade: &[(String, String)]) -> Option<io::Result<()>> {
+    let loaded = MANIFEST.get()?;
+    let text = unmade_text(&loaded.exe, &loaded.identity, unmade);
+    Some(write_whole(&loaded.path.with_file_name(UNMADE), text.as_bytes()))
+}
+
+/// The keys an [`UNMADE`] text names if it was written by `exe` under `identity`.
+pub(super) fn read_unmade(text: &str, exe: &[u8; 32], identity: &[u8; IDENTITY]) -> Option<HashSet<String>> {
+    (read_stamp(text)? == (*exe, *identity)).then(|| {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("unmade\t")?.split('\t').next())
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 /// The file's entries, if it is a manifest of `identity`.
@@ -882,6 +950,11 @@ pub(super) fn encode_for_test(identity: &[u8; IDENTITY], entries: &[(&str, &str)
 #[cfg(test)]
 pub(super) fn stamp_for_test(exe: &[u8; 32], identity: &[u8; IDENTITY]) -> String {
     stamp_text(exe, identity)
+}
+
+#[cfg(test)]
+pub(super) fn unmade_for_test(exe: &[u8; 32], identity: &[u8; IDENTITY], unmade: &[(String, String)]) -> String {
+    unmade_text(exe, identity, unmade)
 }
 
 /// What a blob's name follows from, beyond the title pipeline's key.
@@ -1112,6 +1185,119 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder of its own under the workspace's `target`, removed when dropped.
+    struct StampDir(PathBuf);
+
+    impl StampDir {
+        fn new() -> Self {
+            static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = MADE.fetch_add(1, Ordering::Relaxed);
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target")
+                .join(format!("manifest-stamp-test-{}-{nonce}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for StampDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const EXE: [u8; 32] = [0xE1; 32];
+    const ID: [u8; IDENTITY] = [0x1D; IDENTITY];
+
+    fn stamp_in(dir: &Path) -> Option<([u8; 32], [u8; IDENTITY])> {
+        read_stamp(&std::fs::read_to_string(dir.join(STAMP)).ok()?)
+    }
+
+    /// The manifest this identity wrote, then killed before its stamp: the stamp
+    /// still names the run before. The next run changes nothing in the manifest
+    /// and still writes the stamp, once.
+    #[test]
+    fn a_stale_stamp_is_written_again_with_the_manifest_unchanged() {
+        let dir = StampDir::new();
+        let key = "0123456789abcdef0123456789abcdef";
+        let name = "fedcba9876543210fedcba9876543210";
+        std::fs::write(dir.0.join(FILE), encode_for_test(&ID, &[(key, name)])).unwrap();
+        std::fs::write(dir.0.join(STAMP), stamp_text(&[0xE0; 32], &[0x2D; IDENTITY])).unwrap();
+        let (loaded, found) = Loaded::open(Mode::On, dir.0.join(FILE), ID, EXE);
+        assert_eq!(found, "this build's");
+        let (dirty, due) = { let s = state(&loaded); (s.dirty, s.stamp_due) };
+        assert!(!dirty && due);
+        let manifest = std::fs::read(dir.0.join(FILE)).unwrap();
+        assert_eq!(flush_loaded(&loaded).unwrap().unwrap(), 1);
+        assert_eq!(stamp_in(&dir.0), Some((EXE, ID)));
+        // The manifest itself was not written again.
+        assert_eq!(std::fs::read(dir.0.join(FILE)).unwrap(), manifest);
+        // Once: nothing left to write.
+        assert!(flush_loaded(&loaded).is_none());
+        // And a run after it finds the stamp in order.
+        assert!(!state(&Loaded::open(Mode::On, dir.0.join(FILE), ID, EXE).0).stamp_due);
+    }
+
+    /// A stamp deleted, or never written (a cache from before it): written at the next save.
+    #[test]
+    fn a_missing_stamp_is_written_at_the_next_save() {
+        let dir = StampDir::new();
+        std::fs::write(dir.0.join(FILE), encode_for_test(&ID, &[])).unwrap();
+        let (loaded, _) = Loaded::open(Mode::On, dir.0.join(FILE), ID, EXE);
+        assert!(state(&loaded).stamp_due);
+        assert!(flush_loaded(&loaded).unwrap().is_ok());
+        assert_eq!(stamp_in(&dir.0), Some((EXE, ID)));
+    }
+
+    /// A stamp whose write fails (here a folder stands in its place) is tried again at the
+    /// next save, the manifest unchanged meanwhile.
+    #[test]
+    fn a_stamp_that_was_not_written_is_tried_again() {
+        let dir = StampDir::new();
+        std::fs::write(dir.0.join(FILE), encode_for_test(&ID, &[])).unwrap();
+        std::fs::create_dir(dir.0.join(STAMP)).unwrap();
+        let (loaded, _) = Loaded::open(Mode::On, dir.0.join(FILE), ID, EXE);
+        assert!(flush_loaded(&loaded).unwrap().is_err());
+        assert!(state(&loaded).stamp_due);
+        std::fs::remove_dir(dir.0.join(STAMP)).unwrap();
+        assert!(flush_loaded(&loaded).unwrap().is_ok());
+        assert_eq!(stamp_in(&dir.0), Some((EXE, ID)));
+        // No temporary file is left behind.
+        let names: Vec<String> =
+            std::fs::read_dir(&dir.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+    }
+
+    /// A changed manifest is written, then its stamp.
+    #[test]
+    fn a_changed_manifest_is_written_with_its_stamp() {
+        let dir = StampDir::new();
+        let (loaded, found) = Loaded::open(Mode::On, dir.0.join(FILE), ID, EXE);
+        assert_eq!(found, "none");
+        note_into(&mut state(&loaded).entries, "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        state(&loaded).dirty = true;
+        assert_eq!(flush_loaded(&loaded).unwrap().unwrap(), 1);
+        let (identity, entries) = read_any(&std::fs::read(dir.0.join(FILE)).unwrap()).unwrap();
+        assert_eq!((identity, entries.len()), (ID, 1));
+        assert_eq!(stamp_in(&dir.0), Some((EXE, ID)));
+    }
+
+    #[test]
+    fn the_unmade_list_is_read_only_under_its_stamp() {
+        let unmade = vec![
+            ("bbbb".to_owned(), "left out: the lamp lens\tprepass on AMD".to_owned()),
+            ("aaaa".to_owned(), "does not translate: compute 1234".to_owned()),
+        ];
+        let text = unmade_text(&EXE, &ID, &unmade);
+        assert!(text.ends_with("unmade\taaaa\tdoes not translate: compute 1234\nunmade\tbbbb\tleft out: the lamp lens prepass on AMD\n"));
+        let keys = read_unmade(&text, &EXE, &ID).unwrap();
+        assert_eq!(keys, ["aaaa".to_owned(), "bbbb".to_owned()].into_iter().collect());
+        assert!(read_unmade(&text, &[0xE2; 32], &ID).is_none());
+        assert!(read_unmade(&text, &EXE, &[0x2D; IDENTITY]).is_none());
+        assert!(read_unmade("unmade\taaaa\tx\n", &EXE, &ID).is_none());
+    }
 
     fn parts() -> Parts {
         Parts {

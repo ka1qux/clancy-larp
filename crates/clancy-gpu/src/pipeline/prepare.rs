@@ -17,9 +17,17 @@
 //!   executable, from the files alone: the list (`super::created`), the warm
 //!   manifest and its stamp (`super::manifest`), the blob folder's files
 //!   (`super::blobs`). The card and its driver come from DXGI alone
-//!   (`crate::host::adapter_scopes`): no device is made.
+//!   (`crate::host::adapter_scopes`): no device is made. The pipelines a
+//!   whole preload run left with no blob for good ([`note_unmade`]: left out,
+//!   `warm-bad.txt`, not translated, refused, no cached blob from the driver)
+//!   are written beside the manifest ([`save_unmade`]) and not counted.
+//!   What it cannot see: a change of a `CLANCY_` or `VKD3D_` variable that a
+//!   pipeline's description follows (part of the manifest's identity, which
+//!   the stamp only repeats), or of the D3D12 runtime's modules (an Agility
+//!   SDK update); both are found by the next game, which makes those
+//!   pipelines again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,6 +165,44 @@ pub fn watch(logs: PathBuf) {
     }
 }
 
+/// The stop file was seen: also by a whole run that is already leaving
+/// (`super::make::preload_save` then cuts its wait for the blobs' writer).
+static STOP_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether a stop was asked for this run ([`STOP_SEEN`]).
+pub(crate) fn stop_seen() -> bool {
+    STOP_SEEN.load(Ordering::Relaxed)
+}
+
+/// The listed pipelines this preload run answered as not made or got no blob
+/// for, each with why ([`note_unmade`]); the first reason of a key stays.
+static UNMADE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// In a preload run: the title pipeline with `key` has no blob on disk for
+/// good, for `why` (`super::make::finished`, `super::blobs` when the driver
+/// gives no cached blob). Nothing for an empty key (a pipeline of ours) or in
+/// another run.
+pub(crate) fn note_unmade(key: &str, why: &str) {
+    if key.is_empty() || !super::make::preload_run() {
+        return;
+    }
+    UNMADE.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_owned()).or_insert_with(|| why.to_owned());
+}
+
+/// At the end of a whole preload run (not a stopped one): writes what
+/// [`note_unmade`] took down beside the manifest (`super::manifest::UNMADE`),
+/// replacing the last run's, so that `clancy preload-status` does not count
+/// those pipelines as still to make.
+pub(crate) fn save_unmade() {
+    let unmade: Vec<(String, String)> =
+        UNMADE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, w)| (k.clone(), w.clone())).collect();
+    match super::manifest::write_unmade(&unmade) {
+        Some(Ok(())) => tracing::info!(count = unmade.len(), "preload: the pipelines left with no blob are listed for preload-status"),
+        Some(Err(e)) => tracing::warn!(error = %e, "preload: the pipelines left with no blob are not listed; preload-status counts them"),
+        None => {}
+    }
+}
+
 /// Whether the stop file is in `dir`: then it is deleted, so that it stops
 /// this run only.
 fn stop_asked(dir: &Path) -> bool {
@@ -167,6 +213,7 @@ fn stop_asked(dir: &Path) -> bool {
     if let Err(e) = std::fs::remove_file(&file) {
         tracing::debug!(error = %e, "preload: the stop file was not deleted");
     }
+    STOP_SEEN.store(true, Ordering::Relaxed);
     true
 }
 
@@ -212,6 +259,9 @@ pub struct Status {
     pub scope: Option<String>,
     /// Records naming a shader the list's store lacks: never made, not in `total`.
     pub without_shader: u64,
+    /// Of `total`, those the last whole preload run left with no blob for good
+    /// (`super::manifest::UNMADE`): not in `pending`.
+    pub unmade: u64,
 }
 
 /// Why `pending` is what it is.
@@ -219,7 +269,8 @@ pub struct Status {
 pub enum Reason {
     /// No list (no game has run with this cache): nothing to make.
     NoList,
-    /// Every listed pipeline has its blob.
+    /// Every listed pipeline has its blob, or was left with none for good by the
+    /// last whole preload run.
     Ready,
     /// Some have, some have not.
     Partial,
@@ -255,12 +306,13 @@ impl Reason {
 /// The text `clancy preload-status` prints: `<field>\t<value>` lines.
 pub fn status_text(s: &Status) -> String {
     format!(
-        "total\t{}\npending\t{}\nreason\t{}\nscope\t{}\nwithout_shader\t{}\n",
+        "total\t{}\npending\t{}\nreason\t{}\nscope\t{}\nwithout_shader\t{}\nunmade\t{}\n",
         s.total,
         s.pending,
         s.reason.word(),
         s.scope.as_deref().unwrap_or("-"),
-        s.without_shader
+        s.without_shader,
+        s.unmade
     )
 }
 
@@ -278,9 +330,9 @@ pub fn status(pipelines: &Path) -> io::Result<Status> {
 fn status_in(pipelines: &Path, scopes: Option<&[String]>, exe: &[u8; 32]) -> io::Result<Status> {
     let (keys, without_shader) = super::created::listed_keys(pipelines)?;
     let total = keys.len() as u64;
-    let all = |reason, scope: Option<String>| Status { total, pending: total, reason, scope, without_shader };
+    let all = |reason, scope: Option<String>| Status { total, pending: total, reason, scope, without_shader, unmade: 0 };
     if total == 0 {
-        return Ok(Status { total, pending: 0, reason: Reason::NoList, scope: None, without_shader });
+        return Ok(Status { total, pending: 0, reason: Reason::NoList, scope: None, without_shader, unmade: 0 });
     }
     let Some(scopes) = scopes else { return Ok(all(Reason::Wine, None)) };
     let Some(scope) = chosen_scope(pipelines, scopes) else { return Ok(all(Reason::NoAdapter, None)) };
@@ -289,14 +341,27 @@ fn status_in(pipelines: &Path, scopes: Option<&[String]>, exe: &[u8; 32]) -> io:
         let same_card = existing_scopes(pipelines).iter().any(|(name, _)| adapter_of(name) == adapter_of(&scope));
         return Ok(all(if same_card { Reason::NewDriver } else { Reason::NewCard }, Some(scope)));
     }
-    let Some(entries) = manifest_of(&dir, exe) else { return Ok(all(Reason::NewBuild, Some(scope))) };
+    let Some((identity, entries)) = manifest_of(&dir, exe) else { return Ok(all(Reason::NewBuild, Some(scope))) };
+    let left = std::fs::read_to_string(dir.join(super::manifest::UNMADE))
+        .ok()
+        .and_then(|text| super::manifest::read_unmade(&text, exe, &identity))
+        .unwrap_or_default();
     let named: HashMap<&str, &str> =
         keys.iter().filter_map(|key| entries.get(key).map(|name| (key.as_str(), name.as_str()))).collect();
     let on_disk = blobs_on_disk(&dir, named.values().copied());
-    let pending =
-        keys.iter().filter(|key| !named.get(key.as_str()).is_some_and(|name| on_disk.contains(*name))).count() as u64;
+    let (mut pending, mut unmade) = (0, 0);
+    for key in &keys {
+        if named.get(key.as_str()).is_some_and(|name| on_disk.contains(*name)) {
+            continue;
+        }
+        if left.contains(key) {
+            unmade += 1;
+        } else {
+            pending += 1;
+        }
+    }
     let reason = if pending == 0 { Reason::Ready } else { Reason::Partial };
-    Ok(Status { total, pending, reason, scope: Some(scope), without_shader })
+    Ok(Status { total, pending, reason, scope: Some(scope), without_shader, unmade })
 }
 
 /// The 64 hex digits of the card in a [`super::blobs::windows_scope`] folder's name.
@@ -327,14 +392,14 @@ fn chosen_scope(pipelines: &Path, scopes: &[String]) -> Option<String> {
     scopes.iter().find(|s| card.is_some() && adapter_of(s) == card).or(scopes.first()).cloned()
 }
 
-/// The warm manifest's entries in `dir` if its stamp says this executable
-/// wrote it under the identity the file has; `None` otherwise.
-fn manifest_of(dir: &Path, exe: &[u8; 32]) -> Option<HashMap<String, String>> {
+/// The warm manifest's identity and entries in `dir` if its stamp says this
+/// executable wrote it under the identity the file has; `None` otherwise.
+fn manifest_of(dir: &Path, exe: &[u8; 32]) -> Option<([u8; 32], HashMap<String, String>)> {
     let stamp = std::fs::read_to_string(dir.join(super::manifest::STAMP)).ok()?;
     let (stamped_exe, stamped_identity) = super::manifest::read_stamp(&stamp)?;
     let bytes = std::fs::read(dir.join(super::manifest::FILE)).ok()?;
     let (identity, entries) = super::manifest::read_any(&bytes)?;
-    (stamped_exe == *exe && stamped_identity == identity).then_some(entries)
+    (stamped_exe == *exe && stamped_identity == identity).then_some((identity, entries))
 }
 
 /// Of `names` (32 hex digits each), those whose entry is in `dir` whole
@@ -482,6 +547,7 @@ mod tests {
         assert!(!stop_asked(&dir.0));
         std::fs::write(dir.0.join(STOP_FILE), b"").unwrap();
         assert!(stop_asked(&dir.0));
+        assert!(stop_seen());
         assert!(!dir.0.join(STOP_FILE).exists());
         assert!(!stop_asked(&dir.0));
         // Its own exit code, and a stop well inside the launcher's 20 s.
@@ -494,7 +560,7 @@ mod tests {
         let dir = Scratch::new();
         let s = status_in(&dir.0, Some(&[scope(0xA1, 10)]), &EXE).unwrap();
         assert_eq!((s.total, s.pending, s.reason), (0, 0, Reason::NoList));
-        assert_eq!(status_text(&s), "total\t0\npending\t0\nreason\tno-list\nscope\t-\nwithout_shader\t0\n");
+        assert_eq!(status_text(&s), "total\t0\npending\t0\nreason\tno-list\nscope\t-\nwithout_shader\t0\nunmade\t0\n");
     }
 
     #[test]
@@ -508,11 +574,46 @@ mod tests {
         let s = status_in(&dir.0, Some(std::slice::from_ref(&here)), &EXE).unwrap();
         assert_eq!((s.total, s.pending, s.reason, s.without_shader), (5, 2, Reason::Partial, 1));
         assert_eq!(s.scope.as_deref(), Some(here.as_str()));
-        assert_eq!(status_text(&s), format!("total\t5\npending\t2\nreason\tpartial\nscope\t{here}\nwithout_shader\t1\n"));
+        assert_eq!(
+            status_text(&s),
+            format!("total\t5\npending\t2\nreason\tpartial\nscope\t{here}\nwithout_shader\t1\nunmade\t0\n")
+        );
         // All on disk: ready.
         blobs(&dir.0, &here, &k, &k, Some((EXE, IDENTITY)));
         let s = status_in(&dir.0, Some(std::slice::from_ref(&here)), &EXE).unwrap();
         assert_eq!((s.total, s.pending, s.reason), (5, 0, Reason::Ready));
+    }
+
+    /// A whole preload run left two listed pipelines with no blob (left out on AMD, say): the
+    /// status counts nothing still to make, and says them apart.
+    #[test]
+    fn a_whole_preload_with_pipelines_left_out_is_ready() {
+        let dir = Scratch::new();
+        let keys = super::super::created::write_test_list(&dir.0, 5, 0);
+        let k: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let here = scope(0xA1, 10);
+        // Three made with their blob; the last two left out, not in the manifest.
+        blobs(&dir.0, &here, &k[..3], &k[..3], Some((EXE, IDENTITY)));
+        let scopes = [here.clone()];
+        assert_eq!(status_in(&dir.0, Some(&scopes), &EXE).unwrap().pending, 2);
+        let unmade = [
+            (k[3].to_owned(), "left out: the lamp lens prepass on AMD".to_owned()),
+            (k[4].to_owned(), "the driver gave no cached blob".to_owned()),
+        ];
+        let file = dir.0.join(&here).join(super::super::manifest::UNMADE);
+        std::fs::write(&file, super::super::manifest::unmade_for_test(&EXE, &IDENTITY, &unmade)).unwrap();
+        let s = status_in(&dir.0, Some(&scopes), &EXE).unwrap();
+        assert_eq!((s.total, s.pending, s.unmade, s.reason), (5, 0, 2, Reason::Ready));
+        assert!(status_text(&s).ends_with("unmade\t2\n"));
+        // A list of another executable's run is not read: they count again.
+        std::fs::write(&file, super::super::manifest::unmade_for_test(&[0xE2; 32], &IDENTITY, &unmade)).unwrap();
+        let s = status_in(&dir.0, Some(&scopes), &EXE).unwrap();
+        assert_eq!((s.pending, s.unmade, s.reason), (2, 0, Reason::Partial));
+        // One left out that has its blob since (made by a game) is on disk, not unmade.
+        std::fs::write(&file, super::super::manifest::unmade_for_test(&EXE, &IDENTITY, &unmade)).unwrap();
+        blobs(&dir.0, &here, &k[..4], &k[..4], Some((EXE, IDENTITY)));
+        let s = status_in(&dir.0, Some(&scopes), &EXE).unwrap();
+        assert_eq!((s.pending, s.unmade, s.reason), (0, 1, Reason::Ready));
     }
 
     #[test]

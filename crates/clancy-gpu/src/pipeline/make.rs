@@ -756,6 +756,17 @@ fn unmade_reason(warm_bad: bool, left_out: Option<&str>, untranslated: &[String]
     }
 }
 
+/// [`unmade_reason`] of a pipeline answered as not made.
+fn unmade_reason_of(p: &Pending) -> String {
+    let untranslated: Vec<String> = p
+        .shaders
+        .iter()
+        .filter(|s| matches!(s.translated.get(), Some(None)))
+        .map(|s| format!("{} {}", s.stage, s.hash))
+        .collect();
+    unmade_reason(is_bad_key(&p.key), left_out(&p.shaders), &untranslated)
+}
+
 /// Whether `key` is said for the first time: the title may create one
 /// pipeline (one key) as many objects, each with its own [`Pending`].
 fn first_of_key(said: &Mutex<BTreeSet<String>>, key: &str) -> bool {
@@ -780,13 +791,7 @@ pub(crate) fn said_unmade(p: &Pending) {
     if !first_of_key(&SAID, &p.key) {
         return;
     }
-    let untranslated: Vec<String> = p
-        .shaders
-        .iter()
-        .filter(|s| matches!(s.translated.get(), Some(None)))
-        .map(|s| format!("{} {}", s.stage, s.hash))
-        .collect();
-    let reason = unmade_reason(is_bad_key(&p.key), left_out(&p.shaders), &untranslated);
+    let reason = unmade_reason_of(p);
     tracing::info!(
         pipeline = %p.key,
         shaders = %p.named(),
@@ -2565,6 +2570,10 @@ static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 fn finished(p: &Pending) {
     if matches!(p.made.get(), Some(None)) {
         NOT_MADE.fetch_add(1, Ordering::Relaxed);
+        // A preload run keeps why, for `preload-status` (`super::prepare::save_unmade`).
+        if preload_run() {
+            super::prepare::note_unmade(&p.key, &unmade_reason_of(p));
+        }
     }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if p.first.swap(false, Ordering::Relaxed) {
@@ -5201,6 +5210,9 @@ fn preload_done(made: u64) {
     }
     let limit = Duration::from_secs(flush_limit_s(std::env::var("CLANCY_PRELOAD_FLUSH_S").ok().as_deref()));
     let not_written = preload_save(limit);
+    // The whole list was gone through: what it left with no blob for good is said to
+    // `preload-status`, so that it is not counted as still to make.
+    super::prepare::save_unmade();
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
     super::prepare::publish_final(progress_now(), false);
     clancy_core::logging::close();
@@ -5214,7 +5226,10 @@ fn preload_save(limit: Duration) -> u64 {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
     let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+    // A stop asked for meanwhile (`super::prepare`, the stop file seen while a whole run
+    // leaves) cuts the wait to the stop's: the launcher ends the process 20 s after it asks.
+    let limit_now = || if super::prepare::stop_seen() { limit.min(super::prepare::STOP_FLUSH) } else { limit };
+    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit_now()) {
         std::thread::sleep(Duration::from_millis(100));
     }
     // What the writer appended to the list meanwhile is in it; the manifest once more, for
@@ -5244,6 +5259,15 @@ pub(super) fn preload_stop() {
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload stopped, leaving");
     super::prepare::publish_final(progress_now(), true);
     clancy_core::logging::close();
+    // Not `process::exit`: its detach of the title's threads has a watchdog that ends the
+    // process with 1 when they do not come back in time, and the workers are inside the
+    // driver's compiler here. What matters is on disk (blobs are renamed whole), and the
+    // launcher reads 79 as stopped.
+    // SAFETY: ends this process.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = TerminateProcess(GetCurrentProcess(), super::prepare::EXIT_STOPPED as u32);
+    }
     std::process::exit(super::prepare::EXIT_STOPPED);
 }
 

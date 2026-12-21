@@ -482,6 +482,7 @@ text and change nothing:
   reason	new-driver
   scope	blobs-windows-v1-<card>-<driver>-plain
   without_shader	0
+  unmade	0
   ```
 
   `total`: the listed pipelines a preload makes; `pending`: those without a
@@ -489,7 +490,11 @@ text and change nothing:
   `no-list`, `ready`, `partial`, `new-driver`, `new-card`, `new-build` (another
   `clancy.exe` made the cache: every pipeline is gone through again, most found
   on disk when the translations did not change), `no-adapter` or `wine` (both
-  count everything).
+  count everything); `unmade`: listed pipelines the last whole preload run
+  left with no blob for good (left out on this card, `warm-bad.txt`, not
+  translated, no cached blob from the driver), not in `pending`. It does not
+  see a change of a `CLANCY_` variable a pipeline's description follows nor
+  an update of the D3D12 runtime: the next game makes those pipelines again.
 - A preload run writes `<CLANCY_DATA_DIR>\logs\prepare-progress.txt` about once
   a second, whole (a temporary file renamed over it): `made`, `total`, `phase`
   (`listing`, `compiling`, `flushing`), `done` (`0`, `1` in its last write),

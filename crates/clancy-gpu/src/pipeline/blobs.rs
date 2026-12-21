@@ -1576,8 +1576,10 @@ fn pipeline_in<T>(
         Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
+            super::prepare::note_unmade(&pipeline_key_now(), "the driver gave no cached blob");
         }
         Err(e) => {
+            super::prepare::note_unmade(&pipeline_key_now(), "the driver gave no cached blob (an error)");
             if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run");
             }

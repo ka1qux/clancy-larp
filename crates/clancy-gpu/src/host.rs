@@ -3658,7 +3658,9 @@ pub(crate) enum PreloadWindowStep {
 }
 
 /// `CLANCY_PRELOAD_WINDOW=minimized` (off unless set, and only in a preload
-/// run): the title's window is minimized, without being activated, once its
+/// run): the title's window is minimized (`SW_MINIMIZE`, which activates the
+/// next window: the title's loses the focus, so the mouse's capture and clip
+/// are let go as at an Alt+Tab, and the keyboard goes elsewhere), once its
 /// swap chain is made and the title has created its first pipeline,
 /// whichever comes last: from then the workers make the whole list whatever
 /// the title does minimized. The window shows until then (a few seconds);
@@ -3682,7 +3684,7 @@ pub(crate) fn preload_minimize(step: PreloadWindowStep) {
         return;
     }
     // SAFETY: posted to the window's own thread; a window gone since makes it fail, harmlessly.
-    let shown = unsafe { ShowWindowAsync(HWND(hwnd as *mut _), SW_SHOWMINNOACTIVE) };
+    let shown = unsafe { ShowWindowAsync(HWND(hwnd as *mut _), SW_MINIMIZE) };
     tracing::info!(posted = shown.as_bool(), "preload: the title's window minimized (CLANCY_PRELOAD_WINDOW=minimized)");
 }
 
