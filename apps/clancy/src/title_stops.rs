@@ -5,8 +5,9 @@
 //!
 //! Only stops read in the title's code are taken, each with what follows
 //! it; an address that is not in [`STOPS`] is refused. A stop is a check
-//! that failed: past it the title runs without what it checked for, and may
-//! stop at another place.
+//! that failed: past it the title runs without what it checked for, so
+//! parts of the game may be missing or wrong, and it may stop at another
+//! place. It mends nothing: a switch for a test, then unset.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -60,7 +61,7 @@ extern "system" fn load_or_go_on(items: usize, name: usize) -> u64 {
         return loaded;
     }
     if FAILED.fetch_add(1, Ordering::Relaxed) == 0 {
-        tracing::warn!("title stops: an item of the game's data did not load; the game goes on past its stop at title+{ITEM_STOP:#x} without it ({SWITCH})");
+        tracing::warn!("title stops: an item of the game's data did not load; the game goes on past its stop at title+{ITEM_STOP:#x} without it, and parts of the game may be missing or wrong ({SWITCH}; unset it after the test)");
     }
     1
 }
