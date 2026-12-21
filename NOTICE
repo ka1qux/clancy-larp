@@ -288,8 +288,9 @@ code came from:
   after VODKA's Rain Fix (https://github.com/skuza-oss/vodka,
   apps/larp/src/rain.rs, GPL-3.0-or-later) as of its commit def5a82c by
   skuzadev: from Enlil's rain fix (GPL-3.0-or-later as stated there and in
-  VODKA's pull request #1652), brought to VODKA by Gierek (kGierek, #1652)
-  and Alf (SixEyedVixen, #2326), the sky and the rain's strength by CCKa_max
+  VODKA's pull request #1652), brought to VODKA in its pull request #1652 by
+  Gierek (kGierek) and in #2326, the rebase of #1652 by Alf (SixEyedVixen)
+  with Gierek as co-author ("@kGierek's rebase" in the file's header), the sky and the rain's strength by CCKa_max
   (CUWF, #4407), and skuzadev's commits e8e1a6c2, 3f8b7d78, 3bfdc0f4 and
   6cbc42c8. It is based on KetcappDev's Larp Universal Rain Fix
   (https://github.com/KetcappDev/Larp-Universal-Rain-Fix, MIT):
