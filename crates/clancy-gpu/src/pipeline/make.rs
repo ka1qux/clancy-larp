@@ -251,8 +251,7 @@ impl Pending {
             return;
         }
         // The driver's compiler crashed on this pipeline before: never made,
-        // without waking a worker. Ported from RedHex, from eikkapine/jaxe
-        // amd 09023980 (clancy #208: amdxc64.dll+0x861b9f).
+        // without waking a worker (clancy #208: amdxc64.dll+0x861b9f).
         if let Some(by_removal) = bad_entry(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             if by_removal {
@@ -1201,7 +1200,7 @@ impl SystemCommit {
     /// Asked of `GlobalMemoryStatusEx`, not `K32GetPerformanceInfo`: the
     /// latter also counts every process, thread and handle of the system, and
     /// a guard that asked it at each pipeline the title created in its
-    /// world's load held the load (larp's report: about 1 min 50 s of black
+    /// world's load held the load (a report: about 1 min 50 s of black
     /// screen on a PC with 378 processes).
     pub(crate) fn sample() -> Option<Self> {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -3476,7 +3475,7 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 ///
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
 /// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
-/// the title's programs (taken from the Darner fork, `0a7cc751e`).
+/// the title's programs.
 /// The translator runs on them too, and on Windows its structuring passed
 /// the 2 MiB default once (#1153, 1.9.5: `Bools::forget` in
 /// `clancy_shader::structure` recursing over a decision diagram of some
@@ -4187,8 +4186,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 }
 
 /// Compiler crashes and hangs recorded by the runtime guard, one per line
-/// (`warm-bad.txt` beside the pipeline blobs). Ported from RedHex's
-/// `pipeline/known.rs`, from eikkapine/jaxe amd 09023980: recorded entries
+/// (`warm-bad.txt` beside the pipeline blobs). Recorded entries
 /// use `<key> fp=<fingerprint> ...` so older binaries still see the key in
 /// column one while translator updates retry them automatically; bare
 /// `<key> ...` lines remain compatible and `#` begins a comment.

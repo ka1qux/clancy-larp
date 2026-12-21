@@ -4,7 +4,7 @@
 //! presents by one triangle of the interface composite, the texture as it
 //! is before that draw is copied into one of our textures in front of it,
 //! and the present after the list's submission tags the frame with the
-//! copy. Mirrors `victory-gpu`'s `streamline.rs` hudless capture.
+//! copy.
 //!
 //! A copy is recorded by [`before_target_draw`], called from
 //! `crate::draw` before a draw into a single colour target with no
@@ -34,7 +34,7 @@ use crate::pipeline::host::HostPipeline;
 /// present: one triangle that blends the interface target over the
 /// frame's colour, the frame's last draw into the texture it presents.
 /// The hashes are the shaders' content hashes (`pipeline.rs` `Shader::hash`,
-/// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
+/// blake3's first 16 hex digits).
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface:

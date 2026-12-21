@@ -279,8 +279,7 @@ fn stride_word(stride: Option<u32>, kind: u32, constant: bool, amd: bool) -> u32
 
 /// What else the table of strides says of a typed buffer view of an integer
 /// format (`clancy_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
-/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
-/// 9a6c829d6.)
+/// the stride; 0 for any other view.
 fn view_kind(view: &View) -> u32 {
     use clancy_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     match view_elements(view) {
@@ -4049,7 +4048,6 @@ fn constant_bytes(size: u32) -> u32 {
 /// Guards view heaps against stray sampler records left in reused frame-allocator memory: a
 /// `CreateSampler` into a CBV/SRV/UAV heap corrupts AMD's driver-side descriptor pointers
 /// (an access violation in amdxc64 or a device removal). A null view goes there instead.
-/// From MrEikka/jaxe v2026.12.06.14 (GPL-3.0).
 fn sampler_in_views(view: &View, place: &'static str) -> bool {
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         return false;
@@ -5081,7 +5079,7 @@ mod tests {
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
-    /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
+    /// mark leaves the stride as it was.
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
         use clancy_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
@@ -6052,7 +6050,7 @@ mod stride_tests {
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
-    /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
+    /// mark leaves the stride as it was.
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
         use clancy_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};

@@ -216,7 +216,7 @@ fn copy(_addr: usize, _out: &mut [u32]) -> bool {
 /// The calling thread below normal priority: the watch waits for whatever
 /// else wants the processor.
 #[cfg(windows)]
-fn lower_priority() {
+pub(crate) fn lower_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
     // SAFETY: the pseudo handle of the calling thread.
     if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) } == 0 {
@@ -225,7 +225,7 @@ fn lower_priority() {
 }
 
 #[cfg(not(windows))]
-fn lower_priority() {}
+pub(crate) fn lower_priority() {}
 
 /// The title's globals for the heap, read as they are now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

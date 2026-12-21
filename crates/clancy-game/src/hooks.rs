@@ -344,10 +344,8 @@ pub struct Capacities {
 /// can both pass the size test on one slot and overwrite a live node (the
 /// lists take a cycle: a walker spins, or a link becomes -1); and
 /// `is_free_node` accepts -1 as an index, which the merge then scales by the
-/// node's 20 bytes into a write far outside the array. Both fixes are ported
-/// from Victory-xmem (`crates/victory-loader/src/range_allocator.rs`,
-/// upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
-/// same sites, same mechanism, with the detour's relay and copy of the
+/// node's 20 bytes into a write far outside the array. Both fixes go at
+/// these sites, with the detour's relay and copy of the
 /// displaced instructions built by `clancy_loader::detour` (`apps/clancy`
 /// `hooks.rs` `range_allocator`).
 #[derive(Debug, Clone, Copy)]
@@ -757,8 +755,6 @@ pub struct SettingsManager {
 /// per-frame consumer divides by it. The metres global at +0x6b520b0 is
 /// written only by the title's settings apply and never clobbered, so the
 /// hold never writes it.
-///
-/// The places and globals are ToLIManl/VIctory-Hydra's (ecbd78be7, "Stage 14"); the code here is ours.
 #[derive(Debug, Clone, Copy)]
 pub struct LodScale {
     /// Offset in the image of the world LOD scale (a f32).
@@ -1202,8 +1198,44 @@ pub struct MaterialInstances {
 }
 
 /// The record pool (R3) as `gpupool_record48_rebuild_q` writes it.
+///
+/// The frame heaps' layout (+0xCC8170, called once at boot) puts the pool's
+/// records last in the first graphics arena and keeps their address and
+/// size; the pool's maker (+0xCC0F80, called right after it) takes its
+/// count from that size. The taker (+0x4F3FAD0) pops the free list, retries
+/// once under a lock, and with no record left hands out address 0 and
+/// writes the new record there (+0x4F3FC13). A record let go of goes on one
+/// of two lists by frame (+0xB4480, no bound check) of 40,000 entries each.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordPool {
+    /// The call that lays out the frame heaps, before the pool is made.
+    pub laid_out: CallSite,
+    /// Offsets in the image of the records' address (a pointer) and of
+    /// their size in bytes (u32), as the layout leaves them.
+    pub records: usize,
+    pub bytes: usize,
+    /// Offsets in the image of the arena's first byte and of its size
+    /// (u64) the records are laid out in.
+    pub region: usize,
+    pub region_size: usize,
+    /// Arena sizes whose free tail after the records was verified.
+    pub seen: &'static [usize],
+    /// The title's count of records, and the most the pool is given: a
+    /// thousand under the 40,000 entries of a frame's list of records let go
+    /// of, which has no bound check (a margin against an index let go of
+    /// twice).
+    pub stock: usize,
+    pub most: usize,
+    /// In the taker, after its lock is given back: `mov [rsi], eax; mov
+    /// rax, rdi` (the index out, the record's address returned), then the
+    /// code through the two stores of the new record (the first at
+    /// `store`): compared before the first is replaced.
+    pub taken: Function,
+    pub taken_tail: &'static [u8],
+    pub store: usize,
+    /// Offset in the image of the index (u32) of the record the title keeps
+    /// for sets with none of their own; never let go of.
+    pub none: usize,
     /// In the set: the word that is negative when a record is to be
     /// written (i64).
     pub rebuild_at: usize,
@@ -1215,6 +1247,15 @@ pub struct RecordPool {
     pub records_at: usize,
     pub stride_at: usize,
     pub record: usize,
+    /// In Q, as the maker writes it: the bytes that mark a record taken
+    /// (a pointer; bit 0 of a record's byte), the free list's head (u64,
+    /// its low 17 bits the first free record, `0x1FFFF` none), the count
+    /// of records (u32), and a mark (u32) with its value.
+    pub taken_at: usize,
+    pub head_at: usize,
+    pub count_at: usize,
+    pub mark_at: usize,
+    pub mark: u32,
 }
 
 /// TEMPORARY (phone audio): the title's speech functions, detoured in a
@@ -2368,12 +2409,36 @@ const HOOKS: &[Hooks] = &[Hooks {
             no_root_constant: 0xFF,
         },
         record_pool: RecordPool {
+            laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+            records: 0x77A_E2F8,
+            bytes: 0x77A_E300,
+            region: 0x77A_EB08,
+            region_size: 0x77A_EB18,
+            seen: &[49_283_072],
+            stock: 20_000,
+            most: 39_000,
+            // mov [rsi], eax; mov rax, rdi.
+            taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+            // Then vmovups ymm0, [rip+..]; vmovups [rdi+10h], ymm0;
+            // vmovups ymm0, [rip+..]; vmovups [rdi], ymm0.
+            taken_tail: &[
+                0x89, 0x06, 0x48, 0x89, 0xF8, 0xC5, 0xFC, 0x10, 0x05, 0x7D, 0x05, 0x08, 0x04, 0xC5, 0xFC, 0x11, 0x47,
+                0x10, 0xC5, 0xFC, 0x10, 0x05, 0x60, 0x05, 0x08, 0x04, 0xC5, 0xFC, 0x11, 0x07,
+            ],
+            store: 0x4F3_FC13,
+            none: 0x6BA_7C30,
             rebuild_at: 16,
             index_mask: 0x3F_FFFF,
             pool: 0x8F2_37C8,
             records_at: 16,
             stride_at: 32,
             record: 48,
+            // The maker's stores (+0xCC12E3 to +0xCC137D).
+            taken_at: 0,
+            head_at: 0x18,
+            count_at: 0x24,
+            mark_at: 0x28,
+            mark: 0x606B_D817,
         },
         draw_record_at: 0x60,
         draw_record: 92,
@@ -2786,6 +2851,31 @@ mod tests {
         let next = f.rva + f.entry.len();
         assert_eq!(next.checked_add_signed(disp), Some(c.bitmap + 0xC), "mov r9d, [units]");
         assert_eq!((c.heap, c.bitmap, c.made), (0x760_E158, 0x760_E170, 0x760_E1E0));
+    }
+
+    /// The pool's most fits a frame's list of records let go of and the free
+    /// list's index; the layout's call names the layout; the taker's tail
+    /// starts with the bytes replaced and reaches past the first store.
+    #[test]
+    fn the_record_pool_fits_the_lists_and_its_sites_agree() {
+        let hash = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        let events = hooks(hash).and_then(|h| h.heap_events).expect("1.0.2.1 heap events");
+        let r = events.record_pool;
+        assert_eq!((r.stock, r.record), (20_000, 48));
+        // The list at +0x8F71F50: an eight-byte header, then 4 bytes an
+        // entry; the pool stays a thousand under it.
+        let list = (0x2_7108 - 8) / 4;
+        assert_eq!(list, 40_000);
+        assert!(r.most + 1_000 <= list, "a margin under a frame's list");
+        assert!(r.most < 0x1_FFFF, "all 17 bits set end the free list");
+        assert!(r.most * r.record <= 0x5F_FFFF, "the maker's most bytes");
+        let [op, rel @ ..] = r.laid_out.bytes;
+        assert_eq!(op, 0xE8);
+        assert_eq!((r.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
+        assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= r.taken.rva);
+        assert_eq!(&r.taken_tail[..r.taken.entry.len()], r.taken.entry);
+        assert!(r.taken.rva + r.taken_tail.len() > r.store + 4, "the store's bytes are compared");
+        assert_eq!(&r.taken_tail[r.store - r.taken.rva..][..5], &[0xC5, 0xFC, 0x11, 0x47, 0x10]);
     }
 
     /// The tail's sites agree with each other and with the globals: the

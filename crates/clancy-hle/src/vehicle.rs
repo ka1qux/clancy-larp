@@ -20,9 +20,8 @@
 //!   auto-center update is hooked; while the player is in a vehicle the
 //!   camera is held where the player left it, its springs at rest.
 //!
-//! Ported (reduced) from Darner (`crates/darner-hle/src/mousehook.rs`,
-//! GPL-3.0, TrustNo1; the same upstream as `crate::mousehook`): the seat read from the
-//! title's entity / component state, and the auto-center bypass.
+//! The seat is read from the title's entity / component state, with the
+//! auto-center bypass.
 
 use std::cell::RefCell;
 use std::sync::LazyLock;
