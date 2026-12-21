@@ -214,6 +214,8 @@ pub(super) struct Pacer {
     frames: u32,
     held_frames: u32,
     late_frames: u32,
+    /// Flips held at the title's own interval while this pacer did not hold ([`Pacer::held_at_cap`]).
+    capped_frames: u32,
 }
 
 impl Default for Pacer {
@@ -242,6 +244,7 @@ impl Default for Pacer {
             frames: 0,
             held_frames: 0,
             late_frames: 0,
+            capped_frames: 0,
         }
     }
 }
@@ -425,10 +428,12 @@ impl Pacer {
         let logged = self.logged.get_or_insert(now);
         if now.saturating_duration_since(*logged) >= Duration::from_secs(5) {
             tracing::info!(
-                "adaptive pacing over {} flips: {} held, {} late; interval now {:.1} ms (the title's {:.1}; 0: not holding)",
+                "adaptive pacing over {} flips: {} held, {} late, {} held at the title's interval; interval now {:.1} ms (the \
+                 title's {:.1}; 0: the title's)",
                 self.frames,
                 self.held_frames,
                 self.late_frames,
+                self.capped_frames,
                 f64::from(self.interval_us) / 1e3,
                 f64::from(title_us) / 1e3,
             );
@@ -436,8 +441,14 @@ impl Pacer {
             self.frames = 0;
             self.held_frames = 0;
             self.late_frames = 0;
+            self.capped_frames = 0;
         }
         self.frames += 1;
+    }
+
+    /// Counts a flip held at the title's own interval, by [`super::FlipPacer`].
+    pub(super) fn held_at_cap(&mut self) {
+        self.capped_frames += 1;
     }
 
     /// Sample one successful blocking flip. Return the requested time to
