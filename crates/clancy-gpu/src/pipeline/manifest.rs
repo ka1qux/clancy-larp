@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 177] = [
+const RUNTIME_ONLY: [&str; 178] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -120,6 +120,8 @@ const RUNTIME_ONLY: [&str; 177] = [
     "CLANCY_ENTITY_FAULT",
     "CLANCY_EVEN_PACING",
     "CLANCY_FSR_VERSION",
+    // FSR 4's model (`crate::fsr4model`): which provider AMD's upscaler library runs, no pipeline of the layer's.
+    "CLANCY_FSR4_MODEL",
     "CLANCY_ALIAS_SHARE",
     "CLANCY_ALIAS_BYTES",
     "CLANCY_ANTILAG2",

@@ -707,6 +707,15 @@ code came from:
   (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
   structure_wide, structure_in; emit/threading.rs decided). The commit keeps
   the original author line.
+- OptiScaler (https://github.com/optiscaler/OptiScaler, by its
+  contributors, GPL-3.0), read at commit 08d1e64, in 2.0: the idea of
+  choosing among the FSR 4 models of AMD's upscaler library by answering
+  each model provider's support check, the providers found by their
+  run-time type names, and those names and the order the runtime asks
+  them (crates/clancy-gpu/src/fsr4model.rs, CLANCY_FSR4_MODEL). Written
+  anew here; no code taken. The place of the check in a provider's table
+  is that of AMD's own interface (FidelityFX SDK v2.4.0,
+  Kits/FidelityFX/api/internal/ffx_provider.h, MIT).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
