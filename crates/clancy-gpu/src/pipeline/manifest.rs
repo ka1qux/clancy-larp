@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 177] = [
+const RUNTIME_ONLY: [&str; 178] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -70,6 +70,9 @@ const RUNTIME_ONLY: [&str; 177] = [
     "CLANCY_MESH_WARM",
     "CLANCY_PIPELINE_BLOBS_MEMORY_MB",
     "CLANCY_WORKER_STACK_MB",
+    // How many threads prepare shaders and pipelines at most (`super::make`):
+    // when they are made, not what they are.
+    "CLANCY_SHADER_THREADS",
     "CLANCY_LOG",
     "CLANCY_CARD_TIMES",
     "CLANCY_TRACY_FINE",
@@ -1098,6 +1101,7 @@ mod tests {
             ("CLANCY_TRACY_FINE", "1"),
             ("CLANCY_TRACY_WAIT", "10"),
             ("CLANCY_SUBRENDER_WORKERS", "6"),
+            ("CLANCY_SHADER_THREADS", "4"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

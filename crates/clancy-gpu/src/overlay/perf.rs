@@ -825,9 +825,14 @@ mod sampler {
         rows.push(line(clancy_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
         if waiting > 0 {
             let queued = waiting.saturating_sub(making);
+            // Under `CLANCY_SHADER_THREADS`, those being made out of the most at once: `3/4`.
+            let now = match crate::pipeline::shader_threads_limit() {
+                Some(limit) => format!("{making}/{limit}"),
+                None => making.to_string(),
+            };
             rows.push(line(
                 clancy_core::i18n::text("perf.compiling"),
-                clancy_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
+                clancy_core::i18n::format("perf.compiling_detail", &[&now, &queued]),
                 Tone::Fixed,
             ));
         }

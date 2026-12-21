@@ -3231,16 +3231,105 @@ fn next(index: usize, workers: usize, slot: usize) -> Option<(Arc<Pending>, bool
 /// On AMD the default is capped at 8: the driver's compiler (amdxc64)
 /// crashes under parallel load (clancy #208). An explicit
 /// `CLANCY_PRELOAD_THREADS` (or `CLANCY_PRELOAD_CPU`) value still wins:
-/// `low`, `medium`, `high`, `max` or a number.
+/// `low`, `medium`, `high`, `max` or a number. `CLANCY_SHADER_THREADS`
+/// is a ceiling over all of that ([`decide_workers`]).
 fn worker_count() -> (usize, usize) {
     let logical = clancy_core::processors::usable();
     let ram_gib = total_ram_gib();
-    let default = world_workers_for(logical, ram_gib);
-    let env_val = std::env::var("CLANCY_PIPELINE_WORKERS")
+    let preload = std::env::var("CLANCY_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("CLANCY_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("CLANCY_PRELOAD_CPU"))
         .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    let raw = std::env::var("CLANCY_SHADER_THREADS").ok();
+    let limit = parse_shader_threads(raw.as_deref(), logical);
+    let amd_cap = !crate::host::on_wine() && amd_host();
+    let d = decide_workers(logical, ram_gib, preload.as_deref(), limit.limit(), amd_cap);
+    if d.amd_capped {
+        tracing::info!(
+            workers = d.workers,
+            while_held = d.while_held,
+            logical,
+            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, clancy #208; CLANCY_PRELOAD_THREADS wins)"
+        );
+    }
+    SHADER_THREADS_SHOWN.store(limit.limit().unwrap_or(0), Ordering::Relaxed);
+    tracing::info!("{}", shader_threads_line(raw.as_deref(), limit, preload.is_some(), &d));
+    tracing::info!(workers = d.workers, while_held = d.while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    (d.workers, d.while_held)
+}
+
+/// What `CLANCY_SHADER_THREADS` asks for ([`parse_shader_threads`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShaderThreads {
+    /// Unset, empty or `0`: the counts as they are without it.
+    Auto,
+    /// At most this many threads prepare shaders and pipelines (1 to the
+    /// logical processors).
+    Limit(usize),
+    /// Not a number: read as [`ShaderThreads::Auto`], and said in the log.
+    Unreadable,
+}
+
+impl ShaderThreads {
+    fn limit(self) -> Option<usize> {
+        match self {
+            ShaderThreads::Limit(n) => Some(n),
+            ShaderThreads::Auto | ShaderThreads::Unreadable => None,
+        }
+    }
+}
+
+/// `CLANCY_SHADER_THREADS` on `logical` usable processors: unset, empty or
+/// `0` automatic; a whole number outside 1 to `logical` is brought inside
+/// (a negative one to 1, one too large to `logical`); anything else is
+/// unreadable and automatic.
+fn parse_shader_threads(value: Option<&str>, logical: usize) -> ShaderThreads {
+    let most = logical.max(1);
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return ShaderThreads::Auto };
+    let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return ShaderThreads::Unreadable;
+    }
+    if v.starts_with('-') {
+        // `-0` is 0.
+        return if digits.bytes().all(|b| b == b'0') { ShaderThreads::Auto } else { ShaderThreads::Limit(1) };
+    }
+    match digits.parse::<u64>() {
+        Ok(0) => ShaderThreads::Auto,
+        Ok(n) => ShaderThreads::Limit(usize::try_from(n).unwrap_or(usize::MAX).min(most)),
+        // More digits than a u64 holds: too large.
+        Err(_) => ShaderThreads::Limit(most),
+    }
+}
+
+/// The pipeline workers [`worker_count`] starts, and why.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct WorkerCounts {
+    /// Those that stay once the title has its input.
+    workers: usize,
+    /// Those while it is held at its menu (the first `workers` of them stay).
+    while_held: usize,
+    /// The AMD default of 8 applied.
+    amd_capped: bool,
+    /// `CLANCY_SHADER_THREADS` lowered either count.
+    limited: bool,
+}
+
+/// The workers' counts on `logical` usable processors with `ram_gib` of
+/// memory. `preload`: `CLANCY_PRELOAD_THREADS` (or its aliases), which sets
+/// both counts as before. `limit`: `CLANCY_SHADER_THREADS`
+/// ([`parse_shader_threads`]), a ceiling applied last, over the preload
+/// value too: it only ever lowers a count. `amd_cap`: the host is an AMD
+/// card off Wine, whose default is capped at 8 (#208) unless `preload`
+/// asks otherwise; the limit never raises a count past that cap.
+fn decide_workers(
+    logical: usize,
+    ram_gib: Option<u64>,
+    preload: Option<&str>,
+    limit: Option<usize>,
+    amd_cap: bool,
+) -> WorkerCounts {
+    let asked = match preload.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
@@ -3250,20 +3339,53 @@ fn worker_count() -> (usize, usize) {
     };
     let (mut workers, mut while_held) = match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+        None => (world_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
     };
-    if asked.is_none() && !crate::host::on_wine() && amd_host() {
-        workers = workers.min(8);
-        while_held = while_held.min(8);
-        tracing::info!(
-            workers,
-            while_held,
-            logical,
-            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, clancy #208; CLANCY_PRELOAD_THREADS wins)"
-        );
+    let amd_capped = asked.is_none() && amd_cap;
+    if amd_capped {
+        workers = workers.min(AMD_DEFAULT_WORKERS);
+        while_held = while_held.min(AMD_DEFAULT_WORKERS);
     }
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
-    (workers, while_held)
+    let mut limited = false;
+    if let Some(most) = limit {
+        let most = most.max(1);
+        limited = workers > most || while_held > most;
+        workers = workers.min(most);
+        while_held = while_held.min(most);
+    }
+    WorkerCounts { workers, while_held, amd_capped, limited }
+}
+
+/// The AMD default's most workers (the driver's compiler under parallel load, #208).
+const AMD_DEFAULT_WORKERS: usize = 8;
+
+/// `CLANCY_SHADER_THREADS` as [`worker_count`] took it (0: automatic), for
+/// the performance panel ([`shader_threads_limit`]).
+static SHADER_THREADS_SHOWN: AtomicUsize = AtomicUsize::new(0);
+
+/// The limit `CLANCY_SHADER_THREADS` set on the threads that prepare
+/// shaders and pipelines, once the workers started; `None` automatic.
+pub(crate) fn shader_threads_limit() -> Option<usize> {
+    Some(SHADER_THREADS_SHOWN.load(Ordering::Relaxed)).filter(|&n| n > 0)
+}
+
+/// The log's one line on `CLANCY_SHADER_THREADS`: what was asked, what it
+/// came to and the counts it left.
+fn shader_threads_line(raw: Option<&str>, asked: ShaderThreads, preload: bool, d: &WorkerCounts) -> String {
+    let limit = match asked {
+        ShaderThreads::Auto => "auto".to_owned(),
+        ShaderThreads::Limit(n) => n.to_string(),
+        ShaderThreads::Unreadable => "auto (unreadable)".to_owned(),
+    };
+    let raw = raw.map_or_else(|| "unset".to_owned(), |r| format!("{:?}", r.trim()));
+    format!(
+        "shader threads: CLANCY_SHADER_THREADS={raw} limit={limit} workers={} while_held={}{}{}{}",
+        d.workers,
+        d.while_held,
+        if d.limited { " (lowered by the limit)" } else { "" },
+        if d.amd_capped { " amd_default_cap=8" } else { "" },
+        if preload { " preload_threads=set" } else { "" },
+    )
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -5531,6 +5653,101 @@ mod tests {
         assert_eq!(world_workers_for(13, Some(31)), default_workers_for(13, Some(31)));
         assert_eq!(world_workers_for(20, Some(31)), 12);
         assert_eq!(world_workers_for(32, Some(63)), 16);
+    }
+
+    #[test]
+    fn shader_threads_reads_auto_a_limit_brought_inside_or_unreadable() {
+        use ShaderThreads::{Auto, Limit, Unreadable};
+        for auto in [None, Some(""), Some("  "), Some("0"), Some("00"), Some("-0"), Some("+0")] {
+            assert_eq!(parse_shader_threads(auto, 12), Auto, "{auto:?}");
+        }
+        assert_eq!(parse_shader_threads(Some("4"), 12), Limit(4));
+        assert_eq!(parse_shader_threads(Some(" 6 "), 12), Limit(6));
+        assert_eq!(parse_shader_threads(Some("+3"), 12), Limit(3));
+        assert_eq!(parse_shader_threads(Some("1"), 12), Limit(1));
+        assert_eq!(parse_shader_threads(Some("12"), 12), Limit(12));
+        // Outside 1 to the logical processors: brought inside.
+        assert_eq!(parse_shader_threads(Some("13"), 12), Limit(12));
+        assert_eq!(parse_shader_threads(Some("999999999999999999999999"), 12), Limit(12));
+        assert_eq!(parse_shader_threads(Some("-1"), 12), Limit(1));
+        assert_eq!(parse_shader_threads(Some("-40"), 12), Limit(1));
+        for bad in ["auto", "4.5", "4 threads", "0x4", "+", "-", "low", "四"] {
+            assert_eq!(parse_shader_threads(Some(bad), 12), Unreadable, "{bad}");
+            assert_eq!(Unreadable.limit(), None);
+        }
+        // No processors read: 1 at most.
+        assert_eq!(parse_shader_threads(Some("8"), 0), Limit(1));
+    }
+
+    #[test]
+    fn shader_threads_only_lowers_the_counts() {
+        // Unset: as before.
+        let auto = decide_workers(12, Some(31), None, None, false);
+        assert_eq!((auto.workers, auto.while_held, auto.limited), (3, 12, false));
+        // Lowers the hold's count and keeps the world's where it is already lower.
+        let four = decide_workers(12, Some(31), None, Some(4), false);
+        assert_eq!((four.workers, four.while_held, four.limited), (3, 4, true));
+        let one = decide_workers(12, Some(31), None, Some(1), false);
+        assert_eq!((one.workers, one.while_held), (1, 1));
+        // A limit above both counts changes nothing.
+        let twelve = decide_workers(12, Some(31), None, Some(12), false);
+        assert_eq!((twelve.workers, twelve.while_held, twelve.limited), (3, 12, false));
+        assert_eq!(decide_workers(24, Some(63), None, Some(24), false), decide_workers(24, Some(63), None, None, false));
+    }
+
+    #[test]
+    fn shader_threads_never_raises_the_amd_cap() {
+        // 32 logical processors and 64 GB: 16 without the cap, 8 with it.
+        let amd = decide_workers(32, Some(63), None, None, true);
+        assert_eq!((amd.workers, amd.while_held, amd.amd_capped), (8, 8, true));
+        // A limit over the cap keeps it; under it lowers it.
+        let over = decide_workers(32, Some(63), None, Some(32), true);
+        assert_eq!((over.workers, over.while_held, over.amd_capped, over.limited), (8, 8, true, false));
+        let under = decide_workers(32, Some(63), None, Some(5), true);
+        assert_eq!((under.workers, under.while_held, under.limited), (5, 5, true));
+        // Other cards keep their counts.
+        let other = decide_workers(32, Some(63), None, None, false);
+        assert_eq!((other.workers, other.while_held, other.amd_capped), (16, 16, false));
+    }
+
+    #[test]
+    fn preload_threads_sets_the_count_and_shader_threads_caps_it() {
+        // `CLANCY_PRELOAD_THREADS` alone: as before, and on AMD past the cap (asked for).
+        assert_eq!(decide_workers(12, Some(31), Some("high"), None, false).workers, 9);
+        let amd = decide_workers(32, Some(63), Some("16"), None, true);
+        assert_eq!((amd.workers, amd.while_held, amd.amd_capped), (16, 16, false));
+        assert_eq!(decide_workers(12, Some(31), Some("max"), None, false).workers, 12);
+        assert_eq!(decide_workers(12, Some(31), Some("40"), None, false).workers, 32);
+        // Both: the lower wins.
+        let both = decide_workers(12, Some(31), Some("high"), Some(4), false);
+        assert_eq!((both.workers, both.while_held, both.limited), (4, 4, true));
+        let amd_both = decide_workers(32, Some(63), Some("16"), Some(10), true);
+        assert_eq!((amd_both.workers, amd_both.while_held), (10, 10));
+        // The limit never raises a smaller preload count.
+        let small = decide_workers(12, Some(31), Some("2"), Some(8), false);
+        assert_eq!((small.workers, small.while_held, small.limited), (2, 2, false));
+        // An unreadable preload value is the default, then the limit.
+        let junk = decide_workers(12, Some(31), Some("lots"), Some(6), false);
+        assert_eq!((junk.workers, junk.while_held), (3, 6));
+    }
+
+    #[test]
+    fn the_shader_threads_line_says_what_was_asked_and_what_it_came_to() {
+        let d = decide_workers(32, Some(63), None, Some(6), true);
+        assert_eq!(
+            shader_threads_line(Some(" 6"), ShaderThreads::Limit(6), false, &d),
+            "shader threads: CLANCY_SHADER_THREADS=\"6\" limit=6 workers=6 while_held=6 (lowered by the limit) amd_default_cap=8"
+        );
+        let auto = decide_workers(12, Some(31), None, None, false);
+        assert_eq!(
+            shader_threads_line(None, ShaderThreads::Auto, false, &auto),
+            "shader threads: CLANCY_SHADER_THREADS=unset limit=auto workers=3 while_held=12"
+        );
+        let both = decide_workers(12, Some(31), Some("high"), Some(4), false);
+        assert_eq!(
+            shader_threads_line(Some("x"), ShaderThreads::Unreadable, true, &both),
+            "shader threads: CLANCY_SHADER_THREADS=\"x\" limit=auto (unreadable) workers=4 while_held=4 (lowered by the limit) preload_threads=set"
+        );
     }
 
     /// A panic out of a pipeline's making answers it (not made) and wakes
