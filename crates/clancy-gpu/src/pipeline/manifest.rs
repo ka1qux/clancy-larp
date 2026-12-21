@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 194] = [
+const RUNTIME_ONLY: [&str; 202] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -451,8 +451,19 @@ const RUNTIME_ONLY: [&str; 194] = [
     // Whether a thread that ends gives back its unused staging slots
     // (`crate::descriptor::stage`): descriptor slots, not pipelines.
     "CLANCY_STAGED_EXIT_RETURN",
-    // The DirectStorage workers' thread priority: scheduling, not pipelines.
+    // The DirectStorage workers' thread priority, count, staging and handles,
+    // and what they do while requests are late (`clancy_hle` dstorage and its
+    // `catchup`): scheduling, not pipelines. (A player asked to try more
+    // workers had every pipeline made again.)
     "CLANCY_DSTORAGE_PRIORITY",
+    "CLANCY_DSTORAGE_WORKERS",
+    "CLANCY_DSTORAGE_STAGING_MB",
+    "CLANCY_DSTORAGE_SIDE_BY_SIDE",
+    "CLANCY_DSTORAGE_FILE_READS",
+    "CLANCY_DSTORAGE_CATCH_UP",
+    "CLANCY_DSTORAGE_LATE_BOOST",
+    "CLANCY_DSTORAGE_URGENT",
+    "CLANCY_DSTORAGE_HELPERS",
     // Whether the phone photo readers read an item's block at its row pitch
     // (`apps/clancy` `copyback`): CPU reads, not pipelines.
     "CLANCY_PHOTO_LAYOUT",

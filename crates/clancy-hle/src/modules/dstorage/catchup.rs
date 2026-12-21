@@ -1,0 +1,318 @@
+//! Catching up on late requests: what the scheduler does, on request, while a
+//! storage request waits longer than it should. Every part is off unless its
+//! variable is set, and none of them reads less, later or smaller: they only
+//! say who runs, and in which order.
+//!
+//! - `CLANCY_DSTORAGE_CATCH_UP=1`: workers below normal priority (the default
+//!   on a processor of more than 12 logical processors) run at normal while a
+//!   request is [`LATE`]. A small processor's workers are at normal already.
+//! - `CLANCY_DSTORAGE_LATE_BOOST=1`: that, and while a request is
+//!   [`VERY_LATE`] the [`BOOSTED`] workers that hold the oldest ones run above
+//!   normal, as the title's own threads do; never higher, so the threads that
+//!   record the frame (highest) keep the processor before them. The thread
+//!   that makes upload memory ahead runs at normal meanwhile.
+//! - `CLANCY_DSTORAGE_HELPERS=<1..16>`: that many more workers, which take a
+//!   request only while more wait than the others can take soon
+//!   ([`needs_help`]) or one is late, and hold no buffer while they sleep.
+//! - `CLANCY_DSTORAGE_URGENT=1`: among the queues of a class, the one whose
+//!   next status entry needs the fewest bytes more goes first, and every
+//!   [`OLDEST_EVERY`]th start takes the oldest request. The title gives every
+//!   queue of its the same class (real-time), so the classes' weights order
+//!   nothing: a few levels of a street's texture took turns with the thousands
+//!   of requests of a batch read ahead.
+//!
+//! A thread that gets no processor cannot raise itself: the look ([`look`]) is
+//! taken by whoever comes by, the title's thread at its Submit and at its polls
+//! of a status entry, and the workers that do run.
+
+use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use super::WorkerPriority;
+
+/// A request not done this long after its Submit is late: a quarter of a
+/// frame at 30 a second.
+pub(super) const LATE: Duration = Duration::from_millis(8);
+/// And very late: most of a frame.
+pub(super) const VERY_LATE: Duration = Duration::from_millis(25);
+/// A raise lasts this long at least while requests go on, so that priorities
+/// are not set thousands of times a second.
+const HOLD: Duration = Duration::from_millis(50);
+/// Workers raised above normal at most.
+pub(super) const BOOSTED: usize = 2;
+/// Requests waiting for each worker from which the helpers take some too.
+const DEEP: usize = 4;
+/// Helpers at most.
+const MOST_HELPERS: usize = 16;
+/// One start in this many takes the oldest request (`CLANCY_DSTORAGE_URGENT`),
+/// so that no batch waits for good behind smaller ones.
+pub(super) const OLDEST_EVERY: u64 = 4;
+
+/// What is asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Policy {
+    pub(super) catch_up: bool,
+    pub(super) boost: bool,
+    pub(super) urgent: bool,
+    pub(super) helpers: usize,
+}
+
+impl Policy {
+    /// Whether priorities change while requests are late.
+    fn raises(self) -> bool {
+        self.catch_up || self.boost
+    }
+}
+
+/// `CLANCY_DSTORAGE_HELPERS`' count: none unless a number; at most
+/// [`MOST_HELPERS`].
+fn helpers_for(value: Option<&str>) -> usize {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else { return 0 };
+    match value.parse::<usize>() {
+        Ok(n) => n.min(MOST_HELPERS),
+        Err(_) => {
+            tracing::warn!(%value, "dstorage: CLANCY_DSTORAGE_HELPERS must be between 0 and 16; no helpers");
+            0
+        }
+    }
+}
+
+/// The policy, read once and said where anything is on.
+pub(super) fn policy() -> Policy {
+    static POLICY: OnceLock<Policy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let policy = Policy {
+            catch_up: clancy_core::switch::on("CLANCY_DSTORAGE_CATCH_UP"),
+            boost: clancy_core::switch::on("CLANCY_DSTORAGE_LATE_BOOST"),
+            urgent: clancy_core::switch::on("CLANCY_DSTORAGE_URGENT"),
+            helpers: helpers_for(std::env::var("CLANCY_DSTORAGE_HELPERS").ok().as_deref()),
+        };
+        if policy != Policy::default() {
+            tracing::info!(
+                catch_up = policy.catch_up,
+                late_boost = policy.boost,
+                urgent = policy.urgent,
+                helpers = policy.helpers,
+                "dstorage: late requests (CLANCY_DSTORAGE_CATCH_UP, CLANCY_DSTORAGE_LATE_BOOST, CLANCY_DSTORAGE_URGENT, \
+                 CLANCY_DSTORAGE_HELPERS)"
+            );
+        }
+        policy
+    })
+}
+
+/// Whether the helpers take requests now: `waiting` for a worker, the oldest
+/// of them for `age`, with `workers` that always take.
+pub(super) fn needs_help(waiting: usize, age: Option<Duration>, workers: usize) -> bool {
+    waiting >= workers.max(1) * DEEP || age.is_some_and(|age| age >= LATE)
+}
+
+/// How far the workers are raised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    /// Their own priority.
+    Base = 0,
+    /// At normal, those under it.
+    Normal = 1,
+    /// That, and [`BOOSTED`] of them above normal.
+    Above = 2,
+}
+
+/// The level for an oldest request (waiting or running) of `age`.
+fn wanted(policy: Policy, age: Option<Duration>) -> Level {
+    match age {
+        Some(age) if policy.boost && age >= VERY_LATE => Level::Above,
+        Some(age) if policy.raises() && age >= LATE => Level::Normal,
+        _ => Level::Base,
+    }
+}
+
+/// Whether to go from `now` to `want`: up at once; down after [`HOLD`] at the
+/// level, or at once with no request left (`age` none).
+fn moves(now: Level, want: Level, held: Duration, age: Option<Duration>) -> bool {
+    want > now || want < now && (age.is_none() || held >= HOLD)
+}
+
+/// Threads the pool may have: 64 workers and the helpers.
+const SLOTS: usize = 64 + MOST_HELPERS;
+/// Each thread's handle (0: none), kept for the process's life, and since when
+/// the request it runs was submitted ([`clock`]; 0: it runs none).
+static HANDLES: [AtomicIsize; SLOTS] = [const { AtomicIsize::new(0) }; SLOTS];
+static RUNNING: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+/// Since when the oldest waiting request was submitted (0: none waits).
+/// Written under the scheduler's lock.
+static WAITING: AtomicU64 = AtomicU64::new(0);
+/// The level now, as [`LEVEL`]'s number, and since when, under its lock.
+static NOW: AtomicU8 = AtomicU8::new(0);
+static LEVEL: Mutex<Option<(Level, u64)>> = Mutex::new(None);
+
+/// `at` as microseconds of a clock of this module's own, never 0.
+fn clock(at: Instant) -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    1 + at.saturating_duration_since(*START.get_or_init(Instant::now)).as_micros() as u64
+}
+
+/// The worker `slot` starts: its handle, for the raises.
+pub(super) fn enter(slot: usize) {
+    clock(Instant::now());
+    if !policy().raises() || slot >= SLOTS {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION};
+        // SAFETY: a handle of the calling thread, kept for the process's life.
+        let handle = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+        HANDLES[slot].store(handle as isize, Ordering::Release);
+    }
+}
+
+/// The worker `slot` took a request submitted at `submitted`, or ended the
+/// one it ran (`None`).
+pub(super) fn runs(slot: usize, submitted: Option<Instant>) {
+    if policy().raises()
+        && let Some(running) = RUNNING.get(slot)
+    {
+        running.store(submitted.map_or(0, clock), Ordering::Relaxed);
+    }
+}
+
+/// The oldest waiting request's Submit, under the scheduler's lock.
+pub(super) fn waits(oldest: Option<Instant>) {
+    WAITING.store(oldest.map_or(0, clock), Ordering::Relaxed);
+}
+
+/// Whether a waiting request is late and there are helpers to call for it
+/// ([`waits`]): asked at the title's polls, where every worker may be busy.
+pub(super) fn call_for_help() -> bool {
+    if policy().helpers == 0 {
+        return false;
+    }
+    let since = WAITING.load(Ordering::Relaxed);
+    since != 0 && clock(Instant::now()).saturating_sub(since) >= LATE.as_micros() as u64
+}
+
+/// The slots whose requests are the oldest, at most [`BOOSTED`], oldest first.
+fn oldest_running(running: &[u64]) -> Vec<usize> {
+    let mut busy: Vec<(u64, usize)> =
+        running.iter().enumerate().filter(|(_, since)| **since != 0).map(|(slot, since)| (*since, slot)).collect();
+    busy.sort_unstable();
+    busy.into_iter().take(BOOSTED).map(|(_, slot)| slot).collect()
+}
+
+/// Raises the workers where a request is late, and lets them down after. Any
+/// thread; it returns at once where another looks, and with every part off.
+pub(super) fn look() {
+    let policy = policy();
+    if !policy.raises() {
+        return;
+    }
+    let running: [u64; SLOTS] = RUNNING.each_ref().map(|r| r.load(Ordering::Relaxed));
+    let oldest = running.iter().copied().chain([WAITING.load(Ordering::Relaxed)]).filter(|&s| s != 0).min();
+    let now = clock(Instant::now());
+    let age = oldest.map(|since| Duration::from_micros(now.saturating_sub(since)));
+    let want = wanted(policy, age);
+    if want as u8 == NOW.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(mut level) = LEVEL.try_lock() else { return };
+    let (at, since) = level.unwrap_or((Level::Base, 0));
+    if !moves(at, want, Duration::from_micros(now.saturating_sub(since)), age) {
+        return;
+    }
+    *level = Some((want, now));
+    NOW.store(want as u8, Ordering::Relaxed);
+    let boosted = if want == Level::Above { oldest_running(&running) } else { Vec::new() };
+    let base = super::worker_priority();
+    for (slot, handle) in HANDLES.iter().enumerate() {
+        let handle = handle.load(Ordering::Acquire);
+        if handle != 0 {
+            set_priority(handle, priority_at(want, base, boosted.contains(&slot)));
+        }
+    }
+    clancy_gpu::upload_ahead_late(want > Level::Base);
+    if want > at {
+        clancy_gpu::streamwait::storage_raised();
+    }
+}
+
+/// Windows' number for a worker's priority at `level`: 1 above normal, 0
+/// normal, -1 below. Never above 1: recording runs at 2.
+fn priority_at(level: Level, base: WorkerPriority, boosted: bool) -> i32 {
+    match (level, base) {
+        (Level::Above, _) if boosted => 1,
+        (Level::Base, WorkerPriority::Below) => -1,
+        _ => 0,
+    }
+}
+
+fn set_priority(handle: isize, priority: i32) {
+    #[cfg(windows)]
+    // SAFETY: a worker's handle, open for the process's life ([`enter`]).
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(handle as _, priority);
+    }
+    #[cfg(not(windows))]
+    let _ = (handle, priority);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn nothing_is_raised_unless_asked_and_only_while_a_request_is_late() {
+        let off = Policy { urgent: true, helpers: 4, ..Policy::default() };
+        assert_eq!(wanted(off, Some(MS(1000))), Level::Base);
+        let catch_up = Policy { catch_up: true, ..Policy::default() };
+        assert_eq!([0, 7, 8, 1000].map(|ms| wanted(catch_up, Some(MS(ms)))), [Level::Base, Level::Base, Level::Normal, Level::Normal]);
+        let boost = Policy { boost: true, ..Policy::default() };
+        assert_eq!([7, 8, 24, 25].map(|ms| wanted(boost, Some(MS(ms)))), [Level::Base, Level::Normal, Level::Normal, Level::Above]);
+        assert_eq!(wanted(boost, None), Level::Base);
+    }
+
+    #[test]
+    fn a_raise_is_at_once_and_a_lowering_after_a_hold_or_with_nothing_left() {
+        assert!(moves(Level::Base, Level::Above, MS(0), Some(MS(30))));
+        assert!(moves(Level::Normal, Level::Above, MS(0), Some(MS(30))));
+        assert!(!moves(Level::Above, Level::Base, MS(49), Some(MS(1))));
+        assert!(moves(Level::Above, Level::Base, MS(50), Some(MS(1))));
+        assert!(moves(Level::Above, Level::Base, MS(0), None));
+        assert!(!moves(Level::Normal, Level::Normal, MS(900), Some(MS(9))));
+    }
+
+    #[test]
+    fn no_worker_runs_as_high_as_the_recording_threads_or_lower_than_its_own() {
+        for base in [WorkerPriority::Below, WorkerPriority::Normal] {
+            let own = priority_at(Level::Base, base, false);
+            assert_eq!(own, if base == WorkerPriority::Below { -1 } else { 0 });
+            for level in [Level::Base, Level::Normal, Level::Above] {
+                for boosted in [false, true] {
+                    let p = priority_at(level, base, boosted);
+                    assert!((own..=1).contains(&p), "{level:?} {base:?} {boosted}: {p}");
+                }
+            }
+        }
+        assert_eq!(priority_at(Level::Above, WorkerPriority::Normal, true), 1);
+        assert_eq!(priority_at(Level::Above, WorkerPriority::Below, false), 0);
+    }
+
+    #[test]
+    fn the_oldest_requests_workers_are_the_ones_boosted() {
+        assert_eq!(oldest_running(&[0, 50, 0, 20, 30]), [3, 4]);
+        assert_eq!(oldest_running(&[0, 50, 0]), [1]);
+        assert!(oldest_running(&[0; 4]).is_empty());
+    }
+
+    #[test]
+    fn helpers_are_a_number_within_bounds_and_needed_when_requests_pile_up_or_wait() {
+        assert_eq!([None, Some(""), Some("no"), Some("0"), Some(" 4 "), Some("99")].map(helpers_for), [0, 0, 0, 0, 4, 16]);
+        assert!(!needs_help(15, Some(MS(7)), 4));
+        assert!(needs_help(16, Some(MS(0)), 4));
+        assert!(needs_help(1, Some(MS(8)), 4));
+        assert!(!needs_help(0, None, 4));
+    }
+}
