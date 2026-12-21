@@ -21,6 +21,8 @@ anyhow.workspace = true
 blake3.workspace = true
 clancy-net.workspace = true
 iced-x86.workspace = true
+# The crash report's zip (`report-bundle`), deflated.
+libdeflater.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true

@@ -284,6 +284,7 @@ dependencies = [
  "clancy-tracy",
  "clap",
  "iced-x86",
+ "libdeflater",
  "memchr",
  "mimalloc",
  "tracing",

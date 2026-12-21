@@ -52,6 +52,7 @@ mod phase_order;
 mod photodump;
 mod pieces;
 mod record_pool;
+mod report_bundle;
 mod run;
 mod shader;
 mod shader_manifest;
@@ -435,6 +436,30 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// A crash's report in one zip, its personal data taken out: the run's logs, the crash
+    /// dump, the settings and the hardware; prints `key<TAB>value` lines with the zip's path,
+    /// an issue's title and body, and the query of the address of a new issue. Sends
+    /// nothing. For the launcher.
+    ReportBundle {
+        /// The newest crash (the default).
+        #[arg(long, conflicts_with_all = ["crash", "list"])]
+        last: bool,
+        /// The crash to report, by its id (`<unix time>-<process>`, as `--list` prints).
+        #[arg(long, value_name = "ID", conflicts_with = "list")]
+        crash: Option<String>,
+        /// Print the crashes there are, newest first (`crash<TAB>id<TAB>build<TAB>line`).
+        #[arg(long)]
+        list: bool,
+        /// The zip to write (replaced if there is one); default `clancy-crash-<id>.zip` in the logs folder.
+        #[arg(long, value_name = "ZIP", conflicts_with = "list")]
+        out: Option<PathBuf>,
+        /// The data folder with the titles' `crashes.log` (default: as `zip-logs` finds it).
+        #[arg(long, value_name = "DIR")]
+        data: Option<PathBuf>,
+        /// The logs folder with `play.log` (default: `logs` beside `bin`).
+        #[arg(long, value_name = "DIR")]
+        logs: Option<PathBuf>,
+    },
     /// Download an https address to a file (for the launcher's updates and install-deps).
     #[cfg(windows)]
     Fetch {
@@ -756,6 +781,9 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::ReportBundle { last: _, crash, list, out, data, logs } => {
+            report_bundle::run(report_bundle::Args { crash, list, out, data, logs })
+        }
         #[cfg(windows)]
         Command::Fetch { url, out, location, size } => fetch::run(&url, out.as_deref(), location, size),
         #[cfg(windows)]
@@ -849,6 +877,25 @@ mod tests {
             "1"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn report_bundle_takes_a_crash_or_the_last_one() {
+        for args in [
+            &["clancy", "report-bundle"][..],
+            &["clancy", "report-bundle", "--last", "--out", "r.zip"],
+            &["clancy", "report-bundle", "--crash", "1797521609-8028", "--out", "r.zip", "--data", "d", "--logs", "l"],
+            &["clancy", "report-bundle", "--list"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["clancy", "report-bundle", "--last", "--crash", "1-2"][..],
+            &["clancy", "report-bundle", "--list", "--out", "r.zip"],
+            &["clancy", "report-bundle", "extra"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

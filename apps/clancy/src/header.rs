@@ -156,6 +156,13 @@ fn lines(build: &str, commit: &str, exe: Option<(u64, [u8; 32])>, system: &Syste
     ]
 }
 
+/// The header's lines of the system as it is now (`os`, `cpu`, `memory`),
+/// for a crash report whose run left no log to read them from.
+pub fn system_lines_now() -> Vec<String> {
+    let system = system();
+    vec![os_line(&system), cpu_line(&system), memory_line(&system)]
+}
+
 /// Says the header, and keeps the build's line for the summary of a run
 /// that crashes. `options` are `clancy run`'s own, in words.
 pub fn print(options: &str) {
