@@ -75,6 +75,8 @@ pub mod vehicle;
 pub mod actionnames;
 
 pub use host::HostPolicy;
+/// The keys of `controls.ini` for the launcher (`clancy controls-*`).
+pub use modules::gameinput::mouse::commands as controls;
 pub use registry::{HleExport, HleModule, registry};
 pub use clancy_gpu::bvh;
 pub use clancy_gpu::cardmem;
