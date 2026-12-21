@@ -192,6 +192,14 @@ impl Redactor {
         };
         let mut out = String::with_capacity(input.len());
         for line in input.split_inclusive('\n') {
+            // A colour's code (`ESC [ 0 m`) ends in a letter, right before what it colours.
+            let plain;
+            let line = if line.contains('\u{1b}') {
+                plain = super::session::strip_escapes(line);
+                plain.as_str()
+            } else {
+                line
+            };
             let mut found = self.find(line);
             found.sort_by_key(|f| (f.from, std::cmp::Reverse(f.to)));
             let (mut copied, mut last_to) = (0, 0);
@@ -810,6 +818,12 @@ mod tests {
         ] {
             assert_eq!(r.text(line), line, "{line}");
         }
+    }
+
+    #[test]
+    fn a_coloured_log_is_read_without_its_colours() {
+        let line = "\u{1b}[2m2026-12-15T23:10:23Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m x: read \u{1b}[3mpath\u{1b}[0m\u{1b}[2m=\u{1b}[0mG:\\Ana e Bob\\x.dll \u{1b}[3mby\u{1b}[0m=\u{1b}[1mAlice\u{1b}[0m at \u{1b}[0m83.12.4.9";
+        assert_eq!(alice().text(line), "2026-12-15T23:10:23Z  WARN x: read path=<path> by=<user> at <ip>");
     }
 
     #[test]
