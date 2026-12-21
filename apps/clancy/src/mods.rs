@@ -5,6 +5,8 @@
 //!   an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) before the D3D12 device or
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
+//!   With the DLSS INT8 package asked for with its frame generation (`CLANCY_DLSS_INT8`,
+//!   `CLANCY_DLSS_INT8_FG`), neither unlocker is used: the package makes the frames.
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<clancy-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\clancy\mods` (deduplicated by filename). Set `CLANCY_NO_MODS=1` to disable.
 //! - A `winmm.dll` proxy beside `clancy.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -207,6 +209,14 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: clancy_h
 /// ([`fg_choice`]).
 pub fn load_mfg() {
     if !mfg_asked() {
+        return;
+    }
+    clancy_hle::dlssint8::note_unlocker_asked();
+    if clancy_hle::dlssint8::takes_frame_generation() {
+        tracing::info!(
+            "MFG Unlocker: not loaded; the DLSS INT8 package makes the generated frames (both hook NGX and fault \
+             together at the first DLSS call; CLANCY_DLSS_INT8_FG=0 keeps the unlocker instead)"
+        );
         return;
     }
     let explicit_dll = std::env::var_os("CLANCY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());

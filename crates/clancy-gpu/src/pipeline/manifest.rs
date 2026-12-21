@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 177] = [
+const RUNTIME_ONLY: [&str; 179] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -467,6 +467,10 @@ const RUNTIME_ONLY: [&str; 177] = [
     // pipeline made later (`super::release_code`): the same code, by its BLAKE3, or the
     // same bindings; memory, not how a pipeline is described.
     "CLANCY_RELEASE_SHADER_CODE",
+    // Whether the DLSS INT8 package is loaded, its modes and whether it makes the generated
+    // frames (`crate::dlssint8`): NGX's work inside its own DLLs, not the title's pipelines.
+    "CLANCY_DLSS_INT8",
+    "CLANCY_DLSS_INT8_FG",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -479,7 +483,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
 /// with its own rules). Not
 /// `CLANCY_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `CLANCY_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 12] = [
     "CLANCY_DATA_DIR",
     "CLANCY_CACHE_DIR",
     "CLANCY_CAPTURE",
@@ -491,6 +495,7 @@ const PLACES: [&str; 11] = [
     "CLANCY_STREAMLINE_DIR",
     "CLANCY_SDL_PATH",
     "CLANCY_MFG_UNLOCKER_DLL",
+    "CLANCY_DLSS_INT8_DIR",
 ];
 
 /// `CLANCY_WARM_MANIFEST`.

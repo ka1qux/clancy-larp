@@ -3798,6 +3798,9 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("device-removed data asked (CLANCY_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
+        // The DLSS INT8 package, when asked for (`CLANCY_DLSS_INT8`): it hooks
+        // NGX, so before Streamline and before the device.
+        crate::dlssint8::load();
         // Streamline, only on explicit opt-in (`CLANCY_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
         if crate::slfg::backend_streamline() {
