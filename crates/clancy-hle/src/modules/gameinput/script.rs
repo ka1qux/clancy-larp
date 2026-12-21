@@ -12,6 +12,10 @@
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
 //!         | h<seconds> since the title was given its input (the end of
 //!         the hold while its pipelines are made)
+//!         | v<seconds> since the player first sat at a vehicle's controls
+//!         (never, on a build whose seats are not known: `crate::vehicle`)
+//!         any of them with /foot after it: only if the player is at no
+//!         vehicle's controls then, else the step is left out
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -59,6 +63,9 @@ enum When {
     /// while its pipelines are made (`clancy_gpu::pipeline::holding_input`):
     /// the same moment of the menu whatever the hold took.
     AfterHold(Duration),
+    /// Seconds since the player first sat at a vehicle's controls
+    /// (`crate::vehicle::seat`).
+    AtTheWheel(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +81,9 @@ enum What {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Step {
     when: When,
+    /// Left out where the player is at a vehicle's controls at its moment: a
+    /// press that enters a vehicle would leave it.
+    on_foot: bool,
     what: What,
 }
 
@@ -111,6 +121,14 @@ fn when(word: &str) -> Result<When, String> {
             .and_then(|s| Duration::try_from_secs_f64(s).ok())
             .map(When::AfterHold)
             .ok_or_else(|| format!("bad time `{word}`"))
+    } else if let Some(seconds) = word.strip_prefix('v') {
+        seconds
+            .parse::<f64>()
+            .ok()
+            .filter(|s| *s >= 0.0)
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+            .map(When::AtTheWheel)
+            .ok_or_else(|| format!("bad time `{word}`"))
     } else if let Some(seconds) = word.strip_suffix('s') {
         seconds
             .parse::<f64>()
@@ -120,7 +138,7 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s`, `f<frame>` or `h<seconds>`)"))
+        Err(format!("`{word}` is no time (`<seconds>s`, `f<frame>`, `h<seconds>` or `v<seconds>`)"))
     }
 }
 
@@ -176,7 +194,8 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
         let Some((first, rest)) = words.split_first() else {
             continue;
         };
-        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what }));
+        let (first, on_foot) = first.strip_suffix("/foot").map_or((*first, false), |f| (f, true));
+        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, on_foot, what }));
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
     Ok(steps)
@@ -215,6 +234,10 @@ struct Scripted {
     /// Whether the pipeline hold was seen on, and when it ended.
     held: bool,
     released: Option<Instant>,
+    /// Whether the player is at a vehicle's controls, asked only by a script
+    /// with steps that go by it; and when they first were.
+    driving: fn() -> bool,
+    wheel: Option<Instant>,
 }
 
 impl Scripted {
@@ -242,15 +265,26 @@ impl Scripted {
         let elapsed = now.saturating_duration_since(self.started);
         let frame = clancy_gpu::frame::current();
         let since = self.released.map(|r| now.saturating_duration_since(r));
+        let by_seat = |s: &Step| s.on_foot || matches!(s.when, When::AtTheWheel(_));
+        let driving = self.pending.iter().any(by_seat) && (self.driving)();
+        if driving && self.wheel.is_none() {
+            self.wheel = Some(now);
+            tracing::info!("input script: the player is at a vehicle's controls, v0 now");
+        }
+        let wheel = self.wheel.map(|w| now.saturating_duration_since(w));
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
             When::AfterHold(at) => since.is_some_and(|d| d >= at),
+            When::AtTheWheel(at) => wheel.is_some_and(|d| d >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
         for step in due {
+            if step.on_foot && driving {
+                continue;
+            }
             tracing::debug!(
                 "input script: frame {frame}, {:.1} s: {}",
                 elapsed.as_secs_f64(),
@@ -387,6 +421,8 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 triggers: [None; 2],
                 held: false,
                 released: None,
+                driving: || crate::vehicle::at_the_controls(crate::vehicle::seat()),
+                wheel: None,
             })
         }
         Err((line, e)) => {
@@ -405,8 +441,31 @@ mod tests {
         assert_eq!(when("12.5s"), Ok(When::Seconds(Duration::from_millis(12_500))));
         assert_eq!(when("f300"), Ok(When::Frame(300)));
         assert_eq!(when("h4"), Ok(When::AfterHold(Duration::from_secs(4))));
+        assert_eq!(when("v2.5"), Ok(When::AtTheWheel(Duration::from_millis(2_500))));
+        assert!(when("v-1").is_err());
         assert!(when("h-1").is_err());
         assert!(when("12").is_err());
+    }
+
+    #[test]
+    fn steps_by_the_seat_wait_for_the_wheel_and_foot_steps_are_left_out_there() {
+        let text = "0s/foot press Y 10000\nv0 trigger r 1\nv9999 trigger r 0\n";
+        // On foot: the vehicle is entered, nothing else happens.
+        let mut s = scripted(text);
+        s.advance();
+        assert_eq!((s.buttons & Y, s.triggers[1], s.pending.len()), (Y, None, 2));
+        s.driving = || true;
+        s.advance();
+        assert_eq!((s.triggers[1], s.pending.len()), (Some(1.0), 1));
+        // At the wheel from the start: the press that would leave it is left out.
+        let mut s = scripted(text);
+        s.driving = || true;
+        s.advance();
+        assert_eq!((s.buttons & Y, s.triggers[1], s.pending.len()), (0, Some(1.0), 1));
+        // A script with no such step never asks where the player sits.
+        let mut s = scripted("0s press A 1\n");
+        s.driving = || panic!("asked");
+        s.advance();
     }
 
     struct NoPad;
@@ -434,6 +493,8 @@ mod tests {
             triggers: [None; 2],
             held: false,
             released: None,
+            driving: || false,
+            wheel: None,
         }
     }
 

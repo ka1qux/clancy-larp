@@ -869,6 +869,14 @@ code came from:
   (https://github.com/GameTechDev/d3dext-sdk, MIT, "Copyright (C) 2026
   Intel Corporation", the MIT licence below); no file of it is here, and
   igdext64.dll is the one Intel's driver installs.
+- Idea from VODKA (https://github.com/skuza-oss/vodka), commits 19c68e6 and
+  16e2d10 by skuzadev and 8c99259 by skuzadev after nvdw1's pull request
+  #3791 to it, GPL-3.0-or-later, in 2.0: storage workers raised only while a
+  request is late, more of them only while requests pile up, and the batch
+  nearest its end started first (crates/clancy-hle/src/modules/dstorage/
+  catchup.rs, CLANCY_DSTORAGE_CATCH_UP, CLANCY_DSTORAGE_LATE_BOOST,
+  CLANCY_DSTORAGE_HELPERS, CLANCY_DSTORAGE_URGENT); written anew, no code
+  taken.
 - VODKA (https://github.com/skuza-oss/vodka), commit bc10254 (v0.6.2) by
   skuzadev, GPL-3.0-or-later, in 2.0: its notes credit that texture
   streaming work to pull requests #4910 (s3lverd), #5400 (qwe4559999) and

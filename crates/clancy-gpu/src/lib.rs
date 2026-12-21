@@ -42,10 +42,12 @@ macro_rules! eprintln {
 
 mod ab;
 mod ahead;
+pub use ahead::late as upload_ahead_late;
 mod metrics;
-pub use metrics::note_aim;
+pub use metrics::{note_aim, on as metrics_on};
 /// Processor time and bytes in the places whose switches are compared (`CLANCY_CPU_COUNTS`).
 pub mod cpucounts;
+pub mod streamwait;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]

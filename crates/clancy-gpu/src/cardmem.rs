@@ -1132,6 +1132,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = pressure_figures(figures(), clancy_shader::emit::host_is_amd_now()) {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        // The Series S pool's room on a larger card (`crate::pager`), by the system's budget.
+        crate::pager::room_tick(f.budget, f.used, texture_heap_room());
     }
 }
 
@@ -1253,6 +1255,13 @@ pub fn storage_request_done(latency: Duration, ok: bool) {
 /// else the title's own.
 pub fn texture_upgrades_setting(value: u32, asked: bool) {
     UPGRADES.store(u64::from(value) | (u64::from(asked) << 32), Relaxed);
+}
+
+/// The title's texture upgrades a frame ([`texture_upgrades_setting`]); `None`
+/// before the first apply.
+pub(crate) fn texture_upgrades() -> Option<u32> {
+    let v = UPGRADES.load(Relaxed);
+    (v != UPGRADES_UNREAD).then_some(v as u32)
 }
 
 /// One minute of streaming, for its line ([`StreamMinute::text`]).
