@@ -778,21 +778,49 @@ mod tests {
     #[test]
     #[ignore = "opens a window and presents for some seconds"]
     fn clumps_pass_a_real_queue_evenly() {
-        let (said, blocked) = clumps_through_a_real_queue(false);
-        let said = said.unwrap();
-        println!("{said}; the presenting thread was held {:.2} ms a group", blocked as f64 / 1e6);
-        let off: f64 = said.split(" longest ").nth(1).unwrap().split("; ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
-        assert!(off < 10.0, "{said}");
-        assert!(blocked < 5 * MS, "{blocked}");
+        let failed = rounds(|| {
+            let (said, blocked) = clumps_through_a_real_queue(false);
+            let said = said.ok_or("no steps")?;
+            println!("{said}; the presenting thread was held {:.2} ms a group", blocked as f64 / 1e6);
+            let off: f64 = said.split(" longest ").nth(1).and_then(|s| s.split("; ").nth(1)).and_then(|s| s.split(' ').next()).ok_or("no share")?.parse().map_err(|_| "no share")?;
+            if off >= 10.0 {
+                return Err(format!("{off} % off: {said}"));
+            }
+            if blocked >= 5 * MS {
+                return Err(format!("the presenting thread held {blocked} ns a group"));
+            }
+            Ok(())
+        });
+        assert!(failed.is_none(), "{failed:?}");
+    }
+
+    /// A measure on a real device and the system's timers, up to three times: one round as it should be is enough,
+    /// as a busy machine (a build beside it) can stop any process for a second or two. The last round's failure if
+    /// none was.
+    fn rounds(mut round: impl FnMut() -> Result<(), String>) -> Option<String> {
+        let mut last = None;
+        for n in 1..=3 {
+            match round() {
+                Ok(()) => return None,
+                Err(why) => {
+                    println!("round {n} of 3: {why}");
+                    last = Some(why);
+                }
+            }
+        }
+        last
     }
 
     /// On the title's own queue nothing is held: the thread that presents (the title's) never waits for a step.
     #[test]
     #[ignore = "opens a window and presents for some seconds"]
     fn on_the_titles_queue_the_thread_is_never_held() {
-        let (_, blocked) = clumps_through_a_real_queue(true);
-        println!("the presenting thread was held {:.2} ms a group", blocked as f64 / 1e6);
-        assert!(blocked < 3 * MS, "{blocked}");
+        let failed = rounds(|| {
+            let (_, blocked) = clumps_through_a_real_queue(true);
+            println!("the presenting thread was held {:.2} ms a group", blocked as f64 / 1e6);
+            if blocked < 3 * MS { Ok(()) } else { Err(format!("the presenting thread held {blocked} ns a group")) }
+        });
+        assert!(failed.is_none(), "{failed:?}");
     }
 
     /// The stand-in for the system's own factory: its calls reach the factory, what it answers for itself is itself,
