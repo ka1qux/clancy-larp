@@ -729,33 +729,64 @@ impl Settled {
 /// if it did not clear them before, a save of an early chapter loaded after
 /// one of a later chapter would show the later one's, and the season asked
 /// for would be one its story has not reached. So after a load the story is
-/// trusted only where the flags were cleared since the last save in play
-/// (or none was played yet in this run), and a clear with no load (a new
-/// game) leaves flags of the game begun.
+/// trusted only at the run's first load or where the flags were cleared
+/// since the load before, and a clear with no load (a new game) leaves flags
+/// of the game begun. A game that goes back with no load and no clear seen
+/// (the clock or the season earlier, many flags fewer: a new game or a load
+/// not counted) counts as a load with no clear.
 #[derive(Debug)]
 struct Story {
     seen: (u64, u64),
-    /// The clears counted at the last look of a save in play.
+    /// The clears counted at the last load, or at the last look of a save
+    /// in play.
     in_play: Option<u64>,
+    /// Where the last look found the game: its clock, its season's place in
+    /// the year and its flags.
+    was: Option<Where>,
     trusted: bool,
+}
+
+/// Where a look finds the game ([`Story`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Where {
+    minutes: i64,
+    season: Option<usize>,
+    flags: u32,
+}
+
+/// Flags fewer than at the look before that are not taken for a new game:
+/// scripts take a few away as they go.
+const FLAGS_GONE: u32 = 8;
+
+impl Where {
+    /// Whether `self` is earlier in a story than `was`.
+    fn behind(&self, was: &Where) -> bool {
+        let season = matches!((self.season, was.season), (Some(now), Some(then)) if now < then);
+        self.minutes < was.minutes || season || self.flags.saturating_add(FLAGS_GONE) < was.flags
+    }
 }
 
 impl Story {
     const fn new() -> Self {
-        Self { seen: (0, 0), in_play: None, trusted: true }
+        Self { seen: (0, 0), in_play: None, was: None, trusted: true }
     }
 
-    /// One look: the loads and clears counted so far, and whether a save is
-    /// in play ([`Settled`]). Whether a load came since the last look, and
+    /// One look: the loads and clears counted so far, and where the game is.
+    /// Whether the game was loaded (or went back) since the last look, and
     /// whether the flags are trusted.
-    fn look(&mut self, loads: u64, clears: u64) -> (bool, bool) {
-        let load = loads != self.seen.0;
+    fn look(&mut self, loads: u64, clears: u64, now: Where) -> (bool, bool) {
+        let cleared = clears != self.seen.1;
+        let back = !cleared && loads == self.seen.0 && self.was.is_some_and(|was| now.behind(&was));
+        let load = loads != self.seen.0 || back;
         if load {
-            self.trusted = self.in_play.is_none_or(|before| clears > before);
-        } else if clears != self.seen.1 {
+            self.trusted = !back && self.in_play.is_none_or(|before| clears > before);
+            // From the next load on, a clear since this one is needed.
+            self.in_play = Some(clears);
+        } else if cleared {
             self.trusted = true;
         }
         self.seen = (loads, clears);
+        self.was = Some(now);
         (load, self.trusted)
     }
 
@@ -1074,7 +1105,8 @@ unsafe fn look(state: &mut State) {
     // SAFETY: the hook is placed, the title's weather thread.
     let busy = unsafe { mission(base, &mut state.atmospheres) };
     let (loads, clears) = (LOADS.load(Relaxed), CLEARS.load(Relaxed));
-    let (load, trusted) = state.story.look(loads, clears);
+    let now = Where { minutes: clock_minutes(&clock), season: seasons.rank(active), flags: used };
+    let (load, trusted) = state.story.look(loads, clears, now);
     if load {
         // All seen of the save before is of no use: started over.
         state.session = Session::new();
@@ -1634,28 +1666,93 @@ mod tests {
         }
     }
 
+    /// Where a save is, minute `m` of a day, in winter, with 40 flags.
+    fn at(m: i64) -> Where {
+        Where { minutes: 1_000_000 + m, season: Some(0), flags: 40 }
+    }
+
     #[test]
     fn the_story_is_trusted_after_a_load_only_where_the_flags_were_cleared_since_a_save_in_play() {
         let mut s = Story::new();
         // The first load of the run: the flags were empty before it.
-        assert_eq!(s.look(1, 0), (true, true));
+        assert_eq!(s.look(1, 0, at(0)), (true, true));
         s.in_play();
         // A second load with no clear: the flags may be the first save's too.
-        assert_eq!(s.look(2, 0), (true, false));
+        assert_eq!(s.look(2, 0, at(1)), (true, false));
         s.in_play();
-        assert_eq!(s.look(2, 0), (false, false));
+        assert_eq!(s.look(2, 0, at(2)), (false, false));
         // A clear, then a load (or the other way): the loaded save's own.
-        assert_eq!(s.look(2, 1), (false, true));
-        assert_eq!(s.look(3, 1), (true, true));
+        assert_eq!(s.look(2, 1, at(3)), (false, true));
+        assert_eq!(s.look(3, 1, at(4)), (true, true));
         s.in_play();
-        assert_eq!(s.look(4, 1), (true, false));
-        assert_eq!(s.look(4, 2), (false, true));
+        assert_eq!(s.look(4, 1, at(5)), (true, false));
+        assert_eq!(s.look(4, 2, at(6)), (false, true));
         // A clear and a load seen in one look.
         s.in_play();
-        assert_eq!(s.look(5, 3), (true, true));
+        assert_eq!(s.look(5, 3, at(7)), (true, true));
         // A new game: a clear with no load.
         s.in_play();
-        assert_eq!(s.look(5, 4), (false, true));
+        assert_eq!(s.look(5, 4, at(8)), (false, true));
+    }
+
+    /// The run opens on its last save (chapter 4) and the player loads
+    /// another at once from the pause menu, before the first has settled.
+    #[test]
+    fn a_second_load_before_any_save_settled_needs_a_clear_too() {
+        let mut s = Story::new();
+        assert_eq!(s.look(1, 0, at(0)), (true, true));
+        assert_eq!(s.look(2, 0, at(0)), (true, false));
+        assert_eq!(s.look(2, 0, at(1)), (false, false));
+        // With a clear between them, trusted.
+        let mut s = Story::new();
+        assert_eq!(s.look(1, 0, at(0)), (true, true));
+        assert_eq!(s.look(1, 1, at(0)), (false, true));
+        assert_eq!(s.look(2, 1, at(1)), (true, true));
+    }
+
+    /// A new game begun over a save in play (or a load not counted), with no
+    /// clear seen: the game goes back, and it counts as a load with no clear.
+    #[test]
+    fn a_game_that_goes_back_with_no_load_and_no_clear_is_not_trusted() {
+        let back = [
+            Where { minutes: 900_000, ..at(0) },
+            Where { season: Some(0), ..at(0) },
+            Where { flags: 2, ..at(0) },
+        ];
+        for (i, now) in back.into_iter().enumerate() {
+            let mut s = Story::new();
+            let was = Where { season: Some(24), flags: 300, ..at(0) };
+            assert_eq!(s.look(1, 0, was), (true, true));
+            s.in_play();
+            assert_eq!(s.look(1, 0, Where { minutes: was.minutes + 5, ..was }), (false, true));
+            let now = Where { season: now.season.or(was.season), flags: if i == 2 { 2 } else { 300 }, ..now };
+            let now = if i == 1 { Where { minutes: was.minutes + 6, ..now } } else { now };
+            assert_eq!(s.look(1, 0, now), (true, false), "{now:?}");
+            // Until a clear.
+            assert_eq!(s.look(1, 0, Where { minutes: now.minutes + 1, ..now }), (false, false));
+            assert_eq!(s.look(1, 1, Where { minutes: now.minutes + 2, ..now }), (false, true));
+        }
+        // What goes on in a save is not going back: the clock and the season
+        // forward, a few flags taken away.
+        let mut s = Story::new();
+        assert_eq!(s.look(1, 0, at(0)), (true, true));
+        for (m, season, flags) in [(10, 0, 40), (20, 8, 45), (30, 9, 38)] {
+            assert_eq!(s.look(1, 0, Where { minutes: 1_000_000 + m, season: Some(season), flags }), (false, true));
+        }
+    }
+
+    /// Back to the title's menu, then a save loaded: the session's end
+    /// clears the flags (trusted); where it does not, the season stays.
+    #[test]
+    fn back_to_the_menu_and_a_save_loaded() {
+        for (clears, trusted) in [(1, true), (0, false)] {
+            let mut s = Story::new();
+            assert_eq!(s.look(1, 0, at(0)), (true, true));
+            s.in_play();
+            // The menu: the clock stands.
+            assert_eq!(s.look(1, clears, at(10)).1, true);
+            assert_eq!(s.look(2, clears, at(500)), (true, trusted));
+        }
     }
 
     /// A save of chapter 4 in play, then one of chapter 1 loaded: the flags
@@ -1666,7 +1763,7 @@ mod tests {
         let seasons = seasons();
         let (mut session, mut settled, mut story) = (Session::new(), Settled::default(), Story::new());
         let mut look = |minutes: i64, step: usize, active: [u32; 2], loads: u64, clears: u64| {
-            let (load, trusted) = story.look(loads, clears);
+            let (load, trusted) = story.look(loads, clears, Where { minutes, season: seasons.rank(active), flags: 40 });
             if load {
                 (session, settled) = (Session::new(), Settled::default());
             }
