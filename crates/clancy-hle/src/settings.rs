@@ -842,6 +842,105 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
     value
 }
 
+/// Every option of the settings file at `settings` with its value as kept: the choice its last
+/// line names, as the option lists it, or `default` for an option the file leaves out or gives
+/// a value the option does not take (as the menu reads it, an old key as its current one). For
+/// a run's record (`clancy benchmark`).
+pub fn kept_values(settings: &Path) -> Vec<(&'static str, String)> {
+    let text = read_text(settings).unwrap_or_default();
+    kept_values_in(&text)
+}
+
+fn kept_values_in(text: &str) -> Vec<(&'static str, String)> {
+    let file = file::File::parse(text);
+    let mut last: std::collections::HashMap<&str, &str> = Default::default();
+    for e in file.entries() {
+        last.insert(e.key, e.value);
+    }
+    SETTINGS
+        .iter()
+        .map(|s| {
+            let kept = last.get(s.key).and_then(|v| parse(s, v)).flatten();
+            (s.key, kept.map_or_else(|| "default".to_owned(), |i| s.choices[i].text.to_owned()))
+        })
+        .collect()
+}
+
+/// Writes `values` (an option's key and a value it takes, or `default`) into the settings file
+/// at `settings`, each on its key's line as the menu writes it, every comment kept; a file that
+/// is not there is made. Each is checked first: with a key or a value the options do not have,
+/// nothing is written and the error names them.
+pub fn write_values(settings: &Path, values: &[(String, String)]) -> Result<(), String> {
+    let text = match read_text(settings) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", settings.display())),
+    };
+    let text = with_values(&text, values)?;
+    std::fs::write(settings, text).map_err(|e| format!("{}: {e}", settings.display()))
+}
+
+fn with_values(text: &str, values: &[(String, String)]) -> Result<String, String> {
+    let mut file = file::File::parse(text);
+    let mut wrong = Vec::new();
+    let mut picked = Vec::new();
+    for (key, value) in values {
+        let key = key.trim();
+        let key = clancy_game::settings::renamed_key(key).unwrap_or(key);
+        match SETTINGS.iter().find(|s| s.key == key) {
+            None => wrong.push(format!("{key}: no such option")),
+            Some(s) => match parse(s, value.trim()) {
+                None => wrong.push(format!("{key}: no value {value}")),
+                Some(pick) => picked.push((s, pick.map_or("default", |i| s.choices[i].text))),
+            },
+        }
+    }
+    if !wrong.is_empty() {
+        return Err(wrong.join("; "));
+    }
+    for (s, value) in picked {
+        file.set(s.key, value, s.page);
+    }
+    Ok(file.text())
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::{SETTINGS, kept_values_in, with_values};
+
+    fn value(kept: &[(&str, String)], key: &str) -> String {
+        kept.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).unwrap()
+    }
+
+    #[test]
+    fn every_option_is_read_with_its_last_value_or_default() {
+        let text = "[picture]\nupscaler = FSR\nupscaler = dlss ; mine\nupscaler_mode = quality\nframe_rate = 7\n";
+        let kept = kept_values_in(text);
+        assert_eq!(kept.len(), SETTINGS.len());
+        assert_eq!(value(&kept, "upscaler"), "dlss");
+        assert_eq!(value(&kept, "upscaler_mode"), "quality");
+        // A value the option does not take, and a key left out.
+        assert_eq!(value(&kept, "frame_rate"), "default");
+        assert_eq!(value(&kept, "global_illumination_quality"), "default");
+    }
+
+    #[test]
+    fn values_are_written_on_their_lines_or_refused_together() {
+        let text = "; mine\n[picture]\nupscaler_mode = native ; kept\n";
+        let out = with_values(
+            text,
+            &[("upscaler_mode".into(), "Balanced".into()), ("global_illumination_quality".into(), "default".into())],
+        )
+        .unwrap();
+        assert!(out.starts_with("; mine\n[picture]\nupscaler_mode = balanced ; kept\n"), "{out}");
+        let kept = kept_values_in(&out);
+        assert_eq!(value(&kept, "upscaler_mode"), "balanced");
+        assert_eq!(value(&kept, "global_illumination_quality"), "default");
+        let err = with_values(text, &[("upscaler_mode".into(), "huge".into()), ("nothing".into(), "1".into())]).unwrap_err();
+        assert!(err.contains("upscaler_mode: no value huge") && err.contains("nothing: no such option"), "{err}");
+    }
+}
+
 #[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_reader, menu_value};

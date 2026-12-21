@@ -458,6 +458,8 @@ text and change nothing:
   prompts	1
   controls	1
   cost	1
+  benchmark	1
+  autoconfig	1
   ```
 
   `shader_threads`: `CLANCY_SHADER_THREADS`, the most threads that prepare
@@ -466,7 +468,8 @@ text and change nothing:
   prompt looks the settings catalog offers; `controls`: the `controls-*`
   commands below (for the variables, see
   [docs/environment-variables.md](docs/environment-variables.md)); `cost`:
-  the settings catalog's `cost` lines.
+  the settings catalog's `cost` lines; `benchmark` and `autoconfig`: the
+  commands of the same names below.
 The launcher reads and writes the layer's settings through `clancy.exe`, so
 that it and the menu over the game (F10) never disagree. Each prints UTF-8, one
 record a line, its fields apart by tabs; `--lang <tag>` (`en`, `de`, `es`,
@@ -546,6 +549,50 @@ clancy.exe controls-set --data '<data folder>' jump=Mouse4 'cover=Q, Mouse3'
 clancy.exe controls-set --data '<data folder>' profile=classic
 clancy.exe controls-reset --data '<data folder>' all
 ```
+
+Two commands measure the game and propose settings from what they measured:
+
+- `clancy benchmark [--seconds N] [--warmup S] [--route orbit|walk|still|<script>]
+  [--out <file>] [--timeout S] [--set key=value]... [--keep-data] -- <clancy run's
+  arguments>`: with the game's own environment (as the launcher starts it),
+  copies the title's data folder (its `temp` left out) to a folder of its own
+  and starts the game on the copy, so the player's saves are never written;
+  the pad plays the standard start (A every 3 s) and then the route (`orbit`:
+  the camera turns in place, the default; `walk`; `still`). From the first
+  frame of the world (500 draws or more) it waits the warm-up (20 s), measures
+  the stretch (60 s) and ends the game. The result goes to `--out` (else
+  `benchmarks\bench-<time>.txt` in the title's data folder) and to standard
+  output, then a `result <file>` line; the game's log and the frames' CSV go
+  beside it (`.log`, `.csv`). Exit code 0 when measured, else 1 with the
+  result's `status` saying why. `--set` changes the copy's settings for this
+  run only. `clancy benchmark --decode <code>` prints a share code's fields.
+
+  The result is `key<TAB>value` lines in UTF-8: `format clancy-benchmark`,
+  `version 1`, `clancy`, `commit`, `status` (`ok`, `no_world`, `exited`,
+  `stalled`, `no_frames`), the system (`card`, `vendor`, `card_vram_mb`,
+  `driver`, `cpu`, `threads`, `ram_mb`, `os`), the run (`route`, `seconds`,
+  `warmup_s`, `world_s`, `place`: a hash of the save it started from,
+  `console`, `resolution`, `config.<key>` for every option of the settings
+  file), then the figures (`fps_avg`, `fps_p1_low`: the slowest 1% of the
+  frames, `frame_ms_avg`, `frame_ms_p50`, `frame_ms_p99`, `hitches_50ms`,
+  `card_ms_avg`: the graphics queue's time a frame, `compute_ms_avg`,
+  `phase.1` to `phase.5`: the heaviest render phases as `<ms> <name>`,
+  `draws_p50`, `vram_used_max_mb`, `vram_budget_mb`, `ram_commit_max_mb`) and
+  `share_code` (`CLB1-...`: the card, the processor, the picture, the figures
+  and the place, no user, path or computer name). Frame rates are the title's
+  own frames: generated ones are not counted. Two results compare when they
+  have the same `place` and their `draws_p50` are within about 10%.
+- `clancy autoconfig --from <result> [--target-fps N] [--prefer quality|balanced]
+  [--measured-only] [--upscalers dlss,fsr]`: the settings that reach `N`
+  (default 30) frames a second, proposed and not written: `autoconfig 1`,
+  `target_fps`, `measured_fps`, `predicted_fps`, `reachable yes|no`, `basis
+  measured|estimated`, `limit gpu|cpu|cap`, then `set <key> <value> <was>
+  <basis> <reason>` for each change and `note <text>` lines. It cuts first
+  what saves the most card time for each point of picture, using the measured
+  costs of the settings catalog's table, estimated ones only after those and
+  marked so; the upscaler follows the card's maker (DLSS on NVIDIA RTX, FSR on
+  AMD and Intel, never FSR on NVIDIA nor DLSS on others); frame generation is
+  never turned on, and on in the result it is proposed off.
 
 ## Troubleshooting
 

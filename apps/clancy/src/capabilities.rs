@@ -23,6 +23,10 @@ pub(crate) const FEATURES: &[(&str, u32)] = &[
     ("controls", 1),
     // `cost` lines in the settings catalog: what each option costs (GPU, VRAM, CPU, RAM; format 1).
     ("cost", 1),
+    // `benchmark`: a measured run on a copy of the data, its result file and share code (format 1).
+    ("benchmark", 1),
+    // `autoconfig`: the settings proposed for a frame rate from a benchmark's result (format 1).
+    ("autoconfig", 1),
 ];
 
 /// The command's output: [`FEATURES`], a line each.
@@ -44,7 +48,10 @@ mod tests {
 
     #[test]
     fn one_line_per_feature_a_tab_between_name_and_version() {
-        assert_eq!(text(FEATURES), "shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\ncost\t1\n");
+        assert_eq!(
+            text(FEATURES),
+            "shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\ncost\t1\nbenchmark\t1\nautoconfig\t1\n"
+        );
         assert_eq!(text(&[("a", 1), ("b_c", 2)]), "a\t1\nb_c\t2\n");
         assert_eq!(text(&[]), "");
     }

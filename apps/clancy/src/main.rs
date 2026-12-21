@@ -30,6 +30,7 @@ macro_rules! eprintln {
 
 mod advisor;
 mod agility;
+mod bench;
 mod capabilities;
 mod census;
 mod constant_heap;
@@ -372,6 +373,62 @@ enum Command {
     /// Print what this executable can do, a line each: the feature's name and
     /// its version, separated by a tab. For the launcher.
     Capabilities,
+    /// Run the game for a short measured stretch on a copy of the data folder (the saves are
+    /// never touched), end it, and write the result (`key<TAB>value` lines: the build, the
+    /// card, the settings, the frame rates, the card's time and a code to share). With the
+    /// game's environment, as the launcher starts it; after `--`, `clancy run`'s arguments.
+    #[cfg(windows)]
+    Benchmark {
+        /// The measured stretch, in seconds.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(10..=600))]
+        seconds: u32,
+        /// From the world on screen to the measured stretch, in seconds.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(0..=300))]
+        warmup: u32,
+        /// What the pad does: orbit (the camera turns in place), walk, still, or an input
+        /// script's file.
+        #[arg(long, default_value = "orbit")]
+        route: String,
+        /// The result's file (default: the title's data folder, `benchmarks\bench-<time>.txt`).
+        /// The game's log and the frames' CSV go beside it (`.log`, `.csv`).
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// The longest wait for the world on screen, in seconds from the start (the pipelines
+        /// made at a first start can take long).
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u32).range(60..=7200))]
+        timeout: u32,
+        /// A setting for this run only, as `key=value` of the settings file (repeatable).
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        /// Keep the copy of the data folder and the run's files (their folder is printed).
+        #[arg(long)]
+        keep_data: bool,
+        /// Print the fields of a share code and stop.
+        #[arg(long, value_name = "CODE", conflicts_with_all = ["seconds", "warmup", "route", "out", "timeout", "set", "keep_data"])]
+        decode: Option<String>,
+        /// `clancy run`'s arguments (the title's executable first), after `--`.
+        #[arg(last = true)]
+        run_args: Vec<String>,
+    },
+    /// Propose the settings that reach a frame rate from a benchmark's result and the options'
+    /// costs, without writing them (`key<TAB>value` lines, a `set` line a change).
+    Autoconfig {
+        /// The frame rate to reach (the title's own frames; frame generation never counts).
+        #[arg(long, default_value_t = bench::autoconfig::DEFAULT_TARGET_FPS, value_parser = clap::value_parser!(u32).range(10..=240))]
+        target_fps: u32,
+        /// The benchmark's result file.
+        #[arg(long, value_name = "FILE")]
+        from: PathBuf,
+        /// quality: the render size last; balanced: the render size first.
+        #[arg(long, value_enum, default_value_t = bench::autoconfig::Prefer::Balanced)]
+        prefer: bench::autoconfig::Prefer,
+        /// Only options whose cost was measured; none by estimate.
+        #[arg(long)]
+        measured_only: bool,
+        /// The upscalers that run on this PC (dlss, fsr, dittosr; default: the card maker's).
+        #[arg(long, value_delimiter = ',', value_name = "LIST")]
+        upscalers: Option<Vec<String>>,
+    },
     /// Print the keys of the layer's mouse & keyboard (`controls.ini`): its profiles, its
     /// actions by section with their keys (built in, by profile and now), the key names
     /// it takes and the keys two actions share, in the display language (`--lang`). For the
@@ -685,6 +742,26 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Capabilities => capabilities::run(),
+        #[cfg(windows)]
+        Command::Benchmark { decode: Some(code), .. } => {
+            for (key, value) in bench::result::decode(&code).map_err(anyhow::Error::msg)? {
+                println!("{key}\t{value}");
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::Benchmark { seconds, warmup, route, out, timeout, set, keep_data, decode: None, run_args } => {
+            bench::run(bench::Options { seconds, warmup, route, out, timeout, set, keep_data, run_args })
+        }
+        Command::Autoconfig { target_fps, from, prefer, measured_only, upscalers } => {
+            use anyhow::Context;
+            let text = std::fs::read_to_string(&from).with_context(|| format!("reading {}", from.display()))?;
+            let result = bench::result::BenchResult::parse(&text).map_err(anyhow::Error::msg)?;
+            let ask = bench::autoconfig::Ask { target_fps: target_fps.into(), prefer, measured_only, upscalers };
+            let proposal = bench::autoconfig::propose(&result, &ask).map_err(anyhow::Error::msg)?;
+            print!("{}", bench::autoconfig::text(&proposal));
+            Ok(())
+        }
         Command::ControlsCatalog { place } => {
             match controls_path(place).and_then(|path| clancy_hle::controls::catalog(&path)) {
                 Ok(text) => print!("{text}"),
@@ -855,6 +932,34 @@ mod tests {
     fn capabilities_takes_no_arguments() {
         assert!(Cli::try_parse_from(["clancy", "capabilities"]).is_ok());
         assert!(Cli::try_parse_from(["clancy", "capabilities", "extra"]).is_err());
+    }
+
+    #[test]
+    fn autoconfig_aims_at_30_fps_unless_told() {
+        let Ok(Cli { command: super::Command::Autoconfig { target_fps, measured_only, .. }, .. }) =
+            Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt"])
+        else {
+            panic!("autoconfig with a result only");
+        };
+        assert_eq!((target_fps, measured_only), (30, false));
+        let parsed = Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "60", "--prefer", "quality", "--upscalers", "dlss,fsr"]);
+        assert!(parsed.is_ok());
+        assert!(Cli::try_parse_from(["clancy", "autoconfig", "--target-fps", "60"]).is_err(), "a result is needed");
+        assert!(Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "5"]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn benchmark_takes_its_options_and_clancy_runs_after_two_dashes() {
+        let parsed = Cli::try_parse_from(["clancy", "benchmark", "--seconds", "30", "--route", "walk", "--out", "b.txt", "--set", "upscaler_mode=quality", "--", "G:\\g\\game_scarlett_master.exe", "--console", "series-x"]);
+        let Ok(Cli { command: super::Command::Benchmark { seconds, warmup, route, run_args, set, .. }, .. }) = parsed else {
+            panic!("benchmark's options");
+        };
+        assert_eq!((seconds, warmup, route.as_str(), set.len()), (30, 20, "walk", 1));
+        assert_eq!(run_args, ["G:\\g\\game_scarlett_master.exe", "--console", "series-x"]);
+        assert!(Cli::try_parse_from(["clancy", "benchmark", "--seconds", "5"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x", "--seconds", "30"]).is_err());
     }
 
     #[cfg(windows)]
