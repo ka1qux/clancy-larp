@@ -238,7 +238,10 @@ pub fn install(blake3_hex: &str, base: usize) {
     for r in &READS {
         // SAFETY: code of the retail image (its hash), mapped at `base`; read only.
         let found = unsafe { std::slice::from_raw_parts((base + r.at - 5) as *const u8, 5 + 6 + FULL_TEST.len()) };
-        if found[..5] != r.lock_call || found[5..11] != r.bytes || found[11..] != FULL_TEST {
+        // SAFETY: as above: the lock put in `rcx` for the call, in the register the stub reads.
+        let set = unsafe { std::slice::from_raw_parts((base + r.lock_set) as *const u8, 3) };
+        let set_ok = set == if r.lock_in_rdi { [0x48, 0x89, 0xF9] } else { [0x48, 0x89, 0xD9] };
+        if !set_ok || found[..5] != r.lock_call || found[5..11] != r.bytes || found[11..] != FULL_TEST {
             tracing::warn!("render phases: the code at title+{:#x} is {found:02x?}, not the code read; nothing placed ({SWITCH})", r.at);
             return;
         }
