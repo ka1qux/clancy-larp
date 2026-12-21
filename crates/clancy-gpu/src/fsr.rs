@@ -200,6 +200,55 @@ pub fn version(library: ffx::Library) -> Option<String> {
     })
 }
 
+/// The settings' FSR 4 model row (`fsr4_model`) asks for `value` (0 or `None` the runtime's own
+/// pick, 1 INT8, 2 INT8 for RX 6000, 3 Lite): taken when FSR is made ready, at start;
+/// `CLANCY_FSR4_MODEL` wins over it.
+pub fn ask_fsr4_model(value: Option<u32>) {
+    crate::fsr4model::ask(value);
+}
+
+/// Whether the FSR 4 model row is shown at all: on an AMD card only, by its own vendor id (never
+/// offered on another card, nor before the device is made).
+pub fn fsr4_model_offered() -> bool {
+    crate::host::host_if_initialized().is_some_and(|h| h.is_amd())
+}
+
+/// Why the FSR 4 model row does nothing as things stand (a message key), `None` when it does:
+/// [`fsr4_model_unused_why`] for the host card, the upscaler answering and FSR's version.
+pub fn fsr4_model_unused() -> Option<&'static str> {
+    let amd = crate::host::host_if_initialized().is_some_and(|h| h.is_amd());
+    let fsr = crate::dlss::upscaler() == crate::dlss::FSR;
+    let fsr3 = match running_version(ffx::Library::Amd) {
+        Some(v) => v.starts_with('3'),
+        None => std::env::var("CLANCY_FSR_VERSION").is_ok_and(|v| v.trim().starts_with('3')),
+    };
+    fsr4_model_unused_why(crate::fsr4model::applies(amd, crate::amdgen::host()), fsr, fsr3)
+}
+
+/// [`fsr4_model_unused`] from its parts: an AMD RX 6000, 7000 or 9000 card (`card`), FSR the
+/// upscaler (`fsr`), FSR 3 its version (`fsr3`, the launcher's FSR 3.1 or `CLANCY_FSR_VERSION=3`).
+pub(crate) fn fsr4_model_unused_why(card: bool, fsr: bool, fsr3: bool) -> Option<&'static str> {
+    if !card {
+        Some("status.fsr4_model_card")
+    } else if !fsr {
+        Some("status.fsr4_model_upscaler")
+    } else if fsr3 {
+        Some("status.fsr4_model_fsr3")
+    } else {
+        None
+    }
+}
+
+/// For the settings menu: why the FSR 4 model row does nothing, or that the model asked for is
+/// not the one running in this run; empty with nothing to say.
+pub fn fsr4_model_status() -> String {
+    match fsr4_model_unused() {
+        Some(key) => clancy_core::i18n::text(key).to_owned(),
+        None if crate::fsr4model::not_used() => clancy_core::i18n::text("status.fsr4_model_not_used").to_owned(),
+        None => String::new(),
+    }
+}
+
 /// The upscaler version asked for when `CLANCY_FSR_VERSION` is not set (`amd`: AMD's runtime on
 /// an AMD host): FSR 3 on an RDNA 1 card; FSR 4 on RDNA 2 and RDNA 3 (RX 6000, RX 7000), where the
 /// runtime offers it but does not pick it by itself; else none (the newest the runtime offers,
@@ -862,6 +911,18 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_fsr4_model_row_says_why_it_does_nothing() {
+        assert_eq!(super::fsr4_model_unused_why(true, true, false), None);
+        assert_eq!(super::fsr4_model_unused_why(false, true, false), Some("status.fsr4_model_card"));
+        assert_eq!(super::fsr4_model_unused_why(false, false, true), Some("status.fsr4_model_card"), "the card first");
+        assert_eq!(super::fsr4_model_unused_why(true, false, false), Some("status.fsr4_model_upscaler"));
+        assert_eq!(super::fsr4_model_unused_why(true, true, true), Some("status.fsr4_model_fsr3"));
+        for key in ["status.fsr4_model_card", "status.fsr4_model_upscaler", "status.fsr4_model_fsr3", "status.fsr4_model_not_used"] {
+            assert!(clancy_core::i18n::lookup(key).is_some(), "{key}");
+        }
+    }
+
     use super::{Gap, default_version, past_maxima, sizes_fit, parse_pre_exposure, parse_without_auto_exposure};
     use crate::amdgen::AmdGen;
     use crate::ffx;

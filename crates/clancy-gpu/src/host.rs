@@ -2322,8 +2322,9 @@ pub fn on_frame_thread(start: fn()) {
 
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the mip handles' thread that makes their
-/// textures ahead, the frame pacer. The layer's other
+/// workers, the texture thread, the mip handles' threads that make their
+/// textures ahead and their burst helpers (`crate::mips`), the frame pacer.
+/// The layer's other
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
@@ -2763,8 +2764,24 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
 }
 
-pub(crate) fn host() -> Option<&'static Host> {
+/// How often a test's own thread asked for the host device ([`host`],
+/// [`select_host_adapter`]), made then or before: for what must run without one.
+#[cfg(test)]
+pub(crate) mod device_asked {
+    thread_local!(static TIMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
 
+    pub(super) fn note() {
+        TIMES.set(TIMES.get() + 1);
+    }
+
+    pub(crate) fn times() -> u32 {
+        TIMES.get()
+    }
+}
+
+pub(crate) fn host() -> Option<&'static Host> {
+    #[cfg(test)]
+    device_asked::note();
     HOST.get_or_init(|| match create() {
         Ok(host) => {
             // Said once at the start: whether the layer keeps less on a PC
@@ -3625,6 +3642,28 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     adapter_identity(&desc, &identity_name, driver, pix)
 }
 
+/// The blob folders' names (`pipeline::blobs::windows_scope`, plain mode) of
+/// this PC's hardware cards with their drivers, in the order the host
+/// device's choice tries them ([`select_host_adapter`]: high performance
+/// first), from DXGI alone: no device is made. For `clancy preload-status`.
+pub(crate) fn adapter_scopes() -> Vec<String> {
+    // SAFETY: the factory and plain queries of the adapters it lists.
+    let Ok(factory) = (unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }) else {
+        return Vec::new();
+    };
+    let mut scopes = Vec::new();
+    let mut idx = 0u32;
+    // SAFETY: as above.
+    while let Ok(adapter) = unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter3>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) } {
+        idx += 1;
+        // Software and remote adapters have no identity (`adapter_identity`).
+        if let Some(identity) = windows_pipeline_identity(&adapter, false) {
+            scopes.push(crate::pipeline::windows_scope(&identity));
+        }
+    }
+    scopes
+}
+
 // A display-less adapter still has a stable DXGI description. Prefix it so
 // it cannot collide with a display path; the identity also hashes its PCI IDs.
 fn adapter_identity_name(
@@ -4189,6 +4228,8 @@ pub(crate) fn chosen_card() -> Option<(u32, String)> {
 /// [`create_host_device`]'s choice: the device and, where the enumeration
 /// gave it, its adapter's description.
 unsafe fn select_host_adapter() -> windows::core::Result<(ID3D12Device, Option<DXGI_ADAPTER_DESC1>)> {
+    #[cfg(test)]
+    device_asked::note();
     let mut last_err: Option<windows::core::Error> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
@@ -9820,14 +9861,9 @@ impl Host {
                 });
             }
             for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                let (to, from) = (&send.copy.buffer, &send.upload);
+                copies.extend(send.copies().map(|(offset, at, len)| CopyRef { class, to, from, offset, at, len }));
             }
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
@@ -9952,13 +9988,17 @@ impl Host {
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
                 .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
+                .flat_map(|send| {
+                    let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                    let (to, from) = (&send.copy.buffer, &send.upload);
+                    send.copies().map(move |(offset, at, len)| CopyUp {
+                        class,
+                        to: to.clone(),
+                        from: from.clone(),
+                        offset,
+                        at,
+                        len,
+                    })
                 })
                 .collect();
             self.copy_send(number, &copies);
@@ -10500,6 +10540,8 @@ impl Host {
             return;
         }
         let _zone = clancy_tracy::zone!("mips: the handles' copies");
+        // A large burst: helpers make its textures from the back meanwhile.
+        crate::mips::burst(&ops);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
@@ -17154,6 +17196,7 @@ impl Meter {
         self.line_frames += 1;
         crate::metrics::presented(crate::frame::current());
         crate::ab::presented(|_, _, _| {});
+        crate::cpucounts::presented();
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
@@ -18764,6 +18807,7 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            crate::preloadwindow::minimize(crate::preloadwindow::Step::SwapChain);
             // Apply startup display mode (`CLANCY_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -18773,6 +18817,8 @@ impl Host {
                 .trim()
                 .to_ascii_lowercase();
             match display_mode.as_str() {
+                // A preload run's minimized window stays as the title made it.
+                _ if crate::preloadwindow::wanted() => {}
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),

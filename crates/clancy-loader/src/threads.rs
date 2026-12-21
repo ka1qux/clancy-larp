@@ -147,7 +147,8 @@ extern "C" fn detach_all() {
     }
 }
 
-/// Ends this process when the title images do not detach in time. It does
+/// Ends this process when the title images do not detach in time, with 1
+/// unless the run said its work was done (`clancy_core::exitcode`). It does
 /// not use the heap or any lock: a thread that ended can hold them.
 fn end_process() {
     // Bounded, with no lock and no allocation.
@@ -156,7 +157,7 @@ fn end_process() {
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(
             windows_sys::Win32::System::Threading::GetCurrentProcess(),
-            1,
+            clancy_core::exitcode::if_cut(),
         )
     };
 }

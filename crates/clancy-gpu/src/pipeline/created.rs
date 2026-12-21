@@ -1229,6 +1229,131 @@ pub(crate) fn read_listed(
     Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
 }
 
+/// The listed creations in `dir` that a preload run makes (each of their
+/// shaders stored), the keys each can have, and how many records name a
+/// shader the store lacks (never made: [`read_listed`] passes them over).
+/// Reads the files as [`read_listed`] does, makes no `Pending` and translates
+/// nothing: what `clancy preload-status` counts (`super::prepare`). Missing
+/// files: none.
+///
+/// A key follows the host in one thing, whether it refuses a target's format
+/// (`crate::resource::target_format`), which only its device says. No device is
+/// made here: a creation with such a target has a key for each answer, and the
+/// run's own is among them. Any other has one.
+pub(crate) fn listed_keys(dir: &Path) -> io::Result<(Vec<Vec<String>>, u64)> {
+    let stored: HashSet<u64> = {
+        let bytes = read_or_empty(&dir.join(SHADERS_FILE))?;
+        let mut stored = HashSet::new();
+        visit_shaders(&bytes, |full, _| {
+            stored.insert(short_hash(full));
+        });
+        stored
+    };
+    let list = list_bytes_in(dir)?;
+    let mut states: HashMap<&[u8], Vec<Described>> = HashMap::new();
+    let (mut seen, mut creations, mut without_shader) = (HashSet::new(), Vec::new(), 0);
+    visit_listed(&list, |listed| {
+        if !listed.shaders().iter().all(|(_, hash)| stored.contains(hash)) {
+            without_shader += 1;
+            return;
+        }
+        let keys: Vec<String> = match listed.state {
+            Some(raw) => {
+                states.entry(raw).or_insert_with(|| every_description(raw)).iter().map(|d| listed.key_with(Ok(d))).collect()
+            }
+            None => vec![listed.key_with(Err(""))],
+        };
+        if seen.insert(keys[0].clone()) {
+            creations.push(keys);
+        }
+    });
+    Ok((creations, without_shader))
+}
+
+/// The descriptions the state in `raw` can have, one for each answer a host
+/// can give on its targets' formats ([`listed_keys`]), without asking one.
+fn every_description(raw: &[u8]) -> Vec<Described> {
+    use crate::resource::{REFUSALS, assuming_refused};
+    let describe = |refused| assuming_refused(refused, || decode_graphics_state(raw).describe());
+    let (first, asked) = describe(0);
+    let mut texts = vec![first];
+    for refused in REFUSALS.skip(1).filter(|refused| refused & !asked == 0) {
+        let (text, _) = describe(refused);
+        if !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    texts.into_iter().map(Described::new).collect()
+}
+
+#[cfg(test)]
+pub(super) fn write_test_list(dir: &Path, made: usize, missing: usize) -> Vec<String> {
+    let (mut list, mut shaders) = (TAG.to_vec(), SHADERS_TAG.to_vec());
+    let mut keys = Vec::new();
+    for i in 0..made + missing {
+        let container = format!("container {i}").into_bytes();
+        let short = short_hash(blake3::hash(&container));
+        if i < made {
+            shaders.extend_from_slice(&(container.len() as u32).to_le_bytes());
+            shaders.extend_from_slice(&container);
+            let hex = hex_u64(short);
+            keys.push(super::make::key_of_described([("compute", std::str::from_utf8(&hex).unwrap())].into_iter(), ""));
+        }
+        let compute = STAGES.iter().position(|&s| s == "compute").unwrap() as u8;
+        let mut body = vec![1, compute];
+        body.extend_from_slice(&short.to_le_bytes());
+        body.push(0);
+        list.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        list.extend_from_slice(&body);
+    }
+    std::fs::write(dir.join(FILE), list).unwrap();
+    std::fs::write(dir.join(SHADERS_FILE), shaders).unwrap();
+    keys
+}
+
+/// A list in `dir` of one pixel creation for each of `targets`, drawing to one
+/// target of that DXGI format, all with one stored shader and every other
+/// subobject type the graphics state reads.
+#[cfg(test)]
+pub(super) fn write_target_list(dir: &Path, targets: &[u32]) {
+    let container = b"a pixel container";
+    let mut shaders = SHADERS_TAG.to_vec();
+    shaders.extend_from_slice(&(container.len() as u32).to_le_bytes());
+    shaders.extend_from_slice(container);
+    let mut list = TAG.to_vec();
+    for &format in targets {
+        let pixel = STAGES.iter().position(|&s| s == "pixel").unwrap() as u8;
+        let mut body = vec![1, pixel];
+        body.extend_from_slice(&short_hash(blake3::hash(container)).to_le_bytes());
+        body.push(1);
+        // `D3D12_RT_FORMAT_ARRAY` (subobject type 15): eight formats, then their count.
+        body.extend_from_slice(&15u32.to_le_bytes());
+        body.extend_from_slice(&36u32.to_le_bytes());
+        for field in [format, 0, 0, 0, 0, 0, 0, 0, 1] {
+            body.extend_from_slice(&field.to_le_bytes());
+        }
+        let mut subobject = |kind: u32, data: &[u8]| {
+            body.extend_from_slice(&kind.to_le_bytes());
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        };
+        for kind in [8, 9, 10, 11, 13, 14, 17, 21] {
+            subobject(kind, &[0; 336]);
+        }
+        // A depth buffer of `D24_UNORM_S8_UINT`.
+        subobject(16, &45u32.to_le_bytes());
+        // One element of the input layout: its name, then its six fields.
+        let mut layout = [1u32, 1].iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        layout.push(b'P');
+        layout.extend([0u32, 28, 0, 0, 0, 0].iter().flat_map(|f| f.to_le_bytes()));
+        subobject(INPUT_LAYOUT, &layout);
+        list.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        list.extend_from_slice(&body);
+    }
+    std::fs::write(dir.join(FILE), list).unwrap();
+    std::fs::write(dir.join(SHADERS_FILE), shaders).unwrap();
+}
+
 #[cfg(test)]
 fn parse(bytes: &[u8]) -> (Vec<Listed<'_>>, u64) {
     let mut records = Vec::new();

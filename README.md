@@ -458,6 +458,8 @@ text and change nothing:
   prompts	1
   controls	1
   cost	1
+  save_import	1
+  preload_progress	1
   xess_mfg	1
   ```
 
@@ -467,9 +469,47 @@ text and change nothing:
   prompt looks the settings catalog offers; `controls`: the `controls-*`
   commands below (for the variables, see
   [docs/environment-variables.md](docs/environment-variables.md)); `cost`:
-  the settings catalog's `cost` lines; `xess_mfg`: `CLANCY_XESS_FG` takes `3`
-  and `4` on any card (Intel's limit lifted in memory,
-  `CLANCY_XESS_FG_UNLOCK`), and the multiplier changes while the game runs.
+  the settings catalog's `cost` lines; `save_import`: the `save-import`
+  command below (format 1); `preload_progress`: the preload run's
+  progress and stop files and `preload-status`, below; `xess_mfg`:
+  `CLANCY_XESS_FG` takes `3` and `4` on any card (Intel's limit lifted in
+  memory, `CLANCY_XESS_FG_UNLOCK`), and the multiplier changes while the game
+  runs.
+- `clancy.exe preload-status [--data <dir>] [--cache <dir>]`: what a preload
+  run (`CLANCY_PRELOAD=1`) would make, from the cache's files alone, in a few
+  seconds and with no device (DXGI only lists the cards and their drivers).
+  `--data` and `--cache` stand for `CLANCY_DATA_DIR` and `CLANCY_CACHE_DIR`;
+  the pipelines' folder is then the one the game uses. Exit code 0 (1 when the
+  list cannot be read). It prints:
+
+  ```text
+  total	85012
+  pending	85012
+  reason	new-driver
+  scope	blobs-windows-v1-<card>-<driver>-plain
+  without_shader	0
+  unmade	0
+  ```
+
+  `total`: the listed pipelines a preload makes; `pending`: those without a
+  compiled blob for this card, its driver and this `clancy.exe`; `reason`:
+  `no-list`, `ready`, `partial`, `new-driver`, `new-card`, `new-build` (another
+  `clancy.exe` made the cache: every pipeline is gone through again, most found
+  on disk when the translations did not change), `no-adapter` or `wine` (both
+  count everything); `unmade`: listed pipelines without a blob that a
+  preload is not to be run for, not in `pending`: those no run makes (left out
+  on this card, `warm-bad.txt`, not translated, an empty blob from the driver),
+  and those three whole preload runs of this `clancy.exe`, card and driver
+  failed to make for a reason that could have passed (no memory, a crash of
+  the driver's compiler). It does not
+  see a change of a `CLANCY_` variable a pipeline's description follows nor
+  an update of the D3D12 runtime: the next game makes those pipelines again.
+- A preload run writes `<CLANCY_DATA_DIR>\logs\prepare-progress.txt` about once
+  a second, whole (a temporary file renamed over it): `made`, `total`, `phase`
+  (`listing`, `compiling`, `flushing`), `done` (`0`, `1` in its last write),
+  `failed` and `stopped`, a line each with a tab. A file
+  `<CLANCY_DATA_DIR>\logs\prepare-stop` makes it save what is made and leave
+  within a few seconds with exit code 79; the file is deleted.
 The launcher reads and writes the layer's settings through `clancy.exe`, so
 that it and the menu over the game (F10) never disagree. Each prints UTF-8, one
 record a line, its fields apart by tabs; `--lang <tag>` (`en`, `de`, `es`,
@@ -548,6 +588,56 @@ clancy.exe --lang pt-BR controls-catalog --data '<data folder>'
 clancy.exe controls-set --data '<data folder>' jump=Mouse4 'cover=Q, Mouse3'
 clancy.exe controls-set --data '<data folder>' profile=classic
 clancy.exe controls-reset --data '<data folder>' all
+```
+
+- `clancy save-import <zip, folder or file> [--data <dir>] [--backups <dir>] [--dry-run]`:
+  installs a story save from another console as a new slot. It takes the
+  zip or folder of a PlayStation 5 save tool (the decrypted file, the one
+  that starts with `JSAV`; the original header beside it gives the slot its
+  name and completion), or an Xbox Series save: its data file (starts with
+  `ASAV`) or a folder of containers (each container's newest `v<N>`). An
+  Xbox save stays as it is, encrypted or not (the game's keys are in the
+  game, the same on every console); a decrypted one is packed and given its
+  three checksums. The save goes to the first free story slot (`SARC0000` to
+  `SARC0014`; 15 is the autosave's) under the title's saves in the data
+  folder (`--data`, else `CLANCY_DATA_DIR`), dated now so the game sees it
+  as the newest; nothing is overwritten. Before writing, the title's
+  `saves` and `storage` are copied to `import-<stamp>` in `--backups` (else
+  `backups` beside the data folder), which nothing removes (the launcher's
+  rotation keeps only its five newest `saves-*`). The game goes on from the
+  imported save, and its next autosave writes over the autosave there now
+  (`SARC0015`): the output then says so in a `note` line, which the
+  launcher shows; the autosave before it stays in the backup. The source is
+  only read: a zip is read in memory, never extracted, and its links,
+  encrypted entries and names outside it are passed over (two entries of
+  one name refuse it); a folder's links are not followed, nor are versions
+  never committed (`v<N>.new`) or containers being deleted (`.gone`) taken.
+  Close the game first. It prints, one record a line, its fields apart by
+  tabs: `dry_run 1` (with `--dry-run`, which writes nothing), `source
+  <path>`, `skipped <entry> <why>`, `found <entry> <kind> <name>
+  <completion>` (kind `ps5_decrypted`, `ps5_plain`, `xbox_plain` or
+  `xbox_encrypted`), `backup <folder>` (`-` with no saves to keep), `note
+  autosave <text>` (when the autosave's slot holds a save), `slot
+  <container> <folder>` and `done <count>`, and exits with 0. On failure it
+  prints `error <code> <reason in English>` and exits with 1, no slot left
+  written (a slot installed before a later one failed is removed again):
+
+| Code | Meaning |
+|---|---|
+| `not_found` | The path given is not there |
+| `read` | A file or folder of the source cannot be read |
+| `zip` | The archive is not a zip it reads, or is damaged |
+| `no_save` | No story save in the source |
+| `encrypted` | Only encrypted saves it cannot open (a PlayStation 5 save not yet decrypted) |
+| `bad_save` | A story save whose own checks fail |
+| `no_free_slot` | Fewer free story slots than saves to install |
+| `config` | The data folder cannot be found (`CLANCY_DATA_DIR`, `clancy.toml`), or several folders of saves with none the game's own |
+| `backup` | The saves could not be backed up; nothing installed |
+| `write` | A slot could not be written |
+
+```powershell
+clancy.exe save-import --data '<data folder>' --dry-run 'D:\PS5\save.zip'
+clancy.exe save-import --data '<data folder>' 'D:\PS5\save.zip'
 ```
 
 ## Troubleshooting

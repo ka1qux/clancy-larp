@@ -23,6 +23,9 @@ pub const STATUS_COMMAND: &str = "preload-status";
 /// The variable that has the preload minimise the game's window once it makes pipelines (hiding it
 /// is not safe: the game's swap chain is made in it), and its value.
 pub const WINDOW_VAR: (&str, &str) = ("CLANCY_PRELOAD_WINDOW", "minimized");
+/// Whether the window is asked to be minimised: not until that is seen to work in the game.
+#[cfg_attr(test, allow(dead_code))]
+pub const MINIMIZE: bool = false;
 /// The preload's exit when it left on [`STOP_FILE`] (what it made kept): no failure.
 pub const EXIT_STOPPED: i32 = 79;
 
@@ -215,6 +218,45 @@ impl Prepared {
     }
 }
 
+/// The preparations in a row, all from PLAY, that made nothing less to make, before PLAY stops doing
+/// it by itself (Support's button still does).
+const MOST_TRIES: u32 = 2;
+
+/// What `launcher.ini` keeps of them (`prepare_tries`): how many, what was left to make at the start of
+/// the last (`-`: not said) and what for ([`Prepared::text`]), as `count|pending|what`.
+struct Tries {
+    count: u32,
+    pending: Option<u64>,
+    what: String,
+}
+
+fn tries(text: &str) -> Option<Tries> {
+    let mut parts = text.splitn(3, SEP);
+    let count = parts.next()?.trim().parse().ok()?;
+    let pending = parts.next()?.trim().parse().ok();
+    Some(Tries { count, pending, what: parts.next()?.trim().to_owned() })
+}
+
+/// Whether there is less to make than before (not known: no).
+fn fell(before: Option<u64>, now: Option<u64>) -> bool {
+    matches!((before, now), (Some(b), Some(n)) if n < b)
+}
+
+/// `prepare_tries` after a preparation for `what` that began with `pending` to make and was not
+/// skipped; `kept` as it was.
+pub fn tried(kept: &str, what: &Prepared, pending: Option<u64>) -> String {
+    let count = match tries(kept) {
+        Some(t) if t.what == what.text() && !fell(t.pending, pending) => t.count.saturating_add(1),
+        _ => 1,
+    };
+    format!("{count}{SEP}{}{SEP}{}", pending.map_or_else(|| "-".to_owned(), |p| p.to_string()), what.text())
+}
+
+/// Whether PLAY prepares no more by itself for `what`: [`MOST_TRIES`] in a row left as much to make.
+pub fn stuck(kept: &str, what: &Prepared, pending: Option<u64>) -> bool {
+    tries(kept).is_some_and(|t| t.count >= MOST_TRIES && t.what == what.text() && !fell(t.pending, pending))
+}
+
 /// What PLAY does about the shaders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Due {
@@ -293,6 +335,26 @@ pub fn minutes(left: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two preparations in a row that leave as much to make stop PLAY's own; less to make, another
+    /// version, key or driver begins the count again.
+    #[test]
+    fn a_preparation_that_makes_nothing_is_not_repeated_for_ever() {
+        let what = Prepared { version: "2.0.0".into(), key: "manifest k.1".into(), driver: "32.0 RX".into() };
+        let next = Prepared { version: "2.0.1".into(), ..what.clone() };
+        let one = tried("", &what, Some(300));
+        assert!(!stuck("", &what, Some(300)) && !stuck(&one, &what, Some(300)));
+        let two = tried(&one, &what, Some(300));
+        assert!(stuck(&two, &what, Some(300)) && stuck(&two, &what, Some(400)));
+        assert!(!stuck(&two, &what, Some(299)), "less to make: worth another");
+        assert!(!stuck(&two, &next, Some(300)), "another version");
+        let less = tried(&one, &what, Some(120));
+        assert!(!stuck(&less, &what, Some(120)), "it fell: counted from one again");
+        // A clancy.exe that does not say what is left.
+        let two = tried(&tried("", &what, None), &what, None);
+        assert!(stuck(&two, &what, None));
+        assert!(!stuck("x", &what, None) && !stuck("2|5", &what, Some(5)));
+    }
 
     fn now(version: &str, key: &str, driver: &str) -> Prepared {
         Prepared { version: version.into(), key: key.into(), driver: driver.into() }

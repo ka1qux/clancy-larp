@@ -838,12 +838,12 @@ pub(crate) fn ready(
             if each == 2 {
                 count(W_REFRESHED, len);
                 c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
-            } else if c.shadow.uploaded() {
+            } else if let Some(object) = c.shadow.uploaded_object() {
                 // A buffer object the title made for the CPU to write and the
                 // GPU to read: that a program storing by address could reach
                 // its copy through the directory is not a write of it
-                // (counted).
-                crate::bufobj::directory_declared();
+                // (counted; it goes up whole from now on).
+                crate::bufobj::directory_declared(object);
             } else {
                 c.shadow.gpu_writes(list, start, len);
             }

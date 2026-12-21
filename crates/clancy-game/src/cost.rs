@@ -223,6 +223,13 @@ pub const COSTS: &[Cost] = &[
     measured("upscaler_mode", "balanced", [H, H, N, N], "upscaler_mode", "run_delta", &[-7.0, -23.1, -1402.0]),
     measured("upscaler_mode", "performance", [M, M, N, N], "upscaler_mode", "run_delta", &[-7.4, -24.5, -2076.0]),
     measured("upscaler_mode", "ultra performance", [N, N, N, N], "upscaler_mode", "run_delta", &[-10.3, -34.1, -2325.0]),
+    // The upscaling pass on one RX 7800 XT at 2560x1440, FSR at native (night of 21/12, two runs
+    // each): INT8 2.24 ms, INT8 for RX 6000 1.59, Lite 0.95, FSR 3 0.89. No RX 6000 card measured;
+    // levels over Lite, the cheapest.
+    measured("fsr4_model", ANY, [M, N, N, N], "upscaler_model", "fsr4_pass", &[2.24, 0.89]),
+    measured("fsr4_model", "int8", [M, N, N, N], "upscaler_model", "fsr4_pass", &[2.24, 0.89]),
+    measured("fsr4_model", "int8-rdna2", [L, N, N, N], "upscaler_model", "fsr4_pass", &[1.59, 0.89]),
+    measured("fsr4_model", "lite", [N, N, N, N], "upscaler_model", "fsr4_pass", &[0.95, 0.89]),
     all("dlss_rr", [M, L, N, N], "ray_reconstruction"),
     est("dlss_rr", "off", [N, N, N, N], "ray_reconstruction"),
     all("title_denoisers", [L, N, N, N], "denoisers"),

@@ -69,6 +69,9 @@ pub fn run(
     ));
     let images = cfg.cache_subdir("images")?;
     clancy_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    // A preload run (`CLANCY_PRELOAD=1`): its progress for the launcher and its stop request,
+    // in the data folder's `logs` (nothing in any other run).
+    clancy_gpu::pipeline::prepare::watch(cfg.data_dir.join("logs"));
     // Our replacement shaders, before the title starts.
     clancy_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.

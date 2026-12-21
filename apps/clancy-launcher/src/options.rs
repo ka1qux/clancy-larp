@@ -389,6 +389,7 @@ pub fn managed(s: &Settings) -> Vec<&'static str> {
         "texture_upgrades_a_frame",
         "first_person",
         "vsync",
+        "weather_fix",
         // menu_style.ini, at each Play.
         "display_mode",
         "output",
@@ -400,7 +401,6 @@ pub fn managed(s: &Settings) -> Vec<&'static str> {
         // By variable or the command line.
         "sensitivity",
         "invert_y",
-        "weather_fix",
         "stream_budget",
     ];
     if s.on("quality_ultra") {

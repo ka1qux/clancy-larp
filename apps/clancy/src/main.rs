@@ -53,9 +53,11 @@ mod photodump;
 mod pieces;
 mod record_pool;
 mod run;
+mod save_import;
 mod shader;
 mod shader_manifest;
 mod subrender;
+mod tablewriters;
 #[cfg(windows)]
 mod tdr_cmd;
 mod translate;
@@ -372,6 +374,19 @@ enum Command {
     /// Print what this executable can do, a line each: the feature's name and
     /// its version, separated by a tab. For the launcher.
     Capabilities,
+    /// Print how many pipelines a preload run (`CLANCY_PRELOAD=1`) makes and how many of them
+    /// have no compiled blob for this card, its driver and this executable yet (`total`,
+    /// `pending`, a line each with a tab), from the cache's files alone: no game, no device.
+    /// For the launcher.
+    PreloadStatus {
+        /// The data folder the game runs with (its settings name the pipelines' folder), in
+        /// place of `CLANCY_DATA_DIR`.
+        #[arg(long, value_name = "DIR")]
+        data: Option<PathBuf>,
+        /// The cache folder the game runs with, in place of `CLANCY_CACHE_DIR`.
+        #[arg(long, value_name = "DIR")]
+        cache: Option<PathBuf>,
+    },
     /// Print the keys of the layer's mouse & keyboard (`controls.ini`): its profiles, its
     /// actions by section with their keys (built in, by profile and now), the key names
     /// it takes and the keys two actions share, in the display language (`--lang`). For the
@@ -397,6 +412,25 @@ enum Command {
         place: ControlsPlace,
         #[arg(value_name = "ACTION|all")]
         action: String,
+    },
+    /// Install a story save from a PlayStation 5 save tool (its zip or folder: the decrypted
+    /// file that starts with `JSAV`) or from the Xbox (a data blob that starts with `ASAV`, or a
+    /// folder of containers) as a new slot of the title's saves, after a backup of them. Nothing
+    /// is overwritten. Prints `key<TAB>value` lines; `error<TAB>code<TAB>reason` and exit code 1
+    /// on failure. For the launcher.
+    SaveImport {
+        /// The zip, folder or file to import from (only read).
+        source: PathBuf,
+        /// The data folder the game runs with, in place of `CLANCY_DATA_DIR`.
+        #[arg(long, value_name = "DIR")]
+        data: Option<PathBuf>,
+        /// Where the backup of the saves goes (`saves-<stamp>` in it), in place of `backups`
+        /// beside the data folder.
+        #[arg(long, value_name = "DIR")]
+        backups: Option<PathBuf>,
+        /// Say what would be installed where, and write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -508,15 +542,19 @@ impl ControlsPlace {
             Some(data) => data,
             None => clancy_core::Config::load()?.data_dir,
         };
-        // The title's id names its folder: the game folder's manifest says it, else the title's.
-        let id = std::env::var_os("CLANCY_GAME_DIR")
-            .and_then(|game| std::fs::read_to_string(PathBuf::from(game).join("MicrosoftGame.config")).ok())
-            .map(|manifest| clancy_hle::runtime::Title::from_manifest(&manifest).id)
-            .filter(|&id| id != 0)
-            .unwrap_or(0x7952_987A);
-        let settings = data.join(format!("{id:08X}")).join("settings.ini");
+        let settings = data.join(format!("{:08X}", title_id())).join("settings.ini");
         Ok(clancy_hle::controls::resolve(None, &settings))
     }
+}
+
+/// The title's id, which names its folder in the data folder: the game folder's manifest
+/// (`CLANCY_GAME_DIR`) says it, else the title's.
+fn title_id() -> u32 {
+    std::env::var_os("CLANCY_GAME_DIR")
+        .and_then(|game| std::fs::read_to_string(PathBuf::from(game).join("MicrosoftGame.config")).ok())
+        .map(|manifest| clancy_hle::runtime::Title::from_manifest(&manifest).id)
+        .filter(|&id| id != 0)
+        .unwrap_or(0x7952_987A)
 }
 
 /// The `controls-*` commands' failures: an `error → <action> → <code> → <why>` line
@@ -685,6 +723,13 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Capabilities => capabilities::run(),
+        Command::PreloadStatus { data, cache } => {
+            let dir = preload_pipelines_dir(data, cache)?;
+            let status = clancy_gpu::pipeline::prepare::status(&dir)
+                .map_err(|e| anyhow::anyhow!("the pipeline list in {} cannot be read: {e}", dir.display()))?;
+            print!("{}", clancy_gpu::pipeline::prepare::status_text(&status));
+            Ok(())
+        }
         Command::ControlsCatalog { place } => {
             match controls_path(place).and_then(|path| clancy_hle::controls::catalog(&path)) {
                 Ok(text) => print!("{text}"),
@@ -698,6 +743,7 @@ fn main() -> Result<()> {
         Command::ControlsReset { place, action } => {
             controls_outcome(controls_path(place).and_then(|path| clancy_hle::controls::reset(&path, &action)))
         }
+        Command::SaveImport { source, data, backups, dry_run } => save_import::run(source, data, backups, dry_run, title_id()),
         Command::Run {
             exe,
             unimplemented,
@@ -819,7 +865,8 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::{describe_game_dir, parse_budget_mb, preload_pipelines_dir, Cli};
+    use std::path::PathBuf;
     use clap::Parser;
 
     #[test]
@@ -849,6 +896,21 @@ mod tests {
             "1"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn preload_status_takes_its_two_folders() {
+        assert!(Cli::try_parse_from(["clancy", "preload-status"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "preload-status", "--data", r"D:\c\data", "--cache", r"D:\c\cache"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "preload-status", "extra"]).is_err());
+    }
+
+    #[test]
+    fn preload_status_looks_in_the_cache_s_pipelines_by_default() {
+        let dir = preload_pipelines_dir(Some(PathBuf::from(r"Z:\none\data")), Some(PathBuf::from(r"Z:\none\cache"))).unwrap();
+        if std::env::var_os("CLANCY_PIPELINE_CACHE_DIR").is_none() {
+            assert_eq!(dir, PathBuf::from(r"Z:\none\cache").join("pipelines"));
+        }
     }
 
     #[test]
@@ -885,6 +947,10 @@ mod tests {
         assert!(Cli::try_parse_from(["clancy", "controls-reset", "all"]).is_ok());
         assert!(Cli::try_parse_from(["clancy", "controls-reset", "--data", "D:/data", "jump"]).is_ok());
         assert!(Cli::try_parse_from(["clancy", "controls-reset"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "save-import", "save.zip"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "save-import", "D:/ps5", "--data", "D:/data", "--backups", "D:/b", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "save-import"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "save-import", "a", "b"]).is_err());
         // The file given wins.
         let place = super::ControlsPlace { file: Some("c.ini".into()), data: None };
         assert_eq!(place.path().unwrap(), std::path::PathBuf::from("c.ini"));
@@ -956,6 +1022,29 @@ fn describe_game_dir(path: Option<&std::path::Path>) -> String {
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     }
+}
+
+/// The pipelines' folder a run with the data folder `data` and the cache folder `cache` (each
+/// else the environment's) uses, as `run::pipelines_dir` picks it, without making it: for
+/// `preload-status`.
+fn preload_pipelines_dir(data: Option<PathBuf>, cache: Option<PathBuf>) -> Result<PathBuf> {
+    let (data, cache) = match (data, cache) {
+        (Some(data), Some(cache)) => (data, cache),
+        (data, cache) => {
+            let cfg = clancy_core::Config::load()?;
+            (data.unwrap_or(cfg.data_dir), cache.unwrap_or(cfg.cache_dir))
+        }
+    };
+    // The title's id names its settings' folder: the game folder's manifest says it, else the title's.
+    let id = std::env::var_os("CLANCY_GAME_DIR")
+        .and_then(|game| std::fs::read_to_string(PathBuf::from(game).join("MicrosoftGame.config")).ok())
+        .map(|manifest| clancy_hle::runtime::Title::from_manifest(&manifest).id)
+        .filter(|&id| id != 0)
+        .unwrap_or(0x7952_987A);
+    let settings = data.join(format!("{id:08X}")).join("settings.ini");
+    let setting = clancy_hle::settings::layer_value(&settings, "pipeline_cache_dir");
+    let env = std::env::var_os("CLANCY_PIPELINE_CACHE_DIR");
+    Ok(pipelines_shown(&cache, env.as_deref(), setting.as_deref(), Some(&settings)).0)
 }
 
 fn show_config() -> Result<()> {

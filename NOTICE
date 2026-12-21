@@ -869,6 +869,51 @@ code came from:
   (https://github.com/GameTechDev/d3dext-sdk, MIT, "Copyright (C) 2026
   Intel Corporation", the MIT licence below); no file of it is here, and
   igdext64.dll is the one Intel's driver installs.
+- VODKA (https://github.com/skuza-oss/vodka), commit bc10254 (v0.6.2) by
+  skuzadev, GPL-3.0-or-later, in 2.0: its notes credit that texture
+  streaming work to pull requests #4910 (s3lverd), #5400 (qwe4559999) and
+  #5698 (MrHumanRebel) to larp (https://github.com/larpcity/larp,
+  GPL-3.0-or-later). From it, adapted: the decoded zlib of plain
+  DirectStorage requests kept in the PC's memory, keyed by the file's open
+  or the source's BLAKE3, in 16 shards with a second-chance clock and a
+  size by the PC's memory (crates/clancy-hle/src/modules/dstorage/
+  inflate_cache.rs, CLANCY_INFLATE_CACHE_MB; here also held to half or none
+  under the commit pressure); and the helpers that make a large drain's
+  textures from the back while the drain makes them from the front
+  (crates/clancy-gpu/src/mips.rs burst, CLANCY_TEXTURE_HELPERS; here
+  through the make-ahead cell, with fewer helpers on six cores). Its other
+  zoom change (mip views versioned apart from buffer memory) was not taken.
+- ztrx-ps5-save-import (https://github.com/LilBigJP/ztrx-ps5-save-import, by
+  LilBigJP), GPL-3.0-or-later, in 2.0: read at commit b9b55931 for the
+  story save's format: the ASAV header's fields, its checksums (the
+  signed-byte one-at-a-time hash, the header's seed 0x4bf672ed and the
+  header blob's order of fields) and the title function that decides
+  whether a save is encrypted (+0x28D0D60). No file or code of it is here,
+  nor its example save, and its patch of that function was not taken;
+  Clancy's own code is in crates/clancy-formats/src/gamesave.rs and
+  apps/clancy/src/save_import.rs (clancy save-import).
+- VIctory-lap (https://github.com/ReZOnGithub/VIctory-lap), commit 4b15d85a by
+  ReZ (ReZOnGithub), GPL-3.0-or-later, in 2.0: a table's slot views looked
+  for only where the stage's program takes some, here behind
+  CLANCY_SLOT_VIEWS_SKIP (crates/clancy-gpu/src/draw.rs slot_viewed).
+- Legend (https://github.com/fixafail/Legend), by FiXaFAiL (fixafail,
+  Legend[FAC]), GPL-3.0-or-later, in 2.0: from commit 31b1d596, a writer a
+  global table in place of one lock for all, with a circle of threads seen
+  before it is waited in (its onewriter.rs), here behind
+  CLANCY_GLOBAL_TABLE_LOCKS and with a bound on the wait of a thread that
+  writes a table (apps/clancy/src/tablewriters.rs); from commit 850a7816, a
+  buffer object's upload without the pages the card has (its changed.rs),
+  here behind CLANCY_BUFOBJ_PAGES, with other sums (a keyed carry-less
+  universal hash after CLNH, Lemire and Kaser, in place of CRCs), only the
+  changed bytes in upload memory, and the copies the CPU maps as well
+  (crates/clancy-gpu/src/pagesums.rs; src/shadow.rs object_pages_up).
+- Kestrel (https://github.com/AGVibecoder/Kestrel), commit bd35fb48 (3.7.2) by
+  Gino (AGVibecoder), GPL-3.0-or-later, in 2.0: the table of ray tracing's
+  bottom levels made again by the 4 MiB pages that changed, here behind
+  CLANCY_RT_LIVE_PAGES (crates/clancy-gpu/src/rt.rs live_by_pages). It
+  credits it to LarpCeption v2 (https://github.com/larpalpatin/LarpCeption,
+  commit a5213351 by REA, GPL-3.0), Delusion 2.0.0 by DelusionalWizard and
+  larp frontier by cuddlyblanket.
 - XeSS frame generation at 3x and 4x off Intel's cards, in 2.0: MFG Unlocker
   (https://github.com/dashdogy/MFG-Unlocker), release 1.7.3, by dashdogy,
   MIT, "Copyright (c) 2026 Michael Robles", the MIT licence below: the

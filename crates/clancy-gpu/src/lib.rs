@@ -44,6 +44,8 @@ mod ab;
 mod ahead;
 mod metrics;
 pub use metrics::note_aim;
+/// Processor time and bytes in the places whose switches are compared (`CLANCY_CPU_COUNTS`).
+pub mod cpucounts;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -64,6 +66,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod lowram;
+pub use lowram::{memory_pressure, on_memory_pressure};
 mod pagefile;
 mod drivercache;
 mod poolheap;
@@ -81,6 +84,8 @@ pub mod mips;
 mod gpudetile;
 pub mod monitor;
 mod bufobj;
+/// Which pages of a buffer object changed since they last went up.
+mod pagesums;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
@@ -124,7 +129,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
-pub use perf_flags::opt_fence_wait;
+pub use perf_flags::{global_table_locks, global_table_locks_ever, opt_fence_wait};
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -146,6 +151,7 @@ pub mod object;
 pub mod overlay;
 mod output_mode;
 pub mod pipeline;
+pub mod preloadwindow;
 mod primitive;
 pub mod query;
 pub mod queue;
