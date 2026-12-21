@@ -34,6 +34,7 @@ mod capabilities;
 mod census;
 mod constant_heap;
 mod copyback;
+mod entry_type;
 #[cfg(windows)]
 mod fetch;
 mod fgtools;
