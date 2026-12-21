@@ -53,6 +53,7 @@ mod photodump;
 mod pieces;
 mod record_pool;
 mod run;
+mod save_import;
 mod shader;
 mod shader_manifest;
 mod subrender;
@@ -398,6 +399,25 @@ enum Command {
         #[arg(value_name = "ACTION|all")]
         action: String,
     },
+    /// Install a story save from a PlayStation 5 save tool (its zip or folder: the decrypted
+    /// file that starts with `JSAV`) or from the Xbox (a data blob that starts with `ASAV`, or a
+    /// folder of containers) as a new slot of the title's saves, after a backup of them. Nothing
+    /// is overwritten. Prints `key<TAB>value` lines; `error<TAB>code<TAB>reason` and exit code 1
+    /// on failure. For the launcher.
+    SaveImport {
+        /// The zip, folder or file to import from (only read).
+        source: PathBuf,
+        /// The data folder the game runs with, in place of `CLANCY_DATA_DIR`.
+        #[arg(long, value_name = "DIR")]
+        data: Option<PathBuf>,
+        /// Where the backup of the saves goes (`saves-<stamp>` in it), in place of `backups`
+        /// beside the data folder.
+        #[arg(long, value_name = "DIR")]
+        backups: Option<PathBuf>,
+        /// Say what would be installed where, and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -508,15 +528,19 @@ impl ControlsPlace {
             Some(data) => data,
             None => clancy_core::Config::load()?.data_dir,
         };
-        // The title's id names its folder: the game folder's manifest says it, else the title's.
-        let id = std::env::var_os("CLANCY_GAME_DIR")
-            .and_then(|game| std::fs::read_to_string(PathBuf::from(game).join("MicrosoftGame.config")).ok())
-            .map(|manifest| clancy_hle::runtime::Title::from_manifest(&manifest).id)
-            .filter(|&id| id != 0)
-            .unwrap_or(0x7952_987A);
-        let settings = data.join(format!("{id:08X}")).join("settings.ini");
+        let settings = data.join(format!("{:08X}", title_id())).join("settings.ini");
         Ok(clancy_hle::controls::resolve(None, &settings))
     }
+}
+
+/// The title's id, which names its folder in the data folder: the game folder's manifest
+/// (`CLANCY_GAME_DIR`) says it, else the title's.
+fn title_id() -> u32 {
+    std::env::var_os("CLANCY_GAME_DIR")
+        .and_then(|game| std::fs::read_to_string(PathBuf::from(game).join("MicrosoftGame.config")).ok())
+        .map(|manifest| clancy_hle::runtime::Title::from_manifest(&manifest).id)
+        .filter(|&id| id != 0)
+        .unwrap_or(0x7952_987A)
 }
 
 /// The `controls-*` commands' failures: an `error → <action> → <code> → <why>` line
@@ -698,6 +722,7 @@ fn main() -> Result<()> {
         Command::ControlsReset { place, action } => {
             controls_outcome(controls_path(place).and_then(|path| clancy_hle::controls::reset(&path, &action)))
         }
+        Command::SaveImport { source, data, backups, dry_run } => save_import::run(source, data, backups, dry_run, title_id()),
         Command::Run {
             exe,
             unimplemented,
@@ -885,6 +910,10 @@ mod tests {
         assert!(Cli::try_parse_from(["clancy", "controls-reset", "all"]).is_ok());
         assert!(Cli::try_parse_from(["clancy", "controls-reset", "--data", "D:/data", "jump"]).is_ok());
         assert!(Cli::try_parse_from(["clancy", "controls-reset"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "save-import", "save.zip"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "save-import", "D:/ps5", "--data", "D:/data", "--backups", "D:/b", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "save-import"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "save-import", "a", "b"]).is_err());
         // The file given wins.
         let place = super::ControlsPlace { file: Some("c.ini".into()), data: None };
         assert_eq!(place.path().unwrap(), std::path::PathBuf::from("c.ini"));
