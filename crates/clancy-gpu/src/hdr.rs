@@ -12,7 +12,7 @@
 //! the old `DARNER_*` names).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -216,6 +216,108 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     }
 }
 
+/// What Windows says of the display HDR goes to ([`output_desc`]): whether it has the display in
+/// HDR mode, and the luminance it gives for it in nits (none where it gives no usable number).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reported {
+    pub hdr: bool,
+    pub min: Option<f32>,
+    pub max: Option<f32>,
+    pub max_full: Option<f32>,
+}
+
+/// [`Reported`] from an output's description: a number only where it is one Windows really gave
+/// (a display with no luminance in its EDID reads 0).
+fn reported_of(color_space_pq: bool, min: f32, max: f32, max_full: f32) -> Reported {
+    let given = |v: f32, least: f32| (v.is_finite() && v > least).then_some(v);
+    Reported { hdr: color_space_pq, min: given(min, 0.0), max: given(max, 100.0), max_full: given(max_full, 100.0) }
+}
+
+/// The last [`Reported`] read by the display's reader thread (none before the first read, or if
+/// DXGI could not be asked), and how many reads have ended.
+static REPORTED: std::sync::Mutex<Option<Reported>> = std::sync::Mutex::new(None);
+static REPORTED_READS: AtomicU64 = AtomicU64::new(0);
+/// The way to the reader thread: `None` asks for one read, `Some(on)` starts or stops reading
+/// every [`WATCH_EVERY`] (and reads once when it starts).
+static READER: std::sync::Mutex<Option<std::sync::mpsc::Sender<Option<bool>>>> = std::sync::Mutex::new(None);
+/// How often the display is read while watched (the HDR calibration shows).
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What Windows said of the display HDR goes to at the last read ([`read_reported`]), for the
+/// settings' HDR calibration. It never asks DXGI itself (enumerating the adapters and outputs
+/// takes 1 to 17 ms): none before a read has ended, or if DXGI could not be asked.
+pub fn reported() -> Option<Reported> {
+    *REPORTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How many reads of the display have ended: one more means [`reported`] may have changed.
+pub fn reported_reads() -> u64 {
+    REPORTED_READS.load(Ordering::Acquire)
+}
+
+/// Reads the display again on a thread of its own (the settings menu opens): [`reported`] and
+/// [`reported_reads`] change when it ends.
+pub fn read_reported() {
+    ask_reader(None);
+}
+
+/// Reads the display every second while `on` (the HDR calibration shows: Windows' HDR switch can
+/// be turned off meanwhile), on the reader's thread; once at once when it starts.
+pub fn watch_reported(on: bool) {
+    ask_reader(Some(on));
+}
+
+fn ask_reader(ask: Option<bool>) {
+    let mut to = READER.lock().unwrap_or_else(|e| e.into_inner());
+    if to.is_none() && ask == Some(false) {
+        return;
+    }
+    let sender = to.get_or_insert_with(|| {
+        let (to, from) = std::sync::mpsc::channel::<Option<bool>>();
+        let _ = std::thread::Builder::new().name("clancy-hdr-display".into()).spawn(move || reader(from));
+        to
+    });
+    if sender.send(ask).is_err() {
+        // The thread is gone (it panicked or did not start): one more at the next ask.
+        *to = None;
+    }
+}
+
+/// Whether a message to the reader asks it to read (all but a stop).
+fn reads_on(ask: Option<bool>) -> bool {
+    ask != Some(false)
+}
+
+/// The reader's thread: never joined; it waits for the next ask (or the next second while
+/// watching) and ends with the process.
+fn reader(from: std::sync::mpsc::Receiver<Option<bool>>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut watching = false;
+    loop {
+        let got = if watching { from.recv_timeout(WATCH_EVERY) } else { from.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+        let mut read = match got {
+            Ok(ask) => {
+                watching = ask.unwrap_or(watching);
+                reads_on(ask)
+            }
+            Err(RecvTimeoutError::Timeout) => true,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        while let Ok(ask) = from.try_recv() {
+            watching = ask.unwrap_or(watching);
+            read |= reads_on(ask);
+        }
+        if !read {
+            continue;
+        }
+        let r = output_desc().map(|d| {
+            reported_of(d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance)
+        });
+        *REPORTED.lock().unwrap_or_else(|e| e.into_inner()) = r;
+        REPORTED_READS.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
 /// `CLANCY_HDR=1` and the Windows display is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
@@ -401,6 +503,31 @@ mod tests {
         assert_eq!(env_paper_white(Some(" 203 ")), 203.0);
         assert_eq!(env_paper_white(Some("50")), 80.0);
         assert_eq!(env_paper_white(Some("2000")), 500.0);
+    }
+
+    #[test]
+    fn what_windows_reports_is_kept_only_where_it_is_a_number() {
+        let r = super::reported_of(true, 0.05, 1015.0, 650.0);
+        assert_eq!((r.hdr, r.min, r.max, r.max_full), (true, Some(0.05), Some(1015.0), Some(650.0)));
+        // No luminance in the EDID: zeros; a peak under 100 is no HDR peak.
+        let r = super::reported_of(false, 0.0, 0.0, f32::NAN);
+        assert_eq!((r.hdr, r.min, r.max, r.max_full), (false, None, None, None));
+        assert_eq!(super::reported_of(true, -1.0, 80.0, 270.0).max, None);
+    }
+
+    /// The display is read on the reader's thread, never by the caller: a read ends after the
+    /// ask; a stop alone reads nothing.
+    #[test]
+    fn the_display_is_read_on_a_thread_of_its_own() {
+        assert!(super::reads_on(None) && super::reads_on(Some(true)) && !super::reads_on(Some(false)));
+        let before = super::reported_reads();
+        super::read_reported();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while super::reported_reads() == before {
+            assert!(std::time::Instant::now() < deadline, "no read ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        super::watch_reported(false);
     }
 
     #[test]
