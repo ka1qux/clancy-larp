@@ -64,7 +64,17 @@ pub(crate) fn start<T: Send + 'static>(
     work: impl Fn(T) + Send + Sync + 'static,
 ) -> Option<Arc<Workers<T>>> {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let wanted = count(cpus, most);
+    start_exactly(name, count(cpus, most), places, start, work)
+}
+
+/// [`start`] with `wanted` workers, counted by the caller (none: `None`).
+pub(crate) fn start_exactly<T: Send + 'static>(
+    name: &str,
+    wanted: usize,
+    places: Option<usize>,
+    start: fn(),
+    work: impl Fn(T) + Send + Sync + 'static,
+) -> Option<Arc<Workers<T>>> {
     let queue = Arc::new(Workers::new(places));
     let work = Arc::new(work);
     let mut started = 0;

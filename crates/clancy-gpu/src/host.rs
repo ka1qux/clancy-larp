@@ -10500,6 +10500,8 @@ impl Host {
             return;
         }
         let _zone = clancy_tracy::zone!("mips: the handles' copies");
+        // A large burst: helpers make its textures from the back meanwhile.
+        crate::mips::burst(&ops);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
