@@ -18,15 +18,44 @@
 //! move.
 //!
 //! A constant buffer row at a constant index also moves from anywhere in the
-//! loop ([`licm_cbuf`]), where the view is one the program reads wherever the
-//! loop is entered: a root view (the host always binds memory there, its
-//! buffer of zeros for one the title did not set), or a view another row of
-//! which is read in the loop's header or in a block above the loop that every
-//! way into it passes. The descriptor is then a valid constant buffer view
-//! wherever the loop runs, and a row of it reads the same in every lane and on
-//! every pass; the read only runs where it did not before.
+//! loop ([`licm_cbuf`]) where reading it wherever the loop is entered is known
+//! to read the title's constants ("read where the loop is entered": in the
+//! loop's header, or in a block above the loop that every way into it passes):
+//! - the user data's root constants: the host sets as many dwords as the
+//!   program reads anywhere;
+//! - a root view (a root descriptor) where a row at least as far is read where
+//!   the loop is entered. The host binds memory at every root view (its buffer
+//!   of zeros for one the title did not set), but a root descriptor has no
+//!   bounds and only the title's buffer, up to its end, is copied there: how
+//!   far the buffer goes is not known to the translation, so a further row
+//!   than one the program reads there stays;
+//! - a view of the heap another row of which is read where the loop is
+//!   entered: the descriptor is then a constant buffer view, whose size bounds
+//!   its reads. A heap slot read only where the loop may skip may hold another
+//!   kind of descriptor there, and its row stays.
+//! A row of such a view reads the same in every lane and on every pass; the
+//! read only runs where it did not before.
 
 use super::{Bin, Effect, Module, Op, Term, V, for_each_operand, signed, successors};
+use crate::emit::bitcode::Const;
+use crate::emit::shader::{ROOT_CBV_SPACE, USER_DATA_SPACE};
+
+/// The root constant buffer views ([`Module::root_cbv`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootCbv {
+    /// The user data: root constants, as many dwords as the program reads.
+    UserData,
+    /// A root descriptor: an address, with no bounds.
+    Descriptor,
+}
+
+/// A constant buffer view read where a loop is entered.
+#[derive(Clone, Copy, Debug)]
+struct ReadView {
+    h: V,
+    /// The furthest constant row read of it there, if one is.
+    top: Option<u64>,
+}
 
 /// The calls that compute from their operands alone and cannot fail or read
 /// out of bounds, by the start of their name past `dx.op.`.
@@ -108,11 +137,12 @@ impl Module {
         SPECULATABLE.iter().any(|p| short.starts_with(p)) && !self.is_derivative(short, args)
     }
 
-    /// The handle of a constant buffer row read at a constant index by `i`
-    /// (`dx.op.cbufferLoadLegacy` with a constant row), if it is one.
-    fn constant_row_view(&self, i: u32) -> Option<V> {
+    /// The handle and the row of a constant buffer row read at a constant index
+    /// by `i` (`dx.op.cbufferLoadLegacy` with a constant row), if it is one.
+    fn constant_row_view(&self, i: u32) -> Option<(V, u64)> {
         let Op::Call(_, args) = &self.insts[i as usize].op else { return None };
-        self.cbuffer_view(i).filter(|_| args.get(2).is_some_and(|&r| self.int_k(r).is_some()))
+        let h = self.cbuffer_view(i)?;
+        Some((h, self.int_k(*args.get(2)?)?.1))
     }
 
     /// The handle of a constant buffer row read by `i` (`dx.op.cbufferLoadLegacy`), if it is one.
@@ -121,15 +151,51 @@ impl Module {
         if self.dx_name(*f).starts_with("cbufferLoadLegacy.") { args.get(1).copied() } else { None }
     }
 
-    /// Whether handle `h` is a root binding's (made from a binding, or that
-    /// annotated): the host binds memory at every root view a program reads.
-    fn root_bound(&self, h: V) -> bool {
-        let V::Inst(i) = h else { return false };
-        let Op::Call(f, args) = &self.insts[i as usize].op else { return false };
+    /// The root constant buffer view handle `h` is (made from a binding, or that
+    /// annotated), if it is one: a binding of class CBV in the user data's space
+    /// or the root views' ([`USER_DATA_SPACE`], [`ROOT_CBV_SPACE`]). Any other
+    /// binding, or a handle from the heap, is none.
+    fn root_cbv(&self, h: V) -> Option<RootCbv> {
+        let V::Inst(i) = h else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
         match self.dx_name(*f) {
-            "createHandleFromBinding" => true,
-            "annotateHandle" => args.get(1).is_some_and(|&inner| self.root_bound(inner)),
-            _ => false,
+            "annotateHandle" => self.root_cbv(*args.get(1)?),
+            "createHandleFromBinding" => {
+                // (opcode, binding (first, last, space, class), index, non-uniform)
+                let V::Const(bind) = *args.get(1)? else { return None };
+                let Const::Aggregate(fields) = &self.consts[bind as usize].1 else { return None };
+                let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+                    Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+                    _ => None,
+                };
+                // class 2: a constant buffer view
+                if field(3)? != 2 {
+                    return None;
+                }
+                match u32::try_from(field(2)?).ok()? {
+                    USER_DATA_SPACE => Some(RootCbv::UserData),
+                    ROOT_CBV_SPACE => Some(RootCbv::Descriptor),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the constant row `row` of view `h`, read in a block a loop may
+    /// skip, may be read before the loop, given `views`, the views read where
+    /// the loop is entered (the module's text).
+    fn row_readable_at_entry(&self, h: V, row: u64, views: &[ReadView]) -> bool {
+        let seen = views.iter().find(|v| v.h == h);
+        match self.root_cbv(h) {
+            // Root constants: the host sets as many dwords as the program reads anywhere.
+            Some(RootCbv::UserData) => true,
+            // A root descriptor has no bounds: only a row no further than one read
+            // where the loop is entered is known to be in the title's buffer.
+            Some(RootCbv::Descriptor) => seen.and_then(|v| v.top).is_some_and(|top| row <= top),
+            // A view of the heap is bounded by its size: one read as a constant
+            // buffer view where the loop is entered is one there.
+            None => seen.is_some(),
         }
     }
 
@@ -143,7 +209,7 @@ impl Module {
         i: u32,
         in_header: bool,
         memo: &mut [Option<bool>],
-        read_views: Option<&[V]>,
+        read_views: Option<&[ReadView]>,
     ) -> bool {
         if self.class(effects, i) != Effect::Pure {
             return false;
@@ -165,8 +231,8 @@ impl Module {
                     return true;
                 }
                 // A constant row of a view read wherever the loop is entered.
-                if let (Some(views), Some(h)) = (read_views, self.constant_row_view(i)) {
-                    return self.root_bound(h) || views.contains(&h);
+                if let (Some(views), Some((h, row))) = (read_views, self.constant_row_view(i)) {
+                    return self.row_readable_at_entry(h, row, views);
                 }
                 // A heap handle of an index bounded by a constant and the same in every lane of
                 // the group by how it is made is the same valid handle wherever it is made, and
@@ -257,15 +323,16 @@ impl Module {
         };
         // The constant buffer views read wherever the loop is entered: in its
         // header, or in a block above it that every way into it passes.
-        let read_views: Option<Vec<V>> = cbuf.then(|| {
-            let mut views = Vec::new();
+        let read_views: Option<Vec<ReadView>> = cbuf.then(|| {
+            let mut views: Vec<ReadView> = Vec::new();
             for &b in &tree.order {
                 if b == header || (!in_loop[b] && dominates(&tree.idom, b, header)) {
                     for &i in &self.blocks[b].body {
-                        if let Some(h) = self.cbuffer_view(i)
-                            && !views.contains(&h)
-                        {
-                            views.push(h);
+                        let Some(h) = self.cbuffer_view(i) else { continue };
+                        let row = self.constant_row_view(i).map(|(_, row)| row);
+                        match views.iter_mut().find(|v| v.h == h) {
+                            Some(v) => v.top = v.top.max(row),
+                            None => views.push(ReadView { h, top: row }),
                         }
                     }
                 }
@@ -484,39 +551,64 @@ mod tests {
     }
 
     /// Where a row of the view is read besides the loop's guarded block.
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum ReadAt {
-        Nowhere,
+        /// In the block that enters the loop.
         Before,
+        /// In the loop's header.
         Header,
+        /// In one side of a branch above the loop (a block that does not
+        /// dominate the header).
+        Arm,
+        /// In another block of the loop than its header (its latch).
+        OtherBlock,
     }
+
+    /// What the view is.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        /// A heap slot read from an input.
+        Heap,
+        /// The user data's root constants.
+        UserData,
+        /// A root descriptor.
+        RootCbv,
+        /// A binding of another class (an SRV) in the root views' space.
+        OtherBinding,
+    }
+
+    /// The row of the view the guarded block reads at a constant index.
+    const GUARDED_ROW: u32 = 3;
 
     struct Guarded {
         m: Module,
-        pre: usize,
+        /// The block that enters the loop.
+        entry: usize,
         guarded: usize,
-        /// A row at a constant index, read in `guarded`.
+        /// A row at [`GUARDED_ROW`], read in `guarded`.
         row: V,
         /// A row at the loop's counter, read in `guarded`.
         moving: V,
     }
 
-    /// `pre` (a constant buffer view: a root binding's with `root`, else a heap
-    /// slot read from an input; a row of it read when `read` is `Before`),
-    /// `head` (a counter; a row read when `read` is `Header`; to `guarded`
-    /// where an input is not 0, else to `latch`), `guarded` (a row at a
-    /// constant index and one at the counter, stored), `latch` (back to
-    /// `head`, or `exit`).
-    fn a_guarded_loop(read: ReadAt, root: bool) -> Guarded {
+    /// `pre` (the view of `kind`; to `arm` or `join` where an input is not 0
+    /// when a read is at [`ReadAt::Arm`], else to `head`), `arm` and `join`
+    /// (then to `head`), `head` (a counter; to `guarded` where an input is not
+    /// 0, else to `latch`), `guarded` (a row at [`GUARDED_ROW`] and one at the
+    /// counter, stored), `latch` (back to `head`, or `exit`). `reads`: further
+    /// rows of the view read, each stored where it is read.
+    fn a_guarded_loop(kind: Kind, reads: &[(ReadAt, u32)]) -> Guarded {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();
         let h = m.named_struct("dx.types.Handle", vec![]);
         let i1 = m.int(1);
+        let i8t = m.int(8);
+        let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
         let in_ty = m.func_ty(i32t, vec![i32t, i32t]);
         let st_ty = m.func_ty(void, vec![i32t, i32t]);
         let heap_ty = m.func_ty(h, vec![i32t, i32t, i1, i1]);
-        let bind_ty = m.func_ty(h, vec![i32t, i32t, i32t, i1]);
+        let bind_ty = m.func_ty(h, vec![i32t, bind_t, i32t, i1]);
         let ann_ty = m.func_ty(h, vec![i32t, h, i32t]);
         let cb_ty = m.func_ty(i32t, vec![i32t, h, i32t]);
         let main_ty = m.func_ty(void, vec![]);
@@ -531,47 +623,72 @@ mod tests {
         let cb = m.function("dx.op.cbufferLoadLegacy.i32", cb_ty, Some(Attr::ReadOnly), false);
         m.function("main", main_ty, None, true);
         let pre = m.new_block();
+        let with_arm = reads.iter().any(|r| r.0 == ReadAt::Arm);
+        let (arm, join) = if with_arm { (m.new_block(), m.new_block()) } else { (pre, pre) };
         let (head, guarded, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
-        let (zero, one, three, four) = (m.i32(0), m.i32(1), m.i32(3), m.i32(4));
+        let (zero, one, four) = (m.i32(0), m.i32(1), m.i32(4));
         let (k59, k216, k217, k218) = (m.i32(59), m.i32(216), m.i32(217), m.i32(218));
         let no = m.bool(false);
         let slot = m.call(pre, input, vec![zero, zero]);
         let take = m.call(pre, input, vec![one, zero]);
-        let made = if root {
-            m.call(pre, bind, vec![k217, zero, zero, no])
-        } else {
-            m.call(pre, heap, vec![k218, slot, no, no])
+        let binding = |m: &mut Module, space: u32, class: u8| {
+            let fields = [m.i32(0), m.i32(0), m.i32(space), m.i8(class)];
+            m.aggregate(bind_t, &fields)
+        };
+        let made = match kind {
+            Kind::Heap => m.call(pre, heap, vec![k218, slot, no, no]),
+            Kind::UserData => {
+                let b = binding(&mut m, super::USER_DATA_SPACE, 2);
+                m.call(pre, bind, vec![k217, b, zero, no])
+            }
+            Kind::RootCbv => {
+                let b = binding(&mut m, super::ROOT_CBV_SPACE, 2);
+                m.call(pre, bind, vec![k217, b, zero, no])
+            }
+            Kind::OtherBinding => {
+                let b = binding(&mut m, super::ROOT_CBV_SPACE, 0);
+                m.call(pre, bind, vec![k217, b, zero, no])
+            }
         };
         let view = m.call(pre, ann, vec![k216, made, zero]);
-        let mut seen = zero;
-        if read == ReadAt::Before {
-            seen = m.call(pre, cb, vec![k59, view, zero]);
+        let read_in = |m: &mut Module, block: usize, at: ReadAt| {
+            for &(_, r) in reads.iter().filter(|r| r.0 == at) {
+                let r = m.i32(r);
+                let x = m.call(block, cb, vec![k59, view, r]);
+                m.call(block, store, vec![zero, x]);
+            }
+        };
+        read_in(&mut m, pre, ReadAt::Before);
+        if with_arm {
+            let side = m.cmp(pre, pred::NE, slot, zero);
+            m.terminate(pre, Term::CondBr(side, arm, join));
+            read_in(&mut m, arm, ReadAt::Arm);
+            m.terminate(arm, Term::Br(join));
         }
-        m.terminate(pre, Term::Br(head));
+        m.terminate(join, Term::Br(head));
         let idx = m.phi(head, i32t);
-        if read == ReadAt::Header {
-            seen = m.call(head, cb, vec![k59, view, zero]);
-        }
+        read_in(&mut m, head, ReadAt::Header);
         let go = m.cmp(head, pred::NE, take, zero);
         m.terminate(head, Term::CondBr(go, guarded, latch));
-        let row = m.call(guarded, cb, vec![k59, view, three]);
+        let k = m.i32(GUARDED_ROW);
+        let row = m.call(guarded, cb, vec![k59, view, k]);
         let moving = m.call(guarded, cb, vec![k59, view, idx]);
         let sum = m.bin(guarded, Bin::Add, row, moving);
-        let sum = m.bin(guarded, Bin::Add, sum, seen);
         m.call(guarded, store, vec![idx, sum]);
         m.terminate(guarded, Term::Br(latch));
+        read_in(&mut m, latch, ReadAt::OtherBlock);
         let next = m.bin(latch, Bin::Add, idx, one);
         let more = m.cmp(latch, pred::IULT, next, four);
         m.terminate(latch, Term::CondBr(more, head, exit));
-        m.set_phi(idx, vec![(zero, pre), (next, latch)]);
+        m.set_phi(idx, vec![(zero, join), (next, latch)]);
         m.call(exit, store, vec![zero, zero]);
         m.terminate(exit, Term::Ret);
-        Guarded { m, pre, guarded, row, moving }
+        Guarded { m, entry: join, guarded, row, moving }
     }
 
     /// [`a_guarded_loop`] after the pass with [`super::licm_cbuf`] at `cbuf`.
-    fn after_licm(read: ReadAt, root: bool, cbuf: bool) -> Guarded {
-        let mut g = a_guarded_loop(read, root);
+    fn after_licm(kind: Kind, reads: &[(ReadAt, u32)], cbuf: bool) -> Guarded {
+        let mut g = a_guarded_loop(kind, reads);
         super::TEST_LICM_CBUF.set(Some(cbuf));
         g.m.licm();
         super::TEST_LICM_CBUF.set(None);
@@ -579,27 +696,61 @@ mod tests {
         g
     }
 
+    /// The cases where the guarded row moves.
+    const MOVES: &[(Kind, &[(ReadAt, u32)])] = &[
+        // A heap view read where the loop is entered (any row).
+        (Kind::Heap, &[(ReadAt::Before, 0)]),
+        (Kind::Heap, &[(ReadAt::Header, 9)]),
+        // Root constants.
+        (Kind::UserData, &[]),
+        // A root descriptor with a row at least as far read where the loop is entered.
+        (Kind::RootCbv, &[(ReadAt::Before, GUARDED_ROW)]),
+        (Kind::RootCbv, &[(ReadAt::Before, 1), (ReadAt::Header, 5)]),
+    ];
+
     #[test]
     fn a_constant_row_of_a_view_read_where_the_loop_is_entered_moves_from_a_block_it_may_skip() {
-        for (read, root) in [(ReadAt::Before, false), (ReadAt::Header, false), (ReadAt::Nowhere, true)] {
-            let g = after_licm(read, root, true);
-            assert_eq!(block_of(&g.m, g.row), Some(g.pre), "read {}, root {root}", read as u8);
+        for &(kind, reads) in MOVES {
+            let g = after_licm(kind, reads, true);
+            assert_eq!(block_of(&g.m, g.row), Some(g.entry), "{kind:?} {reads:?}");
             // A row at the counter changes on every pass.
             assert_eq!(block_of(&g.m, g.moving), Some(g.guarded));
         }
     }
 
     #[test]
-    fn a_constant_row_of_a_view_not_read_where_the_loop_is_entered_stays() {
-        // A heap slot only read in the block the loop may skip: the descriptor
-        // there may be no constant buffer view where the block does not run.
-        let g = after_licm(ReadAt::Nowhere, false, true);
-        assert_eq!(block_of(&g.m, g.row), Some(g.guarded));
-        // With the switch off, a row of a view read before the loop stays too, and
-        // so does a root view's.
-        for (read, root) in [(ReadAt::Before, false), (ReadAt::Header, false), (ReadAt::Nowhere, true)] {
-            let g = after_licm(read, root, false);
-            assert_eq!(block_of(&g.m, g.row), Some(g.guarded), "read {}, root {root}", read as u8);
+    fn a_constant_row_not_known_readable_where_the_loop_is_entered_stays() {
+        let stays: &[(Kind, &[(ReadAt, u32)])] = &[
+            // A heap slot read only in the block the loop may skip: the descriptor
+            // there may be no constant buffer view where the block does not run.
+            (Kind::Heap, &[]),
+            // Read in one side of a branch above the loop only: not on every way in.
+            (Kind::Heap, &[(ReadAt::Arm, 0)]),
+            // Read in another block of the loop, which a pass may skip too.
+            (Kind::Heap, &[(ReadAt::OtherBlock, 0)]),
+            // A root descriptor: no row read where the loop is entered, or only a
+            // nearer one (the title's buffer may end before the guarded row).
+            (Kind::RootCbv, &[]),
+            (Kind::RootCbv, &[(ReadAt::Before, GUARDED_ROW - 1)]),
+            (Kind::RootCbv, &[(ReadAt::Arm, 7)]),
+            (Kind::RootCbv, &[(ReadAt::OtherBlock, 7)]),
+            // A binding of another class is no root constant buffer view.
+            (Kind::OtherBinding, &[]),
+        ];
+        // Every case that moved, at once.
+        let moved: Vec<String> = stays
+            .iter()
+            .filter(|&&(kind, reads)| {
+                let g = after_licm(kind, reads, true);
+                block_of(&g.m, g.row) != Some(g.guarded)
+            })
+            .map(|(kind, reads)| format!("{kind:?} {reads:?}"))
+            .collect();
+        assert!(moved.is_empty(), "moved: {moved:?}");
+        // With the switch off, none of the rows that move otherwise does.
+        for &(kind, reads) in MOVES {
+            let g = after_licm(kind, reads, false);
+            assert_eq!(block_of(&g.m, g.row), Some(g.guarded), "off: {kind:?} {reads:?}");
         }
     }
 
