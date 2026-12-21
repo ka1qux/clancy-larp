@@ -505,7 +505,7 @@ mod tests {
         unsafe { (at as *mut u8).write_volatile(1) };
         assert_eq!(page_written(at), Some(true));
         // The code of this test binary, which nothing wrote, is shared with its file.
-        let code = a_page_of_this_process_is_known_written_once_written as usize;
+        let code = a_page_of_this_process_is_known_written_once_written as fn() as usize;
         // SAFETY: our own code, readable.
         let _ = unsafe { (code as *const u8).read_volatile() };
         assert_eq!(page_written(code), Some(false));
