@@ -35,6 +35,7 @@ mod capabilities;
 mod census;
 mod constant_heap;
 mod copyback;
+mod entry_type;
 #[cfg(windows)]
 mod fetch;
 mod fgtools;
@@ -55,12 +56,16 @@ mod pieces;
 mod record_pool;
 mod run;
 mod save_import;
+mod scene_queue;
 mod shader;
 mod shader_manifest;
 mod subrender;
 mod tablewriters;
 #[cfg(windows)]
 mod tdr_cmd;
+#[cfg(test)]
+mod title_exe;
+mod title_stops;
 mod translate;
 mod ultrawide;
 mod ziplogs;

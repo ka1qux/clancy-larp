@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 243] = [
+const RUNTIME_ONLY: [&str; 248] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -529,6 +529,21 @@ const RUNTIME_ONLY: [&str; 243] = [
     // Whether the settings menu and the pipelines' progress are 2.0's painted cards
     // (`crate::overlay::cards`): what the overlay draws, not the title's pipelines.
     "CLANCY_MENU_CARD",
+    // Which stops of the title's own it goes on from (`apps/clancy` `title_stops`): the
+    // title's CPU code, not a pipeline.
+    "CLANCY_SKIP_TITLE_STOPS",
+    // Whether a submission waits for fewer lists in the air without the submission lock
+    // (`crate::perf_flags`): how submissions wait, not a pipeline.
+    "CLANCY_MOST_WAIT_UNLOCKED",
+    // Whether a pipeline nobody asked for is let go during a present (`crate::warm_release`):
+    // when one is released, not how it is made.
+    "CLANCY_PRESENT_RELEASE_TURN",
+    // The room of the title's scene queue (`apps/clancy` `scene_queue`): where an array of
+    // the title's lies, not a pipeline.
+    "CLANCY_SCENE_QUEUE_ROOM",
+    // Whether a pack's entry with no type is passed over (`apps/clancy` `entry_type`):
+    // the title's reading of its files, not a pipeline.
+    "CLANCY_ENTRY_TYPE_GUARD",
     // The decoded zlib kept in memory (`clancy_hle` dstorage) and the helpers that make a
     // large burst's textures (`crate::mips::burst`): when bytes and textures are made, not
     // what a pipeline is.

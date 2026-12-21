@@ -34,6 +34,19 @@ pub(crate) fn copy_slab() -> bool {
     env_bool(&ON, "CLANCY_COPY_SLAB", "owned host copies placed together in shared heaps")
 }
 
+/// A submission that finds the most host lists in the air waits for fewer
+/// after it has let go of the submission lock (`CLANCY_MOST_WAIT_UNLOCKED`,
+/// on by default, `=0` waits with the lock held; `crate::host`
+/// `unlock_around`): the present's copy, the fed heap's early copies, the
+/// settles and the submissions that are waited for need not stand behind
+/// that wait. Submissions sent ahead still go one at a time up to the end
+/// of their wait (`LATE_ONE`), so the cap holds.
+#[inline]
+pub(crate) fn most_wait_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CLANCY_MOST_WAIT_UNLOCKED", "a submission waits for fewer lists in the air without the submission lock")
+}
+
 /// An indirect dispatch the host runs in parts goes in as many parts of
 /// 65,535 groups in x as the output size needs, up to eight (524,280
 /// groups), in place of two (131,070) (`CLANCY_INDIRECT_PARTS`, on by

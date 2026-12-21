@@ -818,6 +818,28 @@ code came from:
   Clancy's. The port's commit is by skuza-oss, under that GitHub account's
   address; the changes after it are Clancy's. DLSS INT8 is experimental in
   2.0, off unless the player turns it on.
+- Stability guards, in 2.0, all GPL-3.0-or-later: VODKA
+  (https://github.com/skuza-oss/vodka), pull request #3135 by HombaGay420:
+  0xff, the title's own "no type", as the answer to the unchecked third type
+  lookup at +0x56edab (apps/clancy/src/entry_type.rs, CLANCY_ENTRY_TYPE_GUARD;
+  the places it is answered at and the exception for a pack's own
+  registration are Clancy's), and its #2451, which found the scene queue
+  running past its end; Palmline (https://github.com/DismalWraps/Palmline),
+  commit 5dd0694 by DismalWraps: the scene queue moved to a larger block, the
+  seventeen fields that reach it from the pool before it and the fields that
+  count the distance backwards (apps/clancy/src/scene_queue.rs,
+  crates/clancy-loader/src/relocate.rs Moved::negated,
+  CLANCY_SCENE_QUEUE_ROOM; its count, its smaller room and the fenced last
+  page are Clancy's); larp (https://git.larpcity.xyz/larpcity/larp, main),
+  commit 86b6f70cb (#557) by ExzoTikStyle: no release of an unclaimed pipeline
+  during a present on NVIDIA's driver 610.74
+  (crates/clancy-gpu/src/warm_release.rs, CLANCY_PRESENT_RELEASE_TURN), and
+  commit 9c0d8586b (#552) by Logan (Logan1h): the submission lock let go
+  before the wait for fewer lists in the air (crates/clancy-gpu/src/host.rs
+  unlock_around, CLANCY_MOST_WAIT_UNLOCKED); and the idea of going on past a
+  stop of the title's own from Darner (https://git.gtahub.st/TrustNo1/Darner,
+  by TrustNo1), its SKIP_TITLE_ASSERTS (apps/clancy/src/title_stops.rs,
+  CLANCY_SKIP_TITLE_STOPS).
 - larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
   2.0: commit f4947489d by mihalij, with Mert Bak (the vehicle seat's and
   camera's change lines at info, so a release play.log shows them) and, of
