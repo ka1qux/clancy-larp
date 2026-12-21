@@ -2455,6 +2455,11 @@ impl Shadow {
         self.uploaded.is_some()
     }
 
+    /// The buffer object of `crate::bufobj` this is the copy of, if any.
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): the buffer
     /// object this is the copy of.
     #[cfg(feature = "diagnostics")]
@@ -4213,7 +4218,16 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     };
     let since = cpucounts::clock();
     if !(crate::perf_flags::bufobj_pages() && object_pages_up(shadow, object)) {
+        // Where the switch changes in the run (`CLANCY_AB`), a whole upload
+        // says that the copy's pages are other than the sums kept, and
+        // keeps the order of the uploads by pages beside it.
+        let sums = crate::perf_flags::bufobj_pages_ever().then(|| {
+            let mut sums = shadow.sums.lock().unwrap_or_else(|e| e.into_inner());
+            sums.forget();
+            sums
+        });
         owned_upload_whole(shadow, why);
+        drop(sums);
         cpucounts::add(N::ObjectUpBytes, shadow.len);
     }
     cpucounts::add(N::ObjectUps, 1);
@@ -4226,8 +4240,8 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 /// `crate::pagesums`): written into the copy where the CPU maps it, else
 /// queued in upload memory of their bytes alone; nothing where none changed.
 /// False, with nothing done, where the whole must go up: the object has left
-/// its class (shaders or copies may have written this copy: what it has is
-/// not known), or pages have no sums on this processor.
+/// its class or a program that stores by address may write it (what the copy
+/// has is not known), or pages have no sums on this processor.
 ///
 /// Title memory is read under the copy's own lock ([`Shadow::sums`]), not
 /// under [`OWNED_SENDS`]: neither the submitting thread nor another object's
@@ -4242,7 +4256,7 @@ fn object_pages_up(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) ->
         static GATHERED: std::cell::RefCell<Gathered> = std::cell::RefCell::new(Gathered::default());
     }
     let mut sums = shadow.sums.lock().unwrap_or_else(|e| e.into_inner());
-    if !object.in_class() {
+    if !object.only_uploads_write() {
         sums.forget();
         return false;
     }
@@ -5922,6 +5936,19 @@ mod object_pages_tests {
             owned_upload_whole(&copy, Upload::First);
             let mut up = sent(&copy, &mut card);
             const ROUNDS: usize = 60;
+            // Whole uploads among those by pages (the switch changed in the run): the bytes that
+            // come back to what the sums of before knew go up.
+            for byte in [1u8, 2, 1] {
+                title.fill(0, LEN, byte);
+                if byte == 2 {
+                    copy.sums.lock().unwrap().forget();
+                    owned_upload_whole(&copy, Upload::Written);
+                } else {
+                    assert!(object_pages_up(&copy, &object));
+                }
+                sent(&copy, &mut card);
+                assert!(copy.writes_in().is_some() || card == title.bytes(), "all {byte}");
+            }
             for round in 0..ROUNDS {
                 if round == ROUNDS - 1 {
                     // Its shaders may have written the copy.
@@ -5963,6 +5990,37 @@ mod object_pages_tests {
             }
             drop(memory);
         }
+    }
+
+    /// An object a program that stores by address was given stays in its class and goes up whole
+    /// at every close after, whenever that program ran.
+    #[test]
+    fn an_object_programs_may_write_by_address_goes_up_whole() {
+        if host().is_none() {
+            eprintln!("skipped: no host GPU here");
+            return;
+        }
+        let mut memory = vec![3u8; 40_000];
+        let title = Title(memory.as_mut_ptr(), memory.len());
+        let object = crate::bufobj::Object::new(title.0 as usize, title.1, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        let mut copy = Shadow::uploaded_copy(object.clone()).unwrap();
+        copy.written_in = 0;
+        let copy = Arc::new(copy);
+        let mut card = vec![0u8; title.1];
+        assert!(object_pages_up(&copy, &object));
+        assert!(object_pages_up(&copy, &object));
+        assert_eq!(sent(&copy, &mut card), title.1 as u64);
+        crate::bufobj::directory_declared(copy.uploaded_object().unwrap());
+        assert!(object.in_class());
+        for _ in 0..3 {
+            // (the program runs, some time after the list was recorded)
+            card[9_000] = 0xee;
+            assert!(!object_pages_up(&copy, &object));
+            owned_upload_whole(&copy, Upload::Written);
+            sent(&copy, &mut card);
+            assert!(card == title.bytes());
+        }
+        drop(memory);
     }
 }
 

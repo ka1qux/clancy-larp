@@ -10,8 +10,11 @@
 //!
 //! **The card keeps the right bytes only if nothing else writes the copy.** That is so for a
 //! buffer object in its class (`crate::bufobj`): the CPU writes it and the card reads it, and an
-//! object shaders or copies write leaves the class, whose copies go up whole or are others. It is
-//! not so for taken buffers or the fed heap, which shaders write.
+//! object shaders or copies write leaves the class, whose copies go up whole or are others. The one
+//! write that does not take it out, a program's that stores by address (`crate::memory`), is
+//! declared before it runs, and from then on the object goes up whole
+//! (`bufobj::Object::only_uploads_write`). It is not so for taken buffers or the fed heap, which
+//! shaders write.
 //!
 //! **The sum** ([`Sum`]) is a universal hash and not a checksum of a fixed kind: with the page as
 //! words `m` of 8 bytes and a key `k` of as many, drawn at random when the process starts, the

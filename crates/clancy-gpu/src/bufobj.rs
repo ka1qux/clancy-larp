@@ -152,6 +152,11 @@ pub(crate) struct Object {
     events: AtomicU64,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
+    /// A list declared it among what a program that stores by address may
+    /// write ([`directory_declared`]). For good: that list may run any time
+    /// after, and again, so what the copy holds beside the title's bytes is
+    /// known at no later close.
+    by_address: AtomicBool,
     /// Its memory is the caller's (the creation's memory field), not
     /// allocated by the creation: its release is seen at `gbuf_release`,
     /// which names it, not at `gbuf_release_parts`.
@@ -192,6 +197,7 @@ impl Object {
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
             by_api,
+            by_address: AtomicBool::new(false),
             borrowed,
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -204,6 +210,12 @@ impl Object {
     /// Whether it is in the class still.
     pub(crate) fn in_class(&self) -> bool {
         self.left.load(Relaxed) == 0
+    }
+
+    /// Whether nothing but its uploads writes its copy: in the class, and no
+    /// program that stores by address may have reached it.
+    pub(crate) fn only_uploads_write(&self) -> bool {
+        self.in_class() && !self.by_address.load(Relaxed)
     }
 
     /// Whether a write lock on it is open now.
@@ -1015,8 +1027,10 @@ pub(crate) fn sent_of(object: &Object, why: Sent, up: u64, bytes: &[u8]) {
 
 /// A list of a program that stores by address declared every copy in the
 /// by-address directory written, and one is an object's (`crate::memory`):
-/// not acted on, counted.
-pub(crate) fn directory_declared() {
+/// `object` stays in its class (counted), and from now on goes up whole at
+/// every close ([`Object::by_address`]).
+pub(crate) fn directory_declared(object: &Object) {
+    object.by_address.store(true, Relaxed);
     add(DIRECTORY, 1);
 }
 
