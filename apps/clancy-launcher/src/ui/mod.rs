@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{cachesize, caps, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, services, transfer};
+use crate::{cachesize, caps, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
 
 mod brand;
 mod theme;
@@ -105,6 +105,9 @@ enum Work {
     /// The native keyboard and mouse controls set up in the game's folder (`true`) or taken out;
     /// the second: set up by themselves (said only if it failed).
     NativeKeys(bool, bool),
+    /// A save of another console looked at (`false`), or brought into the game's saves (`true`)
+    /// ([`saveimport`]).
+    ConsoleSave(PathBuf, bool),
 }
 
 struct Task {
@@ -123,6 +126,8 @@ enum Then {
     /// The saves of a folder chosen on the Tools page (a [`play::saves_source`]) put in place
     /// of these, which are backed up first.
     ImportSaves(PathBuf),
+    /// A save of another console, looked at and wanted ([`App::console_save`]).
+    ConsoleSave(PathBuf),
     /// The title's data copied from the folder used before into the one chosen for it, which
     /// has none (the Tools page's data folder).
     CopyData(PathBuf, PathBuf),
@@ -592,6 +597,9 @@ struct PrepView {
     runs: Vec<tests::FakeRun>,
     #[cfg(test)]
     games: u32,
+    /// Whether the last of them had the weather fix.
+    #[cfg(test)]
+    weather: bool,
 }
 
 /// The first of what PLAY needs that is missing (its status row's key), as the footer names it:
@@ -1142,6 +1150,7 @@ impl App {
             Then::Saves(None) => self.s.set("saves_import", "declined"),
             Then::Saves(Some(folder)) => self.import_saves(&folder),
             Then::ImportSaves(from) => self.replace_saves(&from),
+            Then::ConsoleSave(from) => self.console_save(from, true),
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
             Then::Reco(changes, game) => {
@@ -1455,9 +1464,22 @@ impl App {
         self.ask_or(ask, Kind::Question, Then::Saves(Some(folder)), Then::Saves(None));
     }
 
+    /// Whether the saves may be touched now: not with the game open, nor while a task works (it may be
+    /// writing them: a console's save brought in). Said where not.
+    pub(super) fn saves_free(&mut self) -> bool {
+        let why = if self.preparing.is_some() || self.game_running_here() {
+            "m_close_game"
+        } else if self.task.is_some() {
+            "why_busy"
+        } else {
+            return true;
+        };
+        self.say(self.t(why), Kind::Warning);
+        false
+    }
+
     fn import_saves(&mut self, folder: &std::path::Path) {
-        if self.game_running_here() {
-            self.say(self.t("m_close_game"), Kind::Warning);
+        if !self.saves_free() {
             return;
         }
         let Some(layer) = self.root.layer.clone() else { return };
@@ -1467,13 +1489,13 @@ impl App {
             return;
         }
         self.s.set("saves_import", "done");
+        self.s.set("weather_backup", "");
         self.say(self.t("m_saves_copied"), Kind::Info);
     }
 
     /// The title's data of the folder used before copied into the one now chosen ([`Then::CopyData`]).
     fn copy_data(&mut self, from: &std::path::Path, to: &std::path::Path) {
-        if self.game_running_here() {
-            self.say(self.t("m_close_game"), Kind::Warning);
+        if !self.saves_free() {
             return;
         }
         let code = services::robocopy(from, to, &["/E"]);
@@ -1520,14 +1542,15 @@ impl App {
 
     /// The saves of `from` in place of these, which go to the backups first.
     fn replace_saves(&mut self, from: &std::path::Path) {
-        if self.game_running_here() {
-            self.say(self.t("m_close_game"), Kind::Warning);
+        if !self.saves_free() {
             return;
         }
         let Some((layer, data)) = self.title_data() else { return };
         let backups = layer.home.join("backups");
         match play::replace_saves(from, &data, &backups, &paths::stamp_now()) {
             Ok(kept) => {
+                // Other saves: theirs are copied too before a game with the weather fix.
+                self.s.set("weather_backup", "");
                 let mut text = self.t("m_import_done").to_owned();
                 if let Some(kept) = kept {
                     text = format!("{text}\n\n{}", fmt(self.t("m_import_kept"), &[&kept.display().to_string()]));
@@ -1539,6 +1562,55 @@ impl App {
                 self.say(text, Kind::Warning);
             }
         }
+    }
+
+    /// A save of another console picked (or, `bring`, wanted once looked at): `clancy.exe` run on it
+    /// as a task, which PLAY and everything else that touches this folder waits for. Never with the
+    /// game open: it writes its saves too.
+    fn console_save(&mut self, from: PathBuf, bring: bool) {
+        if self.saves_free() && self.title_data().is_some() {
+            self.start_task(Work::ConsoleSave(from, bring));
+        }
+    }
+
+    /// What it said: after the look the question, with what it found and what becomes of the saves
+    /// here; after the import where the saves of before are; or why not.
+    fn console_save_said(&mut self, from: PathBuf, brought: bool, answer: Result<saveimport::Report, saveimport::Failed>) {
+        let r = match answer {
+            Ok(r) => r,
+            Err(e) => {
+                let reason = if e.reason.is_empty() { "clancy.exe" } else { e.reason.as_str() };
+                self.say(fmt(self.t(e.text_key()), &[reason]), Kind::Warning);
+                return;
+            }
+        };
+        if brought {
+            let mut text = self.t("csave_done").to_owned();
+            if let Some(kept) = &r.backup {
+                text = format!("{text}\n\n{}", fmt(self.t("csave_kept"), &[kept]));
+            }
+            self.say(text, Kind::Info);
+            return;
+        }
+        let mut lines: Vec<String> = r.found.iter().take(saveimport::LISTED).map(|f| self.console_save_line(f)).collect();
+        if r.found.len() > saveimport::LISTED {
+            lines.push(format!("+ {}", r.found.len() - saveimport::LISTED));
+        }
+        let mut text = fmt(self.t("csave_ask"), &[&lines.join("\n")]);
+        if r.autosave {
+            text = format!("{text}\n\n{}", self.t("csave_autosave"));
+        }
+        if r.skipped > 0 {
+            text = format!("{text}\n\n{}", fmt(self.t("csave_skipped"), &[&r.skipped.to_string()]));
+        }
+        self.ask(text, Kind::Question, Then::ConsoleSave(from));
+    }
+
+    /// A save found, in a line: `Company Cars, 70,29% (PS5)`.
+    fn console_save_line(&self, f: &saveimport::Found) -> String {
+        let console = if f.ps5 { "PS5" } else { "Xbox" };
+        let done = f.done.map_or_else(String::new, |d| format!(", {}{}{:02}%", d / 100, if self.comma() { ',' } else { '.' }, d % 100));
+        format!("{}{done} ({console})", f.name)
     }
 
     fn offer_crash(&mut self) {
@@ -2039,9 +2111,9 @@ impl App {
         if self.preparing.is_some() || self.prep.asking() {
             return;
         }
-        // Gone on after a wait (DLSS INT8's files, what the cache lacks, a preparation): a download or
-        // an install started meanwhile may be moving this folder's files.
-        if from >= 8 && self.task.is_some() {
+        // Gone on after a question or a wait (DLSS INT8's files, what the cache lacks, a preparation): a
+        // task started meanwhile may be moving this folder's files, or writing the saves.
+        if self.task.is_some() {
             self.say(self.t("why_busy"), Kind::Warning);
             return;
         }
@@ -2182,15 +2254,27 @@ impl App {
                 return;
             }
         }
+        // The saves of before the weather fix, copied once; without that copy this game goes without it
+        // (the choice stays, and the next PLAY tries again).
+        let kept = self.keep_saves_before_weather(&layer);
         self.save_choices();
         let gate = self.int8_gate(&layer);
-        match self.start_game(&layer, &gate) {
+        let wanted = self.s.get("weather_fix").to_owned();
+        if kept != Ok(true) {
+            self.s.set("weather_fix", "off");
+        }
+        let started = self.start_game(&layer, &gate);
+        self.s.set("weather_fix", wanted);
+        if let (Ok(_), Err(e)) = (&started, &kept) {
+            self.say(fmt(self.t("m_weather_off"), &[e]), Kind::Warning);
+        }
+        match started {
             // Choices that did not reach the game are said, and the launcher stays to say it.
             Ok(unwritten) if !unwritten.is_empty() => {
                 self.say(fmt(self.t("m_game_not_written"), &[&unwritten.join(", ")]), Kind::Warning);
             }
             Ok(_) => {
-                if self.s.on("close_on_play") {
+                if self.s.on("close_on_play") && kept.is_ok() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -2198,6 +2282,19 @@ impl App {
                 self.say(fmt(self.t("m_failed"), &[&e.to_string()]), Kind::Error);
             }
         }
+    }
+
+    /// Before the first game with the weather fix: the saves copied to a folder of their own
+    /// ([`play::backup_before_weather`]). Whether this game may have it (`false`: this game's saves
+    /// cannot be told, no id of the title), or why the copy failed.
+    fn keep_saves_before_weather(&mut self, layer: &paths::Layer) -> Result<bool, String> {
+        if !self.s.on("weather_fix") || self.s.get("weather_backup") == "done" {
+            return Ok(true);
+        }
+        let Some(id) = paths::title_id(self.s.get("game_dir")) else { return Ok(false) };
+        play::backup_before_weather(&layer.data.join(id), &layer.home.join("backups"), &paths::stamp_now()).map_err(|e| e.to_string())?;
+        self.s.set("weather_backup", "done");
+        Ok(true)
     }
 
     /// The game started, with the choices of the pages (in the tests a count, not clancy.exe).
@@ -2209,6 +2306,7 @@ impl App {
     #[cfg(test)]
     fn start_game(&mut self, _layer: &paths::Layer, _gate: &dlssint8::Gate) -> anyhow::Result<Vec<String>> {
         self.prep.games += 1;
+        self.prep.weather = self.s.on("weather_fix");
         Ok(Vec::new())
     }
 
@@ -2411,13 +2509,15 @@ impl App {
         // A stop asked while it was already finishing ends well (exit 0, all made): that is prepared,
         // unless its own last line says it stopped.
         let stopped = p.progress.as_ref().is_some_and(|pr| pr.stopped);
+        // Its own last line says it finished: that counts, whatever the game's exit gave.
+        let well = !stopped && (code == Some(0) || p.progress.as_ref().is_some_and(|pr| pr.done));
         // The ended process let go before PLAY looks for this folder's game.
         drop(p);
-        if code == Some(preload::EXIT_STOPPED) || (stop && (stopped || code != Some(0))) {
+        if code == Some(preload::EXIT_STOPPED) || (stop && !well) {
             if then_play {
                 self.play(ctx, 10);
             }
-        } else if code == Some(0) {
+        } else if well {
             self.s.set("prepared_for", stamp);
             // The card may have been read meanwhile.
             self.fill_prepared_driver();
@@ -2640,6 +2740,16 @@ impl App {
                 std::thread::spawn(move || {
                     let result = if on { nativekeys::install(&layer.bin, &game, &p) } else { nativekeys::uninstall(&layer.bin, &game) };
                     let _ = tx.send(result.map_err(told));
+                });
+            }
+            Work::ConsoleSave(from, bring) => {
+                let (from, bring) = (from.clone(), *bring);
+                let env = play::helper_environment(&self.s, &layer);
+                if let Ok(mut words) = p.lock() {
+                    *words = self.t(if bring { "csave_bringing" } else { "csave_looking" }).to_owned();
+                }
+                std::thread::spawn(move || {
+                    let _ = tx.send(saveimport::run(&layer, &env, &from, !bring).map(|said| vec![said]));
                 });
             }
         }
@@ -2903,6 +3013,12 @@ impl App {
                     }
                     Err(e) => self.say(fmt(self.t("m_keys_failed"), &[&e]), Kind::Warning),
                 },
+                (Some(Work::ConsoleSave(from, brought)), result) => {
+                    let answer = result
+                        .map_err(|reason| saveimport::Failed { code: String::new(), reason })
+                        .and_then(|said| saveimport::parse(said.first().map_or("", String::as_str)));
+                    self.console_save_said(from, brought, answer);
+                }
                 (Some(Work::Deps(_)), Ok(lines)) => {
                     self.say(fmt(self.t("m_deps_done"), &[&lines.join("
 ")]), Kind::Info);
@@ -2940,6 +3056,7 @@ impl App {
                     (Some(p), "cache_dir") => self.cache_folder_chosen(p),
                     (Some(p), "data_dir") => self.data_folder_chosen(p),
                     (Some(p), "import") => self.import_picked(&p),
+                    (Some(p), "console_save") => self.console_save(p, false),
                     (Some(p), _) => self.s.set("game_dir", p.display().to_string().trim_end_matches('\\')),
                     (None, _) => {}
                 }
@@ -2988,6 +3105,12 @@ impl App {
             return;
         }
         self.s.set("prev_version", self.root.version.as_str());
+        // An older version, with no game played yet with the weather fix: it would have it on with no
+        // copy of the saves (that is this version's). Off there, and turned on again back here.
+        if update::order_of(&self.root.version).is_some_and(|here| rel.order < here) && self.s.on("weather_fix") && self.s.get("weather_backup") != "done" {
+            self.s.set("weather_fix", "off");
+            self.s.set("weather_version", "");
+        }
         self.save_choices();
     }
 
@@ -3024,6 +3147,14 @@ impl App {
             }
         }
         if self.closing || self.task.is_none() || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        // A save being written: a few seconds, and whether it worked still to be said.
+        if matches!(self.task.as_ref().map(|t| &t.work), Some(Work::ConsoleSave(_, true))) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.dialogs.iter().any(|d| d.text == self.t("csave_wait")) {
+                self.say(self.t("csave_wait"), Kind::Info);
+            }
             return;
         }
         let Some((control, _)) = &self.control else { return };
@@ -4519,6 +4650,133 @@ mod tests {
         app.poll_prepare(&ctx);
         assert_eq!(app.s.get("prepared_for"), "2.0.1|manifest k.2|");
         assert!(app.dialogs.pop_front().is_some_and(|d| d.kind == Kind::Info) && app.prep.games == games);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The preparation's last line says it finished: kept as prepared, whatever the exit; a count
+    /// without it and an exit that is not 0 is a failure.
+    #[test]
+    fn a_preparation_that_says_it_finished_has() {
+        let (dir, mut app) = updated("prepare-done");
+        let ctx = egui::Context::default();
+        app.s.set("prepare_asked", "1");
+        app.caps = Some(caps::Caps::parse("preload_progress\t1\n"));
+        let progress = preload::logs_of(app.root.layer.as_ref().unwrap()).join(preload::PROGRESS_FILE);
+        std::fs::create_dir_all(progress.parent().unwrap()).unwrap();
+        for (done, kept) in [("0", "2.0.0|manifest k.1|"), ("1", "2.0.1|manifest k.2|")] {
+            app.prep.passed = false;
+            app.prep.status = Some(Some(preload::Status { pending: 300, reason: preload::Reason::Missing }));
+            app.play(&ctx, 9);
+            std::fs::write(&progress, format!("made\t300\ntotal\t300\nphase\tflushing\ndone\t{done}\nfailed\t0\nstopped\t0\n")).unwrap();
+            app.prep.runs.last().unwrap().leave(1);
+            app.poll_prepare(&ctx);
+            assert_eq!(app.s.get("prepared_for"), kept);
+            assert_eq!(app.dialogs.pop_front().is_some(), done == "0", "a failure is said");
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first game with the weather fix has the saves of before it copied, once; a copy that fails
+    /// leaves that game without it, says so, and the choice stays for the next PLAY.
+    #[test]
+    fn the_saves_are_kept_before_the_first_game_with_the_weather_fix() {
+        let (dir, mut app) = folder("weather-first");
+        let ctx = egui::Context::default();
+        let game = PathBuf::from(app.s.get("game_dir"));
+        if paths::title_id(app.s.get("game_dir")).is_none() {
+            std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        }
+        let id = paths::title_id(app.s.get("game_dir")).expect("the title's id");
+        let layer = app.root.layer.clone().unwrap();
+        let saves = layer.data.join(id).join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("x.bin"), b"winter").unwrap();
+        let backups = layer.home.join("backups");
+        let copies = || std::fs::read_dir(&backups).map_or(0, |d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("before-weather-fix-")).count());
+        // The copy cannot be made (a file where the folder goes).
+        std::fs::write(&backups, b"").unwrap();
+        app.play(&ctx, 10);
+        assert_eq!((app.prep.games, app.prep.weather), (1, false));
+        assert!(app.s.on("weather_fix") && app.s.get("weather_backup").is_empty());
+        assert!(app.dialogs.pop_front().is_some_and(|d| d.kind == Kind::Warning));
+        std::fs::remove_file(&backups).unwrap();
+        // The next PLAY: copied, on; the one after copies nothing more.
+        for games in [2, 3] {
+            app.play(&ctx, 10);
+            assert_eq!((app.prep.games, app.prep.weather, copies()), (games, true, 1));
+            assert!(app.dialogs.is_empty() && app.s.get("weather_backup") == "done");
+        }
+        // Another data folder: its saves are copied too.
+        let other = dir.join("other").join("data");
+        std::fs::create_dir_all(other.join(paths::title_id(app.s.get("game_dir")).unwrap()).join("saves")).unwrap();
+        app.data_folder_chosen(other);
+        assert!(app.s.get("weather_backup").is_empty());
+        app.dialogs.clear();
+        app.s.set("weather_backup", "done");
+        // Turned off by the player: off.
+        app.s.set("weather_fix", "off");
+        app.play(&ctx, 10);
+        assert_eq!((app.prep.weather, copies()), (false, 1));
+        assert!(!app.s.on("weather_fix"));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save of another console: looked at, asked about with what it holds and what becomes of the
+    /// saves here, then brought, the backup named; a failure in the player's words. Nothing starts
+    /// while another task works, and the window does not close over the writing.
+    #[test]
+    fn a_console_save_is_looked_at_asked_about_then_brought() {
+        let (dir, mut app) = folder("console-save");
+        let ctx = egui::Context::default();
+        let from = dir.join("save.zip");
+        // Each step as its task would end: the answer given in place of clancy.exe's.
+        let answer = |app: &mut App, bring: bool, said: Result<Vec<String>, String>| {
+            app.dialogs.clear();
+            let (tx, rx) = channel();
+            app.task = Some(Task { work: Work::ConsoleSave(from.clone(), bring), progress: Arc::new(Mutex::new(String::new())), done: rx });
+            tx.send(said).unwrap();
+            app.poll(&ctx);
+            assert!(app.task.is_none());
+            app.dialogs.pop_front().expect("said")
+        };
+        let look = "dry_run\t1\nfound\ta\tps5_decrypted\tCompany Cars\t70.29\nskipped\tb\tencrypted\nbackup\t-\nnote\tautosave\tx\nslot\tSARC0002\td\ndone\t1\n";
+        let d = answer(&mut app, false, Ok(vec![look.to_owned()]));
+        assert!(d.text.contains("Company Cars, 70.29% (PS5)"), "{}", d.text);
+        assert!(d.text.contains(app.t("csave_autosave")) && d.text.contains(&fmt(app.t("csave_skipped"), &["1"])));
+        assert!(matches!(&d.yes, Then::ConsoleSave(p) if *p == from) && matches!(d.no, Then::Nothing));
+        let d = answer(&mut app, true, Ok(vec!["found\ta\tps5_decrypted\tN\t1\nbackup\tC:\\b\\import-1\nslot\tSARC0002\td\ndone\t1\n".to_owned()]));
+        assert!(d.kind == Kind::Info && d.text.starts_with(app.t("csave_done")) && d.text.contains("C:\\b\\import-1"));
+        let d = answer(&mut app, false, Ok(vec!["error\tencrypted\tsealed\n".to_owned()]));
+        assert!(d.kind == Kind::Warning && d.text == app.t("csave_e_sealed") && matches!(d.yes, Then::Nothing));
+        let d = answer(&mut app, true, Err("not started".to_owned()));
+        assert!(d.text.contains("not started"));
+        // Another task under way: said, not started.
+        app.dialogs.clear();
+        let (_tx, rx) = channel();
+        app.task = Some(Task { work: Work::ConsoleSave(from.clone(), true), progress: Arc::new(Mutex::new(String::new())), done: rx });
+        app.console_save(from.clone(), false);
+        assert_eq!(app.dialogs.pop_front().map(|d| d.text), Some(app.t("why_busy").to_owned()));
+        // Nor do these saves change under it, nor the game start over it (a question answered late).
+        app.replace_saves(&dir);
+        app.play(&ctx, 6);
+        for _ in 0..2 {
+            assert_eq!(app.dialogs.pop_front().map(|d| d.text), Some(app.t("why_busy").to_owned()));
+        }
+        assert_eq!(app.prep.games, 0);
+        // The window closed over the writing: held, said once.
+        let close = || egui::RawInput {
+            viewports: std::iter::once((egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() })).collect(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(close(), |ui| app.hold_close(ui.ctx()));
+            out.textures_delta.clear();
+            let held = out.viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::CancelClose));
+            assert!(held && app.dialogs.len() == 1);
+        }
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

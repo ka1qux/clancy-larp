@@ -534,18 +534,32 @@ pub fn backup_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result
     Ok(to)
 }
 
+/// The title's saves copied into `backups\before-weather-fix-<stamp>`, before the first game with the
+/// weather fix (it changes the season they keep, with no way back): nothing removes it, not being one
+/// of the five. Nothing when there are no saves yet; a copy cut short is taken away again.
+pub fn backup_before_weather(data: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    let to = backups.join(format!("before-weather-fix-{stamp}"));
+    copy_saves_to(data, &to).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&to);
+    })
+}
+
 /// The title's saves (`saves` and `storage` of `data`) copied into `backups\saves-<stamp>`;
 /// nothing when there are none.
 fn copy_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    copy_saves_to(data, &backups.join(format!("saves-{stamp}")))
+}
+
+/// [`copy_saves`], into the folder `to`.
+fn copy_saves_to(data: &Path, to: &Path) -> std::io::Result<Option<PathBuf>> {
     let parts: Vec<&str> = SAVE_PARTS.into_iter().filter(|p| data.join(p).is_dir()).collect();
     if parts.is_empty() {
         return Ok(None);
     }
-    let to = backups.join(format!("saves-{stamp}"));
     for p in &parts {
         copy_tree(&data.join(p), &to.join(p))?;
     }
-    Ok(Some(to))
+    Ok(Some(to.to_path_buf()))
 }
 
 /// The backups of the saves beyond [`SAVE_BACKUPS`], the oldest, removed.
@@ -782,10 +796,8 @@ fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         "off" => set(&mut e, "CLANCY_AUDIO_LOCK", "0".into()),
         _ => {}
     }
-    // The weather fix (experimental, off by default): asked for here, else F10 and settings.ini decide.
-    if s.on("weather_fix") {
-        set(&mut e, "CLANCY_WEATHER_FIX", "1".into());
-    }
+    // The weather fix, on by default in clancy.exe too: off is said, not left out.
+    set(&mut e, "CLANCY_WEATHER_FIX", if s.on("weather_fix") { "1" } else { "0" }.into());
     // Opacity micromaps: on by default where the card has ray tracing tier 1.2 (the layer checks
     // it and leaves them off below it); the switch turned off asks them off.
     if !s.on("rt_omm") {
@@ -1334,6 +1346,23 @@ mod tests {
     }
 
     #[test]
+    fn the_saves_of_before_the_weather_fix_are_no_rotations() {
+        let d = scratch("weather-backup");
+        let (data, backups) = (d.join("data"), d.join("backups"));
+        assert_eq!(backup_before_weather(&data, &backups, "1").unwrap(), None);
+        std::fs::create_dir_all(data.join("saves")).unwrap();
+        std::fs::write(data.join("saves").join("x.bin"), b"winter").unwrap();
+        let to = backup_before_weather(&data, &backups, "1").unwrap().unwrap();
+        for i in 0..7 {
+            backup_saves(&data, &backups, &format!("2026121{i}")).unwrap();
+        }
+        assert_eq!(std::fs::read(to.join("saves").join("x.bin")).unwrap(), b"winter");
+        // Import takes it back as it takes a backup.
+        assert_eq!(saves_source(&to, "7952987A"), Some(to));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn native_upscaling_as_series_s_is_quality() {
         // 1.9: native as Series S, made quality only after it stopped the game at boot.
         assert_eq!(upscaler_for_console("dlss native", true, false), "dlss native");
@@ -1505,14 +1534,14 @@ mod tests {
     }
 
     #[test]
-    fn the_weather_fix_is_asked_for_only_when_turned_on() {
+    fn the_weather_fix_is_said_on_and_off() {
         let d = scratch("weather");
         let mut s = Settings::default();
-        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
-        assert!(!e.iter().any(|(n, _)| n == "CLANCY_WEATHER_FIX"));
-        s.set("weather_fix", "on");
-        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
-        assert!(e.iter().any(|(n, v)| n == "CLANCY_WEATHER_FIX" && v == "1"));
+        for (choice, said) in [("on", "1"), ("off", "0")] {
+            s.set("weather_fix", choice);
+            let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+            assert!(e.iter().any(|(n, v)| n == "CLANCY_WEATHER_FIX" && v == said), "{choice}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

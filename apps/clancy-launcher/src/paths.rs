@@ -343,9 +343,14 @@ pub fn helper_output(cmd: &mut std::process::Command) -> std::io::Result<std::pr
 /// left behind (the card's can take seconds) would be this folder's running game to a launcher
 /// opened right after. Ended by itself after `QUESTION`: no answer then.
 pub fn question_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
-    use std::process::Stdio;
     /// Far past what an answer takes, for one that hangs in the driver.
     const QUESTION: std::time::Duration = std::time::Duration::from_secs(30);
+    question_output_within(cmd, QUESTION, 64 << 10)
+}
+
+/// [`question_output`] with a deadline and a most kept of its own.
+pub fn question_output_within(cmd: &mut std::process::Command, deadline: std::time::Duration, max: usize) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
     /// Never closed here: Windows closes it as the launcher ends, and its processes with it.
     static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -353,7 +358,7 @@ pub fn question_output(cmd: &mut std::process::Command) -> std::io::Result<std::
     if let Some(job) = *JOB.get_or_init(ending_job) {
         put_in_job(job, &child);
     }
-    output_within(child, QUESTION, 64 << 10)
+    output_within(child, deadline, max)
 }
 
 /// A job whose processes end when its last handle closes (the handle, as a number to be shared).
@@ -731,6 +736,16 @@ pub fn pick_folder(title: &str, start: &str, new_folder: bool) -> Option<PathBuf
 /// and `name` the file name it offers; only `.ini` files are listed, with the others one choice
 /// away. Like [`pick_folder`] it has no owner and is made to run on a thread of its own.
 pub fn pick_file(title: &str, start: &str, name: &str, save: bool) -> Option<PathBuf> {
+    file_dialog(title, start, name, save, "INI (*.ini)\0*.ini\0*.*\0*.*\0\0")
+}
+
+/// [`pick_file`] to open a file of any kind: all of them listed.
+pub fn pick_any_file(title: &str) -> Option<PathBuf> {
+    file_dialog(title, "", "", false, "*.*\0*.*\0\0")
+}
+
+/// The dialog of [`pick_file`]; `filter`: pairs of a name and its pattern, ended by an empty one.
+fn file_dialog(title: &str, start: &str, name: &str, save: bool, filter: &str) -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -741,8 +756,7 @@ pub fn pick_file(title: &str, start: &str, name: &str, save: bool) -> Option<Pat
     let start = Path::new(start.trim()).is_dir().then(|| wide(start.trim()));
     // The extension a name typed without one gets, only where a name is given.
     let extension = wide("ini");
-    // Pairs of a name and its pattern, ended by an empty one.
-    let filter: Vec<u16> = "INI (*.ini)\0*.ini\0*.*\0*.*\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
     // A path may be long: room for 32 K characters, the most Windows names.
     let mut file = vec![0u16; 32 * 1024];
     for (slot, unit) in file.iter_mut().zip(name.encode_utf16().take(1024)) {

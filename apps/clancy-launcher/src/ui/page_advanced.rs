@@ -164,8 +164,7 @@ impl App {
     /// it has none and these do, copying these there is offered (nothing is moved or deleted).
     pub(super) fn data_folder_chosen(&mut self, picked: PathBuf) {
         let Some(layer) = self.root.layer.clone() else { return };
-        if self.game_running_here() {
-            self.say(self.t("m_close_game"), Kind::Warning);
+        if !self.saves_free() {
             return;
         }
         let id = paths::title_id(self.s.get("game_dir"));
@@ -181,6 +180,8 @@ impl App {
         let own = layer.home.join("data");
         self.s.set("data_dir", if to == own { String::new() } else { to.display().to_string() });
         self.root.with_data(self.s.get("data_dir"));
+        // Other saves: copied too before a game with the weather fix.
+        self.s.set("weather_backup", "");
         self.last_crash = None;
         let (there, newest) = services::saves_in(&to);
         let (here, _) = services::saves_in(&from);
