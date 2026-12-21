@@ -846,7 +846,7 @@ pub(super) fn segments(ui: &mut egui::Ui, id: &str, labels: &[&str], sel: Option
 }
 
 /// Tabs side by side, on more lines where they do not fit in one: the open one (`open`, its place in
-/// `names`) in red, the others in the field's colours. The tab clicked, if it is not the open one.
+/// `names`) in paper ([`c::CHOSEN`]), the others in the field's colours. The tab clicked, if it is not the open one.
 pub(super) fn tab_strip(ui: &mut egui::Ui, names: &[&str], open: usize) -> Option<usize> {
     const TAB_H: f32 = 30.0;
     let mut clicked = None;

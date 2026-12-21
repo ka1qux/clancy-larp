@@ -210,6 +210,7 @@ const ROWS: &[Row] = &[
     row(SETTINGS, "grp_launcher", "t_reset", "t_reset_note"),
     row(SETTINGS, "grp_launcher", "t_reset_game", "t_reset_game_note"),
     row(SETTINGS, "grp_launcher", "t_page", "t_page_note"),
+    row(SETTINGS, "grp_launcher", "tab_supporters", "sub_supporters"),
     row(SUPPORTERS, "", "t_donate", "t_donate_note"),
     row(PERFORMANCE, "grp_debug", "perf", "perf_note").sets("perf_panel"),
     row(PERFORMANCE, "grp_debug", "metrics", "metrics_note").sets("metrics"),

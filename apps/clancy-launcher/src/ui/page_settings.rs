@@ -265,9 +265,19 @@ impl App {
                 act = "page";
             }
         });
+        // The supporters' page, which the side bar's card opens only when there are names to show and
+        // room for it.
+        card(ui, self.t("tab_supporters"), self.t("sub_supporters"), true, |ui| {
+            let open = button(ui, self.t("b_open"), false, bw, 32.0);
+            open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.t("tab_supporters")));
+            if open.clicked() {
+                act = "supporters";
+            }
+        });
         match act {
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
             "reset_game" => self.ask_reset_game(),
+            "supporters" => self.page = SUPPORTERS,
             "set_export" => self.pick_settings_file(true),
             "set_import" => self.pick_settings_file(false),
             "page" => paths::open(paths::REPO_URL),
