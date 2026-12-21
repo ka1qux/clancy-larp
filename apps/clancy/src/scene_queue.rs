@@ -214,7 +214,7 @@ fn look() {
 fn tell(most: u64, holds: u64) {
     let of = most * 100 / STOCK as u64;
     if most > holds {
-        tracing::error!("scene queue: the scene ran past the queue's {holds} entries and over the game's data behind it; the game will likely crash ({SWITCH}=1 gives it room)");
+        tracing::error!("scene queue: the scene ran past the queue's {holds} entries and over the game's data behind it; the game will likely crash (it has more room without {SWITCH}=0)");
     } else if most > STOCK as u64 {
         tracing::warn!("scene queue: {most} entries in a frame, more than the {STOCK} the game has room for ({of}%); they are all in its new room");
     } else {
@@ -257,53 +257,12 @@ mod tests {
         assert!(worth_telling(57_501, 47_501));
     }
 
-    /// Build 1.0.2.1's executable, laid out as it is mapped, with its
-    /// relocations applied: `CLANCY_TEST_GAME_EXE` names it (read only).
-    fn mapped() -> usize {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        let file = std::fs::read(std::env::var_os("CLANCY_TEST_GAME_EXE").expect("CLANCY_TEST_GAME_EXE")).expect("the executable");
-        let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
-        let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
-        let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
-        let optional = u32_at(&file, 0x3C) + 24;
-        let size = u32_at(&file, optional + 56);
-        // SAFETY: a new block, kept for the test process's life.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
-        assert_ne!(base, 0);
-        // SAFETY: the block above.
-        let image = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, size) };
-        let headers = u32_at(&file, optional + 60);
-        image[..headers].copy_from_slice(&file[..headers]);
-        for i in 0..u16_at(&file, optional - 18) {
-            let s = optional + u16_at(&file, optional - 4) + 40 * i;
-            let (to, len, from) = (u32_at(&file, s + 12), u32_at(&file, s + 16), u32_at(&file, s + 20));
-            let len = len.min(size - to);
-            image[to..to + len].copy_from_slice(&file[from..from + len]);
-        }
-        let by = (base as u64).wrapping_sub(u64_at(&file, optional + 24));
-        let (mut at, len) = (u32_at(&file, optional + 152), u32_at(&file, optional + 156));
-        let end = at + len;
-        while at + 8 <= end {
-            let (page, block) = (u32_at(image, at), u32_at(image, at + 4));
-            for e in (at + 8..at + block).step_by(2) {
-                let entry = u16_at(image, e);
-                if entry >> 12 == 10 {
-                    let slot = page + (entry & 0xFFF);
-                    let value = u64_at(image, slot).wrapping_add(by);
-                    image[slot..slot + 8].copy_from_slice(&value.to_le_bytes());
-                }
-            }
-            at += block.max(8);
-        }
-        base
-    }
-
     /// Every reference in the build's own code lands in the block of ours
     /// where it landed in the queue, and the counting hooks take.
     #[test]
     #[ignore = "needs the game's executable (CLANCY_TEST_GAME_EXE)"]
     fn the_queue_moves_in_the_titles_executable() {
-        let base = mapped();
+        let base = crate::title_exe::mapped();
         let read = |field: u32| {
             // SAFETY: four bytes of the copy above.
             unsafe { ((base + field as usize) as *const i32).read_unaligned() }
@@ -332,8 +291,44 @@ mod tests {
         for (field, _) in NEGATED {
             assert_eq!(home as i64 + read(field) as i64, pool, "{field:#x}");
         }
+        // The recording threads' arrays move after it, with every count
+        // their table gives.
+        let threads = clancy_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.subrender).expect("the build's table");
+        let arrays: Vec<clancy_loader::Moved> = threads
+            .tables
+            .iter()
+            .map(|t| clancy_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: 2 * t.len as u32, sites: t.sites, extra: t.extra, fields: t.fields, negated: &[] })
+            .collect();
+        // SAFETY: the copy above; nothing runs in it yet.
+        unsafe { clancy_loader::move_data(base, &arrays) }.expect("the recording threads' arrays move");
+        for (field, _) in NEGATED {
+            assert_eq!(home as i64 + read(field) as i64, pool, "{field:#x}");
+        }
         count(RETAIL_BUILD, base);
         assert_ne!(COMPACTS.load(Ordering::Acquire), 0);
         assert_ne!(RESETS.load(Ordering::Acquire), 0);
+
+        // The title's compactor itself, on more entries than the title has
+        // room for, each third one empty: it takes those out, sets the
+        // cursor behind the rest and writes nothing past the last entry.
+        const MANY: usize = 60_000;
+        // SAFETY: the room of ours, and words of the copy; the compactor
+        // reads and writes those and globals of the copy, and calls nothing.
+        unsafe {
+            let queue = home as *mut [u64; 4];
+            for i in 0..MANY {
+                *queue.add(i) = [if i % 3 == 0 { 0 } else { i as u64 }, 1 << 32, 0, 0];
+            }
+            *queue.add(MANY) = [u64::MAX; 4];
+            let cursor = (base + CURSOR as usize) as *mut usize;
+            *cursor = home + MANY * ENTRY as usize;
+            let compact: extern "system" fn() = std::mem::transmute(base + COMPACT);
+            compact();
+            let left = MANY - MANY / 3;
+            assert_eq!(*cursor, home + left * ENTRY as usize);
+            assert!((0..left).all(|i| (*queue.add(i))[0] != 0));
+            assert_eq!(*queue.add(MANY), [u64::MAX; 4]);
+        }
+        assert_eq!(MOST.load(Ordering::Relaxed), MANY as u64);
     }
 }

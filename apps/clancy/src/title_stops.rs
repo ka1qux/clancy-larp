@@ -131,4 +131,14 @@ mod tests {
         assert_eq!(load_or_go_on(0, 0x1200), 1);
         assert_eq!(FAILED.load(Ordering::Relaxed), 1);
     }
+
+    #[test]
+    #[ignore = "needs the game's executable (CLANCY_TEST_GAME_EXE)"]
+    fn the_bytes_are_the_builds() {
+        let base = crate::title_exe::mapped();
+        // SAFETY: bytes of the copy.
+        let at = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
+        assert_eq!(at(ITEM_LOAD, 5), ITEM_LOAD_BYTES);
+        assert_eq!(at(ITEM_LOAD + 5, ITEM_CHECK.len()), ITEM_CHECK);
+    }
 }

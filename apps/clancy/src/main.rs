@@ -60,6 +60,8 @@ mod shader_manifest;
 mod subrender;
 #[cfg(windows)]
 mod tdr_cmd;
+#[cfg(test)]
+mod title_exe;
 mod title_stops;
 mod translate;
 mod ultrawide;

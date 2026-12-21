@@ -209,4 +209,29 @@ mod tests {
         // And back to "none" once it has returned.
         assert_eq!(third_table(0x1000, 12), none);
     }
+
+    /// The title's own getter, on a pack whose three tables hold nothing:
+    /// it read address 0xe, and gives "no type" with the hook. Its module
+    /// lookup then gives null.
+    #[test]
+    #[ignore = "needs the game's executable (CLANCY_TEST_GAME_EXE)"]
+    fn the_titles_getter_gives_no_type_for_empty_tables() {
+        let base = crate::title_exe::mapped();
+        install(RETAIL_BUILD, base);
+        assert_eq!(THIRD.load(Ordering::Acquire), base + 0x28C_D220);
+        assert_eq!(REGISTER.load(Ordering::Acquire), base + 0x258_E220);
+        let nothing = [0u64; 16];
+        let mut pack = [0u64; 16];
+        // The header (its counts are 0) and the arrays.
+        for at in [1, 4, 6, 8] {
+            pack[at] = nothing.as_ptr() as u64;
+        }
+        // SAFETY: the copy's code, which calls no import on this way.
+        unsafe {
+            let getter: extern "system" fn(*const u64, u32) -> u32 = std::mem::transmute(base + 0x56_ED70);
+            assert_eq!(getter(pack.as_ptr(), 12), NO_TYPE as u32);
+            let module_of: extern "system" fn(u32) -> usize = std::mem::transmute(base + MODULE_OF);
+            assert_eq!(module_of(NO_TYPE as u32), 0);
+        }
+    }
 }
