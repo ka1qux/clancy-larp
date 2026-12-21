@@ -1021,13 +1021,13 @@ mod tests {
     }
 
     #[test]
-    fn autoconfig_aims_at_30_fps_unless_told() {
+    fn autoconfig_aims_at_60_fps_unless_told() {
         let Ok(Cli { command: super::Command::Autoconfig { target_fps, measured_only, prefer, .. }, .. }) =
             Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt"])
         else {
             panic!("autoconfig with a result only");
         };
-        assert_eq!((target_fps, measured_only, prefer), (30, false, super::bench::autoconfig::Prefer::Quality));
+        assert_eq!((target_fps, measured_only, prefer), (60, false, super::bench::autoconfig::Prefer::Quality));
         let parsed = Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "60", "--prefer", "quality", "--upscalers", "dlss,fsr"]);
         assert!(parsed.is_ok());
         assert!(Cli::try_parse_from(["clancy", "autoconfig", "--target-fps", "60"]).is_err(), "a result is needed");
