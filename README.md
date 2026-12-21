@@ -457,13 +457,14 @@ text and change nothing:
   dlss_int8	1
   prompts	1
   controls	1
+  cost	1
   ```
 
   `shader_threads`: `CLANCY_SHADER_THREADS`, the most threads that prepare
   shaders and pipelines; `dlss_int8`: `CLANCY_DLSS_INT8`, the DLSS INT8
   package's loading (experimental, off unless asked); `prompts`: the button
   prompt looks the settings catalog offers; `controls`: the `controls-*`
-  commands below (see
+  commands below; `cost`: the settings catalog's `cost` lines (see
   [docs/environment-variables.md](docs/environment-variables.md)).
 The launcher reads and writes the layer's settings through `clancy.exe`, so
 that it and the menu over the game (F10) never disagree. Each prints UTF-8, one
@@ -472,6 +473,25 @@ record a line, its fields apart by tabs; `--lang <tag>` (`en`, `de`, `es`,
 the names.
 
 - `clancy settings-catalog`: the options of F10's pages, by tab and section.
+  After an option's `value` lines come its `cost` lines, what it costs, as
+  F10 shows it under the option's help:
+
+  ```text
+  cost	<key>	<value or *>	<gpu>	<vram>	<cpu>	<ram>	<measured|estimated>	<amount or ->	<text>
+  ```
+
+  The `*` line comes first and is the option at its dearest value; a line
+  for one value (as kept, as its `value` line has it) wins over `*` for that
+  value and says what the value adds over the option's cheapest one. Each
+  level is `none`, `low`, `medium` or `high`: GPU (card time) under ~3% of a
+  frame, ~3-10%, over ~10%; VRAM under ~100 MB, ~100-300 MB, over ~300 MB;
+  CPU as GPU (or a thread's background work for low); RAM under ~200 MB,
+  ~200 MB-1 GB, over 1 GB. `measured`: the amount, a number measured in the
+  game (on our PC or in players' logs) in words, is given; the levels of the
+  other resources are still judged. `estimated`: judged from what the option
+  does, amount `-`. The amount and the text are in the language asked for.
+  A reader that does not know `cost` lines passes them over (every launcher
+  since 1.8.6 does).
 - `clancy controls-catalog [--file <ini> | --data <dir>]`: the keys of mouse &
   keyboard (`controls.ini`). First line `controls 1` (the format's version),
   then `file` (the `controls.ini` the game reads: `CLANCY_CONTROLS_INI`, the
