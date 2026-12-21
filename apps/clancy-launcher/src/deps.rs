@@ -99,7 +99,7 @@ fn signed_by(path: &Path, who: &str) -> bool {
 }
 
 /// `url` into `to`, checked against `sha`; nothing left at `to` otherwise.
-fn save_checked(url: &str, to: &Path, sha: &str, say: &dyn Fn(String)) -> Result<()> {
+pub(crate) fn save_checked(url: &str, to: &Path, sha: &str, say: &dyn Fn(String)) -> Result<()> {
     let name = to.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     clancy_net::download(url, to, |done, total| {
         say(match total {

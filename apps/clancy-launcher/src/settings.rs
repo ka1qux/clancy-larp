@@ -71,6 +71,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("mmcss", "on"),
     ("priority_version", PRIORITY_VERSION),
     ("mods", "on"),
+    // DLSS INT8 (Mods, experimental): off until the player turns it on and its package is fetched;
+    // its mode, and whether it makes the generated frames. Never exported nor imported (it loads DLLs).
+    ("dlss_int8", "off"),
+    ("dlss_int8_mode", "auto-performance"),
+    ("dlss_int8_fg", "off"),
     ("store_ultimate", "off"),
     ("store_vice_city", "off"),
     ("store_owned", ""),

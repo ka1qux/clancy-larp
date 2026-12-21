@@ -410,6 +410,8 @@ impl App {
             let l = self.root.layer.as_ref();
             let missing = first_missing(l.is_some(), play::has_agility(l), self.game_state() == GameExe::Ok);
             let status = match missing {
+                // PLAY waiting for DLSS INT8's files to be checked.
+                None if self.int8_wait => self.t("int8_play_wait").to_owned(),
                 None => self.t("ready").to_owned(),
                 Some(k) => fmt(self.t("missing_item"), &[self.t(k)]),
             };

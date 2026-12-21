@@ -47,9 +47,10 @@ pub const LOCK: &str = ".clean.lock";
 
 /// What stays in place whatever a release has, from the launcher's folder: the title's data and
 /// the shader cache (their default places), the logs, the backups, the mods, the settings, and
-/// the DLLs `deps` downloads. `bin\dlss-<version>` (an older DLSS) and what OptiScaler and the
+/// the DLLs `deps` downloads, and the DLSS INT8 package (`bin\dlss-int8`, downloaded by the launcher,
+/// never part of a release). `bin\dlss-<version>` (an older DLSS) and what OptiScaler and the
 /// native controls put in `bin` are added by [`kept_static`].
-const KEPT: [&str; 13] = ["data", "cache", "logs", "backups", "mods", "launcher.ini", r"bin\mods", r"bin\D3D12", r"bin\fsr", r"bin\dlss", r"bin\xess", r"bin\streamline", r"bin\sdl"];
+const KEPT: [&str; 14] = ["data", "cache", "logs", "backups", "mods", "launcher.ini", r"bin\mods", r"bin\D3D12", r"bin\fsr", r"bin\dlss", r"bin\xess", r"bin\streamline", r"bin\sdl", r"bin\dlss-int8"];
 
 /// Clancy's own files in every release folder (`tools\package.ps1`), the list of the last
 /// install's, and what the PowerShell launcher's folders had.
@@ -1222,12 +1223,21 @@ mod tests {
         std::fs::write(p, text).unwrap();
     }
 
+    /// The DLSS INT8 package is the launcher's download, never a release's file: its folder stays by name.
+    #[test]
+    fn the_dlss_int8_package_stays_by_name() {
+        let kept = kept_static();
+        assert!(kept.iter().any(|k| k == r"bin\dlss-int8"), "{kept:?}");
+        assert!(is_kept(r"bin\dlss-int8\dlssg_sm86\sr\nvngx_dlss.dll", &kept));
+        assert!(is_kept(&key(Path::new(r"bin\dlss-int8\dlss-int8-installed.txt")), &kept));
+    }
+
     fn read(root: &Path, rel: &str) -> Option<String> {
         std::fs::read_to_string(root.join(rel)).ok()
     }
 
     /// What the player has, which no install touches: (path, contents).
-    const MINE: [(&str, &str); 23] = [
+    const MINE: [(&str, &str); 26] = [
         (r"data\title\saves\slot1.sav", "save"),
         (r"cache\pipelines.bin", "cache"),
         (r"logs\play.log", "log"),
@@ -1247,6 +1257,10 @@ mod tests {
         (r"bin\winmm.dll", "unlocker"),
         (r"bin\optiscaler-installed.txt", "manifest"),
         (r"bin\optiscaler-licenses\LICENSE.txt", "licence"),
+        // The DLSS INT8 package the launcher downloaded, with what clancy.exe and the package wrote there.
+        (r"bin\dlss-int8\dlssg_sm86.dll", "int8 proxy"),
+        (r"bin\dlss-int8\dlssg_sm86.ini", "int8 settings"),
+        (r"bin\dlss-int8\dlssg_sm86\logs\dlssg_sm86.log", "int8 log"),
         // Not known to be Clancy's: stays where it is.
         ("my notes.txt", "notes"),
         (r"bin\someone-else.dll", "foreign"),

@@ -31,7 +31,8 @@ const GAME: &str = "game";
 /// The launcher's choices a file may hold, in the order the pages show them.
 ///
 /// Left out on purpose, by what they are: whatever installs or downloads something (`native_keys`,
-/// `sdl_pads`, `dlss_version`) or turns on code loading (`mods`), since a file from someone else
+/// `sdl_pads`, `dlss_version`) or turns on code loading (`mods`, the DLSS INT8 package's `dlss_int8`,
+/// `dlss_int8_mode` and `dlss_int8_fg`), since a file from someone else
 /// must never do that; `metrics` (it writes a file of its own to `logs`); `game_dir`, `data_dir` and
 /// `cache_dir` (folders),
 /// `extra` (free words, which can hold a path), `store_*` (what the player owns), `ui_language` and
@@ -284,6 +285,8 @@ mod tests {
             "crash_seen", "reco_version", "shaders_seen", "rebar_seen", "driver_dismissed", "native_keys_version", "prompts_version", "priority_version", "stay_version", "last_tab",
             // What installs or downloads, and what turns on code loading: never in a file; nor what writes a file of its own.
             "native_keys", "sdl_pads", "dlss_version", "mods", "metrics",
+            // The DLSS INT8 package loads DLLs: never from a file, its mode and frame generation neither.
+            "dlss_int8", "dlss_int8_mode", "dlss_int8_fg",
             "nv_heap", "nv_heap_crash", "saves_import", "cache_old_seen", "update_check", "update_tests", "save_backup", "memory_check", "close_on_play",
             // What this PC's processor decides.
             "shader_threads",

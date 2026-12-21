@@ -15,6 +15,7 @@ mod caps;
 mod clean;
 mod controls;
 mod deps;
+mod dlssint8;
 #[cfg(test)]
 mod iconres;
 mod donors;

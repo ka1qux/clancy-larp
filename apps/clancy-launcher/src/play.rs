@@ -663,8 +663,17 @@ pub fn set_ini_values(path: &Path, values: &Values) -> std::io::Result<()> {
 }
 
 /// The environment `clancy.exe` starts with, in order (a later name replaces an earlier one, the
-/// case of names ignored).
+/// case of names ignored). Without what the window knows of the card ([`dlssint8::Gate`], given by
+/// [`start`] and [`prepare`]) it has no DLSS INT8 package.
+///
+/// [`dlssint8::Gate`]: crate::dlssint8::Gate
 pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str) -> Vec<(String, String)> {
+    environment_for(s, layer, files_written, stamp, None)
+}
+
+/// [`environment`] for the game, with DLSS INT8 as `int8` allows it; `None` for a command
+/// `clancy.exe` runs for the launcher, which loads no package.
+fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str, int8: Option<&crate::dlssint8::Gate>) -> Vec<(String, String)> {
     let mut e: Vec<(String, String)> = Vec::new();
     let set = |e: &mut Vec<(String, String)>, k: &str, v: String| {
         e.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
@@ -863,7 +872,24 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             set(&mut e, &name.to_ascii_uppercase(), value.trim().to_owned());
         }
     }
+    // DLSS INT8 (Mods, experimental): only on an NVIDIA RTX 20 or 30 card whose clancy.exe loads
+    // it, with its files checked (the window's `Gate`).
+    if let Some(gate) = int8 {
+        with_int8(&mut e, crate::dlssint8::variables(s, &crate::dlssint8::folder(layer), gate));
+    }
     e
+}
+
+/// The DLSS INT8 package's variables put in `e`. With its frame generation `CLANCY_FG_BACKEND` is
+/// left out (one of `extra` too): `clancy.exe` then picks Streamline for it, which it goes through.
+fn with_int8(e: &mut Vec<(String, String)>, int8: Vec<(String, String)>) {
+    if crate::dlssint8::makes_frames(&int8) {
+        e.retain(|(n, _)| !n.eq_ignore_ascii_case("CLANCY_FG_BACKEND"));
+    }
+    for (k, v) in int8 {
+        e.retain(|(n, _)| !n.eq_ignore_ascii_case(&k));
+        e.push((k, v));
+    }
 }
 
 /// The shader threads a choice asks for: a number over 0; `0` (automatic) and anything else none.
@@ -877,7 +903,7 @@ pub fn shader_threads(value: &str) -> Option<u32> {
 /// out: the metrics file (a command must not start one), the process priority and the Games task.
 pub fn helper_environment(s: &Settings, layer: &Layer) -> Vec<(String, String)> {
     const GAME_ONLY: [&str; 3] = ["CLANCY_METRICS", "CLANCY_PRIORITY", "CLANCY_MMCSS"];
-    let mut e = environment(s, layer, crate::paths::title_id(s.get("game_dir")).is_some(), &crate::paths::stamp_now());
+    let mut e = environment_for(s, layer, crate::paths::title_id(s.get("game_dir")).is_some(), &crate::paths::stamp_now(), None);
     e.retain(|(k, _)| !GAME_ONLY.iter().any(|g| k.eq_ignore_ascii_case(g)));
     e
 }
@@ -923,17 +949,18 @@ fn stream_budget(value: &str) -> Option<u32> {
 /// Writes the game's files (where the title id is known) and starts `clancy.exe` with the
 /// environment, its output into `logs\play.log` and `logs\play-out.log`, no console window.
 /// Starts the game with the choices `s`. Ok: the game's settings files that could not be
-/// written, each with why (none: all were); the game starts with those as they were.
-pub fn start(s: &Settings, layer: &Layer) -> anyhow::Result<Vec<String>> {
-    launch(s, layer, false).map(|(unwritten, _)| unwritten)
+/// written, each with why (none: all were); the game starts with those as they were. `int8`: what
+/// the window knows for DLSS INT8 (the card, clancy.exe's word, its files checked).
+pub fn start(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate) -> anyhow::Result<Vec<String>> {
+    launch(s, layer, false, int8).map(|(unwritten, _)| unwritten)
 }
 
 /// Starts the game only to make its shaders (`CLANCY_PRELOAD=1`): it makes every pipeline the
 /// list of earlier games names, writes them to the shader cache and leaves before any input, so
 /// that the next game is not held compiling them (after a driver update, say). Its output goes
 /// to `logs\prepare.log` and `logs\prepare-out.log`, the last game's logs kept.
-pub fn prepare(s: &Settings, layer: &Layer) -> anyhow::Result<std::process::Child> {
-    launch(s, layer, true).map(|(_, child)| child)
+pub fn prepare(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate) -> anyhow::Result<std::process::Child> {
+    launch(s, layer, true, int8).map(|(_, child)| child)
 }
 
 /// Whether earlier games left a list of pipelines for [`prepare`] to make.
@@ -948,7 +975,7 @@ pub fn native_keys_active(s: &Settings) -> bool {
     s.on("native_keys") && !game.is_empty() && crate::nativekeys::installed(Path::new(game))
 }
 
-fn launch(s: &Settings, layer: &Layer, preload: bool) -> anyhow::Result<(Vec<String>, std::process::Child)> {
+fn launch(s: &Settings, layer: &Layer, preload: bool, int8: &crate::dlssint8::Gate) -> anyhow::Result<(Vec<String>, std::process::Child)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut unwritten = Vec::new();
@@ -1002,14 +1029,19 @@ fn launch(s: &Settings, layer: &Layer, preload: bool) -> anyhow::Result<(Vec<Str
             std::fs::write(&kept, written_text(&file, &menu, &controls))?;
         }
     }
-    let mut env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
+    let mut env = environment_for(s, layer, id.is_some(), &crate::paths::stamp_now(), Some(int8));
     if preload {
         env.retain(|(k, _)| k != "CLANCY_PRELOAD");
         env.push(("CLANCY_PRELOAD".to_owned(), "1".to_owned()));
     }
     let logs = layer.home.join("logs");
     let name = if preload { "prepare" } else { "play" };
-    let err = std::fs::File::create(logs.join(format!("{name}.log")))?;
+    let mut err = std::fs::File::create(logs.join(format!("{name}.log")))?;
+    // DLSS INT8 turned on and not passed: the log says why (the card not read yet, another card...).
+    if let Some(why) = crate::dlssint8::skipped(s, int8) {
+        use std::io::Write;
+        let _ = writeln!(err, "launcher: DLSS INT8 is on but not used for this run: {why}");
+    }
     let out = std::fs::File::create(logs.join(format!("{name}-out.log")))?;
     let mut cmd = std::process::Command::new(&layer.exe);
     cmd.args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
@@ -1534,6 +1566,48 @@ mod tests {
         let helper = helper_environment(&s, &layer);
         assert!(!helper.iter().any(|(n, _)| ["CLANCY_METRICS", "CLANCY_PRIORITY", "CLANCY_MMCSS"].contains(&n.as_str())), "{helper:?}");
         assert!(helper.iter().any(|(n, _)| n == "CLANCY_DATA_DIR"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// DLSS INT8's variables go in as `dlssint8::variables` gives them; with its frame generation no
+    /// `CLANCY_FG_BACKEND` is passed, whoever asked for one. Without a card known (no hardware read
+    /// yet, a command for the launcher) none is passed at all.
+    #[test]
+    fn dlss_int8_frame_generation_leaves_the_backend_to_clancy() {
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let with = |fg: &str| {
+            let mut e = vec![pair("CLANCY_GAME_DIR", "D:\\G"), pair("clancy_fg_backend", "ngx")];
+            with_int8(&mut e, vec![pair("CLANCY_DLSS_INT8", "auto-performance"), pair("CLANCY_DLSS_INT8_DIR", "C:\\C\\bin\\dlss-int8"), pair("CLANCY_DLSS_INT8_FG", fg)]);
+            e
+        };
+        let on = with("1");
+        assert!(!on.iter().any(|(n, _)| n.eq_ignore_ascii_case("CLANCY_FG_BACKEND")), "{on:?}");
+        assert!(on.iter().any(|(n, v)| n == "CLANCY_DLSS_INT8_FG" && v == "1"));
+        let off = with("0");
+        assert!(off.iter().any(|(n, v)| n == "clancy_fg_backend" && v == "ngx"), "{off:?}");
+        let mut e = vec![pair("CLANCY_FG_BACKEND", "streamline")];
+        with_int8(&mut e, Vec::new());
+        assert_eq!(e, [pair("CLANCY_FG_BACKEND", "streamline")], "nothing asked: nothing changed");
+        let d = scratch("int8-env");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        s.set("dlss_int8", "on");
+        s.set("dlss_int8_fg", "on");
+        s.set("extra", "CLANCY_FG_BACKEND=ngx");
+        for e in [environment(&s, &layer, true, "20260101-000000"), helper_environment(&s, &layer)] {
+            assert!(!e.iter().any(|(n, _)| n.starts_with("CLANCY_DLSS_INT8")), "{e:?}");
+        }
+        // The game's start, with what the window knows: the card, clancy.exe's word, the files.
+        let gate = crate::dlssint8::Gate { gpu: Some("NVIDIA GeForce RTX 3080".into()), cap: true, checked: true };
+        let game = environment_for(&s, &layer, true, "20260101-000000", Some(&gate));
+        let get = |k: &str| game.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+        assert_eq!((get("CLANCY_DLSS_INT8"), get("CLANCY_DLSS_INT8_FG"), get("CLANCY_FG_BACKEND")), (Some("auto-performance"), Some("1"), None));
+        assert_eq!(get("CLANCY_DLSS_INT8_DIR"), Some(layer.bin.join("dlss-int8").display().to_string().as_str()));
+        for other in [crate::dlssint8::Gate { cap: false, ..gate.clone() }, crate::dlssint8::Gate { checked: false, ..gate.clone() }, crate::dlssint8::Gate { gpu: None, ..gate.clone() }] {
+            let e = environment_for(&s, &layer, true, "20260101-000000", Some(&other));
+            assert!(!e.iter().any(|(n, _)| n.starts_with("CLANCY_DLSS_INT8")), "{other:?}");
+            assert!(e.iter().any(|(n, v)| n == "CLANCY_FG_BACKEND" && v == "ngx"), "the player's own stays without the package");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
