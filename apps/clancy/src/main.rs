@@ -30,6 +30,7 @@ macro_rules! eprintln {
 
 mod advisor;
 mod agility;
+mod capabilities;
 mod census;
 mod constant_heap;
 mod copyback;
@@ -50,6 +51,7 @@ mod nvprofile;
 mod phase_order;
 mod photodump;
 mod pieces;
+mod record_pool;
 mod run;
 mod shader;
 mod shader_manifest;
@@ -367,6 +369,35 @@ enum Command {
     /// that keeps each one, its values and its name in the display language (`--lang`). For
     /// the launcher.
     SettingsCatalog,
+    /// Print what this executable can do, a line each: the feature's name and
+    /// its version, separated by a tab. For the launcher.
+    Capabilities,
+    /// Print the keys of the layer's mouse & keyboard (`controls.ini`): its profiles, its
+    /// actions by section with their keys (built in, by profile and now), the key names
+    /// it takes and the keys two actions share, in the display language (`--lang`). For the
+    /// launcher.
+    ControlsCatalog {
+        #[command(flatten)]
+        place: ControlsPlace,
+    },
+    /// Set keys of `controls.ini` as F10 → Controls does: each `<action>=<keys>` (key names
+    /// apart by commas, `none` to unbind) makes the profile Custom; `profile=classic|modern`
+    /// first replaces every key with the profile's, `profile=custom` only names it. All are
+    /// checked first: with any wrong, nothing is written (one `error` line each).
+    ControlsSet {
+        #[command(flatten)]
+        place: ControlsPlace,
+        #[arg(required = true, value_name = "ACTION=KEYS")]
+        values: Vec<String>,
+    },
+    /// Put one action of `controls.ini` (or `all`) back to the keys of the current profile
+    /// (under Custom, the Classic profile's, as F10's Reset to defaults); the profile stays.
+    ControlsReset {
+        #[command(flatten)]
+        place: ControlsPlace,
+        #[arg(value_name = "ACTION|all")]
+        action: String,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -452,6 +483,71 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+}
+
+/// Which `controls.ini` the `controls-*` commands use.
+#[derive(clap::Args)]
+struct ControlsPlace {
+    /// This file, in place of the one the game reads.
+    #[arg(long, value_name = "INI")]
+    file: Option<PathBuf>,
+    /// The data folder the game runs with, in place of `CLANCY_DATA_DIR`.
+    #[arg(long, value_name = "DIR", conflicts_with = "file")]
+    data: Option<PathBuf>,
+}
+
+impl ControlsPlace {
+    /// The file given, else the one the game reads with this data folder (its places
+    /// in order, the title's own folder in the data folder last), else where it writes
+    /// one first.
+    fn path(self) -> Result<PathBuf> {
+        if let Some(file) = self.file {
+            return Ok(file);
+        }
+        let data = match self.data {
+            Some(data) => data,
+            None => clancy_core::Config::load()?.data_dir,
+        };
+        // The title's id names its folder: the game folder's manifest says it, else the title's.
+        let id = std::env::var_os("CLANCY_GAME_DIR")
+            .and_then(|game| std::fs::read_to_string(PathBuf::from(game).join("MicrosoftGame.config")).ok())
+            .map(|manifest| clancy_hle::runtime::Title::from_manifest(&manifest).id)
+            .filter(|&id| id != 0)
+            .unwrap_or(0x7952_987A);
+        let settings = data.join(format!("{id:08X}")).join("settings.ini");
+        Ok(clancy_hle::controls::resolve(None, &settings))
+    }
+}
+
+/// The `controls-*` commands' failures: an `error → <action> → <code> → <why>` line
+/// each, then exit code 1.
+fn controls_failed(failures: Vec<clancy_hle::controls::Failure>) -> ! {
+    let clean = |text: &str| text.replace(['\t', '\r', '\n'], " ");
+    for f in failures {
+        println!("error\t{}\t{}\t{}", clean(&f.key), f.code, clean(&f.reason));
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    clancy_core::logging::flush();
+    std::process::exit(1)
+}
+
+/// What `controls-set` and `controls-reset` print: the file and its profile, or
+/// their failures ([`controls_failed`]).
+fn controls_outcome(done: Result<clancy_hle::controls::Done, Vec<clancy_hle::controls::Failure>>) -> Result<()> {
+    match done {
+        Ok(done) => {
+            println!("file\t{}", done.path.display());
+            println!("current_profile\t{}", done.profile);
+            Ok(())
+        }
+        Err(failures) => controls_failed(failures),
+    }
+}
+
+/// The `controls.ini` for the `controls-*` commands, or its failure as theirs.
+fn controls_path(place: ControlsPlace) -> Result<PathBuf, Vec<clancy_hle::controls::Failure>> {
+    use clancy_hle::controls::{Failure, codes};
+    place.path().map_err(|e| vec![Failure::new("-", codes::CONFIG, format!("{e:#}"))])
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -587,6 +683,20 @@ fn main() -> Result<()> {
         Command::SettingsCatalog => {
             print!("{}", clancy_hle::settings::catalogue());
             Ok(())
+        }
+        Command::Capabilities => capabilities::run(),
+        Command::ControlsCatalog { place } => {
+            match controls_path(place).and_then(|path| clancy_hle::controls::catalog(&path)) {
+                Ok(text) => print!("{text}"),
+                Err(failures) => controls_failed(failures),
+            }
+            Ok(())
+        }
+        Command::ControlsSet { place, values } => {
+            controls_outcome(controls_path(place).and_then(|path| clancy_hle::controls::set(&path, &values)))
+        }
+        Command::ControlsReset { place, action } => {
+            controls_outcome(controls_path(place).and_then(|path| clancy_hle::controls::reset(&path, &action)))
         }
         Command::Run {
             exe,
@@ -741,6 +851,12 @@ mod tests {
         .is_ok());
     }
 
+    #[test]
+    fn capabilities_takes_no_arguments() {
+        assert!(Cli::try_parse_from(["clancy", "capabilities"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "capabilities", "extra"]).is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn nv_profile_remove_rejects_install_and_executable_arguments() {
@@ -756,6 +872,22 @@ mod tests {
             Cli::try_parse_from(["clancy", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn controls_commands_take_a_file_or_a_data_folder_and_their_values() {
+        assert!(Cli::try_parse_from(["clancy", "controls-catalog"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "--lang", "pt-BR", "controls-catalog", "--data", "D:/data"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "controls-catalog", "--lang", "de"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "controls-set", "--file", "c.ini", "jump=E", "profile=custom"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "controls-set", "--file", "c.ini"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "controls-set", "--file", "c.ini", "--data", "D:/data", "jump=E"]).is_err());
+        assert!(Cli::try_parse_from(["clancy", "controls-reset", "all"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "controls-reset", "--data", "D:/data", "jump"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "controls-reset"]).is_err());
+        // The file given wins.
+        let place = super::ControlsPlace { file: Some("c.ini".into()), data: None };
+        assert_eq!(place.path().unwrap(), std::path::PathBuf::from("c.ini"));
     }
 
     #[test]

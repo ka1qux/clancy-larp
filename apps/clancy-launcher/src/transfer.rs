@@ -36,7 +36,7 @@ const GAME: &str = "game";
 /// `cache_dir` (folders),
 /// `extra` (free words, which can hold a path), `store_*` (what the player owns), `ui_language` and
 /// `language` (the launcher's and the game's language), `monitor` (a device of this PC),
-/// `stream_budget` (the memory of this card), `prev_version`, `notes_seen` and every other
+/// `stream_budget` (the memory of this card), `shader_threads` (this PC's processor), `prev_version`, `notes_seen` and every other
 /// version, count or "seen" the launcher keeps for itself, and the launcher's own behaviour
 /// (updates, backups, closing on play).
 pub const LAUNCHER_KEYS: &[&str] = &[
@@ -285,6 +285,8 @@ mod tests {
             // What installs or downloads, and what turns on code loading: never in a file; nor what writes a file of its own.
             "native_keys", "sdl_pads", "dlss_version", "mods", "metrics",
             "nv_heap", "nv_heap_crash", "saves_import", "cache_old_seen", "update_check", "update_tests", "save_backup", "memory_check", "close_on_play",
+            // What this PC's processor decides.
+            "shader_threads",
         ] {
             assert!(!LAUNCHER_KEYS.contains(&never), "{never} must not be exported");
         }

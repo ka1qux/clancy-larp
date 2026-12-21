@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 178] = [
+const RUNTIME_ONLY: [&str; 192] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -70,6 +70,20 @@ const RUNTIME_ONLY: [&str; 178] = [
     "CLANCY_MESH_WARM",
     "CLANCY_PIPELINE_BLOBS_MEMORY_MB",
     "CLANCY_WORKER_STACK_MB",
+    // How many threads prepare shaders and pipelines at most (`super::make`):
+    // when they are made, not what they are.
+    "CLANCY_SHADER_THREADS",
+    // Who makes the pipelines, when and in what order (`super::make`), never
+    // what one is: the workers' count (an older name of
+    // `CLANCY_PRELOAD_THREADS`, whose `CLANCY_PRELOAD_` names are left out by
+    // prefix; `=1` is how a compiler crash is found, and it threw the manifest
+    // away for that run and again for the next), the workers after a `drawn`
+    // hold, what the hold waits for, and whether a worker passes over a
+    // pipeline whose new shaders another is compiling.
+    "CLANCY_PIPELINE_WORKERS",
+    "CLANCY_PIPELINE_BACKGROUND_THREADS",
+    "CLANCY_PIPELINE_HOLD",
+    "CLANCY_PIPELINE_SCAN",
     "CLANCY_LOG",
     "CLANCY_CARD_TIMES",
     "CLANCY_TRACY_FINE",
@@ -172,7 +186,13 @@ const RUNTIME_ONLY: [&str; 178] = [
     "CLANCY_PROMPTS",
     "CLANCY_MOUSE_CAMERA",
     "CLANCY_KEYBOARD_DRIVING",
+    "CLANCY_FLIGHT_MOUSE",
     "CLANCY_VEHICLE_AUTO_CENTER",
+    // The water disturbers' order (`clancy_hle::water_order`): hooks on the
+    // title's CPU code that order its disturber records and count reads. It
+    // reaches no pipeline's description, and its off, on and probe runs
+    // must start from the same warm manifest to be compared at all.
+    "CLANCY_WATER_DISTURBER_ORDER",
     // Whether prebuilt ray tracing structures are compacted (`crate::rt`): no pipeline changes.
     "CLANCY_RT_COMPACT_PREBUILT",
     "CLANCY_HITCH_MS",
@@ -221,6 +241,13 @@ const RUNTIME_ONLY: [&str; 178] = [
     // The count of the title's constant heap (`apps/clancy` `constant_heap`):
     // a thread that reads the title's memory and writes log lines.
     "CLANCY_CONSTANT_HEAP_WATCH",
+    // The title's 48-byte record pool (`apps/clancy` `record_pool`): its size
+    // at boot and the scratch for a taker with none.
+    "CLANCY_POOL48",
+    "CLANCY_POOL48_SCRATCH",
+    // The constant heap's tail (`apps/clancy` `constant_heap::tail`): patches
+    // in the title's allocator and a larger last graphics arena, no pipeline.
+    "CLANCY_CONSTANT_HEAP_TAIL",
     "CLANCY_RESIDENCY_PRIORITY",
     "CLANCY_RESIDENCY_ALIAS_POOL",
     "CLANCY_RESIDENCY_VIEW_HEAPS",
@@ -351,6 +378,9 @@ const RUNTIME_ONLY: [&str; 178] = [
     // the words a bind writes, not a pipeline.
     "CLANCY_HEAP_BYTES_PLACE",
     "CLANCY_RT_TRIM_LIVE",
+    // Whether a bottom level's update made a full build short of the title's scratch takes
+    // the layer's own (`crate::rt`): which builds run, not how a pipeline is made.
+    "CLANCY_RT_OWN_SCRATCH",
     "CLANCY_DRIVER_CACHE_WARM",
     // Whether committed read-only textures are paged in the background
     // (`crate::residency`): when memory is resident, not how a pipeline is
@@ -373,6 +403,7 @@ const RUNTIME_ONLY: [&str; 178] = [
     "CLANCY_LIST_CUT_MESH",
     "CLANCY_COMMAND_MEMORY",
     "CLANCY_D3D12_BACKGROUND",
+    "CLANCY_ARC_ATOMIC64",
     // Whether the title's reactive and transparency masks are given to FSR
     // (`crate::fsr`): an upscaler's input, not how a pipeline is made.
     "CLANCY_FSR_MASKS",
@@ -469,6 +500,10 @@ const RUNTIME_ONLY: [&str; 178] = [
     // pipeline made later (`super::release_code`): the same code, by its BLAKE3, or the
     // same bindings; memory, not how a pipeline is described.
     "CLANCY_RELEASE_SHADER_CODE",
+    // Whether the DLSS INT8 package is loaded, its modes and whether it makes the generated
+    // frames (`crate::dlssint8`): NGX's work inside its own DLLs, not the title's pipelines.
+    "CLANCY_DLSS_INT8",
+    "CLANCY_DLSS_INT8_FG",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -481,7 +516,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
 /// with its own rules). Not
 /// `CLANCY_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `CLANCY_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 12] = [
     "CLANCY_DATA_DIR",
     "CLANCY_CACHE_DIR",
     "CLANCY_CAPTURE",
@@ -493,6 +528,7 @@ const PLACES: [&str; 11] = [
     "CLANCY_STREAMLINE_DIR",
     "CLANCY_SDL_PATH",
     "CLANCY_MFG_UNLOCKER_DLL",
+    "CLANCY_DLSS_INT8_DIR",
 ];
 
 /// `CLANCY_WARM_MANIFEST`.
@@ -1100,6 +1136,11 @@ mod tests {
             ("CLANCY_TRACY_FINE", "1"),
             ("CLANCY_TRACY_WAIT", "10"),
             ("CLANCY_SUBRENDER_WORKERS", "6"),
+            ("CLANCY_SHADER_THREADS", "4"),
+            ("CLANCY_PIPELINE_WORKERS", "1"),
+            ("CLANCY_PIPELINE_BACKGROUND_THREADS", "4"),
+            ("CLANCY_PIPELINE_HOLD", "drawn"),
+            ("CLANCY_PIPELINE_SCAN", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
@@ -1123,7 +1164,7 @@ mod tests {
             "CLANCY_DESCRIPTOR_STRIPES", "CLANCY_COPY_MEMO", "CLANCY_OPT_SKIP_UNTOUCHED_LISTS",
             "CLANCY_OPT_COPY_BATCH", "CLANCY_OPT_VIEW_MIRROR", "CLANCY_OPT_LIST_REUSE",
             "CLANCY_OPT_RELEASE_HELD", "CLANCY_OPT_FENCE_WAIT", "CLANCY_FAST_HEAP_TABLES", "CLANCY_RETIRE_HOLD_HEAPS",
-            "CLANCY_SESSION_WATCH", "CLANCY_CONSTANT_HEAP_WATCH", "CLANCY_RESIDENCY_PRIORITY", "CLANCY_RESIDENCY_ALIAS_POOL",
+            "CLANCY_SESSION_WATCH", "CLANCY_CONSTANT_HEAP_WATCH", "CLANCY_CONSTANT_HEAP_TAIL", "CLANCY_POOL48", "CLANCY_POOL48_SCRATCH", "CLANCY_RESIDENCY_PRIORITY", "CLANCY_RESIDENCY_ALIAS_POOL",
             "CLANCY_TITLE_MEMORY", "CLANCY_SKIP_INTRO", "CLANCY_SKIP_BINK", "CLANCY_PERF_OVERLAY",
             "CLANCY_PANEL_SCALE", "CLANCY_PANEL_CORNER", "CLANCY_PANEL_OPACITY", "CLANCY_PANEL_COLOR",
             "CLANCY_PANEL_SMALL_DETAIL", "CLANCY_NO_ADVISOR", "CLANCY_STRETCH", "CLANCY_DISPLAY_MODE",
@@ -1181,6 +1222,24 @@ mod tests {
             [("CLANCY_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
         ));
         assert!(decode(&bytes, &changed.identity()).is_none());
+    }
+
+    /// The water disturbers' order switch hooks title CPU code only, so its
+    /// off, on and probe runs share one warm manifest and can be compared. A
+    /// description input still changes the identity.
+    #[test]
+    fn water_order_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("CLANCY_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0", "probe"] {
+            assert_eq!(with(Some(("CLANCY_WATER_DISTURBER_ORDER", value))), base, "CLANCY_WATER_DISTURBER_ORDER={value}");
+        }
+        assert_ne!(with(Some(("CLANCY_RESOLUTION", "3840x2160"))), base);
     }
 
     /// A test harness gives each run its own script file; the path is no input

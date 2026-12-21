@@ -1,4 +1,3 @@
-// Ported from the author's own panel (crates/darner-gpu/src/host/blend.rs, their Darner branch).
 //! Our F3 panel as the user drew it: two translucent bars over the picture, Windows'
 //! own fonts (Segoe UI, and a narrow Bahnschrift where asked for, smoothed), drawn into a premultiplied RGBA picture on the processor and
 //! blended over the swap chain's buffer by a small pixel program (the panel of `hud.rs` used to

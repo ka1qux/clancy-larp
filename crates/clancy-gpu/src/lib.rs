@@ -92,6 +92,8 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssd;
 pub mod dlssfg;
+/// DLSS INT8: the runtime package loaded before Streamline and NGX (`CLANCY_DLSS_INT8`).
+pub mod dlssint8;
 pub mod gbuffer;
 pub mod latewarp;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
@@ -135,6 +137,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
+mod igdext;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

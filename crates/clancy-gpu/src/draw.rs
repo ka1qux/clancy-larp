@@ -7455,7 +7455,7 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
+    /// Draw the legacy frontend projection on its authored canvas.
     fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
         map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
         scissors(list, &self.hud_scissors);

@@ -3,10 +3,6 @@
 //! `CLANCY_MOUSE_CAMERA=stick` (or `0`/`off`) to restore emulated right-stick
 //! camera control (`gameinput::mouse`).
 //!
-//! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
-//! TrustNo1, git.gtahub.st/trustno1/Darner): the look hook and the radial
-//! wheel check.
-//!
 //! Hooks `look_pull` (`0x140e4e3d0`), the one consumer that fills the
 //! `LookInputBlock` `(dHeading, dPitch)` radian deltas for both of the
 //! title's look cameras. When it returns, the raw mouse motion since the last
@@ -45,7 +41,7 @@ const HUD_QUICK_SELECT: u32 = crate::namehash::joaat("hud_quick_select");
 const HUD_PAUSE_MENU: u32 = crate::namehash::joaat("pause_menu");
 const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 
-/// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
+/// Radians per mouse count at `sensitivity = 1.0` (the default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;

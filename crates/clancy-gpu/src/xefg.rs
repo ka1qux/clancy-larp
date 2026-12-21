@@ -10,7 +10,7 @@
 //! HUD-less picture: the interface is kept out of the generated frames. Works with any upscaler of the layer's (FSR,
 //! XeSS, DLSS), not with the title's own (no dispatch of ours gives the inputs).
 //!
-//! Ported from MrEikka/jaxe (GPL-3.0, as clancy), `crates/jaxe-gpu/src/xefg.rs`. While its swap chain presents,
+//! While its swap chain presents,
 //! FSR/DLSS frame generation ([`crate::dlssfg`]) and AMD's swap chain ([`crate::fsrfg`]) stay off: one generator.
 
 use std::ffi::{CStr, c_char, c_void};
@@ -437,7 +437,7 @@ const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1
 /// swap chain records its reads of them into `list` (valid only now), and the copies' other holders (the layer's
 /// slot, the title's list that wrote them) may let go of them before this list runs: a new pair is made when the
 /// title's textures change size, and the title's list is reset once it has landed, while this one may still wait
-/// on the card (sent ahead). Without this hold the card could read freed memory. (From larp-amd's pull request 639.)
+/// on the card (sent ahead). Without this hold the card could read freed memory.
 #[must_use]
 pub(crate) fn tag(
     list: &ID3D12GraphicsCommandList,

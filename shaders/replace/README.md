@@ -165,6 +165,12 @@ samplers from the console's sampler words. One the translation uses for comparis
   is the console's group, plus `Other(260)` in x where listed). Keep the console's group size
   (`[numthreads]` of the translated program) unless the program is written to do one console group's work
   with another. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
+  A program held to a width by `[WaveSize(32)]` may also have a form for host waves of any width, between
+  `#ifdef CLANCY_WAVE_ANY` / `#ifndef CLANCY_WAVE_ANY` lines: the build compiles it, with `CLANCY_WAVE_ANY`
+  defined, into `wave-any/` (and `wave-any/heap-2097152/`), and the layer takes it on an Intel card
+  (`CLANCY_ARC_WAVE_ANY`), whose compiler held to 32 lanes can spill a large program's registers. That form
+  has no `[WaveSize]` and computes the same values at any width the driver picks (8 to 64 lanes:
+  `WaveGetLaneCount()`); the form without the define must stay the same program.
 - **Vertex, pixel, mesh.** The signatures must be the translated program's: the same semantics, indices,
   registers, masks and component types (the input layout and the other stage are the title's and the
   translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,

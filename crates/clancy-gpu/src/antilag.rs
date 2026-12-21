@@ -3,9 +3,6 @@
 //! `AmdExtD3DCreateInterface`) to pace each frame's game tick right before
 //! the title reads input.
 //!
-//! Ported from `eikkapine/jaxe` snapshot `amd` `09023980`, via RedHex
-//! `9ef8e0d3`.
-//!
 //! The SDK asks for its `Update` immediately before the application reads
 //! the frame's input, which for this title is the start of a game tick on
 //! its update thread (`apps/clancy` `hooks::ingame_ticking`, before

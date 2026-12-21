@@ -48,6 +48,12 @@ enum Need {
     Driver,
     /// A version installed before this one, to go back to.
     Prev,
+    /// What clancy.exe can do, known (Clancy's keys' heading is drawn: the keys, or a word to update).
+    Caps,
+    /// Clancy's keys: clancy.exe has the commands and the catalogue is read.
+    ClancyKeys,
+    /// The cores for compiling shaders: clancy.exe takes `CLANCY_SHADER_THREADS`.
+    ShaderThreads,
 }
 
 /// A row of a page: where it is (the page and the heading above it, a text key, none before the
@@ -95,6 +101,7 @@ const SECTIONS: &[(usize, &str, Need)] = &[
     (GRAPHICS, "grp_ultra", Need::Always),
     (CONTROLS, "grp_input", Need::Always),
     (CONTROLS, "grp_keys", Need::Native),
+    (CONTROLS, "grp_clancy_keys", Need::Caps),
     (CONTROLS, "grp_mouse", Need::Always),
     (CONTROLS, "grp_pad", Need::Always),
     (MODS, "grp_fg_tools", Need::Always),
@@ -165,6 +172,8 @@ const ROWS: &[Row] = &[
     // Controls (the keys of the native controls are added from the key map).
     row(CONTROLS, "grp_input", "input", "input_note").sets("input"),
     row(CONTROLS, "grp_input", "first_person", "first_person_note").sets("first_person"),
+    // Clancy's keys: the layout here, its actions from the catalogue (added from it).
+    row_if(CONTROLS, "grp_clancy_keys", "ck_profile", "ck_profile_note", Need::ClancyKeys),
     row(CONTROLS, "grp_mouse", "sens", "").sets("mouse_sens"),
     row(CONTROLS, "grp_mouse", "invert", "invert_note").sets("invert_y"),
     row(CONTROLS, "grp_pad", "triggers", "triggers_note").sets("ds_triggers"),
@@ -204,6 +213,7 @@ const ROWS: &[Row] = &[
     row(SUPPORT, "grp_rt", "rt_omm", "rt_omm_note").sets("rt_omm"),
     row(SUPPORT, "grp_pipelines", "all_pipes", "all_pipes_note").sets("pipelines_all"),
     row(SUPPORT, "grp_pipelines", "wait", "wait_note").sets("pipeline_wait"),
+    row_if(SUPPORT, "grp_pipelines", "shader_threads", "shader_threads_note", Need::ShaderThreads).sets("shader_threads"),
     row(SUPPORT, "grp_cpu", "prio", "prio_note").sets("priority"),
     row(SUPPORT, "grp_cpu", "mmcss", "mmcss_note").sets("mmcss"),
     row(SUPPORT, "grp_store", "store_ultimate", "store_ultimate_note").sets("store_ultimate"),
@@ -514,6 +524,10 @@ impl App {
             Need::Rebar => self.hw.as_ref().is_some_and(|h| h.bar_none || h.rebar.is_some()),
             Need::Driver => self.hw.as_ref().is_some_and(|h| h.driver.is_some()),
             Need::Prev => self.prev_version().is_some(),
+            // As the Controls page draws Clancy's keys, and Advanced the cores' row.
+            Need::Caps => self.root.layer.is_some() && (self.caps.is_some() || self.caps_error.is_some()),
+            Need::ClancyKeys => self.root.layer.is_some() && self.has_cap(caps::CONTROLS) && self.keys_catalog().is_some(),
+            Need::ShaderThreads => self.has_cap(caps::SHADER_THREADS),
         }
     }
 
@@ -558,6 +572,16 @@ impl App {
             let section = self.t("grp_keys");
             for f in &keymap::FUNCTIONS {
                 items.push(Item::new(CONTROLS, self.t(&format!("kb_{}", f.id)), path(CONTROLS, section), "", "").under(section));
+            }
+        }
+        // Clancy's keys: each action of the catalogue, by its name and help in the launcher's language.
+        if needs(Need::ClancyKeys)
+            && let Some(cat) = self.keys_catalog()
+        {
+            let section = self.t("grp_clancy_keys");
+            for b in &cat.bindings {
+                let (note, rest) = first_sentence(&b.help);
+                items.push(Item::new(CONTROLS, &b.name, path(CONTROLS, section), note, rest).under(section));
             }
         }
         // F10's options, by its tabs; those the launcher's own pages choose are left out, as on its pages.
@@ -624,7 +648,7 @@ impl App {
     /// Opens the box, with the field in the keyboard's focus. Not over a question or a note, nor
     /// while the key editor waits for a key (the keys pressed then are its own).
     pub(super) fn open_search(&mut self, ctx: &egui::Context) {
-        if self.search.open || self.changed.open || !self.dialogs.is_empty() || self.key_wait.is_some() {
+        if self.search.open || self.changed.open || !self.dialogs.is_empty() || self.key_wait.is_some() || self.keys.wait.is_some() {
             return;
         }
         // An open list would keep Esc for itself.
@@ -1186,6 +1210,37 @@ mod tests {
     fn every_row_the_pages_draw_is_in_the_index_and_back() {
         let (dir, mut app, ctx) = window("pages");
         app.status_open = true;
+        pages_match_the_index(&mut app, &ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a clancy.exe that has every feature: Clancy's keys (the layout and each action of the
+    /// catalogue) and the cores for compiling shaders are in the index as their pages draw them;
+    /// with one that has none, neither is.
+    #[test]
+    fn the_keys_and_the_cores_are_in_the_index_as_their_pages_draw_them() {
+        let (dir, mut app, ctx) = window("pages-caps");
+        app.status_open = true;
+        let has = |app: &App, page: usize, title: &str| app.search_items().iter().any(|i| i.kind == Target::Row && i.page == page && i.title == title);
+        // An older clancy.exe: Clancy's keys' heading (with its word to update), no row.
+        app.caps = Some(crate::caps::Caps::default());
+        assert!(app.search_items().iter().any(|i| i.kind == Target::Heading && i.title == app.t("grp_clancy_keys")));
+        assert!(!has(&app, CONTROLS, app.t("ck_profile")) && !has(&app, SUPPORT, app.t("shader_threads")));
+        pages_match_the_index(&mut app, &ctx);
+        // This one: the layout, every action, the cores.
+        app.caps = Some(crate::caps::Caps::parse("shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\n"));
+        super::super::page_controls::tests::with_keys(&mut app);
+        assert!(has(&app, CONTROLS, app.t("ck_profile")) && has(&app, CONTROLS, "Crouch") && has(&app, SUPPORT, app.t("shader_threads")));
+        let crouch = row_of(&app.search_items(), "Crouch").clone();
+        assert_eq!(crouch.section, app.t("grp_clancy_keys"));
+        assert!(rank(&app.search_items(), "take cover", 8).iter().any(|&i| app.search_items()[i].title == "Crouch"));
+        pages_match_the_index(&mut app, &ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each page drawn: every row it draws is in the index under the heading it is drawn under, and
+    /// every row of the index that is here is drawn by its page.
+    fn pages_match_the_index(app: &mut App, ctx: &egui::Context) {
         let all = app.items_with(&|_| true);
         let here = app.search_items();
         type Draw = fn(&mut App, &mut egui::Ui);
@@ -1194,7 +1249,7 @@ mod tests {
         for (page, draw) in pages {
             ctx.data_mut(|d| d.remove_temp::<Vec<(bool, String)>>(drawn_id()));
             let input = egui::RawInput { screen_rect: Some(size()), ..Default::default() };
-            let mut out = ctx.run_ui(input, |ui| draw(&mut app, ui));
+            let mut out = ctx.run_ui(input, |ui| draw(&mut *app, ui));
             out.textures_delta.clear();
             let drawn = ctx.data(|d| d.get_temp::<Vec<(bool, String)>>(drawn_id())).unwrap_or_default();
             // Each row with the last heading drawn before it.
@@ -1218,7 +1273,6 @@ mod tests {
                 assert!(rows.iter().any(|(s, t)| *t == item.title && *s == item.section), "page {page}: \"{}\" is in the index and not drawn", item.title);
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Support's "Other versions" is always in the index; "Back to the previous version" only with

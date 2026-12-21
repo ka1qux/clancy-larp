@@ -162,23 +162,24 @@ pub fn run(
         return Ok(());
     }
 
-    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts:
+    // Button prompts drawn into the title's Xbox Series pictures (the only
+    // ones it has): PS5, PS4, Xbox 360, Switch, Steam Deck or key caps.
     //   CLANCY_PROMPTS=auto (default):
     //     CLANCY_CONTROLS=auto: follow the last device used, prompts already on
-    //       screen included (key caps after a key or the mouse; PlayStation
-    //       symbols after a DualSense/DS4; Nintendo labels after a Switch Pro
-    //       or paired Joy-Con; stock Xbox prompts after another pad). Until
+    //       screen included (key caps after a key or the mouse; PS5 or PS4
+    //       symbols after a DualSense or DualShock 4; Xbox 360 buttons after a
+    //       360 pad, Steam Deck labels after the Deck's controls (both through
+    //       SDL, by vendor and product id); Switch labels after a Switch Pro or
+    //       paired Joy-Con; stock Xbox prompts after another pad). Until
     //       anything is used, as below.
     //     otherwise, chosen once at start:
     //       CLANCY_CONTROLS=mnk                      -> keyboard key caps
-    //       a DualSense/DS4 pad is connected       -> PlayStation prompts
+    //       a DualSense (or a DualShock 4) connected -> PS5 (PS4) symbols
+    //       on a Steam Deck (SteamDeck=1)            -> Steam Deck labels
     //       CLANCY_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //       no controller at all                   -> keyboard key caps
-    //   CLANCY_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   CLANCY_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   CLANCY_PROMPTS=nintendo|switch|switch-pro: force Nintendo labels
-    //   CLANCY_PROMPTS=xbox: keep stock Xbox prompts
+    //       no controller at all                     -> keyboard key caps
+    //   any other value forces its look (clancy_game::prompts::PROMPT_WORDS);
+    //   CLANCY_PROMPTS=xbox keeps the stock Xbox prompts.
     {
         use clancy_game::prompts::Style;
         let asked = prompts_asked(std::env::var_os("CLANCY_PROMPTS").as_deref());
@@ -192,7 +193,7 @@ pub fn run(
                 == clancy_hle::modules::gameinput::mouse::ControlsMode::Auto;
         let plan: Option<(Vec<Style>, clancy_game::prompts::hook::Pick, &str)> = if live {
             Some((
-                vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
+                Style::ALL.to_vec(),
                 Box::new(move || {
                     follow_last_input(clancy_hle::modules::gameinput::last_input(), at_start)
                 }),
@@ -200,13 +201,8 @@ pub fn run(
             ))
         } else {
             at_start.map(|style| {
-                let label = match style {
-                    Style::PlayStation => "PlayStation symbols",
-                    Style::Nintendo => "Nintendo labels",
-                    Style::KeyCaps => "Keyboard key caps",
-                };
                 let pick: clancy_game::prompts::hook::Pick = Box::new(move || Some(style));
-                (vec![style], pick, label)
+                (vec![style], pick, style.described())
             })
         };
         if let Some((styles, pick, label)) = plan {
@@ -343,13 +339,23 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::mapmouse::install(image.base()) };
+    // The water disturbers' order against their rotation (CLANCY_WATER_DISTURBER_ORDER,
+    // build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { clancy_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    // The 48-byte record pool: a scratch for a taker with none, and the pool
+    // made larger after the frame heaps' layout (`CLANCY_POOL48`).
+    crate::record_pool::install(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // The constant heap's tail for the blocks it has no room for (`CLANCY_CONSTANT_HEAP_TAIL`,
+    // build 1.0.2.1 only), before the title runs.
+    crate::constant_heap::tail::install(&hash, image.base());
     // The constant heap's free units, counted on a thread of its own (`CLANCY_CONSTANT_HEAP_WATCH`).
     crate::constant_heap::watch(&hash, image.base());
     // Direct 1:1 mouse camera (`CLANCY_MOUSE_CAMERA=direct`), before the title runs.
@@ -874,46 +880,33 @@ enum PromptsAsked {
     Auto,
     /// `xbox`: the title's own prompts.
     Xbox,
-    /// `playstation` (`ps`, `dualsense`) or `keys` (`keycaps`, `keyboard`, `kb`).
+    /// Any other value ([`clancy_game::prompts::PROMPT_WORDS`]): its look.
     Forced(clancy_game::prompts::Style),
 }
 
-/// `CLANCY_PROMPTS`, as [`clancy_core::switch::word`] reads it.
+/// `CLANCY_PROMPTS`, as [`clancy_core::switch::word_in`] reads it, any word of
+/// [`clancy_game::prompts::PROMPT_WORDS`].
 fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
-    use clancy_game::prompts::Style;
-    let words = [
-        "auto",
-        "playstation",
-        "ps",
-        "dualsense",
-        "nintendo",
-        "switch",
-        "switch-pro",
-        "keys",
-        "keycaps",
-        "keyboard",
-        "kb",
-        "xbox",
-    ];
-    match clancy_core::switch::word_in("CLANCY_PROMPTS", value, &words) {
+    use clancy_game::prompts::{PROMPT_WORDS, forced_style, prompts_value};
+    let words: Vec<&str> = PROMPT_WORDS.iter().map(|&(word, _)| word).collect();
+    match clancy_core::switch::word_in("CLANCY_PROMPTS", value, &words).and_then(prompts_value) {
         Some("xbox") => PromptsAsked::Xbox,
-        Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
-        Some("nintendo" | "switch" | "switch-pro") => PromptsAsked::Forced(Style::Nintendo),
-        Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
-        _ => PromptsAsked::Auto,
+        Some(value) => forced_style(value).map_or(PromptsAsked::Auto, PromptsAsked::Forced),
+        None => PromptsAsked::Auto,
     }
 }
 
 /// The prompt style `CLANCY_PROMPTS=auto` picks, once at start: key caps when
 /// mouse & keyboard is asked for (`CLANCY_CONTROLS=mnk`) or no controller is
-/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`).
+/// connected, PS5 or PS4 symbols for a DualSense or DualShock 4, Steam Deck
+/// labels on a Deck, else the stock Xbox prompts (`None`).
 fn auto_prompt_style() -> Option<clancy_game::prompts::Style> {
     use clancy_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
     let style = pick_prompt_style(
         mode,
-        gameinput::playstation_pad_present,
+        gameinput::playstation_pad_kind,
+        gameinput::on_steam_deck(),
         gameinput::xinput_pad_present,
     );
     tracing::info!(
@@ -922,21 +915,19 @@ fn auto_prompt_style() -> Option<clancy_game::prompts::Style> {
             ControlsMode::Pad => "pad",
             ControlsMode::Auto => "auto",
         },
-        style = match style {
-            Some(clancy_game::prompts::Style::KeyCaps) => "key caps",
-            Some(clancy_game::prompts::Style::PlayStation) => "PlayStation",
-            Some(clancy_game::prompts::Style::Nintendo) => "Nintendo",
-            None => "Xbox",
-        },
+        style = style.map_or("Xbox", clancy_game::prompts::Style::described),
         "prompts: CLANCY_PROMPTS=auto picked the button style"
     );
     style
 }
 
-/// What `CLANCY_PROMPTS=auto` shows for the last device used. SDL Switch
-/// Pro and paired Joy-Con input selects Nintendo labels. Generic pads
-/// retain the existing PlayStation startup fallback; until any input,
-/// `at_start` is used.
+/// What `CLANCY_PROMPTS=auto` shows for the last device used: each pad told
+/// apart by its look; until any input, `at_start`. A pad not told apart
+/// (an XInput pad, another SDL pad) keeps a PS5, PS4 or Steam Deck look
+/// chosen at the start (a remapper or Steam Input shows that pad as an
+/// XInput one), else shows the stock Xbox prompts. So does a pad with an
+/// Xbox 360 id: the virtual 360 pad a PlayStation pad's remapper makes has
+/// one, and is read beside the PlayStation pad itself.
 fn follow_last_input(
     last: Option<clancy_hle::modules::gameinput::LastInput>,
     at_start: Option<clancy_game::prompts::Style>,
@@ -947,8 +938,17 @@ fn follow_last_input(
         None => at_start,
         Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
         Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+        Some(LastInput::PlayStation4Pad) => Some(Style::PlayStation4),
         Some(LastInput::NintendoPad) => Some(Style::Nintendo),
-        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+        Some(LastInput::SteamDeckPad) => Some(Style::SteamDeck),
+        Some(input @ (LastInput::Pad | LastInput::Xbox360Pad)) => {
+            let kept = at_start
+                .filter(|style| matches!(style, Style::PlayStation | Style::PlayStation4 | Style::SteamDeck));
+            match input {
+                LastInput::Xbox360Pad => kept.or(Some(Style::Xbox360)),
+                _ => kept,
+            }
+        }
     }
 }
 
@@ -956,27 +956,29 @@ fn follow_last_input(
 /// (an empty XInput slot is slow to answer).
 fn pick_prompt_style(
     mode: clancy_hle::modules::gameinput::mouse::ControlsMode,
-    playstation_pad: impl FnOnce() -> bool,
+    playstation_pad: impl FnOnce() -> Option<clancy_hle::modules::gameinput::LastInput>,
+    on_steam_deck: bool,
     xinput_pad: impl FnOnce() -> bool,
 ) -> Option<clancy_game::prompts::Style> {
     use clancy_game::prompts::Style;
-    use clancy_hle::modules::gameinput::mouse::ControlsMode;
+    use clancy_hle::modules::gameinput::{LastInput, mouse::ControlsMode};
     if mode == ControlsMode::Mnk {
-        Some(Style::KeyCaps)
-    } else if playstation_pad() {
-        Some(Style::PlayStation)
-    } else if mode == ControlsMode::Pad || xinput_pad() {
-        None
-    } else {
-        Some(Style::KeyCaps)
+        return Some(Style::KeyCaps);
+    }
+    match playstation_pad() {
+        Some(LastInput::PlayStation4Pad) => Some(Style::PlayStation4),
+        Some(_) => Some(Style::PlayStation),
+        None if on_steam_deck => Some(Style::SteamDeck),
+        None if mode == ControlsMode::Pad || xinput_pad() => None,
+        None => Some(Style::KeyCaps),
     }
 }
 
 #[cfg(test)]
 mod prompt_style_tests {
     use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
-    use clancy_hle::modules::gameinput::LastInput;
     use clancy_game::prompts::Style;
+    use clancy_hle::modules::gameinput::LastInput;
     use clancy_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
 
@@ -985,21 +987,27 @@ mod prompt_style_tests {
         let asked = |v: &str| prompts_asked(Some(OsStr::new(v)));
         assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
         assert_eq!(asked("auto"), PromptsAsked::Auto);
-        assert_eq!(asked("xbox"), PromptsAsked::Xbox);
-        for v in ["playstation", "ps", "dualsense", " PS "] {
-            assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
+        for v in ["xbox", "series", "xbox-series", "xbox-one", " XBOX "] {
+            assert_eq!(asked(v), PromptsAsked::Xbox, "{v:?}");
         }
-        for v in ["nintendo", "switch", "switch-pro", " Nintendo "] {
-            assert_eq!(asked(v), PromptsAsked::Forced(Style::Nintendo), "{v:?}");
-        }
-        for v in ["keys", "keycaps", "keyboard", "kb", "Keys\r"] {
-            assert_eq!(asked(v), PromptsAsked::Forced(Style::KeyCaps), "{v:?}");
+        let forced: &[(Style, &[&str])] = &[
+            (Style::PlayStation, &["playstation", "ps", "ps5", "playstation5", "dualsense", " PS "]),
+            (Style::PlayStation4, &["ps4", "playstation4", "dualshock4", "ds4", "DualShock", " PS4 "]),
+            (Style::Xbox360, &["xbox360", "xbox-360", "x360", "360", "Xbox360\r"]),
+            (Style::Nintendo, &["nintendo", "switch", "switch-pro", " Nintendo "]),
+            (Style::SteamDeck, &["steamdeck", "steam-deck", "deck", "SteamDeck"]),
+            (Style::KeyCaps, &["keys", "keycaps", "keyboard", "kb", "mnk", "Keys\r"]),
+        ];
+        for &(style, words) in forced {
+            for v in words {
+                assert_eq!(asked(v), PromptsAsked::Forced(style), "{v:?}");
+            }
         }
     }
 
     #[test]
     fn prompts_variable_reads_empty_and_unknown_as_auto() {
-        for v in ["", "key", "playstation5", "1"] {
+        for v in ["", "key", "playstation3", "xbox1", "steam", "1"] {
             let asked = prompts_asked(Some(OsStr::new(v)));
             assert_eq!(asked, PromptsAsked::Auto, "{v:?}");
         }
@@ -1007,41 +1015,71 @@ mod prompt_style_tests {
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+        let ps = || Some(LastInput::PlayStationPad);
+        assert_eq!(pick_prompt_style(ControlsMode::Mnk, ps, true, || true), Some(Style::KeyCaps));
     }
 
     #[test]
-    fn playstation_pad_shows_playstation_symbols() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
+    fn a_dualsense_shows_ps5_symbols_and_a_dualshock_4_ps4_symbols() {
+        for mode in [ControlsMode::Auto, ControlsMode::Pad] {
+            for on_deck in [false, true] {
+                let five = pick_prompt_style(mode, || Some(LastInput::PlayStationPad), on_deck, || false);
+                assert_eq!(five, Some(Style::PlayStation));
+                let four = pick_prompt_style(mode, || Some(LastInput::PlayStation4Pad), on_deck, || true);
+                assert_eq!(four, Some(Style::PlayStation4));
+            }
+        }
+    }
+
+    #[test]
+    fn a_steam_deck_shows_its_labels_at_the_start() {
+        for mode in [ControlsMode::Auto, ControlsMode::Pad] {
+            for xinput in [false, true] {
+                assert_eq!(pick_prompt_style(mode, || None, true, || xinput), Some(Style::SteamDeck));
+            }
+        }
     }
 
     #[test]
     fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || None, false, || true), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || None, false, || false), None);
     }
 
     #[test]
     fn auto_prompts_follow_the_last_device_used() {
-        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Nintendo)] {
+        let starts = [
+            None,
+            Some(Style::KeyCaps),
+            Some(Style::PlayStation),
+            Some(Style::PlayStation4),
+            Some(Style::Nintendo),
+            Some(Style::SteamDeck),
+        ];
+        for at_start in starts {
             assert_eq!(follow_last_input(None, at_start), at_start, "nothing used yet");
+            for (input, style) in [
+                (LastInput::KeyboardMouse, Style::KeyCaps),
+                (LastInput::PlayStationPad, Style::PlayStation),
+                (LastInput::PlayStation4Pad, Style::PlayStation4),
+                (LastInput::NintendoPad, Style::Nintendo),
+                (LastInput::SteamDeckPad, Style::SteamDeck),
+            ] {
+                assert_eq!(follow_last_input(Some(input), at_start), Some(style), "{input:?} {at_start:?}");
+            }
+            // A pad not told apart keeps a PlayStation or Deck look of the start.
+            let kept = matches!(at_start, Some(Style::PlayStation | Style::PlayStation4 | Style::SteamDeck));
             assert_eq!(
-                follow_last_input(Some(LastInput::KeyboardMouse), at_start),
-                Some(Style::KeyCaps),
+                follow_last_input(Some(LastInput::Pad), at_start),
+                at_start.filter(|_| kept),
                 "{at_start:?}"
             );
+            // So does a pad with an Xbox 360 id (a remapper's virtual 360 pad beside
+            // the PlayStation pad); otherwise it shows the 360 look.
             assert_eq!(
-                follow_last_input(Some(LastInput::PlayStationPad), at_start),
-                Some(Style::PlayStation),
+                follow_last_input(Some(LastInput::Xbox360Pad), at_start),
+                if kept { at_start } else { Some(Style::Xbox360) },
                 "{at_start:?}"
-            );
-        }
-        for previous in [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Nintendo)] {
-            assert_eq!(follow_last_input(Some(LastInput::NintendoPad), previous), Some(Style::Nintendo));
-            assert_eq!(
-                follow_last_input(Some(LastInput::Pad), previous),
-                (previous == Some(Style::PlayStation)).then_some(Style::PlayStation),
             );
         }
         assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::Nintendo)), None);
@@ -1049,7 +1087,7 @@ mod prompt_style_tests {
 
     #[test]
     fn no_controller_shows_key_caps() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || None, false, || false), Some(Style::KeyCaps));
     }
 
     #[test]
@@ -1057,9 +1095,18 @@ mod prompt_style_tests {
         let style = pick_prompt_style(
             ControlsMode::Mnk,
             || panic!("PlayStation check asked"),
+            false,
             || panic!("XInput check asked"),
         );
         assert_eq!(style, Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn a_playstation_pad_or_a_deck_never_asks_xinput() {
+        let ps = pick_prompt_style(ControlsMode::Auto, || Some(LastInput::PlayStationPad), false, || panic!("asked"));
+        assert_eq!(ps, Some(Style::PlayStation));
+        let deck = pick_prompt_style(ControlsMode::Auto, || None, true, || panic!("asked"));
+        assert_eq!(deck, Some(Style::SteamDeck));
     }
 }
 
@@ -1098,14 +1145,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>, execute:
             "pad" => Some("pad"),
             _ => None,
         }),
-        ("prompts", "CLANCY_PROMPTS", |v| match v {
-            "xbox" => Some("xbox"),
-            "auto" => Some("auto"),
-            "playstation" => Some("playstation"),
-            "nintendo" => Some("nintendo"),
-            "keys" => Some("keys"),
-            _ => None,
-        }),
+        ("prompts", "CLANCY_PROMPTS", clancy_game::prompts::prompts_value),
         ("ds_triggers", "CLANCY_DS_TRIGGERS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
@@ -1209,7 +1249,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>, execute:
 /// by writing to address 0 (`+0x23cf683`, which reads as a crash); clancy
 /// feeds the heartbeat while a draw waits for its pipeline, but a stall
 /// elsewhere (stream-in, a long driver call) still trips it. In
-/// VIctory-NVIDIA every run on an RTX 5060 Laptop that ended at
+/// another build every run on an RTX 5060 Laptop that ended at
 /// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
 /// set again every half second, as the title may clear it while it starts.
 /// Off by default: with it a real hang stays a hang instead of ending.

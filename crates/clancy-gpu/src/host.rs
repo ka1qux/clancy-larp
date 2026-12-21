@@ -3798,6 +3798,9 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("device-removed data asked (CLANCY_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
+        // The DLSS INT8 package, when asked for (`CLANCY_DLSS_INT8`): it hooks
+        // NGX, so before Streamline and before the device.
+        crate::dlssint8::load();
         // Streamline, only on explicit opt-in (`CLANCY_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
         if crate::slfg::backend_streamline() {
@@ -3847,6 +3850,8 @@ fn create() -> windows::core::Result<Host> {
                 "host device: wave lanes"
             );
             clancy_shader::emit::set_host_max_wave(effective_wave);
+            // (the replacements' forms for waves of any width are written for 8 to 64 lanes)
+            crate::arc::set_wave_lanes(o1.WaveLaneCountMin, o1.WaveLaneCountMax);
         }
         log_host_capabilities(&device);
         let messages = debug
@@ -4133,20 +4138,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool, CardCaps, bool)> {
     // SAFETY: device creation and plain queries; the device is dropped here.
     let (device, desc) = unsafe { select_host_adapter() }.ok()?;
-    let desc = match desc {
-        Some(d) => d,
-        None => {
-            // The default adapter's description, by its LUID.
-            // SAFETY: plain queries.
-            let adapter = unsafe {
-                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-                    .ok()?
-                    .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
-                    .ok()?
-            };
-            crate::realcard::desc1(&adapter).ok()?
-        }
-    };
+    let desc = chosen_desc(&device, desc)?;
     let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: a plain query into a struct of its size.
@@ -4165,6 +4157,33 @@ pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool, Car
     let caps = CardCaps::of(&device);
     let omm = crate::rt_hw::omm_on(&device, desc.VendorId, desc.DeviceId);
     Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64, desc.VendorId, maps, bar, lacks, caps, omm))
+}
+
+/// The description of `device`'s adapter, by its own ids: `desc` where the enumeration gave it,
+/// else the default adapter's, by its LUID.
+fn chosen_desc(device: &ID3D12Device, desc: Option<DXGI_ADAPTER_DESC1>) -> Option<DXGI_ADAPTER_DESC1> {
+    if let Some(desc) = desc {
+        return Some(desc);
+    }
+    // SAFETY: plain queries of a live device and the factory.
+    let adapter = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .ok()?
+            .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+            .ok()?
+    };
+    crate::realcard::desc1(&adapter).ok()
+}
+
+/// The card [`create_host_device`] will make the host device on, by the same choice (its device
+/// made and dropped here): its own vendor id ([`crate::realcard`]) and its name. For what has
+/// to be loaded before that device, by the card it will be on.
+pub(crate) fn chosen_card() -> Option<(u32, String)> {
+    // SAFETY: device creation and plain queries; the device is dropped here.
+    let (device, desc) = unsafe { select_host_adapter() }.ok()?;
+    let desc = chosen_desc(&device, desc)?;
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    Some((desc.VendorId, String::from_utf16_lossy(&desc.Description[..end])))
 }
 
 /// [`create_host_device`]'s choice: the device and, where the enumeration
@@ -4192,6 +4211,9 @@ unsafe fn select_host_adapter() -> windows::core::Result<(ID3D12Device, Option<D
                 .unwrap_or_else(|| format!("adapter #{idx}"));
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
+            // On an Arc A-series card: Intel's emulation of 64-bit atomics on typed resources,
+            // which reaches only the devices made after it (`CLANCY_ARC_ATOMIC64`).
+            crate::igdext::before_host_device(&adapter, desc.as_ref());
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
@@ -13195,7 +13217,7 @@ impl Host {
         // Where the card's compare list goes: it is sent in an ExecuteCommandLists call of its
         // own (below). Promoted to COPY_DEST by an earlier list of the same call, a buffer it
         // reads as a root SRV is in an invalid state (debug layer id 538), which removes the
-        // device on RDNA 2 right after entering the world (MrEikka/jaxe v2026.12.06.14, GPL-3.0).
+        // device on RDNA 2 right after entering the world.
         let check_at = card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -18457,8 +18479,7 @@ impl Host {
             // legacy barriers from that state and back, so the picture must be in exactly the COPY_SOURCE layout:
             // `read` leaves subresources whose layout merely allows a copy (COMMON, GENERIC_READ, the direct queue's)
             // where they are, and a legacy barrier from a state the texture is not in is undefined (on AMD it can
-            // leave compression metadata wrong). Taken there for the tag and back with `unread`. (From larp-amd's
-            // pull request 639.)
+            // leave compression metadata wrong). Taken there for the tag and back with `unread`.
             let exact: Vec<[crate::barriers::Texture; 2]> = if whole && crate::xefg::presents() {
                 shown
                     .layouts()

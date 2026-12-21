@@ -70,17 +70,21 @@ pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
 pub mod weather;
+pub mod water_order;
 pub mod spatial_fallback;
 pub mod vehicle;
 pub mod actionnames;
 
 pub use host::HostPolicy;
+/// The keys of `controls.ini` for the launcher (`clancy controls-*`).
+pub use modules::gameinput::mouse::commands as controls;
 pub use registry::{HleExport, HleModule, registry};
 pub use clancy_gpu::bvh;
 pub use clancy_gpu::cardmem;
 pub use clancy_gpu::cardzones;
 pub use clancy_gpu::dlss;
 pub use clancy_gpu::dlssfg;
+pub use clancy_gpu::dlssint8;
 pub use clancy_gpu::latewarp;
 pub use clancy_gpu::mfg;
 pub use clancy_gpu::ffx;

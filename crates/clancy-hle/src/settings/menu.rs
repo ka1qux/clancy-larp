@@ -117,6 +117,7 @@ enum ControlRow {
     WheelInvert,
     VehicleAutoCenter,
     KeyboardDriving,
+    FlightMouse,
     Bind(usize),
     ResetDefaults,
 }
@@ -130,6 +131,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::WheelInvert,
         ControlRow::VehicleAutoCenter,
         ControlRow::KeyboardDriving,
+        ControlRow::FlightMouse,
     ];
     for i in 0..mouse::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
@@ -231,7 +233,7 @@ pub(super) fn console_fixed() -> bool {
 
 /// The see-through choices of the new look's background, in percent.
 pub(super) const SEES: [u8; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
-/// Darner's: a fifth of the game shows through.
+/// A fifth of the game shows through.
 pub(super) const SEE_DEFAULT: u8 = 20;
 
 /// How much of the game shows through the new look, in percent.
@@ -641,6 +643,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::InvertY
         | ControlRow::WheelInvert
         | ControlRow::KeyboardDriving
+        | ControlRow::FlightMouse
         | ControlRow::ResetDefaults => 2,
         ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
@@ -664,6 +667,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
             mouse::AutoCenterMode::On => 2,
         },
         ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
+        ControlRow::FlightMouse => usize::from(mouse::flight_mouse()),
         ControlRow::ResetDefaults => 0,
         ControlRow::Bind(_) => 0,
     }
@@ -683,7 +687,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
                 "on".to_owned()
             }
         }
-        ControlRow::KeyboardDriving => clancy_core::i18n::text(if idx == 0 {
+        ControlRow::KeyboardDriving | ControlRow::FlightMouse => clancy_core::i18n::text(if idx == 0 {
             "menu.choice.off"
         } else {
             "menu.choice.on"
@@ -785,6 +789,14 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                     "controls.saved.keyboard_driving",
                     &[&value, &file],
                 )
+            })
+        }
+        ControlRow::FlightMouse => {
+            let on = idx != 0;
+            mouse::set_flight_mouse(on).map(|p| {
+                let value = clancy_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" });
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                clancy_core::i18n::format("controls.saved.flight_mouse", &[&value, &file])
             })
         }
         ControlRow::ResetDefaults => match idx {
@@ -1091,6 +1103,12 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
                 "restart"
             },
             clancy_core::i18n::text("controls.about.keyboard_driving"),
+        ),
+        ControlRow::FlightMouse => (
+            clancy_core::i18n::text("look.start.flight_mouse.label"),
+            clancy_core::i18n::text(if mouse::flight_mouse() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+            "now",
+            clancy_core::i18n::text("look.start.flight_mouse.about"),
         ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];

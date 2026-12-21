@@ -6,13 +6,11 @@
 //! when its page file can grow: Windows grows it as the commit reaches the
 //! limit, so the guards that go by the headroom (the drawn pipelines kept,
 //! the world's load kept, the pipeline workers' brake, the low-RAM mode)
-//! acted as if the PC were out of commit while it was not (ReVIctory's log:
+//! acted as if the PC were out of commit while it was not (a log:
 //! 216 MB of headroom with 43 GB free on the drive). The growth counted is:
 //! a file Windows manages up to three times the PC's memory but no more than
 //! an eighth of its drive (Windows' own rule), a file of fixed size up to its
 //! maximum; and either no further than its drive's free space less 1 GiB.
-//!
-//! After ReVIctory (8446de9, GPL-3.0-or-later).
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};

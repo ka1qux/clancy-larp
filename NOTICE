@@ -659,6 +659,18 @@ code came from:
   background writer's dropped-write counts, the command allocators' cap,
   the compile permits and the two blob writers) was not taken. The commits
   keep the original author line.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  2.0: from commit e67348ee1 by ExzoTikStyle (#373, with vanya890), a
+  bottom level's update the layer makes a full build, short of the scratch
+  the title gave it, built with scratch of the layer's own instead of taken
+  out, bounded at 16 MiB a build and 64 MiB a call, behind
+  CLANCY_RT_OWN_SCRATCH (crates/clancy-gpu/src/rt.rs own_scratch,
+  own_scratch_bytes, record_jobs). Written for this recording: the buffer
+  is made per build before the structure is published, so the deferred
+  publication of e67348ee1 (PendingBuilds, publish_builds,
+  drop_unallocated_scratch) was not taken; a bound over every list not yet
+  reset and the log of how often were added here. The commit keeps the
+  original author line.
 - Ideas read in PengVIn (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, by PengVIn,
   GPL-3.0-or-later, commit bd66bed, crates/pengvin-loader/src/constant_heap.rs)
   and written anew here in 1.11, no code taken: where the title keeps its heap
@@ -666,6 +678,23 @@ code came from:
   with a narrow field of view empties it, and its free units counted and
   logged once a minute (apps/clancy/src/constant_heap.rs,
   CLANCY_CONSTANT_HEAP_WATCH).
+- ravana (https://github.com/iamsandakelum/ravana, by Sandakelum
+  Senevirathna), GPL-3.0-or-later, in 2.0: from commits 54878f46d1 and
+  2dc9e8d952, the constant heap's tail: the last graphics arena asked 32 MiB
+  larger at the call that reserves the graphics regions while the title's
+  record keeps its size, the allocator's two places with no room sent to a
+  block from that tail (opened 4 MiB at a time) out through the allocator's
+  end, and the title's free giving the tail's blocks back and leaving any
+  other block outside the heap alone, every site compared first
+  (crates/clancy-game/src/hooks.rs ConstantHeapTail; apps/clancy/src/
+  constant_heap/tail.rs, constant_heap/overflow.rs,
+  CLANCY_CONSTANT_HEAP_TAIL). Written here: the thunk as assembly of ours
+  with xmm0 to xmm5 kept, the stub that says the tail was asked for, the
+  check that the tail's memory is mapped and below 4 GiB, and the watch's
+  line of the tail's use. The same fix was read in PengVIn
+  (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit bd66bed, crates/pengvin-loader/
+  src/constant_heap.rs); its 256 MiB reservation mapped on demand was not
+  taken. The port's commits keep the original author line.
 - VODKA (https://github.com/skuza-oss/vodka, by skuza and its contributors),
   GPL-3.0-or-later, in 1.11: from pull request #4224, commit da135e6e4 by
   Vukolak with CoverRat (brought into VODKA's main as 9eaebdc by skuzadev;
@@ -716,6 +745,130 @@ code came from:
   anew here; no code taken. The place of the check in a provider's table
   is that of AMD's own interface (FidelityFX SDK v2.4.0,
   Kits/FidelityFX/api/internal/ffx_provider.h, MIT).
+- Darner (https://git.gtahub.st/TrustNo1/Darner), commit ce6bd9ca by
+  Jesper-Andersson, GPL-3.0-or-later, in 2.0: constant buffer rows at
+  constant indices moved out of a loop also from blocks the loop may skip,
+  behind CLANCY_SHADER_LICM_CBUF, here only for views the program reads
+  wherever the loop is entered (crates/clancy-shader/src/emit/bitcode/opt/
+  licm.rs licm_cbuf, may_hoist, hoist_out_of). Its loop-invariant pass itself
+  was not taken: this translator has its own (CLANCY_SHADER_LICM). The
+  commit keeps the original author line.
+- larp (https://github.com/larpcity/larp), GPL-3.0-or-later, in 2.0: commit
+  5617766ad (pull request #371) by ExzoTikStyle, with sanleesam (after
+  skuza-oss/vodka #3802) and vanya890: the 48-byte graphics record pool's
+  taker that finds it empty writes to a scratch line of its thread and puts
+  out the title's "no record" index, and the pool made 40,000 records after
+  the frame heaps' layout, in a verified arena only
+  (apps/clancy/src/record_pool.rs, CLANCY_POOL48, CLANCY_POOL48_SCRATCH; the
+  heap feed's record address in apps/clancy/src/heap_events.rs); commit
+  3208b5d6a (pull request #506) by vanya890: the hook after a call keeps
+  rdx and xmm0 to xmm5 and takes no lock (crates/clancy-loader/src/after.rs).
+  The commits keep the original author lines. The pool's use said once a
+  minute is an idea read in PengVIn
+  (https://iris.radicle.network/z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit bd66bed,
+  by PengVIn, GPL-3.0-or-later), written anew here, no code taken.
+- Credits that were in the code's comments until 2.0, kept here (each under
+  the licence it names, GPL-3.0 or GPL-3.0-or-later): from Darner
+  (https://git.gtahub.st/TrustNo1/Darner, by TrustNo1 and its contributors,
+  release v2026.12.04.01 and later commits), the call hooks
+  (crates/clancy-loader/src/callhook.rs), the mouse look hook and the radial
+  wheel check (crates/clancy-hle/src/mousehook.rs), the map's mouse
+  (mapmouse.rs), the vehicle seat read and auto-center bypass (vehicle.rs),
+  the dark title bar (theme.rs), the key caps' glyphs
+  (crates/clancy-game/src/prompts/font.rs), the NVIDIA profile
+  (apps/clancy/src/nvprofile.rs), DLSS frame generation through Streamline
+  (crates/clancy-gpu/src/slfg.rs, from its Linux/NVIDIA fork "ultimate"), the
+  descriptor lock stripes (710852a, after ReVIctory 74ff043), the hot-block
+  guard (de5c6f678, CLANCY_GUARD_HOT), the compiler threads' deeper stacks
+  (0a7cc751e), the static sampler order (with its Wine version in larp's pull
+  request #1008), the overlay's see-through pass, the settings menu's look,
+  the native ultrawide output profile, the mouse's radial deadzone curve and
+  smoothing, the interface's scissors (with DexNom) and the menu share after
+  Zettrox's cgbj-controller-hold patch for the Z-ROX trainer; the author's
+  own panels for VIctory and Darner (crates/clancy-gpu/src/overlay/painted);
+  from jaxe (MrEikka, v2026.12.06.14, and its amd snapshot 09023980 by way of
+  RedHex 9ef8e0d3), Anti-Lag 2 (crates/clancy-gpu/src/antilag.rs), the list
+  of pipelines the driver's compiler crashed on, stray samplers kept out of
+  view heaps, the root SRV state fix on RDNA 2 and XeSS frame generation's
+  inputs; larp-amd's pull request 639 (the texture barriers around XeSS frame
+  generation's copies); larp #6419 (the 48-byte record pool found empty);
+  Victory-xmem's pull request #466 by vMohammad24 (the range allocator
+  fixes); lobomfz/VIctory-xmem #273 (DualSense haptics, light bar and trigger
+  effects); C-GDev's fork pull request 613, after XCL's #1053, as carried in
+  CuteBooty/victory-8gb and lobomfz/VIctory-xmem (Bink, the VICTORY_ switches
+  renamed CLANCY_); ToLIManl/VIctory-Hydra ecbd78be7 (the LOD scale's places
+  and globals); VIctory 4243a96a and cool_fox's 9a6c829d6 (integer typed
+  buffer views marked in the table of strides); victory-gpu (the interface-less
+  capture); ReVIctory (the ultrawide, interface root and pause map patches of
+  its resolution.rs and pull request #49; the commit headroom, 8446de9);
+  VIctory (the constrained-before-quiesced delivery, the saves' recovery
+  rule); VIctory Bogdy v2.4.0 (the Ultra global illumination repair and the
+  texture distance, as above); VIctory-NVIDIA (the watchdog's quit flag, #1428,
+  and its report of stalls before +0x23cf683); and maxdoorman's pull request
+  3715 for the weather fix, with sov87's clancy-weather-fix (as above).
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  2.0: from commit 779af6e by skuza-oss (crates/larp-gpu/src/streamline.rs
+  load_dlss_int8 and its tests, as in its commit ad61e45), the DLSS INT8
+  runtime package loaded before Streamline and NGX: its modes, its folder,
+  the settings file written before the DLL is loaded, its own frame
+  generation and the exclusion of MFG Unlocker when it makes the frames
+  (crates/clancy-gpu/src/dlssint8.rs, CLANCY_DLSS_INT8, CLANCY_DLSS_INT8_DIR,
+  CLANCY_DLSS_INT8_FG; apps/clancy/src/mods.rs load_mfg). The NVIDIA-only
+  check by the card's own vendor id and the built-in unlocker's exclusion are
+  Clancy's. The port's commit is by skuza-oss, under that GitHub account's
+  address; the changes after it are Clancy's. DLSS INT8 is experimental in
+  2.0, off unless the player turns it on.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  2.0: commit f4947489d by mihalij, with Mert Bak (the vehicle seat's and
+  camera's change lines at info, so a release play.log shows them) and, of
+  commit ba0ac0e02 by DanteP, the vehicle's model type read apart from the
+  pilot's-seat test and named in the seat line (vehicle_model_type,
+  classify_driver_seat and their tests; its boat seat was not taken), in
+  crates/clancy-hle/src/vehicle.rs. Each commit keeps the original author
+  line. The pilot-seat keys in the Modern PC profile and the F10 row for
+  flying with the mouse are Clancy's.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  2.0: commit ccc1262b0 (#106) by Dr.Jumbled (aptenstudio), into which
+  commits by vanya890 (the hooks matched to the title's signatures) and
+  gamingwithhomiebackup were squashed, built on commit f4c3efee5 by
+  aptenstudio and on PixelFoundry2932's investigation of the race: the
+  title's render-side water disturbers appended into the generation their
+  frame's rotation opened, under the title's own manager locks, the water
+  pass's unlocked count reads held to the one read under the lock, and the
+  probe that measures the race (crates/clancy-hle/src/water_order.rs,
+  CLANCY_WATER_DISTURBER_ORDER, on by default in Clancy, opt-in there); and
+  the tail-jump retarget and the title TLS block lookup it needs
+  (crates/clancy-loader/src/detour.rs jmp_site, src/tls.rs
+  title_tls_block). Each commit keeps the original author line, under that
+  GitHub account's address. Its model-checker tests were not taken (they
+  need a new dependency); thread races over the same gate stand in for them.
+- larp-on-arc (https://git.gtahub.st/ArcVI/larp-on-arc, by ArcVI and its
+  contributors), GPL-3.0-or-later, in 2.0: from commit bcb59421 (branch
+  seeo-branch) by ArcVI, the light atlas of particles (2561af9577c47289)
+  run without [WaveSize(32)] on Intel cards; from commit e96ce0c0 by
+  VIctory Arc Port, that program's form for host waves of any width
+  (meetings of 8 dwords, one a host wave, read over 64 / WaveGetLaneCount()
+  waves). Here a second form of the same source, built into wave-any/ and
+  taken on an Intel card, behind CLANCY_ARC_WAVE_ANY
+  (shaders/replace/2561af9577c47289.compute.hlsl; apps/clancy/build.rs;
+  crates/clancy-gpu/src/shader_replace.rs wave_width; src/arc.rs wave_any).
+  Its quad reads and its bound on the highest light were not taken. The
+  commit keeps the author line of e96ce0c0, where that form comes from.
+- larp-on-arc (https://git.gtahub.st/ArcVI/larp-on-arc, by ArcVI and its
+  contributors), GPL-3.0-or-later, in 2.0: from commit 806dd0b3 by lezmox,
+  Intel's emulation of 64-bit atomics on typed resources asked for on a
+  device of its own before the host device is made, here off unless
+  CLANCY_ARC_ATOMIC64=1, on an Arc A-series card only, with the pipelines
+  whose 64-bit image atomics are not all the unsigned maximum kept refused
+  (crates/clancy-gpu/src/igdext.rs; src/host.rs select_host_adapter); from
+  commit e96ce0c0 by VIctory Arc Port, the loading of igdext64.dll and the
+  extension context, here only from the folder of the Intel D3D12 driver
+  loaded in the process. The rest of 806dd0b3 (the culling waits, the log
+  of left-out draws) was not taken. The commit keeps the original author
+  line. The structures follow igdext.h of Intel's D3D12 extensions SDK
+  (https://github.com/GameTechDev/d3dext-sdk, MIT, "Copyright (C) 2026
+  Intel Corporation", the MIT licence below); no file of it is here, and
+  igdext64.dll is the one Intel's driver installs.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
@@ -769,6 +922,18 @@ Fetched by the launcher on the player's computer, not in Clancy's zip:
 truekeys (https://github.com/FiveNine/truekeys), by FiveNine, GPL-3.0, for the
 native keyboard and mouse controls (its release's files and licences are kept
 in bin\truekeys; apps/clancy-launcher/src/nativekeys.rs runs its installer).
+
+Fetched by the launcher on the player's computer when DLSS INT8 is chosen,
+not in Clancy's zip, and loaded by CLANCY_DLSS_INT8: DLSSG for SM86
+(https://github.com/sdli1995/dlssg_for_sm86), release 0.4.3-bugfix2, by
+sdli1995. Its own code is under the MIT License, "Copyright (c) 2026
+sdli1995" (LICENSE.md in its release). Its release also carries, under
+their own terms and not relicensed by it: NVIDIA's DLSS Frame Generation,
+Super Resolution and Ray Reconstruction libraries, unmodified and signed by
+NVIDIA; kernel packs derived from NVIDIA's kernels and network weights,
+binary only; Intel's XeSS frame generation shaders and weights (MIT); and
+MFG-Unlocker's port of them (by Michael Robles, MIT). Its
+THIRD_PARTY_NOTICES.txt, installed beside it, lists them.
 
 Changes in this tree were made with Claude Code (https://claude.com/claude-code).
 

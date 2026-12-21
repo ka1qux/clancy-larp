@@ -1,4 +1,4 @@
-//! The settings menu's new look, as Darner's F1 menu draws it: the whole
+//! The settings menu's new look: the whole
 //! picture in a plum gradient, the tabs along the top, the rows of the tab
 //! on the left and what the row picked does on the right. The rows, their
 //! values and what changing them does are the menu's (`super::menu`); this
@@ -96,7 +96,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.vehicle", &["*keyboard_driving", "+flight_mouse"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
@@ -558,7 +558,7 @@ fn upper(text: &str, chinese: bool) -> String {
     if chinese { text.to_owned() } else { text.to_uppercase() }
 }
 
-/// The sizes of the new look's text: kept value, message key, scale (as Darner's).
+/// The sizes of the new look's text: kept value, message key, scale.
 const TEXTS: [(&str, &str, f32); 4] =
     [("small", "look.text.small", 1.0), ("medium", "look.text.medium", 1.12), ("large", "look.text.large", 1.25), ("xlarge", "look.text.xlarge", 1.4)];
 
@@ -744,6 +744,8 @@ fn view(s: &mut State) -> View {
             });
         }
     }
+    // The cost goes last, so that a long one is what the card cuts and not a warning.
+    let mut cost_note = None;
     let (help_title, help_text, options, mut notes) = match list.get(at) {
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
@@ -808,6 +810,9 @@ fn view(s: &mut State) -> View {
             } else {
                 vec![t("look.console.next").to_owned()]
             };
+            // What the value under the cursor costs (the one chosen while no list is open), after the warnings.
+            let shown = s.menu.look.choosing.unwrap_or(at.index);
+            cost_note = super::cost::note_for(o.key, o.values.get(shown).map(|v| v.0));
             if super::extra::locked(i) {
                 notes.push(clancy_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             } else if super::extra::fixed(i) {
@@ -884,6 +889,9 @@ fn view(s: &mut State) -> View {
                 let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
                 notes.push(format!("	{}", t(key)));
             }
+            // What the value under the cursor costs (the one chosen while no list is open), after the warnings.
+            let shown = s.menu.look.choosing.unwrap_or(menu::index(opt.wanted));
+            cost_note = super::cost::of_setting(opt.def, shown).map(super::cost::note);
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
             }
@@ -894,6 +902,7 @@ fn view(s: &mut State) -> View {
     if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
     }
+    notes.extend(cost_note);
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
@@ -1487,7 +1496,7 @@ fn draw_control(
             c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
-            // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
+            // The value, its place in the list ("1 / 4"), then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
             let at = values.iter().position(|v| v == value);
@@ -1634,7 +1643,7 @@ fn paint_menu(v: &View, w: u32, h: u32, skip_covered: bool) -> Option<(u32, u32,
         let x = geo.x(1884.0) - c.width(line, font);
         c.text(x, geo.y(45.0), line, font, WHITE);
     }
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
+    // The tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
     // is in sight. The keys that turn the tabs at both ends.
@@ -1925,20 +1934,29 @@ pub(super) mod tests {
             assert!(selection(s, sens).selected(one));
             // The first F10 save converts the UTF-16 fixture to UTF-8.
             assert!(std::fs::read_to_string(path).unwrap().starts_with(untouched));
-            for key in ["invert_y", "wheel_invert", "vehicle_auto_center"] {
+            for key in ["invert_y", "wheel_invert", "vehicle_auto_center", "flight_mouse"] {
                 assert!(selection(s, start(key).unwrap()).selected(0), "{key} from controls.ini");
             }
-            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto")] {
+            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto"), ("flight_mouse", "1")] {
                 let i = start(key).unwrap();
                 let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
                 set_to(s, Item::Start(i), choice);
                 assert!(selection(s, i).selected(choice), "{key}");
             }
+            // The mouse flies at once, not at the next start.
+            assert!(mouse::flight_mouse());
             mouse::rebind_control("jump", b'Q').unwrap();
             let after = std::fs::read_to_string(path).unwrap();
             assert!(after.starts_with(untouched));
-            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
+            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto", "flight_mouse = 1"] {
                 assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
+            }
+            // Reset to defaults takes the line away, and the row and the mouse follow at once.
+            if std::env::var_os("CLANCY_FLIGHT_MOUSE").is_none() {
+                mouse::reset_defaults().unwrap();
+                assert!(!mouse::flight_mouse());
+                assert!(selection(s, start("flight_mouse").unwrap()).selected(0));
+                assert!(!std::fs::read_to_string(path).unwrap().contains("flight_mouse"));
             }
         });
     }
@@ -2024,6 +2042,19 @@ pub(super) mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn the_vehicle_section_has_the_mouse_flight_row() {
+        let controls = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.controls").expect("controls tab");
+        let vehicle = controls.1.iter().find(|(section, _)| *section == "look.section.vehicle").expect("vehicle section");
+        assert!(vehicle.1.contains(&"+flight_mouse"));
+        let i = super::super::extra::start("flight_mouse").expect("a start option");
+        assert!(super::super::extra::live_now(&super::super::extra::STARTS[i]));
+        // Every catalog has every key (checked in clancy-core); English has these.
+        for key in ["look.start.flight_mouse.label", "look.start.flight_mouse.about", "controls.saved.flight_mouse"] {
+            assert!(clancy_core::i18n::lookup(key).is_some(), "{key}");
+        }
     }
 
     fn row(label: &str, control: Control) -> Line {
@@ -2217,7 +2248,7 @@ pub(super) mod tests {
         assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
     }
 
-    /// A picture of the look in `CLANCY_MENU_SHOT` (a .ppm file), to compare with Darner's.
+    /// A picture of the look in `CLANCY_MENU_SHOT` (a .ppm file), to compare by eye.
     #[test]
     #[ignore = "writes a picture; run with CLANCY_MENU_SHOT"]
     fn look_picture() {
