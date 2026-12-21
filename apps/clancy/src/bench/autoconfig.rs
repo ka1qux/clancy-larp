@@ -2,31 +2,28 @@
 //! (`clancy_game::cost`), the settings that reach a frame rate, proposed and
 //! not written.
 //!
-//! The model: the card's time a frame (the result's `card_ms_avg`, else its
-//! frame time) is a reference frame times one factor per option, each
-//! factor `1 + share` where `share` is the part of the frame the option's
-//! value adds over the reference value as the cost table measured it (rows
-//! `run_delta` and `run_gpu`: our test settings, 1440p, native render). A
-//! change of value scales the card's time by the ratio of the factors. The
-//! processor's time is not modelled: where the run shows the card waiting
-//! (its time well under the frame's), the frame time stands as a floor no
-//! setting of the card lowers.
+//! Where the run already made the target nothing is taken away: at most the
+//! upscaler's mode goes up, only on card time the run left idle and only
+//! where the card's memory has room. Under the target, first what costs much
+//! and barely shows ([`CUTS`]: the title's lighting, reflections, shadows and
+//! effects at ultra, to high), the dearest first; then the upscaler's mode, a
+//! step at a time, no lower than [`Prefer`] allows; then the cuts no longer
+//! needed are taken back. A target out of reach does not get every cut: the
+//! proposal stops where [`Prefer::Quality`] does and says how far that goes.
 //!
-//! Greedy, one step of one option at a time: while the predicted frame rate
-//! is under the goal (the target and 5%), the step down that saves the most
-//! card time for each point of picture it loses; then, while it stays over,
-//! the step up that costs the least card time for each point it gains (the
-//! title's own options never over the value the run had: only the upscaler's
-//! mode goes higher).
-//! Steps with measured costs first; a step with an estimated cost (an
-//! option's level in the table, no number) only when those are spent, and
-//! never with `--measured-only`. Each change says which it rests on.
+//! Textures, distances, levels of detail and streaming ([`NEVER`]) are never
+//! touched, whatever the target or the card's memory.
 //!
-//! The upscaler follows the card's maker: DLSS on NVIDIA (never on a GTX),
-//! FSR on AMD and Intel; never FSR on an NVIDIA card nor DLSS on another.
-//! Frame generation is never a way to the target: the frame rates are the
-//! title's own frames, and frame generation on in the run is proposed off,
-//! its card time not counted as a gain.
+//! The model is anchored on the run: with nothing changed the prediction is
+//! the frame rate measured. The table's shares were each measured alone over
+//! one base, so those of the title's options add up; the render size scales
+//! the whole: `mode x (1 + sum of the shares)`. A change moves the frame by
+//! as much as it moves the card's time. The processor is not modelled: where
+//! the card waited in the run, no option of the card's raises the frame rate.
+//!
+//! The upscaler follows the card's maker: DLSS on an NVIDIA RTX, FSR on AMD
+//! and Intel; never FSR on an NVIDIA card nor DLSS on another. Frame
+//! generation is never a way to the target.
 
 use clancy_game::cost::{self, Level, Source};
 
@@ -35,14 +32,34 @@ use super::result::BenchResult;
 /// The frame rate aimed at when none is asked for.
 pub(crate) const DEFAULT_TARGET_FPS: u32 = 30;
 
-/// What the player puts first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+/// How low the upscaler's mode may go for the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub(crate) enum Prefer {
-    /// The render size last: the upscaler's mode weighs more than the
-    /// title's options, and its ultra performance mode is never proposed.
+    /// No lower than the quality mode.
     Quality,
-    /// The render size first: the upscaler's mode weighs less.
+    /// No lower than the performance mode.
     Balanced,
+    /// Down to ultra performance: a clearly softer picture.
+    Performance,
+}
+
+impl Prefer {
+    /// The lowest mode, by its place in [`MODES`].
+    const fn floor(self) -> usize {
+        match self {
+            Prefer::Quality => 3,
+            Prefer::Balanced => 1,
+            Prefer::Performance => 0,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Prefer::Quality => "quality",
+            Prefer::Balanced => "balanced",
+            Prefer::Performance => "performance",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,9 +87,10 @@ pub(crate) enum Basis {
     /// A rule, not a cost (the upscaler by the card's maker, the cap, no
     /// frame generation).
     Rule,
-    /// Costs the table has numbers for.
+    /// A cost measured on this card's model at this output size.
     Measured,
-    /// A level of the table, or a value between two measured ones.
+    /// Any other: a cost measured on another card or size, a level of the
+    /// table, or a value between two measured ones.
     Estimated,
 }
 
@@ -86,106 +104,174 @@ impl Basis {
     }
 }
 
+/// The card and the output size of the table's measures.
+const REFERENCE_CARD: &str = "RX 7800 XT";
+const REFERENCE_SIZE: (u32, u32) = (2560, 1440);
+
 /// The steps the frame-rate cap takes (the settings' `frame_rate` choices).
 const CAPS: [u32; 5] = [30, 40, 60, 120, 240];
+
+/// The title's own values of the options left at `default` (its log line of
+/// its own values): the output size and the frame-rate cap.
+const TITLE_SIZE: (u32, u32) = (3840, 2160);
+const TITLE_CAP: f64 = 30.0;
 
 /// The goal over the target: the noise of one run and some.
 const MARGIN: f64 = 1.05;
 
+/// Under this part of the frame, the card waited for something else.
+const CARD_BUSY: f64 = 0.85;
+
+/// The part of the card's memory budget a proposal may fill: past it the
+/// title's textures come late.
+const VRAM_ROOM: f64 = 0.90;
+
 /// The cost table's amounts whose second number is the share of the frame, in %.
 const FRAME_SHARES: [&str; 2] = ["run_delta", "run_gpu"];
 
-/// An option whose values the cost table measured, cheapest first, with the
-/// points of picture each value is worth (judgement) and the value the
-/// measures are against.
-struct Ladder {
+const MODE: &str = "upscaler_mode";
+
+/// The upscaler's modes, lowest render size first, each side as a part of the output's.
+const MODES: [(&str, f64); 6] = [
+    ("ultra performance", 1.0 / 3.0),
+    ("performance", 0.5),
+    ("balanced", 0.58),
+    ("quality", 2.0 / 3.0),
+    ("ultra quality", 0.77),
+    ("native", 1.0),
+];
+const QUALITY_MODE: usize = 3;
+
+/// An option of the title's a proposal may lower.
+struct Cut {
     key: &'static str,
-    reference: &'static str,
-    rungs: &'static [(&'static str, f64)],
+    from: &'static str,
+    to: &'static str,
+    /// The part of the measured share of `from` the step to `to` gives back: the table measured
+    /// ultra over the title's own value, which is high for some, and lower for others.
+    part: f64,
+    /// The message `autoconfig.effect.<id>`: what changes in the picture.
+    effect: &'static str,
 }
 
-const UPSCALER_MODE: &str = "upscaler_mode";
-
-const LADDERS: &[Ladder] = &[
-    Ladder {
-        key: UPSCALER_MODE,
-        reference: "native",
-        rungs: &[
-            ("ultra performance", 3.0),
-            ("performance", 6.0),
-            ("balanced", 7.0),
-            ("quality", 8.0),
-            ("ultra quality", 9.0),
-            ("native", 10.0),
-        ],
-    },
-    Ladder { key: "global_illumination_quality", reference: "default", rungs: &[("default", 0.0), ("ultra", 3.0)] },
-    Ladder { key: "rt_local_shadows", reference: "default", rungs: &[("default", 0.0), ("ultra", 2.0)] },
-    Ladder { key: "local_shadow_quality", reference: "default", rungs: &[("default", 0.0), ("ultra", 1.0)] },
-    Ladder { key: "directional_shadow_quality", reference: "default", rungs: &[("default", 0.0), ("ultra", 1.0)] },
-    Ladder { key: "rt_directional_shadows", reference: "default", rungs: &[("default", 0.0), ("ultra", 1.0)] },
-];
-
-/// Options never changed for the frame rate: the output size (the screen's),
-/// what is not the picture's cost, and what has a rule of its own (the cap,
-/// frame generation).
-const LEFT_ALONE: &[&str] = &[
-    "resolution",
-    "frame_rate",
-    "desired_fps",
-    "graphics_quality_preset",
-    "sync_interval",
-    "gamma",
-    "frame_generation",
-    "frame_generator",
-];
-
-/// A value's factor on the card's time over its ladder's reference, by the
-/// cost table: measured where a row has the share, else estimated for the
-/// upscaler's ultra quality (between quality and native by the pixels drawn).
-fn factor(key: &str, reference: &str, value: &str) -> Option<(f64, Basis)> {
-    if value == reference {
-        return Some((1.0, Basis::Measured));
-    }
-    let measured = cost::COSTS.iter().find(|c| {
-        c.key == key && c.value == value && c.source == Source::Measured && c.amount.is_some_and(|a| FRAME_SHARES.contains(&a.id))
-    });
-    if let Some(share) = measured.and_then(|c| c.amount).and_then(|a| a.numbers.get(1)) {
-        return Some((1.0 + share / 100.0, Basis::Measured));
-    }
-    if key == UPSCALER_MODE && value == "ultra quality" {
-        let (quality, _) = factor(key, reference, "quality")?;
-        // Pixels drawn: native 1, ultra quality 0.77², quality (2/3)².
-        let between = (1.0 - 0.77f64.powi(2)) / (1.0 - (2.0f64 / 3.0).powi(2));
-        return Some((1.0 - (1.0 - quality) * between, Basis::Estimated));
-    }
-    None
+const fn ultra(key: &'static str, part: f64, effect: &'static str) -> Cut {
+    Cut { key, from: "ultra", to: "high", part, effect }
 }
 
-/// The part of the frame an option's estimated level stands for, going from
-/// its dearest value to its default: half the middle of the level's band
-/// (low under ~3%, medium ~3-10%, high over ~10%).
-fn estimated_share(level: Level) -> Option<f64> {
+/// Every option the proposal may lower, and how far: none of these moves a
+/// distance, a level of detail or a texture.
+const CUTS: &[Cut] = &[
+    ultra("global_illumination_quality", 0.5, "lighting"),
+    ultra("lighting_quality", 1.0, "lighting"),
+    ultra("reflection_quality", 1.0, "reflections"),
+    ultra("mirror_quality", 1.0, "reflections"),
+    ultra("rt_local_shadows", 1.0 / 3.0, "shadows"),
+    ultra("rt_directional_shadows", 1.0 / 3.0, "shadows"),
+    ultra("local_shadow_quality", 1.0, "shadows"),
+    ultra("directional_shadow_quality", 1.0, "shadows"),
+    ultra("shadow_soft_shadows", 1.0, "shadows"),
+    ultra("shadow_grass_shadows", 1.0, "shadows"),
+    ultra("shadow_alpha_shadow_quality", 1.0, "shadows"),
+    ultra("bvh_quality", 1.0, "shadows"),
+    ultra("volumetrics_quality", 1.0, "effects"),
+    ultra("volumetrics_lighting_quality", 1.0, "effects"),
+    Cut { key: "volumetrics_raymarch_resolution_unclamped", from: "on", to: "off", part: 1.0, effect: "effects" },
+    ultra("water_quality", 1.0, "effects"),
+    ultra("water_lighting_quality", 1.0, "effects"),
+    ultra("particle_quality", 1.0, "effects"),
+];
+
+/// Options no proposal touches, whatever the target or the card's memory: a
+/// lower value makes textures late or blurred, or things appear and change
+/// in sight.
+pub(crate) const NEVER: &[&str] = &[
+    "card_budget",
+    "decoration_texture_shift",
+    "grass_lod",
+    "hair_gpu_memory_budget",
+    "imposter_quality",
+    "object_detail_distance",
+    "people_props_texture_limit",
+    "people_texture_limit",
+    "rt_lod_light_shadows",
+    "small_cull_threshold",
+    "stream_budget",
+    "texture_detail",
+    "texture_distance_all",
+    "texture_distance_buildings",
+    "texture_distance_distant",
+    "texture_distance_far_1",
+    "texture_distance_far_2",
+    "texture_distance_far_3",
+    "texture_distance_far_4",
+    "texture_distance_hd_models",
+    "texture_distance_high_mat",
+    "texture_distance_lone_hd",
+    "texture_distance_low_mat",
+    "texture_distance_medium_mat",
+    "texture_distance_objects",
+    "texture_level_bias",
+    "texture_quality",
+    "texture_streaming_quality",
+    "texture_upgrades_a_frame",
+    "tree_quality",
+    "tree_tessellation_enabled",
+    "vehicle_hd_count",
+    "vehicle_lod_bias",
+    "vehicle_texture_limit",
+    "weapon_texture_limit",
+];
+
+/// The part of the frame the step from an option's dearest value to high
+/// stands for where the table has a level and no number: low in each level's
+/// band, as the runs that measured such steps found less than their noise.
+const fn level_share(level: Level) -> f64 {
     match level {
-        Level::None => None,
-        Level::Low => Some(0.0075),
-        Level::Medium => Some(0.0325),
-        Level::High => Some(0.06),
+        Level::None => 0.0,
+        Level::Low => 0.005,
+        Level::Medium => 0.015,
+        Level::High => 0.03,
     }
 }
 
-/// One option the proposal may move: its values cheapest first, each with
-/// its points, factor and basis; where it stands and where it started.
-#[derive(Clone, Debug)]
-struct Track {
-    key: String,
-    rungs: Vec<(String, f64, f64, Basis)>,
-    at: usize,
-    start: usize,
-    /// The upscaler's mode while the title's own upscaler draws (at two
-    /// thirds of the output, quality's size): a move turns the card's
-    /// upscaler on.
-    title_own: bool,
+/// The measured numbers of a value's row: the share of the frame, and the card's memory in MB
+/// where the row has it.
+fn measured(key: &str, value: &str) -> Option<(f64, Option<f64>)> {
+    let row = cost::COSTS.iter().find(|c| c.key == key && c.value == value && c.source == Source::Measured)?;
+    let amount = row.amount.filter(|a| FRAME_SHARES.contains(&a.id))?;
+    Some((amount.numbers.get(1)? / 100.0, amount.numbers.get(2).copied()))
+}
+
+/// A mode's factor on the card's time and its card memory in MB, both over native and as
+/// measured at [`REFERENCE_SIZE`]; and whether it was measured or lies between two that were.
+fn mode_cost(mode: usize) -> Option<(f64, f64, Basis)> {
+    let (name, side) = MODES[mode];
+    if name == "native" {
+        return Some((1.0, 0.0, Basis::Measured));
+    }
+    if let Some((share, memory)) = measured(MODE, name) {
+        return Some((1.0 + share, memory?, Basis::Measured));
+    }
+    let (share, memory) = measured(MODE, "quality")?;
+    // Between quality and native by the pixels drawn.
+    let between = (1.0 - side * side) / (1.0 - MODES[QUALITY_MODE].1.powi(2));
+    Some((1.0 + share * between, memory? * between, Basis::Estimated))
+}
+
+/// What an option at `value` adds to the frame over the title's own value, and what the cut
+/// takes off it, as parts of the frame; and the cut's basis.
+fn cut_shares(cut: &Cut, value: &str) -> (f64, f64, Basis) {
+    match measured(cut.key, cut.from) {
+        Some((share, _)) if value == cut.from => {
+            (share, share * cut.part, if cut.part == 1.0 { Basis::Measured } else { Basis::Estimated })
+        }
+        Some((share, _)) if value == cut.to => (share * (1.0 - cut.part), 0.0, Basis::Estimated),
+        None if value == cut.from => {
+            let share = cost::of(cut.key, Some(value)).map_or(0.0, |c| level_share(c.levels[0]));
+            (share, share, Basis::Estimated)
+        }
+        _ => (0.0, 0.0, Basis::Estimated),
+    }
 }
 
 /// What the player asked for.
@@ -193,6 +279,7 @@ struct Track {
 pub(crate) struct Ask {
     pub target_fps: f64,
     pub prefer: Prefer,
+    /// Only steps whose own cost the table has a number for.
     pub measured_only: bool,
     /// The upscalers that run on this PC (`dlss`, `fsr`, `dittosr`), as the
     /// launcher knows them; none given: the card maker's own.
@@ -207,10 +294,18 @@ pub(crate) struct Change {
     pub to: String,
     pub basis: Basis,
     /// `vendor` (the upscaler by the card's maker), `cap`, `fg` (frame
-    /// generation off), `gpu` (to reach the target), `headroom` (the
-    /// picture back where there is room), `vram` (the card's memory full in
-    /// the run).
+    /// generation off), `gpu` (to reach the target), `headroom` (a sharper
+    /// picture on card time the run left idle).
     pub reason: &'static str,
+    /// The message `autoconfig.effect.<id>`.
+    pub effect: &'static str,
+}
+
+/// A line for the player: the message `autoconfig.note.<id>` and what goes in it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Note {
+    pub id: &'static str,
+    pub args: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -218,21 +313,116 @@ pub(crate) struct Proposal {
     pub target_fps: f64,
     pub measured_fps: f64,
     pub predicted_fps: f64,
+    /// The run made the target, or the prediction passes it by [`MARGIN`].
     pub reachable: bool,
     /// The worst basis of the figures the prediction used.
     pub basis: Basis,
     /// What holds the predicted frame rate: `gpu`, `cpu`, `cap`.
     pub limit: &'static str,
     pub changes: Vec<Change>,
-    pub notes: Vec<String>,
+    pub notes: Vec<Note>,
 }
 
-fn weight(key: &str, prefer: Prefer) -> f64 {
-    match (key == UPSCALER_MODE, prefer) {
-        (true, Prefer::Quality) => 1.5,
-        (true, Prefer::Balanced) => 0.6,
-        (false, _) => 1.0,
+/// The run's option values a proposal starts from.
+struct Run {
+    /// ms a frame.
+    frame: f64,
+    card: f64,
+    /// At the frame-rate cap.
+    capped: bool,
+    /// That cap is under the target and proposed higher.
+    lifted: bool,
+    /// The upscaler's mode, where it is one of [`MODES`].
+    mode: Option<usize>,
+    /// The cuts open in the run: which, what its option adds and what the
+    /// cut takes off, and the cut's basis.
+    cuts: Vec<(&'static Cut, f64, f64, Basis)>,
+    /// What the options add in the run, summed.
+    shares: f64,
+}
+
+/// A proposal in the making: the cuts taken (by their place in
+/// [`Run::cuts`]) and the mode.
+#[derive(Clone, Debug, PartialEq)]
+struct Plan {
+    cut: Vec<bool>,
+    mode: Option<usize>,
+}
+
+impl Run {
+    fn plan(&self) -> Plan {
+        Plan { cut: vec![false; self.cuts.len()], mode: self.mode }
     }
+
+    /// The card waited in the run, and not at the cap.
+    fn waits(&self) -> bool {
+        !self.capped && self.card < CARD_BUSY * self.frame
+    }
+
+    /// The frame of `plan` in ms, the cap apart.
+    fn frame_of(&self, plan: &Plan) -> f64 {
+        if *plan == self.plan() && !self.lifted {
+            return self.frame;
+        }
+        let factor = |mode: Option<usize>| mode.and_then(mode_cost).map_or(1.0, |m| m.0);
+        let off: f64 = self.cuts.iter().zip(&plan.cut).filter(|(_, taken)| **taken).map(|(c, _)| c.2).sum();
+        let scale = factor(plan.mode) * (1.0 + self.shares - off) / (factor(self.mode) * (1.0 + self.shares));
+        let card = self.card * scale;
+        if self.card >= CARD_BUSY * self.frame {
+            // The card is the frame: what it saves, the frame saves.
+            (self.frame + card - self.card).max(card)
+        } else if self.capped {
+            card / CARD_BUSY
+        } else {
+            self.frame.max(card / CARD_BUSY)
+        }
+    }
+
+    /// The plan that reaches `goal` ms a frame going no lower than `floor`,
+    /// or the most that does not.
+    fn toward(&self, goal: f64, floor: usize, moves: bool, allowed: impl Fn(Basis) -> bool) -> Plan {
+        let mut plan = self.plan();
+        if self.waits() {
+            return plan;
+        }
+        let mut order: Vec<usize> = (0..self.cuts.len()).filter(|&i| self.cuts[i].2 > 0.0 && allowed(self.cuts[i].3)).collect();
+        order.sort_by(|&a, &b| self.cuts[b].2.total_cmp(&self.cuts[a].2));
+        for &i in &order {
+            if self.frame_of(&plan) <= goal {
+                break;
+            }
+            plan.cut[i] = true;
+        }
+        while moves && self.frame_of(&plan) > goal {
+            // (Only a mode that draws in less time: the next one allowed.)
+            let Some(at) = plan.mode else { break };
+            let Some(next) = (floor..at).rev().find(|&m| mode_cost(m).is_some_and(|c| allowed(c.2))) else { break };
+            plan.mode = Some(next);
+        }
+        // What a step of the mode made needless comes back, the lightest first.
+        if plan.mode != self.mode && self.frame_of(&plan) <= goal {
+            for &i in order.iter().rev() {
+                if plan.cut[i] {
+                    let mut back = plan.clone();
+                    back.cut[i] = false;
+                    if self.frame_of(&back) <= goal {
+                        plan = back;
+                    }
+                }
+            }
+        }
+        plan
+    }
+}
+
+/// `WxH` in pixels; the title's own size for `default`.
+fn size_of(text: &str) -> Option<(u32, u32)> {
+    if text == "default" {
+        return Some(TITLE_SIZE);
+    }
+    let (w, h) = text.split_once('x')?;
+    let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    ((1..=16384).contains(&size.0) && (1..=16384).contains(&size.1)).then_some(size)
 }
 
 /// The proposal for result `r`.
@@ -240,152 +430,116 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
     if r.get("status") != Some("ok") {
         return Err(format!("the run did not finish (status {})", r.get("status").unwrap_or("-")));
     }
-    let fps = r.number("fps_avg").filter(|f| *f > 0.0).ok_or("the result has no fps_avg")?;
+    let fps = r.number("fps_avg").filter(|f| (1.0..=1000.0).contains(f)).ok_or("the result has no plausible fps_avg")?;
     if !(1.0..=1000.0).contains(&ask.target_fps) {
         return Err("the target is not a frame rate".to_owned());
     }
-    let frame_ms = r.number("frame_ms_avg").filter(|m| *m > 0.0).unwrap_or(1000.0 / fps);
+    let target = ask.target_fps;
+    let frame = 1000.0 / fps;
     let config: std::collections::HashMap<&str, &str> = r.config().collect();
     let value = |key: &str| config.get(key).copied().unwrap_or("default");
-    let vendor = vendor_of(r.get("vendor").unwrap_or(""));
-    let gtx = vendor == Vendor::Nvidia && r.get("card").is_some_and(|c| c.to_ascii_uppercase().contains("GTX"));
-    let mut notes = Vec::new();
+    let card_name = r.get("card").unwrap_or("-");
+    let mut notes: Vec<Note> = Vec::new();
+    let mut note = |id: &'static str, args: &[&dyn std::fmt::Display]| {
+        notes.push(Note { id, args: args.iter().map(|a| a.to_string()).collect() });
+    };
     let mut changes = Vec::new();
 
-    // Frame generation: never a way to the target; on in the run, proposed off.
-    let fg = value("frame_generation");
-    if !matches!(fg, "default" | "off") {
-        changes.push(Change { key: "frame_generation".into(), from: fg.into(), to: "off".into(), basis: Basis::Rule, reason: "fg" });
-        notes.push(
-            "frame generation was on: proposed off, and the card time it frees is not counted (the frame rates are the title's own frames)"
-                .to_owned(),
-        );
+    // Where the costs come from: always said.
+    let size = size_of(r.get("resolution").unwrap_or("default"));
+    let size_text = size.map_or_else(|| r.get("resolution").unwrap_or("-").to_owned(), |(w, h)| format!("{w}x{h}"));
+    let reference = card_name.to_ascii_uppercase().contains(REFERENCE_CARD) && size == Some(REFERENCE_SIZE);
+    let here = |b: Basis| if b == Basis::Measured && !reference { Basis::Estimated } else { b };
+    if reference {
+        note("costs_same", &[]);
+    } else {
+        note("costs_other", &[&card_name, &size_text]);
     }
 
-    // The upscaler by the card's maker.
-    let runs = |name: &str| match &ask.upscalers {
-        Some(list) => list.iter().any(|u| u.trim().eq_ignore_ascii_case(name)),
-        None => match vendor {
-            Vendor::Nvidia => name == "dlss" && !gtx,
-            _ => name == "fsr",
-        },
+    // The frame-rate cap, and whether the target is made.
+    let cap = match value("frame_rate") {
+        "default" if fps <= TITLE_CAP * 1.03 => Some(TITLE_CAP),
+        "default" => None,
+        v => v.parse::<f64>().ok().filter(|c| (1.0..=1000.0).contains(c)),
     };
+    let capped = cap.is_some_and(|c| fps >= 0.97 * c);
+    let met = fps >= target * 0.995 || (capped && cap.is_some_and(|c| c >= target));
+
+    // The upscaler by the card's maker: DLSS needs an RTX card.
+    let vendor = vendor_of(r.get("vendor").unwrap_or(""));
+    let rtx = vendor == Vendor::Nvidia && card_name.to_ascii_uppercase().contains("RTX");
+    let runs = |name: &str| ask.upscalers.as_ref().is_none_or(|list| list.iter().any(|u| u.trim().eq_ignore_ascii_case(name)));
     let own = match vendor {
-        Vendor::Nvidia => (!gtx && runs("dlss")).then_some("dlss"),
+        Vendor::Nvidia => (rtx && runs("dlss")).then_some("dlss"),
         _ => runs("fsr").then_some("fsr"),
     };
-    if gtx {
-        notes.push("GTX cards have no DLSS and the layer does not support them; FSR is never proposed on NVIDIA".to_owned());
-    }
     let asked = value("upscaler");
-    // The layer's default: DLSS where the card has it, else FSR (where its files are: on an
-    // NVIDIA card without DLSS taken as FSR, so the rule below writes the upscaler off).
     let effective = match asked {
-        "default" => match vendor {
-            Vendor::Nvidia if !gtx && runs("dlss") => "dlss",
-            Vendor::Nvidia => "fsr",
-            _ if runs("fsr") => "fsr",
-            _ => "off",
-        },
+        // The layer's default: DLSS where the card has it, else FSR.
+        "default" if own == Some("dlss") => "dlss",
+        "default" if vendor == Vendor::Nvidia || own.is_some() => "fsr",
+        "default" => "off",
         other => other,
     };
-    let mut upscaler = effective;
-    if matches!(effective, "dlss" | "fsr") && Some(effective) != own {
-        upscaler = own.unwrap_or("off");
-        changes.push(Change { key: "upscaler".into(), from: asked.into(), to: upscaler.into(), basis: Basis::Rule, reason: "vendor" });
-        notes.push(format!("{effective} is not this card's upscaler: the same cost is assumed for {upscaler}"));
-    }
+    let foreign = matches!(effective, "dlss" | "fsr") && Some(effective) != own;
+    // The title's own upscaler renders at two thirds: quality's size.
+    let title_own = !matches!(effective, "dlss" | "fsr" | "dittosr");
+    let mode = if title_own {
+        Some(QUALITY_MODE)
+    } else {
+        let now = if value(MODE) == "default" { "performance" } else { value(MODE) };
+        MODES.iter().position(|(name, _)| *name == now)
+    };
 
-    // The options the proposal moves.
-    let mut tracks: Vec<Track> = Vec::new();
-    let mut fixed: Vec<String> = Vec::new();
-    for ladder in LADDERS {
-        let rungs: Option<Vec<(String, f64, f64, Basis)>> = ladder
-            .rungs
-            .iter()
-            // (Kept where the run had it: there it is where the way up starts.)
-            .filter(|(v, _)| {
-                ladder.key != UPSCALER_MODE || ask.prefer != Prefer::Quality || *v != "ultra performance" || value(UPSCALER_MODE) == *v
-            })
-            .map(|&(v, points)| factor(ladder.key, ladder.reference, v).map(|(f, b)| (v.to_owned(), points, f, b)))
-            .collect();
-        let Some(rungs) = rungs else {
-            continue;
-        };
-        let mut title_own = false;
-        let now = if ladder.key == UPSCALER_MODE {
-            match upscaler {
-                "dlss" | "fsr" | "dittosr" => Some(match value(UPSCALER_MODE) {
-                    "default" => "performance",
-                    v => v,
-                }),
-                // The title's own renders at two thirds: quality's size.
-                _ if own.is_some() => {
-                    title_own = true;
-                    Some("quality")
+    // The card's time; without it, the frame's stands for it.
+    let card = r.number("card_ms_avg").filter(|m| *m > 0.0 && *m < 10_000.0);
+    if card.is_none() {
+        note("no_card_time", &[]);
+    }
+    let mut cuts = Vec::new();
+    let mut shares = 0.0;
+    for cut in CUTS {
+        let (adds, off, basis) = cut_shares(cut, value(cut.key));
+        shares += adds;
+        if value(cut.key) == cut.from {
+            cuts.push((cut, adds, off, basis));
+        }
+    }
+    let run = Run { frame, card: card.unwrap_or(frame).min(frame), capped, lifted: capped && !met, mode, cuts, shares };
+    let allowed = |b: Basis| b != Basis::Estimated || !ask.measured_only;
+
+    // The card's memory: what a mode asks over the run's, by the pixels of this output.
+    let used = r.number("vram_used_max_mb").filter(|m| *m > 0.0);
+    let budget = r.number("vram_budget_mb").filter(|m| *m > 0.0);
+    let pixels = size.map(|(w, h)| f64::from(w) * f64::from(h) / (f64::from(REFERENCE_SIZE.0) * f64::from(REFERENCE_SIZE.1)));
+    let fits = |to: usize| match (used, budget, pixels, run.mode.and_then(mode_cost), mode_cost(to)) {
+        (Some(used), Some(budget), Some(pixels), Some(now), Some(then)) => used + (then.1 - now.1) * pixels.max(1.0) <= VRAM_ROOM * budget,
+        _ => false,
+    };
+
+    let mut plan = run.plan();
+    let mut new_cap = cap;
+    if met {
+        note("met", &[&format!("{fps:.0}")]);
+        // A sharper picture only on card time the run left idle, and where its memory has room.
+        if !title_own && !foreign {
+            while let Some(at) = plan.mode {
+                let next = (at + 1..MODES.len()).find(|&m| mode_cost(m).is_some_and(|c| allowed(c.2)));
+                let Some(next) = next else { break };
+                let up = Plan { mode: Some(next), ..plan.clone() };
+                if run.frame_of(&up) > run.frame * 1.001 || !fits(next) {
+                    break;
                 }
-                _ => None,
+                plan = up;
             }
-        } else {
-            Some(value(ladder.key))
-        };
-        let Some(now) = now else {
-            continue;
-        };
-        match rungs.iter().position(|(v, ..)| v == now) {
-            Some(at) => tracks.push(Track { key: ladder.key.into(), rungs, at, start: at, title_own }),
-            None => fixed.push(format!("{}={now}", ladder.key)),
         }
-    }
-    // The title's own options at their dearest value with an estimated cost.
-    for s in clancy_game::settings::SETTINGS {
-        let now = value(s.key);
-        if !s.target.in_block() || LEFT_ALONE.contains(&s.key) || LADDERS.iter().any(|l| l.key == s.key) || !matches!(now, "ultra" | "on") {
-            continue;
+    } else {
+        // Frame generation is not a way to the target: proposed off, and what it frees not counted.
+        let fg = value("frame_generation");
+        if !matches!(fg, "default" | "off") {
+            changes.push(Change { key: "frame_generation".into(), from: fg.into(), to: "off".into(), basis: Basis::Rule, reason: "fg", effect: "fg" });
         }
-        let Some(row) = cost::of(s.key, Some(now)).filter(|c| c.source == Source::Estimated) else {
-            continue;
-        };
-        if let Some(share) = estimated_share(row.levels[0]) {
-            let rungs = vec![("default".to_owned(), 0.0, 1.0 / (1.0 + share), Basis::Estimated), (now.to_owned(), 1.0, 1.0, Basis::Estimated)];
-            tracks.push(Track { key: s.key.into(), rungs, at: 1, start: 1, title_own: false });
-        }
-    }
-    if !fixed.is_empty() {
-        notes.push(format!("no measured cost for {}: left as they are", fixed.join(", ")));
-    }
-
-    // The card's time now, and the floor the processor sets.
-    let card_ms = r.number("card_ms_avg").filter(|m| *m > 0.0);
-    if card_ms.is_none() {
-        notes.push("the card's time was not measured: the frame time stands for it".to_owned());
-    }
-    let gpu_now = card_ms.unwrap_or(frame_ms);
-    let cap_now = value("frame_rate").parse::<f64>().ok().filter(|c| *c > 0.0);
-    // At the title's own cap (`default`, not known here) a run stands at one of the steps.
-    let capped = match cap_now {
-        Some(c) => fps >= 0.97 * c,
-        None => CAPS.iter().any(|&c| (fps / f64::from(c) - 1.0).abs() < 0.03),
-    };
-    let cpu_floor = match card_ms {
-        Some(card) if !capped && card < 0.85 * frame_ms => {
-            notes.push(format!("the card waited in the run ({card:.1} of {frame_ms:.1} ms a frame): the processor or the game holds the frame rate"));
-            Some(frame_ms)
-        }
-        _ => None,
-    };
-    if cpu_floor.is_none() {
-        notes.push("the prediction takes the processor to keep up".to_owned());
-    }
-    let product = |tracks: &[Track]| tracks.iter().map(|t| t.rungs[t.at].2).product::<f64>();
-    let reference = gpu_now / product(&tracks);
-    let uncapped = |tracks: &[Track]| 1000.0 / (reference * product(tracks)).max(cpu_floor.unwrap_or(0.0));
-
-    // The cap: at or over the target.
-    let target = ask.target_fps;
-    let cap = match cap_now {
-        Some(c) if c >= target => c,
-        _ => {
+        if cap.is_none_or(|c| c < target) {
             let step = CAPS.iter().copied().find(|&c| f64::from(c) >= target).unwrap_or(240);
             changes.push(Change {
                 key: "frame_rate".into(),
@@ -393,100 +547,104 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
                 to: step.to_string(),
                 basis: Basis::Rule,
                 reason: "cap",
+                effect: "cap",
             });
-            f64::from(step)
+            new_cap = Some(f64::from(step));
         }
-    };
-    let goal = target * MARGIN;
-
-    // Down while under the goal: the most card time saved for each point lost.
-    let allowed = |b: Basis, estimates: bool| b != Basis::Estimated || estimates;
-    for estimates in [false, !ask.measured_only] {
-        while uncapped(&tracks) < goal {
-            if cpu_floor.is_some_and(|floor| reference * product(&tracks) <= floor) {
-                break;
-            }
-            let now = reference * product(&tracks);
-            // The next value down whose step rests on what this pass allows (a value of an
-            // estimated cost is passed over while only measured ones are).
-            let best = (0..tracks.len())
-                .filter_map(|i| {
-                    let t = &tracks[i];
-                    let from = &t.rungs[t.at];
-                    let j = (0..t.at).rev().find(|&j| allowed(from.3.max(t.rungs[j].3), estimates))?;
-                    let to = &t.rungs[j];
-                    let saved = now - now / from.2 * to.2;
-                    let lost = (from.1 - to.1) * weight(&t.key, ask.prefer);
-                    (saved > 0.0).then_some((i, j, saved / lost.max(0.01)))
-                })
-                .max_by(|a, b| a.2.total_cmp(&b.2));
-            match best {
-                Some((i, j, _)) => tracks[i].at = j,
-                None => break,
-            }
+        // With no upscaler of this card's maker to propose, the mode stays too.
+        let moves = own.is_some() || effective == "dittosr";
+        if !moves {
+            note("no_upscaler", &[]);
         }
-    }
-    // Up while it stays over: the least card time for each point gained.
-    loop {
-        let now = reference * product(&tracks);
-        let best = (0..tracks.len())
-            .filter_map(|i| {
-                let t = &tracks[i];
-                let from = &t.rungs[t.at];
-                let j = (t.at + 1..t.rungs.len()).find(|&j| allowed(from.3.max(t.rungs[j].3), !ask.measured_only))?;
-                if t.key != UPSCALER_MODE && j > t.start {
-                    return None;
+        let goal = 1000.0 / (target * MARGIN);
+        let made = |prefer: Prefer| run.toward(goal, prefer.floor(), moves, allowed);
+        let fps_of = |plan: &Plan| 1000.0 / run.frame_of(plan);
+        plan = made(ask.prefer);
+        if run.waits() {
+            note("cpu", &[]);
+        } else if fps_of(&plan) < target {
+            // Out of reach this way: not every cut for nothing, but what the picture hardly shows.
+            plan = made(Prefer::Quality);
+            note("short", &[&format!("{:.0}", fps_of(&plan)), &format!("{target:.0}")]);
+            let lower = [Prefer::Balanced, Prefer::Performance].into_iter().filter(|p| *p > ask.prefer);
+            for prefer in lower {
+                let further = made(prefer);
+                if run.frame_of(&further) <= goal {
+                    let mode = further.mode.map_or("-", |m| MODES[m].0);
+                    note("further", &[&prefer.as_str(), &mode, &format!("{:.0}", fps_of(&further))]);
+                    break;
                 }
-                let to = &t.rungs[j];
-                let mut moved = tracks.clone();
-                moved[i].at = j;
-                (uncapped(&moved) >= goal).then(|| {
-                    let added = now / from.2 * to.2 - now;
-                    (i, j, added.max(0.0) / ((to.1 - from.1) * weight(&t.key, ask.prefer)).max(0.01))
-                })
-            })
-            .min_by(|a, b| a.2.total_cmp(&b.2));
-        match best {
-            Some((i, j, _)) => tracks[i].at = j,
-            None => break,
+            }
+        } else if run.frame_of(&plan) > goal {
+            note("close", &[&format!("{:.0}", fps_of(&plan))]);
+        }
+        if foreign && let Some(own) = own {
+            changes.push(Change { key: "upscaler".into(), from: asked.into(), to: own.into(), basis: Basis::Rule, reason: "vendor", effect: "upscaler" });
+        } else if title_own && plan.mode != run.mode && let Some(own) = own {
+            changes.push(Change { key: "upscaler".into(), from: asked.into(), to: own.into(), basis: Basis::Rule, reason: "gpu", effect: "upscaler" });
         }
     }
 
     // The changes, and what the prediction rests on.
-    let mut basis = Basis::Measured;
-    for t in &tracks {
-        if t.at == t.start {
-            continue;
-        }
-        let step = t.rungs[t.at].3.max(t.rungs[t.start].3);
-        basis = basis.max(step);
-        let reason = if t.at < t.start { "gpu" } else { "headroom" };
-        if t.title_own {
-            let to = own.unwrap_or("off");
-            changes.push(Change { key: "upscaler".into(), from: asked.into(), to: to.into(), basis: Basis::Rule, reason: "vendor" });
-            notes.push("the title's own upscaler draws at quality's size: the same cost is assumed there".to_owned());
-            basis = basis.max(Basis::Estimated);
-        }
-        changes.push(Change { key: t.key.clone(), from: value(&t.key).to_owned(), to: t.rungs[t.at].0.clone(), basis: step, reason });
-    }
-    // The card's memory full in the run: textures a level down (no frame rate in it).
-    let used = r.number("vram_used_max_mb").unwrap_or(0.0);
-    let budget = r.number("vram_budget_mb").unwrap_or(0.0);
-    if budget > 0.0 && used >= 0.95 * budget && matches!(value("texture_detail"), "default" | "full") {
+    let mut basis = if run.lifted || changes.iter().any(|c| c.key == "upscaler") { Basis::Estimated } else { Basis::Measured };
+    for ((cut, _, _, rests), _) in run.cuts.iter().zip(&plan.cut).filter(|(_, taken)| **taken) {
+        basis = basis.max(here(*rests));
         changes.push(Change {
-            key: "texture_detail".into(),
-            from: value("texture_detail").into(),
-            to: "1 level down".into(),
-            basis: Basis::Estimated,
-            reason: "vram",
+            key: cut.key.into(),
+            from: value(cut.key).into(),
+            to: cut.to.into(),
+            basis: here(*rests),
+            reason: "gpu",
+            effect: cut.effect,
         });
     }
-    let free = uncapped(&tracks);
-    let predicted = free.min(cap);
-    let limit = if free > cap {
-        "cap"
-    } else if cpu_floor.is_some_and(|floor| reference * product(&tracks) <= floor) {
+    if plan.mode != run.mode
+        && let (Some(from), Some(to)) = (run.mode, plan.mode)
+    {
+        let step = [from, to].iter().filter_map(|&m| mode_cost(m)).map(|c| c.2).max().unwrap_or(Basis::Estimated);
+        let step = if title_own { Basis::Estimated } else { here(step) };
+        basis = basis.max(step);
+        changes.push(Change {
+            key: MODE.into(),
+            from: value(MODE).into(),
+            to: MODES[to].0.into(),
+            basis: step,
+            reason: if to < from { "gpu" } else { "headroom" },
+            effect: match to {
+                _ if to > from => "mode_up",
+                0 | 1 => "mode_low",
+                _ => "mode_down",
+            },
+        });
+    }
+    // Nothing of the forbidden list, whatever the lists above come to hold.
+    changes.retain(|c| !NEVER.contains(&c.key.as_str()));
+    if !matches!(value("frame_generation"), "default" | "off") {
+        note("fg_not_counted", &[]);
+    }
+    if plan != run.plan() && !met {
+        note("cpu_unknown", &[]);
+    }
+    if let (Some(used), Some(budget)) = (used, budget)
+        && used >= 0.95 * budget
+    {
+        note("vram_full", &[&format!("{used:.0}"), &format!("{budget:.0}")]);
+    }
+    // A variable wins over what the launcher would write.
+    for part in r.get("by_variable").unwrap_or("").split(',') {
+        if let Some((key, var)) = part.split_once('=')
+            && changes.iter().any(|c| c.key == key)
+        {
+            note("variable", &[&key, &var]);
+        }
+    }
+    let free = 1000.0 / run.frame_of(&plan);
+    // (With nothing changed, what was measured.)
+    let predicted = if plan == run.plan() && !run.lifted { fps } else { new_cap.map_or(free, |c| free.min(c)) };
+    let limit = if run.waits() {
         "cpu"
+    } else if new_cap.is_some_and(|c| predicted >= 0.97 * c) {
+        "cap"
     } else {
         "gpu"
     };
@@ -494,7 +652,7 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
         target_fps: target,
         measured_fps: fps,
         predicted_fps: predicted,
-        reachable: predicted >= target * 0.995,
+        reachable: met || (predicted >= target && free >= target * MARGIN),
         basis,
         limit,
         changes,
@@ -502,9 +660,11 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
     })
 }
 
-/// The command's output: `key<TAB>value` lines, a `set` line a change
-/// (`set<TAB>key<TAB>value<TAB>was<TAB>basis<TAB>reason`) and a `note` line each.
+/// The command's output in the language shown: `key<TAB>value` lines, a `set` line a change
+/// (`set<TAB>key<TAB>value<TAB>was<TAB>basis<TAB>reason<TAB>what changes in the picture`) and a
+/// `note<TAB>id<TAB>text` line each.
 pub(crate) fn text(p: &Proposal) -> String {
+    let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
     let mut out = String::from("autoconfig\t1\n");
     out.push_str(&format!("target_fps\t{}\n", p.target_fps));
     out.push_str(&format!("measured_fps\t{:.1}\n", p.measured_fps));
@@ -513,10 +673,14 @@ pub(crate) fn text(p: &Proposal) -> String {
     out.push_str(&format!("basis\t{}\n", p.basis.as_str()));
     out.push_str(&format!("limit\t{}\n", p.limit));
     for c in &p.changes {
-        out.push_str(&format!("set\t{}\t{}\t{}\t{}\t{}\n", c.key, c.to, c.from, c.basis.as_str(), c.reason));
+        let effect = clancy_core::i18n::format(&format!("autoconfig.effect.{}", c.effect), &[]);
+        let line = [&c.key, &c.to, &c.from, c.basis.as_str(), c.reason, &effect].map(clean).join("\t");
+        out.push_str(&format!("set\t{line}\n"));
     }
     for n in &p.notes {
-        out.push_str(&format!("note\t{}\n", n.replace(['\t', '\n'], " ")));
+        let args: Vec<&dyn std::fmt::Display> = n.args.iter().map(|a| a as &dyn std::fmt::Display).collect();
+        let said = clancy_core::i18n::format(&format!("autoconfig.note.{}", n.id), &args);
+        out.push_str(&format!("note\t{}\t{}\n", n.id, clean(&said)));
     }
     out
 }
@@ -524,260 +688,431 @@ pub(crate) fn text(p: &Proposal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clancy_game::settings::SETTINGS;
 
-    /// A result as a run on `card` (`vendor`) leaves it: `fps` and the card's
-    /// time `card_ms`, at the settings `config`.
-    fn result(card: &str, vendor: &str, fps: f64, card_ms: Option<f64>, config: &[(&str, &str)]) -> BenchResult {
+    const AMD: (&str, &str) = ("AMD Radeon RX 7800 XT", "0x1002");
+    const RTX: (&str, &str) = ("NVIDIA GeForce RTX 4060", "0x10de");
+    const NATIVE: &[(&str, &str)] = &[("upscaler", "fsr"), ("upscaler_mode", "native"), ("frame_rate", "60"), ("resolution", "2560x1440")];
+
+    /// A result as a run on `card` leaves it: `fps`, the card's time and its memory (used, budget).
+    fn result(card: (&str, &str), fps: f64, card_ms: f64, vram: (u32, u32), config: &[(&str, &str)]) -> BenchResult {
         let mut r = BenchResult::new();
         r.set("status", "ok");
-        r.set("card", card);
-        r.set("vendor", vendor);
+        r.set("card", card.0);
+        r.set("vendor", card.1);
         r.set("fps_avg", fps);
-        r.set("frame_ms_avg", 1000.0 / fps);
-        if let Some(ms) = card_ms {
-            r.set("card_ms_avg", ms);
-        }
+        r.set("card_ms_avg", card_ms);
+        r.set("vram_used_max_mb", vram.0);
+        r.set("vram_budget_mb", vram.1);
         for (k, v) in config {
+            if *k == "resolution" {
+                r.set("resolution", v);
+            }
             r.set(&format!("config.{k}"), v);
         }
         r
     }
 
-    fn ask(target: f64) -> Ask {
-        Ask { target_fps: target, prefer: Prefer::Balanced, measured_only: false, upscalers: None }
+    fn ask(target: f64, prefer: Prefer) -> Ask {
+        Ask { target_fps: target, prefer, measured_only: false, upscalers: None }
+    }
+
+    fn quality(r: &BenchResult, target: f64) -> Proposal {
+        propose(r, &ask(target, Prefer::Quality)).unwrap()
     }
 
     fn set<'a>(p: &'a Proposal, key: &str) -> Option<&'a Change> {
         p.changes.iter().find(|c| c.key == key)
     }
 
-    const AMD: &str = "AMD Radeon RX 7800 XT";
-    const RTX: &str = "NVIDIA GeForce RTX 4070";
+    fn to<'a>(p: &'a Proposal, key: &str) -> Option<&'a str> {
+        set(p, key).map(|c| c.to.as_str())
+    }
 
-    #[test]
-    fn a_reachable_target_cuts_the_dearest_measured_option_first() {
-        // GI at ultra takes 60% of the frame in the table: one step reaches 55 from 40.
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "native"), ("frame_rate", "60"), ("global_illumination_quality", "ultra")];
-        let r = result(AMD, "0x1002", 40.0, Some(25.0), &config);
-        let mut a = ask(55.0);
-        a.measured_only = true;
-        let p = propose(&r, &a).unwrap();
-        let gi = set(&p, "global_illumination_quality").expect("GI changed");
-        assert_eq!((gi.from.as_str(), gi.to.as_str(), gi.basis, gi.reason), ("ultra", "default", Basis::Measured, "gpu"));
-        assert!(p.reachable, "{p:?}");
-        assert!(p.predicted_fps >= 55.0 && p.predicted_fps <= 60.0, "{p:?}");
-        assert!(set(&p, "upscaler").is_none(), "FSR stays on AMD: {p:?}");
-        assert_eq!(p.basis, Basis::Measured);
+    fn noted(p: &Proposal, id: &str) -> bool {
+        p.notes.iter().any(|n| n.id == id)
+    }
+
+    fn with<'a>(base: &[(&'a str, &'a str)], more: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        let mut all: Vec<_> = base.iter().copied().filter(|(k, _)| more.iter().all(|(m, _)| m != k)).collect();
+        all.extend(more);
+        all
+    }
+
+    /// Options with a rule of their own here: the render size, the upscaler, the cap and frame
+    /// generation.
+    const RULED: &[&str] = &[MODE, "upscaler", "frame_rate", "frame_generation"];
+
+    const ROOM: (u32, u32) = (6000, 15000);
+
+    // --- What may be touched ------------------------------------------------
+
+    /// Options no proposal uses, looked at one by one: not the picture's cost, or a change the
+    /// player would see at once. A new option goes in one of the four lists by hand.
+    const NOT_USED: &[&str] = &[
+        "advisor", "alpha_transmission", "antilag2", "async_compute_enabled", "controls", "crowd_density", "damage_models_enabled",
+        "decal_quality", "deepsurface_quality", "depth_of_field", "desired_fps", "directional_screen_space_shadow_quality",
+        "display_mode", "dlss_rr", "ds_haptics", "ds_lightbar", "ds_trigger_strength", "ds_triggers", "exposure", "fg_backend",
+        "film_grain", "first_person", "flight_mouse", "fov_first_on_foot", "fov_first_vehicle", "fov_third_on_foot",
+        "fov_third_vehicle", "frame_generator", "fur_display_quality", "gamma", "graphics_quality_preset", "hair_simulation_quality",
+        "haptics_gain", "hdr", "hdr_paper_white", "hdr_peak_nits", "heat_haze", "hud_placement", "hud_scale", "invert_y", "language",
+        "lens_flares", "lens_flares_screen_res_div_exponent", "map_msaa", "mfg_unlocker", "motion_blur", "motion_blur_limit",
+        "motion_blur_scale", "nvapi_cvv", "output", "panel_color", "panel_corner", "panel_opacity", "panel_scale",
+        "panel_small_detail", "perf_overlay", "perf_warnings", "pom_quality", "prompts", "reflex", "reflex_warp", "resolution",
+        "rt_dynamic_shadows", "scaling_mode", "sensitivity", "shadow_alpha_tinted_shadows", "shadow_long_shadows",
+        "shadow_particle_shadows", "sharpen_intensity", "ssro_sample_count", "stretch", "subsurface_scatter_quality",
+        "sync_interval", "taa", "tessellation", "timecycle_quality", "title_denoisers", "traffic_density", "transfer_queues_enabled",
+        "upscaler_sharpening", "vehicle_auto_center", "vignette", "vrs_enabled",
+        "vsync", "water_reflection_res_x", "water_reflection_res_y", "water_reflection_ssr", "water_simulation_quality",
+        "water_surface_wave_sim_quality", "water_tessellation_quality", "weather_fix", "wheel_invert", "world_height_shadow_quality",
+    ];
+
+    /// Every option of the settings file and of the cost table.
+    fn catalogue() -> std::collections::BTreeSet<&'static str> {
+        SETTINGS.iter().map(|s| s.key).chain(cost::COSTS.iter().map(|c| c.key)).collect()
     }
 
     #[test]
-    fn headroom_gives_the_picture_back() {
-        // Far over the target at performance: the mode goes back up as far as it fits.
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "performance"), ("frame_rate", "60")];
-        let r = result(AMD, "0x1002", 60.0, Some(8.0), &config);
-        let p = propose(&r, &ask(60.0)).unwrap();
-        let mode = set(&p, "upscaler_mode").expect("the mode moved");
-        assert_eq!((mode.to.as_str(), mode.reason), ("native", "headroom"));
-        assert!(p.reachable);
-        assert_eq!(p.limit, "cap");
-    }
-
-    #[test]
-    fn the_titles_options_never_go_over_what_the_run_had() {
-        // Just under the target: a step of the mode, and no shadows raised with what is left.
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "native"), ("frame_rate", "60")];
-        for (fps, card_ms) in [(28.7, 34.1), (60.0, 5.0)] {
-            let p = propose(&result(AMD, "0x1002", fps, Some(card_ms), &config), &ask(30.0)).unwrap();
-            assert!(p.reachable, "{p:?}");
-            assert!(p.changes.iter().all(|c| c.key == UPSCALER_MODE), "{p:?}");
+    fn every_option_is_in_one_list_and_a_new_one_is_put_in_one_by_hand() {
+        let cuts: Vec<&str> = CUTS.iter().map(|c| c.key).collect();
+        let unlisted: Vec<_> = catalogue()
+            .into_iter()
+            .filter(|k| [&cuts[..], NEVER, RULED, NOT_USED].iter().map(|l| l.iter().filter(|x| *x == k).count()).sum::<usize>() != 1)
+            .collect();
+        assert!(unlisted.is_empty(), "options in no list or in two (cuts, NEVER, RULED, NOT_USED): {unlisted:?}");
+        for key in cuts.iter().chain(NEVER).chain(RULED) {
+            assert!(catalogue().contains(key), "{key} is no option");
         }
     }
 
     #[test]
-    fn an_unreachable_target_says_so_and_why() {
-        // Bound by the processor: the card waits half the frame, no setting of it helps.
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "native"), ("frame_rate", "60")];
-        let r = result(AMD, "0x1002", 30.0, Some(15.0), &config);
-        let p = propose(&r, &ask(60.0)).unwrap();
-        assert!(!p.reachable);
-        assert_eq!(p.limit, "cpu");
-        assert!(set(&p, "upscaler_mode").is_none(), "{p:?}");
-        // Bound by the card, everything measured spent: the most it can, still short.
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "native"), ("frame_rate", "30")];
-        let r = result(AMD, "0x1002", 20.0, Some(50.0), &config);
-        let mut a = ask(120.0);
+    fn what_names_a_texture_a_distance_or_a_level_of_detail_is_forbidden() {
+        const WORDS: [&str; 13] =
+            ["texture", "lod", "distance", "stream", "imposter", "tree", "mip", "cull", "hd_count", "budget", "detail", "grass_l", "draw_dist"];
+        for key in catalogue() {
+            if WORDS.iter().any(|w| key.contains(w)) && !key.starts_with("panel_") {
+                assert!(NEVER.contains(&key), "{key} must be in NEVER");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cuts_are_values_the_options_take() {
+        for cut in CUTS {
+            let s = SETTINGS.iter().find(|s| s.key == cut.key).unwrap_or_else(|| panic!("{}", cut.key));
+            for v in [cut.from, cut.to] {
+                assert!(s.choices.iter().any(|c| c.text == v), "{} has no {v}", cut.key);
+            }
+        }
+        let modes = SETTINGS.iter().find(|s| s.key == MODE).unwrap();
+        for (i, (name, _)) in MODES.iter().enumerate() {
+            assert!(modes.choices.iter().any(|c| c.text == *name) && mode_cost(i).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn nothing_forbidden_is_proposed_with_every_option_at_its_dearest_and_the_memory_full() {
+        for card in [AMD, RTX] {
+            for prefer in [Prefer::Quality, Prefer::Balanced, Prefer::Performance] {
+                for target in [30.0, 60.0, 240.0] {
+                    let mut config: Vec<(&str, &str)> =
+                        SETTINGS.iter().map(|s| (s.key, s.choices.last().unwrap().text)).filter(|(k, _)| !RULED.contains(k) && *k != "resolution").collect();
+                    config.extend([("upscaler", if card == AMD { "fsr" } else { "dlss" }), (MODE, "native"), ("frame_rate", "60")]);
+                    let p = propose(&result(card, 15.0, 66.0, (7990, 8000), &config), &ask(target, prefer)).unwrap();
+                    assert!(p.changes.iter().all(|c| !NEVER.contains(&c.key.as_str())), "{p:?}");
+                    assert!(noted(&p, "vram_full"), "{p:?}");
+                }
+            }
+        }
+    }
+
+    // --- The prediction -----------------------------------------------------
+
+    #[test]
+    fn nothing_changed_predicts_what_was_measured() {
+        // The card's time under the frame's by less than the busy mark: still not at the target.
+        let r = result(AMD, 27.0, 31.6, ROOM, &with(NATIVE, &[(MODE, "quality")]));
+        let p = quality(&r, 30.0);
+        assert!(p.changes.is_empty(), "{p:?}");
+        assert_eq!(p.predicted_fps, 27.0);
+        assert!(!p.reachable && noted(&p, "short"), "{p:?}");
+    }
+
+    #[test]
+    fn the_shares_of_the_options_add_up_and_the_mode_scales_them() {
+        let cuts: Vec<_> = CUTS.iter().filter(|c| ["local_shadow_quality", "directional_shadow_quality"].contains(&c.key)).collect();
+        let listed: Vec<_> = cuts.iter().map(|c| cut_shares(c, "ultra")).collect();
+        let shares: f64 = listed.iter().map(|c| c.0).sum();
+        assert!((shares - 0.055).abs() < 1e-9, "{shares}");
+        let run = Run {
+            frame: 40.0,
+            card: 40.0,
+            capped: false,
+            lifted: false,
+            mode: Some(5),
+            cuts: cuts.into_iter().zip(listed).map(|(c, (a, o, b))| (c, a, o, b)).collect(),
+            shares,
+        };
+        let both = Plan { cut: vec![true, true], mode: Some(5) };
+        assert!((run.frame_of(&both) - 40.0 / 1.055).abs() < 1e-9);
+        let with_mode = Plan { mode: Some(3), ..both };
+        assert!((run.frame_of(&with_mode) - 40.0 / 1.055 * 0.786).abs() < 1e-9);
+        assert_eq!(run.frame_of(&run.plan()), 40.0);
+    }
+
+    #[test]
+    fn a_change_is_reachable_only_with_room_over_the_target() {
+        // One mode down gives some 32: over 30 by more than the margin.
+        let p = quality(&result(AMD, 27.0, 37.0, ROOM, NATIVE), 30.0);
+        assert!(p.reachable && p.predicted_fps > 31.5, "{p:?}");
+        // On the edge: 30 to 31.5 is said, not promised.
+        let p = quality(&result(AMD, 24.0, 1000.0 / 24.0, ROOM, NATIVE), 30.0);
+        assert!((30.0..31.5).contains(&p.predicted_fps), "{p:?}");
+        assert!(!p.reachable && noted(&p, "close"), "{p:?}");
+    }
+
+    // --- The order ----------------------------------------------------------
+
+    #[test]
+    fn what_barely_shows_goes_first_from_ultra_to_high_and_the_mode_stays() {
+        let config = with(NATIVE, &[("global_illumination_quality", "ultra"), ("water_quality", "ultra")]);
+        let p = quality(&result(AMD, 27.0, 37.0, ROOM, &config), 30.0);
+        let gi = set(&p, "global_illumination_quality").expect("GI first");
+        assert_eq!((gi.from.as_str(), gi.to.as_str(), gi.reason, gi.effect), ("ultra", "high", "gpu", "lighting"));
+        // (Half of what was measured over medium: not a measure of this step.)
+        assert_eq!(gi.basis, Basis::Estimated);
+        assert_eq!(p.changes.len(), 1, "{p:?}");
+        assert!(p.reachable, "{p:?}");
+    }
+
+    #[test]
+    fn the_mode_goes_down_a_step_at_a_time_after_the_cuts() {
+        let p = quality(&result(AMD, 28.0, 35.7, ROOM, NATIVE), 30.0);
+        assert_eq!(to(&p, MODE), Some("ultra quality"));
+        let mut a = ask(30.0, Prefer::Quality);
         a.measured_only = true;
-        let p = propose(&r, &a).unwrap();
-        assert!(!p.reachable);
-        assert_eq!(p.limit, "gpu");
-        assert_eq!(set(&p, "upscaler_mode").map(|c| c.to.as_str()), Some("ultra performance"));
-        assert_eq!(set(&p, "frame_rate").map(|c| (c.to.as_str(), c.reason)), Some(("120", "cap")));
-        assert!(p.changes.iter().all(|c| c.basis != Basis::Estimated), "{p:?}");
-        assert!(propose(&r, &ask(0.0)).is_err());
+        let p = propose(&result(AMD, 28.0, 35.7, ROOM, NATIVE), &a).unwrap();
+        assert_eq!((to(&p, MODE), p.basis), (Some("quality"), Basis::Measured));
+        // The small cut the mode made needless is taken back.
+        let config = with(NATIVE, &[("water_quality", "ultra")]);
+        let p = quality(&result(AMD, 28.0, 35.7, ROOM, &config), 30.0);
+        assert!(set(&p, "water_quality").is_none() && set(&p, MODE).is_some(), "{p:?}");
+    }
+
+    #[test]
+    fn ultra_performance_only_when_asked_for_and_only_when_it_reaches() {
+        // From quality at 26.6: no lower by default; the note says what would reach it.
+        let config = with(NATIVE, &[(MODE, "quality")]);
+        let r = result(AMD, 26.6, 37.5, ROOM, &config);
+        let p = quality(&r, 30.0);
+        assert!(set(&p, MODE).is_none() && !p.reachable, "{p:?}");
+        let further = p.notes.iter().find(|n| n.id == "further").expect("what would reach it");
+        assert_eq!(further.args[..2], ["performance", "ultra performance"]);
+        let p = propose(&r, &ask(30.0, Prefer::Balanced)).unwrap();
+        assert_ne!(to(&p, MODE), Some("ultra performance"));
+        let p = propose(&r, &ask(29.0, Prefer::Performance)).unwrap();
+        assert_eq!((to(&p, MODE), set(&p, MODE).map(|c| c.effect)), (Some("ultra performance"), Some("mode_low")));
+    }
+
+    #[test]
+    fn a_target_out_of_reach_is_not_every_cut() {
+        for prefer in [Prefer::Quality, Prefer::Balanced, Prefer::Performance] {
+            let p = propose(&result(AMD, 12.0, 83.0, ROOM, NATIVE), &ask(30.0, prefer)).unwrap();
+            assert_eq!(to(&p, MODE), Some("quality"), "{p:?}");
+            assert!(!p.reachable && noted(&p, "short") && !noted(&p, "further"), "{p:?}");
+            assert!((15.0..16.0).contains(&p.predicted_fps), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_the_processor_holds_is_left_alone() {
+        let p = quality(&result(AMD, 25.0, 15.0, ROOM, &with(NATIVE, &[("global_illumination_quality", "ultra")])), 30.0);
+        assert!(p.changes.is_empty() && !p.reachable, "{p:?}");
+        assert_eq!((p.limit, p.predicted_fps), ("cpu", 25.0));
+        assert!(noted(&p, "cpu"));
+    }
+
+    // --- A target already made ----------------------------------------------
+
+    #[test]
+    fn a_target_made_loses_nothing() {
+        // 60 at the cap in quality, the card busy: native would be 49. 55 with the cap at default.
+        for (fps, card, config) in [
+            (60.0, 16.0, with(NATIVE, &[(MODE, "quality")])),
+            (55.0, 18.0, vec![("upscaler", "fsr"), (MODE, "quality")]),
+            (45.0, 22.0, with(NATIVE, &[("frame_generation", "2x"), ("global_illumination_quality", "ultra")])),
+        ] {
+            let p = quality(&result(AMD, fps, card, ROOM, &config), 30.0);
+            assert!(p.changes.is_empty(), "{p:?}");
+            assert!(p.reachable && noted(&p, "met"), "{p:?}");
+            assert_eq!(p.predicted_fps, fps);
+        }
+    }
+
+    #[test]
+    fn idle_card_time_sharpens_the_picture_without_a_frame_lost() {
+        let config = with(NATIVE, &[(MODE, "performance"), ("global_illumination_quality", "medium")]);
+        let p = quality(&result(AMD, 60.0, 8.0, ROOM, &config), 30.0);
+        assert_eq!(set(&p, MODE).map(|c| (c.to.as_str(), c.reason, c.effect)), Some(("native", "headroom", "mode_up")));
+        assert!(p.predicted_fps >= 60.0, "{p:?}");
+        assert_eq!(p.changes.len(), 1, "no option of the title's goes up: {p:?}");
+    }
+
+    #[test]
+    fn the_mode_never_goes_up_where_the_cards_memory_has_no_room() {
+        let config = with(NATIVE, &[("upscaler", "dlss"), (MODE, "performance")]);
+        // 8 GB: native asks some 2 GB more than performance.
+        let p = quality(&result(RTX, 45.0, 11.0, (7000, 8000), &config), 30.0);
+        assert!(p.changes.is_empty(), "{p:?}");
+        // With no reading of the memory neither.
+        let mut r = result(RTX, 60.0, 8.0, (0, 0), &config);
+        assert!(quality(&r, 30.0).changes.is_empty());
+        // Some room: only as far as it goes, at the output's own pixels.
+        r = result(AMD, 60.0, 5.0, (12000, 15000), &with(&config, &[("upscaler", "fsr")]));
+        assert_eq!(to(&quality(&r, 30.0), MODE), Some("ultra quality"));
+        r.set("resolution", "3840x2160");
+        assert!(quality(&r, 30.0).changes.is_empty());
+        r = result(AMD, 60.0, 5.0, (12950, 15000), &with(&config, &[("upscaler", "fsr")]));
+        assert!(quality(&r, 30.0).changes.is_empty(), "past 90% of the budget");
+    }
+
+    // --- The cap, the makers, frame generation ------------------------------
+
+    #[test]
+    fn a_run_at_its_cap_needs_only_the_cap_raised_where_the_card_has_time() {
+        let r = result(AMD, 30.0, 12.0, ROOM, &with(NATIVE, &[("frame_rate", "30")]));
+        let p = quality(&r, 60.0);
+        assert_eq!((to(&p, "frame_rate"), p.changes.len()), (Some("60"), 1), "{p:?}");
+        assert!(p.reachable && p.predicted_fps <= 60.0, "{p:?}");
+        assert_eq!(p.basis, Basis::Estimated);
+        // The title's own cap is 30.
+        let p = quality(&result(AMD, 29.9, 12.0, ROOM, &[("upscaler", "fsr"), (MODE, "native")]), 60.0);
+        assert_eq!(to(&p, "frame_rate"), Some("60"));
+        // The cap is never lowered.
+        for (fps, target) in [(100.0, 30.0), (25.0, 30.0)] {
+            let p = quality(&result(AMD, fps, 1000.0 / fps, ROOM, &with(NATIVE, &[("frame_rate", "120")])), target);
+            assert!(set(&p, "frame_rate").is_none(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn nvidia_gets_dlss_on_an_rtx_only_and_never_fsr() {
+        let config = with(NATIVE, &[(MODE, "native")]);
+        let p = quality(&result(RTX, 27.0, 37.0, ROOM, &config), 30.0);
+        assert_eq!(set(&p, "upscaler").map(|c| (c.to.as_str(), c.basis, c.reason)), Some(("dlss", Basis::Rule, "vendor")));
+        for name in ["NVIDIA GeForce GTX 1080 Ti", "NVIDIA Quadro P4000", "NVIDIA TITAN V"] {
+            for upscaler in ["default", "fsr", "off", "dlss"] {
+                let p = quality(&result((name, "0x10de"), 25.0, 40.0, ROOM, &with(&config, &[("upscaler", upscaler)])), 30.0);
+                assert!(set(&p, "upscaler").is_none() && set(&p, MODE).is_none(), "{name} {upscaler}: {p:?}");
+                assert!(noted(&p, "no_upscaler"), "{p:?}");
+            }
+        }
+        // DLSS's files not here.
+        let mut a = ask(30.0, Prefer::Quality);
+        a.upscalers = Some(vec!["fsr".into()]);
+        let p = propose(&result(RTX, 27.0, 37.0, ROOM, &config), &a).unwrap();
+        assert!(p.changes.iter().all(|c| c.to != "fsr" && c.to != "dlss"), "{p:?}");
+        let quadro = result(("NVIDIA Quadro RTX 4000", "0x10de"), 27.0, 37.0, ROOM, &config);
+        assert_eq!(to(&quality(&quadro, 30.0), "upscaler"), Some("dlss"));
+    }
+
+    #[test]
+    fn amd_and_intel_get_fsr_and_never_dlss() {
+        for card in [AMD, ("Intel(R) Arc(TM) B580 Graphics", "0x8086")] {
+            let p = quality(&result(card, 27.0, 37.0, ROOM, &with(NATIVE, &[("upscaler", "dlss")])), 30.0);
+            assert_eq!(to(&p, "upscaler"), Some("fsr"), "{p:?}");
+            // The title's own at two thirds: a lower mode turns FSR on.
+            let r = result(card, 29.0, 34.4, ROOM, &with(NATIVE, &[("upscaler", "off")]));
+            let p = propose(&r, &ask(29.4, Prefer::Balanced)).unwrap();
+            assert_eq!((to(&p, "upscaler"), to(&p, MODE)), (Some("fsr"), Some("performance")), "{p:?}");
+        }
     }
 
     #[test]
     fn frame_generation_is_never_turned_on_to_reach_the_target() {
-        // Short of the target with nothing left to cut: still no frame generation.
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "ultra performance"), ("frame_rate", "60"), ("frame_generation", "off")];
-        let r = result(AMD, "0x1002", 20.0, Some(50.0), &config);
-        let p = propose(&r, &ask(DEFAULT_TARGET_FPS.into())).unwrap();
-        assert!(!p.reachable);
-        assert!(set(&p, "frame_generation").is_none(), "{p:?}");
-        assert!(set(&p, "frame_generator").is_none(), "{p:?}");
+        for prefer in [Prefer::Quality, Prefer::Balanced, Prefer::Performance] {
+            let r = result(AMD, 12.0, 83.0, ROOM, &with(NATIVE, &[("frame_generation", "off")]));
+            let p = propose(&r, &ask(DEFAULT_TARGET_FPS.into(), prefer)).unwrap();
+            assert!(!p.reachable);
+            assert!(set(&p, "frame_generation").is_none() && set(&p, "frame_generator").is_none(), "{p:?}");
+        }
     }
 
     #[test]
     fn frame_generation_on_is_proposed_off_and_its_card_time_not_counted() {
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "quality"), ("frame_rate", "60"), ("frame_generation", "2x"), ("frame_generator", "fsr")];
-        let r = result(AMD, "0x1002", 25.0, Some(40.0), &config);
-        let without = result(AMD, "0x1002", 25.0, Some(40.0), &config[..3]);
-        let (p, q) = (propose(&r, &ask(30.0)).unwrap(), propose(&without, &ask(30.0)).unwrap());
-        let fg = set(&p, "frame_generation").expect("frame generation off");
-        assert_eq!((fg.from.as_str(), fg.to.as_str(), fg.basis, fg.reason), ("2x", "off", Basis::Rule, "fg"));
-        assert!(p.notes.iter().any(|n| n.contains("frame generation") && n.contains("not counted")), "{p:?}");
-        // The same prediction and the same other changes as the run without it.
-        assert!((p.predicted_fps - q.predicted_fps).abs() < 1e-9, "{p:?} {q:?}");
+        let config = with(NATIVE, &[("frame_generation", "2x"), ("frame_generator", "fsr")]);
+        let (r, without) = (result(AMD, 27.0, 37.0, ROOM, &config), result(AMD, 27.0, 37.0, ROOM, NATIVE));
+        let (p, q) = (quality(&r, 30.0), quality(&without, 30.0));
+        assert_eq!(set(&p, "frame_generation").map(|c| (c.from.as_str(), c.to.as_str(), c.reason)), Some(("2x", "off", "fg")));
+        assert!(noted(&p, "fg_not_counted") && !noted(&q, "fg_not_counted"));
+        assert_eq!(p.predicted_fps, q.predicted_fps);
         assert_eq!(p.changes[1..], q.changes[..]);
     }
 
-    #[test]
-    fn nvidia_gets_dlss_and_never_fsr() {
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "quality"), ("frame_rate", "60")];
-        let r = result(RTX, "0x10de", 50.0, Some(19.0), &config);
-        let p = propose(&r, &ask(60.0)).unwrap();
-        let up = set(&p, "upscaler").expect("the upscaler changed");
-        assert_eq!((up.to.as_str(), up.basis, up.reason), ("dlss", Basis::Rule, "vendor"));
-        assert!(p.changes.iter().all(|c| c.to != "fsr"));
-        // DLSS's files not here: the title's own, still never FSR.
-        let mut a = ask(60.0);
-        a.upscalers = Some(vec!["fsr".into()]);
-        let p = propose(&r, &a).unwrap();
-        assert_eq!(set(&p, "upscaler").map(|c| c.to.as_str()), Some("off"));
-        assert!(p.changes.iter().all(|c| c.to != "fsr"), "{p:?}");
-    }
+    // --- What is said -------------------------------------------------------
 
     #[test]
-    fn a_gtx_card_is_never_given_dlss_nor_fsr() {
-        let config = [("upscaler", "default"), ("upscaler_mode", "default"), ("frame_rate", "30")];
-        let r = result("NVIDIA GeForce GTX 1080 Ti", "0x10de", 25.0, Some(40.0), &config);
-        let p = propose(&r, &ask(30.0)).unwrap();
-        assert!(p.changes.iter().all(|c| c.to != "fsr" && c.to != "dlss"), "{p:?}");
-        assert!(p.notes.iter().any(|n| n.contains("GTX")));
-        // The layer's default would be FSR there: it is written off.
-        assert_eq!(set(&p, "upscaler").map(|c| c.to.as_str()), Some("off"));
-    }
-
-    #[test]
-    fn amd_is_never_given_dlss_and_intel_gets_fsr() {
-        let config = [("upscaler", "dlss"), ("upscaler_mode", "native"), ("frame_rate", "60")];
-        let r = result(AMD, "0x1002", 45.0, Some(22.0), &config);
-        let p = propose(&r, &ask(60.0)).unwrap();
-        assert_eq!(set(&p, "upscaler").map(|c| c.to.as_str()), Some("fsr"));
-        assert!(p.changes.iter().all(|c| c.to != "dlss"));
-        // Intel, the title's own upscaler: a move turns FSR on.
-        let config = [("upscaler", "off"), ("upscaler_mode", "default"), ("frame_rate", "60")];
-        let r = result("Intel(R) Arc(TM) B580 Graphics", "0x8086", 40.0, Some(25.0), &config);
-        let p = propose(&r, &ask(60.0)).unwrap();
-        assert_eq!(set(&p, "upscaler").map(|c| c.to.as_str()), Some("fsr"), "{p:?}");
-        assert!(set(&p, "upscaler_mode").is_some_and(|c| c.reason == "gpu"), "{p:?}");
-        assert_eq!(p.basis, Basis::Estimated, "the title's own size is an estimate");
-    }
-
-    #[test]
-    fn estimates_come_only_after_measures_and_are_marked() {
-        // Nothing measured to cut; an option at its dearest with an estimated cost.
-        let config = [
-            ("upscaler", "fsr"),
-            ("upscaler_mode", "ultra performance"),
-            ("frame_rate", "60"),
-            ("volumetrics_raymarch_resolution_unclamped", "on"),
-        ];
-        let r = result(AMD, "0x1002", 50.0, Some(20.0), &config);
-        let p = propose(&r, &ask(52.0)).unwrap();
-        let v = set(&p, "volumetrics_raymarch_resolution_unclamped").expect("cut by its estimate");
-        assert_eq!((v.to.as_str(), v.basis), ("default", Basis::Estimated));
-        assert_eq!(p.basis, Basis::Estimated);
-        let mut a = ask(52.0);
+    fn measured_is_said_only_of_the_card_and_size_measured() {
+        let mut a = ask(30.0, Prefer::Quality);
         a.measured_only = true;
-        let p = propose(&r, &a).unwrap();
-        assert!(set(&p, "volumetrics_raymarch_resolution_unclamped").is_none());
-        assert!(!p.reachable);
+        let p = propose(&result(AMD, 27.0, 37.0, ROOM, NATIVE), &a).unwrap();
+        assert_eq!((p.basis, set(&p, MODE).unwrap().basis), (Basis::Measured, Basis::Measured));
+        assert!(noted(&p, "costs_same"));
+        let intel = ("Intel(R) Arc(TM) B580 Graphics", "0x8086");
+        for (card, size) in [(intel, "2560x1440"), (AMD, "3840x2160"), (AMD, "default")] {
+            let p = propose(&result(card, 27.0, 37.0, ROOM, &with(NATIVE, &[("resolution", size)])), &a).unwrap();
+            assert_eq!((p.basis, set(&p, MODE).unwrap().basis), (Basis::Estimated, Basis::Estimated), "{p:?}");
+            assert!(noted(&p, "costs_other"));
+        }
     }
 
     #[test]
-    fn quality_first_never_goes_to_ultra_performance() {
-        let config = [("upscaler", "dlss"), ("upscaler_mode", "native"), ("frame_rate", "60")];
-        let r = result(RTX, "0x10de", 20.0, Some(50.0), &config);
-        let mut a = ask(60.0);
-        a.prefer = Prefer::Quality;
-        a.measured_only = true;
-        let p = propose(&r, &a).unwrap();
-        assert_eq!(set(&p, "upscaler_mode").map(|c| c.to.as_str()), Some("performance"));
-        assert!(!p.reachable);
+    fn every_change_says_what_the_picture_loses_and_every_note_has_its_words() {
+        let effects = ["mode_up", "mode_down", "mode_low", "upscaler", "cap", "fg"].into_iter().chain(CUTS.iter().map(|c| c.effect));
+        for id in effects {
+            assert!(clancy_core::i18n::lookup(&format!("autoconfig.effect.{id}")).is_some(), "{id}");
+        }
+        for id in [
+            "costs_same", "costs_other", "no_card_time", "met", "no_upscaler", "cpu", "short", "further", "close", "fg_not_counted",
+            "cpu_unknown", "vram_full", "variable",
+        ] {
+            assert!(clancy_core::i18n::lookup(&format!("autoconfig.note.{id}")).is_some(), "{id}");
+        }
+        let mut r = result(AMD, 27.0, 37.0, ROOM, NATIVE);
+        r.set("by_variable", "upscaler_mode=CLANCY_UPSCALER_SCALE,frame_rate=CLANCY_FRAME_RATE");
+        let p = quality(&r, 30.0);
+        assert_eq!(p.notes.iter().filter(|n| n.id == "variable").count(), 1, "only of what changes: {p:?}");
+        let text = text(&p);
+        assert!(text.starts_with("autoconfig\t1\ntarget_fps\t30\nmeasured_fps\t27.0\n"), "{text}");
+        for line in text.lines() {
+            match line.split('\t').collect::<Vec<_>>()[..] {
+                ["set", _, _, _, _, _, effect] => assert!(effect.len() > 10 && !effect.starts_with("autoconfig."), "{line}"),
+                ["note", id, said] => assert!(said.len() > 10 && !said.starts_with("autoconfig.") && !id.contains(' '), "{line}"),
+                [_, _] => {}
+                _ => panic!("{line}"),
+            }
+        }
+        assert!(text.contains("RX 7800 XT") && text.contains("CLANCY_UPSCALER_SCALE"), "{text}");
     }
 
     #[test]
-    fn quality_first_still_leaves_ultra_performance_where_there_is_room() {
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "ultra performance"), ("frame_rate", "60")];
-        let r = result(AMD, "0x1002", 60.0, Some(8.0), &config);
-        let mut a = ask(60.0);
-        a.prefer = Prefer::Quality;
-        let p = propose(&r, &a).unwrap();
-        assert!(set(&p, "upscaler_mode").is_some_and(|c| c.reason == "headroom"), "{p:?}");
-    }
-
-    #[test]
-    fn a_run_at_the_titles_own_cap_is_not_taken_for_the_processors_limit() {
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "quality")];
-        let r = result(AMD, "0x1002", 30.0, Some(12.0), &config);
-        let p = propose(&r, &ask(60.0)).unwrap();
-        assert!(p.reachable, "{p:?}");
-        assert_eq!(set(&p, "frame_rate").map(|c| c.to.as_str()), Some("60"));
-    }
-
-    #[test]
-    fn a_full_card_gets_textures_a_level_down() {
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "quality"), ("frame_rate", "60")];
-        let mut r = result(AMD, "0x1002", 60.0, Some(14.0), &config);
-        r.set("vram_used_max_mb", 7900);
-        r.set("vram_budget_mb", 8000);
-        let p = propose(&r, &ask(60.0)).unwrap();
-        let t = set(&p, "texture_detail").expect("textures down");
-        assert_eq!((t.to.as_str(), t.basis, t.reason), ("1 level down", Basis::Estimated, "vram"));
-    }
-
-    #[test]
-    fn a_run_that_did_not_finish_is_refused() {
-        let mut r = result(AMD, "0x1002", 60.0, None, &[]);
+    fn a_run_that_did_not_finish_or_makes_no_sense_is_refused() {
+        let mut r = result(AMD, 60.0, 10.0, ROOM, &[]);
+        assert!(propose(&r, &ask(0.0, Prefer::Quality)).is_err());
+        r.set("fps_avg", "1e300");
+        assert!(propose(&r, &ask(30.0, Prefer::Quality)).is_err());
         r.set("status", "no_world");
-        assert!(propose(&r, &ask(60.0)).unwrap_err().contains("did not finish"));
+        assert!(propose(&r, &ask(60.0, Prefer::Quality)).unwrap_err().contains("did not finish"));
     }
 
     #[test]
-    fn the_measured_factors_come_from_the_cost_table() {
-        let (q, b) = factor(UPSCALER_MODE, "native", "quality").unwrap();
-        assert_eq!(b, Basis::Measured);
-        assert!((q - (1.0 - 0.214)).abs() < 1e-9);
-        let (gi, _) = factor("global_illumination_quality", "default", "ultra").unwrap();
-        assert!((gi - 1.601).abs() < 1e-9);
-        let (uq, b) = factor(UPSCALER_MODE, "native", "ultra quality").unwrap();
-        assert_eq!(b, Basis::Estimated);
-        assert!(uq > q && uq < 1.0);
-        assert!(factor("global_illumination_quality", "default", "high").is_none());
+    fn the_modes_costs_come_from_the_table() {
+        let (q, memory, b) = mode_cost(3).unwrap();
+        assert!((q - 0.786).abs() < 1e-9 && memory == -1242.0 && b == Basis::Measured);
+        let (uq, memory, b) = mode_cost(4).unwrap();
+        assert!(uq > q && uq < 1.0 && (-1242.0..0.0).contains(&memory) && b == Basis::Estimated);
         assert_eq!(vendor_of("0x10de"), Vendor::Nvidia);
-        assert_eq!(vendor_of("0x1002"), Vendor::Amd);
         assert_eq!(vendor_of("8086"), Vendor::Intel);
         assert_eq!(vendor_of(""), Vendor::Other);
-    }
-
-    #[test]
-    fn the_text_has_a_set_line_a_change() {
-        let config = [("upscaler", "fsr"), ("upscaler_mode", "native"), ("frame_rate", "60"), ("global_illumination_quality", "ultra")];
-        let r = result(AMD, "0x1002", 40.0, Some(25.0), &config);
-        let text = text(&propose(&r, &ask(55.0)).unwrap());
-        assert!(text.starts_with("autoconfig\t1\ntarget_fps\t55\nmeasured_fps\t40.0\n"), "{text}");
-        assert!(text.contains("\nset\tglobal_illumination_quality\tdefault\tultra\tmeasured\tgpu\n"), "{text}");
-        assert!(text.contains("\nreachable\tyes\n"));
     }
 }

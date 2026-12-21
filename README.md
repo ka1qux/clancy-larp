@@ -571,28 +571,43 @@ Two commands measure the game and propose settings from what they measured:
   `version 1`, `clancy`, `commit`, `status` (`ok`, `no_world`, `exited`,
   `stalled`, `no_frames`), the system (`card`, `vendor`, `card_vram_mb`,
   `driver`, `cpu`, `threads`, `ram_mb`, `os`), the run (`route`, `seconds`,
-  `warmup_s`, `world_s`, `place`: a hash of the save it started from,
-  `console`, `resolution`, `config.<key>` for every option of the settings
-  file), then the figures (`fps_avg`, `fps_p1_low`: the slowest 1% of the
+  `warmup_s`, `world_s`, `place`: 8 hex digits of a hash of the data of the
+  newest story save, the one it started from,
+  `console`, `resolution`, `by_variable`: the options a variable fixes, as
+  `<key>=<variable>`, `config.<key>` for every option of the settings file),
+  then the figures (`fps_avg`, `fps_p1_low`: the slowest 1% of the
   frames, `frame_ms_avg`, `frame_ms_p50`, `frame_ms_p99`, `hitches_50ms`,
   `card_ms_avg`: the graphics queue's time a frame, `compute_ms_avg`,
   `phase.1` to `phase.5`: the heaviest render phases as `<ms> <name>`,
   `draws_p50`, `vram_used_max_mb`, `vram_budget_mb`, `ram_commit_max_mb`) and
   `share_code` (`CLB1-...`: the card, the processor, the picture, the figures
   and the place, no user, path or computer name). Frame rates are the title's
-  own frames: generated ones are not counted. Two results compare when they
+  own frames: generated ones are not counted. The `place` does not lead back
+  to a save or a person, but two codes made from the same save have the same
+  one, and who has that save can tell. Two results compare when they
   have the same `place` and their `draws_p50` are within about 10%.
-- `clancy autoconfig --from <result> [--target-fps N] [--prefer quality|balanced]
-  [--measured-only] [--upscalers dlss,fsr]`: the settings that reach `N`
-  (default 30) frames a second, proposed and not written: `autoconfig 1`,
-  `target_fps`, `measured_fps`, `predicted_fps`, `reachable yes|no`, `basis
+- `clancy autoconfig --from <result> [--target-fps N]
+  [--prefer quality|balanced|performance] [--measured-only]
+  [--upscalers dlss,fsr]`: the settings that reach `N` (default 30) frames a
+  second, proposed and not written: `autoconfig 1`, `target_fps`,
+  `measured_fps`, `predicted_fps` (with nothing changed, the measured one),
+  `reachable yes|no` (yes only with 5% to spare, or already met), `basis
   measured|estimated`, `limit gpu|cpu|cap`, then `set <key> <value> <was>
-  <basis> <reason>` for each change and `note <text>` lines. It cuts first
-  what saves the most card time for each point of picture, using the measured
-  costs of the settings catalog's table, estimated ones only after those and
-  marked so; the upscaler follows the card's maker (DLSS on NVIDIA RTX, FSR on
-  AMD and Intel, never FSR on NVIDIA nor DLSS on others); frame generation is
-  never turned on, and on in the result it is proposed off.
+  <basis> <reason> <what changes in the picture>` for each change and `note
+  <id> <text>` lines, both texts in the language asked for (`--lang`).
+
+  With the target already met nothing is lowered; the upscaler's mode may go
+  up where the card had idle time and memory. Under it, options at ultra that
+  barely show go to high first (lighting, reflections, shadows, effects), then
+  the upscaler's mode down a step at a time: no lower than `quality`, or than
+  `performance` with `--prefer balanced`; `ultra performance` only with
+  `--prefer performance`. A target out of reach stops at what keeps the
+  picture and says how far that is. Textures, distances, levels of detail and
+  streaming are never proposed lower. The costs were measured on an RX 7800 XT
+  at 2560x1440: on another card or size every one is `estimated`. The upscaler
+  follows the card's maker (DLSS on NVIDIA RTX, FSR on AMD and Intel, never
+  FSR on NVIDIA nor DLSS on others); frame generation is never turned on, and
+  on in a run under the target it is proposed off.
 
 ## Troubleshooting
 

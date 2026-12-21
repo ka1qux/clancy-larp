@@ -89,17 +89,136 @@ fn title_id() -> u32 {
 /// The title's folders the run does not need: crash dumps, and earlier results.
 const NOT_COPIED: [&str; 2] = ["temp", "benchmarks"];
 
-/// The variables that set an option of the settings file and win over it, of those `var` has:
-/// the option's key, the variable's name and its value.
-fn set_by_variables(var: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str, String)> {
-    clancy_game::settings::SETTINGS
-        .iter()
-        .filter_map(|s| {
-            let name = s.env?;
-            let value = var(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())?;
-            Some((s.key, name, value))
-        })
-        .collect()
+/// Free space the run's own files (its CSVs, the title's temporary files) may take besides the
+/// copy.
+const SPARE_BYTES: u64 = 1 << 30;
+
+/// The start of the name of the folder a run plays in, before its process id.
+const SCRATCH: &str = "clancy-bench-";
+/// In that folder, the game's process id.
+const GAME_PID: &str = "game.pid";
+
+/// The folder a run plays in, with its copy of the player's data: gone when this is, however
+/// the run ends (an error on the way included), unless it is kept.
+struct Scratch {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Scratch {
+    fn new(parent: &Path) -> Result<Scratch> {
+        let path = parent.join(format!("{SCRATCH}{}", std::process::id()));
+        if path.exists() {
+            // An earlier run's of the same process id.
+            std::fs::remove_dir_all(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+        std::fs::create_dir_all(&path).with_context(|| format!("making {}", path.display()))?;
+        Ok(Scratch { path, keep: false })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        // A file may stay held a moment after the game ended (an antivirus looking at it).
+        for attempt in 0..5 {
+            match std::fs::remove_dir_all(&self.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    if attempt == 4 {
+                        eprintln!("the copy of the game's data could not be removed ({e}): delete {}", self.path.display());
+                    } else {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// The game started, ended when this goes: no way out leaves it running.
+struct Game(std::process::Child);
+
+impl Drop for Game {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Whether a process of this id runs (or cannot be told not to).
+fn alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a query of a process by its id; the handle is closed.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0;
+        let told = GetExitCodeProcess(process, &mut code) != 0;
+        CloseHandle(process);
+        !told || code == STILL_ACTIVE as u32
+    }
+}
+
+/// Removes the folders of earlier runs that were cut short (the power, the process ended by
+/// force): those named as this command names them whose benchmark and game both ended.
+fn remove_leftovers(parent: &Path, alive: impl Fn(u32) -> bool) {
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(SCRATCH)).and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == std::process::id() || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let game = std::fs::read_to_string(entry.path().join(GAME_PID)).ok().and_then(|p| p.trim().parse::<u32>().ok());
+        if !alive(pid) && !game.is_some_and(&alive) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The entries of the folder `from` a run copies: all but [`NOT_COPIED`].
+fn copied_entries(from: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+    walkdir::WalkDir::new(from).min_depth(1).into_iter().filter_entry(|e| {
+        !(e.depth() == 1 && e.file_type().is_dir() && NOT_COPIED.iter().any(|n| e.file_name().eq_ignore_ascii_case(n)))
+    })
+}
+
+/// What [`copy_data`] of `from` takes, in bytes.
+fn data_size(from: &Path) -> Result<u64> {
+    let mut bytes = 0;
+    if from.is_dir() {
+        for entry in copied_entries(from) {
+            let entry = entry?;
+            // A link's own data is elsewhere: copied without it, the run would start with no save.
+            if entry.path_is_symlink() {
+                bail!("{} is a link: its data would not be copied, so the benchmark does not run", entry.path().display());
+            }
+            if entry.file_type().is_file() {
+                bytes += entry.metadata()?.len();
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// Refuses a copy of `bytes` where the disk has `free` (`None`: not told).
+fn room_for(bytes: u64, free: Option<u64>, place: &Path) -> Result<()> {
+    match free {
+        Some(free) if free < bytes + SPARE_BYTES => bail!(
+            "not enough space in {} for a copy of the game's data: {} MB free, {} MB needed",
+            place.display(),
+            free >> 20,
+            (bytes + SPARE_BYTES) >> 20
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Copies the folder `from` into `to`, [`NOT_COPIED`] left out.
@@ -109,10 +228,7 @@ fn copy_data(from: &Path, to: &Path) -> Result<u64> {
     if !from.is_dir() {
         return Ok(0);
     }
-    let walk = walkdir::WalkDir::new(from).min_depth(1).into_iter().filter_entry(|e| {
-        !(e.depth() == 1 && e.file_type().is_dir() && NOT_COPIED.iter().any(|n| e.file_name().eq_ignore_ascii_case(n)))
-    });
-    for entry in walk {
+    for entry in copied_entries(from) {
         let entry = entry?;
         let target = to.join(entry.path().strip_prefix(from)?);
         if entry.file_type().is_dir() {
@@ -124,18 +240,43 @@ fn copy_data(from: &Path, to: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
-/// The place's mark: the first 8 hex digits of the hash of the newest save
-/// file under `saves` (the one the start continues), `none` without one.
+/// The containers the title keeps besides the story's saves (their folders' names start so).
+const NOT_STORY: [&str; 2] = ["Player~", "SettingsProfileSettings~"];
+
+/// The place's mark: 8 hex digits of a hash of the newest story save's data, the one the start
+/// continues; `none` without one.
+///
+/// A save is a container's folder, a version of it in each `v<N>`: the title's data in the
+/// files `0`, `1`..., then `blobs` and `manifest`, which hold names alone and are the same in
+/// every version. So the newest version of each container is taken, the container written last,
+/// and its data `0`. Cut to 32 bits, the hash does not lead back to a save, a player or an
+/// account; the same save gives the same mark.
 fn place_of(saves: &Path) -> String {
-    let newest = walkdir::WalkDir::new(saves)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.into_path())))
-        .max_by_key(|(time, _)| *time);
-    newest
-        .and_then(|(_, path)| std::fs::read(path).ok())
-        .map_or_else(|| "none".to_owned(), |bytes| blake3::hash(&bytes).to_hex()[..8].to_owned())
+    let mut newest: std::collections::HashMap<PathBuf, (u64, PathBuf)> = Default::default();
+    for entry in walkdir::WalkDir::new(saves).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_dir()) {
+        let version = entry.file_name().to_str().and_then(|n| n.strip_prefix('v')).and_then(|n| n.parse::<u64>().ok());
+        let (Some(version), Some(container)) = (version, entry.path().parent()) else {
+            continue;
+        };
+        let name = container.file_name().unwrap_or_default().to_string_lossy();
+        if NOT_STORY.iter().any(|n| name.starts_with(n)) || !entry.path().join("0").is_file() {
+            continue;
+        }
+        let kept = newest.entry(container.to_owned()).or_insert_with(|| (version, entry.path().to_owned()));
+        if version >= kept.0 {
+            *kept = (version, entry.path().to_owned());
+        }
+    }
+    // (By the manifest's time: written with every version, while data that did not change is
+    // the older version's file.)
+    let written = |dir: &Path| std::fs::metadata(dir.join("manifest")).or_else(|_| std::fs::metadata(dir.join("0"))).and_then(|m| m.modified()).ok();
+    let last = newest.into_values().max_by_key(|(version, dir)| (written(dir), *version, dir.clone()));
+    let Some(data) = last.and_then(|(_, dir)| std::fs::read(dir.join("0")).ok()) else {
+        return "none".to_owned();
+    };
+    let mut hash = blake3::Hasher::new_derive_key("clancy benchmark place 1");
+    hash.update(&data);
+    hash.finalize().to_hex()[..8].to_owned()
 }
 
 /// `key=value` pairs of `--set`.
@@ -218,18 +359,27 @@ pub(crate) fn run(o: Options) -> Result<()> {
             cfg.data_dir.join(&folder).join("benchmarks").join(format!("bench-{stamp}.txt"))
         }
     };
+    // The log and the frames' CSV go beside the result, by its name.
+    if out.extension().is_some_and(|e| ["log", "csv"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
+        bail!("--out {}: the game's log and the frames' CSV take .log and .csv beside the result; give it another ending", out.display());
+    }
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| format!("making {}", parent.display()))?;
     }
     let set = pairs(&o.set)?;
+    clancy_hle::settings::check_values(&set).map_err(|e| anyhow::anyhow!("--set: {e}"))?;
     let args = run_arguments(&o.run_args)?;
 
-    // The copy of the player's data the run plays on.
-    let scratch = std::env::temp_dir().join(format!("clancy-bench-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    let data = scratch.join("data");
+    // The copy of the player's data the run plays on, removed however this ends.
+    let temp = std::env::temp_dir();
+    remove_leftovers(&temp, alive);
+    let from = cfg.data_dir.join(&folder);
+    room_for(data_size(&from)?, clancy_hle::modules::storage::disk_free(&temp), &temp)?;
+    let mut scratch = Scratch::new(&temp)?;
+    scratch.keep = o.keep_data;
+    let data = scratch.path.join("data");
     let title = data.join(&folder);
-    let copied = copy_data(&cfg.data_dir.join(&folder), &title)?;
+    let copied = copy_data(&from, &title)?;
     let tomls = [Some(cfg.data_dir.join("clancy.toml")), cfg.data_dir.parent().map(|p| p.join("clancy.toml"))];
     if let Some(toml) = tomls.into_iter().flatten().find(|t| t.is_file()) {
         std::fs::copy(&toml, data.join("clancy.toml"))?;
@@ -239,9 +389,9 @@ pub(crate) fn run(o: Options) -> Result<()> {
         clancy_hle::settings::write_values(&settings, &set).map_err(|e| anyhow::anyhow!("--set: {e}"))?;
     }
     let place = place_of(&title.join("saves"));
-    let route = scratch.join("route.script");
+    let route = scratch.path.join("route.script");
     std::fs::write(&route, script)?;
-    let (metrics, phases) = (scratch.join("metrics.csv"), scratch.join("phases.csv"));
+    let (metrics, phases) = (scratch.path.join("metrics.csv"), scratch.path.join("phases.csv"));
 
     let mut r = BenchResult::new();
     system_lines(&mut r);
@@ -263,26 +413,33 @@ pub(crate) fn run(o: Options) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(log_file.try_clone()?)
         .stderr(log_file);
-    // A variable wins over the file: one that sets an option of `--set` is not passed on, and
-    // the others are what the run had.
-    let mut by_variable = set_by_variables(|name| std::env::var(name).ok());
+    // A variable wins over the file: one that fixes an option of `--set` is not passed on, and
+    // what the others say is what the run had.
+    let mut by_variable = clancy_hle::settings::fixed_by_variables(&|name| std::env::var(name).ok());
     by_variable.retain(|(key, name, _)| {
         let asked = set.iter().any(|(k, _)| clancy_game::settings::renamed_key(k).unwrap_or(k) == *key);
         if asked {
             cmd.env_remove(name);
+            if *key == "resolution" {
+                cmd.env_remove("CLANCY_NATIVE_OUTPUT").env_remove("CLANCY_NATIVE_SIZE");
+            }
         }
         !asked
     });
     tracing::info!(copied_mb = copied >> 20, "benchmark: starting the game on a copy of the data");
     let started = Instant::now();
-    let mut child = cmd.spawn().context("starting the game")?;
-    let watched = watch(&mut child, &metrics, &phases, &o, started);
-    let _ = child.kill();
-    let _ = child.wait();
+    let mut game = Game(cmd.spawn().context("starting the game")?);
+    let _ = std::fs::write(scratch.path.join(GAME_PID), game.0.id().to_string());
+    let watched = watch(&mut game.0, &metrics, &phases, &o, started);
+    drop(game);
     let (outcome, frames, rows) = watched;
 
     // The settings the run had (the copy's, as the game left them).
     let mut config = clancy_hle::settings::kept_values(&settings);
+    if !by_variable.is_empty() {
+        let list: Vec<String> = by_variable.iter().map(|(key, var, _)| format!("{key}={var}")).collect();
+        r.set("by_variable", list.join(","));
+    }
     for (key, _, value) in by_variable {
         if let Some(line) = config.iter_mut().find(|(k, _)| *k == key) {
             line.1 = value;
@@ -308,9 +465,7 @@ pub(crate) fn run(o: Options) -> Result<()> {
     print!("{}", r.text());
     println!("result\t{}", out.display());
     if o.keep_data {
-        println!("kept\t{}", scratch.display());
-    } else {
-        let _ = std::fs::remove_dir_all(&scratch);
+        println!("kept\t{}", scratch.path.display());
     }
     if status != "ok" {
         bail!("the benchmark did not finish: {status} (the game's log: {})", log.display());
@@ -420,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn the_data_is_copied_without_its_temp_folder_and_the_place_is_the_newest_save() {
+    fn the_data_is_copied_without_its_temp_folder() {
         let d = dir("copy");
         let from = d.join("from");
         std::fs::create_dir_all(from.join("saves").join("u1")).unwrap();
@@ -432,20 +587,98 @@ mod tests {
         assert_eq!(copy_data(&from, &to).unwrap(), 13);
         assert!(to.join("settings.ini").is_file() && to.join("saves").join("u1").join("a.sav").is_file());
         assert!(!to.join("TEMP").exists());
-        assert_eq!(place_of(&to.join("saves")), blake3::hash(b"old").to_hex()[..8].to_owned());
-        assert_eq!(place_of(&d.join("nothing")), "none");
+        assert_eq!(data_size(&from).unwrap(), 13);
         assert_eq!(copy_data(&d.join("missing"), &d.join("to2")).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A save as the title's containers are written: version `v` of `container` with its data,
+    /// the manifest last.
+    fn save(saves: &Path, container: &str, v: u64, data: &[u8]) {
+        let dir = saves.join("0009000000000001").join("00000000-0000-0000-0000-00007952987a").join(container).join(format!("v{v}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0"), data).unwrap();
+        std::fs::write(dir.join("1"), b"same in every version").unwrap();
+        std::fs::write(dir.join("blobs"), 2u32.to_le_bytes()).unwrap();
+        std::fs::write(dir.join("manifest"), container.as_bytes()).unwrap();
+        // Each written later than the one before, whatever the clock's steps.
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
     #[test]
-    fn the_variables_that_win_over_the_file_are_found_by_option() {
-        let found = set_by_variables(|name| match name {
-            "CLANCY_FRAME_RATE" => Some(" 75 ".to_owned()),
-            "CLANCY_UPSCALER" => Some(String::new()),
-            _ => None,
-        });
-        assert_eq!(found, [("frame_rate", "CLANCY_FRAME_RATE", "75".to_owned())]);
+    fn two_saves_of_one_slot_are_two_places_and_the_same_save_is_one() {
+        let d = dir("place");
+        let saves = d.join("saves");
+        assert_eq!(place_of(&saves), "none");
+        save(&saves, "SARC0015~f3ad35e1a05a7da0", 24, b"in the city");
+        let city = place_of(&saves);
+        assert_eq!((city.len(), city == "none"), (8, false));
+        assert_eq!(place_of(&saves), city);
+        // The same slot saved elsewhere: only the data differs, the manifest is the same.
+        save(&saves, "SARC0015~f3ad35e1a05a7da0", 25, b"on the beach");
+        let beach = place_of(&saves);
+        assert_ne!(beach, city);
+        // The profile and the settings, written last, are no place.
+        save(&saves, "Player~333dc56ddffd8ea0", 7, b"profile");
+        save(&saves, "SettingsProfileSettings~0b4e25fca06268d0", 2, b"settings");
+        assert_eq!(place_of(&saves), beach);
+        // Another slot saved after: the start continues it. By number, not by name: v9 is before v25.
+        save(&saves, "SARC0000~f3a9b4e1a0576c96", 9, b"in the hills");
+        save(&saves, "SARC0000~f3a9b4e1a0576c96", 10, b"by the river");
+        let river = place_of(&saves);
+        assert!(river != beach && river != city);
+        // A copy of the saves is the same place.
+        let copy = d.join("copy");
+        copy_data(&saves, &copy).unwrap();
+        assert_eq!(place_of(&copy), river);
+        // Not the plain hash of the file, which others could look for.
+        assert_ne!(river, blake3::hash(b"by the river").to_hex()[..8].to_owned());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_copy_goes_whatever_stops_the_run() {
+        let d = dir("scratch");
+        let stopped = || -> Result<()> {
+            let scratch = Scratch::new(&d)?;
+            std::fs::create_dir_all(scratch.path.join("data"))?;
+            std::fs::write(scratch.path.join("data").join("save"), b"copied")?;
+            bail!("the disk is full")
+        };
+        assert!(stopped().is_err());
+        let path = d.join(format!("{SCRATCH}{}", std::process::id()));
+        assert!(!path.exists());
+        let mut kept = Scratch::new(&d).unwrap();
+        kept.keep = true;
+        drop(kept);
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn leftovers_go_only_when_their_benchmark_and_game_ended() {
+        let d = dir("left");
+        for (name, game) in [("clancy-bench-10", None), ("clancy-bench-11", Some("21")), ("clancy-bench-12", Some("22")), ("clancy-bench-13", None), ("clancy-bench-mine", None)] {
+            std::fs::create_dir_all(d.join(name).join("data")).unwrap();
+            if let Some(game) = game {
+                std::fs::write(d.join(name).join(GAME_PID), game).unwrap();
+            }
+        }
+        // 13 still runs; 12's game was left open.
+        remove_leftovers(&d, |pid| [13, 22].contains(&pid));
+        let left = |name: &str| d.join(name).is_dir();
+        assert!(!left("clancy-bench-10") && !left("clancy-bench-11"));
+        assert!(left("clancy-bench-12") && left("clancy-bench-13") && left("clancy-bench-mine"));
+        assert!(alive(std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_copy_that_does_not_fit_is_refused_before_it_starts() {
+        let place = Path::new("T:/temp");
+        assert!(room_for(40 << 20, Some(SPARE_BYTES), place).unwrap_err().to_string().contains("not enough space"));
+        assert!(room_for(40 << 20, Some(SPARE_BYTES + (40 << 20)), place).is_ok());
+        assert!(room_for(40 << 20, None, place).is_ok());
     }
 
     #[test]

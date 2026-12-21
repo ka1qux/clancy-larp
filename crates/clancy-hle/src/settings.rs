@@ -866,6 +866,35 @@ fn kept_values_in(text: &str) -> Vec<(&'static str, String)> {
         .collect()
 }
 
+/// The options a variable fixes, of those `lookup` has: the option's key, the variable's name
+/// and the value as the option lists it (`CLANCY_FRAME_GENERATION=0` is `off`), or as a number
+/// or a size where it is none of the listed ones. A value the option does not take fixes
+/// nothing, as when the title runs. For a run's record (`clancy benchmark`).
+pub fn fixed_by_variables(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str, String)> {
+    SETTINGS
+        .iter()
+        .filter_map(|s| {
+            let var = s.env?;
+            let (_, value) = env_with(s, var, lookup)?;
+            let text = match s.choices.iter().find(|c| (c.value - value).abs() < 1e-4) {
+                Some(c) => c.text.to_owned(),
+                None if matches!(s.target, Target::OutputSize { .. }) => {
+                    let (w, h) = clancy_game::settings::size_of(value);
+                    format!("{w}x{h}")
+                }
+                None if s.target == Target::Language => "default".to_owned(),
+                None => value.to_string(),
+            };
+            Some((s.key, var, text))
+        })
+        .collect()
+}
+
+/// Whether [`write_values`] would take `values`: the keys and values it would refuse.
+pub fn check_values(values: &[(String, String)]) -> Result<(), String> {
+    with_values("", values).map(|_| ())
+}
+
 /// Writes `values` (an option's key and a value it takes, or `default`) into the settings file
 /// at `settings`, each on its key's line as the menu writes it, every comment kept; a file that
 /// is not there is made. Each is checked first: with a key or a value the options do not have,
@@ -906,7 +935,7 @@ fn with_values(text: &str, values: &[(String, String)]) -> Result<String, String
 
 #[cfg(test)]
 mod kept_tests {
-    use super::{SETTINGS, kept_values_in, with_values};
+    use super::{SETTINGS, check_values, fixed_by_variables, kept_values_in, with_values};
 
     fn value(kept: &[(&str, String)], key: &str) -> String {
         kept.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).unwrap()
@@ -925,6 +954,32 @@ mod kept_tests {
     }
 
     #[test]
+    fn what_a_variable_fixes_is_said_as_the_option_lists_it() {
+        let fixed = fixed_by_variables(&|name| {
+            Some(match name {
+                "CLANCY_FRAME_GENERATION" => "0".to_owned(),
+                "CLANCY_UPSCALER" => "FSR".to_owned(),
+                "CLANCY_UPSCALER_SCALE" => "0.5".to_owned(),
+                "CLANCY_FRAME_RATE" => " 75 ".to_owned(),
+                "CLANCY_RESOLUTION" => "2560x1600".to_owned(),
+                "CLANCY_TEXTURE_DETAIL" => "nine".to_owned(),
+                _ => return None,
+            })
+        });
+        let value = |key: &str| fixed.iter().find(|f| f.0 == key).map(|f| f.2.as_str());
+        assert_eq!(value("frame_generation"), Some("off"));
+        assert_eq!(value("upscaler"), Some("fsr"));
+        assert_eq!(value("upscaler_mode"), Some("performance"));
+        assert_eq!(value("frame_rate"), Some("75"));
+        assert_eq!(value("resolution"), Some("2560x1600"));
+        // Not a value of the option: the title does not take it either.
+        assert_eq!(value("texture_detail"), None);
+        assert_eq!(fixed.len(), 5);
+        let two = fixed_by_variables(&|name| (name == "CLANCY_FRAME_GENERATION").then(|| "2".to_owned()));
+        assert_eq!(two, [("frame_generation", "CLANCY_FRAME_GENERATION", "2x".to_owned())]);
+    }
+
+    #[test]
     fn values_are_written_on_their_lines_or_refused_together() {
         let text = "; mine\n[picture]\nupscaler_mode = native ; kept\n";
         let out = with_values(
@@ -937,6 +992,8 @@ mod kept_tests {
         assert_eq!(value(&kept, "upscaler_mode"), "balanced");
         assert_eq!(value(&kept, "global_illumination_quality"), "default");
         let err = with_values(text, &[("upscaler_mode".into(), "huge".into()), ("nothing".into(), "1".into())]).unwrap_err();
+        assert!(check_values(&[("upscaler_mode".into(), "huge".into())]).is_err());
+        assert!(check_values(&[("upscaler_mode".into(), "quality".into())]).is_ok());
         assert!(err.contains("upscaler_mode: no value huge") && err.contains("nothing: no such option"), "{err}");
     }
 }

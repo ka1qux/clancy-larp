@@ -419,10 +419,11 @@ enum Command {
         /// The benchmark's result file.
         #[arg(long, value_name = "FILE")]
         from: PathBuf,
-        /// quality: the render size last; balanced: the render size first.
-        #[arg(long, value_enum, default_value_t = bench::autoconfig::Prefer::Balanced)]
+        /// How low the upscaler's mode may go: quality (no lower than the quality mode),
+        /// balanced (performance) or performance (ultra performance, a clearly softer picture).
+        #[arg(long, value_enum, default_value_t = bench::autoconfig::Prefer::Quality)]
         prefer: bench::autoconfig::Prefer,
-        /// Only options whose cost was measured; none by estimate.
+        /// Only steps whose own cost the table has a number for; none by estimate.
         #[arg(long)]
         measured_only: bool,
         /// The upscalers that run on this PC (dlss, fsr, dittosr; default: the card maker's).
@@ -936,12 +937,12 @@ mod tests {
 
     #[test]
     fn autoconfig_aims_at_30_fps_unless_told() {
-        let Ok(Cli { command: super::Command::Autoconfig { target_fps, measured_only, .. }, .. }) =
+        let Ok(Cli { command: super::Command::Autoconfig { target_fps, measured_only, prefer, .. }, .. }) =
             Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt"])
         else {
             panic!("autoconfig with a result only");
         };
-        assert_eq!((target_fps, measured_only), (30, false));
+        assert_eq!((target_fps, measured_only, prefer), (30, false, super::bench::autoconfig::Prefer::Quality));
         let parsed = Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "60", "--prefer", "quality", "--upscalers", "dlss,fsr"]);
         assert!(parsed.is_ok());
         assert!(Cli::try_parse_from(["clancy", "autoconfig", "--target-fps", "60"]).is_err(), "a result is needed");
