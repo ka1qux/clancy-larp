@@ -600,16 +600,55 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
+    changed_ranges(&[(start, end)]);
+}
+
+/// The placed textures at each of `addresses` left the table of textures
+/// made for placed views (`crate::resource`'s `PlacedUnmapped`): as
+/// [`changed`] of each address, told as one change, so a release of many
+/// moves the count once.
+pub(crate) fn placed_textures_changed(addresses: &[u64]) {
+    let ranges: Vec<(u64, u64)> = addresses.iter().filter_map(|&at| Some((at, at.checked_add(1)?))).collect();
+    if !ranges.is_empty() {
+        changed_ranges(&ranges);
+    }
+}
+
+/// Appends one change's `ranges` under its count `seq`, the oldest changes
+/// leaving whole: [`changes_in`] and [`met_since`] tell a log that lost a
+/// count by its first, so none may lose part of its ranges. One change of
+/// more ranges than the log holds stands as one of every address.
+fn record_changes(log: &mut VecDeque<(u64, u64, u64)>, seq: u64, ranges: &[(u64, u64)]) {
+    if ranges.len() >= LOG {
+        log.clear();
+        log.push_back((seq, 0, u64::MAX));
+        return;
+    }
+    while log.len() + ranges.len() > LOG {
+        let Some(&(oldest, ..)) = log.front() else { break };
+        while log.front().is_some_and(|c| c.0 == oldest) {
+            log.pop_front();
+        }
+    }
+    log.extend(ranges.iter().map(|&(start, end)| (seq, start, end)));
+}
+
+/// [`changed`] of every range of `ranges` (each non-empty), as one change.
+fn changed_ranges(ranges: &[(u64, u64)]) {
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        record_changes(&mut log, seq, ranges);
     }
+    for &(start, end) in ranges {
+        meet(start, end);
+    }
+}
+
+/// What [`changed`] does past the log for `[start, end)`.
+fn meet(start: u64, end: u64) {
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
@@ -2708,6 +2747,40 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_drops_whole_changes_and_one_too_large_stands_for_all() {
+        let mut log = VecDeque::new();
+        record_changes(&mut log, 1, &[(1, 2), (3, 4)]);
+        let many: Vec<(u64, u64)> = (0..LOG as u64 - 2).map(|i| (10 + i, 11 + i)).collect();
+        record_changes(&mut log, 2, &many);
+        assert_eq!(log.len(), LOG);
+        // One more: change 1 leaves whole, not only its first range.
+        record_changes(&mut log, 3, &[(7, 8)]);
+        assert!(log.iter().all(|c| c.0 != 1));
+        assert_eq!(log.front().map(|c| c.0), Some(2));
+        assert_eq!(log.back(), Some(&(3, 7, 8)));
+        // A change of more ranges than the log holds: every address, alone.
+        let huge: Vec<(u64, u64)> = (0..LOG as u64).map(|i| (i, i + 1)).collect();
+        record_changes(&mut log, 4, &huge);
+        assert_eq!(log.iter().copied().collect::<Vec<_>>(), [(4, 0, u64::MAX)]);
+    }
+
+    #[test]
+    fn a_release_of_placed_textures_is_one_change_of_their_addresses() {
+        let at = 0x7_0000_0000_u64;
+        placed_textures_changed(&[]);
+        let before = seq();
+        placed_textures_changed(&[at, at + 256, u64::MAX]);
+        let after = seq();
+        assert!(after > before);
+        // (Other tests may tell changes of their own meanwhile.)
+        if let Some(told) = changes_in(before, after) {
+            assert!(told.contains(&(at, at + 1)) && told.contains(&(at + 256, at + 257)));
+            assert!(told.iter().all(|&(a, b)| a < b), "no range at the end of the addresses");
+        }
+        assert!(met_since(before, (at + 256, at + 257)));
+    }
 
     /// Where a test's threads give their unused slots back: a test has no
     /// view heap ([`free_list`]).

@@ -1235,6 +1235,12 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         on_card_mb = crate::cardheld::seen().map(|[on, _]| mb(on)),
         off_card_mb = crate::cardheld::seen().map(|[_, off]| mb(off)),
         card_room_mb = crate::cardheld::room().map(mb),
+        // `CLANCY_PLACED_UNMAP_RELEASE`: textures made for placed views, in the table and since
+        // the start left it, waiting for their users, and let go.
+        placed_textures = crate::resource::placed_textures(),
+        placed_unmapped = { let [gone, ..] = crate::resource::placed_released(); gone },
+        placed_waiting = { let [_, waiting, _] = crate::resource::placed_released(); waiting },
+        placed_released = { let [.., released] = crate::resource::placed_released(); released },
         "card memory summary"
     );
 }

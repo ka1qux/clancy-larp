@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 251] = [
+const RUNTIME_ONLY: [&str; 252] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -627,6 +627,9 @@ const RUNTIME_ONLY: [&str; 251] = [
     "CLANCY_SMALL_CARD_PIPELINES",
     // The budget by what the card really holds of ours (`crate::cardheld`): memory.
     "CLANCY_CARD_RESIDENT",
+    // Textures made for placed views let go when the pager unmaps their memory (`crate::resource`):
+    // memory.
+    "CLANCY_PLACED_UNMAP_RELEASE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
