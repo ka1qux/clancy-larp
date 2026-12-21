@@ -327,7 +327,7 @@ static EMULATED: AtomicBool = AtomicBool::new(false);
 /// stages) use, when the emulation was asked for: the pipeline is then not
 /// made, as without the emulation. `None` without the emulation, or when
 /// every 64-bit image atomic is `image_atomic_umax`. Said once per operation.
-pub(crate) fn unemulated_atomic64<'a>(containers: impl Iterator<Item = &'a [u8]>) -> Option<&'static str> {
+pub(crate) fn unemulated_atomic64<'a>(mut containers: impl Iterator<Item = &'a [u8]>) -> Option<&'static str> {
     if !EMULATED.load(Ordering::Relaxed) {
         return None;
     }
