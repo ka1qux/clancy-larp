@@ -2359,7 +2359,7 @@ impl App {
     #[cfg(not(test))]
     fn spawn_prepare(&mut self, layer: &paths::Layer) -> anyhow::Result<Box<dyn Run>> {
         let gate = self.int8_gate(layer);
-        let minimized = self.has_cap(caps::PRELOAD_PROGRESS);
+        let minimized = preload::MINIMIZE && self.has_cap(caps::PRELOAD_PROGRESS);
         Ok(Box::new(play::prepare(&self.s, layer, &gate, minimized)?))
     }
 
@@ -2391,8 +2391,16 @@ impl App {
     /// What PLAY does about the shaders here ([`preload::due`]), `status` what `preload-status` said
     /// of the cache. This folder's game is looked for by PLAY's own checks.
     fn prepare_due_here(&self, layer: &paths::Layer, status: Option<preload::Status>) -> preload::Due {
-        let changed = preload::Prepared::parse(self.s.get("prepared_for")).differs(&self.prepared_now());
-        preload::due(self.s.on("prepare_auto"), play::has_pipeline_list(&self.s, layer), false, changed, status)
+        let now = self.prepared_now();
+        let changed = preload::Prepared::parse(self.s.get("prepared_for")).differs(&now);
+        let due = preload::due(self.s.on("prepare_auto"), play::has_pipeline_list(&self.s, layer), false, changed, status);
+        // Two in a row that made nothing: not by itself again (once what is left is known, where
+        // clancy.exe says it).
+        let known = status.is_some() || !self.has_cap(caps::PRELOAD_PROGRESS);
+        if due == preload::Due::Yes && known && preload::stuck(self.s.get("prepare_tries"), &now, status.map(|s| s.pending)) {
+            return preload::Due::No;
+        }
+        due
     }
 
     /// Whether the next PLAY prepares the shaders first, as far as the window knows without asking
@@ -2500,6 +2508,10 @@ impl App {
         }
         let took = clock(p.began.elapsed());
         let (then_play, stop, stamp) = (p.then_play, p.stop.is_some(), p.stamp.text());
+        if then_play && !stop && code != Some(preload::EXIT_STOPPED) {
+            let left = self.prep.status.flatten().map(|s| s.pending);
+            self.s.set("prepare_tries", preload::tried(self.s.get("prepare_tries"), &p.stamp, left));
+        }
         if then_play {
             self.prep.passed = true;
         }
@@ -4646,6 +4658,34 @@ mod tests {
         app.poll_prepare(&ctx);
         assert_eq!(app.s.get("prepared_for"), "2.0.1|manifest k.2|");
         assert!(app.dialogs.pop_front().is_some_and(|d| d.kind == Kind::Info) && app.prep.games == games);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preparation that fails twice with as much left to make is not begun again by PLAY; the button
+    /// still does it.
+    #[test]
+    fn play_gives_up_a_preparation_that_never_gets_anywhere() {
+        let (dir, mut app) = updated("prepare-stuck");
+        let ctx = egui::Context::default();
+        app.s.set("prepare_asked", "1");
+        app.caps = Some(caps::Caps::parse("preload_progress\t1\n"));
+        for (runs, pending) in [(1, 300), (2, 300), (2, 300), (3, 200)] {
+            let games = app.prep.games;
+            app.prep.passed = false;
+            app.prep.status = Some(Some(preload::Status { pending, reason: preload::Reason::Missing }));
+            app.play(&ctx, 9);
+            assert_eq!(app.prep.runs.len(), runs, "{pending} left");
+            if app.preparing.is_some() {
+                app.prep.runs.last().unwrap().leave(3);
+                app.poll_prepare(&ctx);
+                assert!(app.dialogs.pop_front().is_some(), "the failure said");
+            } else {
+                assert_eq!(app.prep.games, games + 1, "the game starts");
+            }
+        }
+        app.prepare_shaders();
+        assert_eq!(app.prep.runs.len(), 4);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

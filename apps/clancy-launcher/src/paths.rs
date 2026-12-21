@@ -10,6 +10,9 @@ pub const DONATE_URL: &str = "https://livepix.gg/ka1qux";
 /// Where a player in any other country can support the project: the Ko-fi page (card or PayPal).
 pub const KOFI_URL: &str = "https://ko-fi.com/ka1qux";
 /// Clancy's Discord server (1.9): a permanent invite.
+/// The author on X, named under the logo.
+pub const AUTHOR: &str = "@middwestindigo";
+pub const AUTHOR_URL: &str = "https://x.com/middwestindigo";
 pub const DISCORD_URL: &str = "https://discord.gg/CTUvmvEMRu";
 /// The same donation as a PIX "copy and paste" code (a random key; any amount), for a bank app.
 pub const PIX_CODE: &str = "00020101021126580014br.gov.bcb.pix0136a608181f-dd05-4d02-aa97-12161256f2175204000053039865802BR5920KAIQUE C DE OLIVEIRA6009SAO PAULO62070503***6304FE77";
