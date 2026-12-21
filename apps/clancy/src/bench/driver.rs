@@ -185,7 +185,9 @@ fn hold_mutex(name: &str) {
 
 /// Whether the mutex `name` exists (a game of this build or a later one holds it).
 fn mutex_exists(name: &str) -> bool {
-    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZE};
+    /// The standard access right to wait on an object.
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
     let name = wide(name);
     // SAFETY: a NUL-terminated name; the handle, if any, is closed.
     unsafe {
