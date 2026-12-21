@@ -675,15 +675,16 @@ pub(crate) fn is_dlssg_provider_path(full_path: &str, file_name: &str) -> bool {
 }
 
 /// Inspects loaded `nvngx_dlssg*.dll` and NVIDIA OTA DLSS-G `.bin` modules and patches the Ada
-/// `ngx_mfg_gate` check when `enabled() && arch() == Arch::Ada` (never patches on `Blackwell` or
-/// when an external unlocker DLL is loaded).
+/// `ngx_mfg_gate` check when `enabled() && arch() == Arch::Ada` (never patches on `Blackwell`,
+/// when an external unlocker DLL is loaded, or when the DLSS INT8 package makes the frames).
 pub fn try_unlock_loaded_providers() {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
     use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    if !enabled() || external_loaded() || arch() != Arch::Ada {
+    // The DLSS INT8 package's frame generation brings its own runtime and hooks: not patched.
+    if !enabled() || external_loaded() || arch() != Arch::Ada || crate::dlssint8::frame_generation_loaded() {
         return;
     }
 

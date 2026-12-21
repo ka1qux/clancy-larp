@@ -719,6 +719,18 @@ code came from:
   (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
   structure_wide, structure_in; emit/threading.rs decided). The commit keeps
   the original author line.
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  2.0: from commit 779af6e by skuza-oss (crates/larp-gpu/src/streamline.rs
+  load_dlss_int8 and its tests, as in its commit ad61e45), the DLSS INT8
+  runtime package loaded before Streamline and NGX: its modes, its folder,
+  the settings file written before the DLL is loaded, its own frame
+  generation and the exclusion of MFG Unlocker when it makes the frames
+  (crates/clancy-gpu/src/dlssint8.rs, CLANCY_DLSS_INT8, CLANCY_DLSS_INT8_DIR,
+  CLANCY_DLSS_INT8_FG; apps/clancy/src/mods.rs load_mfg). The NVIDIA-only
+  check by the card's own vendor id and the built-in unlocker's exclusion are
+  Clancy's. The port's commit is by skuza-oss, under that GitHub account's
+  address; the changes after it are Clancy's. DLSS INT8 is experimental in
+  2.0, off unless the player turns it on.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
@@ -772,6 +784,18 @@ Fetched by the launcher on the player's computer, not in Clancy's zip:
 truekeys (https://github.com/FiveNine/truekeys), by FiveNine, GPL-3.0, for the
 native keyboard and mouse controls (its release's files and licences are kept
 in bin\truekeys; apps/clancy-launcher/src/nativekeys.rs runs its installer).
+
+Fetched by the launcher on the player's computer when DLSS INT8 is chosen,
+not in Clancy's zip, and loaded by CLANCY_DLSS_INT8: DLSSG for SM86
+(https://github.com/sdli1995/dlssg_for_sm86), release 0.4.3-bugfix2, by
+sdli1995. Its own code is under the MIT License, "Copyright (c) 2026
+sdli1995" (LICENSE.md in its release). Its release also carries, under
+their own terms and not relicensed by it: NVIDIA's DLSS Frame Generation,
+Super Resolution and Ray Reconstruction libraries, unmodified and signed by
+NVIDIA; kernel packs derived from NVIDIA's kernels and network weights,
+binary only; Intel's XeSS frame generation shaders and weights (MIT); and
+MFG-Unlocker's port of them (by Michael Robles, MIT). Its
+THIRD_PARTY_NOTICES.txt, installed beside it, lists them.
 
 Changes in this tree were made with Claude Code (https://claude.com/claude-code).
 
