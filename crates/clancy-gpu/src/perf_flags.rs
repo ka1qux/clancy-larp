@@ -37,8 +37,10 @@ pub(crate) fn copy_slab() -> bool {
 /// A submission that finds the most host lists in the air waits for fewer
 /// after it has let go of the submission lock (`CLANCY_MOST_WAIT_UNLOCKED`,
 /// on by default, `=0` waits with the lock held; `crate::host`
-/// `unlock_around`): the other queue's submissions, the present's copy and
-/// the fed heap's early copies need not stand behind that wait.
+/// `unlock_around`): the present's copy, the fed heap's early copies, the
+/// settles and the submissions that are waited for need not stand behind
+/// that wait. Submissions sent ahead still go one at a time up to the end
+/// of their wait (`LATE_ONE`), so the cap holds.
 #[inline]
 pub(crate) fn most_wait_unlocked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

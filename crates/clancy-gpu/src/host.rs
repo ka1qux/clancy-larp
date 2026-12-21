@@ -7604,6 +7604,48 @@ fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
 }
 
 static LINE: Mutex<Line> = Mutex::new(Line::new());
+
+/// Submissions sent ahead ([`Host::execute_late`]) one at a time, from
+/// their send to the end of their wait for fewer lists in the air, when
+/// that wait is made without the submission lock
+/// ([`crate::perf_flags::most_wait_unlocked`]): the cap of [`LATE_MOST`]
+/// then holds for them as it did with the lock held, and only the
+/// present's copy (one list) and what is not sent ahead go by meanwhile.
+static LATE_ONE: Mutex<()> = Mutex::new(());
+/// The most host lists seen in the air, and the times a submission waited
+/// for fewer.
+static LISTS_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MOST_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Lists past [`LATE_MOST`] that are said in the log.
+const MOST_SLACK: usize = 64;
+
+/// Whether `lists` in the air, with `peak` the most seen before, is a new
+/// peak past the cap and its slack, to be said in the log.
+fn past_the_cap(peak: usize, lists: usize) -> bool {
+    lists > peak && lists > LATE_MOST + MOST_SLACK && (peak <= LATE_MOST + MOST_SLACK || lists >= peak + MOST_SLACK)
+}
+
+/// `lists` host lists are in the air now.
+fn in_air(lists: usize) {
+    let peak = LISTS_PEAK.fetch_max(lists, Ordering::Relaxed);
+    if past_the_cap(peak, lists) {
+        tracing::warn!(
+            "submissions: {lists} host lists in the air, more than the {LATE_MOST} allowed; their descriptor slots and upload memory are held until they land (CLANCY_MOST_WAIT_UNLOCKED=0 waits with the submission lock held)"
+        );
+    }
+}
+
+/// A submission waits for fewer than [`LATE_MOST`] lists in the air: said
+/// the 1st, 2nd, 4th... time.
+fn most_wait() {
+    let n = MOST_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            "submissions: {LATE_MOST} host lists or more in the air; the submitting thread waits for fewer ({n} times so far, the most at once {})",
+            LISTS_PEAK.load(Ordering::Relaxed)
+        );
+    }
+}
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -8631,7 +8673,20 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
 
 #[cfg(test)]
 mod unlock_around_tests {
-    use super::unlock_around;
+    use super::{LATE_MOST, MOST_SLACK, past_the_cap, unlock_around};
+
+    #[test]
+    fn a_peak_past_the_cap_is_said_once_and_then_each_slack_further() {
+        let edge = LATE_MOST + MOST_SLACK;
+        assert!(!past_the_cap(0, LATE_MOST + 1));
+        assert!(!past_the_cap(0, edge));
+        assert!(past_the_cap(0, edge + 1));
+        assert!(past_the_cap(LATE_MOST, edge + 1));
+        assert!(!past_the_cap(edge + 1, edge + 2));
+        assert!(!past_the_cap(edge + 1, edge + 1));
+        assert!(past_the_cap(edge + 1, edge + 1 + MOST_SLACK));
+        assert!(!past_the_cap(edge + 50, edge + 10));
+    }
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
@@ -12761,6 +12816,8 @@ impl Host {
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
+        let ahead = crate::perf_flags::most_wait_unlocked();
+        let _one = ahead.then(|| LATE_ONE.lock().unwrap_or_else(|e| e.into_inner()));
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, true, false, queue, after)
@@ -12794,6 +12851,7 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += order.len();
+            in_air(*flying);
             items.push(Late::Run(Flight {
                 number: sent.number,
                 queue: sent.queue,
@@ -12820,9 +12878,9 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        let ahead = crate::perf_flags::most_wait_unlocked();
         unlock_around(submitted, ahead, || {
             if most {
+                most_wait();
                 // Until there are fewer, not until there are none.
                 line_wait(WHY_MOST, !ahead, |line| line.lists < LATE_MOST);
             }
@@ -12881,6 +12939,7 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += 1;
+            in_air(*flying);
             items.push(Late::Run(Flight {
                 number,
                 queue: sent.queue,
