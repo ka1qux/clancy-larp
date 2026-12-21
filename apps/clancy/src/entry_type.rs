@@ -77,6 +77,7 @@ const SIZED_AT: usize = 0x0F;
 static NONE: [u8; 16] = {
     let mut record = [0; 16];
     record[TYPE_AT] = NO_TYPE;
+    record[SIZED_AT] = 0;
     record
 };
 
