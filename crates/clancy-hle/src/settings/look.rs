@@ -259,6 +259,22 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     }
 }
 
+/// The menu's cost line of an option at its value `at`, an index as
+/// [`values_of`] counts: the default's own row, else the row of the value
+/// the layer's default is, else the option's row for any value.
+fn option_cost(def: &clancy_game::settings::Setting, at: usize) -> Option<String> {
+    let value = match at.checked_sub(1) {
+        Some(i) => def.choices.get(i).map(|c| c.text),
+        None => Some(
+            def.target
+                .layer_default()
+                .filter(|d| def.choices.iter().any(|c| c.text == *d))
+                .unwrap_or("default"),
+        ),
+    };
+    super::cost::note_for(def.key, value)
+}
+
 /// The row given its value `to`, an index as [`values_of`] counts.
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
@@ -808,6 +824,9 @@ fn view(s: &mut State) -> View {
             } else {
                 vec![t("look.console.next").to_owned()]
             };
+            // What the value under the cursor costs (the one chosen while no list is open).
+            let shown = s.menu.look.choosing.unwrap_or(at.index);
+            notes.extend(super::cost::note_for(o.key, o.values.get(shown).map(|v| v.0)));
             if super::extra::locked(i) {
                 notes.push(clancy_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             } else if super::extra::fixed(i) {
@@ -884,6 +903,9 @@ fn view(s: &mut State) -> View {
                 let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
                 notes.push(format!("	{}", t(key)));
             }
+            // What the value under the cursor costs (the one chosen while no list is open).
+            let shown = s.menu.look.choosing.unwrap_or(menu::index(opt.wanted));
+            notes.extend(option_cost(opt.def, shown));
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
             }
