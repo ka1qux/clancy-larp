@@ -2706,6 +2706,66 @@ mod queue_tests {
         release(array);
     }
 
+    /// The whole of it, on the pool's own threads: a pile of requests raises two workers above
+    /// normal at most, the helpers take some, every request is done, and all go back after.
+    #[test]
+    #[ignore = "sets the pool's variables for the process: run alone"]
+    #[cfg(windows)]
+    fn late_requests_raise_the_workers_and_let_them_down_after() {
+        for (key, value) in [("WORKERS", "3"), ("PRIORITY", "below"), ("LATE_BOOST", "1"), ("URGENT", "1"), ("HELPERS", "2")] {
+            // SAFETY: run alone, before any thread of the pool reads it.
+            unsafe { std::env::set_var(format!("CLANCY_DSTORAGE_{key}"), value) };
+        }
+        let data: Vec<u8> = (0..4u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 & 0x3f).collect();
+        let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut source = vec![0; c.zlib_compress_bound(data.len())];
+        let n = c.zlib_compress(&data, &mut source).unwrap();
+        const REQUESTS: usize = 200;
+        let mut out = vec![0u8; data.len() * REQUESTS];
+        let desc = QueueDesc { source_type: 0, capacity: 1000, priority: 2, name: std::ptr::null(), unknown: 1 };
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw), S_OK);
+        let queue: *mut Instance<Queue> = raw.cast();
+        let array = status_array_for_test(1);
+        for part in out.chunks_exact_mut(data.len()) {
+            enqueue_request(queue, &Request {
+                options: MEMORY_SOURCE | ZLIB, destination: part.as_mut_ptr().cast(), _page_offset: 0,
+                destination_size: data.len() as u32, source: source.as_ptr().cast(), offset: 0, source_size: n as u32,
+                intermediate_size: 0, tag: 0, name: std::ptr::null(),
+            });
+        }
+        enqueue_status(queue, array, 0);
+        let started = std::time::Instant::now();
+        while catchup::priorities_now().len() < 5 {
+            assert!(started.elapsed() < Duration::from_secs(60), "three workers and two helpers start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        submit(queue);
+        let started = std::time::Instant::now();
+        let mut seen = Vec::new();
+        while status_result(array, 0) == E_PENDING {
+            assert!(started.elapsed() < Duration::from_secs(60), "the requests are not done");
+            seen.push(catchup::priorities_now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(status_result(array, 0), S_OK);
+        assert!(out.chunks_exact(data.len()).all(|part| part == data));
+        let most = seen.iter().map(|p| p.iter().filter(|&&p| p == 1).count()).max().unwrap();
+        println!("{} ms, {} looks, above normal at once: {most}, last: {:?}", started.elapsed().as_millis(), seen.len(), seen.last());
+        assert!((1..=catchup::BOOSTED).contains(&most), "{most} above normal at once");
+        assert!(seen.iter().flatten().all(|p| (-1..=1).contains(p)));
+        // (On a busy PC the thread that lowers them may wait for its turn.)
+        let done = std::time::Instant::now();
+        while catchup::priorities_now() != [-1; 5] {
+            assert!(done.elapsed() < Duration::from_secs(10), "still raised: {:?}", catchup::priorities_now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("all back after {} ms", done.elapsed().as_millis());
+        close(queue);
+        release(queue);
+        release(array);
+    }
+
     #[test]
     fn reads_with_no_status_after_them_and_a_later_status_are_one_batch() {
         let array = status_array_for_test(1);

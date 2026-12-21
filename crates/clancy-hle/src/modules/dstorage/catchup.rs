@@ -119,6 +119,16 @@ enum Level {
     Above = 2,
 }
 
+impl Level {
+    fn of(number: u8) -> Level {
+        match number {
+            0 => Level::Base,
+            1 => Level::Normal,
+            _ => Level::Above,
+        }
+    }
+}
+
 /// The level for an oldest request (waiting or running) of `age`.
 fn wanted(policy: Policy, age: Option<Duration>) -> Level {
     match age {
@@ -128,10 +138,12 @@ fn wanted(policy: Policy, age: Option<Duration>) -> Level {
     }
 }
 
-/// Whether to go from `now` to `want`: up at once; down after [`HOLD`] at the
-/// level, or at once with no request left (`age` none).
+/// Whether to set the priorities for `want`, set for `now` before: up at once;
+/// down after [`HOLD`] at the level, or at once with no request left (`age`
+/// none); and where raised, again each [`HOLD`]: the oldest requests are other
+/// workers' by then, or a worker has started since.
 fn moves(now: Level, want: Level, held: Duration, age: Option<Duration>) -> bool {
-    want > now || want < now && (age.is_none() || held >= HOLD)
+    want > now || (want < now && age.is_none()) || (now > Level::Base && held >= HOLD)
 }
 
 /// Threads the pool may have: 64 workers and the helpers.
@@ -143,9 +155,16 @@ static RUNNING: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// Since when the oldest waiting request was submitted (0: none waits).
 /// Written under the scheduler's lock.
 static WAITING: AtomicU64 = AtomicU64::new(0);
-/// The level now, as [`LEVEL`]'s number, and since when, under its lock.
+/// The level the priorities were set for last, as its number, and when they
+/// were ([`clock`]): written under [`SETTING`], held while they are set.
 static NOW: AtomicU8 = AtomicU8::new(0);
-static LEVEL: Mutex<Option<(Level, u64)>> = Mutex::new(None);
+static SET_AT: AtomicU64 = AtomicU64::new(0);
+static SETTING: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// The calling worker's slot; none on another thread.
+    static OWN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
 /// `at` as microseconds of a clock of this module's own, never 0.
 fn clock(at: Instant) -> u64 {
@@ -159,11 +178,15 @@ pub(super) fn enter(slot: usize) {
     if !policy().raises() || slot >= SLOTS {
         return;
     }
+    OWN.set(Some(slot));
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThreadId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+        };
+        let rights = THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION;
         // SAFETY: a handle of the calling thread, kept for the process's life.
-        let handle = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+        let handle = unsafe { OpenThread(rights, 0, GetCurrentThreadId()) };
         HANDLES[slot].store(handle as isize, Ordering::Release);
     }
 }
@@ -213,20 +236,26 @@ pub(super) fn look() {
     let now = clock(Instant::now());
     let age = oldest.map(|since| Duration::from_micros(now.saturating_sub(since)));
     let want = wanted(policy, age);
-    if want as u8 == NOW.load(Ordering::Relaxed) {
+    let due = || {
+        let at = Level::of(NOW.load(Ordering::Relaxed));
+        let held = Duration::from_micros(now.saturating_sub(SET_AT.load(Ordering::Relaxed)));
+        moves(at, want, held, age).then_some(at)
+    };
+    if due().is_none() {
         return;
     }
-    let Ok(mut level) = LEVEL.try_lock() else { return };
-    let (at, since) = level.unwrap_or((Level::Base, 0));
-    if !moves(at, want, Duration::from_micros(now.saturating_sub(since)), age) {
-        return;
-    }
-    *level = Some((want, now));
+    let Ok(_setting) = SETTING.try_lock() else { return };
+    let Some(at) = due() else { return };
     NOW.store(want as u8, Ordering::Relaxed);
+    SET_AT.store(now, Ordering::Relaxed);
     let boosted = if want == Level::Above { oldest_running(&running) } else { Vec::new() };
     let base = super::worker_priority();
-    for (slot, handle) in HANDLES.iter().enumerate() {
-        let handle = handle.load(Ordering::Acquire);
+    let own = OWN.get();
+    // A worker that looks sets its own last: lowered before the others, it may
+    // get no processor to lower them.
+    let others = (0..SLOTS).filter(|&slot| Some(slot) != own);
+    for slot in others.chain(own) {
+        let handle = HANDLES[slot].load(Ordering::Acquire);
         if handle != 0 {
             set_priority(handle, priority_at(want, base, boosted.contains(&slot)));
         }
@@ -257,6 +286,19 @@ fn set_priority(handle: isize, priority: i32) {
     let _ = (handle, priority);
 }
 
+/// The workers' priorities as Windows has them now, for the test that runs
+/// them (`super::queue_tests`).
+#[cfg(all(test, windows))]
+pub(super) fn priorities_now() -> Vec<i32> {
+    HANDLES
+        .iter()
+        .map(|h| h.load(Ordering::Acquire))
+        .filter(|&h| h != 0)
+        // SAFETY: as in `set_priority`; the handles were opened to be asked too.
+        .map(|h| unsafe { windows_sys::Win32::System::Threading::GetThreadPriority(h as _) })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,7 +323,13 @@ mod tests {
         assert!(!moves(Level::Above, Level::Base, MS(49), Some(MS(1))));
         assert!(moves(Level::Above, Level::Base, MS(50), Some(MS(1))));
         assert!(moves(Level::Above, Level::Base, MS(0), None));
-        assert!(!moves(Level::Normal, Level::Normal, MS(900), Some(MS(9))));
+        // Nothing to set at the workers' own; where raised, the oldest are looked for again.
+        assert!(!moves(Level::Base, Level::Base, MS(900), Some(MS(1))));
+        assert!(!moves(Level::Above, Level::Above, MS(49), Some(MS(90))));
+        assert!(moves(Level::Above, Level::Above, MS(50), Some(MS(90))));
+        for level in [Level::Base, Level::Normal, Level::Above] {
+            assert_eq!(Level::of(level as u8), level);
+        }
     }
 
     #[test]
