@@ -686,14 +686,6 @@ pub(crate) fn purge_delay_set() -> Option<i64> {
 }
 
 fn main() -> Result<()> {
-    // Another clancy.exe crashed and waits for its dump: nothing else first.
-    #[cfg(windows)]
-    {
-        let args: Vec<_> = std::env::args_os().skip(1).collect();
-        if args.first().is_some_and(|a| a == clancy_loader::crashdump::HELPER) {
-            std::process::exit(clancy_loader::crashdump::helper(&args[1..]));
-        }
-    }
     let _ = PURGE_DELAY_SET.set(tune_mimalloc());
     agility::choose();
     clancy_core::logging::init();

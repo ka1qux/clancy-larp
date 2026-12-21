@@ -33,6 +33,12 @@ clancy-tracy.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
+# The crash dump's helper as shipped, beside DLLs that never start; its executable is the
+# crashed process.
+[[test]]
+name = "crash_helper"
+harness = false
+
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.

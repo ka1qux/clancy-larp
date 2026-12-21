@@ -1,5 +1,6 @@
 //! A crashed process and the helper that dumps it (`clancy_loader::crashdump`), both this
-//! executable: as the runtime, it starts itself with `crash-dump` when it crashes. The crash
+//! executable: it starts itself with `crash-dump` when it crashes, as the runtime starts
+//! `clancy-crash-dump.exe`. The crash
 //! happens with 150 threads that allocate without a pause, that allocate a little, that load
 //! and unload a library, or that sleep; however the dump goes, the process must end, soon and
 //! with its own exit code.
@@ -37,18 +38,18 @@ mod windows {
         match words.first().map(String::as_str) {
             Some(crashdump::HELPER) => std::process::exit(match std::env::var(HELPER_WAY).as_deref() {
                 // Hangs with the crashed process suspended, as the writer inside it did.
-                Ok("hangs") => crashdump::helper_with(&args[1..], 1_000, |t| {
+                Ok("hangs") => crashdump::helper_with(&args, 1_000, |t| {
                     suspend(t);
                     std::thread::sleep(Duration::from_secs(3600));
                     true
                 }),
                 // Is ended half way, the crashed process suspended.
-                Ok("dies") => crashdump::helper_with(&args[1..], 10_000, |t| {
+                Ok("dies") => crashdump::helper_with(&args, 10_000, |t| {
                     suspend(t);
                     std::process::abort()
                 }),
-                Ok("fails") => crashdump::helper_with(&args[1..], 10_000, |_| false),
-                _ => crashdump::helper(&args[1..]),
+                Ok("fails") => crashdump::helper_with(&args, 10_000, |_| false),
+                _ => crashdump::helper(&args),
             }),
             Some("victim") => victim(&words[1], &words[2], Path::new(&words[3])),
             _ => trials(words.first().and_then(|n| n.parse().ok()).unwrap_or(5)),
@@ -71,6 +72,7 @@ mod windows {
             fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
             fn FreeLibrary(module: *mut core::ffi::c_void) -> i32;
         }
+        crashdump::use_helper(std::env::current_exe().unwrap());
         clancy_loader::report_crashes();
         clancy_loader::log_crashes_to(dir.join("crashes.log"));
         for n in 0..THREADS {

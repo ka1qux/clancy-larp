@@ -73,16 +73,22 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        println!("cargo:rustc-link-arg-bin=clancy=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg-bin=clancy=/EXPORT:D3D12SDKPath,DATA");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
         // not while Windows starts the process: mods that read the host's
         // name then see `CLANCY_HOST_NAME` (`src/host_name.rs`).
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
+        println!("cargo:rustc-link-arg-bin=clancy=/DELAYLOAD:winmm.dll");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
-        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        println!("cargo:rustc-link-arg-bin=clancy=/DELAYLOAD:d3d12.dll");
+        println!("cargo:rustc-link-arg-bin=clancy=delayimp.lib");
+        // The crash dump's helper (`src/bin/clancy-crash-dump.rs`) imports only Windows' known
+        // DLLs and API sets: no DLL beside it is ever loaded into it, not even a
+        // `vcruntime140.dll`. The C runtime's own part is linked in; the UCRT stays the
+        // system's (an API set).
+        println!("cargo:rustc-link-arg-bin=clancy-crash-dump=/NODEFAULTLIB:vcruntime.lib");
+        println!("cargo:rustc-link-arg-bin=clancy-crash-dump=libvcruntime.lib");
     }
     // The build the command line and `zip-logs` name: the tag the checkout is
     // at, with -dirty for local changes (`git describe`);

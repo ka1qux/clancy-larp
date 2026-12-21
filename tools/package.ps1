@@ -5,6 +5,7 @@
     <Out>\Clancy.cmd                    opens it (launcher\; older launchers reopen by it)
     <Out>\nvidia-shader-heap.cmd        launcher\
     <Out>\bin\clancy.exe                 target\release\clancy.exe
+    <Out>\bin\clancy-crash-dump.exe      target\release\clancy-crash-dump.exe (writes a crash's dump)
     <Out>\bin\shader-replace\            target\shader-replace (both heap sizes)
     <Out>\bin\D3D12\                     to fill: the Agility SDK (below)
     <Out>\bin\fsr\                       optional: AMD FidelityFX (below)
@@ -30,6 +31,7 @@ param([Parameter(Mandatory = $true)][string]$Out, [string]$Approved)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $exe = Join-Path $repo 'target\release\clancy.exe'
+$crashDump = Join-Path $repo 'target\release\clancy-crash-dump.exe'
 $launcher = Join-Path $repo 'target\release\clancy-launcher.exe'
 $replace = Join-Path $repo 'target\shader-replace'
 if (-not (Test-Path -LiteralPath $exe)) { throw "no ${exe}: run 'cargo build --release -p clancy' first" }
@@ -59,7 +61,7 @@ if ($Approved) {
 
 $bin = Join-Path $Out 'bin'
 New-Item -ItemType Directory -Force $bin, (Join-Path $bin 'D3D12'), (Join-Path $bin 'fsr') | Out-Null
-Copy-Item -LiteralPath $exe -Destination $bin -Force
+Copy-Item -LiteralPath $exe, $crashDump -Destination $bin -Force
 $target = Join-Path $bin 'shader-replace'
 if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
 Copy-Item -LiteralPath $replace -Destination $target -Recurse

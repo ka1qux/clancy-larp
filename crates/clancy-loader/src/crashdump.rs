@@ -9,11 +9,11 @@
 //! other memory. The stacks can hold pieces of text (a path, a name, a
 //! variable's value).
 //!
-//! Another process writes it: `clancy.exe crash-dump ...` ([`helper`]),
-//! started at the crash. Writing a dump suspends every thread of the
-//! process dumped; done from inside, a suspended thread that holds the
-//! heap's or the loader's lock stops the writer for good, and the thread
-//! that counts the time with it. From outside:
+//! Another process writes it: `clancy-crash-dump.exe` beside `clancy.exe`
+//! ([`helper`]), started at the crash. Writing a dump suspends every thread
+//! of the process dumped; done from inside, a suspended thread that holds
+//! the heap's or the loader's lock stops the writer for good, and the
+//! thread that counts the time with it. From outside:
 //!
 //! * the helper counts the time ([`DEADLINE_MS`]) and at its end ends the
 //!   crashed process with the exit code it was going to have;
@@ -24,7 +24,17 @@
 //! * the helper is started by a thread made when the crash log is set, and
 //!   the crashed thread waits for it [`WAIT_MS`] at most, with nothing
 //!   suspended until the helper runs: a start that hangs (a heap broken
-//!   by the crash) costs the dump, not the end of the run.
+//!   by the crash) costs the dump, not the end of the run. A helper that
+//!   has not finished by then is ended; it is also in a job of the crashed
+//!   process's that ends it with that process: none is left behind, which
+//!   the launcher would take for the game;
+//! * the helper is a program of its own that imports only Windows' known
+//!   DLLs (`KnownDLLs`, which are never taken from the program's folder)
+//!   and API sets: a mod beside `clancy.exe` in `bin` (`dxgi.dll`,
+//!   `version.dll`, `winmm.dll`...) is never loaded into it;
+//! * it dumps only the process that started it: that process hands it a
+//!   handle to itself, inherited and named on its command line, and is its
+//!   parent; it is never opened by an id. It writes only a `crash.dmp`.
 //!
 //! One dump per run. The last run's dump is replaced only once the new one
 //! is whole; one larger than [`MAX_BYTES`] is not kept.
@@ -35,8 +45,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FILETIME, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, DuplicateHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, GetFileSizeEx,
@@ -51,12 +62,16 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories, SetDllDirectoryW,
+};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateEventW, CreateProcessW, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
-    GetExitCodeProcess, GetProcessTimes, HIGH_PRIORITY_CLASS, INFINITE, OpenProcess, PROCESS_ALL_ACCESS,
-    PROCESS_INFORMATION, STARTUPINFOW, SetEvent, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, TerminateProcess,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateEventW, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess, GetProcessId, HIGH_PRIORITY_CLASS,
+    INFINITE, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_BASIC_INFORMATION,
+    PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME,
+    PROCESS_TERMINATE, PROCESS_VM_READ, ResumeThread, STARTUPINFOEXW, SetEvent, SetThreadPriority,
+    THREAD_PRIORITY_TIME_CRITICAL, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// What goes in the dump: the threads with their stacks, their times and
@@ -74,8 +89,31 @@ const DEADLINE_MS: u32 = 10_000;
 /// [`DEADLINE_MS`], and its start.
 const WAIT_MS: u32 = 15_000;
 
-/// The first argument that makes `clancy.exe` the helper ([`helper`]).
+/// The helper's program, beside `clancy.exe`.
+pub const HELPER_EXE: &str = "clancy-crash-dump.exe";
+/// The helper's first argument ([`helper`]).
 pub const HELPER: &str = "crash-dump";
+/// The only file name the helper writes (with `.part` while it does).
+const DUMP_NAME: &str = "crash.dmp";
+/// What the helper may do to the crashed process: read it, suspend and
+/// end it, and put it in a job.
+const RIGHTS: u32 = PROCESS_QUERY_INFORMATION
+    | PROCESS_VM_READ
+    | PROCESS_DUP_HANDLE
+    | PROCESS_SUSPEND_RESUME
+    | PROCESS_TERMINATE
+    | PROCESS_SET_QUOTA;
+
+/// Another helper's program, for a test ([`use_helper`]).
+static HELPER_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Starts `path` as the helper instead of [`HELPER_EXE`] beside this program
+/// (a test, whose executable is its own helper). Call before the crash log
+/// is set.
+#[doc(hidden)]
+pub fn use_helper(path: std::path::PathBuf) {
+    let _ = HELPER_PATH.set(path);
+}
 
 /// The made-up exception codes a dump asked for without an exception
 /// carries (customer bit set, facility 0x0c1): a panic of ours, and a
@@ -134,11 +172,17 @@ pub(crate) fn prepare(path: &Path) {
     if !wanted(std::env::var_os("CLANCY_CRASH_MINIDUMP").as_deref()) {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
-        tracing::warn!("crash dump: clancy.exe's own path is not known; a crash will have no crash.dmp");
+    let helper = HELPER_PATH.get().cloned().or_else(|| Some(std::env::current_exe().ok()?.with_file_name(HELPER_EXE)));
+    let Some(helper) = helper.filter(|h| h.is_file()) else {
+        tracing::warn!(helper = HELPER_EXE, "crash dump: the helper program is not beside clancy.exe; a crash will have no crash.dmp");
         return;
     };
     let path = path.to_owned();
+    // A job that ends the helper when this process ends, however it ends.
+    let Some(job) = Job::new() else {
+        tracing::warn!("crash dump: no job for the helper; a crash will have no crash.dmp");
+        return;
+    };
     // SAFETY: two unnamed events, not signalled: auto-reset, manual-reset.
     let (ask, finished) = unsafe {
         (
@@ -158,7 +202,7 @@ pub(crate) fn prepare(path: &Path) {
             WaitForSingleObject(ask as HANDLE, INFINITE)
         };
         if asked == WAIT_OBJECT_0 {
-            OUTCOME.store(run_helper(&exe, &path), Ordering::Release);
+            OUTCOME.store(run_helper(&helper, &path, &job), Ordering::Release);
             // SAFETY: our event.
             unsafe { SetEvent(finished as HANDLE) };
         }
@@ -169,29 +213,21 @@ pub(crate) fn prepare(path: &Path) {
     }
 }
 
-/// When a process was made (`GetProcessTimes`), which with its id names it
-/// for good: an id alone is given again once the process is gone.
-///
-/// # Safety
-/// `process` is a handle that may be queried.
-unsafe fn made_at(process: HANDLE) -> Option<u64> {
-    let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
-    let [made, exit, kernel, user] = &mut times;
-    // SAFETY: the caller's handle and four structures to fill.
-    let ok = unsafe { GetProcessTimes(process, made, exit, kernel, user) } != 0;
-    ok.then(|| (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime))
-}
-
-/// Starts the helper for the crash noted, waits for it and returns its exit
-/// code (an [`Outcome`]).
-fn run_helper(exe: &Path, path: &Path) -> u32 {
-    // SAFETY: this process's own pseudo handle.
-    let made = unsafe { made_at(GetCurrentProcess()) }.unwrap_or(0);
+/// Starts the helper for the crash noted, waits for it ([`WAIT_MS`] at
+/// most, then ends it) and returns its exit code (an [`Outcome`]).
+fn run_helper(exe: &Path, path: &Path, job: &Job) -> u32 {
+    // The key to this process: a handle to it that only the helper inherits.
+    let mut own: HANDLE = std::ptr::null_mut();
+    // SAFETY: this process's pseudo handle, made into a real inheritable one.
+    let duplicated = unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &mut own, RIGHTS, 1, 0) };
+    if duplicated == 0 {
+        return Outcome::NotStarted as u32;
+    }
     let mut line = OsString::from("\"");
     line.push(exe);
     line.push(format!(
-        "\" {HELPER} {} {made} {} {} {} \"",
-        std::process::id(),
+        "\" {HELPER} {} {} {} {} \"",
+        own as usize,
         THREAD.load(Ordering::Acquire),
         POINTERS.load(Ordering::Acquire),
         EXIT_CODE.load(Ordering::Acquire),
@@ -199,36 +235,104 @@ fn run_helper(exe: &Path, path: &Path) -> u32 {
     line.push(path);
     line.push("\"");
     let (exe, mut line) = (wide(exe.as_os_str()), wide(&line));
+    // Room for one attribute: the handles inherited, ours alone.
+    let mut size = 0usize;
+    // SAFETY: asks the size of a list of one attribute.
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+    let mut list = vec![0u64; size.div_ceil(8)];
     // SAFETY: plain data.
-    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    startup.cb = size_of::<STARTUPINFOW>() as u32;
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.lpAttributeList = list.as_mut_ptr().cast();
     // SAFETY: plain data the call fills.
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: nul-ended texts (the command line writable, as the call asks),
-    // no handle inherited; the two handles are closed below.
+    // SAFETY: the list in a buffer of the size asked, our handle (alive until
+    // the helper is made), nul-ended texts (the command line writable, as the
+    // call asks); the handles made are closed below.
     unsafe {
-        let started = CreateProcessW(
-            exe.as_ptr(),
-            line.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS,
-            std::ptr::null(),
-            std::ptr::null(),
-            &startup,
-            &mut process,
-        );
-        if started == 0 {
+        let listed = InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &mut size) != 0
+            && UpdateProcThreadAttribute(
+                startup.lpAttributeList,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                (&raw const own).cast(),
+                size_of::<HANDLE>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ) != 0;
+        let started = listed
+            && CreateProcessW(
+                exe.as_ptr(),
+                line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup.StartupInfo,
+                &mut process,
+            ) != 0;
+        CloseHandle(own);
+        if !started {
             return Outcome::NotStarted as u32;
         }
+        // In the job before it runs a line of its own, or not at all.
+        if !job.take(process.hProcess) {
+            TerminateProcess(process.hProcess, Outcome::NotStarted as u32);
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+            return Outcome::NotStarted as u32;
+        }
+        ResumeThread(process.hThread);
         let mut code = Outcome::NotStarted as u32;
         if WaitForSingleObject(process.hProcess, WAIT_MS) == WAIT_OBJECT_0 {
             GetExitCodeProcess(process.hProcess, &mut code);
+        } else {
+            // Stuck before its own time counts (in a DLL's start) or past it.
+            TerminateProcess(process.hProcess, Outcome::TimedOut as u32);
+            code = Outcome::TimedOut as u32;
         }
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
         code
+    }
+}
+
+/// A job of this process's that ends what is in it when this process ends.
+struct Job(usize);
+
+impl Job {
+    fn new() -> Option<Self> {
+        // SAFETY: an unnamed job, not inherited; plain data of the size said.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0;
+            if !set {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job as usize))
+        }
+    }
+
+    /// Puts `process` in the job.
+    ///
+    /// # Safety
+    /// `process` is a process handle that allows it.
+    unsafe fn take(&self, process: HANDLE) -> bool {
+        // SAFETY: as the caller says; our job, kept open for the run.
+        unsafe { AssignProcessToJobObject(self.0 as HANDLE, process) != 0 }
     }
 }
 
@@ -331,8 +435,8 @@ unsafe fn dump_for(code: u32, exit_code: u32, info: Option<*const EXCEPTION_POIN
 /// The crash the helper was asked to dump, from its arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Asked {
-    pid: u32,
-    made: u64,
+    /// The handle to the crashed process it inherited, as a number.
+    process: usize,
     thread: u32,
     pointers: usize,
     exit_code: u32,
@@ -340,18 +444,49 @@ struct Asked {
 }
 
 impl Asked {
-    /// `<process> <made at> <thread> <exception pointers> <exit code> <path>`.
+    /// `crash-dump <process handle> <thread> <exception pointers> <exit code> <path>`:
+    /// the path a whole one, of a file named [`DUMP_NAME`].
     fn from(args: &[OsString]) -> Option<Self> {
-        let [pid, made, thread, pointers, exit_code, path] = args else { return None };
+        let [word, process, thread, pointers, exit_code, path] = args else { return None };
+        let path = std::path::PathBuf::from(path);
+        let named = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(DUMP_NAME));
+        if word != HELPER || !named || !path.is_absolute() {
+            return None;
+        }
         Some(Self {
-            pid: pid.to_str()?.parse().ok()?,
-            made: made.to_str()?.parse().ok()?,
+            process: process.to_str()?.parse().ok().filter(|&h| h != 0)?,
             thread: thread.to_str()?.parse().ok()?,
             pointers: pointers.to_str()?.parse().ok()?,
             exit_code: exit_code.to_str()?.parse().ok()?,
-            path: path.into(),
+            path,
         })
     }
+}
+
+/// The id of the process that started this one.
+fn parent_id() -> Option<u32> {
+    // SAFETY: plain data, filled by the call for this process.
+    unsafe {
+        let mut info: PROCESS_BASIC_INFORMATION = std::mem::zeroed();
+        let mut len = 0u32;
+        let status = NtQueryInformationProcess(
+            GetCurrentProcess(),
+            ProcessBasicInformation,
+            (&raw mut info).cast(),
+            size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+            &mut len,
+        );
+        (status >= 0).then(|| u32::try_from(info.InheritedFromUniqueProcessId).ok()).flatten()
+    }
+}
+
+/// The crashed process, if `handle` is one this process holds and its
+/// process is the one that started this one.
+fn crashed_process(handle: usize) -> Option<(HANDLE, u32)> {
+    let process = handle as HANDLE;
+    // SAFETY: a query of a handle, which fails for one that is no process's.
+    let pid = unsafe { GetProcessId(process) };
+    (pid != 0 && pid != unsafe { GetCurrentProcessId() } && Some(pid) == parent_id()).then_some((process, pid))
 }
 
 /// The crashed process as the helper's writer is given it.
@@ -378,15 +513,16 @@ pub fn helper(args: &[OsString]) -> i32 {
 pub fn helper_with(args: &[OsString], deadline_ms: u32, write: impl FnOnce(&Target) -> bool) -> i32 {
     // A fault of the helper ends it at once, with no dialog and no error
     // report: the crashed process is waiting.
-    // SAFETY: a plain setting of this process.
-    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
-    let Some(asked) = Asked::from(args) else { return Outcome::NotGuarded as i32 };
-    // SAFETY: opens the process by id; checked to be the one that asked.
-    let process = unsafe { OpenProcess(PROCESS_ALL_ACCESS, 0, asked.pid) };
-    // SAFETY: the handle just opened.
-    if process.is_null() || unsafe { made_at(process) } != Some(asked.made) {
-        return Outcome::NotGuarded as i32;
+    // Every DLL loaded later (DbgHelp's own, as it writes) only from
+    // Windows' folder: never one beside this program.
+    // SAFETY: plain settings of this process.
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        SetDllDirectoryW(windows_sys::w!(""));
     }
+    let Some(asked) = Asked::from(args) else { return Outcome::NotGuarded as i32 };
+    let Some((process, pid)) = crashed_process(asked.process) else { return Outcome::NotGuarded as i32 };
     let Some(guard) = Guard::over(process) else { return Outcome::NotGuarded as i32 };
 
     // Written beside the last dump, which it replaces once it is whole.
@@ -407,9 +543,10 @@ pub fn helper_with(args: &[OsString], deadline_ms: u32, write: impl FnOnce(&Targ
         if STATE.compare_exchange(RUNNING, EXPIRED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             // SAFETY: the crashed process's handle, a nul-ended path (a file
             // that may be deleted while open), and this process's own end.
+            // (The part first: the crashed process's end ends this one too.)
             unsafe {
-                TerminateProcess(target as HANDLE, exit_code);
                 DeleteFileW(late.as_ptr());
+                TerminateProcess(target as HANDLE, exit_code);
                 TerminateProcess(GetCurrentProcess(), Outcome::TimedOut as u32);
             }
         }
@@ -435,7 +572,7 @@ pub fn helper_with(args: &[OsString], deadline_ms: u32, write: impl FnOnce(&Targ
         guard.release();
         return Outcome::NotOpened as i32;
     }
-    let written = write(&Target { process, pid: asked.pid, thread: asked.thread, pointers: asked.pointers, file });
+    let written = write(&Target { process, pid, thread: asked.thread, pointers: asked.pointers, file });
     if STATE.compare_exchange(RUNNING, DONE, Ordering::AcqRel, Ordering::Acquire).is_err() {
         // The watch is ending both processes.
         loop {
@@ -582,15 +719,38 @@ mod tests {
     #[test]
     fn the_helper_takes_the_crash_whole_or_not_at_all() {
         let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
-        let asked = super::Asked::from(&args(&["7", "133", "9", "4096", "2289696773", r"C:\a b\crash.dmp"])).unwrap();
-        assert_eq!((asked.pid, asked.made, asked.thread, asked.pointers), (7, 133, 9, 4096));
+        let asked = super::Asked::from(&args(&["crash-dump", "44", "9", "4096", "2289696773", r"C:\a b\crash.dmp"])).unwrap();
+        assert_eq!((asked.process, asked.thread, asked.pointers), (44, 9, 4096));
         assert_eq!(asked.exit_code, 2_289_696_773);
         assert_eq!(asked.path, std::path::Path::new(r"C:\a b\crash.dmp"));
-        assert_eq!(super::Asked::from(&args(&["7", "133", "9", "4096", "3"])), None);
-        assert_eq!(super::Asked::from(&args(&["x", "133", "9", "4096", "3", "p"])), None);
-        // A process that is not the one that asked (its id given again) is left alone.
-        let own = std::process::id().to_string();
-        assert_eq!(super::helper(&args(&[&own, "1", "1", "0", "3", "nowhere.dmp"])), super::Outcome::NotGuarded as i32);
+        for bad in [
+            &["crash-dump", "44", "9", "4096", "3"][..],
+            &["crash-dump", "x", "9", "4096", "3", r"C:\crash.dmp"],
+            &["crash-dump", "0", "9", "4096", "3", r"C:\crash.dmp"],
+            &["other", "44", "9", "4096", "3", r"C:\crash.dmp"],
+            // Only a crash dump is written: never another file of the player's.
+            &["crash-dump", "44", "9", "4096", "3", r"C:\notes.txt"],
+            &["crash-dump", "44", "9", "4096", "3", r"C:\crash.dmp.txt"],
+            &["crash-dump", "44", "9", "4096", "3", "crash.dmp"],
+        ] {
+            assert_eq!(super::Asked::from(&args(bad)), None, "{bad:?}");
+        }
+        // A handle to a process that did not start this one is refused: this
+        // one's own, and one that is no process's.
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut own = std::ptr::null_mut();
+        // SAFETY: this process's pseudo handle made into a real one, closed below.
+        unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &mut own, 0, 0, DUPLICATE_SAME_ACCESS) };
+        assert_eq!(super::crashed_process(own as usize), None);
+        assert_eq!(super::crashed_process(0x7ffc), None);
+        let own_text = (own as usize).to_string();
+        let path = std::env::temp_dir().join("clancy-helper-refused").join("crash.dmp");
+        let path = path.to_string_lossy().into_owned();
+        assert_eq!(super::helper(&args(&["crash-dump", &own_text, "1", "0", "3", &path])), super::Outcome::NotGuarded as i32);
+        // SAFETY: the handle made above.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(own) };
+        assert_ne!(super::parent_id(), None);
     }
 
     #[test]
