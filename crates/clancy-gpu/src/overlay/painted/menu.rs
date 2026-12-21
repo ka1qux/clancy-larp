@@ -789,7 +789,15 @@ static POINTER: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 /// The pointer is at `at` of the card (none: off the window or no card): the overlay lights what
 /// is under it from the next present on, with nothing painted again. What is under it.
 pub fn hover(at: Option<(f32, f32)>) -> Option<Hit> {
-    *POINTER.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    // (The pointer's lock held while its light is made: a light made for an older place cannot
+    // be set after a newer one's, `relight`.)
+    let mut pointer = POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    *pointer = at;
+    light_at(at)
+}
+
+/// The light for the pointer at `at`, set; what is under it. Called with the pointer's lock held.
+fn light_at(at: Option<(f32, f32)>) -> Option<Hit> {
     let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let (hit, light) = match shown.as_ref() {
         Some(s) => {
@@ -820,10 +828,11 @@ fn light_of(s: &Shown, hit: Hit, (x, y): (f32, f32)) -> Option<super::super::Lig
     Some(super::super::Light { rect: (rx * k, ry * k, rw * k, rh * k), radius: radius * k, alpha })
 }
 
-/// The light at the pointer again, over a card painted anew (its parts may have moved).
+/// The light at the pointer again, over a card painted anew (its parts may have moved): at the
+/// place the pointer has while the lock is held, never an older one written back.
 fn relight() {
-    let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
-    hover(at);
+    let pointer = POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    light_at(*pointer);
 }
 
 fn hit_in(s: &Shown, (x, y): (f32, f32)) -> Option<Hit> {
@@ -1206,4 +1215,3 @@ pub(super) mod tests {
         assert_eq!(shown.hits.iter().filter(|(_, h)| matches!(h, Hit::Reset(_))).count(), 3);
     }
 }
-
