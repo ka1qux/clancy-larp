@@ -17152,8 +17152,8 @@ impl Meter {
         self.frames += 1;
         self.line_frames += 1;
         crate::metrics::presented(crate::frame::current());
-        crate::cpucounts::presented();
         crate::ab::presented(|_, _, _| {});
+        crate::cpucounts::presented();
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();

@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 199] = [
+const RUNTIME_ONLY: [&str; 200] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -513,12 +513,14 @@ const RUNTIME_ONLY: [&str; 199] = [
     // Processor time only: how a bind's tables are looked over (`crate::draw`), which threads
     // wait for a global block's table (`apps/clancy` `tablewriters`), how the table of ray
     // tracing's bottom levels is made again (`crate::rt`), which pages of a buffer object go up
-    // (`crate::pagesums`), and the counts of the four (`crate::cpucounts`).
+    // (`crate::pagesums`), the counts of the four (`crate::cpucounts`), and the measuring aid that
+    // changes them, and no other switch, while the title runs (`crate::ab`).
     "CLANCY_SLOT_VIEWS_SKIP",
     "CLANCY_GLOBAL_TABLE_LOCKS",
     "CLANCY_RT_LIVE_PAGES",
     "CLANCY_BUFOBJ_PAGES",
     "CLANCY_CPU_COUNTS",
+    "CLANCY_AB",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

@@ -1671,12 +1671,13 @@ struct LivePage {
 /// writing and taken with it locked for reading, so that no change is in the map and not here.
 /// Every such change, also one [`bottom`] calls none ([`BOTTOMS`] is not counted then, and
 /// [`live`] keeps its table): the pages made at the next count then name just what a whole
-/// table made at it would.
+/// table made at it would. Noted in every phase of a run that changes the switch
+/// (`CLANCY_AB`).
 static PAGES_CHANGED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// A bottom level at `at` came, went or was replaced (the caller has the map locked for writing).
 fn page_changed(at: u64) {
-    if cfg!(test) || crate::perf_flags::rt_live_pages() {
+    if cfg!(test) || crate::perf_flags::rt_live_pages_ever() {
         PAGES_CHANGED.lock().unwrap_or_else(|e| e.into_inner()).insert(at >> LIVE_PAGE_SHIFT);
     }
 }
