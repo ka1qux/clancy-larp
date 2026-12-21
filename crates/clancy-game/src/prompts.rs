@@ -1264,6 +1264,92 @@ pub(crate) struct Exported {
     pub(crate) numbers: u64,
 }
 
+/// The names the live icons' frame handler uses.
+#[derive(Clone, Copy)]
+struct FrameNames {
+    domain: u32,
+    current_domain: u32,
+    get_definition: u32,
+    probe: u32,
+    visible: u32,
+}
+
+/// clancyFrame(event): the look picked now is the marker the probe gives;
+/// each look's instance (`slots`, one per marker of `markers`, the title's
+/// own first) is visible when it is that look's, the title's own also when
+/// the probe gives no alternate marker. One lookup a frame whatever the
+/// number of looks; a comparison and a `visible` set for each.
+fn frame_handler(names: FrameNames, slots: &[u32], markers: &[u32]) -> Code {
+    let mut code = Code::new()
+        .getlocal(0)
+        .pushscope()
+        .getlex(names.domain)
+        .getproperty(names.current_domain)
+        .pushstring(names.probe)
+        .callproperty(names.get_definition, 1)
+        .setlocal(2);
+    for look in 1..slots.len() {
+        code = code
+            .getlocal(0)
+            .getproperty(slots[look])
+            .getlocal(2)
+            .getlex(markers[look])
+            .strictequals()
+            .setproperty(names.visible);
+    }
+    code = code.getlocal(0).getproperty(slots[0]).pushtrue();
+    for &marker in &markers[1..] {
+        code = code.getlocal(2).getlex(marker).strictequals().not().bitand();
+    }
+    code.convert_b().setproperty(names.visible).returnvoid()
+}
+
+#[cfg(test)]
+mod frame_handler_tests {
+    use super::{FrameNames, LOOKS, frame_handler};
+
+    /// The handler's instructions, by opcode: those it writes, with the
+    /// count of their operands (each one byte here, every name being small).
+    fn instructions(code: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < code.len() {
+            let op = code[at];
+            let operands = match op {
+                0xD0..=0xD3 | 0xD4..=0xD7 | 0x30 | 0x26 | 0x96 | 0xA8 | 0x76 | 0xAC | 0x47 => 0,
+                0x2C | 0x60 | 0x66 | 0x61 => 1,
+                0x46 => 2,
+                other => panic!("opcode {other:#x}"),
+            };
+            out.push(op);
+            at += 1 + operands;
+        }
+        out
+    }
+
+    fn handler(looks: usize) -> Vec<u8> {
+        let names = FrameNames { domain: 1, current_domain: 2, get_definition: 3, probe: 4, visible: 5 };
+        let slots: Vec<u32> = (10..10 + looks as u32).collect();
+        let markers: Vec<u32> = (40..40 + looks as u32).collect();
+        instructions(&frame_handler(names, &slots, &markers).0)
+    }
+
+    #[test]
+    fn the_frame_handler_grows_by_eleven_instructions_a_look_with_one_lookup() {
+        // 13 instructions and 11 per look past the title's own: 46 with the
+        // 4 looks of 1.11, 79 with the 7 of 2.0.
+        for looks in 1..=LOOKS.len() {
+            let ops = handler(looks);
+            assert_eq!(ops.len(), 13 + 11 * (looks - 1), "{looks} looks");
+            // One `getDefinition` a frame, whatever the number of looks.
+            assert_eq!(ops.iter().filter(|&&op| op == 0x46).count(), 1, "{looks} looks");
+            // A `visible` set for each look.
+            assert_eq!(ops.iter().filter(|&&op| op == 0x61).count(), looks, "{looks} looks");
+        }
+        assert_eq!((handler(4).len(), handler(LOOKS.len()).len()), (46, 79));
+    }
+}
+
 /// Defines the live icon classes in `abc`: the markers, the base, and for
 /// each number of `numbers` a live class whose instances hold an instance
 /// of that icon in each look (`classes`: the class of each look of
@@ -1342,31 +1428,11 @@ fn live_classes(
         locals: LOOKS.len() as u32 + 1,
         code,
     };
-    // clancyFrame(event): the look picked now is the marker the probe gives;
-    // each look's instance is visible when it is that look's, the Xbox one
-    // also when the probe gives no alternate marker.
-    let mut code = Code::new()
-        .getlocal(0)
-        .pushscope()
-        .getlex(domain)
-        .getproperty(current_domain)
-        .pushstring(probe)
-        .callproperty(get_definition, 1)
-        .setlocal(2);
-    for look in 1..LOOKS.len() {
-        code = code
-            .getlocal(0)
-            .getproperty(slots[look])
-            .getlocal(2)
-            .getlex(markers[look])
-            .strictequals()
-            .setproperty(visible);
-    }
-    code = code.getlocal(0).getproperty(slots[0]).pushtrue();
-    for &marker in &markers[1..] {
-        code = code.getlocal(2).getlex(marker).strictequals().not().bitand();
-    }
-    code = code.convert_b().setproperty(visible).returnvoid();
+    let code = frame_handler(
+        FrameNames { domain, current_domain, get_definition, probe, visible },
+        &slots,
+        &markers,
+    );
     let on_frame = Body {
         parameters: 1,
         max_stack: 6,
@@ -2201,6 +2267,46 @@ mod tests {
                 String::from_utf8_lossy(word)
             );
         }
+    }
+
+    /// The load-time cost of `auto`: drawing every look and combining them,
+    /// with the 4 looks of 1.11 and the 7 of 2.0, on the fixture icon movie
+    /// (smaller than the title's). A measurement, not a check: run alone,
+    /// `cargo test --release -p clancy-game -- --ignored --nocapture auto_cost`.
+    #[test]
+    #[ignore = "a measurement; run alone"]
+    fn auto_cost_of_drawing_and_combining_the_looks() {
+        use std::time::{Duration, Instant};
+
+        use super::playstation::tests::title_like;
+        use super::{Style, with_alternates};
+
+        let own = title_like();
+        let time = |styles: &[Style]| -> (Duration, usize) {
+            let mut runs: Vec<(Duration, usize)> = (0..25)
+                .map(|_| {
+                    let start = Instant::now();
+                    let drawn: Vec<(Option<Style>, Vec<u8>)> =
+                        styles.iter().map(|&style| (Some(style), style.redraw(&own, &square).unwrap())).collect();
+                    let mut looks: Vec<(Option<Style>, &[u8])> = vec![(None, &own)];
+                    looks.extend(drawn.iter().map(|(style, bytes)| (*style, bytes.as_slice())));
+                    let (combined, _) = with_alternates(&own, &looks, true).unwrap();
+                    (start.elapsed(), combined.len())
+                })
+                .collect();
+            runs.sort();
+            runs[runs.len() / 2]
+        };
+        let four = time(&Style::ALL[..3]);
+        let seven = time(&Style::ALL);
+        println!(
+            "auto cost (median of 25): 4 looks {:?}, {} bytes; 7 looks {:?}, {} bytes; movie {} bytes",
+            four.0,
+            four.1,
+            seven.0,
+            seven.1,
+            own.len()
+        );
     }
 
     #[test]

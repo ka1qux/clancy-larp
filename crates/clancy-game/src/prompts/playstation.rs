@@ -15,7 +15,8 @@
 //! sticks' directions keep their pictures.
 //!
 //! The PS4 look ([`playstation4`]) is the same but for the face symbols,
-//! drawn in a DualShock 4's colours, and Options, a pill reading OPTIONS.
+//! drawn in a DualShock 4's colours. Its Options keeps the PS5's picture:
+//! a pill reading OPTIONS would be 4 to 5 pixels tall in a prompt.
 //! The geometry here also serves the other pads' looks (`super::nintendo`,
 //! `super::xbox`).
 
@@ -93,12 +94,8 @@ const PS4_CROSS: [u8; 4] = [0x3F, 0x7F, 0xD9, 0xFF];
 const PS4_CIRCLE: [u8; 4] = [0xE2, 0x46, 0x3F, 0xFF];
 const PS4_SQUARE: [u8; 4] = [0xD6, 0x67, 0xB4, 0xFF];
 const PS4_TRIANGLE: [u8; 4] = [0x1D, 0xB3, 0x86, 0xFF];
-/// A pill with a word on it (the DualShock 4's Options), as shares of the
-/// frame: its width, and its height as a share of its width; the room of
-/// the word, as shares of the pill's width and height.
-const LABEL_PILL: [f64; 2] = [1.0, 0.42];
-const LABEL_LETTERING: [f64; 2] = [0.86, 0.56];
-/// The lettering on a coloured face button (Xbox 360).
+/// The lettering on a coloured face button (Xbox 360): white, black where
+/// white does not stand out on its disc ([`gem_letters`]).
 const GEM_LETTERS: [u8; 4] = [0xFF; 4];
 /// A Back or Start arrow's width, as a share of the frame, and its height
 /// as a share of its width.
@@ -134,9 +131,7 @@ pub(super) enum Redraw {
     /// The back shape becomes a plain disc and the front shape an arrow
     /// pointing this way; the shapes between go (Xbox 360 Back and Start).
     Pointer(Side),
-    /// The back shape becomes a pill in the frame's colour and the front
-    /// shape the word on it; the shapes between go (PS4 Options).
-    Label(&'static str),
+
     /// Replace a face letter, retaining its original disc.
     FaceLabel(&'static str),
     /// A labelled round button (Switch Plus/Minus).
@@ -188,7 +183,7 @@ fn redraw(controls: &'static [PadControl]) -> Option<Redraw> {
 }
 
 /// What an icon becomes in the PS4 look: [`redraw`]'s, the face symbols in
-/// the DualShock 4's colours and Options a pill reading OPTIONS.
+/// the DualShock 4's colours.
 fn redraw4(controls: &'static [PadControl]) -> Option<Redraw> {
     use PadControl as C;
     Some(match controls {
@@ -196,7 +191,6 @@ fn redraw4(controls: &'static [PadControl]) -> Option<Redraw> {
         [C::B] => Redraw::FaceIn(Symbol::Circle, PS4_CIRCLE),
         [C::X] => Redraw::FaceIn(Symbol::Square, PS4_SQUARE),
         [C::Y] => Redraw::FaceIn(Symbol::Triangle, PS4_TRIANGLE),
-        [C::Menu] => Redraw::Label("OPTIONS"),
         _ => return redraw(controls),
     })
 }
@@ -644,6 +638,16 @@ fn tag_fill(letters: [u8; 4], colours: &[[u8; 4]]) -> [u8; 4] {
     }
 }
 
+/// The colour of a letter on a disc of `disc`: [`GEM_LETTERS`] where it
+/// stands out ([`READABLE`]), else black.
+pub(super) fn gem_letters(disc: [u8; 4]) -> [u8; 4] {
+    if (lightness(disc) - lightness(GEM_LETTERS)).abs() >= READABLE {
+        GEM_LETTERS
+    } else {
+        [0, 0, 0, 0xFF]
+    }
+}
+
 /// The least difference in [`lightness`] lettering is read on.
 const READABLE: f64 = 96.0;
 
@@ -690,7 +694,7 @@ fn redrawn(
             let room = [center[0] - half, center[1] - half, center[0] + half, center[1] + half];
             let mut bodies = vec![
                 gfx::shape(back, colour, &rounded(&[circle(center, across / 2.0, true)]))?,
-                gfx::shape(front, GEM_LETTERS, &rounded(&lettering(text, glyphs, room)?.concat()))?,
+                gfx::shape(front, gem_letters(colour), &rounded(&lettering(text, glyphs, room)?.concat()))?,
             ];
             bodies.extend(between().collect::<Option<Vec<_>>>()?);
             bodies
@@ -700,19 +704,6 @@ fn redrawn(
             let mut bodies = vec![
                 gfx::shape(back, tag_fill(rgba, &[frame_rgba]), &rounded(&[circle(center, across / 2.0, true)]))?,
                 drawn(&[pointer(center, across * POINTER_WIDTH, side)])?,
-            ];
-            bodies.extend(between().collect::<Option<Vec<_>>>()?);
-            bodies
-        }
-        Redraw::Label(text) => {
-            let [x, y] = middle(frame);
-            let width = across * LABEL_PILL[0];
-            let height = width * LABEL_PILL[1];
-            let pill = rounded_box([x, y], [width / 2.0, height / 2.0], height / 2.0);
-            let [w, h] = [width * LABEL_LETTERING[0] / 2.0, height * LABEL_LETTERING[1] / 2.0];
-            let mut bodies = vec![
-                gfx::shape(back, frame_rgba, &rounded(&[pill]))?,
-                drawn(&lettering(text, glyphs, [x - w, y - h, x + w, y + h])?.concat())?,
             ];
             bodies.extend(between().collect::<Option<Vec<_>>>()?);
             bodies
@@ -861,7 +852,7 @@ pub(crate) fn playstation(
 }
 
 /// `movie` with PS4 symbols in the known icons: [`playstation`]'s, the face
-/// symbols in the DualShock 4's colours and Options a pill reading OPTIONS.
+/// symbols in the DualShock 4's colours.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws the symbols")
@@ -870,7 +861,7 @@ pub(crate) fn playstation4(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    redraw_as(movie, glyph, "LR123OPTINS", "PS4", redraw4)
+    redraw_as(movie, glyph, "LR123", "PS4", redraw4)
 }
 
 /// Shared frame-preserving geometry for controller labels and symbols.
@@ -1375,7 +1366,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ps4_draws_the_face_symbols_in_their_colours_and_options_as_a_pill() {
+    fn ps4_draws_the_face_symbols_in_their_colours_and_the_rest_as_the_ps5() {
         use super::{PS4_CIRCLE, PS4_CROSS, PS4_SQUARE, PS4_TRIANGLE, playstation4};
         use PadControl as C;
         let own = title_like();
@@ -1387,28 +1378,27 @@ pub(crate) mod tests {
             // The PS5's symbol, in another colour.
             assert_eq!((four.low, four.high), (five.low, five.high), "{control:?}");
         }
-        // Options: a pill as wide as the frame, 42% as tall, in the frame's
-        // colour, with the word inside it in the letters' colour.
-        let menu = front(C::Menu);
-        let pill = look(&ps4, menu - 2).unwrap();
-        assert_eq!(pill.rgba, Some(WHITE));
-        assert!(pill.low.x.abs() <= 2 && (pill.high.x - 1280).abs() <= 2, "{pill:?}");
-        assert!((pill.high.y - pill.low.y - 538).abs() <= 2, "{pill:?}");
-        let word = look(&ps4, menu).unwrap();
-        assert_eq!(word.rgba, Some(LETTERS));
-        assert!(word.low.x > pill.low.x && word.high.x < pill.high.x, "{word:?}");
-        assert!(word.low.y > pill.low.y && word.high.y < pill.high.y, "{word:?}");
-        let gone = look(&ps4, menu - 1).unwrap();
-        assert_eq!((gone.low, gone.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
-        // Every other icon is drawn as for the PS5.
+        // Every other icon, Options included, is drawn as for the PS5.
         for (number, shapes) in known_icons() {
-            if matches!(controls(number), Some([C::A | C::B | C::X | C::Y | C::Menu])) {
+            if matches!(controls(number), Some([C::A | C::B | C::X | C::Y])) {
                 continue;
             }
             for &shape in &shapes {
                 assert_eq!(look(&ps4, shape), look(&ps5, shape), "icon {number} shape {shape}");
             }
         }
+    }
+
+    #[test]
+    fn a_gem_letter_is_white_where_it_stands_out_else_black() {
+        use super::gem_letters;
+        const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
+        // The Xbox 360 colours: white on green, red and blue; black on yellow.
+        assert_eq!(gem_letters([0x5D, 0xA8, 0x32, 0xFF]), WHITE);
+        assert_eq!(gem_letters([0xD9, 0x30, 0x2A, 0xFF]), WHITE);
+        assert_eq!(gem_letters([0x1E, 0x6F, 0xC8, 0xFF]), WHITE);
+        assert_eq!(gem_letters([0xE0, 0xA0, 0x10, 0xFF]), BLACK);
+        assert_eq!(gem_letters(WHITE), BLACK);
     }
 
     #[test]

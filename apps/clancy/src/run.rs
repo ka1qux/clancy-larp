@@ -915,7 +915,9 @@ fn auto_prompt_style() -> Option<clancy_game::prompts::Style> {
 /// apart by its look; until any input, `at_start`. A pad not told apart
 /// (an XInput pad, another SDL pad) keeps a PS5, PS4 or Steam Deck look
 /// chosen at the start (a remapper or Steam Input shows that pad as an
-/// XInput one), else shows the stock Xbox prompts.
+/// XInput one), else shows the stock Xbox prompts. So does a pad with an
+/// Xbox 360 id: the virtual 360 pad a PlayStation pad's remapper makes has
+/// one, and is read beside the PlayStation pad itself.
 fn follow_last_input(
     last: Option<clancy_hle::modules::gameinput::LastInput>,
     at_start: Option<clancy_game::prompts::Style>,
@@ -928,10 +930,15 @@ fn follow_last_input(
         Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
         Some(LastInput::PlayStation4Pad) => Some(Style::PlayStation4),
         Some(LastInput::NintendoPad) => Some(Style::Nintendo),
-        Some(LastInput::Xbox360Pad) => Some(Style::Xbox360),
         Some(LastInput::SteamDeckPad) => Some(Style::SteamDeck),
-        Some(LastInput::Pad) => at_start
-            .filter(|style| matches!(style, Style::PlayStation | Style::PlayStation4 | Style::SteamDeck)),
+        Some(input @ (LastInput::Pad | LastInput::Xbox360Pad)) => {
+            let kept = at_start
+                .filter(|style| matches!(style, Style::PlayStation | Style::PlayStation4 | Style::SteamDeck));
+            match input {
+                LastInput::Xbox360Pad => kept.or(Some(Style::Xbox360)),
+                _ => kept,
+            }
+        }
     }
 }
 
@@ -1046,7 +1053,6 @@ mod prompt_style_tests {
                 (LastInput::PlayStationPad, Style::PlayStation),
                 (LastInput::PlayStation4Pad, Style::PlayStation4),
                 (LastInput::NintendoPad, Style::Nintendo),
-                (LastInput::Xbox360Pad, Style::Xbox360),
                 (LastInput::SteamDeckPad, Style::SteamDeck),
             ] {
                 assert_eq!(follow_last_input(Some(input), at_start), Some(style), "{input:?} {at_start:?}");
@@ -1056,6 +1062,13 @@ mod prompt_style_tests {
             assert_eq!(
                 follow_last_input(Some(LastInput::Pad), at_start),
                 at_start.filter(|_| kept),
+                "{at_start:?}"
+            );
+            // So does a pad with an Xbox 360 id (a remapper's virtual 360 pad beside
+            // the PlayStation pad); otherwise it shows the 360 look.
+            assert_eq!(
+                follow_last_input(Some(LastInput::Xbox360Pad), at_start),
+                if kept { at_start } else { Some(Style::Xbox360) },
                 "{at_start:?}"
             );
         }

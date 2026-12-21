@@ -278,8 +278,8 @@ mod tests {
     #[test]
     fn the_host_font_has_every_pad_button_label() {
         let fonts = Fonts::open();
-        // Nintendo, PS5 and PS4 (OPTIONS), Xbox 360 and Steam Deck.
-        for character in "BAYXLRZ+-123OPTIONS".chars() {
+        // Nintendo, PS5 and PS4, Xbox 360 and Steam Deck.
+        for character in "BAYXLRZ+-123".chars() {
             let glyph = fonts.glyph(character).unwrap_or_else(|| panic!("{character}"));
             assert!(!glyph.contours.is_empty(), "{character}");
         }

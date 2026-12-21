@@ -2040,6 +2040,8 @@ mod host {
         xinput: [Option<XINPUT_STATE>; PADS],
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
+        /// The model of each pad of `ps_cache`, by its id.
+        ps_models: Vec<(u64, super::playstation::Sony)>,
     }
 
     impl Source for Host {
@@ -2060,8 +2062,9 @@ mod host {
             if slot == 0 {
                 if super::playstation::mode() == super::playstation::Mode::Off {
                     self.ps_cache.clear();
+                    self.ps_models.clear();
                 } else {
-                    super::playstation::pads_into(&mut self.ps_cache);
+                    super::playstation::pads_into(&mut self.ps_cache, &mut self.ps_models);
                 }
                 self.xinput = super::playstation::read_xinput_slots(
                     |i| xinput_state(i, &mut self.packets),
@@ -2084,7 +2087,8 @@ mod host {
                 ps_slot(slot, ps_id);
                 observe_host_pad(slot, &ps_pad);
                 if ps_pad.pressed() {
-                    note_input(match super::playstation::model(ps_id) {
+                    let model = self.ps_models.iter().find(|&&(id, _)| id == ps_id).map(|&(_, model)| model);
+                    note_input(match model {
                         Some(super::playstation::Sony::DualShock4) => LastInput::PlayStation4Pad,
                         _ => LastInput::PlayStationPad,
                     });

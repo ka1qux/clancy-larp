@@ -3,7 +3,8 @@
 //! `platform_xbsx`, Series 1.0.2.1).
 //!
 //! Xbox 360: A, B, X and Y become discs in the 360 pad's colours (green,
-//! red, blue, yellow) with a white letter, and View and Menu its Back and
+//! red, blue, yellow) with a white letter (black on yellow, where white does
+//! not stand out), and View and Menu its Back and
 //! Start, a plain disc with an arrow pointing left or right. The shoulders,
 //! triggers, sticks and the direction pad keep the title's pictures, which
 //! read alike on both pads.
@@ -97,13 +98,17 @@ mod tests {
     }
 
     #[test]
-    fn xbox_360_face_buttons_are_coloured_discs_with_white_letters() {
+    fn xbox_360_face_buttons_are_coloured_discs_with_readable_letters() {
         let drawn = xbox360(&title_like(), &glyph).unwrap();
         let movie = Movie::parse(&drawn).unwrap();
+        const WHITE: [u8; 4] = [0xFF; 4];
+        const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
         // Fixture icon n has its back shape at 100*n and its front at 100*n + 2.
-        for (icon, letter, colour) in [(30, 'A', GREEN), (31, 'B', RED), (32, 'X', BLUE), (33, 'Y', YELLOW)] {
+        for (icon, letter, colour, letters) in
+            [(30, 'A', GREEN, WHITE), (31, 'B', RED, WHITE), (32, 'X', BLUE, WHITE), (33, 'Y', YELLOW, BLACK)]
+        {
             assert_eq!(movie.shape_look(100 * icon).unwrap().rgba, Some(colour), "icon {icon}");
-            assert_eq!(movie.shape_look(100 * icon + 2).unwrap().rgba, Some([0xFF; 4]), "icon {icon}");
+            assert_eq!(movie.shape_look(100 * icon + 2).unwrap().rgba, Some(letters), "icon {icon}");
             assert_letter(&movie, 100 * icon + 2, letter);
         }
     }
