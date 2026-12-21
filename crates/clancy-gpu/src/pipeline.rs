@@ -1568,7 +1568,8 @@ pub(crate) fn waited_and_made() -> (u64, u64) {
 
 pub use make::configure_graphics_pipeline_residency;
 pub(crate) use make::{
-    CardWaitFeed, SystemCommit, card_stall_feeds_until, card_wait_feeds, shader_threads_limit, total_ram_gib, world_phases_built,
+    CardWaitFeed, SystemCommit, card_stall_feeds_until, card_wait_feeds, shader_threads_limit, total_ram_gib,
+    worker_load, world_phases_built,
 };
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title

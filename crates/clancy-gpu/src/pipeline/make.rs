@@ -1951,6 +1951,13 @@ pub(crate) fn making_now() -> u64 {
     BUSY.load(Ordering::Relaxed) + HERE_NOW.load(Ordering::Relaxed)
 }
 
+/// The workers making a pipeline now, the workers there are now (fewer once
+/// a hold's extra ones left, [`leaves`]) and the title threads making one
+/// themselves ([`claim`]).
+pub(crate) fn worker_load() -> [u64; 3] {
+    [BUSY.load(Ordering::Relaxed), WORKERS.load(Ordering::Relaxed), HERE_NOW.load(Ordering::Relaxed)]
+}
+
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
 const LASTING_FRAME: Duration = Duration::from_secs(4);
 
@@ -3255,6 +3262,13 @@ fn worker_count() -> (usize, usize) {
     SHADER_THREADS_SHOWN.store(limit.limit().unwrap_or(0), Ordering::Relaxed);
     tracing::info!("{}", shader_threads_line(raw.as_deref(), limit, preload.is_some(), &d));
     tracing::info!(workers = d.workers, while_held = d.while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    if hydrate::left_out_by_workers(d.workers) {
+        tracing::warn!(
+            workers = d.workers,
+            "pipelines: idle making of released ones from their blobs off (CLANCY_PSO_IDLE_HYDRATE): it runs on a \
+             second pipeline worker, and CLANCY_SHADER_THREADS or CLANCY_PRELOAD_THREADS leaves one"
+        );
+    }
     (d.workers, d.while_held)
 }
 

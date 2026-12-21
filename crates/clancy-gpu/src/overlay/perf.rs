@@ -286,6 +286,10 @@ pub(super) struct Figures {
     pub vram: Option<Vram>,
     /// Host pipelines made, loaded, being made and waiting ([`crate::pipeline::host_counts`]).
     pub pipelines: [u64; 4],
+    /// Under `CLANCY_SHADER_THREADS`: the workers making a pipeline, the
+    /// workers there are and the title threads making one themselves
+    /// ([`crate::pipeline::worker_load`]); `None` without a limit.
+    pub workers: Option<[u64; 3]>,
     pub warp: Option<crate::latewarp::PanelStatus>,
     /// Anti-Lag 2: whether it runs (else paused) and the frames it paced.
     pub antilag: Option<(bool, u64)>,
@@ -387,6 +391,34 @@ pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f
     Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
 }
 
+/// The compiling row's count of pipelines being made now, in both panels.
+/// `making`: by workers and title threads together. Under
+/// `CLANCY_SHADER_THREADS` (`workers`: [`Figures::workers`]) the workers
+/// busy out of the workers there are, the title threads making their own
+/// apart: `3/4`, `3/4 +1`.
+pub(super) fn making_now(making: u64, workers: Option<[u64; 3]>) -> String {
+    match workers {
+        None => making.to_string(),
+        // (Read one by one: a worker counted busy as it ends is not shown past the count.)
+        Some([busy, there, title]) if title > 0 => format!("{}/{there} +{title}", busy.min(there)),
+        Some([busy, there, _]) => format!("{}/{there}", busy.min(there)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_compiling_count_shows_workers_out_of_those_there_under_a_limit() {
+    // No limit: as before, workers and title threads together.
+    assert_eq!(making_now(5, None), "5");
+    // Under a limit: busy workers out of the workers there are, never past them.
+    assert_eq!(making_now(4, Some([4, 4, 0])), "4/4");
+    assert_eq!(making_now(3, Some([3, 3, 0])), "3/3");
+    assert_eq!(making_now(5, Some([5, 4, 0])), "4/4");
+    // A title thread making its own is shown apart, not as a fifth worker.
+    assert_eq!(making_now(5, Some([4, 4, 1])), "4/4 +1");
+    assert_eq!(making_now(1, Some([0, 3, 1])), "0/3 +1");
+}
+
 #[cfg(test)]
 #[test]
 fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
@@ -409,7 +441,7 @@ mod sampler {
     use std::time::{Duration, Instant};
 
     use super::super::{Band, Panel, Row, Span, Tone};
-    use super::{BUSY, COPIED, Figures, Ordering, PRESENTS, Pools, Size, TOGGLES, UNNAMED, session, toggles, unpack};
+    use super::{BUSY, COPIED, Figures, Ordering, PRESENTS, Pools, Size, TOGGLES, UNNAMED, making_now, session, toggles, unpack};
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -665,6 +697,7 @@ mod sampler {
                 commit: crate::host::private_bytes(),
                 vram,
                 pipelines: crate::pipeline::host_counts(),
+                workers: crate::pipeline::shader_threads_limit().map(|_| crate::pipeline::worker_load()),
                 warp: crate::latewarp::panel_status(),
                 antilag: crate::antilag::panel_status(),
             }
@@ -825,11 +858,7 @@ mod sampler {
         rows.push(line(clancy_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
         if waiting > 0 {
             let queued = waiting.saturating_sub(making);
-            // Under `CLANCY_SHADER_THREADS`, those being made out of the most at once: `3/4`.
-            let now = match crate::pipeline::shader_threads_limit() {
-                Some(limit) => format!("{making}/{limit}"),
-                None => making.to_string(),
-            };
+            let now = making_now(making, f.workers);
             rows.push(line(
                 clancy_core::i18n::text("perf.compiling"),
                 clancy_core::i18n::format("perf.compiling_detail", &[&now, &queued]),
