@@ -3,15 +3,22 @@
 //! run, counted the same whether each switch is on or off. A line in the log every [`EVERY`] with
 //! the averages a present since the last one:
 //!
+//! With `CLANCY_AB` a line also ends with each phase, and with the first [`SETTLE`] of one, so that
+//! none has two phases' numbers and what a change of phase itself costs has a line of its own:
+//!
+//! - `ab`: the switches on, a bit each; `phase_s`: how long the phase had lasted when the line
+//!   began; `presents`: the line's (to weigh lines together);
 //! - `world_s`: seconds since the first present of [`WORLD_DRAWS`] draws or more (-1 before it),
 //!   and `draws`: what tells comparable lines of two runs;
 //! - `live_ms`, `live_made`, `live_read`, `live_pages`: time in `crate::rt` `live()`, tables of
 //!   bottom levels made, structures read from the map for them (with the map locked) and pages
 //!   made again (`CLANCY_RT_LIVE_PAGES`);
-//! - `table_wait_ms`, `table_waits`, `table_write_ms`, `table_firsts`, `table_circles`: the
-//!   title's threads that stood at another thread's rewrite of a global block's table, summed
-//!   over threads; the first binds that rewrote one and their time; and the waits given up, since
-//!   the start (`CLANCY_GLOBAL_TABLE_LOCKS`);
+//! - `table_wait_ms`, `table_waits`, `table_write_ms`, `table_firsts`: the title's threads that
+//!   stood at another thread's rewrite of a global block's table, summed over threads; the first
+//!   binds that rewrote one and their time; `table_apart`: those of them made side by side;
+//!   `table_nested`: binds of a block made by another block's setter; and since the start
+//!   `table_nesting`, the blocks seen to make one, and `table_stuck`, the waits that did not end
+//!   (`CLANCY_GLOBAL_TABLE_LOCKS`);
 //! - `object_mb`, `object_up_mb`, `object_ms`, `object_ups`: the bytes of the buffer objects whose
 //!   write locks closed, those of them that went up to the card, and the time the closes took
 //!   (`CLANCY_BUFOBJ_PAGES`);
@@ -26,6 +33,8 @@ use std::time::{Duration, Instant};
 
 /// Time between two lines.
 const EVERY: Duration = Duration::from_secs(5);
+/// The part of a phase that has a line of its own.
+const SETTLE: Duration = Duration::from_secs(1);
 /// Draws in a present that say the world is on screen, as the metrics' readers take it.
 const WORLD_DRAWS: u64 = 500;
 /// Of this many looks for slot views on a thread, one is timed.
@@ -43,8 +52,12 @@ pub enum N {
     TableWaits,
     TableWriteNs,
     TableFirsts,
-    /// Since the start: not averaged.
-    TableCircles,
+    TableApart,
+    TableNested,
+    /// Since the start: not averaged ([`EVER`]).
+    TableNesting,
+    /// As the one before.
+    TableStuck,
     ObjectBytes,
     ObjectUpBytes,
     ObjectNs,
@@ -56,6 +69,8 @@ pub enum N {
 }
 
 const COUNTS: usize = N::ViewNs as usize + 1;
+/// Those counted since the start.
+const EVER: [N; 2] = [N::TableNesting, N::TableStuck];
 static NOW: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// Whether anything is counted (`CLANCY_CPU_COUNTS`).
@@ -145,6 +160,9 @@ pub(crate) fn views(entries: Option<usize>, since: Option<Instant>) {
 /// What the lines are made from between two of them.
 struct Line {
     since: Instant,
+    /// The switches on (`crate::ab`), and since when.
+    ab: u32,
+    phase: Instant,
     world: Option<Instant>,
     presents: u64,
     drawn: u64,
@@ -160,27 +178,44 @@ pub(crate) fn presented() {
     }
     let (now, drawn) = (Instant::now(), crate::draw::drawn());
     let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
-    let line = line.get_or_insert(Line { since: now, world: None, presents: 0, drawn, last: drawn });
+    let line = line.get_or_insert(Line {
+        since: now,
+        ab: crate::ab::bits(),
+        phase: now,
+        world: None,
+        presents: 0,
+        drawn,
+        last: drawn,
+    });
     if line.world.is_none() && drawn.saturating_sub(line.last) >= WORLD_DRAWS {
         line.world = Some(now);
     }
     line.last = drawn;
     line.presents += 1;
-    if now.duration_since(line.since) < EVERY {
+    // (The phases change just before this, at the same present: what is counted is of the phase
+    // that ended.)
+    let ab = crate::ab::bits();
+    let (long, before) = (now.duration_since(line.since), line.since.duration_since(line.phase));
+    let settled = crate::ab::any() && before.is_zero() && long >= SETTLE;
+    if ab == line.ab && !settled && long < EVERY {
         return;
     }
     let n: [u64; COUNTS] = std::array::from_fn(|i| NOW[i].swap(0, Relaxed));
-    let circles = n[N::TableCircles as usize];
-    NOW[N::TableCircles as usize].fetch_add(circles, Relaxed);
+    for what in EVER {
+        NOW[what as usize].fetch_add(n[what as usize], Relaxed);
+    }
     let presents = line.presents as f64;
     let per = |what: N| n[what as usize] as f64 / presents;
     let ms = |what: N| per(what) / 1e6;
     let mb = |what: N| per(what) / 1e6;
     tracing::info!(
-        "processor counts: world_s={:.0} draws={:.0} frame_ms={:.2} live_ms={:.4} live_made={:.2} live_read={:.0} \
+        "processor counts: ab={} phase_s={:.1} presents={} world_s={:.0} draws={:.0} frame_ms={:.2} live_ms={:.4} live_made={:.2} live_read={:.0} \
          live_pages={:.1} table_wait_ms={:.4} table_waits={:.2} table_write_ms={:.4} table_firsts={:.1} \
-         table_circles={} object_mb={:.3} object_up_mb={:.3} object_ms={:.4} object_ups={:.1} view_tables={:.0} \
+         table_apart={:.1} table_nested={:.2} table_nesting={} table_stuck={} object_mb={:.3} object_up_mb={:.3} object_ms={:.4} object_ups={:.1} view_tables={:.0} \
          view_looked={:.0} view_entries={:.0} view_ms={:.4}",
+        line.ab,
+        before.as_secs_f64(),
+        line.presents,
         line.world.map_or(-1.0, |w| now.duration_since(w).as_secs_f64()),
         drawn.saturating_sub(line.drawn) as f64 / presents,
         now.duration_since(line.since).as_secs_f64() * 1e3 / presents,
@@ -192,7 +227,10 @@ pub(crate) fn presented() {
         per(N::TableWaits),
         ms(N::TableWriteNs),
         per(N::TableFirsts),
-        circles,
+        per(N::TableApart),
+        per(N::TableNested),
+        n[N::TableNesting as usize],
+        n[N::TableStuck as usize],
         mb(N::ObjectBytes),
         mb(N::ObjectUpBytes),
         ms(N::ObjectNs),
@@ -202,5 +240,8 @@ pub(crate) fn presented() {
         per(N::ViewEntries),
         ms(N::ViewNs),
     );
+    if ab != line.ab {
+        (line.ab, line.phase) = (ab, now);
+    }
     (line.since, line.presents, line.drawn) = (now, 0, drawn);
 }
