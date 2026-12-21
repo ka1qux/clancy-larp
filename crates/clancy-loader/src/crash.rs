@@ -50,18 +50,29 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
+            // A panic may be caught and the run go on: its dump is one of
+            // a few, and an unhandled exception's later takes its place.
+            if let Some(file) = LOG.get() {
+                crate::crashdump::dump_here(crate::crashdump::Cause::Panic, &file.with_file_name("crash.dmp"));
+            }
         }));
     }
 }
 
 /// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// log, with the title's last debug output, and prints it; then writes the
+/// crash dump of this thread where it is (`crashdump::dump_here`): nearly
+/// every caller ends the run after it (memory pages the PC could not commit
+/// do not by themselves: the title is told no).
 pub fn log_crash(text: &str) {
     clancy_core::logging::flush();
     let text = format!("{text}
 {}", title_output());
     eprint!("{text}");
     append_to_log(&text);
+    if let Some(file) = LOG.get() {
+        crate::crashdump::dump_here(crate::crashdump::Cause::Failure, &file.with_file_name("crash.dmp"));
+    }
 }
 
 /// [`LOG`] as a NUL-terminated wide path, made with it: [`log_out_of_memory`] opens the file

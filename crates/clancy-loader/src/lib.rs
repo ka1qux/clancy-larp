@@ -80,6 +80,8 @@ pub mod zeroloops;
 pub use crash::{
     locate, log_crash, log_crashes_to, log_out_of_memory, note_title_output, read_failed, report_crashes, report_unhandled,
 };
+/// The exception codes of a crash dump written for a panic and for a failure that ends the run.
+pub use crashdump::{FAILURE as CRASH_DUMP_FAILURE, PANIC as CRASH_DUMP_PANIC};
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
