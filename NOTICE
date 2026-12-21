@@ -875,10 +875,9 @@ code came from:
   signed-byte one-at-a-time hash, the header's seed 0x4bf672ed and the
   header blob's order of fields) and the title function that decides
   whether a save is encrypted (+0x28D0D60). No file or code of it is here,
-  nor its example save; Clancy's own code is in
-  crates/clancy-formats/src/gamesave.rs, apps/clancy/src/save_import.rs
-  (clancy save-import) and the save_plain hook (crates/clancy-game/src/
-  hooks.rs, apps/clancy/src/hooks.rs, CLANCY_SAVE_PLAIN).
+  nor its example save, and its patch of that function was not taken;
+  Clancy's own code is in crates/clancy-formats/src/gamesave.rs and
+  apps/clancy/src/save_import.rs (clancy save-import).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
