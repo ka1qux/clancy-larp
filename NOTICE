@@ -869,6 +869,21 @@ code came from:
   (https://github.com/GameTechDev/d3dext-sdk, MIT, "Copyright (C) 2026
   Intel Corporation", the MIT licence below); no file of it is here, and
   igdext64.dll is the one Intel's driver installs.
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  2.0: from commits 47c8e38 and a5b88dd (v0.9.0-rc.2) by skuzadev (GitHub
+  skuzadev), the adaptive pacing of the title's flips: the controller that
+  finds the interval a scene keeps, holds each flip one interval after the
+  last, raises the interval after late flips, lowers it while they are on
+  time and lets go at a menu or after a load gap, with its tests of
+  synthetic frame chains (crates/clancy-gpu/src/frame/framepace.rs,
+  CLANCY_PACING=adaptive, off by default). The controller and its tests were
+  written by MiB119 (GitHub MiB119) in that project's pull request #2566
+  (a310a04f) and adapted there by skuzadev, with LarpedChimera (GitHub
+  LarpedChimera) as co-author; the reset after a load gap is a5b88dd's. Its
+  hookup to that project's flip wait, its stop while frames are generated,
+  its waitable timer and its F10 row were not taken; the hookup to Clancy's
+  frame clock (crates/clancy-gpu/src/frame.rs) and the choice between it and
+  even pacing are Clancy's.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
