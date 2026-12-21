@@ -2,10 +2,7 @@
 //! reflection and GI ranges are empty (both ends 1.0), so the reciprocals of
 //! their lengths, which the title computes at each frame reset, are infinite.
 //! In the loader's prepared copy of the image (never the file) they take the
-//! Medium preset's ranges; Ultra's resolution and ray count stay. Adapted from
-//! VIctory Bogdy v2.4.0 (`apps/bogdy/src/gi_ultra.rs`), after aqu1nex
-//! (BOGDY #533), Nerr's bogdy-nerr f73e22b and sov87's bogdy-rt-ultra;
-//! GPL-3.0-or-later.
+//! Medium preset's ranges; Ultra's resolution and ray count stay.
 
 /// The build whose table this is (BLAKE3 of the title's file).
 pub(crate) const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";

@@ -117,6 +117,7 @@ enum ControlRow {
     WheelInvert,
     VehicleAutoCenter,
     KeyboardDriving,
+    FlightMouse,
     Bind(usize),
     ResetDefaults,
 }
@@ -130,6 +131,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::WheelInvert,
         ControlRow::VehicleAutoCenter,
         ControlRow::KeyboardDriving,
+        ControlRow::FlightMouse,
     ];
     for i in 0..mouse::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
@@ -148,7 +150,6 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
-    playtime: Option<crate::playtime::Minutes>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -210,9 +211,15 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Whether the classic panel is shown. In 2.0 (`clancy_gpu::overlay::cards`) the card is the
+/// menu unless the menu file asks for the classic panel; before, the classic panel was unless
+/// the file asked for the new look.
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    classic_of(value(s, "style").as_deref(), clancy_gpu::overlay::cards())
+}
+
+fn classic_of(style: Option<&str>, cards: bool) -> bool {
+    if cards { style == Some("classic") } else { style != Some("new") }
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -231,7 +238,7 @@ pub(super) fn console_fixed() -> bool {
 
 /// The see-through choices of the new look's background, in percent.
 pub(super) const SEES: [u8; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
-/// Darner's: a fifth of the game shows through.
+/// A fifth of the game shows through.
 pub(super) const SEE_DEFAULT: u8 = 20;
 
 /// How much of the game shows through the new look, in percent.
@@ -365,6 +372,7 @@ fn post_close_step(
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+    publish_playtime(Instant::now());
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -536,7 +544,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if act != 0 {
         act_on(s, act);
     }
-    if s.menu.open && (act != 0 || s.menu.playtime != crate::playtime::minutes(now)) {
+    if s.menu.open && act != 0 {
         show(s);
     }
     true
@@ -559,7 +567,29 @@ pub(super) fn close(s: &mut State) {
         &s.menu.last_vks,
         Instant::now(),
     ));
-    overlay::hide();
+    // (The card's, which also takes off a picture of it being painted, and its light.)
+    overlay::card::hide();
+}
+
+/// What the mouse did over the window (`crate::modules::gameinput::mouse`), the pointer at
+/// `client` in a client area `client_size` large. True if the menu took it (the card shows):
+/// the title is to get nothing of it.
+pub fn mouse(event: super::look::Mouse, client: (i32, i32), client_size: (u32, u32)) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    if !s.menu.open || classic(s) || !overlay::cards() {
+        return false;
+    }
+    let point = overlay::card::point(client, client_size);
+    // The light under the pointer is drawn by the overlay at the next present, with nothing
+    // painted again.
+    let hit = overlay::card::hover(point);
+    if super::look::on_mouse(s, event, hit) && s.menu.open {
+        show(s);
+    }
+    true
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -641,6 +671,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::InvertY
         | ControlRow::WheelInvert
         | ControlRow::KeyboardDriving
+        | ControlRow::FlightMouse
         | ControlRow::ResetDefaults => 2,
         ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
@@ -664,6 +695,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
             mouse::AutoCenterMode::On => 2,
         },
         ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
+        ControlRow::FlightMouse => usize::from(mouse::flight_mouse()),
         ControlRow::ResetDefaults => 0,
         ControlRow::Bind(_) => 0,
     }
@@ -683,7 +715,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
                 "on".to_owned()
             }
         }
-        ControlRow::KeyboardDriving => clancy_core::i18n::text(if idx == 0 {
+        ControlRow::KeyboardDriving | ControlRow::FlightMouse => clancy_core::i18n::text(if idx == 0 {
             "menu.choice.off"
         } else {
             "menu.choice.on"
@@ -785,6 +817,14 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                     "controls.saved.keyboard_driving",
                     &[&value, &file],
                 )
+            })
+        }
+        ControlRow::FlightMouse => {
+            let on = idx != 0;
+            mouse::set_flight_mouse(on).map(|p| {
+                let value = clancy_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" });
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                clancy_core::i18n::format("controls.saved.flight_mouse", &[&value, &file])
             })
         }
         ControlRow::ResetDefaults => match idx {
@@ -1092,6 +1132,12 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             },
             clancy_core::i18n::text("controls.about.keyboard_driving"),
         ),
+        ControlRow::FlightMouse => (
+            clancy_core::i18n::text("look.start.flight_mouse.label"),
+            clancy_core::i18n::text(if mouse::flight_mouse() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+            "now",
+            clancy_core::i18n::text("look.start.flight_mouse.about"),
+        ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
             (m.label, mouse::format_binding(m.key), "rebind", m.about)
@@ -1230,30 +1276,30 @@ fn show_controls(s: &State) {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    show_rows(rows, s);
+    show_rows(rows);
 }
 
-pub(super) fn playtime_line(s: &State) -> Option<String> {
-    let minutes = s.menu.playtime?;
-    let time = |minutes: u64| format!("{}:{:02}", minutes / 60, minutes % 60);
-    let total = minutes.total.map_or_else(|| "?".to_owned(), time);
-    Some(clancy_core::i18n::format("menu.playtime", &[&time(minutes.session), &total]))
-}
 
-fn show_rows(mut rows: Vec<Row>, s: &State) {
-    if let Some(line) = playtime_line(s) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Dim)]));
-    }
+fn show_rows(rows: Vec<Row>) {
     overlay::show(Panel { columns: COLUMNS, rows });
+}
+
+/// The play time to the performance panels (F9), which show it at their top: at each poll of
+/// the input, a few loads and stores. The settings menu (F10) does not show it.
+fn publish_playtime(now: Instant) {
+    if let Some(m) = crate::playtime::minutes(now) {
+        overlay::perf::set_playtime(m.session, m.total);
+    }
 }
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &mut State) {
-    s.menu.playtime = crate::playtime::minutes(Instant::now());
     if !classic(s) && super::look::show(s) {
         return;
     }
+    // No picture of the card painted before is shown over the classic panel.
+    overlay::card::retire();
     show_classic(s);
 }
 
@@ -1407,7 +1453,24 @@ fn show_classic(s: &State) {
         clancy_core::i18n::text("menu.hints.browse")
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    show_rows(rows, s);
+    show_rows(rows);
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::classic_of;
+
+    /// In 2.0 the card is the menu unless the classic panel is asked for; before, the classic
+    /// panel was unless the new look was.
+    #[test]
+    fn the_card_is_the_menu_unless_the_classic_panel_is_asked_for() {
+        assert!(!classic_of(None, true));
+        assert!(!classic_of(Some("new"), true));
+        assert!(classic_of(Some("classic"), true));
+        assert!(classic_of(None, false));
+        assert!(!classic_of(Some("new"), false));
+        assert!(classic_of(Some("classic"), false));
+    }
 }
 
 #[cfg(test)]

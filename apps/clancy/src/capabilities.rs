@@ -21,6 +21,8 @@ pub(crate) const FEATURES: &[(&str, u32)] = &[
     ("prompts", 1),
     // `controls-catalog`, `controls-set` and `controls-reset`: the launcher's key editor (format 1).
     ("controls", 1),
+    // `cost` lines in the settings catalog: what each option costs (GPU, VRAM, CPU, RAM; format 1).
+    ("cost", 1),
 ];
 
 /// The command's output: [`FEATURES`], a line each.
@@ -42,7 +44,7 @@ mod tests {
 
     #[test]
     fn one_line_per_feature_a_tab_between_name_and_version() {
-        assert_eq!(text(FEATURES), "shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\n");
+        assert_eq!(text(FEATURES), "shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\ncost\t1\n");
         assert_eq!(text(&[("a", 1), ("b_c", 2)]), "a\t1\nb_c\t2\n");
         assert_eq!(text(&[]), "");
     }

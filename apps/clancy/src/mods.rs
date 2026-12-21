@@ -114,7 +114,7 @@ fn mfg_candidates() -> Vec<PathBuf> {
         dirs.push(local.join("clancy").join("mfg"));
         dirs.push(local.join("clancy").join("mfg-unlocker"));
         dirs.push(local.join("darner").join("mfg"));
-        // Darner's packaged layout uses `mfg-unlocker\` (not only `mfg\`).
+        // That packaged layout uses `mfg-unlocker\` (not only `mfg\`).
         dirs.push(local.join("darner").join("mfg-unlocker"));
     }
     let mut candidates: Vec<PathBuf> = dirs

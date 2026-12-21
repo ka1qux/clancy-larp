@@ -76,9 +76,10 @@ fn card(s: &Snapshot, k: f32, detail: bool, widest: &mut f32) -> Canvas {
     let low = if s.counted { format!("{:.0}", s.low1_fps) } else { "-".to_owned() };
     let low_label = clancy_core::i18n::text("perf.1pct_low");
 
-    // What each part needs of width.
+    // What each part needs of width: the play time at the right of the build.
     let name_w = wide(BRAND, "CLANCY");
-    let brand_w = name_w + 5.0 + wide(BUILD, VERSION);
+    let playtime_w = s.playtime.as_deref().map_or(0.0, |t| GAP + wide(BUILD, t));
+    let brand_w = name_w + 5.0 + wide(BUILD, VERSION) + playtime_w;
     let rate_w = wide(RATE, &rate);
     let unit_w = wide(RATE_UNIT, "FPS");
     let pill_w = shown.as_deref().map_or(0.0, |t| wide(PILL, t) + 9.0);
@@ -103,6 +104,9 @@ fn card(s: &Snapshot, k: f32, detail: bool, widest: &mut f32) -> Canvas {
     let baseline = PAD_TOP + BRAND_BASE;
     write(&mut c, left, baseline, BRAND, ACCENT, Align::Left, "CLANCY");
     write(&mut c, left + name_w + 5.0, baseline, BUILD, LABEL, Align::Left, VERSION);
+    if let Some(time) = &s.playtime {
+        write(&mut c, right, baseline, BUILD, LABEL, Align::Right, time);
+    }
 
     // The rate, its unit in Clancy's red, and with frame generation the rate shown.
     let top = PAD_TOP + BRAND_ROW;
@@ -145,11 +149,11 @@ fn card(s: &Snapshot, k: f32, detail: bool, widest: &mut f32) -> Canvas {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Figures as a steady run gives them, with frame generation or without: the same each time.
-    fn sample(generation: bool) -> Snapshot {
+    pub(in crate::overlay) fn sample(generation: bool) -> Snapshot {
         // A steady 72 fps with a little jitter, a hitch and a slow patch.
         let times = (0..FRAMES)
             .map(|i| {
@@ -163,6 +167,7 @@ mod tests {
             })
             .collect();
         Snapshot {
+            playtime: Some(super::super::super::perf::playtime_text(42, Some(1865))),
             fps: 72.4,
             frame_ms: 13.8,
             low1_fps: 46.0,
@@ -193,7 +198,8 @@ mod tests {
     /// Hidden, the detail takes its room with it: the card is narrower and shorter.
     #[test]
     fn the_detail_hidden_makes_the_card_smaller() {
-        let s = sample(false);
+        // (Without the play time, whose line at the top would set the width.)
+        let s = Snapshot { playtime: None, ..sample(false) };
         let with = card(&s, 1.0, true, &mut 0.0);
         let without = card(&s, 1.0, false, &mut 0.0);
         assert!(without.w < with.w, "{} < {}", without.w, with.w);
@@ -204,7 +210,7 @@ mod tests {
     #[test]
     fn the_card_does_not_narrow_while_it_shows() {
         let mut widest = 0.0;
-        let mut s = sample(false);
+        let mut s = Snapshot { playtime: None, ..sample(false) };
         let narrow = card(&s, 1.0, false, &mut widest).w;
         s.generation = (3, false);
         s.screen_fps = 27.0;

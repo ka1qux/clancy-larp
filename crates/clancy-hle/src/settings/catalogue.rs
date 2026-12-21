@@ -15,6 +15,7 @@
 //! section → <id> → <title>
 //! option → <file> → <section of the file> → <key> → <when> → <default> → <name> → <help>
 //! value → <as kept> → <as shown>
+//! cost → <key> → <value or *> → <gpu> → <vram> → <cpu> → <ram> → <measured|estimated> → <amount or -> → <text>
 //! ```
 //!
 //! `<file>` is `settings` (`settings.ini`, under `[<section of the file>]`),
@@ -24,6 +25,14 @@
 //! key missing from its file means. The menu's own actions (its style, the
 //! export, a restart...) and what the launcher cannot write (NVIDIA's shader
 //! heap, the panel shown now) are not listed.
+//!
+//! An option's `cost` lines follow its values (`clancy_game::cost`): the
+//! row for any value (`*`) first, then for an option of the settings file a
+//! `default` line (the row F10 shows at its default), then those of values
+//! that cost otherwise.
+//! A level is `none`, `low`, `medium` or `high`; `<amount>` is the measured
+//! number in words, `-` for an estimate. A reader of format 1 that does not
+//! know `cost` lines passes them over.
 
 use clancy_game::settings::{Page, SETTINGS, Setting, When};
 
@@ -78,6 +87,7 @@ fn setting(out: &mut Vec<String>, def: &Setting) {
     for c in def.choices {
         out.push(format!("value\t{}\t{}", c.text, clean(&super::display_choice(def.target, c.text))));
     }
+    out.extend(super::cost::catalogue_lines(def.key, super::cost::of_setting(def, 0), clean));
 }
 
 /// One of the layer's start options ([`STARTS`]): its row and values.
@@ -85,7 +95,9 @@ fn start(out: &mut Vec<String>, i: usize) {
     let o = &STARTS[i];
     let file = match o.store {
         Store::Menu => "menu",
-        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::VehicleAutoCenter => "controls",
+        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::VehicleAutoCenter | Store::FlightMouse => {
+            "controls"
+        }
     };
     out.push(format!(
         "option\t{file}\t-\t{}\tstart\t{}\t{}\t{}",
@@ -97,6 +109,7 @@ fn start(out: &mut Vec<String>, i: usize) {
     for &(kept, shown) in o.values {
         out.push(format!("value\t{kept}\t{}", clean(extra::name(shown))));
     }
+    out.extend(super::cost::catalogue_lines(o.key, None, clean));
 }
 
 /// The list, in the language chosen (`clancy_core::i18n`).
@@ -199,6 +212,45 @@ mod tests {
         // Every option is under a tab and a section.
         let first = lines.iter().position(|l| l[0] == "option").expect("options");
         assert!(lines[..first].iter().any(|l| l[0] == "tab") && lines[..first].iter().any(|l| l[0] == "section"));
+    }
+
+    #[test]
+    fn every_option_has_its_cost_after_its_values() {
+        let text = text();
+        let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+        let levels = ["none", "low", "medium", "high"];
+        let mut options = 0;
+        for (at, l) in lines.iter().enumerate().filter(|(_, l)| l[0] == "option") {
+            options += 1;
+            let key = l[3];
+            let rest = &lines[at + 1..];
+            let values: Vec<&str> = rest.iter().take_while(|v| v[0] == "value").map(|v| v[1]).collect();
+            let costs: Vec<&Vec<&str>> = rest[values.len()..].iter().take_while(|c| c[0] == "cost").collect();
+            assert!(!costs.is_empty(), "{key}: no cost");
+            assert_eq!(costs[0][2], "*", "{key}: the row for any value first");
+            for c in &costs {
+                assert_eq!(c.len(), 10, "{c:?}");
+                assert_eq!(c[1], key, "{c:?}");
+                assert!(c[2] == "*" || values.contains(&c[2]), "{c:?}: not one of {values:?}");
+                assert!(c[3..7].iter().all(|l| levels.contains(l)), "{c:?}");
+                match c[7] {
+                    "measured" => assert_ne!(c[8], "-", "{c:?}"),
+                    "estimated" => assert_eq!(c[8], "-", "{c:?}"),
+                    other => panic!("{other}"),
+                }
+                assert!(!c[9].is_empty() && !c[9].starts_with("cost."), "{c:?}: untranslated");
+            }
+        }
+        assert!(options > 100, "{options}");
+        // The rows of the list are all used: none for an option the catalogue does not list.
+        for c in clancy_game::cost::COSTS {
+            assert!(
+                lines.iter().any(|l| l[0] == "cost" && l[1] == c.key && l[2] == c.value),
+                "{} {} is not listed",
+                c.key,
+                c.value
+            );
+        }
     }
 
     #[test]

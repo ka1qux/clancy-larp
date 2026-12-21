@@ -108,6 +108,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "wheel_invert", if mouse::wheel_invert() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().ini_value()));
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
+    out.push(entry(CONTROLS_SECTION, "flight_mouse", if mouse::flight_mouse() { "1" } else { "0" }));
     // A preset profile is its name; only a custom layout lists its keys.
     if profile == Profile::Custom {
         for key in mouse::CONTROLS
@@ -313,6 +314,10 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 "keyboard_driving" => match flag(&l.value) {
                     Some(v) => plan.controls.keyboard_driving = Some(v),
+                    None => bad(&mut plan),
+                },
+                "flight_mouse" => match flag(&l.value) {
+                    Some(v) => plan.controls.flight_mouse = Some(v),
                     None => bad(&mut plan),
                 },
                 "vehicle_auto_center" => match AutoCenterMode::parse(&l.value) {
@@ -749,6 +754,7 @@ mod tests {
             entry(CONTROLS_SECTION, "invert_y", "1"),
             entry(CONTROLS_SECTION, "vehicle_auto_center", "auto"),
             entry(CONTROLS_SECTION, "keyboard_driving", "1"),
+            entry(CONTROLS_SECTION, "flight_mouse", "1"),
             entry(CONTROLS_SECTION, "move_up", "Up"),
             entry(CONTROLS_SECTION, "enter_vehicle", "F, E"),
             entry(CONTROLS_SECTION, "jump", "none"),
@@ -779,7 +785,8 @@ mod tests {
             [("move_up", Some("Up".to_owned())), ("enter_vehicle", Some("F, E".to_owned())), ("jump", Some("none".to_owned()))]
         );
         assert_eq!(c.keyboard_driving, Some(true));
-        assert_eq!(plan.count(), 2 + 3 + 1 + 5 + 3);
+        assert_eq!(c.flight_mouse, Some(true));
+        assert_eq!(plan.count(), 2 + 3 + 1 + 6 + 3);
     }
 
     #[test]

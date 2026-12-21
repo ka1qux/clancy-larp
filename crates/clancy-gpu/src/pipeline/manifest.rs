@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 186] = [
+const RUNTIME_ONLY: [&str; 192] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -184,7 +184,13 @@ const RUNTIME_ONLY: [&str; 186] = [
     "CLANCY_PROMPTS",
     "CLANCY_MOUSE_CAMERA",
     "CLANCY_KEYBOARD_DRIVING",
+    "CLANCY_FLIGHT_MOUSE",
     "CLANCY_VEHICLE_AUTO_CENTER",
+    // The water disturbers' order (`clancy_hle::water_order`): hooks on the
+    // title's CPU code that order its disturber records and count reads. It
+    // reaches no pipeline's description, and its off, on and probe runs
+    // must start from the same warm manifest to be compared at all.
+    "CLANCY_WATER_DISTURBER_ORDER",
     // Whether prebuilt ray tracing structures are compacted (`crate::rt`): no pipeline changes.
     "CLANCY_RT_COMPACT_PREBUILT",
     "CLANCY_HITCH_MS",
@@ -233,6 +239,10 @@ const RUNTIME_ONLY: [&str; 186] = [
     // The count of the title's constant heap (`apps/clancy` `constant_heap`):
     // a thread that reads the title's memory and writes log lines.
     "CLANCY_CONSTANT_HEAP_WATCH",
+    // The title's 48-byte record pool (`apps/clancy` `record_pool`): its size
+    // at boot and the scratch for a taker with none.
+    "CLANCY_POOL48",
+    "CLANCY_POOL48_SCRATCH",
     // The constant heap's tail (`apps/clancy` `constant_heap::tail`): patches
     // in the title's allocator and a larger last graphics arena, no pipeline.
     "CLANCY_CONSTANT_HEAP_TAIL",
@@ -391,6 +401,7 @@ const RUNTIME_ONLY: [&str; 186] = [
     "CLANCY_LIST_CUT_MESH",
     "CLANCY_COMMAND_MEMORY",
     "CLANCY_D3D12_BACKGROUND",
+    "CLANCY_ARC_ATOMIC64",
     // Whether the title's reactive and transparency masks are given to FSR
     // (`crate::fsr`): an upscaler's input, not how a pipeline is made.
     "CLANCY_FSR_MASKS",
@@ -491,6 +502,9 @@ const RUNTIME_ONLY: [&str; 186] = [
     // frames (`crate::dlssint8`): NGX's work inside its own DLLs, not the title's pipelines.
     "CLANCY_DLSS_INT8",
     "CLANCY_DLSS_INT8_FG",
+    // Whether the settings menu and the pipelines' progress are 2.0's painted cards
+    // (`crate::overlay::cards`): what the overlay draws, not the title's pipelines.
+    "CLANCY_MENU_CARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -1151,7 +1165,7 @@ mod tests {
             "CLANCY_DESCRIPTOR_STRIPES", "CLANCY_COPY_MEMO", "CLANCY_OPT_SKIP_UNTOUCHED_LISTS",
             "CLANCY_OPT_COPY_BATCH", "CLANCY_OPT_VIEW_MIRROR", "CLANCY_OPT_LIST_REUSE",
             "CLANCY_OPT_RELEASE_HELD", "CLANCY_OPT_FENCE_WAIT", "CLANCY_FAST_HEAP_TABLES", "CLANCY_RETIRE_HOLD_HEAPS",
-            "CLANCY_SESSION_WATCH", "CLANCY_CONSTANT_HEAP_WATCH", "CLANCY_CONSTANT_HEAP_TAIL", "CLANCY_RESIDENCY_PRIORITY", "CLANCY_RESIDENCY_ALIAS_POOL",
+            "CLANCY_SESSION_WATCH", "CLANCY_CONSTANT_HEAP_WATCH", "CLANCY_CONSTANT_HEAP_TAIL", "CLANCY_POOL48", "CLANCY_POOL48_SCRATCH", "CLANCY_RESIDENCY_PRIORITY", "CLANCY_RESIDENCY_ALIAS_POOL",
             "CLANCY_TITLE_MEMORY", "CLANCY_SKIP_INTRO", "CLANCY_SKIP_BINK", "CLANCY_PERF_OVERLAY",
             "CLANCY_PANEL_SCALE", "CLANCY_PANEL_CORNER", "CLANCY_PANEL_OPACITY", "CLANCY_PANEL_COLOR",
             "CLANCY_PANEL_SMALL_DETAIL", "CLANCY_NO_ADVISOR", "CLANCY_STRETCH", "CLANCY_DISPLAY_MODE",
@@ -1209,6 +1223,24 @@ mod tests {
             [("CLANCY_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
         ));
         assert!(decode(&bytes, &changed.identity()).is_none());
+    }
+
+    /// The water disturbers' order switch hooks title CPU code only, so its
+    /// off, on and probe runs share one warm manifest and can be compared. A
+    /// description input still changes the identity.
+    #[test]
+    fn water_order_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("CLANCY_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0", "probe"] {
+            assert_eq!(with(Some(("CLANCY_WATER_DISTURBER_ORDER", value))), base, "CLANCY_WATER_DISTURBER_ORDER={value}");
+        }
+        assert_ne!(with(Some(("CLANCY_RESOLUTION", "3840x2160"))), base);
     }
 
     /// A test harness gives each run its own script file; the path is no input

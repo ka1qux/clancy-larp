@@ -3850,6 +3850,8 @@ fn create() -> windows::core::Result<Host> {
                 "host device: wave lanes"
             );
             clancy_shader::emit::set_host_max_wave(effective_wave);
+            // (the replacements' forms for waves of any width are written for 8 to 64 lanes)
+            crate::arc::set_wave_lanes(o1.WaveLaneCountMin, o1.WaveLaneCountMax);
         }
         log_host_capabilities(&device);
         let messages = debug
@@ -4209,6 +4211,9 @@ unsafe fn select_host_adapter() -> windows::core::Result<(ID3D12Device, Option<D
                 .unwrap_or_else(|| format!("adapter #{idx}"));
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
+            // On an Arc A-series card: Intel's emulation of 64-bit atomics on typed resources,
+            // which reaches only the devices made after it (`CLANCY_ARC_ATOMIC64`).
+            crate::igdext::before_host_device(&adapter, desc.as_ref());
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
@@ -13212,7 +13217,7 @@ impl Host {
         // Where the card's compare list goes: it is sent in an ExecuteCommandLists call of its
         // own (below). Promoted to COPY_DEST by an earlier list of the same call, a buffer it
         // reads as a root SRV is in an invalid state (debug layer id 538), which removes the
-        // device on RDNA 2 right after entering the world (MrEikka/jaxe v2026.12.06.14, GPL-3.0).
+        // device on RDNA 2 right after entering the world.
         let check_at = card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -18474,8 +18479,7 @@ impl Host {
             // legacy barriers from that state and back, so the picture must be in exactly the COPY_SOURCE layout:
             // `read` leaves subresources whose layout merely allows a copy (COMMON, GENERIC_READ, the direct queue's)
             // where they are, and a legacy barrier from a state the texture is not in is undefined (on AMD it can
-            // leave compression metadata wrong). Taken there for the tag and back with `unread`. (From larp-amd's
-            // pull request 639.)
+            // leave compression metadata wrong). Taken there for the tag and back with `unread`.
             let exact: Vec<[crate::barriers::Texture; 2]> = if whole && crate::xefg::presents() {
                 shown
                     .layouts()

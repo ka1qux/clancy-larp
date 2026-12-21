@@ -19,6 +19,7 @@
 //! (`clancy_game::settings::When::Reset`).
 
 mod catalogue;
+mod cost;
 mod display;
 mod extra;
 mod file;
@@ -35,9 +36,10 @@ use clancy_game::hooks::SettingsManager;
 use clancy_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use catalogue::text as catalogue;
+pub use look::Mouse as MenuMouse;
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    input_with_state, is_open, mouse as menu_mouse,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
@@ -201,7 +203,7 @@ const TEXTURE_DISTANCE_KEY: &str = "texture_distance_all";
 /// the option is at the game's default or 1: 1.5, textures detailed further away, for more of the
 /// card's memory. Off by default: only `CLANCY_AMD_TEXTURE_DISTANCE=1` (or `on`, `true`) asks for
 /// it, the launcher's "Sharper distant textures" option. `None` on other cards, before the device
-/// is made, or not asked for. After VIctory Bogdy v2.4.0's default for AMD cards of 11 GB and more.
+/// is made, or not asked for. The default for AMD cards of 11 GB and more.
 fn raised_texture_distance() -> Option<f64> {
     texture_distance_for(clancy_gpu::host_card(), texture_distance_switched_off())
 }

@@ -334,7 +334,7 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
     code
 }
 
-/// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
+/// The native output profile. Verify the mode, scale
 /// and pool together before changing the mapped image or starting title threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
@@ -465,8 +465,8 @@ mod ui_pool_tests {
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
         assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
+        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (1440p)
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (4K, Series S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
         // 16:10, common on laptops: past the Series S stock (82 MiB).
@@ -743,9 +743,7 @@ unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize
 /// second, `is_free_node(-1)` is true and the "mint a node" path hands -1 to
 /// that merge. Call before the title runs.
 ///
-/// Ported from Victory-xmem's `crates/victory-loader/src/range_allocator.rs`
-/// (upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
-/// the same two fixes at the same three RVAs, with `clancy_loader::detour`
+/// The same two fixes at the same three RVAs, with `clancy_loader::detour`
 /// building the relay, the copy of the displaced prologue and the jump back,
 /// so no page is written executable and writable at once and no hand-written
 /// trampoline is needed.

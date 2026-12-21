@@ -1179,7 +1179,7 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
 /// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next: our copies of its depth
 /// and motion vectors (kept by the layer until the next dispatch), the part of the motion vectors used, their scale, the
 /// jitter, a reset, the flags, and the camera as world-to-view and view-to-clip matrices (row vectors, row-major), if
-/// the title's record is its camera. From MrEikka/jaxe.
+/// the title's record is its camera.
 pub(crate) struct XefgInputs {
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,

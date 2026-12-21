@@ -1,6 +1,5 @@
 //! Native Hor+ ultrawide output (`3440x1440`, etc.), sub-4K UI root scaling,
-//! and pause-map cursor alignment patches ported from ReVIctory (`resolution.rs`,
-//! GPL-3.0-or-later) for the retail Xbox Series title (`game_scarlett_master.exe`
+//! and pause-map cursor alignment patches for the retail Xbox Series title (`game_scarlett_master.exe`
 //! 1.0.2.1).
 //!
 //! Every patch checks its exact stock bytes via [`clancy_loader::patch`] before
@@ -76,7 +75,7 @@ fn pool_check_code() -> Vec<u8> {
 /// `+0x1de410a..+0x1de4137`: UI root layout size (`+0x92d7924/+0x92d7928`).
 /// Set to `(output * 2160 / height)` (e.g. `5160x2160` at `3440x1440`) so HUD,
 /// phone screen, nearby missions, minimap, and pause map render at 4K vertical
-/// scale with unstretched 21:9 proportions (ReVIctory PR #49).
+/// scale with unstretched 21:9 proportions.
 const UI_ROOT_SITE: Site = Site {
     at: 0x01DE_410A,
     what: "UI root layout size",

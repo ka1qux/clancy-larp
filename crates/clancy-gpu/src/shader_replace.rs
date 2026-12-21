@@ -179,6 +179,9 @@ struct File {
     /// The build that reads a committed hit before testing for one (`unguarded/`), for
     /// `CLANCY_RT_HIT_GUARD=0` ([`hit_reads`]); with its own wide build.
     unguarded: Option<Box<File>>,
+    /// The build for host waves of any width (`wave-any/`, the source built with
+    /// `CLANCY_WAVE_ANY`), which an Intel card takes ([`wave_width`]); with its own wide build.
+    wave_any: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -208,6 +211,8 @@ pub(crate) fn identity() -> [u8; 32] {
     hash.update(&[u8::from(clancy_shader::emit::host_is_amd_now() && !walk_replace())]);
     // Whether the builds that read a committed hit before testing for one are taken ([`hit_reads`]).
     hash.update(&[u8::from(!hit_guard())]);
+    // Whether the builds for host waves of any width are taken ([`wave_width`]).
+    hash.update(&[u8::from(crate::arc::wave_any())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("CLANCY_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -243,7 +248,16 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "unguarded", "unguarded/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "unguarded",
+        "unguarded/heap-2097152",
+        "wave-any",
+        "wave-any/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -323,7 +337,17 @@ fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a 
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, hit_reads(f, hit_guard())))
+    entry(hash, stage)
+        .and_then(|f| pick_heap_variant(hash, stage, wave_width(hit_reads(f, hit_guard()), crate::arc::wave_any())))
+}
+
+/// The build of `file` to use: the one for host waves of any width when it is asked for
+/// (`any`, `crate::arc::wave_any`: an Intel card) and there is one, else `file`.
+fn wave_width(file: &File, any: bool) -> &File {
+    match file.wave_any.as_deref() {
+        Some(wave_any) if any => wave_any,
+        _ => file,
+    }
 }
 
 /// `CLANCY_RT_HIT_GUARD`, read once: on unless `0`, `off`, `false` or `no`. Off, a program
@@ -624,6 +648,16 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.unguarded = Some(Box::new(unguarded));
         }
+        if let Some(mut wave_any) = load_variant(&dir.join("wave-any").join(&fname), file, "wave-any", refused) {
+            wave_any.wide = load_variant(
+                &dir.join("wave-any").join("heap-2097152").join(&fname),
+                file,
+                "wave-any wide",
+                refused,
+            )
+            .map(Box::new);
+            file.wave_any = Some(Box::new(wave_any));
+        }
     }
 }
 
@@ -838,6 +872,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         unguarded: None,
+        wave_any: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1119,7 +1154,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
-    let o3_variant = pick_heap_variant(hash, stage, hit_reads(base, hit_guard()));
+    let o3_variant = pick_heap_variant(hash, stage, wave_width(hit_reads(base, hit_guard()), crate::arc::wave_any()));
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("CLANCY_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
@@ -1451,6 +1486,7 @@ mod tests {
             wide: None,
             od: None,
             unguarded: None,
+            wave_any: None,
         }
     }
 
@@ -1479,6 +1515,44 @@ mod tests {
         std::fs::write(dir.join("unguarded").join("a1b20bc47e3c9597.compute.dxil"), b"unguarded").unwrap();
         let with = super::folder_identity(&dir);
         std::fs::write(dir.join("unguarded").join("heap-2097152").join("a1b20bc47e3c9597.compute.dxil"), b"wide")
+            .unwrap();
+        let with_wide = super::folder_identity(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(without, with);
+        assert_ne!(with, with_wide);
+    }
+
+    /// The build for host waves of any width is taken only when asked for (an Intel card),
+    /// and only where there is one; its wide build goes with it.
+    #[test]
+    fn the_any_width_build_is_taken_only_when_asked_for() {
+        use std::path::Path;
+        let mut base = file_at("2561af9577c47289.compute.dxil");
+        assert_eq!(super::wave_width(&base, true).path, Path::new("2561af9577c47289.compute.dxil"));
+        assert_eq!(super::wave_width(&base, false).path, Path::new("2561af9577c47289.compute.dxil"));
+        let mut any = file_at("wave-any/2561af9577c47289.compute.dxil");
+        any.wide = Some(Box::new(file_at("wave-any/heap-2097152/2561af9577c47289.compute.dxil")));
+        base.wave_any = Some(Box::new(any));
+        assert_eq!(super::wave_width(&base, false).path, Path::new("2561af9577c47289.compute.dxil"));
+        let taken = super::wave_width(&base, true);
+        assert_eq!(taken.path, Path::new("wave-any/2561af9577c47289.compute.dxil"));
+        assert_eq!(
+            taken.wide.as_deref().map(|w| w.path.as_path()),
+            Some(Path::new("wave-any/heap-2097152/2561af9577c47289.compute.dxil"))
+        );
+    }
+
+    /// A change in the builds for host waves of any width changes what identifies the folder.
+    #[test]
+    fn the_any_width_builds_are_part_of_the_folders_identity() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("clancy-shader-replace-wave-any-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(dir.join("wave-any").join("heap-2097152")).unwrap();
+        std::fs::write(dir.join("2561af9577c47289.compute.dxil"), b"wave 32").unwrap();
+        let without = super::folder_identity(&dir);
+        std::fs::write(dir.join("wave-any").join("2561af9577c47289.compute.dxil"), b"any width").unwrap();
+        let with = super::folder_identity(&dir);
+        std::fs::write(dir.join("wave-any").join("heap-2097152").join("2561af9577c47289.compute.dxil"), b"wide")
             .unwrap();
         let with_wide = super::folder_identity(&dir);
         std::fs::remove_dir_all(&dir).unwrap();

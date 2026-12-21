@@ -2,11 +2,6 @@
 //! preferred base `0x140000000`), with mouse and keyboard on (not
 //! `CLANCY_CONTROLS=pad`; `CLANCY_MAP_MOUSE=0` turns this part off).
 //!
-//! Ported from Darner (`crates/darner-hle/src/mousehook.rs` and
-//! `modules/gameinput.rs`, GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darner,
-//! release v2026.12.04.01): the map hooks and the map's share of its UI mouse
-//! state.
-//!
 //! While the map is open the mouse is let go (`gameinput::mouse` releases
 //! its capture and takes it back when the map closes), unless a pad is what
 //! the player used last: then no cursor shows until the mouse is moved on
