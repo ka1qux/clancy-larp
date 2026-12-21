@@ -18608,7 +18608,7 @@ impl Host {
                 if reflex.is_active() {
                     reflex.swap_start();
                 }
-                presented(p.swap_chain.Present(present_interval(), present_flags()));
+                presented(crate::warm_release::present(|| p.swap_chain.Present(present_interval(), present_flags())));
                 if reflex.is_active() {
                     reflex.swap_end();
                 }

@@ -404,7 +404,7 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            crate::warm_release::release(made);
         }
         {
             let (lock, done) = &DONE;

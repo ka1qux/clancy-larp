@@ -188,6 +188,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+mod warm_release;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
