@@ -746,13 +746,13 @@ mod tests {
         .is_ok());
     }
 
-    #[cfg(windows)]
     #[test]
     fn capabilities_takes_no_arguments() {
         assert!(Cli::try_parse_from(["clancy", "capabilities"]).is_ok());
         assert!(Cli::try_parse_from(["clancy", "capabilities", "extra"]).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn nv_profile_remove_rejects_install_and_executable_arguments() {
         for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
