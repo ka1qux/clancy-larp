@@ -164,8 +164,7 @@ impl App {
     /// it has none and these do, copying these there is offered (nothing is moved or deleted).
     pub(super) fn data_folder_chosen(&mut self, picked: PathBuf) {
         let Some(layer) = self.root.layer.clone() else { return };
-        if self.game_running_here() {
-            self.say(self.t("m_close_game"), Kind::Warning);
+        if !self.saves_free() {
             return;
         }
         let id = paths::title_id(self.s.get("game_dir"));

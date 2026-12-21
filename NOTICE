@@ -892,6 +892,15 @@ code came from:
   wheel_menu.rs, CLANCY_WHEEL_MENU_KEYS). Here gas and brake stay under the
   phone, keys held as a menu opens or closes wait for their next press, and
   its two other menu flags were not taken.
+- ztrx-ps5-save-import (https://github.com/LilBigJP/ztrx-ps5-save-import, by
+  LilBigJP), GPL-3.0-or-later, in 2.0: read at commit b9b55931 for the
+  story save's format: the ASAV header's fields, its checksums (the
+  signed-byte one-at-a-time hash, the header's seed 0x4bf672ed and the
+  header blob's order of fields) and the title function that decides
+  whether a save is encrypted (+0x28D0D60). No file or code of it is here,
+  nor its example save, and its patch of that function was not taken;
+  Clancy's own code is in crates/clancy-formats/src/gamesave.rs and
+  apps/clancy/src/save_import.rs (clancy save-import).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
