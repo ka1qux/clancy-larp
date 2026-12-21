@@ -813,12 +813,14 @@ const C_COPY_OVERLAP: usize = 55;
 /// the compacted size the destination was placed for (built again in between).
 const C_COMPACT_CHANGED: usize = 56;
 /// Updates made full builds short of the title's scratch that took the layer's own
-/// ([`own_scratch`]), and those that could not for the bound over the lists not yet reset.
+/// ([`own_scratch`]), and those that could not for the bound over the lists not yet reset or
+/// for want of a buffer.
 const C_SCRATCH_OWN: usize = 57;
 const C_SCRATCH_OWN_HELD: usize = 58;
+const C_SCRATCH_OWN_NONE: usize = 59;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 59;
+const C_REFUSED: usize = 60;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -5592,7 +5594,8 @@ fn own_scratch_on() -> bool {
     })
 }
 
-/// The bytes of own scratch (on 256) a build whose title scratch `range` is shorter than its
+/// The bytes of own scratch (whole pieces of [`crate::heaps::STEP`], what a buffer takes of a
+/// heap, so the bounds count the memory held) a build whose title scratch `range` is shorter than its
 /// `need` may take, with `call` bytes taken already in its call: only a bottom level's update
 /// (`asked_update`) made a full build (`updating` false), within the bound of one build and of
 /// one call. Any other short build is refused as before.
@@ -5600,7 +5603,7 @@ fn own_scratch_bytes(asked_update: bool, updating: bool, top: bool, need: u64, r
     if !asked_update || updating || top || need <= range {
         return None;
     }
-    let bytes = need.max(1).checked_next_multiple_of(256)?;
+    let bytes = need.max(1).checked_next_multiple_of(crate::heaps::STEP)?;
     (bytes <= OWN_SCRATCH_BUILD && call.checked_add(bytes)? <= OWN_SCRATCH_CALL).then_some(bytes)
 }
 
@@ -5632,7 +5635,10 @@ fn own_scratch(bytes: u64) -> Option<(ID3D12Resource, OwnScratch)> {
         return None;
     }
     let loan = OwnScratch { out: &OWN_SCRATCH_OUT, bytes };
-    let made = buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing own scratch")?;
+    let Some(made) = buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing own scratch") else {
+        C[C_SCRATCH_OWN_NONE].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     Some((made, loan))
 }
 
@@ -7165,8 +7171,8 @@ pub(crate) fn report(frames: f64) {
              was reserved {} (must be 0); the title's failed allocations {}; builds refused for their scratch in \
              the title's buffer: none named {:.2}, not memory the card owns {:.2}, smaller than the host's need \
              {:.2}, a host address not on 256 bytes {:.2} (all must be 0); updates made full builds short of \
-             it built with the layer's own scratch {:.2} (none for the bound over the lists {:.2}; {:.1} MB held \
-             now, CLANCY_RT_OWN_SCRATCH)",
+             it built with the layer's own scratch {:.2} (none for the bound over the lists {:.2}, for want of a \
+             buffer {:.2}; {:.1} MB held now, CLANCY_RT_OWN_SCRATCH)",
             mb(arena_bytes),
             mb(other_bytes),
             per(C_BLOCKS_MADE),
@@ -7187,6 +7193,7 @@ pub(crate) fn report(frames: f64) {
             per(C_SCRATCH_UNALIGNED),
             per(C_SCRATCH_OWN),
             per(C_SCRATCH_OWN_HELD),
+            per(C_SCRATCH_OWN_NONE),
             mb(OWN_SCRATCH_OUT.load(Ordering::Relaxed)),
         );
     }
@@ -8021,16 +8028,17 @@ mod live_parts_tests {
     #[test]
     fn only_an_update_made_a_full_build_takes_own_scratch() {
         use super::own_scratch_bytes;
-        // A bottom level's update made a full build, 1025 bytes of need in 256 of range: on 256.
-        assert_eq!(own_scratch_bytes(true, false, false, 1025, 256, 0), Some(1280));
+        // A bottom level's update made a full build, 1025 bytes of need in 256 of range: one
+        // 64 KiB piece of a heap, what it holds.
+        assert_eq!(own_scratch_bytes(true, false, false, 1025, 256, 0), Some(64 << 10));
         // It fits: no own scratch.
         assert_eq!(own_scratch_bytes(true, false, false, 256, 256, 0), None);
         // An update kept as one, a build the title asked as one, a top level: refused as before.
         assert_eq!(own_scratch_bytes(true, true, false, 1025, 256, 0), None);
         assert_eq!(own_scratch_bytes(false, false, false, 1025, 256, 0), None);
         assert_eq!(own_scratch_bytes(true, false, true, 1025, 256, 0), None);
-        // A need of 0 against no range still takes one step.
-        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, 0), Some(256));
+        // A need of 1 against no range still takes one piece.
+        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, 0), Some(64 << 10));
     }
 
     #[test]
@@ -8050,8 +8058,19 @@ mod live_parts_tests {
         assert_eq!(call, 64 * MIB);
         assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB, 256, call), None);
         assert_eq!(own_scratch_bytes(true, false, false, 1, 0, call), None);
-        assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB, 256, 48 * MIB + 256), None);
-        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, 64 * MIB - 256), Some(256));
+        assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB, 256, 48 * MIB + 64 * 1024), None);
+        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, 64 * MIB - 64 * 1024), Some(64 * 1024));
+        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, 64 * MIB - 256), None);
+        // Small builds count the 64 KiB piece each holds: 1,000 of 8 KiB are 62.5 MiB, not 7.8,
+        // and the call takes no more than 1,024 of them.
+        let mut call = 0;
+        let mut taken = 0;
+        while let Some(bytes) = own_scratch_bytes(true, false, false, 8 << 10, 256, call) {
+            assert_eq!(bytes, 64 << 10);
+            call += bytes;
+            taken += 1;
+        }
+        assert_eq!((taken, call), (1024, 64 * MIB));
         // No overflow at the edge of u64.
         assert_eq!(own_scratch_bytes(true, false, false, 256, 0, u64::MAX), None);
         assert_eq!(own_scratch_bytes(true, false, false, u64::MAX, 0, 0), None);
