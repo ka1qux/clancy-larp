@@ -756,6 +756,37 @@ fn unmade_reason(warm_bad: bool, left_out: Option<&str>, untranslated: &[String]
     }
 }
 
+/// [`unmade_reason`] of a pipeline answered as not made.
+fn unmade_reason_of(p: &Pending) -> String {
+    let untranslated: Vec<String> = p
+        .shaders
+        .iter()
+        .filter(|s| matches!(s.translated.get(), Some(None)))
+        .map(|s| format!("{} {}", s.stage, s.hash))
+        .collect();
+    unmade_reason(is_bad_key(&p.key), left_out(&p.shaders), &untranslated)
+}
+
+/// Why a preload run leaves `p` without a host pipeline, and whether another
+/// run would too ([`lasts`]): what `preload-status` is told
+/// (`super::prepare::note_unmade`).
+fn unmade_note(p: &Pending) -> (String, super::prepare::Lasts) {
+    let in_file = is_bad_key(&p.key) && !bad_list(|list| list.this_run.contains(&p.key));
+    let untranslated = p.shaders.iter().any(|s| matches!(s.translated.get(), Some(None)));
+    let lasts = lasts(in_file, left_out(&p.shaders).is_some(), untranslated);
+    (unmade_reason_of(p), lasts)
+}
+
+/// Whether a pipeline answered as not made is not made by a later run of the
+/// same executable either: an entry `warm-bad.txt` held when the run began
+/// (`warm_bad`: not a crash of this run, whose second try is the next run's,
+/// [`bad_line`]), a rule that leaves it out, or a program that does not
+/// translate. Anything else can pass: no memory left, the compiler's first
+/// crash, a panic, a program's code that could not be read again, a refusal.
+fn lasts(warm_bad: bool, left_out: bool, untranslated: bool) -> super::prepare::Lasts {
+    if warm_bad || left_out || untranslated { super::prepare::Lasts::Yes } else { super::prepare::Lasts::No }
+}
+
 /// Whether `key` is said for the first time: the title may create one
 /// pipeline (one key) as many objects, each with its own [`Pending`].
 fn first_of_key(said: &Mutex<BTreeSet<String>>, key: &str) -> bool {
@@ -780,13 +811,7 @@ pub(crate) fn said_unmade(p: &Pending) {
     if !first_of_key(&SAID, &p.key) {
         return;
     }
-    let untranslated: Vec<String> = p
-        .shaders
-        .iter()
-        .filter(|s| matches!(s.translated.get(), Some(None)))
-        .map(|s| format!("{} {}", s.stage, s.hash))
-        .collect();
-    let reason = unmade_reason(is_bad_key(&p.key), left_out(&p.shaders), &untranslated);
+    let reason = unmade_reason_of(p);
     tracing::info!(
         pipeline = %p.key,
         shaders = %p.named(),
@@ -2316,6 +2341,9 @@ fn listed() {
     hold_drawn();
     let _ = HELD_FROM.set(Instant::now());
     HOLD.store(true, Ordering::Relaxed);
+    // A preload asked to run minimized (`CLANCY_PRELOAD_WINDOW`): from here the workers
+    // have the whole list, whatever the title does while its window is minimized.
+    crate::preloadwindow::minimize(crate::preloadwindow::Step::HoldBegan);
     let spawned = std::thread::Builder::new().name("clancy-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
@@ -2553,8 +2581,22 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 static FIRST_WAITING: AtomicU64 = AtomicU64::new(0);
 static FIRST_FINISHED: AtomicU64 = AtomicU64::new(0);
 
+/// Of [`FINISHED`]: those answered as not made (the host refused it, a
+/// program of it does not translate, `warm-bad.txt`, a panic, the compiler's
+/// crash): a preload's `failed` (`super::prepare`).
+static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+
 /// `p` left the queue made.
 fn finished(p: &Pending) {
+    if matches!(p.made.get(), Some(None)) {
+        NOT_MADE.fetch_add(1, Ordering::Relaxed);
+        // A preload run keeps why, for `preload-status` (`super::prepare::save_unmade`). Not
+        // the queue a removed device answers (`HostPipeline::new`).
+        if preload_run() && !crate::host::lost() {
+            let (why, lasts) = unmade_note(p);
+            super::prepare::note_unmade(&p.key, &why, lasts);
+        }
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if p.first.swap(false, Ordering::Relaxed) {
         FIRST_FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -4082,6 +4124,29 @@ fn an_unmade_pipeline_is_said_with_its_first_reason() {
     assert_eq!(unmade_reason(false, None, &[]), "the host refused it, or its making panicked");
 }
 
+/// What a preload tells `preload-status` of a pipeline it did not make: for good only where the
+/// next run would not make it either.
+#[test]
+fn only_what_every_run_leaves_out_lasts() {
+    use super::prepare::Lasts;
+    assert_eq!(lasts(true, false, false), Lasts::Yes, "warm-bad.txt, as the run found it");
+    assert_eq!(lasts(false, true, false), Lasts::Yes, "left out by a rule or CLANCY_LEAVE_OUT");
+    assert_eq!(lasts(false, false, true), Lasts::Yes, "a program that does not translate");
+    // No memory, a refusal, a panic: nothing that says it of the pipeline itself.
+    assert_eq!(lasts(false, false, false), Lasts::No);
+
+    // The compiler crashed on it in this run: left out for its rest, and the next run tries.
+    let p = Pending::with_key(Vec::new(), None, "crashed-in-this-run-test".to_owned());
+    assert_eq!(unmade_note(&p).1, Lasts::No);
+    assert!(bad_now(&p.key));
+    assert!(is_bad_key(&p.key) && !bad_now(&p.key));
+    assert_eq!(unmade_note(&p).1, Lasts::No);
+    // The same entry read from the file.
+    bad_list(|list| list.this_run.remove(&p.key));
+    assert_eq!(unmade_note(&p).1, Lasts::Yes);
+    bad_list(|list| list.keys.remove(&p.key));
+}
+
 #[test]
 fn an_unmade_pipeline_is_said_once_a_key() {
     let said = Mutex::new(BTreeSet::new());
@@ -4302,6 +4367,8 @@ struct BadList {
     /// runs ([`Ended::Removal`]): no crash of the compiler, no fault of the driver, no line
     /// written by hand. Only these can be tried again ([`retry_line`]).
     by_removal: HashSet<String>,
+    /// Of `keys`, those put there by a crash of this run ([`bad_now`]), not read from the file.
+    this_run: HashSet<String>,
 }
 
 /// [`parse_bad_keys`], with each key's kind. With `retry`, a `# retry <key> fp=<fp>` line takes
@@ -4356,7 +4423,7 @@ fn parse_bad_list(text: &str, fingerprint: &str, retry: bool) -> BadList {
     }
     let only_removal: HashSet<String> = by_removal.difference(&other).cloned().collect();
     other.extend(by_removal);
-    BadList { keys: other, by_removal: only_removal }
+    BadList { keys: other, by_removal: only_removal, this_run: HashSet::new() }
 }
 
 /// The key of a `<prefix><key> fp=<fingerprint> ...` line, if `line` is one under `fingerprint`.
@@ -4649,7 +4716,7 @@ fn removed_after_driver_fault() -> bool {
         if f.key.is_empty() {
             continue;
         }
-        bad_keys(|keys| keys.insert(f.key.clone()));
+        bad_now(&f.key);
         if let Some(dir) = dir {
             let path = dir.join(WARM_BAD_FILE);
             if let Err(e) = append_line(&path, &fault_line(&f.key, &fingerprint, &f.at, &f.name)) {
@@ -4729,6 +4796,18 @@ fn bad_list<R>(f: impl FnOnce(&mut BadList) -> R) -> R {
 /// alone ([`BadList::by_removal`]).
 fn bad_entry(key: &str) -> Option<bool> {
     bad_list(|list| list.keys.contains(key).then(|| list.by_removal.contains(key)))
+}
+
+/// Leaves `key`'s pipeline out for the rest of this run, for a crash in this run; whether it
+/// was not left out already.
+fn bad_now(key: &str) -> bool {
+    bad_list(|list| {
+        let new = list.keys.insert(key.to_owned());
+        if new {
+            list.this_run.insert(key.to_owned());
+        }
+        new
+    })
 }
 
 fn is_bad_key(key: &str) -> bool {
@@ -5142,7 +5221,7 @@ fn lost(slot: usize) {
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (clancy #208; CLANCY_COMPILER_GUARD=0: not caught)"
     );
     // Left out for the rest of this run either way.
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
+    let known = !bad_now(&p.key);
     if !known {
         note_bad_pipeline(&p.key, &format!("{:?}", p.shaders), Ended::Compiler);
     }
@@ -5182,17 +5261,110 @@ const MAX_GUARD_REPLACEMENTS: u64 = 4;
 /// hold at the menu is short. `CLANCY_PRELOAD_FLUSH_S` (default 120): how long
 /// it waits at most for the blob writer before leaving.
 fn preload_done(made: u64) {
+    if LEAVING.swap(true, Ordering::SeqCst) {
+        // A stop asked for ([`preload_stop`]) saves and ends the run.
+        loop {
+            std::thread::park();
+        }
+    }
+    let limit = Duration::from_secs(flush_limit_s(std::env::var("CLANCY_PRELOAD_FLUSH_S").ok().as_deref()));
+    let not_written = preload_save(limit);
+    if crate::host::lost() {
+        // Most of the queue was answered as not made for the device alone: nothing is said of it,
+        // to `preload-status` or as `done`. The report of the loss ends the process
+        // (`crate::host::creation_lost`); a report that does not come back is not waited for.
+        tracing::warn!(made, "pipelines: the device was lost, the preload is not done");
+        std::thread::sleep(LOST_REPORT_LIMIT);
+        clancy_core::logging::close();
+        std::process::exit(1);
+    }
+    // The whole list was gone through: what it left with no blob is said to `preload-status`.
+    super::prepare::save_unmade();
+    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    super::prepare::publish_final(progress_now(), false);
+    clancy_core::logging::close();
+    // All is on disk: a detach of the title's images that hangs does not make it a failure.
+    clancy_core::exitcode::set_if_cut(0);
+    std::process::exit(0);
+}
+
+/// How long a preload run waits for the report of a lost device to end the process.
+const LOST_REPORT_LIMIT: Duration = Duration::from_secs(60);
+
+/// A preload run's end: the list and the manifest saved, then the blobs'
+/// writer given at most `limit` to write what it has queued; the entries it
+/// did not write, which a later run makes again.
+fn preload_save(limit: Duration) -> u64 {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("CLANCY_PRELOAD_FLUSH_S").ok().as_deref()));
     let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+    // A stop asked for meanwhile (`super::prepare`, the stop file seen while a whole run
+    // leaves) cuts the wait to the stop's: the launcher ends the process 20 s after it asks.
+    let limit_now = || if super::prepare::stop_seen() { limit.min(super::prepare::STOP_FLUSH) } else { limit };
+    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit_now()) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    // What the writer appended to the list meanwhile is in it; the manifest once more, for
+    // the pipelines made while it wrote.
+    super::blobs::save_created();
+    super::blobs::queued_writes()
+}
+
+/// A preload run is leaving ([`preload_done`] or [`preload_stop`]): only the
+/// first of them saves and ends the process.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// The launcher asked a preload run to stop (`super::prepare`, `prepare-stop`):
+/// what is made is saved as at the end ([`preload_save`]), and the run ends
+/// with [`super::prepare::EXIT_STOPPED`]. The pipelines still being made are
+/// left; a later run makes them. Returns at once if the run is already leaving.
+pub(super) fn preload_stop() {
+    if LEAVING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let made = FINISHED.load(Ordering::Relaxed);
+    tracing::info!(made, left = WAITING.load(Ordering::Relaxed), "pipelines: preload asked to stop (prepare-stop), saving what is made");
+    // The launcher ends the process 20 s after it asks: the writer gets a few seconds, not
+    // `CLANCY_PRELOAD_FLUSH_S`.
+    let limit = super::prepare::STOP_FLUSH.min(Duration::from_secs(flush_limit_s(std::env::var("CLANCY_PRELOAD_FLUSH_S").ok().as_deref())));
+    let not_written = preload_save(limit);
+    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload stopped, leaving");
+    super::prepare::publish_final(progress_now(), true);
     clancy_core::logging::close();
-    std::process::exit(0);
+    // Not `process::exit`: its detach of the title's threads has a watchdog that ends the
+    // process with 1 when they do not come back in time, and the workers are inside the
+    // driver's compiler here. What matters is on disk (blobs are renamed whole), and the
+    // launcher reads 79 as stopped.
+    // SAFETY: ends this process.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = TerminateProcess(GetCurrentProcess(), super::prepare::EXIT_STOPPED as u32);
+    }
+    std::process::exit(super::prepare::EXIT_STOPPED);
+}
+
+/// Whether this run is a preload run (`CLANCY_PRELOAD`, [`preload_asked`]), read once.
+pub(crate) fn preload_run() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| preload_asked(std::env::var("CLANCY_PRELOAD").ok().as_deref()))
+}
+
+/// Where a preload run is (`super::prepare`): the pipelines made and those
+/// known so far ([`FINISHED`], and [`WAITING`] on top: the list's and the
+/// title's, quad mask variants included), those not made, and the phase.
+pub(super) fn progress_now() -> super::prepare::Progress {
+    let made = FINISHED.load(Ordering::Relaxed);
+    let phase = super::prepare::phase(
+        HELD_FROM.get().is_some(),
+        LISTED_QUEUED.load(Ordering::Relaxed),
+        LEAVING.load(Ordering::Relaxed),
+    );
+    super::prepare::Progress {
+        made,
+        total: made + WAITING.load(Ordering::Relaxed),
+        failed: NOT_MADE.load(Ordering::Relaxed),
+        phase,
+    }
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;
