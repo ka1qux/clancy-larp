@@ -659,6 +659,18 @@ code came from:
   background writer's dropped-write counts, the command allocators' cap,
   the compile permits and the two blob writers) was not taken. The commits
   keep the original author line.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  2.0: from commit e67348ee1 by ExzoTikStyle (#373, with vanya890), a
+  bottom level's update the layer makes a full build, short of the scratch
+  the title gave it, built with scratch of the layer's own instead of taken
+  out, bounded at 16 MiB a build and 64 MiB a call, behind
+  CLANCY_RT_OWN_SCRATCH (crates/clancy-gpu/src/rt.rs own_scratch,
+  own_scratch_bytes, record_jobs). Written for this recording: the buffer
+  is made per build before the structure is published, so the deferred
+  publication of e67348ee1 (PendingBuilds, publish_builds,
+  drop_unallocated_scratch) was not taken; a bound over every list not yet
+  reset and the log of how often were added here. The commit keeps the
+  original author line.
 - Ideas read in PengVIn (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, by PengVIn,
   GPL-3.0-or-later, commit bd66bed, crates/pengvin-loader/src/constant_heap.rs)
   and written anew here in 1.11, no code taken: where the title keeps its heap

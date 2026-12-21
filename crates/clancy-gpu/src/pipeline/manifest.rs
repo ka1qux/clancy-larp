@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 184] = [
+const RUNTIME_ONLY: [&str; 185] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -363,6 +363,9 @@ const RUNTIME_ONLY: [&str; 184] = [
     // the words a bind writes, not a pipeline.
     "CLANCY_HEAP_BYTES_PLACE",
     "CLANCY_RT_TRIM_LIVE",
+    // Whether a bottom level's update made a full build short of the title's scratch takes
+    // the layer's own (`crate::rt`): which builds run, not how a pipeline is made.
+    "CLANCY_RT_OWN_SCRATCH",
     "CLANCY_DRIVER_CACHE_WARM",
     // Whether committed read-only textures are paged in the background
     // (`crate::residency`): when memory is resident, not how a pipeline is

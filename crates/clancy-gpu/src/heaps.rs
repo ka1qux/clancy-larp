@@ -166,7 +166,7 @@ fn new_heap_size(kind: Kind, len: u64) -> u64 {
 /// The largest buffer cut from a heap (larger ones are committed, as before).
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
-const STEP: u64 = 64 << 10;
+pub(crate) const STEP: u64 = 64 << 10;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
