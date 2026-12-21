@@ -459,6 +459,7 @@ text and change nothing:
   controls	1
   cost	1
   save_import	1
+  preload_progress	1
   ```
 
   `shader_threads`: `CLANCY_SHADER_THREADS`, the most threads that prepare
@@ -468,7 +469,43 @@ text and change nothing:
   commands below (for the variables, see
   [docs/environment-variables.md](docs/environment-variables.md)); `cost`:
   the settings catalog's `cost` lines; `save_import`: the `save-import`
-  command below (format 1).
+  command below (format 1); `preload_progress`: the preload run's
+  progress and stop files and `preload-status`, below.
+- `clancy.exe preload-status [--data <dir>] [--cache <dir>]`: what a preload
+  run (`CLANCY_PRELOAD=1`) would make, from the cache's files alone, in a few
+  seconds and with no device (DXGI only lists the cards and their drivers).
+  `--data` and `--cache` stand for `CLANCY_DATA_DIR` and `CLANCY_CACHE_DIR`;
+  the pipelines' folder is then the one the game uses. Exit code 0 (1 when the
+  list cannot be read). It prints:
+
+  ```text
+  total	85012
+  pending	85012
+  reason	new-driver
+  scope	blobs-windows-v1-<card>-<driver>-plain
+  without_shader	0
+  unmade	0
+  ```
+
+  `total`: the listed pipelines a preload makes; `pending`: those without a
+  compiled blob for this card, its driver and this `clancy.exe`; `reason`:
+  `no-list`, `ready`, `partial`, `new-driver`, `new-card`, `new-build` (another
+  `clancy.exe` made the cache: every pipeline is gone through again, most found
+  on disk when the translations did not change), `no-adapter` or `wine` (both
+  count everything); `unmade`: listed pipelines without a blob that a
+  preload is not to be run for, not in `pending`: those no run makes (left out
+  on this card, `warm-bad.txt`, not translated, an empty blob from the driver),
+  and those three whole preload runs of this `clancy.exe`, card and driver
+  failed to make for a reason that could have passed (no memory, a crash of
+  the driver's compiler). It does not
+  see a change of a `CLANCY_` variable a pipeline's description follows nor
+  an update of the D3D12 runtime: the next game makes those pipelines again.
+- A preload run writes `<CLANCY_DATA_DIR>\logs\prepare-progress.txt` about once
+  a second, whole (a temporary file renamed over it): `made`, `total`, `phase`
+  (`listing`, `compiling`, `flushing`), `done` (`0`, `1` in its last write),
+  `failed` and `stopped`, a line each with a tab. A file
+  `<CLANCY_DATA_DIR>\logs\prepare-stop` makes it save what is made and leave
+  within a few seconds with exit code 79; the file is deleted.
 The launcher reads and writes the layer's settings through `clancy.exe`, so
 that it and the menu over the game (F10) never disagree. Each prints UTF-8, one
 record a line, its fields apart by tabs; `--lang <tag>` (`en`, `de`, `es`,
