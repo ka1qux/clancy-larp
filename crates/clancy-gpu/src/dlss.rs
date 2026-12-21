@@ -99,11 +99,13 @@ mod wanted_tests {
     }
 }
 
-/// The upscalers: the title's own (TAA2), DLSS, FSR.
+/// The upscalers: the title's own (TAA2), DLSS, FSR, DittoSR, Intel XeSS
+/// ([`crate::xess`]).
 pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const DITTO: u32 = 3;
+pub const XESS: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -118,8 +120,9 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
-/// Why DLSS and FSR, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+/// Why DLSS, FSR, DittoSR and XeSS, by their number less one, cannot answer
+/// in this run.
+static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -150,6 +153,7 @@ fn ready(upscaler: u32) -> bool {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
+        XESS => crate::xess::ready(),
         _ => true,
     }
 }
@@ -159,6 +163,7 @@ fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         DITTO => "DittoSR",
+        XESS => "XeSS",
         _ => "the title's own",
     }
 }
@@ -507,6 +512,9 @@ pub fn pass_states_may_remake() -> bool {
 /// dispatch. A change to or from the title's own upscaler takes another
 /// path of the title's, and a change of size other targets: both take the
 /// reset.
+///
+/// A change to or from XeSS takes the reset too: its render sizes are taken
+/// up to the next grid line, not the nearest ([`render_size`]).
 fn in_place(taken: u64, asked: u64) -> bool {
     let layer = |u: u32| matches!(u, DLSS | FSR | DITTO);
     taken != NOT_TAKEN
@@ -523,7 +531,7 @@ pub fn changes_live(which: Option<u32>) -> bool {
     if !live_change() || !wanted() || NOT_USED.get().is_some() || !RENDER_THREAD.load(Relaxed) {
         return false;
     }
-    let to = resolve(which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT));
+    let to = resolve(which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT));
     let now = match TAKEN.load(Relaxed) {
         NOT_TAKEN => asked_for(),
         taken => taken,
@@ -543,7 +551,7 @@ fn asked_for() -> u64 {
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -598,7 +606,7 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
+    if matches!(asked, DLSS | FSR | DITTO | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -623,6 +631,10 @@ pub fn status() -> String {
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS => said.push(clancy_core::i18n::text("status.dlss_answers").to_owned()),
+            XESS => said.push(match crate::xess::version() {
+                Some(v) => clancy_core::i18n::format("status.xess_version_answers", &[&v]),
+                None => clancy_core::i18n::text("status.xess_answers").to_owned(),
+            }),
             DITTO => said.push(match crate::fsr::version(crate::ffx::Library::Ditto) {
                 Some(v) => clancy_core::i18n::format("status.ditto_version_answers", &[&v]),
                 None => clancy_core::i18n::text("status.ditto_answers").to_owned(),
@@ -763,6 +775,7 @@ pub(crate) fn panel_name() -> Option<String> {
         DLSS => Some("DLSS".to_owned()),
         FSR => Some(with("FSR", crate::ffx::Library::Amd)),
         DITTO => Some(with("DittoSR", crate::ffx::Library::Ditto)),
+        XESS => Some(crate::xess::version().map_or_else(|| "XeSS".to_owned(), |v| format!("XeSS {v}"))),
         _ => None,
     }
 }
@@ -817,9 +830,10 @@ pub fn answers() -> bool {
 /// `height`: the scale taken, held to what the title's lighting reaches
 /// ([`held_scale`]), applied to the output ([`size_at`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let asked = f64::from(f32::from_bits(taken() as u32));
+    let taken = taken();
+    let asked = f64::from(f32::from_bits(taken as u32));
     let scale = held_scale(width, height, asked);
-    let size = size_at(width, height, scale);
+    let size = if upscaler_of(taken) == XESS { size_up_to(width, height, scale) } else { size_at(width, height, scale) };
     if scale < asked {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -855,6 +869,20 @@ fn size_at(width: i32, height: i32, scale: f64) -> (i32, i32) {
     }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
+        lines.min(output / GRID).max(1) * GRID
+    };
+    (side(width), side(height))
+}
+
+/// [`size_at`] for XeSS: each side to the next line of the grid at or past
+/// `scale` of the output's (not the nearest), so that a third of the output
+/// is never read as less, which XeSS does not take.
+fn size_up_to(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    if scale >= 1.0 {
+        return (width.max(1), height.max(1));
+    }
+    let side = |output: i32| {
+        let lines = (f64::from(output) * scale / f64::from(GRID) - 1e-9).ceil() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
@@ -1856,6 +1884,8 @@ struct Context {
     sr_has_feature: AtomicBool,
     /// Consecutive successful DLSS-RR evaluations (hysteresis before releasing idle SR).
     rr_streak: AtomicU32,
+    /// For XeSS: its context, made at the first dispatch ([`crate::xess`]).
+    xess: crate::xess::Side,
 }
 
 /// Changes of upscaler made while the title ran, without its frame reset
@@ -2060,6 +2090,8 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
     }
     let upscaler = match upscaler_of(taken()) {
         OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        // XeSS refused by the card or driver (said once, and in the menu): the default's.
+        XESS if !crate::xess::probe() => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
     let made = crate::fsr::made_of(desc);
@@ -2088,6 +2120,7 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
         rr_has_state: AtomicBool::new(false),
         sr_has_feature: AtomicBool::new(false),
         rr_streak: AtomicU32::new(0),
+        xess: crate::xess::Side::default(),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -2676,6 +2709,37 @@ fn try_eval_rr(
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 
+/// The frame (`crate::frame::current`) of the last evaluation of ray
+/// reconstruction's (0: none yet).
+static RR_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Frames after one of ray reconstruction's in which a frame of super
+/// resolution's still counts as inside its run ([`sharpens`]): about a
+/// second at 60 frames a second.
+const RR_RUN_FRAMES: u64 = 60;
+
+/// `CLANCY_DLSS_RR_SHARPEN`: whether the sharpening runs after ray
+/// reconstruction too (unset or `1`, as before); `0` leaves its frames, and
+/// a frame of super resolution's inside its run, unsharpened (NVIDIA asks
+/// for no sharpening with it).
+fn rr_sharpened() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rr_sharpened_by(std::env::var("CLANCY_DLSS_RR_SHARPEN").ok().as_deref()))
+}
+
+fn rr_sharpened_by(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether the sharpening runs after this frame's upscaling: always where
+/// ray reconstruction is sharpened (`rr_sharpened`); else not on its frames
+/// (`rr_frame`), nor on one of super resolution's within [`RR_RUN_FRAMES`]
+/// of its last (`since_rr`, None while it is not asked for), so the picture
+/// does not pulse when a frame falls back.
+fn sharpens(rr_sharpened: bool, rr_frame: bool, since_rr: Option<u64>) -> bool {
+    rr_sharpened || !(rr_frame || since_rr.is_some_and(|n| n <= RR_RUN_FRAMES))
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -2713,7 +2777,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         resource(0x138),
     );
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if fsr.is_none() && ctx.upscaler.load(Relaxed) == DLSS && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -2767,6 +2831,32 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     );
     if let Some(fsr) = &fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+    }
+    if ctx.upscaler.load(Relaxed) == XESS {
+        let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+        if !sizes_usable(render, upscale) {
+            SKIPPED.fetch_add(1, Relaxed);
+            refuse_sizes("XeSS", render, upscale);
+            return FFX_PARAMETER;
+        }
+        let asked = crate::xess::Asked {
+            flags: ctx.flags,
+            color,
+            depth,
+            vectors,
+            exposure,
+            output: out,
+            jitter,
+            vectors_scale: scale,
+            render,
+            upscale,
+            pre_exposure,
+            reset,
+            planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+            fov: read(desc, 0x1A4),
+            dispatch,
+        };
+        return crate::xess::dispatch(&ctx.xess, &asked, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
@@ -2865,7 +2955,12 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 EVALUATED.fetch_add(1, Relaxed);
                 RESETS.fetch_add(u64::from(rr_reset), Relaxed);
                 code = FFX_OK;
-                crate::sharpen::record(list, state, out_res.as_raw(), ctx.flags & FFX_HDR != 0);
+                RR_LAST_FRAME.store(crate::frame::current(), Relaxed);
+                // Ray reconstruction denoises the reflections itself, with a history of its own.
+                crate::stabilise::skipped();
+                if sharpens(rr_sharpened(), true, None) {
+                    crate::sharpen::record(list, state, out_res.as_raw(), ctx.flags & FFX_HDR != 0);
+                }
                 crate::dlssfg::dispatched(
                     list,
                     title_list,
@@ -3006,7 +3101,25 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            crate::stabilise::record(
+                list,
+                state,
+                &crate::stabilise::Frame {
+                    output: out,
+                    vectors,
+                    render,
+                    upscale,
+                    vectors_scale: scale,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                    hdr: ctx.flags & FFX_HDR != 0,
+                    reset,
+                },
+            );
+            let since_rr = crate::dlssd::active().then(|| crate::frame::current().saturating_sub(RR_LAST_FRAME.load(Relaxed)));
+            if sharpens(rr_sharpened(), false, since_rr) {
+                crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -3483,5 +3596,47 @@ mod reactive_mask_tests {
                 assert_eq!(trace.into_inner(), expected);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rr_sharpen_tests {
+    use super::{RR_RUN_FRAMES, rr_sharpened_by, sharpens};
+
+    #[test]
+    fn ray_reconstruction_is_sharpened_unless_the_key_says_no() {
+        assert!(rr_sharpened_by(None) && rr_sharpened_by(Some("1")) && rr_sharpened_by(Some("")));
+        assert!(!rr_sharpened_by(Some("0")) && !rr_sharpened_by(Some(" Off ")) && !rr_sharpened_by(Some("no")));
+    }
+
+    #[test]
+    fn with_the_key_off_no_frame_of_its_run_is_sharpened() {
+        // As before: every frame.
+        assert!(sharpens(true, true, None) && sharpens(true, false, Some(0)));
+        // Its frames, and a lone fallback inside its run, are not.
+        assert!(!sharpens(false, true, None));
+        assert!(!sharpens(false, false, Some(1)));
+        assert!(!sharpens(false, false, Some(RR_RUN_FRAMES)));
+        // Super resolution long after it, or with it not asked for, is.
+        assert!(sharpens(false, false, Some(RR_RUN_FRAMES + 1)));
+        assert!(sharpens(false, false, None));
+    }
+}
+
+#[cfg(test)]
+mod xess_size_tests {
+    use super::{size_at, size_up_to};
+
+    #[test]
+    fn xess_takes_its_render_sizes_up_to_the_next_grid_line() {
+        // Ultra performance at 2560x1440: the nearest line is 848, under a third (853.3); XeSS gets 864.
+        assert_eq!(size_at(2560, 1440, 0.333), (848, 480));
+        assert_eq!(size_up_to(2560, 1440, 0.333), (864, 480));
+        assert_eq!(size_up_to(1920, 1080, 0.333), (640, 368));
+        assert_eq!(size_up_to(3840, 2160, 0.333), (1280, 720));
+        // On a line already, the same; native is the output; never past the output's last line.
+        assert_eq!(size_up_to(2560, 1440, 0.5), (1280, 720));
+        assert_eq!(size_up_to(1920, 1080, 1.0), (1920, 1080));
+        assert_eq!(size_up_to(1920, 1080, 0.999), (1920, 1072));
     }
 }

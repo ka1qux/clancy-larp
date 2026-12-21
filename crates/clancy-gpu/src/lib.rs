@@ -175,6 +175,8 @@ mod sessionwatch;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+pub mod stabilise;
+pub mod xess;
 mod memory;
 mod shadow;
 mod safecopy;

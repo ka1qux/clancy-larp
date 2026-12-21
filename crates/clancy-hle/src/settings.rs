@@ -534,7 +534,7 @@ fn env_with(
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -585,6 +585,8 @@ fn env_with(
         }
         // The words `clancy_gpu`'s FSR 4 model takes, `auto` its own pick (0).
         Target::Fsr4Model => fsr4_model_value(&text),
+        // The pass's words (`off`, `notch`, `temporal`, `on`, `strong`) or their numbers.
+        Target::DlssStabilise => clancy_gpu::stabilise::Mode::of_text(&text).map(|m| f64::from(m as u8)),
         Target::TitleDenoisers => match text.trim().to_ascii_lowercase().as_str() {
             "on" | "1" | "true" | "yes" => Some(0.0),
             "reflections" => Some(1.0),
@@ -635,7 +637,8 @@ fn fsr4_model_value(text: &str) -> Option<f64> {
 /// Whether option `def` is left out of the menu on this PC: the FSR 4 model on any card that is
 /// not AMD's (never offered on NVIDIA's or Intel's).
 pub(super) fn hidden(def: &Setting) -> bool {
-    def.target == Target::Fsr4Model && !clancy_gpu::fsr::fsr4_model_offered()
+    (def.target == Target::Fsr4Model && !clancy_gpu::fsr::fsr4_model_offered())
+        || (def.target == Target::DlssStabilise && !clancy_gpu::stabilise::offered())
 }
 
 /// A switch's value as a variable gives it: `0`, `off`, `false`, `no` or
@@ -672,6 +675,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => clancy_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::DlssRr => clancy_gpu::dlssd::set(value == Some(1.0)),
         Target::Fsr4Model => clancy_gpu::fsr::ask_fsr4_model(value.map(|v| v as u32)),
+        Target::DlssStabilise => clancy_gpu::stabilise::ask(clancy_gpu::stabilise::Mode::of_value(value)),
         Target::TitleDenoisers => {
             TITLE_DENOISERS.store(value.map_or(0, |v| (v as u32).min(3)), Ordering::Relaxed);
         }
@@ -740,6 +744,9 @@ fn display_choice(target: Target, text: &str) -> String {
         "int8" => Some("menu.choice.fsr4_int8"),
         "int8-rdna2" => Some("menu.choice.fsr4_int8_rdna2"),
         "lite" => Some("menu.choice.fsr4_lite"),
+        "notch" => Some("menu.choice.stabilise_notch"),
+        "temporal" => Some("menu.choice.stabilise_temporal"),
+        "strong" => Some("menu.choice.stabilise_strong"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| clancy_core::i18n::text(k).to_owned())
@@ -756,6 +763,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => clancy_gpu::dlss::status(),
         Target::DlssRr => clancy_gpu::dlssd::status(),
         Target::Fsr4Model => clancy_gpu::fsr::fsr4_model_status(),
+        Target::DlssStabilise => clancy_gpu::stabilise::status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -1544,6 +1552,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::DlssRr
             | Target::Fsr4Model
+            | Target::DlssStabilise
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
@@ -1611,6 +1620,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::DlssRr
             | Target::Fsr4Model
+            | Target::DlssStabilise
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
