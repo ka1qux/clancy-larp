@@ -13,7 +13,7 @@ pub(super) fn paint_text(ui: &egui::Ui, pos: egui::Pos2, anchor: Align2, s: &str
 }
 
 /// The width of `s` on one line in `font`.
-fn text_width(ui: &egui::Ui, s: &str, font: FontId) -> f32 {
+pub(super) fn text_width(ui: &egui::Ui, s: &str, font: FontId) -> f32 {
     ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font, c::TEXT).size().x)
 }
 
@@ -268,13 +268,19 @@ pub(super) fn card(ui: &mut egui::Ui, title: &str, note: &str, enabled: bool, co
 /// lock before it, with the link that mends it where there is one. True when that link was
 /// clicked. The note may have a tip behind an "i" and a credit's link ([`Help`]).
 pub(super) fn card_help(ui: &mut egui::Ui, title: &str, help: Help, why: Option<Why>, control: impl FnOnce(&mut egui::Ui)) -> bool {
-    row(ui, title, help, why, false, control)
+    row(ui, title, help, why, false, MIN_WORDS, control)
+}
+
+/// A [`card_help`] whose words need `min_words` beside its controls to read well (a note of long
+/// lines, as folders' paths): with less, the controls go under them.
+pub(super) fn card_help_wide(ui: &mut egui::Ui, title: &str, help: Help, min_words: f32, control: impl FnOnce(&mut egui::Ui)) -> bool {
+    row(ui, title, help, None, false, min_words.clamp(MIN_WORDS, NOTE_W), control)
 }
 
 /// A card whose control goes under its words, as wide as the row (choices too many for the
 /// right column, as the Graphics profiles).
 pub(super) fn card_below(ui: &mut egui::Ui, title: &str, note: &str, why: Option<Why>, control: impl FnOnce(&mut egui::Ui)) -> bool {
-    row(ui, title, Help::note(note), why, true, control)
+    row(ui, title, Help::note(note), why, true, MIN_WORDS, control)
 }
 
 /// A row that does not apply on this PC (a card it is not for, and nothing of it installed), in
@@ -432,14 +438,76 @@ pub(super) fn option_note(help: &str, next_start: Option<&str>) -> (String, Stri
     (note, more)
 }
 
-fn row(ui: &mut egui::Ui, title: &str, help: Help, why: Option<Why>, below: bool, control: impl FnOnce(&mut egui::Ui)) -> bool {
+/// Whether a line's controls (their width noted under `id` in the frame before, [`note_side`])
+/// leave `need` of the line's width beside them. Not measured yet: side by side. A line put under
+/// goes back beside only with [`STACK_SLACK`] more room than it needs, so that a width at the edge
+/// does not switch it at every frame.
+pub(super) fn side_by_side(ui: &egui::Ui, id: egui::Id, need: f32) -> bool {
+    let ctx = ui.ctx();
+    let under_id = id.with("under");
+    let (side, under) = ctx.data(|d| (d.get_temp::<f32>(id), d.get_temp::<bool>(under_id).unwrap_or(false)));
+    let Some(side) = side else { return true };
+    let room = ui.available_width() - side;
+    let now_under = if under { room < need + STACK_SLACK } else { room < need };
+    if now_under != under {
+        ctx.data_mut(|d| d.insert_temp(under_id, now_under));
+        // Measured again in the other place: one more frame to settle.
+        ctx.request_repaint();
+    }
+    !now_under
+}
+
+/// A path's field with buttons of width `bw` after it: in one line where the field keeps
+/// [`FIELD_MIN`] beside them, else the buttons under it. The field's answer, and the button
+/// clicked (its place in `labels`).
+pub(super) fn field_with_buttons(ui: &mut egui::Ui, text: &mut String, labels: &[&str], bw: f32) -> (egui::Response, Option<usize>) {
+    let gap = ui.spacing().item_spacing.x;
+    let buttons_w = labels.len() as f32 * (bw + gap);
+    let mut clicked = None;
+    let field = |ui: &mut egui::Ui, w: f32, text: &mut String| {
+        ui.add_sized(vec2(w, CTL_H), egui::TextEdit::singleline(text).font(body()).align(Align2::LEFT_CENTER).margin(vec2(10.0, 6.0)))
+    };
+    let mut buttons = |ui: &mut egui::Ui| {
+        for (n, label) in labels.iter().enumerate() {
+            if button(ui, label, false, bw, CTL_H).clicked() {
+                clicked = Some(n);
+            }
+        }
+    };
+    let room = ui.available_width() - buttons_w;
+    let edit = if room >= FIELD_MIN {
+        ui.horizontal(|ui| {
+            let e = field(ui, room, text);
+            buttons(ui);
+            e
+        })
+        .inner
+    } else {
+        let whole = ui.available_width();
+        let e = field(ui, whole, text);
+        ui.add_space(SP_XS);
+        ui.horizontal_wrapped(|ui| buttons(ui));
+        e
+    };
+    (edit, clicked)
+}
+
+/// The width a line's controls took, for [`side_by_side`] in the next frame.
+pub(super) fn note_side(ui: &egui::Ui, id: egui::Id, width: f32) {
+    if width > 0.0 {
+        ui.ctx().data_mut(|d| d.insert_temp(id, width));
+    }
+}
+
+fn row(ui: &mut egui::Ui, title: &str, help: Help, why: Option<Why>, below: bool, min_words: f32, control: impl FnOnce(&mut egui::Ui)) -> bool {
     let enabled = why.is_none();
     let (title_color, note_color) = if enabled { (c::TEXT, c::SUB) } else { (c::DIM, c::DIM) };
     let mut fixed = false;
     let words = |ui: &mut egui::Ui, fixed: &mut bool| {
         ui.vertical(|ui| {
-            // A note in lines short enough to read, however wide the window.
-            ui.set_max_width(NOTE_W);
+            // A note in lines short enough to read, however wide the window, and never wider
+            // than the room the controls on its right leave it (it would run under them).
+            ui.set_max_width(ui.available_width().min(NOTE_W));
             ui.spacing_mut().item_spacing.y = SP_XS;
             title_line(ui, RichText::new(title).font(title_font()).color(title_color), help.more);
             note_line(ui, help.note, help.link, note_color);
@@ -448,25 +516,33 @@ fn row(ui: &mut egui::Ui, title: &str, help: Help, why: Option<Why>, below: bool
             }
         });
     };
+    // The controls' width, measured as they are drawn: the next frame decides by it whether they
+    // stay beside the words.
+    let mut side_w = 0.0;
     let off = |ui: &mut egui::Ui| {
         if !enabled {
             disabled_look(ui.visuals_mut());
         }
-        ui.add_enabled_ui(enabled, control);
+        side_w = ui.add_enabled_ui(enabled, control).response.rect.width();
     };
+    let side_id = ui.scope_id().with(("row side", title));
+    let beside = !below && side_by_side(ui, side_id, min_words + SP_XL);
     // A row of the page: no box, a hairline under it.
     let r = egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(0, SP_MD as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if below {
+            if beside {
+                egui::Sides::new().shrink_left().spacing(SP_XL).show(ui, |ui| words(ui, &mut fixed), off);
+            } else {
                 words(ui, &mut fixed);
                 ui.add_space(SP_SM);
-                ui.horizontal(off);
-            } else {
-                egui::Sides::new().shrink_left().spacing(SP_XL).show(ui, |ui| words(ui, &mut fixed), off);
+                ui.horizontal_wrapped(off);
             }
         });
+    if !below {
+        note_side(ui, side_id, side_w);
+    }
     let rect = r.response.rect;
     ui.painter().hline(rect.x_range(), rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
     ui.add_space(1.0);
@@ -530,7 +606,7 @@ fn note_line(ui: &mut egui::Ui, note: &str, link: Option<(&str, &str)>, color: C
 pub(super) fn foot_note_more(ui: &mut egui::Ui, s: &str, more: &str) {
     ui.add_space(SP_SM);
     ui.scope(|ui| {
-        ui.set_max_width(NOTE_W);
+        ui.set_max_width(ui.available_width().min(NOTE_W));
         if more.is_empty() {
             ui.add(egui::Label::new(RichText::new(s).font(desc()).color(c::SUB)).wrap());
         } else {

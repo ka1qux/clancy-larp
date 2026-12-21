@@ -113,11 +113,16 @@ impl App {
         // The shortcuts take DLSS on an NVIDIA card that has it here (as the profiles and the
         // suggestion do), FSR elsewhere.
         let by = if self.has_nvidia && play::has_dlss(self.root.layer.as_ref()) { "dlss" } else { "fsr" };
-        ui.horizontal(|ui| {
-            ui.add_space(0.0);
-            let label = ui.label(RichText::new(self.t("grp_aa").to_uppercase()).font(cond(11.5)).color(c::SUB));
-            seek(ui, self.t("grp_aa"), label.rect, true);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // The heading and the presets in one line where the heading keeps its whole width beside
+        // them (measured the frame before), else the presets under it.
+        let aa = self.t("grp_aa").to_owned();
+        let heading = RichText::new(aa.to_uppercase()).font(cond(11.5)).color(c::SUB);
+        let heading_w = text_width(ui, &aa.to_uppercase(), cond(11.5));
+        let presets_id = ui.scope_id().with("aa presets");
+        let beside = side_by_side(ui, presets_id, heading_w + SP_MD);
+        let mut presets_w = 0.0;
+        let mut presets = |ui: &mut egui::Ui| {
+            presets_w = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (key, mode) in [("pre_fps", "performance"), ("pre_balanced", "quality"), ("pre_best", "native")] {
                     let value = format!("{by} {mode}");
                     let label = format!("v_{by}_{mode}");
@@ -139,8 +144,23 @@ impl App {
                     }
                 }
                 ui.label(RichText::new(self.t("presets")).font(desc()).color(c::SUB));
+                // What they took (the layout's own width is all the line's room).
+                ui.min_rect().width()
+            })
+            .inner;
+        };
+        if beside {
+            ui.horizontal(|ui| {
+                let label = ui.label(heading);
+                seek(ui, &aa, label.rect, true);
+                presets(ui);
             });
-        });
+        } else {
+            let label = ui.label(heading);
+            seek(ui, &aa, label.rect, true);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| presets(ui));
+        }
+        note_side(ui, presets_id, presets_w);
         ui.add_space(4.0);
         self.picker_card(ui, "upscaler", "upscaler", "upscaler_note", true);
         let uses_fsr = fsr && self.s.get("upscaler") != "game taa";
