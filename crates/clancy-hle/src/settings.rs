@@ -19,6 +19,7 @@
 //! (`clancy_game::settings::When::Reset`).
 
 mod catalogue;
+mod cost;
 mod display;
 mod extra;
 mod file;
