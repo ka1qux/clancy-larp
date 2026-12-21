@@ -13,6 +13,11 @@
 //! colour with no disc, and the direction pad
 //! four separate arrows, the pressed ones bright and the others dim. The
 //! sticks' directions keep their pictures.
+//!
+//! The PS4 look ([`playstation4`]) is the same but for the face symbols,
+//! drawn in a DualShock 4's colours, and Options, a pill reading OPTIONS.
+//! The geometry here also serves the other pads' looks (`super::nintendo`,
+//! `super::xbox`).
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
@@ -82,6 +87,31 @@ const DPAD_GAP: f64 = 0.05;
 const DPAD_PRESSED: [u8; 4] = [0xFF; 4];
 const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
 
+/// The DualShock 4's face symbols' colours: cross blue, circle red, square
+/// pink, triangle green.
+const PS4_CROSS: [u8; 4] = [0x3F, 0x7F, 0xD9, 0xFF];
+const PS4_CIRCLE: [u8; 4] = [0xE2, 0x46, 0x3F, 0xFF];
+const PS4_SQUARE: [u8; 4] = [0xD6, 0x67, 0xB4, 0xFF];
+const PS4_TRIANGLE: [u8; 4] = [0x1D, 0xB3, 0x86, 0xFF];
+/// A pill with a word on it (the DualShock 4's Options), as shares of the
+/// frame: its width, and its height as a share of its width; the room of
+/// the word, as shares of the pill's width and height.
+const LABEL_PILL: [f64; 2] = [1.0, 0.42];
+const LABEL_LETTERING: [f64; 2] = [0.86, 0.56];
+/// The lettering on a coloured face button (Xbox 360).
+const GEM_LETTERS: [u8; 4] = [0xFF; 4];
+/// A Back or Start arrow's width, as a share of the frame, and its height
+/// as a share of its width.
+const POINTER_WIDTH: f64 = 0.34;
+const POINTER_HEIGHT: f64 = 1.15;
+
+/// Which way a Back or Start arrow points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Side {
+    Left,
+    Right,
+}
+
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Symbol {
@@ -96,6 +126,17 @@ pub(super) enum Symbol {
 pub(super) enum Redraw {
     /// The front shape becomes the symbol.
     Face(Symbol),
+    /// The front shape becomes the symbol, in this colour.
+    FaceIn(Symbol, [u8; 4]),
+    /// The back shape becomes a disc in this colour and the front shape
+    /// the lettering on it, white; the shapes between go (Xbox 360).
+    Gem(&'static str, [u8; 4]),
+    /// The back shape becomes a plain disc and the front shape an arrow
+    /// pointing this way; the shapes between go (Xbox 360 Back and Start).
+    Pointer(Side),
+    /// The back shape becomes a pill in the frame's colour and the front
+    /// shape the word on it; the shapes between go (PS4 Options).
+    Label(&'static str),
     /// Replace a face letter, retaining its original disc.
     FaceLabel(&'static str),
     /// A labelled round button (Switch Plus/Minus).
@@ -143,6 +184,20 @@ fn redraw(controls: &'static [PadControl]) -> Option<Redraw> {
         [C::Menu] => Redraw::Options,
         _ if !controls.is_empty() && controls.iter().all(pad) => Redraw::Dpad(controls),
         _ => return None,
+    })
+}
+
+/// What an icon becomes in the PS4 look: [`redraw`]'s, the face symbols in
+/// the DualShock 4's colours and Options a pill reading OPTIONS.
+fn redraw4(controls: &'static [PadControl]) -> Option<Redraw> {
+    use PadControl as C;
+    Some(match controls {
+        [C::A] => Redraw::FaceIn(Symbol::Cross, PS4_CROSS),
+        [C::B] => Redraw::FaceIn(Symbol::Circle, PS4_CIRCLE),
+        [C::X] => Redraw::FaceIn(Symbol::Square, PS4_SQUARE),
+        [C::Y] => Redraw::FaceIn(Symbol::Triangle, PS4_TRIANGLE),
+        [C::Menu] => Redraw::Label("OPTIONS"),
+        _ => return redraw(controls),
     })
 }
 
@@ -424,6 +479,21 @@ fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
     contours
 }
 
+/// A filled triangle pointing `side`, `width` wide, its centroid at
+/// `middle`.
+fn pointer(middle: Twips, width: f64, side: Side) -> Contour<Twips> {
+    let [x, y] = middle;
+    let half = width * POINTER_HEIGHT / 2.0;
+    let sign = match side {
+        Side::Left => -1.0,
+        Side::Right => 1.0,
+    };
+    // The centroid is a third of the way from the base to the tip.
+    let base = x - sign * width / 3.0;
+    let tip = base + sign * width;
+    polygon(&[[base, y - half], [tip, y], [base, y + half]], true)
+}
+
 /// The direction pad's arrow for `direction` around `middle`, in a frame
 /// `frame` across: an arm pointing at the middle.
 fn arrow(middle: Twips, frame: f64, direction: PadControl) -> Contour<Twips> {
@@ -610,7 +680,43 @@ fn redrawn(
     };
     Some(match redraw {
         Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
+        Redraw::FaceIn(face, colour) => {
+            vec![gfx::shape(front, colour, &rounded(&symbol(face, middle(frame), disc)))?]
+        }
         Redraw::FaceLabel(text) => vec![drawn(&lettering(text, glyphs, room)?.concat())?],
+        Redraw::Gem(text, colour) => {
+            let center = middle(frame);
+            let half = across * 0.30;
+            let room = [center[0] - half, center[1] - half, center[0] + half, center[1] + half];
+            let mut bodies = vec![
+                gfx::shape(back, colour, &rounded(&[circle(center, across / 2.0, true)]))?,
+                gfx::shape(front, GEM_LETTERS, &rounded(&lettering(text, glyphs, room)?.concat()))?,
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
+        Redraw::Pointer(side) => {
+            let center = middle(frame);
+            let mut bodies = vec![
+                gfx::shape(back, tag_fill(rgba, &[frame_rgba]), &rounded(&[circle(center, across / 2.0, true)]))?,
+                drawn(&[pointer(center, across * POINTER_WIDTH, side)])?,
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
+        Redraw::Label(text) => {
+            let [x, y] = middle(frame);
+            let width = across * LABEL_PILL[0];
+            let height = width * LABEL_PILL[1];
+            let pill = rounded_box([x, y], [width / 2.0, height / 2.0], height / 2.0);
+            let [w, h] = [width * LABEL_LETTERING[0] / 2.0, height * LABEL_LETTERING[1] / 2.0];
+            let mut bodies = vec![
+                gfx::shape(back, frame_rgba, &rounded(&[pill]))?,
+                drawn(&lettering(text, glyphs, [x - w, y - h, x + w, y + h])?.concat())?,
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
         Redraw::Button(text) => {
             let center = middle(frame);
             let half = across * 0.30;
@@ -752,6 +858,19 @@ pub(crate) fn playstation(
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
     redraw_as(movie, glyph, "LR123", "PlayStation", redraw)
+}
+
+/// `movie` with PS4 symbols in the known icons: [`playstation`]'s, the face
+/// symbols in the DualShock 4's colours and Options a pill reading OPTIONS.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws the symbols")
+)]
+pub(crate) fn playstation4(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    redraw_as(movie, glyph, "LR123OPTINS", "PS4", redraw4)
 }
 
 /// Shared frame-preserving geometry for controller labels and symbols.
@@ -1253,6 +1372,43 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(options([0.0; 2], 1000.0).len(), 4);
+    }
+
+    #[test]
+    fn ps4_draws_the_face_symbols_in_their_colours_and_options_as_a_pill() {
+        use super::{PS4_CIRCLE, PS4_CROSS, PS4_SQUARE, PS4_TRIANGLE, playstation4};
+        use PadControl as C;
+        let own = title_like();
+        let ps4 = playstation4(&own, &square).unwrap();
+        let ps5 = playstation(&own, &square).unwrap();
+        for (control, colour) in [(C::A, PS4_CROSS), (C::B, PS4_CIRCLE), (C::X, PS4_SQUARE), (C::Y, PS4_TRIANGLE)] {
+            let (four, five) = (look(&ps4, front(control)).unwrap(), look(&ps5, front(control)).unwrap());
+            assert_eq!(four.rgba, Some(colour), "{control:?}");
+            // The PS5's symbol, in another colour.
+            assert_eq!((four.low, four.high), (five.low, five.high), "{control:?}");
+        }
+        // Options: a pill as wide as the frame, 42% as tall, in the frame's
+        // colour, with the word inside it in the letters' colour.
+        let menu = front(C::Menu);
+        let pill = look(&ps4, menu - 2).unwrap();
+        assert_eq!(pill.rgba, Some(WHITE));
+        assert!(pill.low.x.abs() <= 2 && (pill.high.x - 1280).abs() <= 2, "{pill:?}");
+        assert!((pill.high.y - pill.low.y - 538).abs() <= 2, "{pill:?}");
+        let word = look(&ps4, menu).unwrap();
+        assert_eq!(word.rgba, Some(LETTERS));
+        assert!(word.low.x > pill.low.x && word.high.x < pill.high.x, "{word:?}");
+        assert!(word.low.y > pill.low.y && word.high.y < pill.high.y, "{word:?}");
+        let gone = look(&ps4, menu - 1).unwrap();
+        assert_eq!((gone.low, gone.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+        // Every other icon is drawn as for the PS5.
+        for (number, shapes) in known_icons() {
+            if matches!(controls(number), Some([C::A | C::B | C::X | C::Y | C::Menu])) {
+                continue;
+            }
+            for &shape in &shapes {
+                assert_eq!(look(&ps4, shape), look(&ps5, shape), "icon {number} shape {shape}");
+            }
+        }
     }
 
     #[test]

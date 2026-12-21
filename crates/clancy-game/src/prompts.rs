@@ -29,19 +29,50 @@ pub mod hook;
 mod mouse_icons;
 mod nintendo;
 mod playstation;
+mod xbox;
 
-/// What the icon movie's button pictures become.
+/// What the icon movie's button pictures become. The title has only its
+/// Xbox Series pictures (`None` where a style is optional); every style here
+/// is drawn by the layer into the title's own icon frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
     /// Key caps of the keys the keyboard's stand-in gamepad binds.
     KeyCaps,
-    /// A PlayStation pad's symbols, in the title's own button frames.
+    /// A PS5 pad's (DualSense) symbols, in the title's own button frames.
     PlayStation,
-    /// Nintendo labels in the title's button frames.
+    /// Nintendo Switch labels in the title's button frames.
     Nintendo,
+    /// A PS4 pad's (DualShock 4) symbols, in their colours, and its Options.
+    PlayStation4,
+    /// An Xbox 360 pad's coloured face buttons and its Back and Start.
+    Xbox360,
+    /// A Steam Deck's L1, R1, L2 and R2 on the title's Xbox pictures.
+    SteamDeck,
 }
 
 impl Style {
+    /// Every style, in the order of [`LOOKS`] after the title's own.
+    pub const ALL: [Style; 6] = [
+        Style::KeyCaps,
+        Style::PlayStation,
+        Style::Nintendo,
+        Style::PlayStation4,
+        Style::Xbox360,
+        Style::SteamDeck,
+    ];
+
+    /// What the log calls the pictures of this style.
+    pub fn described(self) -> &'static str {
+        match self {
+            Self::KeyCaps => "keyboard key caps",
+            Self::PlayStation => "PS5 symbols",
+            Self::Nintendo => "Nintendo Switch labels",
+            Self::PlayStation4 => "PS4 symbols",
+            Self::Xbox360 => "Xbox 360 buttons",
+            Self::SteamDeck => "Steam Deck labels",
+        }
+    }
+
     /// `movie` redrawn in this style, its lettering from `glyph`.
     #[cfg_attr(
         not(windows),
@@ -56,7 +87,121 @@ impl Style {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
             Self::Nintendo => nintendo::nintendo(movie, glyph),
+            Self::PlayStation4 => playstation::playstation4(movie, glyph),
+            Self::Xbox360 => xbox::xbox360(movie, glyph),
+            Self::SteamDeck => xbox::steam_deck(movie, glyph),
         }
+    }
+}
+
+/// The words `CLANCY_PROMPTS` and the menu's `prompts` (`menu_style.ini`) take,
+/// each with the value it stands for. The values: `auto`, `xbox` (the title's
+/// own Xbox Series pictures), `xbox360`, `playstation` (PS5), `ps4`,
+/// `nintendo` (Switch), `steamdeck` and `keys`.
+pub const PROMPT_WORDS: &[(&str, &str)] = &[
+    ("auto", "auto"),
+    ("xbox", "xbox"),
+    ("series", "xbox"),
+    ("xbox-series", "xbox"),
+    ("xboxseries", "xbox"),
+    ("xbox-one", "xbox"),
+    ("xboxone", "xbox"),
+    ("xbox360", "xbox360"),
+    ("xbox-360", "xbox360"),
+    ("x360", "xbox360"),
+    ("360", "xbox360"),
+    ("playstation", "playstation"),
+    ("ps", "playstation"),
+    ("ps5", "playstation"),
+    ("playstation5", "playstation"),
+    ("playstation-5", "playstation"),
+    ("dualsense", "playstation"),
+    ("ps4", "ps4"),
+    ("playstation4", "ps4"),
+    ("playstation-4", "ps4"),
+    ("dualshock", "ps4"),
+    ("dualshock4", "ps4"),
+    ("ds4", "ps4"),
+    ("nintendo", "nintendo"),
+    ("switch", "nintendo"),
+    ("switch-pro", "nintendo"),
+    ("nintendo-switch", "nintendo"),
+    ("steamdeck", "steamdeck"),
+    ("steam-deck", "steamdeck"),
+    ("deck", "steamdeck"),
+    ("keys", "keys"),
+    ("keycaps", "keys"),
+    ("keyboard", "keys"),
+    ("kb", "keys"),
+    ("kbm", "keys"),
+    ("mnk", "keys"),
+];
+
+/// The value `word` stands for ([`PROMPT_WORDS`]), case and the spaces
+/// around it aside; `None` for any other word.
+pub fn prompts_value(word: &str) -> Option<&'static str> {
+    let word = word.trim();
+    PROMPT_WORDS
+        .iter()
+        .find(|(said, _)| said.eq_ignore_ascii_case(word))
+        .map(|&(_, value)| value)
+}
+
+/// The style a value of [`PROMPT_WORDS`] draws; `None` for `auto` and
+/// `xbox` (the title's own pictures) and anything else.
+pub fn forced_style(value: &str) -> Option<Style> {
+    Some(match value {
+        "keys" => Style::KeyCaps,
+        "playstation" => Style::PlayStation,
+        "nintendo" => Style::Nintendo,
+        "ps4" => Style::PlayStation4,
+        "xbox360" => Style::Xbox360,
+        "steamdeck" => Style::SteamDeck,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod prompt_words_tests {
+    use super::{PROMPT_WORDS, Style, forced_style, prompts_value};
+
+    #[test]
+    fn each_word_and_alias_stands_for_its_value() {
+        let cases: &[(&str, &[&str])] = &[
+            ("auto", &["auto", " AUTO "]),
+            ("xbox", &["xbox", "series", "xbox-series", "XboxSeries", "xbox-one", "xboxone"]),
+            ("xbox360", &["xbox360", "xbox-360", "x360", "360", " Xbox360\r"]),
+            ("playstation", &["playstation", "ps", "ps5", "playstation5", "playstation-5", "DualSense"]),
+            ("ps4", &["ps4", "PS4", "playstation4", "playstation-4", "dualshock", "dualshock4", "ds4"]),
+            ("nintendo", &["nintendo", "switch", "switch-pro", "nintendo-switch"]),
+            ("steamdeck", &["steamdeck", "steam-deck", "Steam-Deck", "deck"]),
+            ("keys", &["keys", "keycaps", "keyboard", "kb", "kbm", "mnk"]),
+        ];
+        for &(value, words) in cases {
+            for word in words {
+                assert_eq!(prompts_value(word), Some(value), "{word:?}");
+            }
+        }
+        for word in ["", "key", "ps3", "xbox1", "steam", "1"] {
+            assert_eq!(prompts_value(word), None, "{word:?}");
+        }
+        // Every value of the table is one of those above.
+        for (_, value) in PROMPT_WORDS {
+            assert!(cases.iter().any(|(v, _)| v == value), "{value}");
+        }
+    }
+
+    #[test]
+    fn each_value_draws_its_style() {
+        assert_eq!(forced_style("auto"), None);
+        assert_eq!(forced_style("xbox"), None);
+        assert_eq!(forced_style("xbox360"), Some(Style::Xbox360));
+        assert_eq!(forced_style("playstation"), Some(Style::PlayStation));
+        assert_eq!(forced_style("ps4"), Some(Style::PlayStation4));
+        assert_eq!(forced_style("nintendo"), Some(Style::Nintendo));
+        assert_eq!(forced_style("steamdeck"), Some(Style::SteamDeck));
+        assert_eq!(forced_style("keys"), Some(Style::KeyCaps));
+        assert_eq!(forced_style("ps5"), None, "an alias, not a value");
     }
 }
 
@@ -1058,16 +1203,28 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
         Some(Style::Nintendo) => b"platform_nswx",
+        Some(Style::PlayStation4) => b"platform_ps4x",
+        Some(Style::Xbox360) => b"platform_x360",
+        Some(Style::SteamDeck) => b"platform_deck",
     }
 }
 
-/// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 4] = [
+/// The looks in the order of [`LOOK_MARKERS`]: the title's own, then
+/// [`Style::ALL`].
+pub(crate) const LOOKS: [Option<Style>; 7] = [
     None,
     Some(Style::KeyCaps),
     Some(Style::PlayStation),
     Some(Style::Nintendo),
+    Some(Style::PlayStation4),
+    Some(Style::Xbox360),
+    Some(Style::SteamDeck),
 ];
+
+/// A look's place in [`LOOKS`].
+pub(crate) fn look_index(style: Option<Style>) -> usize {
+    LOOKS.iter().position(|&look| look == style).unwrap_or(0)
+}
 
 /// The package prefix of the live icon classes, which show every look and
 /// keep showing the one picked now.
@@ -1083,6 +1240,9 @@ pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
     b"clancy_look.L1",
     b"clancy_look.L2",
     b"clancy_look.L3",
+    b"clancy_look.L4",
+    b"clancy_look.L5",
+    b"clancy_look.L6",
 ];
 
 /// The base of the live icon classes.
@@ -1144,7 +1304,7 @@ fn live_classes(
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation, nintendo): one instance each, added as
+    // constructor(one class per look of LOOKS): one instance each, added as
     // children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
     let mut code = Code::new()

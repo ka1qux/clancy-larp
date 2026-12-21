@@ -276,9 +276,10 @@ mod tests {
     use super::{EM_PIXELS, Fonts, contours};
 
     #[test]
-    fn the_host_font_has_every_nintendo_button_label() {
+    fn the_host_font_has_every_pad_button_label() {
         let fonts = Fonts::open();
-        for character in "BAYXLRZ+-".chars() {
+        // Nintendo, PS5 and PS4 (OPTIONS), Xbox 360 and Steam Deck.
+        for character in "BAYXLRZ+-123OPTIONS".chars() {
             let glyph = fonts.glyph(character).unwrap_or_else(|| panic!("{character}"));
             assert!(!glyph.contours.is_empty(), "{character}");
         }
