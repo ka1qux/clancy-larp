@@ -1229,12 +1229,18 @@ pub(crate) fn read_listed(
     Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
 }
 
-/// The keys of the listed creations in `dir` that a preload run makes (each of
-/// their shaders stored), and how many records name a shader the store lacks
-/// (never made: [`read_listed`] passes them over). Reads the files as
-/// [`read_listed`] does, makes no `Pending` and translates nothing: what
-/// `clancy preload-status` counts (`super::prepare`). Missing files: none.
-pub(crate) fn listed_keys(dir: &Path) -> io::Result<(HashSet<String>, u64)> {
+/// The listed creations in `dir` that a preload run makes (each of their
+/// shaders stored), the keys each can have, and how many records name a
+/// shader the store lacks (never made: [`read_listed`] passes them over).
+/// Reads the files as [`read_listed`] does, makes no `Pending` and translates
+/// nothing: what `clancy preload-status` counts (`super::prepare`). Missing
+/// files: none.
+///
+/// A key follows the host in one thing, whether it refuses a target's format
+/// (`crate::resource::target_format`), which only its device says. No device is
+/// made here: a creation with such a target has a key for each answer, and the
+/// run's own is among them. Any other has one.
+pub(crate) fn listed_keys(dir: &Path) -> io::Result<(Vec<Vec<String>>, u64)> {
     let stored: HashSet<u64> = {
         let bytes = read_or_empty(&dir.join(SHADERS_FILE))?;
         let mut stored = HashSet::new();
@@ -1244,22 +1250,42 @@ pub(crate) fn listed_keys(dir: &Path) -> io::Result<(HashSet<String>, u64)> {
         stored
     };
     let list = list_bytes_in(dir)?;
-    let mut states = GraphicsStates::default();
-    let (mut keys, mut without_shader) = (HashSet::new(), 0);
+    let mut states: HashMap<&[u8], Vec<Described>> = HashMap::new();
+    let (mut seen, mut creations, mut without_shader) = (HashSet::new(), Vec::new(), 0);
     visit_listed(&list, |listed| {
-        if listed.shaders().iter().all(|(_, hash)| stored.contains(hash)) {
-            let (_, described) = listed.graphics_cached(&mut states);
-            keys.insert(listed.key_with(described.ok_or("")));
-        } else {
+        if !listed.shaders().iter().all(|(_, hash)| stored.contains(hash)) {
             without_shader += 1;
+            return;
+        }
+        let keys: Vec<String> = match listed.state {
+            Some(raw) => {
+                states.entry(raw).or_insert_with(|| every_description(raw)).iter().map(|d| listed.key_with(Ok(d))).collect()
+            }
+            None => vec![listed.key_with(Err(""))],
+        };
+        if seen.insert(keys[0].clone()) {
+            creations.push(keys);
         }
     });
-    Ok((keys, without_shader))
+    Ok((creations, without_shader))
 }
 
-/// A list in `dir` of `made` compute creations whose shader is stored and
-/// `missing` whose shader is not, and their keys (of the first ones), as a
-/// run writes them: for `super::prepare`'s tests.
+/// The descriptions the state in `raw` can have, one for each answer a host
+/// can give on its targets' formats ([`listed_keys`]), without asking one.
+fn every_description(raw: &[u8]) -> Vec<Described> {
+    use crate::resource::{REFUSALS, assuming_refused};
+    let describe = |refused| assuming_refused(refused, || decode_graphics_state(raw).describe());
+    let (first, asked) = describe(0);
+    let mut texts = vec![first];
+    for refused in REFUSALS.skip(1).filter(|refused| refused & !asked == 0) {
+        let (text, _) = describe(refused);
+        if !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    texts.into_iter().map(Described::new).collect()
+}
+
 #[cfg(test)]
 pub(super) fn write_test_list(dir: &Path, made: usize, missing: usize) -> Vec<String> {
     let (mut list, mut shaders) = (TAG.to_vec(), SHADERS_TAG.to_vec());
@@ -1283,6 +1309,33 @@ pub(super) fn write_test_list(dir: &Path, made: usize, missing: usize) -> Vec<St
     std::fs::write(dir.join(FILE), list).unwrap();
     std::fs::write(dir.join(SHADERS_FILE), shaders).unwrap();
     keys
+}
+
+/// A list in `dir` of one pixel creation for each of `targets`, drawing to one
+/// target of that DXGI format, all with one stored shader.
+#[cfg(test)]
+pub(super) fn write_target_list(dir: &Path, targets: &[u32]) {
+    let container = b"a pixel container";
+    let mut shaders = SHADERS_TAG.to_vec();
+    shaders.extend_from_slice(&(container.len() as u32).to_le_bytes());
+    shaders.extend_from_slice(container);
+    let mut list = TAG.to_vec();
+    for &format in targets {
+        let pixel = STAGES.iter().position(|&s| s == "pixel").unwrap() as u8;
+        let mut body = vec![1, pixel];
+        body.extend_from_slice(&short_hash(blake3::hash(container)).to_le_bytes());
+        body.push(1);
+        // `D3D12_RT_FORMAT_ARRAY` (subobject type 15): eight formats, then their count.
+        body.extend_from_slice(&15u32.to_le_bytes());
+        body.extend_from_slice(&36u32.to_le_bytes());
+        for field in [format, 0, 0, 0, 0, 0, 0, 0, 1] {
+            body.extend_from_slice(&field.to_le_bytes());
+        }
+        list.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        list.extend_from_slice(&body);
+    }
+    std::fs::write(dir.join(FILE), list).unwrap();
+    std::fs::write(dir.join(SHADERS_FILE), shaders).unwrap();
 }
 
 #[cfg(test)]

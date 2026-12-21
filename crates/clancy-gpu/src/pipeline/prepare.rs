@@ -328,8 +328,8 @@ pub fn status(pipelines: &Path) -> io::Result<Status> {
 /// high-performance card first (`crate::host::adapter_scopes`), and the
 /// executable's hash.
 fn status_in(pipelines: &Path, scopes: Option<&[String]>, exe: &[u8; 32]) -> io::Result<Status> {
-    let (keys, without_shader) = super::created::listed_keys(pipelines)?;
-    let total = keys.len() as u64;
+    let (creations, without_shader) = super::created::listed_keys(pipelines)?;
+    let total = creations.len() as u64;
     let all = |reason, scope: Option<String>| Status { total, pending: total, reason, scope, without_shader, unmade: 0 };
     if total == 0 {
         return Ok(Status { total, pending: 0, reason: Reason::NoList, scope: None, without_shader, unmade: 0 });
@@ -346,15 +346,15 @@ fn status_in(pipelines: &Path, scopes: Option<&[String]>, exe: &[u8; 32]) -> io:
         .ok()
         .and_then(|text| super::manifest::read_unmade(&text, exe, &identity))
         .unwrap_or_default();
-    let named: HashMap<&str, &str> =
-        keys.iter().filter_map(|key| entries.get(key).map(|name| (key.as_str(), name.as_str()))).collect();
-    let on_disk = blobs_on_disk(&dir, named.values().copied());
+    // Of the keys a creation can have, the manifest and the unmade list hold this card's only.
+    let names = |keys: &[String]| keys.iter().filter_map(|key| entries.get(key)).map(String::as_str).collect::<Vec<_>>();
+    let on_disk = blobs_on_disk(&dir, creations.iter().flat_map(|keys| names(keys)));
     let (mut pending, mut unmade) = (0, 0);
-    for key in &keys {
-        if named.get(key.as_str()).is_some_and(|name| on_disk.contains(*name)) {
+    for keys in &creations {
+        if names(keys).iter().any(|name| on_disk.contains(name)) {
             continue;
         }
-        if left.contains(key) {
+        if keys.iter().any(|key| left.contains(key)) {
             unmade += 1;
         } else {
             pending += 1;
@@ -614,6 +614,33 @@ mod tests {
         blobs(&dir.0, &here, &k[..4], &k[..4], Some((EXE, IDENTITY)));
         let s = status_in(&dir.0, Some(&scopes), &EXE).unwrap();
         assert_eq!((s.pending, s.unmade, s.reason), (0, 1, Reason::Ready));
+    }
+
+    /// A target in a format some cards refuse (B4G4R4A4, 115; 8-bit RGBA, 28, stands in): the key
+    /// follows the card's answer, and the status, which asks no device, takes either.
+    #[test]
+    fn a_target_format_a_card_may_refuse_is_found_under_either_key() {
+        let dir = Scratch::new();
+        super::super::created::write_target_list(&dir.0, &[115, 28]);
+        let (creations, _) = super::super::created::listed_keys(&dir.0).unwrap();
+        let (taken, refused) = match creations.as_slice() {
+            [either, plain] => {
+                assert_eq!(either.len(), 2);
+                // Refused, it is described as the one that names the stand-in itself.
+                assert_eq!(plain.as_slice(), &either[1..]);
+                (either[0].as_str(), either[1].as_str())
+            }
+            other => panic!("{other:?}"),
+        };
+        let here = scope(0xA1, 10);
+        let scopes = [here.clone()];
+        // A card that takes the format: each creation under its own key.
+        blobs(&dir.0, &here, &[taken, refused], &[taken, refused], Some((EXE, IDENTITY)));
+        assert_eq!(status_in(&dir.0, Some(&scopes), &EXE).unwrap().reason, Reason::Ready);
+        // One that refuses it: both under the stand-in's.
+        blobs(&dir.0, &here, &[refused], &[refused], Some((EXE, IDENTITY)));
+        let s = status_in(&dir.0, Some(&scopes), &EXE).unwrap();
+        assert_eq!((s.total, s.pending, s.reason), (2, 0, Reason::Ready));
     }
 
     #[test]
