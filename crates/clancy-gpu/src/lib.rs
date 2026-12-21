@@ -44,6 +44,8 @@ mod ab;
 mod ahead;
 mod metrics;
 pub use metrics::note_aim;
+/// Processor time and bytes in the places whose switches are compared (`CLANCY_CPU_COUNTS`).
+pub mod cpucounts;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
