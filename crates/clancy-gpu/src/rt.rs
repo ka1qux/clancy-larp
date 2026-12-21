@@ -812,9 +812,13 @@ const C_COPY_OVERLAP: usize = 55;
 /// Compaction copies refused because the source, when the copy was recorded, no longer had
 /// the compacted size the destination was placed for (built again in between).
 const C_COMPACT_CHANGED: usize = 56;
+/// Updates made full builds short of the title's scratch that took the layer's own
+/// ([`own_scratch`]), and those that could not for the bound over the lists not yet reset.
+const C_SCRATCH_OWN: usize = 57;
+const C_SCRATCH_OWN_HELD: usize = 58;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 57;
+const C_REFUSED: usize = 59;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -4699,10 +4703,13 @@ fn record_jobs(
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    // Each built structure's scratch position (Ok(title_gpu) or Err(layer_offset)),
+    // Each built structure's scratch position (Ok(a host address: the title's, or own scratch
+    // of a full build short of it) or Err(layer_offset)),
     // scratch byte size, and destination byte size, paired with `descs`.
     let mut scratch_at: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
     let mut scratch_len = 0u64;
+    // Bytes of own scratch the call's full builds short of the title's took ([`own_scratch_bytes`]).
+    let mut own_used = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
@@ -4881,6 +4888,22 @@ fn record_jobs(
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
+            let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
+            // An update made a full build needs the full build's scratch, more than the title
+            // gave it: the layer's own, made here before the map is locked, where its
+            // destination has room for a full build (else it is refused below anyway).
+            let mut own = match job.scratch {
+                Some((_, range))
+                    if placed.is_some()
+                        && own_scratch_on()
+                        && info.ResultDataMaxSizeInBytes
+                            <= room_for(job.span.as_ref().map(|s| s.1), job.block.as_ref().map(|_| job.range)) =>
+                {
+                    own_scratch_bytes(job.flags & 0x20 != 0, updating, job.top, need, range, own_used)
+                        .and_then(|bytes| own_scratch(bytes).map(|o| (o, bytes)))
+                }
+                _ => None,
+            };
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
@@ -4907,18 +4930,29 @@ fn record_jobs(
                     continue;
                 }
             }
-            let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
             let scratch_pos = match job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
-                // than the title gave it)
-                Some((_, range)) if need > range => {
-                    if let Some(ref p) = job_prepared_omm {
-                        p.note_aborted();
+                // than the title gave it: its own where it was made above, else taken out)
+                Some((_, range)) if need > range => match own.take() {
+                    Some(((made, loan), bytes)) => {
+                        own_used += bytes;
+                        C[C_SCRATCH_OWN].fetch_add(1, Ordering::Relaxed);
+                        said_short(true, need, range);
+                        l.keep(&made);
+                        l.hold(Box::new(loan));
+                        // SAFETY: a live buffer.
+                        Ok(unsafe { made.GetGPUVirtualAddress() })
                     }
-                    C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
-                    continue;
-                }
+                    None => {
+                        if let Some(ref p) = job_prepared_omm {
+                            p.note_aborted();
+                        }
+                        C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+                        said_short(false, need, range);
+                        gone(m, job.dest);
+                        continue;
+                    }
+                },
                 Some((at, _)) => Ok(at),
                 None => {
                     let offset = scratch_len;
@@ -5521,6 +5555,111 @@ fn batch_needs_barrier(
         active_levels.bottom = true;
     }
     barrier
+}
+
+/// The layer's own scratch for a bottom level whose update [`record_jobs`] made a full build (no
+/// structure there it may update): the title gave such a build the update's scratch, smaller
+/// than a full build's, and without its own the structure was taken out until its next full
+/// build (missing from reflections and shadows meanwhile). Bounded per build, per call, and
+/// over every list not yet reset (smaller on a card under 10 GB); the buffers are the lists'
+/// and go back when each is reset, after it has run. `CLANCY_RT_OWN_SCRATCH=0` takes the
+/// structure out as before.
+const OWN_SCRATCH_BUILD: u64 = 16 << 20;
+const OWN_SCRATCH_CALL: u64 = 64 << 20;
+const OWN_SCRATCH_HELD: u64 = 128 << 20;
+const OWN_SCRATCH_HELD_SMALL: u64 = 64 << 20;
+
+/// Bytes of own scratch the lists not yet reset hold ([`OwnScratch`]).
+static OWN_SCRATCH_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a full build short of scratch may take the layer's own (`CLANCY_RT_OWN_SCRATCH`, on
+/// unless `0`).
+fn own_scratch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on =
+            std::env::var_os("CLANCY_RT_OWN_SCRATCH").is_none() || clancy_core::switch::on("CLANCY_RT_OWN_SCRATCH");
+        tracing::info!(
+            on,
+            build_mb = OWN_SCRATCH_BUILD >> 20,
+            call_mb = OWN_SCRATCH_CALL >> 20,
+            held_mb = OWN_SCRATCH_HELD >> 20,
+            held_small_card_mb = OWN_SCRATCH_HELD_SMALL >> 20,
+            "host ray tracing: a bottom level's update made a full build that needs more scratch than the title \
+             gave it takes the layer's own (CLANCY_RT_OWN_SCRATCH)"
+        );
+        on
+    })
+}
+
+/// The bytes of own scratch (on 256) a build whose title scratch `range` is shorter than its
+/// `need` may take, with `call` bytes taken already in its call: only a bottom level's update
+/// (`asked_update`) made a full build (`updating` false), within the bound of one build and of
+/// one call. Any other short build is refused as before.
+fn own_scratch_bytes(asked_update: bool, updating: bool, top: bool, need: u64, range: u64, call: u64) -> Option<u64> {
+    if !asked_update || updating || top || need <= range {
+        return None;
+    }
+    let bytes = need.max(1).checked_next_multiple_of(256)?;
+    (bytes <= OWN_SCRATCH_BUILD && call.checked_add(bytes)? <= OWN_SCRATCH_CALL).then_some(bytes)
+}
+
+/// Counts `bytes` into `out` if the sum stays within `cap`; whether it did.
+fn take_within(out: &AtomicU64, bytes: u64, cap: u64) -> bool {
+    out.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| held.checked_add(bytes).filter(|&n| n <= cap))
+        .is_ok()
+}
+
+/// Bytes of own scratch counted in `out` ([`OWN_SCRATCH_OUT`]) until dropped: with its list's
+/// reset, or at once when no buffer was made.
+struct OwnScratch {
+    out: &'static AtomicU64,
+    bytes: u64,
+}
+
+impl Drop for OwnScratch {
+    fn drop(&mut self) {
+        self.out.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// A buffer of `bytes` of own scratch and its count, within the bound over the lists not yet
+/// reset; `None` (nothing counted) past the bound or with no buffer.
+fn own_scratch(bytes: u64) -> Option<(ID3D12Resource, OwnScratch)> {
+    let cap = if crate::cardmem::small_card() == Some(true) { OWN_SCRATCH_HELD_SMALL } else { OWN_SCRATCH_HELD };
+    if !take_within(&OWN_SCRATCH_OUT, bytes, cap) {
+        C[C_SCRATCH_OWN_HELD].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let loan = OwnScratch { out: &OWN_SCRATCH_OUT, bytes };
+    let made = buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing own scratch")?;
+    Some((made, loan))
+}
+
+/// Builds short of scratch, own scratch taken or not, since the start ([`said_short`]).
+static SHORT_SEEN: AtomicU64 = AtomicU64::new(0);
+static SHORT_OWN: AtomicU64 = AtomicU64::new(0);
+
+/// Logs a build short of scratch (`own`: built with the layer's own, else taken out) at the
+/// first and each power of two since the start, so the log tells how often without a line
+/// each time.
+fn said_short(own: bool, need: u64, range: u64) {
+    let own_total = if own { SHORT_OWN.fetch_add(1, Ordering::Relaxed) + 1 } else { SHORT_OWN.load(Ordering::Relaxed) };
+    let seen = SHORT_SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen.is_power_of_two() {
+        tracing::info!(
+            seen,
+            own_total,
+            taken_out_total = seen - own_total,
+            this_one = if own { "own scratch" } else { "taken out" },
+            need,
+            range,
+            held_mb = OWN_SCRATCH_OUT.load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
+            "host ray tracing: an update made a full build needs more scratch than the title gave it; with \
+             own scratch it is built, else it is taken out until its next full build (said at the 1st, 2nd, \
+             4th, 8th... since the start; CLANCY_RT_OWN_SCRATCH)"
+        );
+    }
 }
 
 /// The bytes a build writes at its destination: an update, the standing structure's size
@@ -7025,7 +7164,9 @@ pub(crate) fn report(frames: f64) {
              a block {:.2}; structure buffers kept aside for meeting streamed memory's range {:.2}, met it when it \
              was reserved {} (must be 0); the title's failed allocations {}; builds refused for their scratch in \
              the title's buffer: none named {:.2}, not memory the card owns {:.2}, smaller than the host's need \
-             {:.2}, a host address not on 256 bytes {:.2} (all must be 0)",
+             {:.2}, a host address not on 256 bytes {:.2} (all must be 0); updates made full builds short of \
+             it built with the layer's own scratch {:.2} (none for the bound over the lists {:.2}; {:.1} MB held \
+             now, CLANCY_RT_OWN_SCRATCH)",
             mb(arena_bytes),
             mb(other_bytes),
             per(C_BLOCKS_MADE),
@@ -7044,6 +7185,9 @@ pub(crate) fn report(frames: f64) {
             per(C_SCRATCH_NOT_OWNED),
             per(C_SCRATCH_SHORT),
             per(C_SCRATCH_UNALIGNED),
+            per(C_SCRATCH_OWN),
+            per(C_SCRATCH_OWN_HELD),
+            mb(OWN_SCRATCH_OUT.load(Ordering::Relaxed)),
         );
     }
     for (class, what) in [(Class::Positions, "the positions' pool"), (Class::Structures, "blocks of the title's structure memory")] {
@@ -7872,6 +8016,72 @@ mod live_parts_tests {
         assert_eq!(room_for(None, None), u64::MAX);
         // The reported case: a 64,896-byte rebuild into a compacted structure's 42,112 bytes.
         assert!(bytes_written(false, Some(42_112), 64_896) > room_for(Some(65_536), Some(42_112)));
+    }
+
+    #[test]
+    fn only_an_update_made_a_full_build_takes_own_scratch() {
+        use super::own_scratch_bytes;
+        // A bottom level's update made a full build, 1025 bytes of need in 256 of range: on 256.
+        assert_eq!(own_scratch_bytes(true, false, false, 1025, 256, 0), Some(1280));
+        // It fits: no own scratch.
+        assert_eq!(own_scratch_bytes(true, false, false, 256, 256, 0), None);
+        // An update kept as one, a build the title asked as one, a top level: refused as before.
+        assert_eq!(own_scratch_bytes(true, true, false, 1025, 256, 0), None);
+        assert_eq!(own_scratch_bytes(false, false, false, 1025, 256, 0), None);
+        assert_eq!(own_scratch_bytes(true, false, true, 1025, 256, 0), None);
+        // A need of 0 against no range still takes one step.
+        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, 0), Some(256));
+    }
+
+    #[test]
+    fn own_scratch_is_bounded_per_build_and_per_call() {
+        use super::{OWN_SCRATCH_BUILD, OWN_SCRATCH_CALL, own_scratch_bytes};
+        const MIB: u64 = 1 << 20;
+        assert_eq!(OWN_SCRATCH_BUILD, 16 * MIB);
+        assert_eq!(OWN_SCRATCH_CALL, 64 * MIB);
+        // One build: at most 16 MiB.
+        assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB, 256, 0), Some(16 * MIB));
+        assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB + 1, 256, 0), None);
+        // One call: four of 16 MiB, not a fifth; a smaller one still fits what is left.
+        let mut call = 0;
+        for _ in 0..4 {
+            call += own_scratch_bytes(true, false, false, 16 * MIB, 256, call).unwrap();
+        }
+        assert_eq!(call, 64 * MIB);
+        assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB, 256, call), None);
+        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, call), None);
+        assert_eq!(own_scratch_bytes(true, false, false, 16 * MIB, 256, 48 * MIB + 256), None);
+        assert_eq!(own_scratch_bytes(true, false, false, 1, 0, 64 * MIB - 256), Some(256));
+        // No overflow at the edge of u64.
+        assert_eq!(own_scratch_bytes(true, false, false, 256, 0, u64::MAX), None);
+        assert_eq!(own_scratch_bytes(true, false, false, u64::MAX, 0, 0), None);
+    }
+
+    #[test]
+    fn own_scratch_held_is_bounded_and_given_back() {
+        use super::{OWN_SCRATCH_HELD, OWN_SCRATCH_HELD_SMALL, OwnScratch, take_within};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const MIB: u64 = 1 << 20;
+        assert_eq!((OWN_SCRATCH_HELD, OWN_SCRATCH_HELD_SMALL), (128 * MIB, 64 * MIB));
+        static OUT: AtomicU64 = AtomicU64::new(0);
+        let cap = OWN_SCRATCH_HELD_SMALL;
+        let mut loans = Vec::new();
+        for _ in 0..4 {
+            assert!(take_within(&OUT, 16 * MIB, cap));
+            loans.push(OwnScratch { out: &OUT, bytes: 16 * MIB });
+        }
+        assert_eq!(OUT.load(Ordering::Relaxed), 64 * MIB);
+        // Past the bound: refused, nothing counted.
+        assert!(!take_within(&OUT, 256, cap));
+        assert_eq!(OUT.load(Ordering::Relaxed), 64 * MIB);
+        // A list reset gives its bytes back, and the room is had again.
+        loans.pop();
+        assert_eq!(OUT.load(Ordering::Relaxed), 48 * MIB);
+        assert!(take_within(&OUT, 16 * MIB, cap));
+        loans.push(OwnScratch { out: &OUT, bytes: 16 * MIB });
+        drop(loans);
+        assert_eq!(OUT.load(Ordering::Relaxed), 0);
+        assert!(!take_within(&OUT, u64::MAX, u64::MAX - 1));
     }
 
     #[test]
