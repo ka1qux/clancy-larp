@@ -104,8 +104,9 @@ const OTHERS_MOST: u8 = 5;
 pub(super) enum Raised {
     /// Written here.
     Ours,
-    /// Another tool had raised it to this many generated frames: nothing was written.
-    Others(u32),
+    /// Another tool had raised it to this many generated frames, and whether it kept the model of 2x: nothing was
+    /// written.
+    Others(u32, bool),
 }
 
 /// A loaded library's bytes ([`Module`]; the tests' is a map).
@@ -140,7 +141,8 @@ fn raise(fg: &mut dyn Image, xell: &dyn Image) -> Result<Raised, String> {
     // Raised by another tool: the two limits both, whatever it did of the model.
     let others: Vec<u8> = SITES.iter().zip(&now).filter_map(|(s, b)| raised_to(s, b)).collect();
     if others.len() == SITES.iter().filter(|s| s.count.is_some()).count() {
-        return Ok(Raised::Others(u32::from(*others.iter().min().expect("two limits"))));
+        let kept = now[2].as_slice() == SITES[2].after;
+        return Ok(Raised::Others(u32::from(*others.iter().min().expect("two limits")), kept));
     }
     if let Some(why) = changed {
         return Err(why);
@@ -251,13 +253,15 @@ impl Image for Module {
 
     fn write(&mut self, rva: usize, bytes: &[u8]) -> Result<(), String> {
         use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_TARGETS_NO_UPDATE, VirtualProtect};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let was = self.protection(rva, bytes.len())?;
         let at = self.at(rva);
         let mut old = 0;
+        // Control flow guard's valid targets stay as they are: the bytes become none.
+        let writable = PAGE_EXECUTE_READWRITE | PAGE_TARGETS_NO_UPDATE;
         // SAFETY: the module's own pages, checked above.
-        if unsafe { VirtualProtect(at.cast::<c_void>(), bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        if unsafe { VirtualProtect(at.cast::<c_void>(), bytes.len(), writable, &mut old) } == 0 {
             return Err(format!("the page could not be made writable: {}", std::io::Error::last_os_error()));
         }
         // SAFETY: writable now. No context of the library exists yet, so no thread of its is in this code.
@@ -267,7 +271,7 @@ impl Image for Module {
         }
         let mut last = 0;
         // SAFETY: as above, back to what it was.
-        if unsafe { VirtualProtect(at.cast::<c_void>(), bytes.len(), old, &mut last) } == 0 {
+        if unsafe { VirtualProtect(at.cast::<c_void>(), bytes.len(), old | PAGE_TARGETS_NO_UPDATE, &mut last) } == 0 {
             return Err(format!("the page's protection could not be given back: {}", std::io::Error::last_os_error()));
         }
         match self.protection(rva, bytes.len())? {
@@ -405,7 +409,7 @@ mod tests {
                 fg.put(SITES[2].rva, SITES[2].after);
             }
             xell.put(HELD_XELL.rva + 2, &[theirs]);
-            assert_eq!(raise(&mut fg, &xell), Ok(Raised::Others(u32::from(theirs))));
+            assert_eq!(raise(&mut fg, &xell), Ok(Raised::Others(u32::from(theirs), model_kept)));
             assert_eq!(fg.writes, 0);
         }
         // One of the two limits only: not a state to build on.

@@ -499,11 +499,14 @@ pub fn tick_begin() {
             let _zone = clancy_tracy::zone!("XeLL's wait before the game tick");
             if let Some(us) = crate::xefg::sleep_before(frame) {
                 slept(us);
-                if too_long(us) {
-                    crate::xefg::untick();
+                // Ticks with no present between them (the window in the background, Alt+Tab) are not XeLL's fault.
+                let presented = crate::xefg::presented_since_tick();
+                if xell_too_long(presented, us) {
+                    let back = crate::xefg::untick();
                     tracing::warn!(
                         last_ms = us / 1000,
-                        "XeLL: its wait before the game tick was over 250 ms 3 times in a row; it waits at the present for the rest of this session"
+                        back_after = back,
+                        "XeLL: its wait before the game tick was over 250 ms 3 times in a row with frames presented; it waits at the present until that many presents have come"
                     );
                 }
             }
@@ -513,6 +516,16 @@ pub fn tick_begin() {
     TICK.store(frame, Relaxed);
     mark(to, frame, Kind::SimulationStart);
     ping(to, frame);
+}
+
+/// [`too_long`] for XeLL's wait: a wait after a tick with no present since the one before leaves the count as it is.
+fn xell_too_long(presented: bool, us: u64) -> bool {
+    presented && too_long(us)
+}
+
+/// The next frames are numbered past `n` (frames numbered by `crate::xefg` itself while XeLL waited at the present).
+pub(crate) fn number_past(n: u64) {
+    LAST.fetch_max(n, Relaxed);
 }
 
 /// Counts a wait of `us` microseconds for the sleep guard: whether it is the one that trips it.
@@ -988,11 +1001,40 @@ mod tests {
         assert_eq!(xell.taken(), all.map(|k| (d, k)));
 
         // Given up on: nothing more goes to XeLL here, and the frames are still told apart.
-        crate::xefg::untick();
+        let back = crate::xefg::untick();
         tick_begin();
         tick_end();
-        assert!(present() > d);
+        let e = present();
+        assert!(e > d);
         assert_eq!(xell.taken(), []);
+        // Until the presents have come back for a while: then XeLL waits at the tick again, its numbers past ours.
+        for _ in 2..back {
+            present();
+        }
+        xell.taken();
+        assert!(!crate::xefg::ticked());
+        present();
+        assert!(crate::xefg::ticked());
+        xell.taken();
+        tick_begin();
+        let taken = xell.taken();
+        assert!(taken[0].0 > e && taken[0].1.is_none(), "{taken:?}");
+    }
+
+    /// Ticks with no present between them (Alt+Tab) never give up on XeLL's wait at the tick; three long ones with
+    /// presents do.
+    #[test]
+    fn long_waits_without_presents_are_not_counted() {
+        use super::{LONG_SLEEP_STREAK, xell_too_long};
+        LONG_SLEEP_STREAK.store(0, super::Relaxed);
+        for _ in 0..10 {
+            assert!(!xell_too_long(false, 900_000));
+        }
+        assert!(!xell_too_long(true, 900_000));
+        assert!(!xell_too_long(false, 900_000));
+        assert!(!xell_too_long(true, 900_000));
+        assert!(xell_too_long(true, 900_000));
+        assert!(!xell_too_long(true, 1_000));
     }
 
     #[test]

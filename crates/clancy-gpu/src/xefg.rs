@@ -204,7 +204,12 @@ pub(crate) fn menu_status() -> String {
     if PAST.load(Relaxed) != 0 {
         said.push(' ');
         // Started for 2x, nothing was made ready for more; else Intel's library kept its limit (the log says why).
-        let why = if asked() > 2 { "status.xess_most_library" } else { "status.xess_most_start" };
+        let why = match PAST.load(Relaxed) {
+            // 5x and 6x are other generators'.
+            5.. => "status.fg_most",
+            _ if asked() > 2 => "status.xess_most_library",
+            _ => "status.xess_most_start",
+        };
         said.push_str(&format(why, &[&MOST.load(Relaxed)]));
     }
     said
@@ -314,9 +319,6 @@ struct Running {
     /// The multiplier it runs at, and the most this run goes up to.
     multiplier: u32,
     most: u32,
-    /// The menu's count when the swap chain was made, and whether it is followed ([`live`]).
-    menu_at_start: u32,
-    follows_menu: bool,
     /// The frames shown at 3x and 4x are held to even steps ([`pace`]); the title's presents they are taken from, and
     /// its frame time in milliseconds (0: not known).
     paces: bool,
@@ -438,8 +440,11 @@ pub(crate) fn swap_chain(
                     );
                     unlock::MOST
                 }
-                unlock::Raised::Others(n) => {
+                unlock::Raised::Others(n, model_kept) => {
                     tracing::info!("XeSS frame generation: another tool (MFG Unlocker) has lifted Intel's limit, up to {}x; nothing altered here", n + 1);
+                    if !model_kept {
+                        tracing::info!("XeSS frame generation: the other tool left the library's choice of model as it is: above 2x it takes the model Intel made for its own cards");
+                    }
                     (*n).min(unlock::MOST)
                 }
             };
@@ -489,7 +494,7 @@ pub(crate) fn swap_chain(
         && vendor.is_some_and(|v| v != INTEL)
         && lifted.is_some_and(|n| n > 1)
         // A tool that lifts the limit paces the frames too.
-        && !matches!(UNLOCK.get(), Some(Ok(unlock::Raised::Others(_))));
+        && !matches!(UNLOCK.get(), Some(Ok(unlock::Raised::Others(..))));
     let stand_in = (paces || mode == pace::Mode::Measure).then(|| pace::factory(factory, Some(queue))).flatten();
     let factory = stand_in.as_ref().unwrap_or(factory);
     let mut chain = null_mut();
@@ -550,8 +555,6 @@ pub(crate) fn swap_chain(
         tagged: false,
         multiplier: interpolated + 1,
         most: most + 1,
-        menu_at_start: crate::dlssfg::asked_count(),
-        follows_menu: false,
         paces,
         rhythm: pace::Rhythm::default(),
         frame_ms: 0.0,
@@ -590,10 +593,43 @@ pub(crate) fn carries() -> bool {
     CARRIES.load(Acquire)
 }
 
-/// XeLL's waits before the tick were far too long several times in a row: it gets everything at the present for the
-/// rest of the run.
-pub(crate) fn untick() {
+/// XeLL's waits before the tick were far too long several times in a row, with frames presented: it gets everything
+/// at the present until this many presents have come; each time again, twice as many. Returns how many.
+pub(crate) fn untick() -> u64 {
+    let times = UNTICKED.fetch_add(1, Relaxed).min(6);
+    let after = BACK_AFTER << times;
+    UNTICK_UNTIL.store(PRESENTED.load(Relaxed) + after, Relaxed);
     TICKED.store(false, Release);
+    after
+}
+
+/// Presents before XeLL waits at the tick again ([`untick`]), the first time.
+const BACK_AFTER: u64 = 300;
+/// Presents so far, the one at which XeLL waits at the tick again (0: none), the times it was given up on, and the
+/// presents as of the last tick.
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+static UNTICK_UNTIL: AtomicU64 = AtomicU64::new(0);
+static UNTICKED: AtomicU32 = AtomicU32::new(0);
+static AT_TICK: AtomicU64 = AtomicU64::new(0);
+/// The present id of our own count, while XeLL waited at the present.
+static OWN_ID: AtomicU32 = AtomicU32::new(0);
+
+/// A frame was presented since the last tick (asked at each tick).
+pub(crate) fn presented_since_tick() -> bool {
+    let now = PRESENTED.load(Relaxed);
+    AT_TICK.swap(now, Relaxed) != now
+}
+
+/// A frame was presented: where XeLL was given up on for long enough, it waits at the tick again, and the frames
+/// are numbered past our own count.
+fn presented() {
+    let now = PRESENTED.fetch_add(1, Relaxed) + 1;
+    let until = UNTICK_UNTIL.load(Relaxed);
+    if until != 0 && now >= until && UNTICK_UNTIL.compare_exchange(until, 0, Relaxed, Relaxed).is_ok() {
+        crate::reflex::number_past(u64::from(OWN_ID.load(Relaxed)) + 64);
+        TICKED.store(true, Release);
+        tracing::info!("XeLL: back to waiting before the game tick");
+    }
 }
 
 /// XeLL's own call for `frame`: its wait (`None`) or a marker. XeLL takes calls from any thread.
@@ -657,6 +693,7 @@ pub(crate) fn has_begun(frame: u64) -> bool {
 /// Where `frame` stands, by [`crate::reflex`]'s markers, which are XeLL's by number.
 pub(crate) fn marker(frame: u64, kind: u32) {
     if kind == XELL_PRESENT_END {
+        presented();
         let (of, at, tick) = begun()[frame as usize % 16];
         if of == frame && tick {
             LATENCY_US.fetch_add(micros().saturating_sub(at), Relaxed);
@@ -682,8 +719,10 @@ fn settle(r: &mut Running) {
         return;
     }
     r.settled = true;
-    if ticked() {
-        r.id = crate::reflex::presenting() as u32;
+    let tick_id = crate::reflex::presenting() as u32;
+    // Back from our own count: once the frames' numbers are past it, so that the ids only rise.
+    if ticked() && (r.from_tick || tick_id > r.id) {
+        r.id = tick_id;
         r.from_tick = true;
     } else if r.from_tick {
         // Past every number given to a frame still on its way.
@@ -700,14 +739,23 @@ fn live(started: u32, at_start: u32, menu: u32, follows: &mut bool) -> u32 {
     match (*follows, menu) {
         (false, _) => started,
         (true, 0) => 0,
-        (true, n) => (n + 1).min(4),
+        (true, n) => n + 1,
     }
 }
+
+/// The menu's count when the first swap chain was made, and whether it is followed: kept for the run, so that a swap
+/// chain made again (a new window) does not undo the menu's choice.
+static MENU: Mutex<Option<(u32, bool)>> = Mutex::new(None);
 
 /// Follows the menu: whether frames are to be generated. Another multiplier is given to Intel's swap chain with
 /// generation off for the change (it may make another model ready: a hitch, once).
 fn follow_menu(api: &Api, r: &mut Running) -> bool {
-    let want = live(asked(), r.menu_at_start, crate::dlssfg::asked_count(), &mut r.follows_menu);
+    let menu = crate::dlssfg::asked_count();
+    let want = {
+        let mut m = MENU.lock().unwrap_or_else(|e| e.into_inner());
+        let (at_start, follows) = m.get_or_insert((menu, false));
+        live(asked(), *at_start, menu, follows)
+    };
     TURNED_OFF.store(want == 0, Relaxed);
     PAST.store(if want > r.most { want } else { 0 }, Relaxed);
     if want == 0 {
@@ -905,6 +953,7 @@ pub(crate) fn after_present() {
     r.meter.presented(status.frames_presented);
     if !r.from_tick {
         r.id = r.id.wrapping_add(1);
+        OWN_ID.store(r.id, Relaxed);
         // The next frame starts here on the presenting thread: XeLL's wait for it.
         sleep(api, r);
     }
@@ -977,13 +1026,26 @@ mod tests {
         assert_eq!(live(3, 0, 3, &mut follows), 4);
         assert_eq!(live(3, 0, 0, &mut follows), 0);
         assert_eq!(live(3, 0, 2, &mut follows), 3);
-        // 5x and 6x are other generators'.
-        assert_eq!(live(3, 0, 5, &mut follows), 4);
+        // 5x and 6x are asked for as they are; the swap chain is held to its most.
+        assert_eq!(live(3, 0, 5, &mut follows), 6);
         // Started with the row at 2x: off is a change, and so is the way back.
         let mut follows = false;
         assert_eq!(live(2, 1, 1, &mut follows), 2);
         assert_eq!(live(2, 1, 0, &mut follows), 0);
         assert_eq!(live(2, 1, 1, &mut follows), 2);
+    }
+
+    /// Turned off in the menu, then a swap chain made again for a new window: it stays off.
+    #[test]
+    fn the_menus_choice_outlives_a_new_swap_chain() {
+        let mut follows = false;
+        let at_start = 0;
+        assert_eq!(live(4, at_start, 1, &mut follows), 2);
+        assert_eq!(live(4, at_start, 0, &mut follows), 0);
+        // The second swap chain reads the same state ([`super::MENU`]), not its own start.
+        assert_eq!(live(4, at_start, 0, &mut follows), 0);
+        let mut new_start = false;
+        assert_eq!(live(4, 0, 0, &mut new_start), 4, "what a state of its own would have done");
     }
 
     #[test]

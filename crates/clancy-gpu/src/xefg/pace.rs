@@ -295,9 +295,13 @@ impl Gate {
     fn present(&self, call: impl FnOnce() -> HRESULT) -> HRESULT {
         let holds = HOLDS.load(Relaxed);
         let (frame_time, each) = (FRAME_NS.load(Relaxed), EACH.load(Relaxed));
+        // On the title's own queue the queue cannot wait in a thread's place, and a thread held here would be the
+        // title's: the pace stays Intel's.
         if holds && self.titles {
-            let due = shown().due(now(), frame_time, each);
-            wait_until(due);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!("XeSS frame generation: pace not held: Intel presents on the game's queue");
+            }
         }
         let waits = holds && !self.titles;
         // Through the call: another thread's wait must not come between this one's and its present.
@@ -555,7 +559,7 @@ unsafe extern "system" fn for_hwnd(
                         own_queue = !gate.titles,
                         "XeSS frame generation: the frames Intel's swap chain shows are timed by the layer"
                     );
-                    IN_PLACE.store(true, Relaxed);
+                    IN_PLACE.store(!gate.titles, Relaxed);
                     stand_in(newest.into_raw(), CHAIN.0.as_ptr(), &CHAIN_OWN, Some(gate))
                 }
                 _ => chain.into_raw(),
@@ -565,7 +569,7 @@ unsafe extern "system" fn for_hwnd(
     }
 }
 
-/// A stand-in for a swap chain was handed out.
+/// A stand-in for a swap chain that paces was handed out (on a queue of its own).
 static IN_PLACE: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn in_place() -> bool {
@@ -577,6 +581,7 @@ pub(super) fn factory(factory: &IDXGIFactory2, queue: Option<&ID3D12CommandQueue
     let newest = factory.cast::<IDXGIFactory7>().ok()?;
     let queue = queue.and_then(|q| q.cast::<IUnknown>().ok()).map_or(std::ptr::null_mut(), |q| q.as_raw());
     TITLES_QUEUE.store(queue, Relaxed);
+    IN_PLACE.store(false, Relaxed);
     // SAFETY: a COM object of ours with the methods of `IDXGIFactory7`, so of `IDXGIFactory2`, and one reference.
     Some(unsafe { IDXGIFactory2::from_raw(stand_in(newest.into_raw(), FACTORY.0.as_ptr(), &FACTORY_OWN, None)) })
 }
@@ -710,9 +715,10 @@ mod tests {
 
     /// Clumps of three presents through the stand-in for a real swap chain, on the system's software device: they
     /// pass their queue in even steps, and the presenting thread is not held.
-    #[test]
-    #[ignore = "opens a window and presents for some seconds"]
-    fn clumps_pass_a_real_queue_evenly() {
+    /// Groups of three presents through the stand-in for a real swap chain on the system's software device, its
+    /// queue given as the title's (`titles`) or not: the line of the steps, and how long the presenting thread was
+    /// held a group.
+    fn clumps_through_a_real_queue(titles: bool) -> (Option<String>, i64) {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_QUEUE_DESC, D3D12CreateDevice};
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -744,9 +750,9 @@ mod tests {
                 Flags: windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32,
                 ..Default::default()
             };
-            let ours = factory(&real.cast().unwrap(), None).unwrap();
+            let ours = factory(&real.cast().unwrap(), titles.then_some(&queue)).unwrap();
             let chain = ours.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).unwrap();
-            assert!(in_place());
+            assert_eq!(in_place(), !titles);
             let chain: IDXGISwapChain4 = chain.cast().unwrap();
             assert_eq!(chain.GetDesc1().unwrap().BufferCount, 6);
             let mut rhythm = Rhythm::default();
@@ -766,14 +772,31 @@ mod tests {
                 wait_until(until);
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
-            let said = line().unwrap();
-            println!("{said}; the presenting thread was held {:.2} ms a group", blocked as f64 / 120.0 / 1e6);
-            let off: f64 = said.split(" longest ").nth(1).unwrap().split("; ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
-            assert!(off < 10.0, "{said}");
-            assert!(blocked / 120 < 5 * MS, "{blocked}");
             // Its end: every reference, the thread's with them.
             drop(chain);
+            (line(), blocked / 120)
         }
+    }
+
+    /// Clumps of three on a queue of their own: they pass it in even steps, and the presenting thread is not held.
+    #[test]
+    #[ignore = "opens a window and presents for some seconds"]
+    fn clumps_pass_a_real_queue_evenly() {
+        let (said, blocked) = clumps_through_a_real_queue(false);
+        let said = said.unwrap();
+        println!("{said}; the presenting thread was held {:.2} ms a group", blocked as f64 / 1e6);
+        let off: f64 = said.split(" longest ").nth(1).unwrap().split("; ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!(off < 10.0, "{said}");
+        assert!(blocked < 5 * MS, "{blocked}");
+    }
+
+    /// On the title's own queue nothing is held: the thread that presents (the title's) never waits for a step.
+    #[test]
+    #[ignore = "opens a window and presents for some seconds"]
+    fn on_the_titles_queue_the_thread_is_never_held() {
+        let (_, blocked) = clumps_through_a_real_queue(true);
+        println!("the presenting thread was held {:.2} ms a group", blocked as f64 / 1e6);
+        assert!(blocked < 3 * MS, "{blocked}");
     }
 
     /// The stand-in for the system's own factory: its calls reach the factory, what it answers for itself is itself,
