@@ -248,6 +248,7 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
     file.push(("texture_detail", s.get("texture_detail").into()));
     file.push(("texture_upgrades_a_frame", s.get("texture_upgrades").into()));
     file.push(("first_person", s.get("first_person").into()));
+    file.push((WEATHER, s.get(WEATHER).into()));
     // V-Sync: the F10 menu's own switch (each present waits for the screen's refresh).
     file.push(("vsync", s.get("vsync").into()));
     if s.get("window_mode") != "fullscreen" {
@@ -338,10 +339,17 @@ pub fn controls_choices(s: &Settings) -> Values {
     vec![("sensitivity", sens.to_owned()), ("invert_y", if s.on("invert_y") { "1" } else { "0" }.to_owned())]
 }
 
-/// [`WRITTEN`]'s text for the values of a Play.
-fn written_text(file: &Values, menu: &Values, controls: &Values) -> String {
+/// [`WRITTEN`]'s text for the values of a Play: those of `settings.ini`, `menu_style.ini` and
+/// `controls.ini`, each with whether its file was written; of one that was not, the lines of `before`.
+fn written_text(before: &str, files: [(&Values, bool); 3]) -> String {
     let mut out = String::from("; What the Clancy launcher last wrote to settings.ini, menu_style.ini and controls.ini (it writes a\r\n; value again only when its pages change it, so that a change made in F10 stays).\r\n");
-    for (name, values) in [("settings", file), ("menu", menu), ("controls", controls)] {
+    for (name, (values, written)) in ["settings", "menu", "controls"].into_iter().zip(files) {
+        if !written {
+            for line in before.lines().filter(|l| l.strip_prefix(name).is_some_and(|r| r.starts_with('.'))) {
+                out.push_str(&format!("{line}\r\n"));
+            }
+            continue;
+        }
         for (k, v) in values {
             out.push_str(&format!("{name}.{k} = {v}\r\n"));
         }
@@ -387,6 +395,11 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
         if let Some(v) = st(file_key) {
             out.push((key, v));
         }
+    }
+    match st(WEATHER).as_deref() {
+        Some("off" | "0") => out.push((WEATHER, "off".into())),
+        Some(_) => out.push((WEATHER, "on".into())),
+        None => {}
     }
     if let Some(v) = st("language") {
         out.push(("language", if v == "default" { "auto".into() } else { v }));
@@ -534,18 +547,184 @@ pub fn backup_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result
     Ok(to)
 }
 
+/// The weather fix: its choice, here and in `settings.ini`, and the variable that wins over it.
+const WEATHER: &str = "weather_fix";
+const WEATHER_VAR: &str = "CLANCY_WEATHER_FIX";
+
+/// What the launcher did about the weather fix in a title's data folder, kept there (an older launcher
+/// and F10 leave it alone): turned on once, and where the saves of before it were copied (`none`: there
+/// were none).
+const WEATHER_RECORD: &str = "launcher_weather.ini";
+const TURNED_ON: &str = "turned_on";
+const SAVES_KEPT: &str = "saves_kept";
+/// The weather fix's line in [`WRITTEN`].
+const WRITTEN_WEATHER: &str = "settings.weather_fix";
+
+/// `key` of the title's [`WEATHER_RECORD`] in `data` (`None`: not there, or empty).
+fn weather_recorded(data: &Path, key: &str) -> Option<String> {
+    crate::options::value_in(&crate::options::read_text(&data.join(WEATHER_RECORD)), key).filter(|v| !v.is_empty())
+}
+
+fn record_weather(data: &Path, key: &'static str, value: &str) -> std::io::Result<()> {
+    set_ini_values(&data.join(WEATHER_RECORD), &vec![(key, value.to_owned())])
+}
+
+/// The title's data folder, where its id is known.
+fn title_data(s: &Settings, layer: &Layer) -> Option<PathBuf> {
+    crate::paths::title_id(s.get("game_dir")).map(|id| layer.data.join(id))
+}
+
+/// The weather fix turned on once for settings from before it was the default (`launcher.ini` with no
+/// `weather_version`), and saved to `ini`. Not where this title's data says it was already: an older
+/// launcher in between dropped the version, and a choice made since is the player's.
+pub fn turn_weather_on_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
+    use crate::settings::WEATHER_VERSION;
+    if s.get("weather_version") == WEATHER_VERSION {
+        return;
+    }
+    let data = layer.and_then(|l| title_data(s, l));
+    if !data.as_deref().is_some_and(|d| weather_recorded(d, TURNED_ON).as_deref() == Some("1")) {
+        s.set(WEATHER, "on");
+    }
+    s.set("weather_version", WEATHER_VERSION);
+    if s.save(ini).is_ok()
+        && let Some(d) = data.filter(|d| d.is_dir())
+    {
+        let _ = record_weather(&d, TURNED_ON, "1");
+    }
+}
+
+/// This version's choice about the weather fix is saved in `ini` (`launcher.ini`): the title's data says
+/// so too, for the day an older launcher drops it from there. Not where it could not be saved, or the
+/// turning on would be lost with it.
+pub fn weather_settled(s: &Settings, layer: &Layer, ini: &Path) {
+    let saved = ini.is_file() && Settings::load(ini).get("weather_version") == crate::settings::WEATHER_VERSION;
+    if saved && let Some(d) = title_data(s, layer) {
+        let _ = record_weather(&d, TURNED_ON, "1");
+    }
+}
+
+/// An older launcher going in over this one: with the weather fix on (here or in F10) and no copy of the
+/// saves made yet, its game would have it on without one. Off there, in every file it reads, and turned
+/// on again back here. Otherwise the choice stays, and is known here as made.
+pub fn weather_before_older(s: &mut Settings, layer: Option<&Layer>) {
+    let data = layer.and_then(|l| title_data(s, l));
+    let wanted = data.as_deref().map_or_else(|| s.on(WEATHER), |d| weather_wanted(s, d));
+    let kept = data.as_deref().is_some_and(|d| weather_recorded(d, SAVES_KEPT).is_some());
+    if !wanted || kept {
+        // F10's off, not taken here yet (the launcher open since): the older one would pass its own on.
+        if !wanted {
+            s.set(WEATHER, "off");
+        }
+        if let Some(d) = &data {
+            let _ = record_weather(d, TURNED_ON, "1");
+        }
+        return;
+    }
+    s.set(WEATHER, "off");
+    s.set("weather_version", "");
+    if let Some(d) = data.filter(|d| d.is_dir()) {
+        let _ = record_weather(&d, TURNED_ON, "0");
+        // Both, or this launcher would take the file's as F10's own change.
+        if set_ini_values(&d.join("settings.ini"), &vec![(WEATHER, "off".into())]).is_ok() {
+            let _ = set_ini_values(&d.join(WRITTEN), &vec![(WRITTEN_WEATHER, "off".into())]);
+        }
+    }
+}
+
+/// Whether the next game would have the weather fix: `settings.ini`'s, or the page's choice where that is
+/// what the Play writes there ([`to_write`]).
+fn weather_wanted(s: &Settings, data: &Path) -> bool {
+    let read = |name: &str| std::fs::read_to_string(data.join(name)).unwrap_or_default();
+    let (before, now) = (read(WRITTEN), read("settings.ini"));
+    if !to_write("settings", &vec![(WEATHER, s.get(WEATHER).to_owned())], &before, &now).is_empty() {
+        return s.on(WEATHER);
+    }
+    !matches!(crate::options::value_in(&now, WEATHER).as_deref(), Some("off" | "0"))
+}
+
+/// Whether the game about to start is told to go without the weather fix (the variable, for that game
+/// alone), by what `settings.ini` says once the Play has written it: on there (or not said: on is
+/// `clancy.exe`'s default), but with no copy of the saves of before it, or with the page's off not
+/// written (a file made read-only by hand). Without the title's id, always.
+pub fn weather_withheld(s: &Settings, layer: &Layer) -> bool {
+    let Some(data) = title_data(s, layer) else { return true };
+    let file = std::fs::read_to_string(data.join("settings.ini")).unwrap_or_default();
+    let on = !matches!(crate::options::value_in(&file, WEATHER).as_deref(), Some("off" | "0"));
+    on && (weather_recorded(&data, SAVES_KEPT).is_none() || !weather_wanted(s, &data))
+}
+
+/// Why a game goes without the weather fix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoWeather {
+    /// The title's id is not known (no `MicrosoftGame.config`): nor are its saves.
+    NoId,
+    /// The saves could not be copied: why.
+    NotCopied(String),
+}
+
+/// Before the first game with the weather fix (it changes the season the saves keep, with no way back):
+/// the title's saves copied into `backups\before-weather-fix-<stamp>`, once for a data folder. A failure
+/// is tried again at the next Play.
+pub fn keep_saves_before_weather(s: &Settings, layer: &Layer, stamp: &str) -> Result<(), NoWeather> {
+    let Some(data) = title_data(s, layer) else {
+        return if s.on(WEATHER) { Err(NoWeather::NoId) } else { Ok(()) };
+    };
+    if !weather_wanted(s, &data) || weather_recorded(&data, SAVES_KEPT).is_some() {
+        return Ok(());
+    }
+    let failed = |e: std::io::Error| NoWeather::NotCopied(e.to_string());
+    let kept = backup_before_weather(&data, &layer.home.join("backups"), stamp).map_err(failed)?;
+    let at = kept.as_ref().map_or_else(|| "none".to_owned(), |k| k.display().to_string());
+    record_weather(&data, SAVES_KEPT, &at).map_err(|e| {
+        // Not recorded, it would be copied again at each Play: taken away.
+        if let Some(k) = &kept {
+            let _ = std::fs::remove_dir_all(k);
+        }
+        failed(e)
+    })
+}
+
+/// Other saves about to be put in the title's data folder: copied too before a game with the weather
+/// fix. Said before they are: a change cut short has changed them too.
+pub fn weather_saves_changing(data: &Path) {
+    if weather_recorded(data, SAVES_KEPT).is_some() {
+        let _ = record_weather(data, SAVES_KEPT, "");
+    }
+}
+
+/// [`weather_saves_changing`] for every title of the data folder `all`.
+pub fn weather_saves_changing_in(all: &Path) {
+    for title in std::fs::read_dir(all).into_iter().flatten().flatten().filter(|e| e.path().is_dir()) {
+        weather_saves_changing(&title.path());
+    }
+}
+
+/// The title's saves copied into `backups\before-weather-fix-<stamp>`: nothing removes it, not being one
+/// of the five. Nothing when there are no saves yet; a copy cut short is taken away again.
+fn backup_before_weather(data: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    let to = backups.join(format!("before-weather-fix-{stamp}"));
+    copy_saves_to(data, &to).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&to);
+    })
+}
+
 /// The title's saves (`saves` and `storage` of `data`) copied into `backups\saves-<stamp>`;
 /// nothing when there are none.
 fn copy_saves(data: &Path, backups: &Path, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    copy_saves_to(data, &backups.join(format!("saves-{stamp}")))
+}
+
+/// [`copy_saves`], into the folder `to`.
+fn copy_saves_to(data: &Path, to: &Path) -> std::io::Result<Option<PathBuf>> {
     let parts: Vec<&str> = SAVE_PARTS.into_iter().filter(|p| data.join(p).is_dir()).collect();
     if parts.is_empty() {
         return Ok(None);
     }
-    let to = backups.join(format!("saves-{stamp}"));
     for p in &parts {
         copy_tree(&data.join(p), &to.join(p))?;
     }
-    Ok(Some(to))
+    Ok(Some(to.to_path_buf()))
 }
 
 /// The backups of the saves beyond [`SAVE_BACKUPS`], the oldest, removed.
@@ -782,9 +961,10 @@ fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         "off" => set(&mut e, "CLANCY_AUDIO_LOCK", "0".into()),
         _ => {}
     }
-    // The weather fix (experimental, off by default): asked for here, else F10 and settings.ini decide.
-    if s.on("weather_fix") {
-        set(&mut e, "CLANCY_WEATHER_FIX", "1".into());
+    // The weather fix is in settings.ini, where F10 changes it too (the variable would win over both).
+    // Without the title's id its saves are not known, nor copied before it: off.
+    if !files_written {
+        set(&mut e, WEATHER_VAR, "0".into());
     }
     // Opacity micromaps: on by default where the card has ray tracing tier 1.2 (the layer checks
     // it and leaves them off below it); the switch turned off asks them off.
@@ -967,15 +1147,36 @@ pub fn prepare(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate, minimi
     launch(s, layer, true, minimized, int8).map(|(_, child)| child)
 }
 
+/// The weather fix off in this run alone, whatever `settings.ini` says.
+fn without_weather(env: &mut Vec<(String, String)>) {
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case(WEATHER_VAR));
+    env.push((WEATHER_VAR.to_owned(), "0".to_owned()));
+}
+
 /// The game's environment `env` made a preparation's: `CLANCY_PRELOAD=1`, and the window minimised
 /// where asked for (never passed otherwise).
 fn preload_environment(env: &mut Vec<(String, String)>, minimized: bool) {
     let (window, value) = crate::preload::WINDOW_VAR;
     env.retain(|(k, _)| k != "CLANCY_PRELOAD" && k != window);
     env.push(("CLANCY_PRELOAD".to_owned(), "1".to_owned()));
+    // It plays nothing: nothing of it may reach a save.
+    without_weather(env);
     if minimized {
         env.push((window.to_owned(), value.to_owned()));
     }
+}
+
+/// The environment of a run about to start, its files written: a game's, or a preparation's
+/// (`preparing`: whether its window is minimised).
+fn run_environment(s: &Settings, layer: &Layer, preparing: Option<bool>, stamp: &str, int8: &crate::dlssint8::Gate) -> Vec<(String, String)> {
+    let mut env = environment_for(s, layer, title_data(s, layer).is_some(), stamp, Some(int8));
+    if weather_withheld(s, layer) {
+        without_weather(&mut env);
+    }
+    if let Some(minimized) = preparing {
+        preload_environment(&mut env, minimized);
+    }
+    env
 }
 
 /// Whether earlier games left a list of pipelines for [`prepare`] to make.
@@ -1026,7 +1227,7 @@ fn launch(s: &Settings, layer: &Layer, preload: bool, minimized: bool, int8: &cr
         let controls_ini = crate::options::controls_path(layer);
         let controls = controls_choices(s);
         // A file that cannot be written (made read-only by hand, #569) does not stop the Play: the
-        // game takes it as it is, and the record is left as it was, so the next Play tries again.
+        // game takes it as it is, and its record is left as it was, so the next Play tries again.
         let wrote = [
             ("settings.ini", set_ini_values(&ini, &to_write("settings", &file, &before, &read(&ini)))),
             ("menu_style.ini", set_ini_values(&menu_ini, &to_write("menu", &menu, &before, &read(&menu_ini)))),
@@ -1035,20 +1236,20 @@ fn launch(s: &Settings, layer: &Layer, preload: bool, minimized: bool, int8: &cr
                 crate::options::set_values(&controls_ini, &to_write("controls", &controls, &before, &crate::options::read_text(&controls_ini))),
             ),
         ];
+        let done = [wrote[0].1.is_ok(), wrote[1].1.is_ok(), wrote[2].1.is_ok()];
+        let record = written_text(&before, [(&file, done[0]), (&menu, done[1]), (&controls, done[2])]);
         for (name, r) in wrote {
             if let Err(e) = r {
                 eprintln!("{name} not written, the game takes it as it is: {e}");
                 unwritten.push(format!("{name} ({e})"));
             }
         }
-        if unwritten.is_empty() {
-            std::fs::write(&kept, written_text(&file, &menu, &controls))?;
+        // Read-only by hand like the others: the next Play compares with the older record.
+        if let Err(e) = std::fs::write(&kept, record) {
+            eprintln!("{WRITTEN} not written: {e}");
         }
     }
-    let mut env = environment_for(s, layer, id.is_some(), &crate::paths::stamp_now(), Some(int8));
-    if preload {
-        preload_environment(&mut env, minimized);
-    }
+    let env = run_environment(s, layer, preload.then_some(minimized), &crate::paths::stamp_now(), int8);
     let logs = layer.home.join("logs");
     let name = if preload { "prepare" } else { "play" };
     let mut err = std::fs::File::create(logs.join(format!("{name}.log")))?;
@@ -1075,7 +1276,7 @@ mod tests {
         let base = vec![("CLANCY_GAME_DIR".to_owned(), "D:\\g".to_owned()), ("CLANCY_PRELOAD_WINDOW".to_owned(), "hidden".to_owned())];
         let mut env = base.clone();
         preload_environment(&mut env, true);
-        assert_eq!(&env[1..], [("CLANCY_PRELOAD".to_owned(), "1".to_owned()), ("CLANCY_PRELOAD_WINDOW".to_owned(), "minimized".to_owned())]);
+        assert_eq!(&env[1..], [("CLANCY_PRELOAD".to_owned(), "1".to_owned()), ("CLANCY_WEATHER_FIX".to_owned(), "0".to_owned()), ("CLANCY_PRELOAD_WINDOW".to_owned(), "minimized".to_owned())]);
         let mut env = base;
         preload_environment(&mut env, false);
         assert!(env.iter().any(|(k, v)| k == "CLANCY_PRELOAD" && v == "1"));
@@ -1130,7 +1331,7 @@ mod tests {
         let menu: Values = vec![("prompts", "auto".into())];
         // The first Play: everything.
         assert_eq!(to_write("settings", &file, "", ""), file);
-        let before = written_text(&file, &menu, &Vec::new());
+        let before = written_text("", [(&file, true), (&menu, true), (&Vec::new(), true)]);
         // F10 changed vsync since: kept; the launcher changed the upscaler: written.
         let now = "[picture]\r\nupscaler = fsr\r\nvsync = on\r\nexposure = default\r\n";
         let mut next = file.clone();
@@ -1153,7 +1354,7 @@ mod tests {
             ("language", "default".into()),
         ];
         let menu: Values = vec![("prompts", "auto".into()), ("output", "0".into())];
-        let before = written_text(&file, &menu, &Vec::new());
+        let before = written_text("", [(&file, true), (&menu, true), (&Vec::new(), true)]);
         let same = "upscaler = fsr\nupscaler_mode = native\nframe_generation = off\nvsync = off\nlanguage = default\n";
         // Nothing changed; and no record: nothing known.
         assert!(f10_changes(&before, same, "prompts = auto\noutput = 0\n", "", true).is_empty());
@@ -1182,7 +1383,7 @@ mod tests {
         s.set("mouse_sens", "2.0");
         let controls = controls_choices(&s);
         assert_eq!(controls, vec![("sensitivity", "2".to_owned()), ("invert_y", "0".to_owned())]);
-        let before = written_text(&file, &menu, &controls);
+        let before = written_text("", [(&file, true), (&menu, true), (&controls, true)]);
         let got = f10_changes(&before, "", "", "; keys\r\nsensitivity = 0.75\r\ninvert_y = 1\r\n", true);
         assert_eq!(got, vec![("mouse_sens", "0.75".to_owned()), ("invert_y", "on".to_owned())]);
     }
@@ -1331,6 +1532,23 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&backups).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(left.len(), 5);
         assert!(!left.contains(&"saves-20261210".to_owned()) && left.contains(&"saves-20261216".to_owned()));
+    }
+
+    #[test]
+    fn the_saves_of_before_the_weather_fix_are_no_rotations() {
+        let d = scratch("weather-backup");
+        let (data, backups) = (d.join("data"), d.join("backups"));
+        assert_eq!(backup_before_weather(&data, &backups, "1").unwrap(), None);
+        std::fs::create_dir_all(data.join("saves")).unwrap();
+        std::fs::write(data.join("saves").join("x.bin"), b"winter").unwrap();
+        let to = backup_before_weather(&data, &backups, "1").unwrap().unwrap();
+        for i in 0..7 {
+            backup_saves(&data, &backups, &format!("2026121{i}")).unwrap();
+        }
+        assert_eq!(std::fs::read(to.join("saves").join("x.bin")).unwrap(), b"winter");
+        // Import takes it back as it takes a backup.
+        assert_eq!(saves_source(&to, "7952987A"), Some(to));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1504,15 +1722,153 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The weather fix is a choice of settings.ini, F10's change of it kept and taken back; the variable
+    /// is only for the runs that go without it.
     #[test]
-    fn the_weather_fix_is_asked_for_only_when_turned_on() {
+    fn the_weather_fix_is_one_choice_with_f10() {
         let d = scratch("weather");
+        let layer = layer_in(&d, false, false);
         let mut s = Settings::default();
-        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
-        assert!(!e.iter().any(|(n, _)| n == "CLANCY_WEATHER_FIX"));
-        s.set("weather_fix", "on");
-        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
-        assert!(e.iter().any(|(n, v)| n == "CLANCY_WEATHER_FIX" && v == "1"));
+        let var = |e: &[(String, String)]| e.iter().find(|(n, _)| n == "CLANCY_WEATHER_FIX").map(|(_, v)| v.clone());
+        for choice in ["on", "off"] {
+            s.set("weather_fix", choice);
+            let (file, _) = menu_choices(&s, Some(&layer));
+            assert!(file.contains(&("weather_fix", choice.to_owned())));
+            assert_eq!(var(&environment(&s, &layer, true, "1")), None, "settings.ini says it");
+            assert_eq!(var(&environment(&s, &layer, false, "1")).as_deref(), Some("0"), "no id: its saves are not known");
+        }
+        let mut env = vec![("CLANCY_WEATHER_FIX".to_owned(), "1".to_owned())];
+        preload_environment(&mut env, false);
+        assert_eq!(var(&env).as_deref(), Some("0"), "a preparation never has it");
+        // Written on; F10 turned it off: not written again, and the launcher takes it.
+        let before = "settings.weather_fix = on\n";
+        let on: Values = vec![("weather_fix", "on".to_owned())];
+        assert!(to_write("settings", &on, before, "weather_fix = off\n").is_empty());
+        assert_eq!(f10_changes(before, "weather_fix = off\n", "", "", false), [("weather_fix", "off".to_owned())]);
+        assert_eq!(f10_changes("settings.weather_fix = off\n", "weather_fix = default\n", "", "", false), [("weather_fix", "on".to_owned())]);
+        assert!(f10_changes(before, "weather_fix = on\n", "", "", false).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn weather_file_on(data: &Path) -> bool {
+        let text = std::fs::read_to_string(data.join("settings.ini")).unwrap_or_default();
+        !matches!(crate::options::value_in(&text, "weather_fix").as_deref(), Some("off" | "0"))
+    }
+
+    /// Every way settings.ini can be when a game starts: with the weather fix on in it (or not said),
+    /// the game is told off unless the saves were copied and that is the player's choice.
+    #[test]
+    fn no_game_has_the_weather_fix_without_a_copy_of_the_saves() {
+        let d = scratch("weather-env");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let layer = layer_in(&d, false, false);
+        let data = layer.data.join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut s = Settings::default();
+        s.set("game_dir", game.display().to_string());
+        let gate = crate::dlssint8::Gate::default();
+        let var = |s: &Settings, preparing| run_environment(s, &layer, preparing, "1", &gate).into_iter().filter(|(n, _)| n == "CLANCY_WEATHER_FIX").map(|(_, v)| v).collect::<Vec<_>>();
+        assert_eq!(var(&s, None), ["0"], "no title id");
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        // The page's choice, the file as the game will read it, the copy made: told off or not.
+        for (page, file, copied, off) in [
+            ("on", "weather_fix = on\n", false, true),
+            ("on", "weather_fix = on\n", true, false),
+            // F10's off stays.
+            ("on", "weather_fix = off\n", true, false),
+            ("on", "weather_fix = off\n", false, false),
+            ("off", "weather_fix = off\n", false, false),
+            // The page's off that could not be written: read-only, with the line on, default or missing.
+            ("off", "weather_fix = on\n", true, true),
+            ("off", "weather_fix = default\n", true, true),
+            ("off", "", true, true),
+            ("off", "", false, true),
+        ] {
+            s.set("weather_fix", page);
+            std::fs::write(data.join("settings.ini"), file).unwrap();
+            // What the launcher last wrote: on, before the page's choice of now.
+            std::fs::write(data.join(WRITTEN), "settings.weather_fix = on\n").unwrap();
+            record_weather(&data, SAVES_KEPT, if copied { "none" } else { "" }).unwrap();
+            let want: &[&str] = if off { &["0"] } else { &[] };
+            assert_eq!(var(&s, None), want, "{page}, {file:?}, copied {copied}");
+            assert_eq!(var(&s, Some(false)), ["0"], "a preparation never has it");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The record keeps the lines of a file that could not be written, and takes those of the others.
+    #[test]
+    fn the_record_is_of_the_files_written() {
+        let one = |k: &'static str, v: &str| -> Values { vec![(k, v.to_owned())] };
+        let before = "settings.vsync = on\nmenu.prompts = auto\ncontrols.invert_y = 0\n";
+        let text = written_text(before, [(&one("vsync", "off"), true), (&one("prompts", "xbox"), false), (&one("invert_y", "1"), true)]);
+        let at = |k: &str| crate::options::value_in(&text, k);
+        assert_eq!((at("settings.vsync").as_deref(), at("menu.prompts").as_deref(), at("controls.invert_y").as_deref()), (Some("off"), Some("auto"), Some("1")));
+    }
+
+    /// Turned on once; an older launcher that drops the version does not have it turned on again over
+    /// the player's choice, unless it went in before any copy of the saves.
+    #[test]
+    fn the_weather_fix_is_turned_on_once_through_older_launchers_too() {
+        let d = scratch("weather-once");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let layer = layer_in(&d, false, false);
+        let data = layer.data.join("7952987A");
+        std::fs::create_dir_all(data.join("saves")).unwrap();
+        std::fs::write(data.join("saves").join("x.bin"), b"winter").unwrap();
+        let ini = d.join("launcher.ini");
+        let old = |weather: &str| Settings::parse(&format!("game_dir = {}\r\nweather_fix = {weather}\r\n", game.display()));
+        let mut s = old("off");
+        turn_weather_on_once(&mut s, Some(&layer), &ini);
+        assert!(s.on("weather_fix") && Settings::load(&ini).on("weather_fix"));
+        // An older version before any game with it: off there, on again back here.
+        weather_before_older(&mut s, Some(&layer));
+        assert!(!s.on("weather_fix"));
+        let mut s = old(s.get("weather_fix"));
+        turn_weather_on_once(&mut s, Some(&layer), &ini);
+        assert!(s.on("weather_fix"));
+        // A Play whose copy failed left it on in settings.ini: an older version finds it off there, and
+        // its off is not taken here as F10's.
+        std::fs::write(data.join("settings.ini"), "weather_fix = on\n").unwrap();
+        std::fs::write(data.join(WRITTEN), "settings.weather_fix = on\n").unwrap();
+        weather_before_older(&mut s, Some(&layer));
+        let read = |name: &str| std::fs::read_to_string(data.join(name)).unwrap();
+        assert_eq!(crate::options::value_in(&read("settings.ini"), "weather_fix").as_deref(), Some("off"));
+        assert!(f10_changes(&read(WRITTEN), &read("settings.ini"), "", "", false).is_empty());
+        let mut s = old(s.get("weather_fix"));
+        turn_weather_on_once(&mut s, Some(&layer), &ini);
+        assert!(s.on("weather_fix"));
+        // The saves copied: an older version may have it on.
+        assert!(weather_withheld(&s, &layer) || !weather_file_on(&data));
+        keep_saves_before_weather(&s, &layer, "1").unwrap();
+        assert!(!weather_withheld(&s, &layer) && layer.home.join("backups").join("before-weather-fix-1").is_dir());
+        weather_before_older(&mut s, Some(&layer));
+        assert!(s.on("weather_fix"));
+        // F10 turned it off with this launcher open: off for the older one too.
+        std::fs::write(data.join("settings.ini"), "weather_fix = off\n").unwrap();
+        std::fs::write(data.join(WRITTEN), "settings.weather_fix = on\n").unwrap();
+        weather_before_older(&mut s, Some(&layer));
+        assert!(!s.on("weather_fix") && s.get("weather_version") == crate::settings::WEATHER_VERSION);
+        // The choice could not be saved: not settled, or the turning on would be lost.
+        record_weather(&data, TURNED_ON, "").unwrap();
+        weather_settled(&s, &layer, &d.join("not there.ini"));
+        assert_eq!(weather_recorded(&data, TURNED_ON), None);
+        weather_settled(&s, &layer, &ini);
+        assert_eq!(weather_recorded(&data, TURNED_ON).as_deref(), Some("1"));
+        // Turned off here, then the version dropped by an older launcher: still off.
+        let mut s = old("off");
+        turn_weather_on_once(&mut s, Some(&layer), &ini);
+        assert!(!s.on("weather_fix") && s.get("weather_version") == crate::settings::WEATHER_VERSION);
+        // Turned on in F10 with the page's choice off, and other saves since: copied before that game.
+        std::fs::write(data.join(WRITTEN), "settings.weather_fix = off\n").unwrap();
+        std::fs::write(data.join("settings.ini"), "weather_fix = on\n").unwrap();
+        weather_saves_changing_in(&layer.data);
+        assert!(weather_withheld(&s, &layer));
+        keep_saves_before_weather(&s, &layer, "2").unwrap();
+        assert!(!weather_withheld(&s, &layer) && layer.home.join("backups").join("before-weather-fix-2").is_dir());
         let _ = std::fs::remove_dir_all(&d);
     }
 

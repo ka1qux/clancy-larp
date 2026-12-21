@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -443,6 +443,9 @@ pub(crate) struct Hosted {
     /// which [`Hosted::texture`] takes from here; `None` inside: the host
     /// had no memory for it then, or the texture was needed first.
     ahead: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// Who made what [`Hosted::ahead`] holds ([`Maker`], as a number): the
+    /// mip handles' threads ahead, or the burst helpers.
+    ahead_by: AtomicU8,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -501,7 +504,7 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
@@ -522,6 +525,26 @@ pub(crate) enum Maker {
     /// The mip handles' thread that makes the textures of queued copies
     /// before the drain that sends them (`crate::mips`).
     Ahead = 3,
+    /// A helper that makes, from the back, the textures of a large burst
+    /// while its drain makes them from the front (`crate::mips::burst`).
+    Burst = 4,
+}
+
+/// Registry textures made by `by` since the start.
+pub(crate) fn made_by(by: Maker) -> u64 {
+    MADE_BY[by as usize].load(Relaxed)
+}
+
+impl Maker {
+    fn from_number(n: u8) -> Maker {
+        match n {
+            0 => Maker::Thread,
+            1 => Maker::Drain,
+            2 => Maker::Slot,
+            4 => Maker::Burst,
+            _ => Maker::Ahead,
+        }
+    }
 }
 
 /// One try at making a value ahead of the first that needs it: `make` runs
@@ -561,6 +584,7 @@ impl Hosted {
             made: OnceLock::new(),
             making: Mutex::new(()),
             ahead: OnceLock::new(),
+            ahead_by: AtomicU8::new(Maker::Ahead as u8),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -595,6 +619,7 @@ impl Hosted {
             made,
             making: Mutex::new(()),
             ahead: OnceLock::new(),
+            ahead_by: AtomicU8::new(Maker::Ahead as u8),
             kind: self.kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -695,7 +720,7 @@ impl Hosted {
         };
         // Counted before the cell has it, so a reader that finds it
         // finds it counted.
-        self.count_made(bytes, if ahead { Maker::Ahead } else { by });
+        self.count_made(bytes, if ahead { Maker::from_number(self.ahead_by.load(Relaxed)) } else { by });
         self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
         self.made.get_or_init(|| Some((texture, bytes))).as_ref().map(|(texture, _)| texture)
     }
@@ -707,19 +732,29 @@ impl Hosted {
     /// for is left to that one, which asks again after the frame's trim
     /// has freed card memory.
     pub(crate) fn make_ahead(&self) {
+        self.make_ahead_by(Maker::Ahead);
+    }
+
+    /// [`Hosted::make_ahead`] by `by` (the mip handles' threads, or a burst
+    /// helper), counted as its. Whether this call made the texture.
+    pub(crate) fn make_ahead_by(&self, by: Maker) -> bool {
         if self.made_or_refused() {
-            return;
+            return false;
         }
         let (made, ran) = try_ahead(&self.ahead, || {
             let _zone = clancy_tracy::zone!("texture events: a host texture made ahead");
+            // Set before the cell holds the texture, so the one that
+            // publishes it reads who made it.
+            self.ahead_by.store(by as u8, Relaxed);
             self.make_texture()
         });
         if made.is_some() {
             // Published at once, so it is counted and retired as any other.
-            self.texture(Maker::Ahead);
+            self.texture(by);
         } else if ran {
             AHEAD_FAILED.fetch_add(1, Relaxed);
         }
+        ran && made.is_some()
     }
 
     /// Places its host texture and gives its bytes on the card, counting
@@ -4588,7 +4623,7 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot/the mip handles' thread ahead {}, the host had \
+         first, the texture thread/a drain/a bind or copy making a slot/the mip handles' thread ahead/a burst helper {}, the host had \
          no memory for {}, makes ahead the host had no memory for (left to the one that needs the texture) {}, \
          textures left to the drains with no place in the mip handles' thread's queue {}, made with another \
          description than their footprints' {} (expected 0)",

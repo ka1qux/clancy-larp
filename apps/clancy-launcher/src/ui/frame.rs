@@ -135,16 +135,32 @@ impl App {
 
     pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
-        // The mark and the name, the version under them.
+        // The mark and the name, the version under them, and where it is made.
         let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.top() + 26.0), vec2(28.0, 34.0));
         super::brand::paint_mark(ui.painter(), mark);
         let name = paint_text(ui, pos2(mark.right() + 12.0, mark.center().y - 3.0), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
-        paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
+        let version = paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
+        // The stamp, from the mark's edge: Portuguese to its own, English to everyone else, then the
+        // author (their page on X).
+        let tiny = FontId::new(pt(7.5), small().family);
+        let made = if self.lang == Lang::Pt { "Feito no Brasil" } else { "Made in Brazil" };
+        let made = paint_text(ui, pos2(mark.left(), version.bottom() + 1.0), Align2::LEFT_TOP, &format!("{made} \u{b7} by "), tiny.clone(), c::DIM);
+        let room = ui.fonts_mut(|f| f.layout_no_wrap(paths::AUTHOR.to_owned(), tiny.clone(), c::SUB).size());
+        let author = Rect::from_min_size(made.right_top(), room);
+        let resp = ui.interact(author.expand(2.0), ui.scope_id().with("author"), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, paths::AUTHOR));
+        paint_text(ui, author.min, Align2::LEFT_TOP, paths::AUTHOR, tiny, if resp.hovered() { c::TEXT } else { c::SUB });
+        if resp.has_focus() {
+            focus_ring(ui, author.expand(2.0), 4);
+        }
+        if resp.on_hover_text(paths::AUTHOR_URL).clicked() {
+            paths::open(paths::AUTHOR_URL);
+        }
         // The search, under the mark: a field's look, its word and its key (Ctrl+K opens the same box),
         // and beside it the button of the options changed from their default.
         let ctx = ui.ctx().clone();
         self.refresh_changed(&ctx);
-        let line = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 22.0), vec2(rect.width() - 26.0, 36.0));
+        let line = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 34.0), vec2(rect.width() - 26.0, 36.0));
         let search = Rect::from_min_max(line.min, pos2(line.right() - CHANGED_W - CHANGED_GAP, line.bottom()));
         let changed = Rect::from_min_max(pos2(line.right() - CHANGED_W, line.top()), line.max);
         let resp = ui.interact(search, ui.scope_id().with("search"), Sense::click()).on_hover_text(self.t("search_tip"));

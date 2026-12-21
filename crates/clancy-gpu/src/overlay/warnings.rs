@@ -26,7 +26,14 @@
 //! back), the process's and the recording threads' processor times, and every half minute the
 //! cache's drive. The present only stores the frame line's two figures of each second
 //! ([`second`]); a recording thread notes itself once ([`note_recording_thread`]). Nothing runs
-//! while the warnings are off but a look at the switch each second.
+//! while the warnings are off but a look at the switch each second, and, while something outside
+//! the layer waits on the memory pressure (`crate::lowram::on_memory_pressure`), the look at the
+//! PC's memory and its paging.
+//!
+//! **The memory pressure.** Each look's free memory and paging go to `crate::lowram`
+//! (`note_ram`), whose physical memory level is stepped from this warning's own marks, a step
+//! ahead of them, and its hooks are told of a change from this thread. Nothing goes back: the
+//! warning reads none of that level.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -228,10 +235,13 @@ pub(crate) fn judge(kind: Kind, s: &Sample) -> Judged {
         },
         Kind::Ram => match s.ram {
             Some(r) if r.total > 0 => {
+                // The marks are `crate::lowram`'s, whose physical memory level makes what is
+                // kept for speed outside the layer give way a step before them.
                 let paging = r.paging_mb_s.unwrap_or(0.0);
-                let low = r.free < (r.total / 20).max(1 << 30);
+                let low = r.free < crate::lowram::ram_warning_low(r.total);
                 let commit = r.commit_left < 2 << 30;
-                let paged = paging >= 8.0 && r.free < r.total * 12 / 100;
+                let paged = paging >= crate::lowram::RAM_WARNING_PAGED_MB_S
+                    && r.free < r.total * crate::lowram::RAM_WARNING_PAGED_PERCENT / 100;
                 if low || commit || paged {
                     Over
                 } else if r.free >= (r.total * 8 / 100).max(3 << 29) && r.commit_left >= 3 << 30 && paging < 2.0 {
@@ -966,9 +976,21 @@ fn run() {
         let dt = now.duration_since(last).as_secs_f32().min(5.0);
         last = now;
         if !on() {
+            // The physical memory for `crate::lowram`'s level, while something outside the
+            // layer waits on it: the memory and the paging only.
+            if crate::lowram::ram_wanted() {
+                if let Some(r) = looks.ram() {
+                    crate::lowram::note_ram(r.free, r.total, r.paging_mb_s);
+                }
+                crate::lowram::tell();
+            }
             continue;
         }
         let s = looks.look();
+        if let Some(r) = s.ram {
+            crate::lowram::note_ram(r.free, r.total, r.paging_mb_s);
+        }
+        crate::lowram::tell();
         let fired = watch.step(&s, dt);
         for &k in &fired {
             tracing::warn!("{}", log_line(k, &s));

@@ -6344,15 +6344,17 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            let viewed = {
+                let since = crate::cpucounts::view_clock();
+                let looked = !crate::perf_flags::slot_views_skip() || takes_slots(&table_plan.slot_bits, table_plan.every_slot);
+                let viewed = if looked {
+                    slot_viewed(&table_plan.slot_bits, table_plan.every_slot, reads, &built.bytes, &built.at, &built.entries)
+                } else {
+                    Vec::new()
+                };
+                crate::cpucounts::views(looked.then_some(built.bytes.len()), since);
+                viewed
+            };
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -8384,6 +8386,35 @@ fn entry_kind(entry: u32) -> ResourceType {
     }
 }
 
+/// Whether a program takes any entry of a table as a slot alone: those of
+/// `slot_bits` (entry k is bit k % 64 of word k / 64), or `every` one.
+/// Where it takes none, [`slot_viewed`] finds none.
+fn takes_slots(slot_bits: &[u64], every: bool) -> bool {
+    every || slot_bits.iter().any(|&w| w != 0)
+}
+
+/// Of a table's entries named by their bytes' place (`bytes`), those the
+/// stage reads and its program takes as a slot alone (`slot_bits`, `every`:
+/// [`takes_slots`]), each with the class the layout names it as (`at`: by
+/// entry of the table, one more than its place in `entries`).
+fn slot_viewed(
+    slot_bits: &[u64],
+    every: bool,
+    reads: Reads<'_>,
+    bytes: &[TableSlot],
+    at: &[TableSlot],
+    entries: &[u32],
+) -> Vec<(u32, ResourceType)> {
+    bytes
+        .iter()
+        .filter(|&&k| {
+            let slot = slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+            (every || slot) && reads.has(u32::from(k))
+        })
+        .filter_map(|&k| Some((u32::from(k), entry_kind(*entries.get(usize::from(*at.get(k as usize)?).checked_sub(1)?)?))))
+        .collect()
+}
+
 /// The word of the table entry at `handle`, made readable as `kind`, if its
 /// record carries bytes of the fed heap
 /// (`crate::descriptor::stage::carried_bytes`): their place in the heap view
@@ -9199,6 +9230,63 @@ mod tests {
         ] {
             assert_eq!(backed_view_bytes(size, left), bytes, "size {size}, left {left}");
         }
+    }
+
+    /// Looked for in a table no entry of which its program takes as a slot
+    /// alone, slot views are never found: leaving the look out changes
+    /// nothing. Over random tables, and with the entries found named so by
+    /// the rule itself (the look is not empty by accident).
+    #[test]
+    fn slot_views_are_found_only_where_the_program_takes_some() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut left_out, mut found) = (0, 0);
+        for round in 0..20_000 {
+            let len = 1 + below(200) as usize;
+            // The layout's entries, in its order, and by entry of the table its place there.
+            let mut places: Vec<u16> = (0..len as u16).filter(|_| below(4) != 0).collect();
+            for i in (1..places.len()).rev() {
+                places.swap(i, below(i as u64 + 1) as usize);
+            }
+            let entries: Vec<u32> =
+                places.iter().map(|&k| u32::from(k) | (below(3) as u32) << crate::tablefill::CLASS_SHIFT).collect();
+            let mut at = vec![0u16; len];
+            for (i, &k) in places.iter().enumerate() {
+                at[usize::from(k)] = i as u16 + 1;
+            }
+            let bytes: Vec<TableSlot> = places.iter().copied().filter(|_| below(3) == 0).collect();
+            let named: Vec<Option<ResourceType>> = (0..len).map(|_| (below(2) == 0).then_some(ResourceType::Srv)).collect();
+            let picks: Vec<u32> = (0..len as u32).filter(|_| below(9) == 0).collect();
+            let reads = Reads { named: &named, bits: &[], picks: &picks };
+            // None (no word, or words of zeros, as a plan may hold), some, or every entry.
+            let slot_bits: Vec<u64> = match below(4) {
+                0 => Vec::new(),
+                1 => vec![0; below(4) as usize],
+                _ => (0..len.div_ceil(64)).map(|_| below(u64::MAX) & below(u64::MAX)).collect(),
+            };
+            let every = below(8) == 0;
+            let views = slot_viewed(&slot_bits, every, reads, &bytes, &at, &entries);
+            let rule: Vec<(u32, ResourceType)> = bytes
+                .iter()
+                .map(|&k| u32::from(k))
+                .filter(|&k| every || slot_bits.get(k as usize / 64).is_some_and(|w| w >> (k % 64) & 1 != 0))
+                .filter(|&k| named[k as usize].is_some() || picks.contains(&k))
+                .map(|k| (k, entry_kind(entries[places.iter().position(|&p| u32::from(p) == k).unwrap()])))
+                .collect();
+            assert!(views == rule, "round {round}");
+            if takes_slots(&slot_bits, every) {
+                found += views.len();
+            } else {
+                left_out += 1;
+                assert!(views.is_empty(), "round {round}: a view the switch would leave out");
+            }
+        }
+        assert!(left_out > 1_000 && found > 1_000, "{left_out} {found}");
     }
 
     /// Valid draws keep the exact products the unchecked code computed:
