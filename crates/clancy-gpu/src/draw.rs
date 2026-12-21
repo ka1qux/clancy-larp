@@ -579,6 +579,16 @@ impl Asker {
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 
+/// Draw states' memos with answers emptied by a change of the count within
+/// a frame ([`Memo::at`]), since the start; counted only with the metrics'
+/// CSV on (`crate::descriptor::stage::counting`).
+static MEMO_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// [`MEMO_DROPS`].
+pub(crate) fn memo_drops() -> u64 {
+    MEMO_DROPS.load(Ordering::Relaxed)
+}
+
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
@@ -606,6 +616,21 @@ impl Memo {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
         }
+    }
+
+    /// Its answers stand at count `seq` and frame `frame`: emptied if
+    /// either moved. Answers dropped by a change of the count are counted
+    /// for the metrics' CSV ([`memo_drops`]).
+    fn at(&mut self, seq: u64, frame: u64) {
+        if seq == self.seq && frame == self.frame {
+            return;
+        }
+        if seq != self.seq && frame == self.frame && self.filled > 0 && crate::descriptor::stage::counting() {
+            MEMO_DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+        self.clear();
+        self.seq = seq;
+        self.frame = frame;
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
@@ -639,13 +664,7 @@ impl Memo {
             return Some(fed.clone());
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
-        let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
-            self.clear();
-            self.seq = seq;
-            self.frame = frame;
-        }
+        self.at(crate::descriptor::stage::seq(), crate::frame::current());
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
@@ -9039,6 +9058,31 @@ fn is_native_nvidia_blackwell() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mip_change_keeps_the_memo_of_buffer_copies_and_a_buffer_change_empties_it() {
+        use crate::descriptor::stage;
+        let handle = crate::mips::HANDLE | 7 << 24 | 0x71;
+        let frame = 5;
+        let filled = |seq| Memo { slots: Vec::new(), filled: 1, seq, frame };
+        // (Other tests tell changes of buffers side by side: the count may
+        // move between two reads, but not every time.)
+        let kept = (0..64).any(|_| {
+            let mut memo = filled(stage::seq());
+            stage::mips_changed(&[handle]);
+            memo.at(stage::seq(), frame);
+            memo.filled == 1
+        });
+        assert!(kept, "a mip handle's change emptied the memo every time");
+        let mut memo = filled(stage::seq());
+        stage::changed(0x7600_0000, 0x7600_0010);
+        memo.at(stage::seq(), frame);
+        assert_eq!(memo.filled, 0);
+        // A new frame empties it too.
+        let mut memo = filled(stage::seq());
+        memo.at(memo.seq, frame + 1);
+        assert_eq!(memo.filled, 0);
+    }
 
     #[test]
     fn a_vertex_or_index_view_is_cut_to_the_bytes_its_host_copy_has() {

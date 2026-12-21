@@ -32,7 +32,16 @@
 //!   line of the frame each wait ended in, summed over threads (two threads
 //!   at the same pipeline count twice);
 //!   `pipes_made`: host pipelines created since the last line, from their
-//!   blobs or compiled, by any thread. The last columns.
+//!   blobs or compiled, by any thread;
+//! - `mips_told`: changes of what a mip handle shows told to the staged
+//!   views since the last line (`crate::descriptor::stage`, either way:
+//!   `CLANCY_MIP_CHANGES_APART`); `buffer_changes`: changes counted in the
+//!   count every draw state's answers of buffer copies stand on (mip
+//!   handles' among them unless told apart); `log_lock_us`: the time the
+//!   staged views' makings and the passes over heaps' buffer views spent at
+//!   the lock of the log of those changes, waiting included, summed over
+//!   threads; `memo_drops`: draw states' answers of buffer copies dropped
+//!   within a frame by a change of that count. The last columns.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -66,6 +75,9 @@ struct Out {
     /// Title threads' time at pipelines being made (us) and pipelines
     /// created, since the start, at the last line.
     pipes: (u64, u64),
+    /// Mip handle changes, buffer changes, nanoseconds at the log's lock
+    /// and memo drops, since the start, at the last line.
+    changes: [u64; 4],
 }
 
 /// The account's columns: a pool's name as in the code, lower case.
@@ -115,11 +127,12 @@ fn out() -> Option<&'static Mutex<Out>> {
         let mut file = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
         writeln!(
             file,
-            "frame,time_ms,frame_ms,draws,ram_commit_mb,ram_working_set_mb,vram_used_mb,vram_budget_mb,shared_used_mb,ab{},page_faults,aim,pipe_wait_ms,pipes_made",
+            "frame,time_ms,frame_ms,draws,ram_commit_mb,ram_working_set_mb,vram_used_mb,vram_budget_mb,shared_used_mb,ab{},page_faults,aim,pipe_wait_ms,pipes_made,mips_told,buffer_changes,log_lock_us,memo_drops",
             pool_columns()
         )
         .ok()?;
         tracing::info!(path = %std::path::Path::new(&path).display(), "metrics: a line per present");
+        crate::descriptor::stage::count_changes();
         Some(Mutex::new(Out {
             file,
             start: std::time::Instant::now(),
@@ -130,9 +143,16 @@ fn out() -> Option<&'static Mutex<Out>> {
             lines: 0,
             faults: 0,
             pipes: crate::pipeline::waited_and_made(),
+            changes: changes(),
         }))
     })
     .as_ref()
+}
+
+/// The counts behind the CSV's last columns, since the start.
+fn changes() -> [u64; 4] {
+    let (mips, buffers, lock_ns) = crate::descriptor::stage::change_counts();
+    [mips, buffers, lock_ns, crate::draw::memo_drops()]
 }
 
 /// The title's present `frame` was counted.
@@ -171,12 +191,16 @@ pub(crate) fn presented(frame: u64) {
     let pipes = crate::pipeline::waited_and_made();
     let (waited_us, made) = (pipes.0.saturating_sub(o.pipes.0), pipes.1.saturating_sub(o.pipes.1));
     o.pipes = pipes;
+    let now_changes = changes();
+    let [mips, buffers, lock_ns, drops] = std::array::from_fn(|i| now_changes[i].saturating_sub(o.changes[i]));
+    o.changes = now_changes;
     let _ = writeln!(
         o.file,
-        "{frame},{now:.3},{dt:.3},{draws},{},{},{used},{budget},{shared},{ab}{pools},{faulted},{aim},{:.1},{made}",
+        "{frame},{now:.3},{dt:.3},{draws},{},{},{used},{budget},{shared},{ab}{pools},{faulted},{aim},{:.1},{made},{mips},{buffers},{:.1},{drops}",
         mb(c.PagefileUsage as u64),
         mb(c.WorkingSetSize as u64),
         waited_us as f64 / 1e3,
+        lock_ns as f64 / 1e3,
     );
     // Whole lines on disk now and then: a run is often ended by force.
     if o.lines.is_multiple_of(60) {
