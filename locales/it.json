@@ -170,7 +170,7 @@
         "look.start.panel_small_detail.label": "Tempo per frame e 1% peggiore",
         "look.start.perf_overlay.about": "La dimensione con cui il pannello prestazioni compare fin dall'avvio. Durante il gioco F9 passa tra piccolo, medio, grande e spento.",
         "look.start.perf_overlay.label": "Pannello prestazioni all'avvio (F9)",
-        "look.start.prompts.about": "Quali pulsanti mostra il gioco: scelti in base al controller collegato (auto), Xbox, PlayStation o tasti della tastiera.",
+        "look.start.prompts.about": "Quali pulsanti mostra il gioco: scelti in base al controller collegato (auto), Xbox Series, Xbox 360, PlayStation 5, PlayStation 4, Nintendo Switch, Steam Deck o tasti della tastiera.",
         "look.start.prompts.label": "Icone dei pulsanti",
         "look.start.sensitivity.about": "Di quanto ruota la telecamera per il movimento del mouse (1 è il valore predefinito del layer).",
         "look.start.sensitivity.label": "Sensibilità del mouse",

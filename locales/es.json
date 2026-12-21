@@ -171,7 +171,7 @@
         "look.start.panel_small_detail.label": "Tiempo de fotograma y 1% bajo",
         "look.start.perf_overlay.about": "Con qué tamaño se muestra el panel de rendimiento desde el inicio. F9 pasa por pequeño, mediano, grande y apagado mientras juegas.",
         "look.start.perf_overlay.label": "Panel de rendimiento al iniciar (F9)",
-        "look.start.prompts.about": "Qué botones muestra el juego: según el mando conectado (auto), Xbox, PlayStation o teclas del teclado.",
+        "look.start.prompts.about": "Qué botones muestra el juego: según el mando conectado (auto), Xbox Series, Xbox 360, PlayStation 5, PlayStation 4, Nintendo Switch, Steam Deck o teclas del teclado.",
         "look.start.prompts.label": "Iconos de botones",
         "look.start.sensitivity.about": "Cuánto gira la cámara al mover el ratón (1 es el valor por defecto).",
         "look.start.sensitivity.label": "Sensibilidad del ratón",

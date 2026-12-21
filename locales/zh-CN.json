@@ -173,7 +173,7 @@
         "look.start.panel_small_detail.label": "帧时间和 1% 低帧",
         "look.start.perf_overlay.about": "启动时性能面板的大小。游戏中按 F9 在小、中、大和关闭之间切换。",
         "look.start.perf_overlay.label": "启动时的性能面板 (F9)",
-        "look.start.prompts.about": "游戏显示的按钮：按所连接的手柄（自动）、Xbox、PlayStation 或键盘按键。",
+        "look.start.prompts.about": "游戏显示的按钮：按所连接的手柄（自动）、Xbox Series、Xbox 360、PlayStation 5、PlayStation 4、Nintendo Switch、Steam Deck 或键盘按键。",
         "look.start.prompts.label": "按钮图标",
         "look.start.sensitivity.about": "鼠标移动时镜头转动的幅度（默认 1）。",
         "look.start.sensitivity.label": "鼠标灵敏度",
