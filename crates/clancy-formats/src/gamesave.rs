@@ -459,12 +459,44 @@ pub fn placed(data: &[u8], placement: &Placement) -> Result<Vec<u8>, Error> {
     }
     if header.flags & (SIGNED | ENCRYPTED) == 0 {
         unpack(data)?;
-    } else if u32_at(data, at::LENGTH) as usize != data.len() || (data.len() - header.packed) < 32 {
-        return Err(Error::Corrupt("encrypted length"));
+    } else {
+        sealed_ok(data, &header)?;
     }
     let mut out = data.to_vec();
     place(&mut out, placement, data.len());
     Ok(out)
+}
+
+/// The bytes after an encrypted block's header for a packed block of `packed` bytes: padded
+/// to 16 bytes (a whole block of padding when already a multiple), then the 32 bytes after it.
+pub fn sealed_len(packed: usize) -> usize {
+    (packed & !15) + 16 + 32
+}
+
+/// The checks an encrypted Xbox data blob passes without its key: both flags, the format,
+/// sizes that fit the title's limits, its length field, and a length that is the packed
+/// block's padded and followed by its 32 bytes (the header's checksum is checked before).
+fn sealed_ok(data: &[u8], header: &Fields) -> Result<(), Error> {
+    if header.flags & (SIGNED | ENCRYPTED) != SIGNED | ENCRYPTED {
+        return Err(Error::Corrupt("encrypted flags"));
+    }
+    if u32_at(data, at::FORMAT) != 3 {
+        return Err(Error::Corrupt("header format"));
+    }
+    let unpacked = header.unpacked.checked_sub(HEADER).ok_or(Error::Corrupt("unpacked size below the header"))?;
+    if unpacked < 16 {
+        return Err(Error::Corrupt("unpacked size below a JSAV"));
+    }
+    if unpacked > MAX_JSAV {
+        return Err(Error::TooLarge);
+    }
+    if header.packed <= HEADER {
+        return Err(Error::Corrupt("packed size"));
+    }
+    if u32_at(data, at::LENGTH) as usize != data.len() || data.len() != HEADER + sealed_len(header.packed - HEADER) {
+        return Err(Error::Corrupt("encrypted length"));
+    }
+    Ok(())
 }
 
 /// The header blob for a data blob, as the title writes it.
@@ -632,6 +664,7 @@ mod tests {
         sealed.extend_from_slice(&[0xA5; 64]);
         put_u32(&mut sealed, at::FLAGS, SIGNED | ENCRYPTED);
         put_u32(&mut sealed, at::PACKED, (HEADER + 20) as u32);
+        assert_eq!(sealed_len(20), 64);
         let len = sealed.len() as u32;
         put_u32(&mut sealed, at::LENGTH, len);
         let sum = header_checksum(&sealed);
@@ -678,6 +711,114 @@ mod tests {
         assert_eq!(jsav_ok(&outside), Err(Error::Corrupt("JSAV block out of bounds")));
     }
 
+    fn sealed(packed: usize) -> Vec<u8> {
+        let data = plain(&synthetic_jsav(3), &Details::named("S"), &placement(1)).unwrap();
+        let mut out = data[..HEADER].to_vec();
+        out.extend(std::iter::repeat_n(0xA5, sealed_len(packed)));
+        put_u32(&mut out, at::FLAGS, SIGNED | ENCRYPTED);
+        put_u32(&mut out, at::PACKED, (HEADER + packed) as u32);
+        let len = out.len() as u32;
+        put_u32(&mut out, at::LENGTH, len);
+        let sum = header_checksum(&out);
+        put_u32(&mut out, at::CHECKSUM, sum);
+        out
+    }
+
+    fn resum(data: &mut [u8]) {
+        let sum = header_checksum(data);
+        put_u32(data, at::CHECKSUM, sum);
+    }
+
+    /// An encrypted Xbox save is taken only with the layout the title writes: its padded
+    /// length, both flags, its format, sane sizes and its header's checksum.
+    #[test]
+    fn an_encrypted_xbox_save_is_checked_without_its_key() {
+        // The three real saves' sizes (packed, file): padded to 16, then 32 bytes.
+        for (packed, len) in [(0x45FE4, 0x46010), (0x4C544, 0x4C570), (0x4C52B, 0x4C550)] {
+            assert_eq!(HEADER + sealed_len(packed - HEADER), len);
+        }
+        assert_eq!(sealed_len(32), 32 + 16 + 32, "a whole block of padding when aligned");
+        for packed in [1, 15, 16, 17, 1000] {
+            placed(&sealed(packed), &placement(3)).unwrap();
+        }
+        let good = sealed(100);
+        let mut cut = good.clone();
+        cut.truncate(good.len() - 1);
+        let len = cut.len() as u32;
+        put_u32(&mut cut, at::LENGTH, len);
+        resum(&mut cut);
+        assert_eq!(placed(&cut, &placement(3)), Err(Error::Corrupt("encrypted length")));
+        let mut longer = good.clone();
+        longer.extend_from_slice(&[0; 16]);
+        assert_eq!(placed(&longer, &placement(3)), Err(Error::Corrupt("encrypted length")));
+        let mut one_flag = good.clone();
+        put_u32(&mut one_flag, at::FLAGS, ENCRYPTED);
+        resum(&mut one_flag);
+        assert_eq!(placed(&one_flag, &placement(3)), Err(Error::Corrupt("encrypted flags")));
+        let mut format = good.clone();
+        put_u32(&mut format, at::FORMAT, 4);
+        resum(&mut format);
+        assert_eq!(placed(&format, &placement(3)), Err(Error::Corrupt("header format")));
+        let mut huge = good.clone();
+        put_u32(&mut huge, at::UNPACKED, u32::MAX);
+        resum(&mut huge);
+        assert_eq!(placed(&huge, &placement(3)), Err(Error::TooLarge));
+        let mut unsummed = good.clone();
+        unsummed[at::MISSION] ^= 1;
+        assert_eq!(placed(&unsummed, &placement(3)), Err(Error::Corrupt("header checksum")));
+    }
+
+    /// LZ4's edges: matches a candidate more than 64 KiB back may not take, literal and match
+    /// lengths at 15 and 15 + 255 * k (the extra bytes 255 then 0), and an unpacked size past
+    /// the limit.
+    #[test]
+    fn lz4_edges() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n).map(|_| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed as u8 }).collect()
+        };
+        // The same 64 bytes 70,000 apart: too far to refer back to.
+        let head = noise(64);
+        let far = [head.clone(), noise(70_000), head.clone(), noise(64)].concat();
+        let packed = lz4::compress(&far);
+        assert_eq!(lz4::decompress(&packed, far.len()).unwrap(), far);
+        // The window's edge: the same 64 bytes 65,535 back are a match, 65,536 back literals.
+        // The zeros between are one match, whose positions take no place in the table.
+        let apart = |distance: usize, tail: &[u8]| [head.as_slice(), &vec![0; distance - 64], &head, tail].concat();
+        let tail = noise(64);
+        let (near, past) = (apart(65_535, &tail), apart(65_536, &tail));
+        let (near_packed, past_packed) = (lz4::compress(&near), lz4::compress(&past));
+        assert_eq!(lz4::decompress(&near_packed, near.len()).unwrap(), near);
+        assert_eq!(lz4::decompress(&past_packed, past.len()).unwrap(), past);
+        assert!(near_packed.len() + 50 < past_packed.len(), "{} {}", near_packed.len(), past_packed.len());
+        // Lengths around the extension bytes, literals then a run, both ways.
+        for lit in [14, 15, 16, 269, 270, 271, 524, 525, 526] {
+            for run in [17, 18, 19, 20, 273, 274, 275, 528, 529, 530] {
+                let input = [noise(lit), vec![b'z'; run], noise(20)].concat();
+                assert_eq!(lz4::decompress(&lz4::compress(&input), input.len()).unwrap(), input, "{lit} {run}");
+            }
+        }
+        // By hand: 15 literals take one extra byte 0; 270 take 255 then 0.
+        let fifteen: Vec<u8> = (0..15).collect();
+        assert_eq!(lz4::decompress(&[[0xF0, 0].as_slice(), &fifteen].concat(), 15).unwrap(), fifteen);
+        let long: Vec<u8> = (0..270u32).map(|i| i as u8).collect();
+        assert_eq!(lz4::decompress(&[[0xF0, 255, 0].as_slice(), &long].concat(), 270).unwrap(), long);
+        // A match of 19 (15 + 4) takes one extra byte 0, of 274 one 255 then 0.
+        let mut block = vec![0x1F, b'q', 1, 0, 0];
+        block.extend_from_slice(&[0x00]);
+        assert_eq!(lz4::decompress(&block, 20).unwrap(), vec![b'q'; 20]);
+        let block = [0x1F, b'q', 1, 0, 255, 0, 0x00];
+        assert_eq!(lz4::decompress(&block, 1 + 274).unwrap(), vec![b'q'; 275]);
+        // A length that would run past the end of the input or the output.
+        assert_eq!(lz4::decompress(&[0xF0, 255, 255, 255], 1000), None);
+        assert_eq!(lz4::decompress(&[0x1F, b'q', 1, 0, 255, 255, 255, 0, 0x00], 100), None);
+        // An unpacked size in the header past the limit is refused before anything is made.
+        let mut data = plain(&synthetic_jsav(4), &Details::named("A"), &placement(1)).unwrap();
+        put_u32(&mut data, at::UNPACKED, u32::MAX);
+        resum(&mut data);
+        assert_eq!(unpack(&data), Err(Error::TooLarge));
+    }
+
     /// The checks against real saves, read from where the caller names
     /// (`CLANCY_TEST_SAVE`: a container's version folder holding `0` and
     /// `1`, never copied into the repository): every checksum the title
@@ -690,6 +831,7 @@ mod tests {
             let data = std::fs::read(dir.join("0")).unwrap();
             let blob = std::fs::read(dir.join("1")).unwrap();
             check(&data, &blob).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            placed(&data, &placement(2)).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             if !kind(&data).encrypted() {
                 unpack(&data).unwrap();
             }
