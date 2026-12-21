@@ -1,4 +1,4 @@
-# supporters of Clancy, by amount; updated 2026-12-21T21:11Z
+# supporters of Clancy, by amount; updated 2026-12-21T23:21Z
 27329	Gilberto Tomás	
 14700	mjkenjoyer	tá salvando nós com pc de pobre <3
 10000	Lucas Rezende	
@@ -89,6 +89,7 @@
 210	cani	obrigado as RX6600 agradecem
 210	Dione	Sou muito fã de gta quero agradecer pelo port foi o melhor…
 210	KLEITON	VLW
+200	Jãuz	Thanks bro
 150	Bruno Etges	
 105	Carraro Pizzas	Muito obrigado por esse port, é o melhor!
 74	Iury Lima	
