@@ -821,14 +821,14 @@ pub(super) fn segments(ui: &mut egui::Ui, id: &str, labels: &[&str], sel: Option
             let on = sel == Some(i);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, label));
             if on {
-                ui.painter().rect_filled(r, CornerRadius::same(R_SM), if enabled { c::ACCENT_SMALL } else { c::OFF });
+                ui.painter().rect_filled(r, CornerRadius::same(R_SM), if enabled { c::CHOSEN } else { c::OFF });
             } else if resp.hovered() && enabled {
                 ui.painter().rect_filled(r, CornerRadius::same(R_SM), c::FIELD_HOVER);
             }
             let color = if !enabled {
                 c::DIM
             } else if on {
-                c::WHITE
+                c::CHOSEN_TEXT
             } else {
                 c::SUB
             };
@@ -857,16 +857,16 @@ pub(super) fn tab_strip(ui: &mut egui::Ui, names: &[&str], open: usize) -> Optio
             let (rect, resp) = ui.allocate_exact_size(vec2(width, TAB_H), Sense::click());
             let on = n == open;
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, name));
-            // Small white words: the red that keeps them readable (4.97:1).
+            // The open one in paper, as a chosen segment.
             let fill = if on {
-                c::ACCENT_SMALL
+                c::CHOSEN
             } else if resp.hovered() {
                 c::FIELD_HOVER
             } else {
                 c::FIELD
             };
             ui.painter().rect_filled(rect, CornerRadius::same(R_MD), fill);
-            paint_text(ui, rect.center(), Align2::CENTER_CENTER, name, font, if on { c::WHITE } else { c::SUB });
+            paint_text(ui, rect.center(), Align2::CENTER_CENTER, name, font, if on { c::CHOSEN_TEXT } else { c::SUB });
             if resp.has_focus() {
                 focus_ring(ui, rect, R_MD);
             }
@@ -1144,9 +1144,11 @@ pub(super) fn with_cost(ui: &mut egui::Ui, words: Option<CostWords>, control: im
             })
             .inner;
         ui.add_space(SP_XS);
+        // Nothing to say (it costs nothing): its room kept, so that the row does not move as the
+        // value changes, and nothing drawn in it.
         Some(match shown {
-            Some(s) => cost_meter(ui, &s).rect,
-            None => ui.allocate_exact_size(cost_meter_size(ui, &words.short), Sense::hover()).0,
+            Some(s) if s.levels.iter().any(|l| l.bars() > 0) => cost_meter(ui, &s).rect,
+            _ => ui.allocate_exact_size(cost_meter_size(ui, &words.short), Sense::hover()).0,
         })
     })
     .inner

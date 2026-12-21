@@ -609,7 +609,7 @@ enum KeyAct {
 }
 
 /// The right side of a key's row, left to right: its caps, then its two buttons (each with whether
-/// it can be pressed); `rtl` where the layout adds from the right (the row's [`egui::Sides`]).
+/// it can be pressed: Reset, with nothing to put back, keeps its place and is not drawn); `rtl` where the layout adds from the right (the row's [`egui::Sides`]).
 /// What was clicked: 0 a cap, 1 and 2 the buttons. A screen reader hears each with the action's
 /// `name` ("Jump: Space", "Change: Jump"), as many rows have the same buttons.
 fn key_controls(ui: &mut egui::Ui, name: &str, caps: &[(String, bool)], buttons: &[(&str, bool); 2], waiting: bool, rtl: bool) -> Option<usize> {
@@ -627,6 +627,11 @@ fn key_controls(ui: &mut egui::Ui, name: &str, caps: &[(String, bool)], buttons:
             }
         } else {
             let (label, on) = buttons[i - n];
+            if !on && !waiting {
+                let w = (text_width(ui, label, strong()) + 2.0 * ui.spacing().button_padding.x).ceil();
+                ui.allocate_exact_size(vec2(w, CTL_H_SM), Sense::hover());
+                continue;
+            }
             if ui.add_enabled_ui(on, |ui| button_said(ui, label, &format!("{label}: {name}"), false, 0.0, CTL_H_SM)).inner.clicked() {
                 clicked = Some(i - n + 1);
             }
