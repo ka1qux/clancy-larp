@@ -586,15 +586,28 @@ pub const SETTINGS: &[Setting] = &[
         label: "HDR paper white (nits)",
         about: "How bright the SDR parts (the HUD and the menus) are on an HDR10 output. Works immediately without restarting.",
         target: Target::HdrPaperWhite,
+        // Steps fine enough for the HDR calibration (`clancy_hle::settings::hdrcal`), which picks
+        // one of them; the values of 1.x are all kept.
         choices: &[
             c("80", 80.0),
+            c("90", 90.0),
             c("100", 100.0),
+            c("110", 110.0),
             c("120", 120.0),
+            c("130", 130.0),
+            c("140", 140.0),
             c("150", 150.0),
+            c("160", 160.0),
+            c("175", 175.0),
+            c("190", 190.0),
             c("203", 203.0),
+            c("220", 220.0),
             c("250", 250.0),
+            c("275", 275.0),
             c("300", 300.0),
+            c("350", 350.0),
             c("400", 400.0),
+            c("450", 450.0),
             c("500", 500.0),
         ],
         when: When::Now,
@@ -606,13 +619,34 @@ pub const SETTINGS: &[Setting] = &[
         label: "HDR peak brightness (nits)",
         about: "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
         target: Target::HdrPeakNits,
+        // Steps fine enough for the HDR calibration, as the paper white's; the values of 1.x kept.
         choices: &[
+            c("250", 250.0),
+            c("300", 300.0),
+            c("350", 350.0),
             c("400", 400.0),
+            c("450", 450.0),
+            c("500", 500.0),
+            c("550", 550.0),
             c("600", 600.0),
+            c("650", 650.0),
+            c("700", 700.0),
+            c("750", 750.0),
             c("800", 800.0),
+            c("850", 850.0),
+            c("900", 900.0),
+            c("950", 950.0),
             c("1000", 1000.0),
+            c("1100", 1100.0),
+            c("1200", 1200.0),
+            c("1300", 1300.0),
+            c("1400", 1400.0),
             c("1500", 1500.0),
+            c("1600", 1600.0),
+            c("1800", 1800.0),
             c("2000", 2000.0),
+            c("2500", 2500.0),
+            c("3000", 3000.0),
             c("4000", 4000.0),
         ],
         when: When::Start("the display is told to the title once, at start"),
@@ -1063,6 +1097,14 @@ mod picture_effect_tests {
         assert!(peak.choices.iter().all(|c| (200.0..=10_000.0).contains(&c.value)));
         for s in [hdr, white, peak] {
             assert!(!s.target.in_block());
+        }
+        // The calibration steps through them in order; a value a 1.x file kept is still one.
+        for (s, old) in [(white, &[80.0, 100.0, 120.0, 150.0, 203.0, 250.0, 300.0, 400.0, 500.0][..]), (peak, &[400.0, 600.0, 800.0, 1000.0, 1500.0, 2000.0, 4000.0][..])] {
+            assert!(s.choices.windows(2).all(|w| w[0].value < w[1].value), "{} in order", s.key);
+            assert!(s.choices.iter().all(|c| c.text == format!("{}", c.value)), "{}: a choice's text is its number", s.key);
+            for v in old {
+                assert!(s.choices.iter().any(|c| c.value == *v), "{} lost {v}", s.key);
+            }
         }
     }
 }
