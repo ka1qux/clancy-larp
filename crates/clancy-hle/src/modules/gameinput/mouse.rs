@@ -1512,6 +1512,23 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// Whether the mouse flies (pitch and roll) in an aircraft's pilot seat
+/// instead of turning the camera (`flight_mouse`, F10).
+pub(crate) fn flight_mouse() -> bool {
+    let _ = load_config();
+    FLIGHT_MOUSE.load(Ordering::Relaxed)
+}
+
+/// Sets `flight_mouse` (F10): at once, and saved to `controls.ini`.
+pub(crate) fn set_flight_mouse(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        FLIGHT_MOUSE.store(on, Ordering::Relaxed);
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("flight_mouse".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "flight_mouse", &[], val);
+    })
+}
+
 pub(crate) fn format_binding(control_key: &str) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
