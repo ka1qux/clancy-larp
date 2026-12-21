@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 187] = [
+const RUNTIME_ONLY: [&str; 188] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -186,6 +186,11 @@ const RUNTIME_ONLY: [&str; 187] = [
     "CLANCY_KEYBOARD_DRIVING",
     "CLANCY_FLIGHT_MOUSE",
     "CLANCY_VEHICLE_AUTO_CENTER",
+    // The water disturbers' order (`clancy_hle::water_order`): hooks on the
+    // title's CPU code that order its disturber records and count reads. It
+    // reaches no pipeline's description, and its off, on and probe runs
+    // must start from the same warm manifest to be compared at all.
+    "CLANCY_WATER_DISTURBER_ORDER",
     // Whether prebuilt ray tracing structures are compacted (`crate::rt`): no pipeline changes.
     "CLANCY_RT_COMPACT_PREBUILT",
     "CLANCY_HITCH_MS",
@@ -1210,6 +1215,24 @@ mod tests {
             [("CLANCY_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
         ));
         assert!(decode(&bytes, &changed.identity()).is_none());
+    }
+
+    /// The water disturbers' order switch hooks title CPU code only, so its
+    /// off, on and probe runs share one warm manifest and can be compared. A
+    /// description input still changes the identity.
+    #[test]
+    fn water_order_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("CLANCY_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0", "probe"] {
+            assert_eq!(with(Some(("CLANCY_WATER_DISTURBER_ORDER", value))), base, "CLANCY_WATER_DISTURBER_ORDER={value}");
+        }
+        assert_ne!(with(Some(("CLANCY_RESOLUTION", "3840x2160"))), base);
     }
 
     /// A test harness gives each run its own script file; the path is no input
