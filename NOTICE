@@ -767,6 +767,29 @@ code came from:
   minute is an idea read in PengVIn
   (https://iris.radicle.network/z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit bd66bed,
   by PengVIn, GPL-3.0-or-later), written anew here, no code taken.
+- Flint-VI (https://github.com/VexFlint/Flint-VI), commit 149fd99 by Vex
+  (VexFlint), GPL-3.0-or-later, in 2.0: the legacy multiply's zero test of two
+  factors with one comparison, min(|a|, |b|) == 0, on AMD cards, off unless set
+  (crates/clancy-shader/src/emit/lower.rs legacy_mul, legacy_mul_one_compare,
+  CLANCY_AMD_LEGACY_MUL_MIN); here not where a factor is a constant.
+- yotikz (https://github.com/Kosko4578/yotikz), commits 5903495, b72499a and
+  c4cb138 by Kosko4578, GPL-3.0-or-later, in 2.0: listed programs that read
+  their view tables' slots through a root constant buffer of the stage's
+  lists, and the list of programs but for one
+  (crates/clancy-shader/src/emit/by_hash/table_cbv.rs, emit/lower.rs
+  constant_slot, crates/clancy-gpu/src/draw.rs lists_as_constants,
+  CLANCY_TABLE_CBV), off unless set. Here only where every read is at a place
+  the code fixes, the lists' offsets are the raw view's own, and lists longer
+  than a constant buffer are cut to the entries the program names instead of
+  the draw dropped. Its commit ab0c3db (a mesh program's own output counts,
+  made again in its entry block) was read; no code taken from it.
+- larp (https://github.com/larpcity/larp), commit 0a7a86bd2 (pull request
+  #232) by Dr.Jumbled (aptenstudio), and Palmline
+  (https://github.com/DismalWraps/Palmline), both GPL-3.0-or-later, in 2.0:
+  the idea of asking the card at the start, bit for bit, before its own 16-bit
+  float operations are used (crates/clancy-gpu/src/f16check.rs,
+  crates/clancy-shader/src/emit/f16_check.rs). Written anew here; no code
+  taken.
 - Credits that were in the code's comments until 2.0, kept here (each under
   the licence it names, GPL-3.0 or GPL-3.0-or-later): from Darner
   (https://git.gtahub.st/TrustNo1/Darner, by TrustNo1 and its contributors,

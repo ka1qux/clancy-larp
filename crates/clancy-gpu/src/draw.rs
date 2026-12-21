@@ -785,12 +785,15 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    /// [`State::table_lists`] of a stage that reads its lists as constants
+    /// (`b<SLOT_TABLES>`): the address of the 64 KiB they lie in.
+    lists_window: u64,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, lists_window } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -799,6 +802,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        *lists_window = 0;
     }
 }
 
@@ -1149,6 +1153,39 @@ struct Entry {
 enum At {
     Slot(u8),
     Persistent(u32),
+}
+
+/// What a constant buffer shows: a stage that reads its table lists as
+/// constants has them in one such stretch of a scratch chunk, from a multiple
+/// of its size on ([`State::lists_as_constants`]).
+const WINDOW: u64 = clancy_shader::emit::TABLE_WINDOW as u64;
+
+/// The start of the [`WINDOW`] every one of `lists` (byte offset, words read)
+/// lies in, each on 16 bytes; none if no one window holds them so. A list of
+/// which nothing is read lies anywhere (the first window where all are so).
+fn window_of(lists: impl Iterator<Item = (u64, usize)>) -> Option<u64> {
+    let mut window = None;
+    let mut any = false;
+    for (offset, words) in lists {
+        any = true;
+        if words == 0 {
+            continue;
+        }
+        let (first, last) = (offset / WINDOW, (offset + words as u64 * 4 - 1) / WINDOW);
+        if offset % 16 != 0 || first != last || *window.get_or_insert(first) != first {
+            return None;
+        }
+    }
+    if window.is_none() && !any {
+        return None;
+    }
+    Some(window.unwrap_or(0) * WINDOW)
+}
+
+/// The first place from `offset` (on 256 bytes) on at which `bytes` bytes, at
+/// most a [`WINDOW`], lie in one window: less than `bytes` past it.
+fn into_window(offset: u64, bytes: u64) -> u64 {
+    if offset / WINDOW == (offset + bytes.max(1) - 1) / WINDOW { offset } else { offset.next_multiple_of(WINDOW) }
 }
 
 /// Where a stage's bind reads a table's list ([`State::table_lists`]): the
@@ -2724,6 +2761,37 @@ mod names_the_same_tests {
 }
 
 #[cfg(test)]
+mod list_window_tests {
+    use super::{WINDOW, into_window, window_of};
+
+    #[test]
+    fn lists_lie_in_one_window_or_none() {
+        let of = |lists: &[(u64, usize)]| window_of(lists.iter().copied());
+        assert_eq!(of(&[(0, 1)]), Some(0));
+        assert_eq!(of(&[(0x100, 64), (0xFF00, 64)]), Some(0), "up to its last byte");
+        assert_eq!(of(&[(0xFF00, 65)]), None, "one word past it");
+        assert_eq!(of(&[(0x100, 64), (WINDOW, 4)]), None);
+        assert_eq!(of(&[(3 * WINDOW, 16384), (3 * WINDOW + 0x40, 2)]), Some(3 * WINDOW));
+        assert_eq!(of(&[(0x104, 4)]), None, "not on a row");
+        assert_eq!(of(&[]), None);
+        // A list nothing is read of counts nowhere, even past a window's end.
+        assert_eq!(of(&[(0xFF00, 64), (0x1_0000 + 0x40, 0), (0x5, 0)]), Some(0));
+        assert_eq!(of(&[(0x40, 0)]), Some(0));
+    }
+
+    #[test]
+    fn a_copy_lies_in_one_window_within_twice_its_size() {
+        for offset in (0..3 * WINDOW).step_by(256) {
+            for bytes in [16, 256, 272, 4096, WINDOW - 16, WINDOW] {
+                let at = into_window(offset, bytes);
+                assert!(at >= offset && at + bytes <= offset + 2 * bytes, "{offset:#x} {bytes:#x}: {at:#x}");
+                assert!(window_of([(at, bytes as usize / 4)].into_iter()).is_some(), "{offset:#x} {bytes:#x}: {at:#x}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod constant_span_tests {
     use super::{State, constant_span};
 
@@ -4168,6 +4236,13 @@ impl State {
             let mut arrays = [None; clancy_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if !srv && slot == clancy_shader::emit::SLOT_TABLES {
+                        // Ours: the 64 KiB of the scratch chunk the stage's
+                        // table lists lie in, as constants.
+                        // SAFETY: an open list, which holds the chunk.
+                        unsafe { self.sent.set(list, compute, param, Arg::Cbv, self.scratch.lists_window) };
+                        continue;
+                    }
                     if srv && slot == clancy_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -6407,6 +6482,9 @@ impl State {
             }
             target = chunk;
         }
+        if plan.lists_cbv {
+            target = self.lists_as_constants(list, plan, compute, host, heap_key, target, words, starts)?;
+        }
         // Diagnostics: the lists' slots that show a destroyed object
         // (`crate::shows`).
         #[cfg(feature = "diagnostics")]
@@ -6430,6 +6508,92 @@ impl State {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
         Some(host.gpu_handle(view))
+    }
+
+    /// The lists of a stage that reads them as constants (`b<SLOT_TABLES>`),
+    /// which `starts` places in chunk `target`: in one 64 KiB window of a
+    /// chunk, each on 16 bytes, its address kept for the bind
+    /// ([`Scratch::lists_window`]). Lists that do not lie so are copied
+    /// together: whole, and theirs from then on, where all of them fit; else
+    /// the entries the program names (it reads no others, and they fit: the
+    /// translation saw to that), for this bind. Gives the chunk they lie in.
+    #[allow(clippy::too_many_arguments)]
+    fn lists_as_constants(
+        &mut self,
+        list: &HostList,
+        plan: &crate::pipeline::host::Plan,
+        compute: bool,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        mut target: usize,
+        words: &[u32],
+        starts: &mut [Placed],
+    ) -> Option<usize> {
+        // (the entries the program reads of a list, as its translation counted them:
+        // `clancy_shader::emit` `lists_fit_a_constant_buffer`; none of a table it names nothing of)
+        let read = |p: &Placed| {
+            let named = plan.tables.iter().find(|t| t.slot == p.slot).map_or(0, |t| t.named.len());
+            p.len.min(named)
+        };
+        let lie = |starts: &[Placed], chunk| {
+            starts.iter().all(|p| p.chunk == chunk).then(|| window_of(starts.iter().map(|p| (p.offset, read(p)))))?
+        };
+        let window = match lie(starts, target) {
+            Some(window) => window,
+            None => {
+                let whole = starts.iter().map(|p| p.len.next_multiple_of(4)).sum::<usize>() * 4 <= WINDOW as usize;
+                let take = |p: &Placed| if whole { p.len } else { read(p) };
+                let all: usize = starts.iter().map(|p| take(p).next_multiple_of(4)).sum();
+                if !whole {
+                    once!(
+                        words = starts.iter().map(|p| p.len).sum::<usize>(),
+                        read = all,
+                        "table lists as constants: a stage's lists are longer than a constant buffer, it is given the \
+                         entries it names"
+                    );
+                }
+                // Room for them on whichever side of a window's end.
+                let (chunk, offset, to) = self.place(list, heap_key, host, 2 * all)?;
+                let mut at = into_window(offset, all as u64 * 4);
+                for p in starts.iter_mut() {
+                    let n = take(p);
+                    if n == 0 {
+                        // Read nowhere: where the others are, nothing copied.
+                        (p.chunk, p.offset) = (chunk, at);
+                        continue;
+                    }
+                    {
+                        let from: &[u32] = match p.source {
+                            Source::Table(table) => &self.built_ref(compute, table).words,
+                            Source::Own(start) => &words[start..start + p.len],
+                        };
+                        // SAFETY: room for `all` words from the first of
+                        // them on, of the list's scratch memory, which
+                        // nothing else writes; `n` is within the list.
+                        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(((at - offset) / 4) as usize), n) };
+                    }
+                    (p.chunk, p.offset) = (chunk, at);
+                    if whole && let Source::Table(table) = p.source {
+                        let built = self.built_mut(compute, table);
+                        (built.chunk, built.offset) = (chunk, at);
+                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                    }
+                    at += n.next_multiple_of(4) as u64 * 4;
+                }
+                target = chunk;
+                let Some(window) = lie(starts, target) else {
+                    once!("draw: dropped, a stage's table lists do not fit a constant buffer");
+                    return None;
+                };
+                window
+            }
+        };
+        let raw = target as *mut std::ffi::c_void;
+        // SAFETY: the chunk's buffer, which the list holds.
+        let buffer = unsafe { ID3D12Resource::from_raw_borrowed(&raw) }?;
+        // SAFETY: a live buffer.
+        self.scratch.lists_window = unsafe { buffer.GetGPUVirtualAddress() } + window;
+        Some(target)
     }
 
     /// Makes `built` the list of the view table at `table`, descriptor

@@ -152,6 +152,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/f16_check.rs"),
         include_str!("emit/gi_reflect_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/omm.rs"),
@@ -187,6 +188,8 @@ pub const SWITCHES: &[&str] = &[
 /// every player's kept translations stay as they were.
 pub const LATER_SWITCHES: &[&str] = &[
     "CLANCY_AMD_HELPER_NARROW",
+    // One compare in the legacy multiply (`lower::legacy_mul_one_compare`): AMD hosts.
+    "CLANCY_AMD_LEGACY_MUL_MIN",
     "CLANCY_AMD_PLAIN_BRANCHES",
     "CLANCY_AMD_REPEAT_FIX",
     "CLANCY_MEMORY_40BIT",

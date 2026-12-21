@@ -201,6 +201,8 @@ pub fn run(
     });
     if amd || rdna2 {
         clancy_shader::emit::set_host_amd(true);
+        // (with `CLANCY_NATIVE_F16=1`: as one that passed the check of its 16-bit operations)
+        clancy_shader::emit::set_host_half_checked(true);
     }
     if rdna2 {
         clancy_shader::emit::set_host_rdna2(true);

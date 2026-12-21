@@ -130,6 +130,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod f16check;
 mod perf_flags;
 pub use perf_flags::{global_table_locks, global_table_locks_ever, opt_fence_wait};
 pub mod dxgi;

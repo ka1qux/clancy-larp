@@ -106,6 +106,13 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// ([`BYTES_IN_HEAP`]), except where the shader takes the dword as a slot
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
 /// of them.
+///
+/// With `CLANCY_TABLE_CBV`, a program of `by_hash::TABLE_CBV` on an NVIDIA host reads them
+/// through the root constant buffer `b<SLOT_TABLES>` instead
+/// ([`super::HostShader::root_cbvs`]), and no list through the raw buffer: the 64 KiB of the
+/// same buffer, from a multiple of 64 KiB on, that every list of the stage lies in, each begun
+/// on 16 bytes. Its user-data dwords are the same (the constant buffer takes their place in
+/// the 64 KiB).
 pub const SLOT_TABLES: u8 = 252;
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
@@ -969,7 +976,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
-                (flags::NATIVE_16BIT_OPS | flags::LOW_PRECISION_PRESENT, used.low_precision || !super::native_f16()),
+                (flags::NATIVE_16BIT_OPS | flags::LOW_PRECISION_PRESENT, used.low_precision || super::native_f16() == super::NativeF16::Off),
                 (flags::SHADER_EXTENSIONS_11_1, used.shader_ext_11_1 || !super::native_bit_ops()),
             ] {
                 if !used {
