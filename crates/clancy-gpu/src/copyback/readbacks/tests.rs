@@ -526,6 +526,13 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         }
     }
 
+    // The writer leaves the readers next to no quiet moment while it loops: on a loaded machine
+    // none may have had a whole sample yet. The bytes and the hash rest now, so one comes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while equal_count.load(Relaxed) == 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+
     done.store(true, Ordering::Release);
     for r in readers {
         r.join().unwrap();
