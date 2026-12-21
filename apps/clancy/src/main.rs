@@ -53,7 +53,9 @@ mod nvprofile;
 mod phase_order;
 mod photodump;
 mod pieces;
+mod pool_empty;
 mod record_pool;
+mod record_set;
 mod run;
 mod save_import;
 mod scene_queue;
@@ -65,9 +67,11 @@ mod tablewriters;
 mod tdr_cmd;
 #[cfg(test)]
 mod title_exe;
+mod title_spin;
 mod title_stops;
 mod translate;
 mod ultrawide;
+mod vehicle_pool;
 mod ziplogs;
 
 use std::path::PathBuf;

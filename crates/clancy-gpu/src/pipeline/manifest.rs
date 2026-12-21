@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 248] = [
+const RUNTIME_ONLY: [&str; 252] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -620,6 +620,13 @@ const RUNTIME_ONLY: [&str; 248] = [
     // Whether the listed graphics pipelines stay resident from the menu on (`super::make`), as
     // `CLANCY_KEEP_GRAPHICS_PIPELINES`.
     "CLANCY_PIPELINES_ALL",
+    // Code of the title's CPU in four hot places (`apps/clancy` `title_spin`) and three guards
+    // of its pools and record sets (`vehicle_pool`, `record_set`, `pool_empty`): processor
+    // code, not a pipeline.
+    "CLANCY_TITLE_SPIN",
+    "CLANCY_VEHICLE_POOL_GUARD",
+    "CLANCY_RECORD_SET_GUARD",
+    "CLANCY_POOL_EMPTY_GUARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
