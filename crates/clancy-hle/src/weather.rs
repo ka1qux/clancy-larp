@@ -24,11 +24,12 @@
 //! - clears a hold the title's own test (+0x23710a0) says is past, writing
 //!   what the title writes;
 //! - lets go of a weather a script left forced or frozen, through the
-//!   title's own release (+0x2370e70): one that is still on half an in-game
-//!   hour after a save, or that has been on for a whole in-game day. Never
+//!   title's own release (+0x2370e70): one that is still on six in-game
+//!   hours after a save, or that has been on for a whole in-game day. Never
 //!   in a mission or under a mission's or cutscene's atmosphere
 //!   ([`mission`]), whose time does not count either, and never while a
-//!   timed transition or hold runs;
+//!   timed transition or hold runs. A script that forces the same one again
+//!   is still at work: nothing is let go of for a day then;
 //! - asks for the season of the furthest story chapter reached through the
 //!   title's own set-cycle-by-hash (+0x2370890) under the title's weather
 //!   lock, as the title's callers at +0x4c39af0 do. Never one past that
@@ -91,8 +92,14 @@ const JUMP_MINUTES: i64 = 15;
 /// In-game minutes a forced weather may stay before it is taken for left
 /// behind: a whole in-game day.
 const STALE_PIN_MINUTES: i64 = 24 * 60;
-/// In-game minutes after a save for a mission's cleanup to finish.
-const SAVE_GRACE_MINUTES: i64 = 30;
+/// In-game minutes a forced weather may stay after a save (six hours, some
+/// twelve minutes of play). Players' logs of 1.x, with ten minutes and no
+/// look at missions, had a script force the type it was let go of again, up
+/// to six times in a row: the title saves while such a script goes on.
+const SAVE_GRACE_MINUTES: i64 = 6 * 60;
+/// In-game minutes nothing is let go of after a script has forced again what
+/// was let go of: it is still at work.
+const SCRIPT_ALIVE_MINUTES: i64 = 24 * 60;
 /// Looks of play in a row that see the same save, chapter and season before
 /// a season is asked for (three seconds each).
 const SETTLED_LOOKS: u32 = 5;
@@ -720,6 +727,10 @@ struct Session {
     saved_at: i64,
     last_save: i64,
     pin: i32,
+    /// The forced weather last let go of, and when.
+    let_go: Option<(i32, i64)>,
+    /// Until when a script is taken to be at work ([`SCRIPT_ALIVE_MINUTES`]).
+    script_until: i64,
 }
 
 /// What a look decides.
@@ -746,6 +757,8 @@ impl Session {
             saved_at: -1,
             last_save: -1,
             pin: -1,
+            let_go: None,
+            script_until: i64::MIN,
         }
     }
 
@@ -776,16 +789,22 @@ impl Session {
         if saves > self.last_save {
             self.last_save = saves;
         }
+        if jumped {
+            (self.let_go, self.script_until) = (None, i64::MIN);
+        }
         let mut release_pin = None;
         if pin < 0 || held || busy {
             // (A mission's own: its time does not count, nor its saves.)
             self.pin = -1;
         } else if pin != self.pin || jumped {
+            if self.let_go.is_some_and(|(p, at)| p == pin && minutes - at <= SCRIPT_ALIVE_MINUTES) {
+                self.script_until = minutes + SCRIPT_ALIVE_MINUTES;
+            }
             self.pin = pin;
             self.pin_since = minutes;
             self.saved_at = if saved && !jumped { minutes } else { -1 };
         } else {
-            if saved {
+            if saved && self.saved_at < 0 {
                 // A save while this weather is forced: no mission owns it.
                 self.saved_at = minutes;
             }
@@ -796,8 +815,9 @@ impl Session {
             } else {
                 None
             };
-            if let Some(why) = why {
+            if let Some(why) = why.filter(|_| minutes >= self.script_until) {
                 release_pin = Some(why);
+                self.let_go = Some((pin, minutes));
                 self.pin = -1;
                 pin = -1;
             }
@@ -1288,44 +1308,53 @@ mod tests {
         assert_eq!(s.free(&c2, [0, 0], Some([2, 0]), 1, -1, false, false, 0).set_season, Some(([2, 0], "summer, cycle 0")));
     }
 
+    /// Looks every ten in-game minutes from `from` until something is let go
+    /// of, at most `most` of them: after how many minutes, and why.
+    fn until_let_go(s: &mut Session, from: i32, most: i32, look: impl Fn(i32) -> Seen) -> Option<(i32, &'static str)> {
+        (0..=most).map(|i| i * 10).find_map(|m| s.decide(&look(from + m)).release_pin.map(|why| (m, why)))
+    }
+
     #[test]
     fn a_forced_weather_is_let_go_after_a_save_or_a_whole_day_but_not_while_held() {
+        // A forced type 3 from 10:00, a save at 10:10 with it still on: six
+        // hours are waited.
+        let saved = |m| seen(m, 3, false, i64::from(m >= 610));
+        assert_eq!(until_let_go(&mut Session::new(), 600, 500, saved), Some((370, "still on after a save")));
+        // With no save, a whole in-game day.
+        let none = |m| seen(m, 3, false, 0);
+        assert_eq!(until_let_go(&mut Session::new(), 600, 500, none), Some((1440, "on for a whole in-game day")));
+        // Under a timed transition or hold: not let go of, nor a season asked.
+        let held = |m| Seen { held: true, ..seen(m, 3, false, i64::from(m >= 610)) };
         let mut s = Session::new();
-        // A forced type 3, no save since the start.
-        let c0 = mk_clock(2026, 0, 10, 10, 0);
-        assert_eq!(s.free(&c0, [0, 0], None, STORY.len(), 3, false, false, 0).release_pin, None);
-        // The title saves at 10:05 with it still on: half an hour is waited.
-        let c1 = mk_clock(2026, 0, 10, 10, 5);
-        assert_eq!(s.free(&c1, [0, 0], None, STORY.len(), 3, false, false, 1).release_pin, None);
-        for minute in [14, 28, 34] {
-            let c2 = mk_clock(2026, 0, 10, 10, minute);
-            assert_eq!(s.free(&c2, [0, 0], None, STORY.len(), 3, false, false, 1).release_pin, None);
-        }
-        // A timed transition or hold running: neither let go of nor a season asked.
-        let mut held = Session::new();
-        held.free(&c0, [0, 0], None, STORY.len(), 3, false, false, 0);
-        held.free(&c1, [0, 0], None, STORY.len(), 3, false, false, 1);
-        held.free(&mk_clock(2026, 0, 10, 10, 20), [0, 0], None, STORY.len(), 3, false, false, 1);
-        let d = held.free(&mk_clock(2026, 0, 10, 10, 35), [0, 0], Some([2, 0]), 1, 3, true, false, 1);
-        assert_eq!(d, Decision { release_pin: None, set_season: None });
-        // Still on at 10:35: let go of.
-        let c3 = mk_clock(2026, 0, 10, 10, 35);
-        assert_eq!(s.free(&c3, [0, 0], None, STORY.len(), 3, false, false, 1).release_pin, Some("still on after a save"));
+        assert_eq!(until_let_go(&mut s, 600, 500, held), None);
+        assert_eq!(s.decide(&held(5610)).set_season, None);
+        // A load or a time skip counts from there.
+        let mut s = Session::new();
+        assert_eq!(until_let_go(&mut s, 600, 30, saved), None);
+        assert_eq!(until_let_go(&mut s, 2000, 500, saved), Some((1440, "on for a whole in-game day")));
+    }
 
-        // With no save, a forced type on through a whole in-game day.
-        let mut t = mk_clock(2026, 0, 11, 0, 0);
-        assert_eq!(s.free(&t, [0, 0], None, STORY.len(), 5, false, false, 1).release_pin, None);
-        let mut released = None;
-        for step in 1..=145 {
-            t.hour = (step * 10) / 60 % 24;
-            t.minute = (step * 10) % 60;
-            t.day = 11 + (step * 10) / 1440;
-            if let Some(why) = s.free(&t, [0, 0], None, STORY.len(), 5, false, false, 1).release_pin {
-                released = Some((step, why));
-                break;
-            }
+    #[test]
+    fn a_script_that_forces_its_weather_again_is_left_to_it() {
+        let mut s = Session::new();
+        let on = |pin: i32| move |m| seen(m, pin, false, i64::from(m >= 610));
+        assert_eq!(until_let_go(&mut s, 600, 500, on(27)), Some((370, "still on after a save")));
+        // Let go of, and forced again half an hour later, then others by the
+        // same script, with a save every hour: none is let go of for a day.
+        let saves = |m: i32| i64::from(m / 60);
+        for m in (980..1010).step_by(10) {
+            s.decide(&seen(m, -1, false, saves(m)));
         }
-        assert_eq!(released, Some((144, "on for a whole in-game day")));
+        for m in (1010..1010 + 1440).step_by(10) {
+            let pin = if m < 1500 { 27 } else { 29 };
+            assert_eq!(s.decide(&seen(m, pin, false, saves(m))).release_pin, None, "{m}");
+        }
+        // Left on by it after that day.
+        assert!(until_let_go(&mut s, 2450, 200, |m| seen(m, 29, false, saves(m))).is_some());
+        // Another type after the first was let go of is no sign of it.
+        let mut s = Session::new();
+        assert!(until_let_go(&mut s, 600, 500, on(27)).is_some());
+        assert_eq!(until_let_go(&mut s, 980, 500, on(28)), Some((1440, "on for a whole in-game day")));
     }
 
     #[test]
@@ -1401,18 +1430,11 @@ mod tests {
 
     #[test]
     fn a_weather_frozen_with_no_type_forced_is_let_go_as_a_forced_one() {
-        let mut s = Session::new();
-        assert_eq!(s.decide(&seen(600, FROZEN_ALONE, false, 0)).release_pin, None);
-        assert_eq!(s.decide(&seen(605, FROZEN_ALONE, false, 1)).release_pin, None);
-        assert_eq!(s.decide(&seen(620, FROZEN_ALONE, false, 1)).release_pin, None);
-        assert_eq!(s.decide(&seen(635, FROZEN_ALONE, false, 1)).release_pin, Some("still on after a save"));
+        let saved = |m| seen(m, FROZEN_ALONE, false, i64::from(m >= 610));
+        assert_eq!(until_let_go(&mut Session::new(), 600, 500, saved), Some((370, "still on after a save")));
         // A mission in between: the save before it does not count after it.
-        let mut s = Session::new();
-        s.decide(&seen(600, FROZEN_ALONE, false, 0));
-        s.decide(&seen(605, FROZEN_ALONE, false, 1));
-        s.decide(&seen(620, FROZEN_ALONE, true, 1));
-        assert_eq!(s.decide(&seen(635, FROZEN_ALONE, false, 1)).release_pin, None);
-        assert_eq!(s.decide(&seen(645, FROZEN_ALONE, false, 1)).release_pin, None);
+        let mission = |m| Seen { busy: (700..720).contains(&m), ..saved(m) };
+        assert_eq!(until_let_go(&mut Session::new(), 600, 500, mission), Some((1560, "on for a whole in-game day")));
     }
 
     #[test]

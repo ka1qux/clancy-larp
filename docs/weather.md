@@ -42,7 +42,7 @@ cannot be made, the fix stays off for that run and `play.log` says why. The copy
 | The title's fault | What the fix does |
 |---|---|
 | A timed weather hold is only cleared after its end time on a path the weather update skips while a weather type is forced or frozen, so the hold stays. | Clears a hold the title's own test says is past, as the title does. |
-| Scripts force or freeze the weather (missions and activities do, on purpose) and some never let go. | Lets go of it through the title's own release when it is still on half an in-game hour after a save, or has been on for a whole in-game day. Never during a mission or a cutscene, whose time and saves do not count, and never while a timed transition or hold runs. |
+| Scripts force or freeze the weather (missions and activities do, on purpose) and some never let go. | Lets go of it through the title's own release when it is still on six in-game hours after a save, or has been on for a whole in-game day. A script that forces the same weather again is still at work: nothing is let go of for a day then. Never during a mission or a cutscene, whose time and saves do not count, and never while a timed transition or hold runs. |
 | The season stays the first chapter's winter whatever the story's progress, and saves keep it. | As above. Never over a season a script has picked since. |
 
 Which weather a day gets stays the title's schedule: four seasons of two cycles each, every cycle dozens of
