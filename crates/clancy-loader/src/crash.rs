@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlCaptureStackBackTrace, RtlLookupFunctionEntry,
     RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
@@ -45,33 +45,73 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         std::panic::set_hook(Box::new(move |info| {
             clancy_core::logging::flush();
             print(info);
+            let said = info.to_string();
             append_to_log(&format!(
-                "clancy: panic on thread {:?}: {info}\n{}",
+                "clancy: panic on thread {:?}: {said}\n{}{}",
                 std::thread::current().name().unwrap_or("?"),
+                panic_stack(),
                 title_output()
             ));
-            // A panic may be caught and the run go on: its dump is one of
-            // a few, and an unhandled exception's later takes its place.
-            if let Some(file) = LOG.get() {
-                crate::crashdump::dump_here(crate::crashdump::Cause::Panic, &file.with_file_name("crash.dmp"));
+            // Any other panic may be caught and the run go on: it is
+            // logged, and nothing stops for a dump.
+            if panic_ends_the_run(&said)
+                && let Some(file) = LOG.get()
+            {
+                crate::crashdump::dump_here(crate::crashdump::PANIC, ABORT_EXIT_CODE, &file.with_file_name("crash.dmp"));
             }
         }));
     }
 }
 
-/// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it; then writes the
-/// crash dump of this thread where it is (`crashdump::dump_here`): nearly
-/// every caller ends the run after it (memory pages the PC could not commit
-/// do not by themselves: the title is told no).
+/// The exit code `std::process::abort` ends the process with (a fast fail).
+pub const ABORT_EXIT_CODE: u32 = 0xC000_0409;
+
+/// Whether the panic that says `said` ends the process for certain: Rust's
+/// own second panic, after one that reached a function that cannot unwind
+/// (every one of ours the title calls) or a destructor run by another.
+fn panic_ends_the_run(said: &str) -> bool {
+    said.contains("panic in a function that cannot unwind") || said.contains("panic in a destructor during cleanup")
+}
+
+/// The frames of a panic, as a crash report lists them, a line each.
+fn panic_stack() -> String {
+    let mut frames = [null_mut(); MAX_FRAMES];
+    // SAFETY: fills at most `frames.len()` return addresses.
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), null_mut()) };
+    frames[..usize::from(n)].iter().enumerate().map(|(i, &f)| format!("  #{i:<2} {}\n", locate(f as usize))).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_panic_that_cannot_unwind_ends_the_run() {
+    assert!(panic_ends_the_run("panicked at library/core/src/panicking.rs:225:5:\npanic in a function that cannot unwind"));
+    assert!(panic_ends_the_run("panicked at library/core/src/panicking.rs:233:5:\npanic in a destructor during cleanup"));
+    assert!(!panic_ends_the_run("panicked at crates/x.rs:1:2:\nindex out of bounds: the len is 1 but the index is 2"));
+    let started = std::time::Instant::now();
+    let stack = panic_stack();
+    println!("a panic's stack: {:?}", started.elapsed());
+    assert!(stack.starts_with("  #0 ") && stack.contains(".exe+0x"), "{stack}");
+}
+
+/// Appends a failure that is not an exception to the crash log, with the
+/// title's last debug output, and prints it. For one after which the process
+/// ends, [`log_fatal`].
 pub fn log_crash(text: &str) {
     clancy_core::logging::flush();
     let text = format!("{text}
 {}", title_output());
     eprint!("{text}");
     append_to_log(&text);
+}
+
+/// [`log_crash`] for a failure (the host GPU's, an abort of ours) after
+/// which the caller ends the process with `exit_code`; then the crash dump
+/// of this thread where it is (`crashdump`). It returns within the dump's
+/// time limit, or the process has ended with `exit_code`.
+pub fn log_fatal(text: &str, exit_code: u32) {
+    log_crash(text);
     if let Some(file) = LOG.get() {
-        crate::crashdump::dump_here(crate::crashdump::Cause::Failure, &file.with_file_name("crash.dmp"));
+        crate::crashdump::dump_here(crate::crashdump::FAILURE, exit_code, &file.with_file_name("crash.dmp"));
     }
 }
 
