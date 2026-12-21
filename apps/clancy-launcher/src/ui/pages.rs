@@ -65,6 +65,11 @@ impl App {
                 });
                 ui.add_space(8.0);
             }
+            // After an update or another driver: PLAY prepares the shaders first (never by itself here).
+            if ok && self.prepare_waits() {
+                ui.add(egui::Label::new(RichText::new(self.t("hero_prepare")).font(desc()).color(c::TEXT)).wrap());
+                ui.add_space(8.0);
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let busy = self.preparing.is_some() || self.task.is_some();
@@ -215,7 +220,7 @@ impl App {
 }
 
 impl App {
-    /// Support's top supporters: rank, name, message and amount, then the way to support the
+    /// Support's top supporters: rank, name and message, then the way to support the
     /// project.
     fn donors_section(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("donors_top"), false);
@@ -224,30 +229,23 @@ impl App {
                 ui.label(RichText::new(self.t("donors_none")).font(desc()).color(c::SUB));
             }
             for (n, d) in self.donors.0.iter().enumerate() {
-                // A row: the medal and the name with the message, the amount held at the right
-                // edge (a column down the list).
+                // A row: the medal and the name with the message.
                 let r = egui::Frame::new().inner_margin(egui::Margin::symmetric(2, 9)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    egui::Sides::new().shrink_left().spacing(20.0).show(
-                        ui,
-                        |ui| {
-                            let (m, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                            ui.painter().circle_filled(m.center(), 13.0, medal_colour(n));
-                            let ink = if n < 3 { c::MEDAL_INK } else { c::TEXT };
-                            paint_text(ui, m.center(), Align2::CENTER_CENTER, &(n + 1).to_string(), cond(11.0), ink);
-                            ui.add_space(8.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(RichText::new(&d.name).font(title_font()).color(c::TEXT));
-                                if !d.message.is_empty() {
-                                    ui.add(egui::Label::new(RichText::new(format!("\u{201c}{}\u{201d}", d.message)).font(desc()).color(c::SUB)).truncate());
-                                }
-                            });
-                        },
-                        |ui| {
-                            ui.label(RichText::new(donors::reais(d.cents)).font(strong()).color(if n < 3 { medal_colour(n) } else { c::TEXT }));
-                        },
-                    );
+                    ui.horizontal(|ui| {
+                        let (m, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                        ui.painter().circle_filled(m.center(), 13.0, medal_colour(n));
+                        let ink = if n < 3 { c::MEDAL_INK } else { c::TEXT };
+                        paint_text(ui, m.center(), Align2::CENTER_CENTER, &(n + 1).to_string(), cond(11.0), ink);
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(&d.name).font(title_font()).color(c::TEXT));
+                            if !d.message.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(format!("\u{201c}{}\u{201d}", d.message)).font(desc()).color(c::SUB)).truncate());
+                            }
+                        });
+                    });
                 });
                 let rect = r.response.rect;
                 ui.painter().hline(rect.x_range(), rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));

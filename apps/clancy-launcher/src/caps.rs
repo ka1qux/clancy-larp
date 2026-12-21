@@ -15,6 +15,13 @@ pub const SHADER_THREADS: &str = "shader_threads";
 /// The DLSS INT8 package's loading (`CLANCY_DLSS_INT8`, experimental): the Mods page offers it only
 /// where `clancy.exe` has it ([`crate::dlssint8`]).
 pub const DLSS_INT8: &str = "dlss_int8";
+/// The preparation of the shaders says its progress (`logs\prepare-progress.txt`), what the cache
+/// lacks (`preload-status`) and stops when asked (`logs\prepare-stop`): [`crate::preload`].
+pub const PRELOAD_PROGRESS: &str = "preload_progress";
+
+/// A story save of a PlayStation 5 or an Xbox brought into the game's (`save-import`):
+/// [`crate::saveimport`].
+pub const SAVE_IMPORT: &str = "save_import";
 
 /// The features of a `clancy.exe` and the version of each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,6 +127,13 @@ mod tests {
     fn a_failed_command_is_no_feature() {
         assert!(answer((true, "controls\t1\n".into(), String::new())).has(CONTROLS, 1));
         assert!(answer((false, "controls\t1\n".into(), "error: unrecognized subcommand 'capabilities'".into())).is_empty());
+    }
+
+    /// The preparation's progress, as `clancy.exe` says it gives it; an older one does not.
+    #[test]
+    fn the_preparations_progress_is_a_feature_of_its_own() {
+        assert!(Caps::parse("controls\t1\npreload_progress\t1\n").has(PRELOAD_PROGRESS, 1));
+        assert!(!Caps::parse("controls\t1\ncost\t1\n").has(PRELOAD_PROGRESS, 1));
     }
 
     /// The costs, as this version of `clancy.exe` says it gives them; an older one does not.

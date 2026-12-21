@@ -23,6 +23,10 @@ pub(crate) const FEATURES: &[(&str, u32)] = &[
     ("controls", 1),
     // `cost` lines in the settings catalog: what each option costs (GPU, VRAM, CPU, RAM; format 1).
     ("cost", 1),
+    // `save-import`: a story save of the PlayStation 5 or the Xbox installed as a new slot (format 1).
+    ("save_import", 1),
+    // A preload run's `logs\prepare-progress.txt` and `logs\prepare-stop`, and `preload-status`.
+    ("preload_progress", 1),
     // `report-bundle`: a crash's report in a zip, and the issue's title and body (format 1).
     ("report_bundle", 1),
 ];
@@ -46,7 +50,10 @@ mod tests {
 
     #[test]
     fn one_line_per_feature_a_tab_between_name_and_version() {
-        assert_eq!(text(FEATURES), "shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\ncost\t1\nreport_bundle\t1\n");
+        assert_eq!(
+            text(FEATURES),
+            "shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\ncost\t1\nsave_import\t1\npreload_progress\t1\nreport_bundle\t1\n"
+        );
         assert_eq!(text(&[("a", 1), ("b_c", 2)]), "a\t1\nb_c\t2\n");
         assert_eq!(text(&[]), "");
     }

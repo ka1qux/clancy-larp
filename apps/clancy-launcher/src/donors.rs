@@ -2,8 +2,9 @@
 //! (`DONORS_URL`, made from the donation page's messages and the PIX sent straight), read
 //! once at start beside the update check and only when that check is on.
 //!
-//! The file is plain text, one supporter a line: the amount in cents, the
-//! name and the message, split by tabs; `#` lines are comments. The list is
+//! The file is plain text, one supporter a line, from the first of the ranking: the
+//! amount in cents (read only to pass over a line without one, never shown), the name
+//! and the message, split by tabs; `#` lines are comments. The list is
 //! checked again here: control characters are taken out, link-like words are
 //! taken out of names, a message with a link or a command in it is not shown
 //! at all, names and messages are cut short, and only the first `MOST` lines
@@ -20,11 +21,10 @@ const NAME_CHARS: usize = 24;
 /// Messages longer than this many characters are cut.
 const MESSAGE_CHARS: usize = 60;
 
-/// One supporter: a name, the amount given (in cents of a real) and a message.
+/// One supporter: a name and a message (the list's order is the ranking; the amounts are not shown).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Donor {
     pub name: String,
-    pub cents: u64,
     pub message: String,
 }
 
@@ -73,7 +73,7 @@ pub fn parse(text: &str) -> Vec<Donor> {
             let message = parts.next().unwrap_or_default();
             let risky = message.split_whitespace().any(|w| linky(w) || commandy(w));
             let message = if risky { String::new() } else { tidy(message, MESSAGE_CHARS) };
-            (cents > 0 && !name.is_empty()).then_some(Donor { name, cents, message })
+            (cents > 0 && !name.is_empty()).then_some(Donor { name, message })
         })
         .take(MOST)
         .collect()
@@ -82,23 +82,6 @@ pub fn parse(text: &str) -> Vec<Donor> {
 /// The published list (`Ok` and empty: nobody to show yet).
 pub fn fetch() -> anyhow::Result<Vec<Donor>> {
     Ok(parse(&clancy_net::text(DONORS_URL)?))
-}
-
-/// An amount in cents as reais: `R$ 1.234,50`, the cents left out when none.
-pub fn reais(cents: u64) -> String {
-    let whole = cents / 100;
-    let digits = whole.to_string();
-    let mut grouped = String::new();
-    for (n, d) in digits.chars().enumerate() {
-        if n > 0 && (digits.len() - n).is_multiple_of(3) {
-            grouped.push('.');
-        }
-        grouped.push(d);
-    }
-    match cents % 100 {
-        0 => format!("R$ {grouped}"),
-        rest => format!("R$ {grouped},{rest:02}"),
-    }
 }
 
 #[cfg(test)]
@@ -111,8 +94,8 @@ mod tests {
         assert_eq!(
             parse(text),
             vec![
-                Donor { name: "Ana".into(), cents: 5000, message: "Valeu pelo Clancy!".into() },
-                Donor { name: "Beto".into(), cents: 1250, message: String::new() },
+                Donor { name: "Ana".into(), message: "Valeu pelo Clancy!".into() },
+                Donor { name: "Beto".into(), message: String::new() },
             ]
         );
         let many: String = (1..=600).map(|n| format!("{n}00\tN{n}\tm\n")).collect();
@@ -138,12 +121,5 @@ mod tests {
         assert_eq!(d[0].name.chars().count(), NAME_CHARS);
         assert!(d[0].name.ends_with('…'));
         assert_eq!(d[0].message.chars().count(), MESSAGE_CHARS);
-    }
-
-    #[test]
-    fn amounts_read_as_reais() {
-        assert_eq!(reais(500), "R$ 5");
-        assert_eq!(reais(1250), "R$ 12,50");
-        assert_eq!(reais(123_456_705), "R$ 1.234.567,05");
     }
 }

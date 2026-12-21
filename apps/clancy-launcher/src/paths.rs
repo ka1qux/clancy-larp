@@ -10,6 +10,9 @@ pub const DONATE_URL: &str = "https://livepix.gg/ka1qux";
 /// Where a player in any other country can support the project: the Ko-fi page (card or PayPal).
 pub const KOFI_URL: &str = "https://ko-fi.com/ka1qux";
 /// Clancy's Discord server (1.9): a permanent invite.
+/// The author on X, named under the logo.
+pub const AUTHOR: &str = "@middwestindigo";
+pub const AUTHOR_URL: &str = "https://x.com/middwestindigo";
 pub const DISCORD_URL: &str = "https://discord.gg/CTUvmvEMRu";
 /// The same donation as a PIX "copy and paste" code (a random key; any amount), for a bank app.
 pub const PIX_CODE: &str = "00020101021126580014br.gov.bcb.pix0136a608181f-dd05-4d02-aa97-12161256f2175204000053039865802BR5920KAIQUE C DE OLIVEIRA6009SAO PAULO62070503***6304FE77";
@@ -339,11 +342,73 @@ pub fn helper_output(cmd: &mut std::process::Command) -> std::io::Result<std::pr
     child.wait_with_output()
 }
 
+/// [`helper_output`] for a question that changes nothing: the helper ends with the launcher. One
+/// left behind (the card's can take seconds) would be this folder's running game to a launcher
+/// opened right after. Ended by itself after `QUESTION`: no answer then.
+pub fn question_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    /// Far past what an answer takes, for one that hangs in the driver.
+    const QUESTION: std::time::Duration = std::time::Duration::from_secs(30);
+    question_output_within(cmd, QUESTION, 64 << 10)
+}
+
+/// [`question_output`] with a deadline and a most kept of its own.
+pub fn question_output_within(cmd: &mut std::process::Command, deadline: std::time::Duration, max: usize) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    /// Never closed here: Windows closes it as the launcher ends, and its processes with it.
+    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (child, _helper) = spawn_helper(cmd)?;
+    if let Some(job) = *JOB.get_or_init(ending_job) {
+        put_in_job(job, &child);
+    }
+    output_within(child, deadline, max)
+}
+
+/// A job whose processes end when its last handle closes (the handle, as a number to be shared).
+fn ending_job() -> Option<usize> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    // SAFETY: a job of our own without a name, told its limit by a structure of the size given.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size) == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as usize)
+    }
+}
+
+/// Puts `child` in `job` (one that has already ended, or that may not be: left as it is).
+fn put_in_job(job: usize, child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    // SAFETY: the job's handle is open, and the child's as long as `child`.
+    unsafe {
+        AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
+    }
+}
+
 /// [`helper_output`] with a deadline: stdout and stderr read on threads of their own (at most `max`
 /// bytes kept of each, the rest read and dropped, so that the helper never blocks on a full pipe),
 /// and the helper ended where it has not by `deadline` (an error of kind `TimedOut` then).
 pub fn helper_output_within(cmd: &mut std::process::Command, deadline: std::time::Duration, max: usize) -> std::io::Result<std::process::Output> {
     use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (child, _helper) = spawn_helper(cmd)?;
+    output_within(child, deadline, max)
+}
+
+/// [`helper_output_within`]'s wait, for a `child` started with its output piped.
+fn output_within(mut child: std::process::Child, deadline: std::time::Duration, max: usize) -> std::io::Result<std::process::Output> {
     fn drain<R: std::io::Read + Send + 'static>(stream: Option<R>, max: usize) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut kept = Vec::new();
@@ -361,8 +426,6 @@ pub fn helper_output_within(cmd: &mut std::process::Command, deadline: std::time
             kept
         })
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child, _helper) = spawn_helper(cmd)?;
     let out = drain(child.stdout.take(), max);
     let err = drain(child.stderr.take(), max);
     let start = std::time::Instant::now();
@@ -676,6 +739,16 @@ pub fn pick_folder(title: &str, start: &str, new_folder: bool) -> Option<PathBuf
 /// and `name` the file name it offers; only `.ini` files are listed, with the others one choice
 /// away. Like [`pick_folder`] it has no owner and is made to run on a thread of its own.
 pub fn pick_file(title: &str, start: &str, name: &str, save: bool) -> Option<PathBuf> {
+    file_dialog(title, start, name, save, "INI (*.ini)\0*.ini\0*.*\0*.*\0\0")
+}
+
+/// [`pick_file`] to open a file of any kind: all of them listed.
+pub fn pick_any_file(title: &str) -> Option<PathBuf> {
+    file_dialog(title, "", "", false, "*.*\0*.*\0\0")
+}
+
+/// The dialog of [`pick_file`]; `filter`: pairs of a name and its pattern, ended by an empty one.
+fn file_dialog(title: &str, start: &str, name: &str, save: bool, filter: &str) -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -686,8 +759,7 @@ pub fn pick_file(title: &str, start: &str, name: &str, save: bool) -> Option<Pat
     let start = Path::new(start.trim()).is_dir().then(|| wide(start.trim()));
     // The extension a name typed without one gets, only where a name is given.
     let extension = wide("ini");
-    // Pairs of a name and its pattern, ended by an empty one.
-    let filter: Vec<u16> = "INI (*.ini)\0*.ini\0*.*\0*.*\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
     // A path may be long: room for 32 K characters, the most Windows names.
     let mut file = vec![0u16; 32 * 1024];
     for (slot, unit) in file.iter_mut().zip(name.encode_utf16().take(1024)) {
@@ -761,6 +833,29 @@ pub fn stamp_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A helper that only answers a question ends with the launcher (its job's last handle closed).
+    #[test]
+    fn a_question_left_behind_ends_with_its_job() {
+        let job = ending_job().expect("a job");
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        put_in_job(job, &child);
+        assert!(child.try_wait().unwrap().is_none());
+        // SAFETY: the job's only handle, not used after.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(job as _) };
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                let _ = child.kill();
+                panic!("still running");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 
     /// A game running from another folder is not this folder's (its END GAME, its "close the
     /// game first"); the same program however Windows spells its path is.

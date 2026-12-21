@@ -135,16 +135,32 @@ impl App {
 
     pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
-        // The mark and the name, the version under them.
+        // The mark and the name, the version under them, and where it is made.
         let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.top() + 26.0), vec2(28.0, 34.0));
         super::brand::paint_mark(ui.painter(), mark);
         let name = paint_text(ui, pos2(mark.right() + 12.0, mark.center().y - 3.0), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
-        paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
+        let version = paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
+        // The stamp, from the mark's edge: Portuguese to its own, English to everyone else, then the
+        // author (their page on X).
+        let tiny = FontId::new(pt(7.5), small().family);
+        let made = if self.lang == Lang::Pt { "Feito no Brasil" } else { "Made in Brazil" };
+        let made = paint_text(ui, pos2(mark.left(), version.bottom() + 1.0), Align2::LEFT_TOP, &format!("{made} \u{b7} by "), tiny.clone(), c::DIM);
+        let room = ui.fonts_mut(|f| f.layout_no_wrap(paths::AUTHOR.to_owned(), tiny.clone(), c::SUB).size());
+        let author = Rect::from_min_size(made.right_top(), room);
+        let resp = ui.interact(author.expand(2.0), ui.scope_id().with("author"), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, paths::AUTHOR));
+        paint_text(ui, author.min, Align2::LEFT_TOP, paths::AUTHOR, tiny, if resp.hovered() { c::TEXT } else { c::SUB });
+        if resp.has_focus() {
+            focus_ring(ui, author.expand(2.0), 4);
+        }
+        if resp.on_hover_text(paths::AUTHOR_URL).clicked() {
+            paths::open(paths::AUTHOR_URL);
+        }
         // The search, under the mark: a field's look, its word and its key (Ctrl+K opens the same box),
         // and beside it the button of the options changed from their default.
         let ctx = ui.ctx().clone();
         self.refresh_changed(&ctx);
-        let line = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 22.0), vec2(rect.width() - 26.0, 36.0));
+        let line = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 34.0), vec2(rect.width() - 26.0, 36.0));
         let search = Rect::from_min_max(line.min, pos2(line.right() - CHANGED_W - CHANGED_GAP, line.bottom()));
         let changed = Rect::from_min_max(pos2(line.right() - CHANGED_W, line.top()), line.max);
         let resp = ui.interact(search, ui.scope_id().with("search"), Sense::click()).on_hover_text(self.t("search_tip"));
@@ -246,7 +262,7 @@ impl App {
             }
         }
         // Above it the top supporters, three rows in sight running upward through all of them
-        // (still under the pointer): a medal, the name, the amount.
+        // (still under the pointer): a medal and the name.
         let shown = self.donors.0.len().min(3);
         let podium = Rect::from_min_max(pos2(card.left(), card.top() - 12.0 - 26.0 - 24.0 * shown as f32), pos2(card.right(), card.top() - 12.0));
         if card.top() >= below {
@@ -302,10 +318,8 @@ impl App {
                 clip.circle_filled(medal, 8.0, medal_colour(n));
                 let number = FontId::new(pt(7.5), eframe::egui::FontFamily::Name("cond".into()));
                 clip.text(medal, Align2::CENTER_CENTER, (n + 1).to_string(), number, if n < 3 { c::MEDAL_INK } else { c::TEXT });
-                let amount = clip.text(pos2(podium.right() - 12.0, y), Align2::RIGHT_CENTER, donors::reais(d.cents), small(), c::SUB);
-                let room = (amount.left() - 8.0) - (medal.x + 14.0);
                 let name = ui.fonts_mut(|f| f.layout(d.name.clone(), strong(), c::TEXT, f32::INFINITY));
-                let names = clip.with_clip_rect(Rect::from_min_max(pos2(medal.x + 14.0, rows.top()), pos2(medal.x + 14.0 + room, rows.bottom())).intersect(rows));
+                let names = clip.with_clip_rect(Rect::from_min_max(pos2(medal.x + 14.0, rows.top()), pos2(podium.right() - 12.0, rows.bottom())).intersect(rows));
                 names.galley(pos2(medal.x + 14.0, y - name.size().y / 2.0), name, c::TEXT);
             }
             // Drawn again only while a name slides, and when the next one is due.
@@ -330,10 +344,12 @@ impl App {
         ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c::LINE));
         // While this folder's game runs, PLAY ends it instead (after a question); while a
         // download or an install works, it waits (its progress at the left).
-        let ending = !self.running.1.is_empty();
+        // The shaders being prepared run the game's process: PLAY waits, it is no End game.
+        let preparing = self.preparing.is_some();
+        let ending = !self.running.1.is_empty() && !preparing;
         let play_label = if ending {
             self.t("end_game")
-        } else if self.task.is_some() {
+        } else if self.task.is_some() || preparing {
             self.t("play_wait")
         } else {
             self.t("play")
@@ -342,7 +358,7 @@ impl App {
         let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), play_font.clone(), c::TEXT).size().x);
         let play_w = (tw + 90.0).max(180.0);
         let play_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - play_w, rect.center().y - 23.0), vec2(play_w, 46.0));
-        let enabled = self.root.layer.is_some() && self.task.is_none();
+        let enabled = self.root.layer.is_some() && self.task.is_none() && !preparing && !self.prep.asking();
         let mut clicked = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
@@ -399,6 +415,7 @@ impl App {
         let kw = ui.fonts_mut(|f| f.layout_no_wrap("Enter".to_owned(), small(), c::SUB).size().x) + 16.0;
         let key = Rect::from_min_size(pos2(play_rect.left() - 12.0 - kw, rect.center().y - 11.0), vec2(kw, 22.0));
         let left = rect.left() + 32.0;
+        let mut skip = false;
         let sr = if let Some(task) = &self.task {
             // A download or an install: its words and a thin bar under them, whatever the page.
             let words = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
@@ -415,6 +432,32 @@ impl App {
                 ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done, bar.height())), CornerRadius::same(2), c::ACCENT);
             }
             sr
+        } else if let Some(p) = &self.preparing {
+            // The shaders being prepared: their count and the time left (or the time taken), the thin
+            // bar where counted, and Skip where the Enter keycap stands (PLAY waits meanwhile).
+            let (words, done) = self.prepare_words(p);
+            let label = self.t("b_skip");
+            let skip_w = (text_width(ui, label, strong()) + 2.0 * ui.spacing().button_padding.x).max(72.0).ceil();
+            let skip_rect = Rect::from_min_size(pos2(key.right() - skip_w, rect.center().y - CTL_H_SM / 2.0), vec2(skip_w, CTL_H_SM));
+            let room = (skip_rect.left() - 16.0 - left).max(1.0);
+            let mut job = egui::text::LayoutJob::simple_singleline(format!("\u{2026} {words}"), strong(), c::TEXT);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+            let galley = ui.painter().layout_job(job);
+            let at = pos2(left, rect.center().y - if done.is_some() { 4.0 } else { 0.0 } - galley.size().y / 2.0);
+            let sr = Rect::from_min_size(at, galley.size());
+            ui.painter().galley(at, galley, c::TEXT);
+            if let Some(done) = done {
+                let bar = Rect::from_min_size(pos2(left, sr.bottom() + 6.0), vec2(room.min(320.0), 4.0));
+                ui.painter().rect_filled(bar, CornerRadius::same(2), c::FIELD);
+                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done, bar.height())), CornerRadius::same(2), c::ACCENT);
+            }
+            ui.scope_builder(egui::UiBuilder::new().max_rect(skip_rect), |ui| {
+                // Pressed once: it waits for the game to leave, off meanwhile.
+                ui.add_enabled_ui(p.stop.is_none(), |ui| {
+                    skip = button(ui, label, false, skip_w, CTL_H_SM).on_hover_text(self.t("prep_skip_tip")).clicked();
+                });
+            });
+            sr
         } else {
             // Ready, or the first thing PLAY lacks, named (a click opens Home's status at it).
             let l = self.root.layer.as_ref();
@@ -422,6 +465,8 @@ impl App {
             let status = match missing {
                 // PLAY waiting for DLSS INT8's files to be checked.
                 None if self.int8_wait => self.t("int8_play_wait").to_owned(),
+                // PLAY asking what the shader cache lacks.
+                None if self.prep.asking() => self.t("prep_checking").to_owned(),
                 None => self.t("ready").to_owned(),
                 Some(k) => fmt(self.t("missing_item"), &[self.t(k)]),
             };
@@ -440,11 +485,15 @@ impl App {
             }
             sr
         };
-        // The Enter keycap beside PLAY, where it fits right of the status.
-        if key.left() > sr.right() + 24.0 {
+        // The Enter keycap beside PLAY, where it fits right of the status (Skip in its place while
+        // the shaders are prepared).
+        if !preparing && key.left() > sr.right() + 24.0 {
             let p = ui.painter();
             p.rect_stroke(key, CornerRadius::same(R_SM), Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
             paint_text(ui, key.center(), Align2::CENTER_CENTER, "Enter", small(), c::SUB);
+        }
+        if skip {
+            self.skip_prepare();
         }
         if clicked && ending {
             self.ask(self.t("m_end_game"), Kind::Question, Then::EndOnly(self.running.1.clone()));
