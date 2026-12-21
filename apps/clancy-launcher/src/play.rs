@@ -951,16 +951,31 @@ fn stream_budget(value: &str) -> Option<u32> {
 /// Starts the game with the choices `s`. Ok: the game's settings files that could not be
 /// written, each with why (none: all were); the game starts with those as they were. `int8`: what
 /// the window knows for DLSS INT8 (the card, clancy.exe's word, its files checked).
+#[cfg_attr(test, allow(dead_code))]
 pub fn start(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate) -> anyhow::Result<Vec<String>> {
-    launch(s, layer, false, int8).map(|(unwritten, _)| unwritten)
+    launch(s, layer, false, false, int8).map(|(unwritten, _)| unwritten)
 }
 
 /// Starts the game only to make its shaders (`CLANCY_PRELOAD=1`): it makes every pipeline the
 /// list of earlier games names, writes them to the shader cache and leaves before any input, so
 /// that the next game is not held compiling them (after a driver update, say). Its output goes
-/// to `logs\prepare.log` and `logs\prepare-out.log`, the last game's logs kept.
-pub fn prepare(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate) -> anyhow::Result<std::process::Child> {
-    launch(s, layer, true, int8).map(|(_, child)| child)
+/// to `logs\prepare.log` and `logs\prepare-out.log`, the last game's logs kept. `minimized`: a
+/// `clancy.exe` that says its progress ([`crate::caps::PRELOAD_PROGRESS`]) minimises the game's
+/// window once it makes pipelines ([`crate::preload::WINDOW_VAR`]); an older one is not told.
+#[cfg_attr(test, allow(dead_code))]
+pub fn prepare(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate, minimized: bool) -> anyhow::Result<std::process::Child> {
+    launch(s, layer, true, minimized, int8).map(|(_, child)| child)
+}
+
+/// The game's environment `env` made a preparation's: `CLANCY_PRELOAD=1`, and the window minimised
+/// where asked for (never passed otherwise).
+fn preload_environment(env: &mut Vec<(String, String)>, minimized: bool) {
+    let (window, value) = crate::preload::WINDOW_VAR;
+    env.retain(|(k, _)| k != "CLANCY_PRELOAD" && k != window);
+    env.push(("CLANCY_PRELOAD".to_owned(), "1".to_owned()));
+    if minimized {
+        env.push((window.to_owned(), value.to_owned()));
+    }
 }
 
 /// Whether earlier games left a list of pipelines for [`prepare`] to make.
@@ -975,7 +990,8 @@ pub fn native_keys_active(s: &Settings) -> bool {
     s.on("native_keys") && !game.is_empty() && crate::nativekeys::installed(Path::new(game))
 }
 
-fn launch(s: &Settings, layer: &Layer, preload: bool, int8: &crate::dlssint8::Gate) -> anyhow::Result<(Vec<String>, std::process::Child)> {
+#[cfg_attr(test, allow(dead_code))]
+fn launch(s: &Settings, layer: &Layer, preload: bool, minimized: bool, int8: &crate::dlssint8::Gate) -> anyhow::Result<(Vec<String>, std::process::Child)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut unwritten = Vec::new();
@@ -1031,8 +1047,7 @@ fn launch(s: &Settings, layer: &Layer, preload: bool, int8: &crate::dlssint8::Ga
     }
     let mut env = environment_for(s, layer, id.is_some(), &crate::paths::stamp_now(), Some(int8));
     if preload {
-        env.retain(|(k, _)| k != "CLANCY_PRELOAD");
-        env.push(("CLANCY_PRELOAD".to_owned(), "1".to_owned()));
+        preload_environment(&mut env, minimized);
     }
     let logs = layer.home.join("logs");
     let name = if preload { "prepare" } else { "play" };
@@ -1054,6 +1069,18 @@ fn launch(s: &Settings, layer: &Layer, preload: bool, int8: &crate::dlssint8::Ga
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preparation_asks_for_its_window_minimised_only_where_told() {
+        let base = vec![("CLANCY_GAME_DIR".to_owned(), "D:\\g".to_owned()), ("CLANCY_PRELOAD_WINDOW".to_owned(), "hidden".to_owned())];
+        let mut env = base.clone();
+        preload_environment(&mut env, true);
+        assert_eq!(&env[1..], [("CLANCY_PRELOAD".to_owned(), "1".to_owned()), ("CLANCY_PRELOAD_WINDOW".to_owned(), "minimized".to_owned())]);
+        let mut env = base;
+        preload_environment(&mut env, false);
+        assert!(env.iter().any(|(k, v)| k == "CLANCY_PRELOAD" && v == "1"));
+        assert!(!env.iter().any(|(k, _)| k == "CLANCY_PRELOAD_WINDOW"), "an older clancy.exe is not told");
+    }
 
     #[test]
     fn the_shader_notice_follows_the_programs_translated_again() {

@@ -83,12 +83,18 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("reco_version", ""),
     ("driver_dismissed", ""),
     ("shaders_seen", ""),
+    // What the shaders were last prepared for (`version|shader key|driver`, [`crate::preload::Prepared`]),
+    // and whether PLAY's question before its first preparation was answered yes.
+    ("prepared_for", ""),
+    ("prepare_asked", ""),
     ("rebar_seen", ""),
     // The notes shown once in a box (the first visit of their page), then as a page's note:
     // their names, comma separated.
     ("notes_seen", ""),
     ("save_backup", "on"),
     ("memory_check", "on"),
+    // PLAY prepares the shaders first after an update, a clean install or another driver (Support).
+    ("prepare_auto", "on"),
     ("close_on_play", "off"),
     ("stay_version", STAY_VERSION),
     ("last_tab", "game"),
@@ -106,6 +112,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 /// kept by the caller); the language of the launcher and the hidden keys are not touched.
 pub const RESET_KEEPS: &[&str] = &[
     "ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version", "notes_seen", "prev_version",
+    "prepared_for", "prepare_asked",
 ];
 
 /// The default of `key`; `None` for a key the launcher does not keep.
@@ -302,5 +309,20 @@ mod tests {
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("ui_language"), "pt");
         assert_eq!(s.get("game_dir"), "C:\\g");
+    }
+
+    #[test]
+    fn the_shaders_are_prepared_by_default_and_what_was_prepared_outlives_a_reset() {
+        let mut s = Settings::default();
+        assert!(s.on("prepare_auto"));
+        assert_eq!(s.get("prepared_for"), "");
+        s.set("prepare_auto", "off");
+        s.set("prepared_for", "2.0.0|manifest 0123abcd.3|32.0.15.6094");
+        s.set("prepare_asked", "1");
+        let back = Settings::parse(&s.text());
+        assert_eq!(back, s);
+        s.reset("C:\\g");
+        assert!(s.on("prepare_auto"));
+        assert_eq!((s.get("prepared_for"), s.get("prepare_asked")), ("2.0.0|manifest 0123abcd.3|32.0.15.6094", "1"));
     }
 }

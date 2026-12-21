@@ -334,7 +334,7 @@ impl App {
             });
         }
         // Off while it runs (its time as the reason) or while a download works.
-        let preparing = self.preparing.as_ref().map(|(_, began)| fmt(self.t("m_preparing"), &[&clock(began.elapsed())]));
+        let preparing = self.preparing.as_ref().map(|p| self.prepare_words(p).0);
         let why = match &preparing {
             Some(text) => Some(Why { text, fix: None }),
             None => self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None }),
@@ -344,6 +344,8 @@ impl App {
                 act = "prepare";
             }
         });
+        // PLAY preparing them first after an update or another driver (it asks the first time).
+        self.toggle_card(ui, "prepare_auto", "prepare_auto", "prepare_auto_note", true);
         self.cache_folder_card(ui, bw);
         self.tdr_card(ui, bw);
         // The choices as a `.ini` to share: written out, or read in (what changes is asked first).
