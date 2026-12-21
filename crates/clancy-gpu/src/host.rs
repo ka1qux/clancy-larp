@@ -13039,6 +13039,9 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        // Measuring aid (`CLANCY_CPU_COUNTS`): the submission's time from
+        // here, past the waits for flights above.
+        let counted = crate::cpucounts::clock();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         let behind = late && flying();
@@ -13204,6 +13207,8 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let merge = late && crate::perf_flags::submit_merge();
+        let mut merged = 0u64;
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -13278,9 +13283,16 @@ impl Host {
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
+            // With `CLANCY_SUBMIT_MERGE`, only where a wait of the other
+            // host queue has named what it writes there
+            // (`crate::list::write_end_mergeable`).
             groups_of.push(ends.len());
             if late && list.ends_at_write() {
-                ends.push(lists.len());
+                if merge && crate::list::write_end_mergeable(&list.deferred().writes, queue) {
+                    merged += 1;
+                } else {
+                    ends.push(lists.len());
+                }
             }
         }
         // Copies of the textures the title reads by raw address
@@ -13471,6 +13483,16 @@ impl Host {
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
+            // Measuring aid (`CLANCY_CPU_COUNTS`): the submission's time on
+            // this thread up to here, its waits for flights left out, and its
+            // calls to the queue.
+            if crate::cpucounts::on() {
+                use crate::cpucounts::{N, add};
+                add(N::SubmitNs, counted.map_or(0, |c| c.elapsed().saturating_sub(settled).as_nanos() as u64));
+                add(N::Submits, 1);
+                add(N::SubmitCalls, ends.len() as u64 + 1);
+                add(N::SubmitMerged, merged);
+            }
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
