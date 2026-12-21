@@ -857,7 +857,7 @@ pub(crate) fn tag(
         motion_scale: input.vectors_scale,
         reset_history: u32::from(input.reset || !r.enabled),
         // Known where the pace is ours; 0: not given.
-        frame_render_time: if r.paces && r.multiplier > 2 { r.frame_ms } else { 0.0 },
+        frame_render_time: if r.paces && r.multiplier > 1 { r.frame_ms } else { 0.0 },
     };
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
@@ -922,8 +922,9 @@ pub(crate) fn before_present() {
     let Some(api) = api() else { return };
     settle(r);
     let each = if r.enabled && r.tagged { r.multiplier } else { 1 };
-    // 2x is Intel's own pace.
-    r.frame_ms = pace::presents(&mut r.rhythm, each, r.paces && each > 2);
+    // Where the limit was lifted, 2x too: there the library no longer paces its one generated frame (it came right
+    // before the title's in the game: half the steps under 1 ms at 2x, chosen from the menu in a run made for 4x).
+    r.frame_ms = pace::presents(&mut r.rhythm, each, r.paces && each > 1);
     // SAFETY: live contexts.
     unsafe {
         if !r.from_tick {
