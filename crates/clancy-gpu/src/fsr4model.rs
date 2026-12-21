@@ -13,16 +13,21 @@
 //! four: yes for the model asked for, no for the others. The providers'
 //! tables are found by their run-time type names in the library's data,
 //! and only the one entry of each is replaced; nothing else of the library
-//! is touched, and nothing is done unless all four are found in a 4.1
-//! library.
+//! is touched, and nothing is done unless all four are found in a 4.1.2
+//! library, the one whose tables were read.
 //!
 //! Only under AMD's runtime on an AMD card it runs FSR 4 on (RX 6000, 7000
 //! and 9000), and only where FSR 4 is what the context is made with
 //! (`CLANCY_FSR_VERSION`): an FSR 3 context never asks these providers.
+//!
+//! The choice is given up for the rest of the run ([`disarm`]), and the
+//! runtime's own pick taken, where the model asked for makes no context
+//! (`crate::fsr::create` makes it again) or where its own check says no and
+//! that no is kept ([`keeps_amd_no`]).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use crate::amdgen::AmdGen;
 
@@ -87,18 +92,45 @@ pub(crate) fn applies(amd: bool, generation: Option<AmdGen>) -> bool {
     amd && matches!(generation, Some(AmdGen::Rdna2 | AmdGen::Rdna3 | AmdGen::Rdna4))
 }
 
-/// The answer given for `provider`'s support check with `chosen` asked for:
-/// yes for the chosen model alone. `amd_says` is the library's own answer;
-/// FP8 needs it (its matrix instructions exist only where the library says
-/// so), the INT8 models run on any card [`applies`] lets through.
-pub(crate) fn steer(provider: Model, chosen: Model, amd_says: bool) -> bool {
-    provider == chosen && (provider != Model::Fp8 || amd_says)
+/// Whether the library's own no to `model` on a card of `generation` is
+/// kept: FP8 always (its matrix instructions exist only where the library
+/// says so), INT8 on an RX 6000 card (AMD gives those their own model, and
+/// INT8 there was never measured). The others run where [`applies`] lets
+/// them through: INT8 Lite and the RX 6000 model were measured on an RX 7000
+/// card, where the library says no to both.
+pub(crate) fn keeps_amd_no(model: Model, generation: Option<AmdGen>) -> bool {
+    match model {
+        Model::Fp8 => true,
+        Model::Int8 => generation == Some(AmdGen::Rdna2),
+        Model::Int8Rdna2 | Model::Lite => false,
+    }
 }
 
-/// Whether a library of this file version (`major.minor`) has the four
-/// providers in the layout above: 4.1, the line whose interface was read.
-pub(crate) fn version_known(major: u16, minor: u16) -> bool {
-    major == 4 && minor == 1
+/// The answer given for `provider`'s support check with `chosen` asked for:
+/// yes for the chosen model alone. `amd_says` is the library's own answer.
+/// `None`: the chosen model's own check said no and that no is kept
+/// ([`keeps_amd_no`]): the choice is given up and the library's answer
+/// given, so that the runtime takes its own pick.
+pub(crate) fn steer(provider: Model, chosen: Model, amd_says: bool, keep_amd_no: bool) -> Option<bool> {
+    if provider != chosen {
+        return Some(false);
+    }
+    (amd_says || !keep_amd_no).then_some(true)
+}
+
+/// Whether a context that the runtime did not make (`made` false) with a
+/// model asked for (`model_asked`) is made once more with the runtime's own
+/// pick ([`disarm`] first), whatever version was asked: the model was the
+/// key's choice, not the runtime's.
+pub(crate) fn retry_with_own_pick(made: bool, model_asked: bool) -> bool {
+    !made && model_asked
+}
+
+/// Whether a library of this file version (`major.minor.patch`) has the four
+/// providers in the layout above: 4.1.2, the one whose tables were read
+/// (4.1.2.4555, the file the launcher fetches).
+pub(crate) fn version_known(major: u16, minor: u16, patch: u16) -> bool {
+    (major, minor, patch) == (4, 1, 2)
 }
 
 /// Where a type descriptor with run-time type name `name` lies in `data`
@@ -191,8 +223,13 @@ fn u64_at(data: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
 }
 
-/// The model asked for, once the choice is installed (`Model` index + 1; 0: none).
+/// The model asked for, once the choice is installed (`Model` index + 1; 0:
+/// none, or given up: [`disarm`]).
 static CHOSEN: AtomicU8 = AtomicU8::new(0);
+/// Whether the library's no to the chosen model is kept ([`keeps_amd_no`]).
+static KEEP_AMD_NO: AtomicBool = AtomicBool::new(false);
+/// `CLANCY_FSR4_MODEL` names a model (applied or not).
+static REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Each provider's own support check, as the library had it.
 static ORIGINAL: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 /// Each provider's table (its address), to know a context's provider by.
@@ -217,7 +254,14 @@ unsafe extern "C" fn is_supported<const M: usize>(provider: *const c_void, devic
     };
     let answer = match CHOSEN.load(Relaxed) {
         0 => amd_says,
-        chosen => steer(Model::ALL[M], Model::ALL[usize::from(chosen - 1)], amd_says),
+        chosen => match steer(Model::ALL[M], Model::ALL[usize::from(chosen - 1)], amd_says, KEEP_AMD_NO.load(Relaxed)) {
+            Some(answer) => answer,
+            None => {
+                // The chosen model's own no, kept: the choice given up (said after the creation).
+                let _ = CHOSEN.compare_exchange(chosen, 0, Relaxed, Relaxed);
+                amd_says
+            }
+        },
     };
     LAST[M].store(1 | u8::from(amd_says) << 1 | u8::from(answer) << 2, Relaxed);
     ASKED[M].fetch_add(1, Relaxed);
@@ -238,6 +282,44 @@ pub(crate) fn chosen() -> Option<Model> {
     }
 }
 
+/// The choice made: `model` asked for, the library's no to it kept or not.
+fn arm(model: Model, keep_amd_no: bool) {
+    KEEP_AMD_NO.store(keep_amd_no, Relaxed);
+    CHOSEN.store(model.index() as u8 + 1, Relaxed);
+}
+
+/// The choice given up for the rest of the run: every support check gives
+/// the library's own answer from now on, and the runtime takes its own pick.
+pub(crate) fn disarm() {
+    CHOSEN.store(0, Relaxed);
+}
+
+/// Whether `CLANCY_FSR4_MODEL` names a model (applied here or not): only
+/// then is a context's card memory asked of the runtime.
+pub(crate) fn requested() -> bool {
+    REQUESTED.load(Relaxed)
+}
+
+/// Why the choice was not put in the library.
+enum NotApplied {
+    /// A library of another version: the key is ignored (said, not warned).
+    Version(String),
+    /// Anything else.
+    Other(String),
+}
+
+impl From<String> for NotApplied {
+    fn from(why: String) -> Self {
+        NotApplied::Other(why)
+    }
+}
+
+impl From<&str> for NotApplied {
+    fn from(why: &str) -> Self {
+        NotApplied::Other(why.to_owned())
+    }
+}
+
 /// Reads `CLANCY_FSR4_MODEL` and, where it asks for a model and applies,
 /// puts the choice in AMD's upscaler library, once (after the runtime is
 /// loaded and has listed its upscaler versions, which loads the library).
@@ -245,7 +327,10 @@ pub(crate) fn install() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         let asked = match parse(std::env::var("CLANCY_FSR4_MODEL").ok().as_deref()) {
-            Ok(Some(model)) => model,
+            Ok(Some(model)) => {
+                REQUESTED.store(true, Relaxed);
+                model
+            }
             Ok(None) => return,
             Err(word) => {
                 tracing::warn!(value = %word, "FSR 4 model: CLANCY_FSR4_MODEL is not auto, int8, int8-rdna2 or lite; the runtime's own pick is kept");
@@ -265,10 +350,21 @@ pub(crate) fn install() {
         }
         match patch(asked) {
             Ok(line) => {
-                CHOSEN.store(asked.index() as u8 + 1, Relaxed);
-                tracing::info!(asked = asked.name(), card = generation.map_or("?", AmdGen::name), "FSR 4 model: {line}");
+                let keep_amd_no = keeps_amd_no(asked, generation);
+                arm(asked, keep_amd_no);
+                tracing::info!(
+                    asked = asked.name(),
+                    card = generation.map_or("?", AmdGen::name),
+                    keep_amd_no,
+                    "FSR 4 model: {line}"
+                );
             }
-            Err(why) => tracing::warn!(asked = asked.name(), "FSR 4 model: not applied: {why}; the runtime's own pick is kept"),
+            Err(NotApplied::Version(why)) => {
+                tracing::info!(asked = asked.name(), "FSR 4 model: CLANCY_FSR4_MODEL is ignored: {why}; the runtime's own pick is kept");
+            }
+            Err(NotApplied::Other(why)) => {
+                tracing::warn!(asked = asked.name(), "FSR 4 model: not applied: {why}; the runtime's own pick is kept");
+            }
         }
     });
 }
@@ -276,18 +372,20 @@ pub(crate) fn install() {
 /// Finds the four providers' tables in the loaded library and replaces each
 /// one's support check ([`HOOKS`]). Nothing is replaced unless all four are
 /// found and their first four slots point into the library's code.
-fn patch(asked: Model) -> Result<String, String> {
+fn patch(asked: Model) -> Result<String, NotApplied> {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     let wide: Vec<u16> = LIBRARY.encode_utf16().chain(Some(0)).collect();
     // SAFETY: a terminated name; no reference is taken on the module.
     let module = unsafe { GetModuleHandleW(wide.as_ptr()) } as usize;
     if module == 0 {
-        return Err(format!("{LIBRARY} is not loaded"));
+        return Err(format!("{LIBRARY} is not loaded").into());
     }
     let path = module_path(module);
     let (major, minor, patch_no, build) = file_version(&path).ok_or_else(|| format!("{path}: no file version"))?;
-    if !version_known(major, minor) {
-        return Err(format!("{path} is {major}.{minor}.{patch_no}.{build}, not a 4.1 library"));
+    if !version_known(major, minor, patch_no) {
+        return Err(NotApplied::Version(format!(
+            "{path} is {major}.{minor}.{patch_no}.{build}; the choice is made only in a 4.1.2 library"
+        )));
     }
     let image = Image::of(module).ok_or("its headers could not be read")?;
     let mut tables = [0usize; 4];
@@ -298,7 +396,7 @@ fn patch(asked: Model) -> Result<String, String> {
             // SAFETY: a table in a readable section of the library, checked by `table_of`.
             let target = unsafe { (address as *const usize).add(slot).read() };
             if !target.checked_sub(module).is_some_and(|rva| image.in_code(rva)) {
-                return Err(format!("{path}: the {} provider's slot {slot} is not code", model.name()));
+                return Err(format!("{path}: the {} provider's slot {slot} is not code", model.name()).into());
             }
         }
         tables[model.index()] = address;
@@ -311,7 +409,7 @@ fn patch(asked: Model) -> Result<String, String> {
         TABLES[model.index()].store(tables[model.index()], Relaxed);
         if let Err(why) = write_slot(slot, HOOKS[model.index()] as usize) {
             // Those already replaced answer as the library did until a model is chosen.
-            return Err(format!("the {} provider's support check could not be replaced: {why}", model.name()));
+            return Err(format!("the {} provider's support check could not be replaced: {why}", model.name()).into());
         }
     }
     Ok(format!(
@@ -332,7 +430,14 @@ fn write_slot(slot: *mut usize, value: usize) -> Result<(), String> {
     unsafe { (*slot.cast::<AtomicUsize>()).store(value, Relaxed) };
     let mut back = 0u32;
     // SAFETY: the same slot, its protection put back.
-    unsafe { VirtualProtect(slot.cast(), size_of::<usize>(), old, &mut back) };
+    if unsafe { VirtualProtect(slot.cast(), size_of::<usize>(), old, &mut back) } == 0 {
+        // The slot is replaced all the same; only its page stays writable.
+        tracing::warn!(
+            slot = format_args!("{:#x}", slot as usize),
+            protection = format_args!("{old:#x}"),
+            "FSR 4 model: the page of a replaced support check could not be put back to its protection; it stays writable"
+        );
+    }
     Ok(())
 }
 
@@ -341,17 +446,18 @@ pub(crate) fn asked_so_far() -> [u32; 4] {
     std::array::from_fn(|i| ASKED[i].load(Relaxed))
 }
 
-/// The line for the log after a context is made: the model asked for, the
-/// one whose provider the context has (its first pointer, as the runtime's
-/// internal header has it, read with care), and the support checks' answers
-/// during the creation. `None` when no model was asked.
-pub(crate) fn report(before: [u32; 4], context: *mut c_void) -> Option<String> {
-    let asked = chosen()?;
-    let answers: [Option<bool>; 4] = std::array::from_fn(|i| {
+/// The answers given since `before` ([`asked_so_far`]), in the order of [`Model::ALL`].
+fn answers_since(before: [u32; 4]) -> [Option<bool>; 4] {
+    std::array::from_fn(|i| {
         let last = LAST[i].load(Relaxed);
         (ASKED[i].load(Relaxed) != before[i] && last & 1 != 0).then_some(last & 4 != 0)
-    });
-    let checks = Model::ALL
+    })
+}
+
+/// The four support checks since `before`: the library's last answer and ours.
+pub(crate) fn checks(before: [u32; 4]) -> String {
+    let answers = answers_since(before);
+    Model::ALL
         .iter()
         .map(|m| {
             let last = LAST[m.index()].load(Relaxed);
@@ -364,14 +470,20 @@ pub(crate) fn report(before: [u32; 4], context: *mut c_void) -> Option<String> {
             format!("{} (AMD {amd}, given {ours})", m.name())
         })
         .collect::<Vec<_>>()
-        .join(", ");
-    let by_context = provider_of(context);
-    let runs = match (by_context, taken(answers)) {
+        .join(", ")
+}
+
+/// The line for the log after a context is made with `asked` asked for
+/// (installed when the creation began): the one whose provider the context
+/// has (its first pointer, as the runtime's internal header has it, read
+/// with care), and the support checks' answers during the creation.
+pub(crate) fn report(asked: Model, before: [u32; 4], context: *mut c_void) -> String {
+    let runs = match (provider_of(context), taken(answers_since(before))) {
         (Some(m), _) => format!("{} (the context's provider)", m.name()),
         (None, Some(m)) => format!("{} (the first yes while it was made; the context's provider was not read)", m.name()),
         (None, None) => "not an FSR 4 model of the library (another version or provider)".to_owned(),
     };
-    Some(format!("asked {}, runs {runs}; support checks: {checks}", asked.name()))
+    format!("asked {}, runs {runs}; support checks: {}", asked.name(), checks(before))
 }
 
 /// The model of the provider a context was made by: the runtime's context
@@ -577,13 +689,98 @@ mod tests {
         for chosen in [Model::Int8, Model::Int8Rdna2, Model::Lite] {
             for provider in Model::ALL {
                 for amd_says in [false, true] {
-                    assert_eq!(steer(provider, chosen, amd_says), provider == chosen, "{provider:?} {chosen:?} {amd_says}");
+                    let want = Some(provider == chosen);
+                    assert_eq!(steer(provider, chosen, amd_says, false), want, "{provider:?} {chosen:?} {amd_says}");
                 }
             }
         }
-        // FP8 only where the library says it runs.
-        assert!(!steer(Model::Fp8, Model::Fp8, false));
-        assert!(steer(Model::Fp8, Model::Fp8, true));
+        // Where the library's no is kept, the chosen model's no gives the choice up; a yes is a yes.
+        assert_eq!(steer(Model::Fp8, Model::Fp8, false, true), None);
+        assert_eq!(steer(Model::Fp8, Model::Fp8, true, true), Some(true));
+        assert_eq!(steer(Model::Int8, Model::Int8, false, true), None);
+        assert_eq!(steer(Model::Int8, Model::Int8, true, true), Some(true));
+        // The others still say no.
+        assert_eq!(steer(Model::Int8Rdna2, Model::Int8, true, true), Some(false));
+    }
+
+    #[test]
+    fn amd_s_no_is_kept_for_fp8_and_for_int8_on_rx_6000() {
+        for generation in [Some(AmdGen::Rdna2), Some(AmdGen::Rdna3), Some(AmdGen::Rdna4), None] {
+            assert!(keeps_amd_no(Model::Fp8, generation));
+            assert!(!keeps_amd_no(Model::Lite, generation));
+            assert!(!keeps_amd_no(Model::Int8Rdna2, generation));
+        }
+        assert!(keeps_amd_no(Model::Int8, Some(AmdGen::Rdna2)));
+        assert!(!keeps_amd_no(Model::Int8, Some(AmdGen::Rdna3)));
+        assert!(!keeps_amd_no(Model::Int8, Some(AmdGen::Rdna4)));
+    }
+
+    #[test]
+    fn a_context_not_made_with_a_model_asked_is_made_again() {
+        assert!(retry_with_own_pick(false, true));
+        assert!(!retry_with_own_pick(true, true));
+        assert!(!retry_with_own_pick(false, false));
+        assert!(!retry_with_own_pick(true, false));
+    }
+
+    /// The library's own answers, per model (bit = `Model` index): a card's profile.
+    static AMD_YES: AtomicU8 = AtomicU8::new(0);
+    /// The support checks' state is the process's: one test at a time touches it.
+    static STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    unsafe extern "C" fn amd_check<const M: usize>(_: *const c_void, _: *mut c_void) -> bool {
+        AMD_YES.load(Relaxed) & (1 << M) != 0
+    }
+
+    /// The library's checks in place of its own (`amd_yes` per model), as `patch` leaves them.
+    fn library_says(amd_yes: &[Model]) {
+        AMD_YES.store(amd_yes.iter().map(|m| 1u8 << m.index()).sum(), Relaxed);
+        let checks: [IsSupported; 4] = [amd_check::<0>, amd_check::<1>, amd_check::<2>, amd_check::<3>];
+        for (i, check) in checks.into_iter().enumerate() {
+            ORIGINAL[i].store(check as usize, Relaxed);
+        }
+    }
+
+    /// A context made as the runtime makes one: each provider asked in turn,
+    /// the first yes taken. None: no provider, the context refused.
+    fn make_context() -> Option<Model> {
+        Model::ALL.into_iter().find(|m| {
+            // SAFETY: the hook, with the made-up library checks above (they read neither pointer).
+            unsafe { HOOKS[m.index()](std::ptr::null(), std::ptr::null_mut()) }
+        })
+    }
+
+    #[test]
+    fn after_a_refusal_the_second_creation_takes_amd_s_pick() {
+        let _state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        // An RX 7000 card: the library says yes to INT8 alone.
+        library_says(&[Model::Int8]);
+        arm(Model::Lite, keeps_amd_no(Model::Lite, Some(AmdGen::Rdna3)));
+        assert_eq!(make_context(), Some(Model::Lite));
+        // The runtime did not make that context (the model's own pipelines, say): given up, made again.
+        assert!(retry_with_own_pick(false, chosen().is_some()));
+        disarm();
+        assert_eq!(chosen(), None);
+        assert_eq!(make_context(), Some(Model::Int8));
+        // And so for every context after.
+        assert_eq!(make_context(), Some(Model::Int8));
+        assert!(!retry_with_own_pick(false, chosen().is_some()));
+    }
+
+    #[test]
+    fn int8_asked_on_an_rx_6000_card_that_says_no_runs_amd_s_pick() {
+        let _state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        // An RX 6000 card: the library says yes to its own INT8 model alone.
+        library_says(&[Model::Int8Rdna2]);
+        arm(Model::Int8, keeps_amd_no(Model::Int8, Some(AmdGen::Rdna2)));
+        assert_eq!(make_context(), Some(Model::Int8Rdna2));
+        assert_eq!(chosen(), None, "the choice is given up at the model's own no");
+        // Where the library says yes to INT8, it is taken.
+        library_says(&[Model::Int8, Model::Int8Rdna2]);
+        arm(Model::Int8, true);
+        assert_eq!(make_context(), Some(Model::Int8));
+        assert_eq!(chosen(), Some(Model::Int8));
+        disarm();
     }
 
     #[test]
@@ -595,11 +792,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_4_1_line() {
-        assert!(version_known(4, 1));
-        assert!(!version_known(4, 0));
-        assert!(!version_known(4, 2));
-        assert!(!version_known(3, 1));
+    fn only_4_1_2() {
+        assert!(version_known(4, 1, 2));
+        assert!(!version_known(4, 1, 1));
+        assert!(!version_known(4, 1, 3));
+        assert!(!version_known(4, 0, 2));
+        assert!(!version_known(4, 2, 0));
+        assert!(!version_known(3, 1, 2));
     }
 
     /// A made-up library: a type descriptor in one section, its locator and
