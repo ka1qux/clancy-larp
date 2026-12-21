@@ -707,6 +707,18 @@ code came from:
   (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
   structure_wide, structure_in; emit/threading.rs decided). The commit keeps
   the original author line.
+- larp-on-arc (https://git.gtahub.st/ArcVI/larp-on-arc, by ArcVI and its
+  contributors), GPL-3.0-or-later, in 2.0: from commit bcb59421 (branch
+  seeo-branch) by ArcVI, the light atlas of particles (2561af9577c47289)
+  run without [WaveSize(32)] on Intel cards; from commit e96ce0c0 by
+  VIctory Arc Port, that program's form for host waves of any width
+  (meetings of 8 dwords, one a host wave, read over 64 / WaveGetLaneCount()
+  waves). Here a second form of the same source, built into wave-any/ and
+  taken on an Intel card, behind CLANCY_ARC_WAVE_ANY
+  (shaders/replace/2561af9577c47289.compute.hlsl; apps/clancy/build.rs;
+  crates/clancy-gpu/src/shader_replace.rs wave_width; src/arc.rs wave_any).
+  Its quad reads and its bound on the highest light were not taken. The
+  commit keeps the original author line.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
