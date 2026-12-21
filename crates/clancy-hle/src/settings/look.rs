@@ -744,6 +744,8 @@ fn view(s: &mut State) -> View {
             });
         }
     }
+    // The cost goes last, so that a long one is what the card cuts and not a warning.
+    let mut cost_note = None;
     let (help_title, help_text, options, mut notes) = match list.get(at) {
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
@@ -808,6 +810,9 @@ fn view(s: &mut State) -> View {
             } else {
                 vec![t("look.console.next").to_owned()]
             };
+            // What the value under the cursor costs (the one chosen while no list is open), after the warnings.
+            let shown = s.menu.look.choosing.unwrap_or(at.index);
+            cost_note = super::cost::note_for(o.key, o.values.get(shown).map(|v| v.0));
             if super::extra::locked(i) {
                 notes.push(clancy_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             } else if super::extra::fixed(i) {
@@ -884,6 +889,9 @@ fn view(s: &mut State) -> View {
                 let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
                 notes.push(format!("	{}", t(key)));
             }
+            // What the value under the cursor costs (the one chosen while no list is open), after the warnings.
+            let shown = s.menu.look.choosing.unwrap_or(menu::index(opt.wanted));
+            cost_note = super::cost::of_setting(opt.def, shown).map(super::cost::note);
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
             }
@@ -894,6 +902,7 @@ fn view(s: &mut State) -> View {
     if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
     }
+    notes.extend(cost_note);
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
