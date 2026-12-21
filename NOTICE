@@ -765,6 +765,21 @@ code came from:
   crates/clancy-hle/src/vehicle.rs. Each commit keeps the original author
   line. The pilot-seat keys in the Modern PC profile and the F10 row for
   flying with the mouse are Clancy's.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  2.0: commit ccc1262b0 (#106) by Dr.Jumbled (aptenstudio), into which
+  commits by vanya890 (the hooks matched to the title's signatures) and
+  gamingwithhomiebackup were squashed, built on commit f4c3efee5 by
+  aptenstudio and on PixelFoundry2932's investigation of the race: the
+  title's render-side water disturbers appended into the generation their
+  frame's rotation opened, under the title's own manager locks, the water
+  pass's unlocked count reads held to the one read under the lock, and the
+  probe that measures the race (crates/clancy-hle/src/water_order.rs,
+  CLANCY_WATER_DISTURBER_ORDER, on by default in Clancy, opt-in there); and
+  the tail-jump retarget and the title TLS block lookup it needs
+  (crates/clancy-loader/src/detour.rs jmp_site, src/tls.rs
+  title_tls_block). Each commit keeps the original author line, under that
+  GitHub account's address. Its model-checker tests were not taken (they
+  need a new dependency); thread races over the same gate stand in for them.
 - larp-on-arc (https://git.gtahub.st/ArcVI/larp-on-arc, by ArcVI and its
   contributors), GPL-3.0-or-later, in 2.0: from commit bcb59421 (branch
   seeo-branch) by ArcVI, the light atlas of particles (2561af9577c47289)
