@@ -70,7 +70,8 @@ type's precipitation modifier too, which is what the sound of the rain follows.
   the addresses involved, and the bytes of the functions called and of the records' layout, are compared with build
   1.0.2.1's. One difference leaves out the fix that needs it.
 - The weather fix looks every three seconds; the rain fix reads two or three records of the title's an update, with no
-  call into the system. No file is written and no save is edited.
+  call into the system. No save is edited; the only files written are the copy of the saves and its record
+  (`launcher_weather.ini`), once, before the weather fix first acts.
 - The title's tables behind pointers are bounded by the title's own counts; one that is not as expected is left alone.
 
 `CLANCY_WEATHER_TEST=<rain, heavyrain, shower, drizzle, thunder, thunderstorm or a type's number>` holds one wet

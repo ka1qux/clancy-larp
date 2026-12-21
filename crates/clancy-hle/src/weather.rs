@@ -50,7 +50,8 @@
 //! schedules, that one what the wet types among it are.
 //!
 //! Which weather a day gets stays the title's schedule. No title code is
-//! changed but the hook's jump; no file is written. What the title's own
+//! changed but the hook's jump. The files written are the copy of the saves
+//! and its record ([`keep`]), once; no save is edited. What the title's own
 //! functions set here is state the title keeps in its saves as it keeps
 //! any season or weather: a save made afterwards has the chapter's season.
 //!
@@ -176,7 +177,7 @@ const SEASON_HASHES: [u32; SEASONS] = [0x3eac_282a, 0x6a4f_dbc9, 0x91f6_d955, 0x
 const SEASON_NAMES: [&str; SEASONS] = ["winter", "spring", "summer", "autumn"];
 
 /// The chapters, latest first: the story flag, the season set and its
-/// cycle (by hash), and a name for the log (VI-Patch's mapping).
+/// cycle (by hash), and a name for the log.
 const STORY: [(u32, u32, u32, &str); 5] = [
     (0x9817_5b29, 0x6c51_f409, 0xb0f3_4e0c, "autumn, cycle 0"),
     (0x47b0_3a5c, 0x91f6_d955, 0xe402_eeea, "summer, cycle 0"),
