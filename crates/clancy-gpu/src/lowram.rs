@@ -232,8 +232,12 @@ pub fn memory_pressure() -> u8 {
 // warning never reads this level, and what gives way never reads the warning.
 // What a holder lets go raises the free memory a little; tight is left only
 // [`ram_warning_low`] (1 GiB or more) above where it is entered, critical
-// half that, more than a holder of the default size lets go at that step, so
-// letting go does not bring the level back down and up again.
+// half that. A holder of at most [`ram_warning_low`] in all, half of it held
+// while tight and none while critical, never brings a level back down by
+// letting go only to bring it up again by filling (the defaults are under
+// it, and what a user asks for is held to it). The paging comes and goes by
+// the second: a level is left only after [`BETTER_FOR`] looks in a row that
+// ask for a lower one ([`RamState::step`]); it rises at once.
 
 /// The free physical memory under which the warning of the PC's memory
 /// counts it short (`crate::overlay::warnings`): a twentieth of it, at least
@@ -287,6 +291,39 @@ fn ram_after(was: u8, free: u64, total: u64, paging: f32) -> u8 {
     }
 }
 
+/// How many looks in a row (one a second) must ask for a lower level before
+/// it is left.
+const BETTER_FOR: u8 = 5;
+
+/// The physical memory level, and the looks in a row that asked for a lower
+/// one with the highest they asked for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RamState {
+    level: u8,
+    better: u8,
+    to: u8,
+}
+
+impl RamState {
+    /// After a look whose [`ram_after`] is taken from the level held: a
+    /// higher level at once; a lower one after [`BETTER_FOR`] looks in a row,
+    /// to the highest any of them asked for.
+    fn step(self, free: u64, total: u64, paging: f32) -> RamState {
+        let asked = ram_after(self.level, free, total, paging);
+        if asked >= self.level {
+            return RamState { level: asked, better: 0, to: 0 };
+        }
+        let (better, to) = (self.better + 1, self.to.max(asked));
+        if better >= BETTER_FOR {
+            return RamState { level: to, better: 0, to: 0 };
+        }
+        RamState { level: self.level, better, to }
+    }
+}
+
+/// The state [`note_ram`] steps; its level is [`RAM`]'s.
+static RAM_STATE: std::sync::Mutex<RamState> = std::sync::Mutex::new(RamState { level: 0, better: 0, to: 0 });
+
 /// From the warnings' thread, each second it looks (with the warnings off,
 /// only while a hook is set, [`ram_wanted`]): the free physical memory and
 /// its total, and the paging back from the disk (`None`: not to be had,
@@ -295,8 +332,12 @@ pub(crate) fn note_ram(free: u64, total: u64, paging: Option<f32>) {
     if total == 0 {
         return;
     }
-    let was = RAM.load(Relaxed);
-    let now = ram_after(was, free, total, paging.unwrap_or(0.0));
+    let (was, now) = {
+        let mut state = RAM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let was = state.level;
+        *state = state.step(free, total, paging.unwrap_or(0.0));
+        (was, state.level)
+    };
     if now != was {
         RAM.store(now, Relaxed);
         tracing::info!(
@@ -670,5 +711,74 @@ mod tests {
         // What a holder lets go (its default, 192 MB on 16 GB) does not leave a level by itself.
         let gap = 3 * ram_warning_low(total) - 2 * ram_warning_low(total);
         assert!(gap > 192 * MIB && gap >= GIB);
+    }
+
+    #[test]
+    fn paging_that_comes_and_goes_does_not_move_the_level_each_second() {
+        const MIB: u64 = 1 << 20;
+        let total = 32 * GIB;
+        // 11 % free: critical in the seconds with paging, tight in those without; 15.5 %: tight
+        // and normal. Without the wait the level moved at every look.
+        for (free, level) in [(3_600 * MIB, 2), (5_080 * MIB, 1)] {
+            let mut plain = (0, 0);
+            let mut state = RamState::default();
+            for second in 0..120 {
+                let paging = if second % 2 == 0 { 9.0 } else { 0.0 };
+                let was = plain.0;
+                plain.0 = ram_after(was, free, total, paging);
+                plain.1 += u32::from(plain.0 != was);
+                state = state.step(free, total, paging);
+                assert_eq!(state.level, level, "{free} at {second} s");
+            }
+            assert!(plain.1 > 100, "{} moves without the wait", plain.1);
+        }
+    }
+
+    #[test]
+    fn a_level_rises_at_once_and_is_left_after_five_better_looks_in_a_row() {
+        let total = 32 * GIB;
+        let (little, some, plenty) = (2 * GIB, 4 * GIB, 16 * GIB);
+        let critical = RamState::default().step(little, total, 0.0);
+        assert_eq!(critical.level, 2);
+        let steps = |mut s: RamState, looks: &[u64]| {
+            for &free in looks {
+                s = s.step(free, total, 0.0);
+            }
+            s.level
+        };
+        assert_eq!(steps(critical, &[plenty; 4]), 2);
+        assert_eq!(steps(critical, &[plenty; 5]), 0);
+        // One bad look and the count begins anew.
+        assert_eq!(steps(critical, &[plenty, plenty, plenty, plenty, little, plenty, plenty, plenty, plenty]), 2);
+        // A look that asked for tight only: to tight, and from there five more.
+        assert_eq!(steps(critical, &[plenty, some, plenty, plenty, plenty]), 1);
+        assert_eq!(steps(critical, &[plenty, some, plenty, plenty, plenty, plenty, plenty, plenty, plenty, plenty]), 0);
+    }
+
+    /// The loop of a holder with its own level: what it lets go is free
+    /// memory, what it fills is not. The worst holder there may be: as large
+    /// as [`ram_warning_low`], filled to its limit within a second.
+    #[test]
+    fn a_holder_as_large_as_the_warnings_mark_never_swings_its_own_level() {
+        for gib in [16u64, 24, 32, 48, 64] {
+            let total = gib * GIB;
+            let low = ram_warning_low(total);
+            for paged in [false, true] {
+                for twentieths in 0..160 {
+                    // The free memory with nothing held.
+                    let free = low * twentieths / 20;
+                    let mut state = RamState::default();
+                    let mut moves = 0;
+                    for second in 0..300 {
+                        let held = [low, low / 2, 0][usize::from(state.level)];
+                        let paging = if paged && second % 2 == 0 { 9.0 } else { 0.0 };
+                        let was = state.level;
+                        state = state.step(free.saturating_sub(held), total, paging);
+                        moves += u32::from(second >= 60 && state.level != was);
+                    }
+                    assert_eq!(moves, 0, "{gib} GB, {twentieths}/20 of the mark free, paged {paged}");
+                }
+            }
+        }
     }
 }

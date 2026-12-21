@@ -50,7 +50,8 @@ const MOST_ENTRIES: usize = 4096;
 /// would push many others out.
 const SMALLEST: u32 = 4096;
 const LARGEST: u32 = 4 << 20;
-/// The most `CLANCY_INFLATE_CACHE_MB` is taken as.
+/// The most `CLANCY_INFLATE_CACHE_MB` is taken as, whatever the PC's memory
+/// ([`most_mb`]).
 const MOST_MB: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -141,12 +142,19 @@ struct Cache {
     budget: usize,
     /// The pressure the shards were last held to (`clancy_gpu::memory_pressure`).
     pressure: AtomicU8,
+    /// Since when they are held to it, in [`seconds`].
+    since: AtomicU64,
 }
 
 impl Cache {
     /// A cache of `budget` bytes, held to `pressure` from the start.
     fn new(budget: usize, pressure: u8) -> Cache {
-        Cache { shards: std::array::from_fn(|_| Mutex::default()), budget, pressure: AtomicU8::new(pressure) }
+        Cache {
+            shards: std::array::from_fn(|_| Mutex::default()),
+            budget,
+            pressure: AtomicU8::new(pressure),
+            since: AtomicU64::new(seconds()),
+        }
     }
 
     /// What a shard may hold at `pressure`: its part of the budget, half of
@@ -203,6 +211,7 @@ impl Cache {
             return (0, 0);
         }
         let was = self.pressure.swap(pressure, Relaxed);
+        self.since.store(seconds(), Relaxed);
         if pressure <= was {
             return (0, 0);
         }
@@ -228,6 +237,8 @@ impl Cache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
     Asked,
+    /// Asked for more than [`most_mb`].
+    Capped,
     PcMemory,
     Unreadable,
 }
@@ -244,13 +255,27 @@ fn default_mb(ram_gib: Option<u64>) -> usize {
     }
 }
 
+/// The most MB kept when asked for, on a PC with `ram_gib` of memory: a
+/// twentieth of it, at least 1 GB (also with the memory not known), at most
+/// [`MOST_MB`]. That is the free memory under which the warning of the PC's
+/// memory shows, and the most a holder may let go without leaving, by that
+/// alone, the pressure that made it let go: with more (2 GB on a PC of 16 to
+/// 32 GB) the cache emptied, the pressure went, and it filled again.
+fn most_mb(ram_gib: Option<u64>) -> usize {
+    let twentieth = usize::try_from(ram_gib.unwrap_or(0).saturating_mul(1024) / 20).unwrap_or(MOST_MB);
+    twentieth.clamp(1024, MOST_MB)
+}
+
 /// `CLANCY_INFLATE_CACHE_MB` as `asked` on a PC with `ram_gib`: a whole
-/// number of MB (`0`: off; at most [`MOST_MB`]), else [`default_mb`].
+/// number of MB (`0`: off; at most [`most_mb`]), else [`default_mb`].
 fn decide_mb(asked: Option<&str>, ram_gib: Option<u64>) -> (usize, Why) {
     match asked.map(str::trim).filter(|v| !v.is_empty()) {
         None => (default_mb(ram_gib), Why::PcMemory),
         Some(v) => match v.parse::<u64>() {
-            Ok(mb) => (usize::try_from(mb).unwrap_or(MOST_MB).min(MOST_MB), Why::Asked),
+            Ok(mb) => {
+                let (mb, most) = (usize::try_from(mb).unwrap_or(usize::MAX), most_mb(ram_gib));
+                if mb > most { (most, Why::Capped) } else { (mb, Why::Asked) }
+            }
             Err(_) => (default_mb(ram_gib), Why::Unreadable),
         },
     }
@@ -273,6 +298,7 @@ fn cache() -> Option<&'static Cache> {
                 ram_gib = ?ram_gib,
                 why = match why {
                     Why::Asked => "asked",
+                    Why::Capped => "asked for more; held to a twentieth of the PC's memory (1 to 2 GB)",
                     Why::PcMemory | Why::Unreadable => "by the PC's memory (none under 15 GiB)",
                 },
                 "dstorage: decoded zlib kept in memory for requests asked again (CLANCY_INFLATE_CACHE_MB; half while \
@@ -363,11 +389,12 @@ impl Hit {
 pub(super) fn look(request: &Request) -> Option<Reuse> {
     let cache = cache()?;
     let from = Instant::now();
+    // Before the key: while critical no request has one, and the line says so.
+    minute(cache);
     let key = key_of(request, cache.look_limit(clancy_gpu::memory_pressure()))?;
     count(&LOOKS, 1);
     let found = cache.get(&key);
     count(&LOOK_NS, ns_since(from));
-    minute(cache);
     Some(match found {
         Some((bytes, decode_ns)) => Reuse::Hit(Hit { bytes, decode_ns, from }),
         None => {
@@ -417,11 +444,25 @@ fn count(counter: &AtomicU64, n: u64) {
     }
 }
 
+/// Seconds since the first call.
+fn seconds() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// What the cache holds at `pressure`, for the minute's line.
+fn holds(pressure: u8) -> &'static str {
+    match pressure {
+        0 => "room: all of it",
+        1 => "tight: half",
+        _ => "critical: none",
+    }
+}
+
 /// The minute's line, from a worker's look once a minute has passed since
 /// the last.
 fn minute(cache: &Cache) {
-    static START: OnceLock<Instant> = OnceLock::new();
-    let now = START.get_or_init(Instant::now).elapsed().as_secs();
+    let now = seconds();
     let last = LINE_AT.load(Relaxed);
     if now < last + 60 || LINE_AT.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
@@ -430,14 +471,17 @@ fn minute(cache: &Cache) {
     let (held, entries) = cache.held();
     let mb = |b: u64| b as f64 / 1e6;
     let ms = |ns: u64| ns as f64 / 1e6;
+    let pressure = cache.pressure.load(Relaxed);
     tracing::info!(
-        "dstorage: decoded zlib kept in memory ({} of {} MB, {entries} entries, pressure {}): in the last {} s, \
+        "dstorage: decoded zlib kept in memory ({} of {} MB, {entries} entries; memory pressure {pressure} ({}) for \
+         {} s): in the last {} s, \
          {} looked up, {} served from memory ({:.1} MB; {:.0} ms of reading and inflating not spent, {:.0} ms \
          copying), {} decoded, {} kept ({:.1} MB), {} let go, {} not kept (too large, or the pressure rose); \
          {:.0} ms looking up",
         held >> 20,
         cache.budget >> 20,
-        cache.pressure.load(Relaxed),
+        holds(pressure),
+        now.saturating_sub(cache.since.load(Relaxed)),
         now - last,
         take(&LOOKS),
         take(&HITS),
@@ -607,7 +651,16 @@ mod tests {
         assert_eq!(decide_mb(Some(" "), Some(7)), (0, Why::PcMemory));
         assert_eq!(decide_mb(Some("0"), Some(63)), (0, Why::Asked));
         assert_eq!(decide_mb(Some("64"), Some(7)), (64, Why::Asked));
-        assert_eq!(decide_mb(Some("99999"), Some(7)), (MOST_MB, Why::Asked));
+        // Asked for more than a twentieth of the memory (1 GB at least): held to that.
+        assert_eq!(decide_mb(Some("99999"), Some(7)), (1024, Why::Capped));
+        assert_eq!(decide_mb(Some("2048"), Some(15)), (1024, Why::Capped));
+        assert_eq!(decide_mb(Some("2048"), Some(31)), (1587, Why::Capped));
+        assert_eq!(decide_mb(Some("2048"), Some(63)), (2048, Why::Asked));
+        assert_eq!(decide_mb(Some("99999"), Some(63)), (MOST_MB, Why::Capped));
+        assert_eq!(decide_mb(Some("1024"), None), (1024, Why::Asked));
+        for gib in 0..=256 {
+            assert!(default_mb(Some(gib)) <= most_mb(Some(gib)));
+        }
         assert_eq!(decide_mb(Some("lots"), Some(15)), (192, Why::Unreadable));
     }
 
