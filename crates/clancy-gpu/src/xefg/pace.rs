@@ -220,8 +220,6 @@ struct Going {
 /// The way of one swap chain's presents through their queue.
 struct Gate {
     queue: ID3D12CommandQueue,
-    /// The title's own queue: it never waits here.
-    titles: bool,
     /// The queue waits for it before a present, and signals the other after it.
     open: ID3D12Fence,
     passed: ID3D12Fence,
@@ -248,8 +246,7 @@ impl Gate {
             .name("clancy-xess-pace".into())
             .spawn(move || Gate::watch(&going, &opens, &passes))
             .ok()?;
-        let titles = same_object(&queue, TITLES_QUEUE.load(Relaxed));
-        Some(Gate { queue, titles, open, passed, last: Mutex::new((0, sender)) })
+        Some(Gate { queue, open, passed, last: Mutex::new((0, sender)) })
     }
 
     /// Lets each present through when it is due and notes when it has passed, in their order.
@@ -295,15 +292,7 @@ impl Gate {
     fn present(&self, call: impl FnOnce() -> HRESULT) -> HRESULT {
         let holds = HOLDS.load(Relaxed);
         let (frame_time, each) = (FRAME_NS.load(Relaxed), EACH.load(Relaxed));
-        // On the title's own queue the queue cannot wait in a thread's place, and a thread held here would be the
-        // title's: the pace stays Intel's.
-        if holds && self.titles {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!("XeSS frame generation: pace not held: Intel presents on the game's queue");
-            }
-        }
-        let waits = holds && !self.titles;
+        let waits = holds;
         // Through the call: another thread's wait must not come between this one's and its present.
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         last.0 += 1;
@@ -551,15 +540,19 @@ unsafe extern "system" fn for_hwnd(
         let make: Make = std::mem::transmute(method(inner, FOR_HWND));
         let made = make(inner, queue, hwnd, desc, fullscreen, output, out);
         if made.is_ok() && !out.is_null() && !(*out).is_null() {
-            let gate = IUnknown::from_raw_borrowed(&queue).and_then(|q| q.cast::<ID3D12CommandQueue>().ok()).and_then(Gate::new);
+            let queue = IUnknown::from_raw_borrowed(&queue).and_then(|q| q.cast::<ID3D12CommandQueue>().ok());
+            // On the title's own queue the queue cannot wait in a thread's place, and a thread held there would be
+            // the title's: no stand-in, the pace stays Intel's.
+            let titles = queue.as_ref().is_some_and(|q| same_object(q, TITLES_QUEUE.load(Relaxed)));
+            if titles {
+                tracing::warn!("XeSS frame generation: pace not held: Intel presents on the game's queue, so its own pace stays");
+            }
+            let gate = queue.filter(|_| !titles).and_then(Gate::new);
             let chain = IDXGISwapChain1::from_raw(*out);
             *out = match (gate, chain.cast::<IDXGISwapChain4>()) {
                 (Some(gate), Ok(newest)) => {
-                    tracing::info!(
-                        own_queue = !gate.titles,
-                        "XeSS frame generation: the frames Intel's swap chain shows are timed by the layer"
-                    );
-                    IN_PLACE.store(!gate.titles, Relaxed);
+                    tracing::info!(own_queue = true, "XeSS frame generation: the frames Intel's swap chain shows are timed by the layer");
+                    IN_PLACE.store(true, Relaxed);
                     stand_in(newest.into_raw(), CHAIN.0.as_ptr(), &CHAIN_OWN, Some(gate))
                 }
                 _ => chain.into_raw(),
@@ -754,6 +747,9 @@ mod tests {
             let chain = ours.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).unwrap();
             assert_eq!(in_place(), !titles);
             let chain: IDXGISwapChain4 = chain.cast().unwrap();
+            // What was handed out: our stand-in on a queue of its own, DXGI's own swap chain on the title's.
+            let table = *chain.as_raw().cast::<*const *const c_void>();
+            assert_eq!(table == CHAIN.0.as_ptr(), !titles, "a stand-in: {}", !titles);
             assert_eq!(chain.GetDesc1().unwrap().BufferCount, 6);
             let mut rhythm = Rhythm::default();
             let mut blocked = 0;
