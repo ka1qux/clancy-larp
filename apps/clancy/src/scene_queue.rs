@@ -33,7 +33,8 @@
 //! entries out of a pool of 131,071, which [`ENTRIES`] cannot empty.
 //!
 //! The last page of the room is not mapped for access: should a scene ever
-//! fill it, the append itself faults, by name, and nothing is overwritten.
+//! fill it, the append itself faults (`crashes.log` names `+0x25e632f`)
+//! and nothing is overwritten.
 //!
 //! `CLANCY_SCENE_QUEUE_ROOM=0` leaves the queue where it is. The most
 //! entries seen are told in the log with either, as they grow.

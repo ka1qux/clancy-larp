@@ -21,6 +21,12 @@
 //!   two tables of 256 bytes it is an index into hold it.
 //! - `0x3E5BA20` compares it with 0x46 and 0x66.
 //!
+//! A second reader of the same lookup, `0x28CDE50` (an entry's size, by
+//! its name), reads the record's byte +0Fh unchecked too (`0x28CDEBD`): its
+//! call (`0x28CDEB8`) gets the same answer. The record of ours has 0 there,
+//! and for a record with 0 there the function answers 0, its own "nothing",
+//! as it does for the first two tables.
+//!
 //! Zero would not do: it is the first real type, and the entry would go to
 //! that type's module.
 //!
@@ -47,6 +53,12 @@ const THIRD_CALL: usize = 0x56_EDA6;
 const THIRD_CALL_BYTES: [u8; 5] = [0xE8, 0x75, 0xE4, 0x35, 0x02];
 const GETTER_END: usize = 0x56_EDAB;
 const GETTER_END_BYTES: [u8; 6] = [0x8A, 0x40, 0x0E, 0x0F, 0xB6, 0xC0];
+/// `call 0x28CD220` in the size reader, and behind it `cmp byte [rax+0Fh], 0;
+/// jne +9; xor eax, eax`.
+const SIZE_CALL: usize = 0x28C_DEB8;
+const SIZE_CALL_BYTES: [u8; 5] = [0xE8, 0x63, 0xF3, 0xFF, 0xFF];
+const SIZE_READ: usize = 0x28C_DEBD;
+const SIZE_READ_BYTES: [u8; 8] = [0x80, 0x78, 0x0F, 0x00, 0x75, 0x09, 0x31, 0xC0];
 /// The module lookup's start: `cmp ecx, 0FFh; je +0Fh` (to `xor eax, eax; ret`).
 const MODULE_OF: usize = 0x55A_EC90;
 const MODULE_OF_BYTES: [u8; 8] = [0x81, 0xF9, 0xFF, 0x00, 0x00, 0x00, 0x74, 0x0F];
@@ -58,7 +70,10 @@ const OWN_CALL_BYTES: [u8; 5] = [0xE8, 0x31, 0xF7, 0x79, 0x00];
 const TYPE_AT: usize = 0x0E;
 /// The title's own "no type".
 const NO_TYPE: u8 = 0xFF;
-/// A record that says "no type", for the getter to read.
+/// Where the size reader reads whether the record has a size.
+const SIZED_AT: usize = 0x0F;
+/// A record that says "no type" (and, at [`SIZED_AT`], no size), for the
+/// readers to read.
 static NONE: [u8; 16] = {
     let mut record = [0; 16];
     record[TYPE_AT] = NO_TYPE;
@@ -135,7 +150,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("entry types: none for this build; a pack's entry with no type stops the game");
         return;
     }
-    for (at, bytes) in [(GETTER_END, &GETTER_END_BYTES[..]), (MODULE_OF, &MODULE_OF_BYTES[..])] {
+    for (at, bytes) in [(GETTER_END, &GETTER_END_BYTES[..]), (MODULE_OF, &MODULE_OF_BYTES[..]), (SIZE_READ, &SIZE_READ_BYTES[..])] {
         // SAFETY: code of the retail image (its hash), mapped at `base`; read only.
         let found = unsafe { std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) };
         if found != bytes {
@@ -147,6 +162,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     for (at, bytes, hook, original) in [
         (OWN_CALL, &OWN_CALL_BYTES, register_own as *const () as usize, &REGISTER),
         (THIRD_CALL, &THIRD_CALL_BYTES, third_table as *const () as usize, &THIRD),
+        (SIZE_CALL, &SIZE_CALL_BYTES, third_table as *const () as usize, &THIRD),
     ] {
         original.store(callee(base + at, bytes), Ordering::Release);
         // SAFETY: a direct call of the retail image (`call_site` compares its bytes) to a
@@ -162,6 +178,9 @@ pub fn install(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests that set the originals, one at a time.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn the_getter_reads_no_type_only_where_the_title_found_none() {
@@ -183,6 +202,10 @@ mod tests {
         assert_eq!(callee(THIRD_CALL, &THIRD_CALL_BYTES), 0x28C_D220);
         assert_eq!(callee(OWN_CALL, &OWN_CALL_BYTES), 0x258_E220);
         assert_eq!(THIRD_CALL + 5, GETTER_END);
+        assert_eq!(callee(SIZE_CALL, &SIZE_CALL_BYTES), 0x28C_D220);
+        assert_eq!(SIZE_CALL + 5, SIZE_READ);
+        assert_eq!(SIZE_READ_BYTES[2] as usize, SIZED_AT);
+        assert_eq!(NONE[SIZED_AT], 0);
         assert_eq!(GETTER_END_BYTES[2] as usize, TYPE_AT);
     }
 
@@ -199,6 +222,7 @@ mod tests {
 
     #[test]
     fn only_the_packs_own_registration_gets_the_null() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         THIRD.store(no_record as *const () as usize, Ordering::Release);
         REGISTER.store(registers as *const () as usize, Ordering::Release);
         let none = NONE.as_ptr() as usize;
@@ -216,6 +240,7 @@ mod tests {
     #[test]
     #[ignore = "needs the game's executable (CLANCY_TEST_GAME_EXE)"]
     fn the_titles_getter_gives_no_type_for_empty_tables() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let base = crate::title_exe::mapped();
         install(RETAIL_BUILD, base);
         assert_eq!(THIRD.load(Ordering::Acquire), base + 0x28C_D220);
@@ -232,6 +257,20 @@ mod tests {
             assert_eq!(getter(pack.as_ptr(), 12), NO_TYPE as u32);
             let module_of: extern "system" fn(u32) -> usize = std::mem::transmute(base + MODULE_OF);
             assert_eq!(module_of(NO_TYPE as u32), 0);
+            // The size reader, on an object whose pack (at +28h) is the
+            // same: the name finds no entry (its table's count at +78h is
+            // above the name's length) and the three tables none. The name's
+            // length is the one import on the way: bound here to ours.
+            extern "C" fn length(name: *const u8) -> usize {
+                // SAFETY: the test's own text, ended by a zero.
+                unsafe { std::ffi::CStr::from_ptr(name.cast()).to_bytes().len() }
+            }
+            ((base + 0x679_4830) as *mut usize).write(length as *const () as usize);
+            let mut object = [0u64; 32];
+            object[5..21].copy_from_slice(&pack);
+            object[15] = 100;
+            let size_of: extern "system" fn(*const u64, *const u8) -> u64 = std::mem::transmute(base + 0x28C_DE50);
+            assert_eq!(size_of(object.as_ptr(), b"x\0".as_ptr()), 0);
         }
     }
 }
