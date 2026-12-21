@@ -8,6 +8,8 @@ use crate::paths::Layer;
 pub const CONTROLS: &str = "controls";
 /// The list of control styles (the button icons) that `settings-catalog` gives with their words.
 pub const PROMPTS: &str = "prompts";
+/// The settings catalogue's `cost` lines: what each option costs, shown beside its row.
+pub const COST: &str = "cost";
 /// The cores shaders are compiled on (`CLANCY_SHADER_THREADS`).
 pub const SHADER_THREADS: &str = "shader_threads";
 /// The DLSS INT8 package's loading (`CLANCY_DLSS_INT8`, experimental): the Mods page offers it only
@@ -118,5 +120,12 @@ mod tests {
     fn a_failed_command_is_no_feature() {
         assert!(answer((true, "controls\t1\n".into(), String::new())).has(CONTROLS, 1));
         assert!(answer((false, "controls\t1\n".into(), "error: unrecognized subcommand 'capabilities'".into())).is_empty());
+    }
+
+    /// The costs, as this version of `clancy.exe` says it gives them; an older one does not.
+    #[test]
+    fn the_costs_are_a_feature_of_their_own() {
+        assert!(Caps::parse("shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\ncost\t1\n").has(COST, 1));
+        assert!(!Caps::parse("shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\n").has(COST, 1));
     }
 }

@@ -54,8 +54,13 @@ impl App {
         let (on, off_word) = (self.t("on"), self.t("off"));
         let mut v = self.s.on(key);
         let why = self.why(off);
+        // The cost of the game option it writes, where it writes one.
+        let cost = self.row_cost(key);
         let fixed = card_help(ui, self.t(title), self.help_of(note, link), why, |ui| {
-            toggle(ui, &mut v, on, off_word);
+            with_cost(ui, cost.as_ref().map(|c| c.words()), |ui| {
+                toggle(ui, &mut v, on, off_word);
+                cost.as_ref()?.at(key, if v { "on" } else { "off" })
+            });
         });
         self.s.set(key, if v { "on" } else { "off" });
         if fixed && let Some((_, Some(fix))) = off {
@@ -76,11 +81,16 @@ impl App {
         let steps = slider_steps(&values);
         let default_word = self.t("b_default");
         let why = self.why(off);
+        // The cost of the game option it writes, at the value it has now.
+        let cost = self.row_cost(key);
         let fixed = card_help(ui, self.t(title), self.help_of(note, None), why, |ui| {
-            changed = match &steps {
-                Some(steps) => step_slider(ui, &values, &labels, steps, &mut cur, default_word),
-                None => picker(ui, key, &values, &labels, &mut cur, CTL_W),
-            };
+            with_cost(ui, cost.as_ref().map(|c| c.words()), |ui| {
+                changed = match &steps {
+                    Some(steps) => step_slider(ui, &values, &labels, steps, &mut cur, default_word),
+                    None => picker(ui, key, &values, &labels, &mut cur, CTL_W),
+                };
+                cost.as_ref()?.at(key, &cur)
+            });
         });
         if fixed && let Some((_, Some(fix))) = off {
             self.apply_fix(fix);

@@ -18,18 +18,29 @@ impl App {
         let labels = ["30", "60", self.t("rate_other")];
         let sel = if other { Some(2) } else { RATE_CHOICES.iter().position(|&v| v == rate) };
         let mut picked = None;
+        // The cost of the menu's frame rate it writes, where it is one of the menu's steps.
+        let cost = self.row_cost("frame_rate");
         card_help(ui, self.t("rate"), Help { note: self.t("rate_note"), more: self.more_of("rate_note"), link: None }, None, |ui| {
-            // From the right: the choices, then (on Other) the number between its steps.
-            picked = segments(ui, "frame_rate", &labels, sel, f32::INFINITY);
-            if other {
-                if button(ui, "+", false, CTL_H, CTL_H).clicked() {
-                    rate += 1;
+            with_cost(ui, cost.as_ref().map(|c| c.words()), |ui| {
+                // From the right: the choices, then (on Other) the number between its steps.
+                picked = segments(ui, "frame_rate", &labels, sel, f32::INFINITY);
+                if other {
+                    if button(ui, "+", false, CTL_H, CTL_H).clicked() {
+                        rate += 1;
+                    }
+                    ui.add_sized(vec2(90.0, CTL_H), egui::DragValue::new(&mut rate).range(play::RATE_RANGE).speed(0.25).suffix(" FPS"));
+                    if button(ui, "\u{2212}", false, CTL_H, CTL_H).clicked() {
+                        rate -= 1;
+                    }
                 }
-                ui.add_sized(vec2(90.0, CTL_H), egui::DragValue::new(&mut rate).range(play::RATE_RANGE).speed(0.25).suffix(" FPS"));
-                if button(ui, "\u{2212}", false, CTL_H, CTL_H).clicked() {
-                    rate -= 1;
-                }
-            }
+                // The rate as this frame's click leaves it, in its bounds as it is kept.
+                let now = match picked {
+                    Some(i) if i < RATE_CHOICES.len() => RATE_CHOICES[i],
+                    _ => rate,
+                };
+                let now = now.clamp(*play::RATE_RANGE.start(), *play::RATE_RANGE.end());
+                cost.as_ref()?.at("frame_rate", &now.to_string())
+            });
         });
         match picked {
             Some(2) => self.rate_other = true,
