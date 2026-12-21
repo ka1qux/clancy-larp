@@ -32,15 +32,9 @@ impl App {
             let title = if ok { self.t("hero_ready") } else { self.t("hero_missing") };
             ui.label(RichText::new(title.to_uppercase()).font(cond(24.0)).color(c::TEXT));
             match self.check.release() {
-                // A new version: a link to its row on this page (the red dot on Home says it too).
+                // A new version: said here once, its buttons with the block's own below.
                 Some(r) => {
-                    let link = ui.add(egui::Link::new(RichText::new(fmt(self.t("upd_banner"), &[&r.version_text()])).font(desc()).color(c::ACCENT_TEXT)));
-                    if link.has_focus() {
-                        focus_ring(ui, link.rect, R_SM);
-                    }
-                    if link.clicked() {
-                        self.upd_scroll = true;
-                    }
+                    ui.label(RichText::new(fmt(self.t("upd_banner"), &[&r.version_text()])).font(desc()).color(c::ACCENT_TEXT));
                 }
                 None => {
                     ui.label(RichText::new(fmt(self.t("hero_sub"), &[&self.root.version])).font(desc()).color(c::SUB));
@@ -69,10 +63,12 @@ impl App {
                 ui.add_space(8.0);
             }
             ui.add_space(4.0);
+            let busy = self.preparing.is_some() || self.task.is_some();
+            // What this folder lacks of the DLLs, at once (the one download a new folder needs).
+            let sets = self.missing_sets();
+            // The update is the block's red button where nothing else is missing.
+            let first = sets.is_empty();
             ui.horizontal(|ui| {
-                let busy = self.preparing.is_some() || self.task.is_some();
-                // What this folder lacks of the DLLs, at once (the one download a new folder needs).
-                let sets = self.missing_sets();
                 if !sets.is_empty()
                     && self.root.layer.is_some()
                     && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("hero_get"), true, 0.0, CTL_H)).inner.on_hover_text(self.t("hero_get_tip")).clicked()
@@ -85,6 +81,25 @@ impl App {
                     self.prepare_shaders();
                 }
             });
+            // A new version: updated from here (Settings has the other versions), its notes beside, on
+            // a line of their own (four buttons on one do not fit in every language).
+            if let Some(r) = self.check.release() {
+                let mut label = fmt(self.t("b_update"), &[&r.version_text()]);
+                if r.is_test() {
+                    label = format!("{label} ({})", self.t("upd_tests"));
+                }
+                let url = r.notes_url();
+                ui.add_space(SP_XS);
+                ui.horizontal(|ui| {
+                    let update = ui.add_enabled_ui(!busy, |ui| button(ui, &label, first, 0.0, CTL_H)).inner.on_hover_text(self.t("home_upd_note"));
+                    if update.clicked() {
+                        self.on_update();
+                    }
+                    if button(ui, self.t("b_notes"), false, 0.0, CTL_H).clicked() {
+                        paths::open(&url);
+                    }
+                });
+            }
         });
         match fix {
             Some(Some(f)) => self.apply_fix(f),

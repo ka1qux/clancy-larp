@@ -371,8 +371,6 @@ pub struct App {
     /// Home's Status group open, and to be scrolled to once (the footer's "Missing" clicked).
     status_open: bool,
     status_scroll: bool,
-    /// Home's update row to be scrolled to once (the block's "is out" clicked).
-    upd_scroll: bool,
     /// The frame rate's "Other" chosen: its number field shown, whatever the number.
     rate_other: bool,
     /// Windows shows animations: the supporters' list may move.
@@ -789,7 +787,6 @@ impl App {
             reco_offer: None,
             status_open: false,
             status_scroll: false,
-            upd_scroll: false,
             rate_other: false,
             motion,
             visit: ((page, 0), Vec::new()),
