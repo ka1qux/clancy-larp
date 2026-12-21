@@ -1520,12 +1520,14 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-pub(crate) use blobs::{WindowsIdentity, creation_error, device_lost, set_windows_identity};
+pub(crate) use blobs::{WindowsIdentity, creation_error, device_lost, set_windows_identity, windows_scope};
+pub(crate) use make::preload_run;
 mod created;
 pub(crate) mod host;
 mod known;
 mod make;
 mod manifest;
+pub mod prepare;
 
 /// Whether a start with the variable `name` set otherwise keeps the warm
 /// manifest of the starts before it: true for one that reaches no title

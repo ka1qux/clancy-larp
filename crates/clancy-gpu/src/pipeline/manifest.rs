@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
+pub(super) const FILE: &str = "warm-manifest-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -593,6 +593,8 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
+    /// The executable's hash ([`Parts::exe`]), for the stamp ([`STAMP`]).
+    exe: [u8; 32],
     state: Mutex<State>,
 }
 
@@ -627,7 +629,7 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let Some((identity, exe)) = identity_now(dir) else { return };
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
@@ -641,7 +643,7 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded { mode, path, identity, exe, state: Mutex::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -747,6 +749,11 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     let bytes = encode(&loaded.identity, entries);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
+            // After the manifest: a stamp left from before it (a kill between the two) names
+            // another identity, and `clancy preload-status` then counts every pipeline.
+            if let Err(e) = write_whole(&loaded.path.with_file_name(STAMP), stamp_text(&loaded.exe, &loaded.identity).as_bytes()) {
+                tracing::debug!(error = %e, "pipeline warm manifest: its stamp for preload-status not written");
+            }
             tracing::debug!(
                 entries = count,
                 skipped = SKIPPED.load(Ordering::Relaxed),
@@ -794,7 +801,8 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let leaf = path.file_name().map_or_else(|| FILE.into(), |n| n.to_string_lossy());
+    let tmp = path.with_file_name(format!("{leaf}.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -831,6 +839,49 @@ fn to_hex(bytes: &[u8; 16]) -> String {
         let _ = write!(text, "{b:02x}");
         text
     })
+}
+
+/// Beside the manifest: the executable and the identity it was last written
+/// under ([`stamp_text`]), so that `clancy preload-status` (`super::prepare`),
+/// which makes no device and cannot work the identity out, can tell whether
+/// the manifest is this executable's. Written after the manifest, whole.
+pub(super) const STAMP: &str = "warm-manifest-v1.stamp";
+
+/// The stamp's text: `exe\t<hex>` and `identity\t<hex>`, a line each.
+fn stamp_text(exe: &[u8; 32], identity: &[u8; IDENTITY]) -> String {
+    format!("exe\t{}\nidentity\t{}\n", blake3::Hash::from_bytes(*exe).to_hex(), blake3::Hash::from_bytes(*identity).to_hex())
+}
+
+/// A stamp's executable and identity; `None` for a text that is not one.
+pub(super) fn read_stamp(text: &str) -> Option<([u8; 32], [u8; IDENTITY])> {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('\t'))
+            .and_then(|hex| blake3::Hash::from_hex(hex.trim()).ok())
+            .map(|hash| *hash.as_bytes())
+    };
+    Some((field("exe")?, field("identity")?))
+}
+
+/// The manifest file's identity and entries as 32 hex digits each (title
+/// pipeline's key, blob's name), whatever identity it has; `None` for a
+/// file that is no manifest. For `clancy preload-status`, which checks the
+/// identity against the stamp ([`read_stamp`]).
+pub(super) fn read_any(bytes: &[u8]) -> Option<([u8; IDENTITY], HashMap<String, String>)> {
+    let identity: [u8; IDENTITY] = bytes.get(MAGIC.len()..HEADER)?.try_into().ok()?;
+    let entries = decode(bytes, &identity)?;
+    Some((identity, entries.iter().map(|(key, name)| (to_hex(key), to_hex(name))).collect()))
+}
+
+/// [`encode`] for a test elsewhere in `pipeline` (`super::prepare`'s), and the stamp's text.
+#[cfg(test)]
+pub(super) fn encode_for_test(identity: &[u8; IDENTITY], entries: &[(&str, &str)]) -> Vec<u8> {
+    encode(identity, entries.iter().map(|(k, n)| (hex16(k).expect("hex key"), hex16(n).expect("hex name"))).collect())
+}
+
+#[cfg(test)]
+pub(super) fn stamp_for_test(exe: &[u8; 32], identity: &[u8; IDENTITY]) -> String {
+    stamp_text(exe, identity)
 }
 
 /// What a blob's name follows from, beyond the title pipeline's key.
@@ -891,8 +942,9 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+/// This run's identity and the executable's hash, `None` (no manifest) if the
+/// executable cannot be read.
+fn identity_now(dir: &Path) -> Option<([u8; IDENTITY], [u8; 32])> {
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -914,7 +966,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    Some((parts.identity(), exe))
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -995,7 +1047,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
+pub(super) fn exe_hash() -> io::Result<[u8; 32]> {
     let file = File::open(std::env::current_exe()?)?;
     let mut hash = blake3::Hasher::new();
     hash.update_reader(file)?;

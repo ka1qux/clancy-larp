@@ -1229,6 +1229,62 @@ pub(crate) fn read_listed(
     Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
 }
 
+/// The keys of the listed creations in `dir` that a preload run makes (each of
+/// their shaders stored), and how many records name a shader the store lacks
+/// (never made: [`read_listed`] passes them over). Reads the files as
+/// [`read_listed`] does, makes no `Pending` and translates nothing: what
+/// `clancy preload-status` counts (`super::prepare`). Missing files: none.
+pub(crate) fn listed_keys(dir: &Path) -> io::Result<(HashSet<String>, u64)> {
+    let stored: HashSet<u64> = {
+        let bytes = read_or_empty(&dir.join(SHADERS_FILE))?;
+        let mut stored = HashSet::new();
+        visit_shaders(&bytes, |full, _| {
+            stored.insert(short_hash(full));
+        });
+        stored
+    };
+    let list = list_bytes_in(dir)?;
+    let mut states = GraphicsStates::default();
+    let (mut keys, mut without_shader) = (HashSet::new(), 0);
+    visit_listed(&list, |listed| {
+        if listed.shaders().iter().all(|(_, hash)| stored.contains(hash)) {
+            let (_, described) = listed.graphics_cached(&mut states);
+            keys.insert(listed.key_with(described.ok_or("")));
+        } else {
+            without_shader += 1;
+        }
+    });
+    Ok((keys, without_shader))
+}
+
+/// A list in `dir` of `made` compute creations whose shader is stored and
+/// `missing` whose shader is not, and their keys (of the first ones), as a
+/// run writes them: for `super::prepare`'s tests.
+#[cfg(test)]
+pub(super) fn write_test_list(dir: &Path, made: usize, missing: usize) -> Vec<String> {
+    let (mut list, mut shaders) = (TAG.to_vec(), SHADERS_TAG.to_vec());
+    let mut keys = Vec::new();
+    for i in 0..made + missing {
+        let container = format!("container {i}").into_bytes();
+        let short = short_hash(blake3::hash(&container));
+        if i < made {
+            shaders.extend_from_slice(&(container.len() as u32).to_le_bytes());
+            shaders.extend_from_slice(&container);
+            let hex = hex_u64(short);
+            keys.push(super::make::key_of_described([("compute", std::str::from_utf8(&hex).unwrap())].into_iter(), ""));
+        }
+        let compute = STAGES.iter().position(|&s| s == "compute").unwrap() as u8;
+        let mut body = vec![1, compute];
+        body.extend_from_slice(&short.to_le_bytes());
+        body.push(0);
+        list.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        list.extend_from_slice(&body);
+    }
+    std::fs::write(dir.join(FILE), list).unwrap();
+    std::fs::write(dir.join(SHADERS_FILE), shaders).unwrap();
+    keys
+}
+
 #[cfg(test)]
 fn parse(bytes: &[u8]) -> (Vec<Listed<'_>>, u64) {
     let mut records = Vec::new();

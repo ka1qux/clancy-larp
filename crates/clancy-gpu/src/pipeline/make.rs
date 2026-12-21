@@ -2316,6 +2316,9 @@ fn listed() {
     hold_drawn();
     let _ = HELD_FROM.set(Instant::now());
     HOLD.store(true, Ordering::Relaxed);
+    // A preload asked to run minimized (`CLANCY_PRELOAD_WINDOW`): from here the workers
+    // have the whole list, whatever the title does while its window is minimized.
+    crate::host::preload_minimize(crate::host::PreloadWindowStep::HoldBegan);
     let spawned = std::thread::Builder::new().name("clancy-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
@@ -2553,8 +2556,16 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 static FIRST_WAITING: AtomicU64 = AtomicU64::new(0);
 static FIRST_FINISHED: AtomicU64 = AtomicU64::new(0);
 
+/// Of [`FINISHED`]: those answered as not made (the host refused it, a
+/// program of it does not translate, `warm-bad.txt`, a panic, the compiler's
+/// crash): a preload's `failed` (`super::prepare`).
+static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+
 /// `p` left the queue made.
 fn finished(p: &Pending) {
+    if matches!(p.made.get(), Some(None)) {
+        NOT_MADE.fetch_add(1, Ordering::Relaxed);
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if p.first.swap(false, Ordering::Relaxed) {
         FIRST_FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -5182,17 +5193,82 @@ const MAX_GUARD_REPLACEMENTS: u64 = 4;
 /// hold at the menu is short. `CLANCY_PRELOAD_FLUSH_S` (default 120): how long
 /// it waits at most for the blob writer before leaving.
 fn preload_done(made: u64) {
+    if LEAVING.swap(true, Ordering::SeqCst) {
+        // A stop asked for ([`preload_stop`]) saves and ends the run.
+        loop {
+            std::thread::park();
+        }
+    }
+    let limit = Duration::from_secs(flush_limit_s(std::env::var("CLANCY_PRELOAD_FLUSH_S").ok().as_deref()));
+    let not_written = preload_save(limit);
+    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    super::prepare::publish_final(progress_now(), false);
+    clancy_core::logging::close();
+    std::process::exit(0);
+}
+
+/// A preload run's end: the list and the manifest saved, then the blobs'
+/// writer given at most `limit` to write what it has queued; the entries it
+/// did not write, which a later run makes again.
+fn preload_save(limit: Duration) -> u64 {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("CLANCY_PRELOAD_FLUSH_S").ok().as_deref()));
     let began = Instant::now();
     while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    // What the writer appended to the list meanwhile is in it; the manifest once more, for
+    // the pipelines made while it wrote.
+    super::blobs::save_created();
+    super::blobs::queued_writes()
+}
+
+/// A preload run is leaving ([`preload_done`] or [`preload_stop`]): only the
+/// first of them saves and ends the process.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// The launcher asked a preload run to stop (`super::prepare`, `prepare-stop`):
+/// what is made is saved as at the end ([`preload_save`]), and the run ends
+/// with [`super::prepare::EXIT_STOPPED`]. The pipelines still being made are
+/// left; a later run makes them. Returns at once if the run is already leaving.
+pub(super) fn preload_stop() {
+    if LEAVING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let made = FINISHED.load(Ordering::Relaxed);
+    tracing::info!(made, left = WAITING.load(Ordering::Relaxed), "pipelines: preload asked to stop (prepare-stop), saving what is made");
+    // The launcher ends the process 20 s after it asks: the writer gets a few seconds, not
+    // `CLANCY_PRELOAD_FLUSH_S`.
+    let limit = super::prepare::STOP_FLUSH.min(Duration::from_secs(flush_limit_s(std::env::var("CLANCY_PRELOAD_FLUSH_S").ok().as_deref())));
+    let not_written = preload_save(limit);
+    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload stopped, leaving");
+    super::prepare::publish_final(progress_now(), true);
     clancy_core::logging::close();
-    std::process::exit(0);
+    std::process::exit(super::prepare::EXIT_STOPPED);
+}
+
+/// Whether this run is a preload run (`CLANCY_PRELOAD`, [`preload_asked`]), read once.
+pub(crate) fn preload_run() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| preload_asked(std::env::var("CLANCY_PRELOAD").ok().as_deref()))
+}
+
+/// Where a preload run is (`super::prepare`): the pipelines made and those
+/// known so far ([`FINISHED`], and [`WAITING`] on top: the list's and the
+/// title's, quad mask variants included), those not made, and the phase.
+pub(super) fn progress_now() -> super::prepare::Progress {
+    let made = FINISHED.load(Ordering::Relaxed);
+    let phase = super::prepare::phase(
+        HELD_FROM.get().is_some(),
+        LISTED_QUEUED.load(Ordering::Relaxed),
+        LEAVING.load(Ordering::Relaxed),
+    );
+    super::prepare::Progress {
+        made,
+        total: made + WAITING.load(Ordering::Relaxed),
+        failed: NOT_MADE.load(Ordering::Relaxed),
+        phase,
+    }
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;

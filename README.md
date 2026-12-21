@@ -458,6 +458,7 @@ text and change nothing:
   prompts	1
   controls	1
   cost	1
+  preload_progress	1
   ```
 
   `shader_threads`: `CLANCY_SHADER_THREADS`, the most threads that prepare
@@ -466,7 +467,35 @@ text and change nothing:
   prompt looks the settings catalog offers; `controls`: the `controls-*`
   commands below (for the variables, see
   [docs/environment-variables.md](docs/environment-variables.md)); `cost`:
-  the settings catalog's `cost` lines.
+  the settings catalog's `cost` lines; `preload_progress`: the preload run's
+  progress and stop files and `preload-status`, below.
+- `clancy.exe preload-status [--data <dir>] [--cache <dir>]`: what a preload
+  run (`CLANCY_PRELOAD=1`) would make, from the cache's files alone, in a few
+  seconds and with no device (DXGI only lists the cards and their drivers).
+  `--data` and `--cache` stand for `CLANCY_DATA_DIR` and `CLANCY_CACHE_DIR`;
+  the pipelines' folder is then the one the game uses. Exit code 0 (1 when the
+  list cannot be read). It prints:
+
+  ```text
+  total	85012
+  pending	85012
+  reason	new-driver
+  scope	blobs-windows-v1-<card>-<driver>-plain
+  without_shader	0
+  ```
+
+  `total`: the listed pipelines a preload makes; `pending`: those without a
+  compiled blob for this card, its driver and this `clancy.exe`; `reason`:
+  `no-list`, `ready`, `partial`, `new-driver`, `new-card`, `new-build` (another
+  `clancy.exe` made the cache: every pipeline is gone through again, most found
+  on disk when the translations did not change), `no-adapter` or `wine` (both
+  count everything).
+- A preload run writes `<CLANCY_DATA_DIR>\logs\prepare-progress.txt` about once
+  a second, whole (a temporary file renamed over it): `made`, `total`, `phase`
+  (`listing`, `compiling`, `flushing`), `done` (`0`, `1` in its last write),
+  `failed` and `stopped`, a line each with a tab. A file
+  `<CLANCY_DATA_DIR>\logs\prepare-stop` makes it save what is made and leave
+  within a few seconds with exit code 79; the file is deleted.
 The launcher reads and writes the layer's settings through `clancy.exe`, so
 that it and the menu over the game (F10) never disagree. Each prints UTF-8, one
 record a line, its fields apart by tabs; `--lang <tag>` (`en`, `de`, `es`,

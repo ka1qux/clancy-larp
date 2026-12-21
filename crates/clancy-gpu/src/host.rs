@@ -3625,6 +3625,92 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     adapter_identity(&desc, &identity_name, driver, pix)
 }
 
+/// The blob folders' names (`pipeline::blobs::windows_scope`, plain mode) of
+/// this PC's hardware cards with their drivers, in the order the host
+/// device's choice tries them ([`select_host_adapter`]: high performance
+/// first), from DXGI alone: no device is made. For `clancy preload-status`.
+pub(crate) fn adapter_scopes() -> Vec<String> {
+    // SAFETY: the factory and plain queries of the adapters it lists.
+    let Ok(factory) = (unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }) else {
+        return Vec::new();
+    };
+    let mut scopes = Vec::new();
+    let mut idx = 0u32;
+    // SAFETY: as above.
+    while let Ok(adapter) = unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter3>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) } {
+        idx += 1;
+        // Software and remote adapters have no identity (`adapter_identity`).
+        if let Some(identity) = windows_pipeline_identity(&adapter, false) {
+            scopes.push(crate::pipeline::windows_scope(&identity));
+        }
+    }
+    scopes
+}
+
+/// The two moments a preload run's window may be minimized at
+/// ([`preload_minimize`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreloadWindowStep {
+    /// The swap chain is made on the title's window.
+    SwapChain,
+    /// The title created its first pipeline: the workers have the whole list.
+    HoldBegan,
+}
+
+/// `CLANCY_PRELOAD_WINDOW=minimized` (off unless set, and only in a preload
+/// run): the title's window is minimized, without being activated, once its
+/// swap chain is made and the title has created its first pipeline,
+/// whichever comes last: from then the workers make the whole list whatever
+/// the title does minimized. The window shows until then (a few seconds);
+/// it is never created hidden, as the title creates and shows it itself and
+/// its swap chain is made from it. The startup display mode
+/// (`CLANCY_DISPLAY_MODE`) is not applied to it. Not tried in the game yet.
+pub(crate) fn preload_minimize(step: PreloadWindowStep) {
+    use std::sync::atomic::AtomicBool;
+    static SWAP_CHAIN: AtomicBool = AtomicBool::new(false);
+    static HOLD: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if !preload_minimized() {
+        return;
+    }
+    match step {
+        PreloadWindowStep::SwapChain => SWAP_CHAIN.store(true, Ordering::SeqCst),
+        PreloadWindowStep::HoldBegan => HOLD.store(true, Ordering::SeqCst),
+    }
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if !SWAP_CHAIN.load(Ordering::SeqCst) || !HOLD.load(Ordering::SeqCst) || hwnd == 0 || DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // SAFETY: posted to the window's own thread; a window gone since makes it fail, harmlessly.
+    let shown = unsafe { ShowWindowAsync(HWND(hwnd as *mut _), SW_SHOWMINNOACTIVE) };
+    tracing::info!(posted = shown.as_bool(), "preload: the title's window minimized (CLANCY_PRELOAD_WINDOW=minimized)");
+}
+
+/// Whether a preload run's window is minimized ([`preload_minimize`]), read once.
+fn preload_minimized() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::pipeline::preload_run() && preload_window_minimized(std::env::var("CLANCY_PRELOAD_WINDOW").ok().as_deref())
+    })
+}
+
+/// `CLANCY_PRELOAD_WINDOW`'s value: `minimized` (any case, spaces around
+/// ignored) minimizes; anything else leaves the window as it is.
+fn preload_window_minimized(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("minimized"))
+}
+
+#[cfg(test)]
+#[test]
+fn only_minimized_minimizes_the_preload_window() {
+    for v in ["minimized", " Minimized ", "MINIMIZED"] {
+        assert!(preload_window_minimized(Some(v)), "{v:?}");
+    }
+    for v in [None, Some(""), Some("hidden"), Some("1"), Some("shown")] {
+        assert!(!preload_window_minimized(v), "{v:?}");
+    }
+}
+
 // A display-less adapter still has a stable DXGI description. Prefix it so
 // it cannot collide with a display path; the identity also hashes its PCI IDs.
 fn adapter_identity_name(
@@ -18764,6 +18850,7 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            preload_minimize(PreloadWindowStep::SwapChain);
             // Apply startup display mode (`CLANCY_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -18773,6 +18860,8 @@ impl Host {
                 .trim()
                 .to_ascii_lowercase();
             match display_mode.as_str() {
+                // A preload run's minimized window stays as the title made it (`preload_minimize`).
+                _ if preload_minimized() => {}
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),

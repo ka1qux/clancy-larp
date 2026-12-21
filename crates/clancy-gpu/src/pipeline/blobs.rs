@@ -79,6 +79,18 @@ pub(crate) struct WindowsIdentity {
     pub(crate) pix: bool,
 }
 
+/// The folder, under the pipelines' folder, of the blobs made on native
+/// Windows with `identity`: `blobs-windows-v1-<adapter>-<driver>-<mode>`.
+/// Also what `clancy preload-status` looks for (`super::prepare`).
+pub(crate) fn windows_scope(identity: &WindowsIdentity) -> String {
+    let adapter = blake3::Hash::from_bytes(identity.adapter);
+    let mode = if identity.pix { "pix" } else { "plain" };
+    format!("{WINDOWS_SCOPE_PREFIX}{adapter}-{:016x}-{mode}", identity.driver)
+}
+
+/// The start of every [`windows_scope`] folder's name.
+pub(crate) const WINDOWS_SCOPE_PREFIX: &str = "blobs-windows-v1-";
+
 static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
 
 /// Called once the native device and its capture mode have been selected.
@@ -251,11 +263,7 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
         let entries = match scope {
-            Scope::NativeWindows(Some(identity)) => {
-                let adapter = blake3::Hash::from_bytes(identity.adapter);
-                let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
-            }
+            Scope::NativeWindows(Some(identity)) => Some(root.join(windows_scope(&identity))),
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
@@ -1040,7 +1048,7 @@ fn path_of(dir: &Path, name: &str) -> PathBuf {
 /// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
 /// the first 16 bytes of its blake3 hash; the blob follows.
 const TAG: &[u8; 8] = b"VICBLOB1";
-const HEADER: usize = 8 + 8 + 16;
+pub(super) const HEADER: usize = 8 + 8 + 16;
 
 fn header(blob: &[u8]) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
