@@ -5,8 +5,10 @@
 //!   an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) before the D3D12 device or
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
-//!   With the DLSS INT8 package asked for with its frame generation (`CLANCY_DLSS_INT8`,
-//!   `CLANCY_DLSS_INT8_FG`), neither unlocker is used: the package makes the frames.
+//!   With the DLSS INT8 package making the generated frames (`CLANCY_DLSS_INT8`,
+//!   `CLANCY_DLSS_INT8_FG`), no unlocker is loaded by any way below (its own loader, a
+//!   `winmm.dll` beside `clancy.exe` that is the unlocker, an unlocker in `mods\`), and the
+//!   Streamline backend is picked for the package.
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<clancy-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\clancy\mods` (deduplicated by filename). Set `CLANCY_NO_MODS=1` to disable.
 //! - A `winmm.dll` proxy beside `clancy.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -18,6 +20,11 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether the DLSS INT8 package makes the generated frames this run ([`load_mfg`]): then no MFG
+/// Unlocker is loaded, by any of the ways of this module.
+static INT8_FRAMES: AtomicBool = AtomicBool::new(false);
 
 /// Non-system `winmm.dll` proxy loaded beside `clancy.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
@@ -208,11 +215,31 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: clancy_h
 /// requested, and picks the frame generation backend it works with
 /// ([`fg_choice`]).
 pub fn load_mfg() {
-    if !mfg_asked() {
+    use clancy_hle::dlssint8::Settled;
+    let asked = mfg_asked();
+    let named = std::env::var_os("CLANCY_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let int8 = clancy_hle::dlssint8::settle(asked, named, || clancy_hle::slfg::find_runtime().is_ok());
+    let int8_frames = matches!(int8, Settled::FrameGeneration { .. });
+    INT8_FRAMES.store(int8_frames, Ordering::Release);
+    match int8 {
+        Settled::FrameGeneration { streamline: true } => {
+            clancy_hle::slfg::prefer();
+            tracing::info!(
+                "frame generation: Streamline backend picked for the DLSS INT8 package's frame generation \
+                 (CLANCY_FG_BACKEND is not set)"
+            );
+        }
+        Settled::NeedsStreamline => tracing::warn!(
+            "DLSS INT8: its frame generation goes through Streamline, whose files were not found (put \
+             sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll in the streamline folder \
+             beside clancy.exe, or set CLANCY_STREAMLINE_DIR); the package runs without frame generation"
+        ),
+        _ => {}
+    }
+    if !asked {
         return;
     }
-    clancy_hle::dlssint8::note_unlocker_asked();
-    if clancy_hle::dlssint8::takes_frame_generation() {
+    if int8_frames {
         tracing::info!(
             "MFG Unlocker: not loaded; the DLSS INT8 package makes the generated frames (both hook NGX and fault \
              together at the first DLSS call; CLANCY_DLSS_INT8_FG=0 keeps the unlocker instead)"
@@ -442,11 +469,22 @@ pub fn load_mods() {
         }
     }
 
+    let int8_frames = INT8_FRAMES.load(Ordering::Acquire);
     for dll in dlls {
         let name = dll
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let file = dll.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if int8_frames
+            && unlocker_mod(&file, || crate::fgtools::identify(&dll) == Some(crate::fgtools::Tool::MfgUnlocker))
+        {
+            tracing::info!(
+                path = %dll.display(),
+                "mod not loaded: it is MFG Unlocker, and the DLSS INT8 package makes the generated frames"
+            );
+            continue;
+        }
         match load_library(&dll) {
             Ok(()) => {
                 tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
@@ -485,7 +523,9 @@ fn is_system_path(path: &str, system: &str) -> bool {
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+    };
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if clancy_hle::mfg::external_loaded() {
@@ -507,18 +547,32 @@ fn load_winmm(host_name: Option<&str>) {
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
         s.encode_wide().chain(Some(0)).collect()
     }
-    let beside = std::env::current_exe()
+    let found_beside = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|d| d.join("winmm.dll")))
         .filter(|p| p.is_file());
+    let int8_frames = INT8_FRAMES.load(Ordering::Acquire);
+    let unlocker = if int8_frames { crate::fgtools::found().unlocker.clone() } else { None };
+    let beside = winmm_beside(found_beside.clone(), unlocker.as_deref(), int8_frames);
+    if let Some(skipped) = found_beside.as_ref().filter(|_| beside.is_none()) {
+        tracing::info!(
+            path = %skipped.display(),
+            "winmm.dll beside clancy.exe is MFG Unlocker and the DLSS INT8 package makes the generated frames: \
+             Windows' own winmm.dll is loaded instead"
+        );
+    }
     let name = wide("winmm.dll".as_ref());
     // SAFETY: NUL-terminated name.
     let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
     let already = !module.is_null();
     if module.is_null() {
-        let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
-        // SAFETY: NUL-terminated path or name.
-        module = unsafe { LoadLibraryW(target.as_ptr()) };
+        module = match &beside {
+            // SAFETY: a NUL-terminated full path.
+            Some(path) => unsafe { LoadLibraryW(wide(path.as_os_str()).as_ptr()) },
+            // Windows' own, from System32 only: never a winmm.dll of the program's folder.
+            // SAFETY: a NUL-terminated name.
+            None => unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) },
+        };
     }
     if module.is_null() {
         tracing::warn!("winmm.dll did not load");
@@ -599,6 +653,47 @@ fn module_path_growing(buf: &mut [u16], mut get: impl FnMut(&mut [u16]) -> usize
         }
     }
     truncated
+}
+
+/// The `winmm.dll` beside `clancy.exe` that [`load_winmm`] loads (`beside`, if there is one),
+/// unless it is MFG Unlocker (`unlocker`, the one `fgtools` identified) while the DLSS INT8
+/// package makes the generated frames (`int8_frames`): then `None`, Windows' own.
+fn winmm_beside(beside: Option<PathBuf>, unlocker: Option<&Path>, int8_frames: bool) -> Option<PathBuf> {
+    beside.filter(|b| {
+        !(int8_frames && unlocker.is_some_and(|u| u.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())))
+    })
+}
+
+/// Whether the mod `file_name` is MFG Unlocker: by its name, else by its version resource
+/// (`identified`, read only when the name does not say).
+fn unlocker_mod(file_name: &str, identified: impl FnOnce() -> bool) -> bool {
+    file_name.eq_ignore_ascii_case("MFGUnlocker.dll") || identified()
+}
+
+#[cfg(test)]
+mod int8_tests {
+    use super::*;
+
+    #[test]
+    fn the_unlocker_beside_clancy_gives_way_to_the_int8_frames() {
+        let beside = PathBuf::from(r"C:\c\bin\winmm.dll");
+        let unlocker = PathBuf::from(r"c:\C\BIN\WINMM.DLL");
+        assert_eq!(winmm_beside(Some(beside.clone()), Some(&unlocker), true), None);
+        // Without the package's frames (CLANCY_DLSS_INT8_FG=0 too) the proxy is loaded as before.
+        assert_eq!(winmm_beside(Some(beside.clone()), Some(&unlocker), false), Some(beside.clone()));
+        // A winmm.dll that is not the unlocker (OptiScaler's, say) stays.
+        let elsewhere = PathBuf::from(r"C:\c\mfg\MFGUnlocker.dll");
+        assert_eq!(winmm_beside(Some(beside.clone()), Some(&elsewhere), true), Some(beside.clone()));
+        assert_eq!(winmm_beside(Some(beside.clone()), None, true), Some(beside));
+        assert_eq!(winmm_beside(None, Some(&unlocker), true), None);
+    }
+
+    #[test]
+    fn an_unlocker_in_mods_is_known_by_name_or_resource() {
+        assert!(unlocker_mod("mfgunlocker.DLL", || panic!("read")));
+        assert!(unlocker_mod("winmm.dll", || true));
+        assert!(!unlocker_mod("reshade.dll", || false));
+    }
 }
 
 #[cfg(test)]
