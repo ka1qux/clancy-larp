@@ -2827,7 +2827,7 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
 
 /// Pins the OS cursor to a 1×1 clip at the client centre while captured.
 /// Full-client `ClipCursor` lets the pointer ride the edges and stalls relative
-/// Raw Input deltas; centre-lock matches FPS relative-mouse behaviour (#1063).
+/// Raw Input deltas; centre-lock matches FPS relative-mouse behaviour.
 #[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, SetCursorPos};
