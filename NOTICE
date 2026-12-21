@@ -883,6 +883,15 @@ code came from:
   (crates/clancy-gpu/src/mips.rs burst, CLANCY_TEXTURE_HELPERS; here
   through the make-ahead cell, with fewer helpers on six cores). Its other
   zoom change (mip views versioned apart from buffer memory) was not taken.
+- Darner (https://git.gtahub.st/TrustNo1/Darner), commits 92e049cd, 46b69a1e
+  and 641fcacf by trustno1-coder, GPL-3.0-or-later, in 2.0: under a shop's
+  menu opened at the wheel the keys read as in any menu, and Ctrl goes back
+  under the phone; which HUD components show the phone, its camera and the
+  menus; the log of the HUD components that change (CLANCY_LOG_HUD)
+  (crates/clancy-hle/src/mousehook.rs, src/modules/gameinput/mouse/
+  wheel_menu.rs, CLANCY_WHEEL_MENU_KEYS). Here gas and brake stay under the
+  phone, keys held as a menu opens or closes wait for their next press, and
+  its two other menu flags were not taken.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
