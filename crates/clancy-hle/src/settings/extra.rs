@@ -151,6 +151,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("CLANCY_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("CLANCY_NO_ADVISOR") },
+    Start { key: "perf_warnings", store: Store::Menu, values: ON_OFF, first: Some("CLANCY_PERF_WARNINGS") },
     Start {
         key: "panel_shown",
         store: Store::Menu,
@@ -237,7 +238,7 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::FlightMouse => true,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "perf_warnings"
         ) || o.key.starts_with("panel_")
             || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
@@ -517,6 +518,12 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // At once: the panels read it at their next painting.
         clancy_gpu::overlay::panels::set(o.key, value);
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
+    if o.key == "perf_warnings" {
+        // At once: the warnings' thread looks at the switch each second.
+        clancy_gpu::overlay::warnings::set_on(value != "0");
+        println!("settings       menu: perf_warnings -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_trigger_strength" {

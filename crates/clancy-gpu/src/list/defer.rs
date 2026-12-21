@@ -890,6 +890,7 @@ impl Pool {
     }
 
     fn serve(&self) {
+        crate::overlay::warnings::note_recording_thread();
         loop {
             let core = {
                 let mut lists = lock(&self.lists);

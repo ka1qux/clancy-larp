@@ -447,6 +447,15 @@ fn in_play(now: u64, last: u64, since: u64) -> bool {
     last != 0 && since != 0 && now.saturating_sub(last) <= PLAY_GAP_MS && now.saturating_sub(since) >= PLAY_SETTLE_MS
 }
 
+/// How long the title has been in play without a break ([`in_play`]: no loading screen, menu or
+/// cut scene), in milliseconds: 0 while it is not in play, `None` where its tick is not hooked.
+pub(crate) fn played_for_ms() -> Option<u64> {
+    TICK_HOOKED.load(Relaxed).then(|| {
+        let (now, last, since) = (now_ms(), LAST_TICK_MS.load(Relaxed), PLAY_SINCE_MS.load(Relaxed));
+        if in_play(now, last, since) { now - since } else { 0 }
+    })
+}
+
 /// The pass callback of the title's frame reset (`+0x577d3c0`) is guarded
 /// ([`pass_states_may_remake`] is called at its entry).
 static PASS_GUARDED: AtomicBool = AtomicBool::new(false);

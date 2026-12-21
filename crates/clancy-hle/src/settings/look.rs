@@ -114,7 +114,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.hud",
         &[
-            ("look.section.indicators", &["+advisor"]),
+            ("look.section.indicators", &["+advisor", "+perf_warnings"]),
             (
                 "look.section.panels",
                 &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],

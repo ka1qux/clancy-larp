@@ -146,6 +146,12 @@ pub fn setting_rate(rate: u32) {
     }
 }
 
+/// The frame-rate cap the clock runs at now, in frames a second (the title's interval, or the
+/// settings' cap over it): the performance warnings' "at the cap".
+pub(crate) fn cap_fps() -> f32 {
+    1.0 / clock_interval().as_secs_f32().max(1e-6)
+}
+
 /// The clock's interval now (a sixtieth before the title set one).
 fn clock_interval() -> Duration {
     clock().as_ref().map_or(SIXTIETH, |c| c.interval)

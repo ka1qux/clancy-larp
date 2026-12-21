@@ -1055,6 +1055,12 @@ pub(crate) fn small_card_switch(name: &'static str, cell: &std::sync::OnceLock<b
     })
 }
 
+/// Whether the streaming pressure thins textures on this card ([`pressure_on`]): the performance
+/// warnings' VRAM card waits for it to have thinned all it can.
+pub(crate) fn pressure_thins() -> bool {
+    pressure_on()
+}
+
 /// Whether the streaming pressure may thin far textures past the card's target: on by default on
 /// a small card, where it holds the card's use down at the price of less detail in far textures
 /// (the user's choice for 8 GB cards), off on a larger one ([`small_card_switch`],

@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 193] = [
+const RUNTIME_ONLY: [&str; 194] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -275,6 +275,9 @@ const RUNTIME_ONLY: [&str; 193] = [
     "CLANCY_PANEL_COLOR",
     "CLANCY_PANEL_SMALL_DETAIL",
     "CLANCY_NO_ADVISOR",
+    // The performance warnings (`crate::overlay::warnings`): cards over the
+    // frame and lines in the log.
+    "CLANCY_PERF_WARNINGS",
     "CLANCY_STRETCH",
     "CLANCY_DISPLAY_MODE",
     "CLANCY_BORDERLESS",
@@ -1170,7 +1173,7 @@ mod tests {
             "CLANCY_SESSION_WATCH", "CLANCY_CONSTANT_HEAP_WATCH", "CLANCY_CONSTANT_HEAP_TAIL", "CLANCY_POOL48", "CLANCY_POOL48_SCRATCH", "CLANCY_RESIDENCY_PRIORITY", "CLANCY_RESIDENCY_ALIAS_POOL",
             "CLANCY_TITLE_MEMORY", "CLANCY_SKIP_INTRO", "CLANCY_SKIP_BINK", "CLANCY_PERF_OVERLAY",
             "CLANCY_PANEL_SCALE", "CLANCY_PANEL_CORNER", "CLANCY_PANEL_OPACITY", "CLANCY_PANEL_COLOR",
-            "CLANCY_PANEL_SMALL_DETAIL", "CLANCY_NO_ADVISOR", "CLANCY_STRETCH", "CLANCY_DISPLAY_MODE",
+            "CLANCY_PANEL_SMALL_DETAIL", "CLANCY_NO_ADVISOR", "CLANCY_PERF_WARNINGS", "CLANCY_STRETCH", "CLANCY_DISPLAY_MODE",
             "CLANCY_BORDERLESS", "CLANCY_DS_TRIGGERS", "CLANCY_DS_TRIGGER_STRENGTH", "CLANCY_DS_LIGHTBAR",
             "CLANCY_DS_HAPTICS", "CLANCY_HAPTICS_GAIN_DB",
         ];

@@ -1572,6 +1572,12 @@ pub(crate) use make::{
     worker_load, world_phases_built,
 };
 
+/// The folder compiled pipelines are kept in, if any (the performance warnings look at its
+/// drive's free space).
+pub(crate) fn pipeline_cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
+
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
