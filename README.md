@@ -385,7 +385,7 @@ flowchart LR
 
 | Crate | Role |
 |---|---|
-| `apps/clancy` | Command-line front end: `run`, `inspect`, `census`, shader tools, `zip-logs` |
+| `apps/clancy` | Command-line front end: `run`, `inspect`, `census`, shader tools, `zip-logs`, `capabilities` |
 | `clancy-loader` | Runs the title's original x86-64 image natively inside the process |
 | `clancy-hle` | The Xbox system API surface the title imports |
 | `clancy-gpu` | D3D12.X command streams and GPU memory, translated onto host D3D12 |
@@ -435,6 +435,29 @@ clancy.exe run '<game folder>\game_scarlett_master.exe' --execute --console seri
 Useful options: `--console series-s`, `--stream-budget <MB>`. Every switch is
 in [docs/environment-variables.md](docs/environment-variables.md); the batch
 files in [docs/launchers](docs/launchers) are ready-made examples.
+
+### Commands for the launcher
+
+The launcher asks `clancy.exe` a few things with commands that print plain
+text and change nothing:
+
+- `clancy.exe adapter`: the graphics card the layer runs on (name, memory in
+  MiB, vendor id and its checks, separated by tabs).
+- `clancy.exe settings-catalog`: the options of the F10 menu, with their files
+  and values.
+- `clancy.exe shader-key`: the translator's version the shader cache keys on.
+- `clancy.exe capabilities`: what this build can do, one line per feature in
+  UTF-8, its name and the version of what the launcher may ask of it separated
+  by a tab; the launcher shows or hides each section by it. Exit code 0. This
+  version prints:
+
+  ```text
+  shader_threads	1
+  ```
+
+  `shader_threads`: `CLANCY_SHADER_THREADS`, the most threads that prepare
+  shaders and pipelines (see
+  [docs/environment-variables.md](docs/environment-variables.md)).
 
 ## Troubleshooting
 
