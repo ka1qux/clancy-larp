@@ -1220,8 +1220,10 @@ pub struct RecordPool {
     pub region_size: usize,
     /// Arena sizes whose free tail after the records was verified.
     pub seen: &'static [usize],
-    /// The title's count of records, and the most a frame's list of records
-    /// let go of holds.
+    /// The title's count of records, and the most the pool is given: a
+    /// thousand under the 40,000 entries of a frame's list of records let go
+    /// of, which has no bound check (a margin against an index let go of
+    /// twice).
     pub stock: usize,
     pub most: usize,
     /// In the taker, after its lock is given back: `mov [rsi], eax; mov
@@ -2414,7 +2416,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             region_size: 0x77A_EB18,
             seen: &[49_283_072],
             stock: 20_000,
-            most: 40_000,
+            most: 39_000,
             // mov [rsi], eax; mov rax, rdi.
             taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
             // Then vmovups ymm0, [rip+..]; vmovups [rdi+10h], ymm0;
@@ -2860,8 +2862,11 @@ mod tests {
         let events = hooks(hash).and_then(|h| h.heap_events).expect("1.0.2.1 heap events");
         let r = events.record_pool;
         assert_eq!((r.stock, r.record), (20_000, 48));
-        // The list at +0x8F71F50: an eight-byte header, then 4 bytes an entry.
-        assert_eq!(8 + r.most * 4, 0x2_7108);
+        // The list at +0x8F71F50: an eight-byte header, then 4 bytes an
+        // entry; the pool stays a thousand under it.
+        let list = (0x2_7108 - 8) / 4;
+        assert_eq!(list, 40_000);
+        assert!(r.most + 1_000 <= list, "a margin under a frame's list");
         assert!(r.most < 0x1_FFFF, "all 17 bits set end the free list");
         assert!(r.most * r.record <= 0x5F_FFFF, "the maker's most bytes");
         let [op, rel @ ..] = r.laid_out.bytes;

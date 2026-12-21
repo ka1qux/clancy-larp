@@ -17,8 +17,14 @@
 //! when the arena is one whose free tail was verified and the larger pool
 //! fits in it. The arena's size is the title's: the records take some of
 //! its unused tail. `CLANCY_POOL48` names the count, from the title's
-//! 20,000 to 40,000, the most a frame's list of records let go of holds
-//! (`0` keeps the title's).
+//! 20,000 to 39,000 (`0` keeps the title's). A frame's list of the records
+//! let go of holds 40,000 entries and has no bound check; a pool of 39,000
+//! keeps a thousand entries of margin, against an index the title would let
+//! go of twice.
+
+/// The words every line about the pool's size starts with, to find them in
+/// the log.
+const SIZE_LINE: &str = "graphics records: pool size:";
 //!
 //! A thread of ours counts the records taken (a byte each in the title's
 //! pool, copied through the kernel, which fails without a fault where a
@@ -86,13 +92,13 @@ pub(crate) unsafe fn as_read(base: usize, r: &RecordPool) -> Result<(), String> 
 /// guarded. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     let Some(r) = clancy_game::hooks::hooks(blake3_hex).and_then(|h| h.heap_events).map(|e| e.record_pool) else {
-        tracing::debug!("graphics records: no record pool for this build; the title's, unguarded");
+        tracing::info!("{SIZE_LINE} growth refused, the title's (no record pool for this build); a taker with no record is not guarded");
         return;
     };
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; a read of its code.
     if let Err(e) = unsafe { as_read(base, &r) } {
-        tracing::warn!("graphics records: the pool is left as the title has it: {e}");
+        tracing::warn!("{SIZE_LINE} growth refused, the title's (the code is not as read: {e}); a taker with no record is not guarded");
         return;
     }
     watch(base, r);
@@ -110,7 +116,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         // and the shadow space take 8 + 8 + 32 bytes, so `full` is entered
         // with rsp % 16 == 8.
         if let Err(e) = unsafe { clancy_loader::call_stub(base + r.taken.rva, r.taken.entry, &stub) } {
-            tracing::warn!("graphics records: no scratch for a taker with no record ({e}); the title's pool size kept");
+            tracing::warn!("{SIZE_LINE} growth refused, the title's (no scratch for a taker with no record: {e})");
             return;
         }
     }
@@ -119,7 +125,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("graphics records: {note}");
     }
     if count == r.stock {
-        tracing::info!("graphics records: the title's pool of {} records ({SWITCH})", r.stock);
+        tracing::info!("{SIZE_LINE} the title's {} records ({SWITCH})", r.stock);
         return;
     }
     if POOL.set((r, count)).is_err() {
@@ -128,7 +134,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     // SAFETY: the call compared above, to the layout, which returns to it,
     // before any title code runs; the cookie is this image's base.
     if let Err(e) = unsafe { clancy_loader::call_after(base + r.laid_out.rva, &r.laid_out.bytes, laid_out, base) } {
-        tracing::warn!("graphics records: the title's pool size kept ({e})");
+        tracing::warn!("{SIZE_LINE} growth refused, the title's (the layout's call not hooked: {e})");
     }
 }
 
@@ -156,18 +162,19 @@ fn laid_out(_: usize, base: usize) {
         let read = |rva| ((base + rva) as *const usize).read_volatile();
         let size = (base + r.bytes) as *mut u32;
         let old = size.read_volatile();
-        let region_size = read(r.region_size);
-        match grown_bytes(&r, count, read(r.records), old, read(r.region), region_size) {
+        let (records, region, region_size) = (read(r.records), read(r.region), read(r.region_size));
+        match grown_bytes(&r, count, records, old, region, region_size) {
             Some(new) => {
                 size.write_volatile(new);
                 tracing::info!(
-                    "graphics records: the pool made {count} records, from the title's {} ({} KiB more of the first graphics arena's unused tail)",
+                    "{SIZE_LINE} grown from {} to {count} records ({old} to {new} bytes), last in the first graphics arena ({region_size} bytes at {region:#x}, {} KiB more of its unused tail)",
                     r.stock,
                     (new - old) >> 10
                 );
             }
-            None => tracing::warn!(
-                "graphics records: the title's pool size kept: the layout is not one verified ({old} bytes of records, an arena of {region_size} bytes)"
+            None => tracing::info!(
+                "{SIZE_LINE} growth refused, the title's {} records: the layout is not one verified ({old} bytes of records at {records:#x}, an arena of {region_size} bytes at {region:#x})",
+                r.stock
             ),
         }
     }
@@ -479,12 +486,12 @@ mod tests {
         let r = pool();
         let read = |value: Option<&str>| records(value, r.stock, r.most);
         for value in [None, Some(""), Some("  ")] {
-            assert_eq!(read(value), (40_000, None), "{value:?}");
+            assert_eq!(read(value), (39_000, None), "{value:?}");
         }
         assert_eq!(read(Some("0")), (20_000, None));
         assert_eq!(read(Some("30000")), (30_000, None));
-        assert_eq!(read(Some(" 40000 ")), (40_000, None));
-        for (value, count) in [("80000", 40_000), ("1", 20_000), ("lots", 40_000), ("-3", 40_000)] {
+        assert_eq!(read(Some(" 39000 ")), (39_000, None));
+        for (value, count) in [("40000", 39_000), ("80000", 39_000), ("1", 20_000), ("lots", 39_000), ("-3", 39_000)] {
             let (n, note) = read(Some(value));
             assert_eq!(n, count, "{value}");
             assert!(note.is_some(), "{value}");
@@ -497,7 +504,7 @@ mod tests {
     fn an_arena_not_verified_keeps_the_titles_size() {
         let r = pool();
         let grow = |size| grown_bytes(&r, r.most, 0x50FD_0000, 960_000, 0x4EBD_0000, size);
-        assert_eq!(grow(49_283_072), Some(1_920_000));
+        assert_eq!(grow(49_283_072), Some(1_872_000));
         assert_eq!(grow(49_283_073), None);
         assert_eq!(grow(0), None);
     }
@@ -507,11 +514,11 @@ mod tests {
         let r = pool();
         let region = 0x4EBD_0000;
         let exact = 49_283_072;
-        let records = region + exact - 1_920_000;
+        let records = region + exact - 1_872_000;
         let grow = |bytes, size| grown_bytes(&r, r.most, records, bytes, region, size);
-        assert_eq!(grow(960_000, exact), Some(1_920_000));
+        assert_eq!(grow(960_000, exact), Some(1_872_000));
         assert_eq!(grown_bytes(&r, r.most, records + 1, 960_000, region, exact), None, "past the arena's end");
-        for bytes in [0, 959_999, 960_048, 1_920_000] {
+        for bytes in [0, 959_999, 960_048, 1_872_000] {
             assert_eq!(grow(bytes, exact), None, "{bytes} bytes: not the title's size");
         }
         assert_eq!(grown_bytes(&r, r.most, usize::MAX - exact + 1, 960_000, usize::MAX - exact + 1, exact), None);
