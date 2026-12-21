@@ -274,6 +274,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clancy-core",
+ "clancy-formats",
  "clancy-game",
  "clancy-gpu",
  "clancy-hle",

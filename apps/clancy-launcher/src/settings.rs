@@ -17,6 +17,10 @@ pub const PRIORITY_VERSION: &str = "1";
 /// button), where before 1.9.2 it closed by default.
 pub const STAY_VERSION: &str = "1";
 
+/// The weather fix is on by default since 2.0; settings saved before (with no `weather_version`) are
+/// turned on once, and a choice made after that stays ([`crate::play::turn_weather_on_once`]).
+pub const WEATHER_VERSION: &str = "1";
+
 /// Every key with its default, in the order they are written.
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("ui_language", ""),
@@ -56,7 +60,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("first_person", "off"),
     ("perf_panel", "off"),
     ("audio_lock", "auto"),
-    ("weather_fix", "off"),
+    ("weather_fix", "on"),
+    ("weather_version", WEATHER_VERSION),
     ("cache_dir", ""),
     ("data_dir", ""),
     ("cache_old_seen", "0"),
@@ -83,12 +88,19 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("reco_version", ""),
     ("driver_dismissed", ""),
     ("shaders_seen", ""),
+    // What the shaders were last prepared for (`version|shader key|driver`, [`crate::preload::Prepared`]),
+    // and whether PLAY's question before its first preparation was answered yes.
+    ("prepared_for", ""),
+    ("prepare_asked", ""),
+    ("prepare_tries", ""),
     ("rebar_seen", ""),
     // The notes shown once in a box (the first visit of their page), then as a page's note:
     // their names, comma separated.
     ("notes_seen", ""),
     ("save_backup", "on"),
     ("memory_check", "on"),
+    // PLAY prepares the shaders first after an update, a clean install or another driver (Support).
+    ("prepare_auto", "on"),
     ("close_on_play", "off"),
     ("stay_version", STAY_VERSION),
     ("last_tab", "game"),
@@ -106,6 +118,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 /// kept by the caller); the language of the launcher and the hidden keys are not touched.
 pub const RESET_KEEPS: &[&str] = &[
     "ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version", "notes_seen", "prev_version",
+    "prepared_for", "prepare_asked", "prepare_tries",
+    "weather_version",
 ];
 
 /// The default of `key`; `None` for a key the launcher does not keep.
@@ -145,6 +159,7 @@ impl Settings {
         let mut prompts_version = None;
         let mut priority_version = None;
         let mut stay_version = None;
+        let (mut known, mut weather_version) = (false, false);
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -161,7 +176,13 @@ impl Settings {
             if key == "stay_version" {
                 stay_version = Some(value.trim());
             }
+            known |= default_of(key).is_some();
+            weather_version |= key == "weather_version";
             s.set(key, value.trim());
+        }
+        // Saved before 2.0: no version of it, for the window to turn it on once.
+        if known && !weather_version {
+            s.set("weather_version", "");
         }
         // Written before 1.7.4 (see [`PROMPTS_VERSION`]): `xbox`, the old default, becomes `auto`.
         if prompts_version != Some(PROMPTS_VERSION) {
@@ -281,6 +302,18 @@ mod tests {
     }
 
     #[test]
+    fn a_file_from_before_the_weather_fixs_default_says_so() {
+        let new = Settings::default();
+        assert!(new.on("weather_fix") && new.get("weather_version") == WEATHER_VERSION);
+        let old = Settings::parse("weather_fix = off\r\n");
+        assert!(!old.on("weather_fix") && old.get("weather_version").is_empty());
+        // Turned off since: kept.
+        let mut s = Settings::default();
+        s.set("weather_fix", "off");
+        assert_eq!(Settings::parse(&s.text()), s);
+    }
+
+    #[test]
     fn a_keys_default_is_found_by_its_name() {
         assert_eq!(default_of("upscaler"), Some("fsr native"));
         assert_eq!(default_of("priority"), Some("on"));
@@ -302,5 +335,20 @@ mod tests {
         assert_eq!(s.get("crash_seen"), "42");
         assert_eq!(s.get("ui_language"), "pt");
         assert_eq!(s.get("game_dir"), "C:\\g");
+    }
+
+    #[test]
+    fn the_shaders_are_prepared_by_default_and_what_was_prepared_outlives_a_reset() {
+        let mut s = Settings::default();
+        assert!(s.on("prepare_auto"));
+        assert_eq!(s.get("prepared_for"), "");
+        s.set("prepare_auto", "off");
+        s.set("prepared_for", "2.0.0|manifest 0123abcd.3|32.0.15.6094");
+        s.set("prepare_asked", "1");
+        let back = Settings::parse(&s.text());
+        assert_eq!(back, s);
+        s.reset("C:\\g");
+        assert!(s.on("prepare_auto"));
+        assert_eq!((s.get("prepared_for"), s.get("prepare_asked")), ("2.0.0|manifest 0123abcd.3|32.0.15.6094", "1"));
     }
 }
