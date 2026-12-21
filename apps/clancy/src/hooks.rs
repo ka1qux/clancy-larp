@@ -2731,30 +2731,6 @@ pub fn hair_tile_shadows(blake3_hex: &str, base: usize) {
     }
 }
 
-/// `CLANCY_SAVE_PLAIN`: the title's question "is a save of this kind signed and encrypted?"
-/// (`clancy_game::hooks::Hooks::save_plain`) answered no for the story's kind in the image at
-/// `base`, if it is a build we have it for: story saves are then written plain (no
-/// `0x80`/`0x100` flags, no padding, no signature); the other kind it encrypts (9) stays
-/// encrypted. Off unless asked. Reading needs no patch: the title decrypts a save only when
-/// its own flags say it is encrypted, so plain saves (an imported one, or one written with this
-/// on) and encrypted ones load either way. Call before the title runs.
-pub fn save_plain(blake3_hex: &str, base: usize) {
-    if !clancy_core::switch::on("CLANCY_SAVE_PLAIN") {
-        return;
-    }
-    let Some(p) = clancy_game::hooks::hooks(blake3_hex).and_then(|h| h.save_plain.as_ref()) else {
-        tracing::warn!("hook: none for this build (plain saves): CLANCY_SAVE_PLAIN does nothing");
-        return;
-    };
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
-    // runs yet; `patch` compares the whole function first. The function is a leaf entered only
-    // at its first byte; the bytes after the new `ret` are never run.
-    match unsafe { clancy_loader::patch(base + p.rva, p.old, p.new) } {
-        Ok(()) => tracing::info!("hook: story saves are written without encryption (CLANCY_SAVE_PLAIN)"),
-        Err(e) => tracing::warn!("hook: plain saves at title+{:#x} not patched: {e}", p.rva),
-    }
-}
-
 /// The originals of the title's four density getters (`clancy_game::hooks::Population`).
 static PEDS: AtomicUsize = AtomicUsize::new(0);
 static SCENARIO_PEDS: AtomicUsize = AtomicUsize::new(0);

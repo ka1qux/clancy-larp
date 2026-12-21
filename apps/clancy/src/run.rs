@@ -321,7 +321,6 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::title_guards(&hash, image.base());
     crate::hooks::hair_tile_shadows(&hash, image.base());
-    crate::hooks::save_plain(&hash, image.base());
     // Job workers woken at the main thread's joins (`CLANCY_JOIN_WAKE`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::joinwake::install(&hash, image.base()) };

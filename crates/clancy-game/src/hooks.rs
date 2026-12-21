@@ -1501,17 +1501,6 @@ pub struct Hooks {
     /// say and jumps there, the block's other bytes left as they were
     /// (`apps/clancy` `hooks::hair_tile_shadows`, `CLANCY_HAIR_TILE_SHADOWS`).
     pub hair_tile_shadows: Option<Load>,
-    /// `save_should_encrypt(kind) -> bool` (`dec ecx; test ecx, ~8; sete al;
-    /// ret`): whether a save of the header's kind is signed and encrypted,
-    /// yes for kinds 1 (the story) and 9. Its five callers all write saves:
-    /// the header's flags (`0x80`, `0x100`) are set by it, the block is
-    /// encrypted by it, and two save routines reserve and fill the
-    /// signature's room by it. Reading goes by the flags in the file, not
-    /// by this. `new` answers yes for kind 9 alone (`cmp ecx, 9; sete al;
-    /// ret`, the rest of the function's 12 bytes made `int3`): story saves are
-    /// then written plain, the other kind as before (`apps/clancy`
-    /// `hooks::save_plain`, `CLANCY_SAVE_PLAIN`).
-    pub save_plain: Option<Load>,
     /// The queue the render thread hands its parallel render phases to the
     /// recording threads through (`apps/clancy` `phase_order`,
     /// `CLANCY_SUBRENDER_ORDER` and `CLANCY_SUBRENDER_BOOST`).
@@ -2577,11 +2566,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             0x8B, 0x9A, 0x08, 0x8B, 0x45, 0xF0, 0x0F, 0xB6, 0xC9, 0x83, 0xE1, 0x01, 0xC1, 0xE1, 0x1C, 0xEB, 0x05,
         ],
     }),
-    save_plain: Some(Load {
-        rva: 0x28D_0D60,
-        old: &[0xFF, 0xC9, 0xF7, 0xC1, 0xF7, 0xFF, 0xFF, 0xFF, 0x0F, 0x94, 0xC0, 0xC3],
-        new: &[0x83, 0xF9, 0x09, 0x0F, 0x94, 0xC0, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC],
-    }),
     // The allocator's own loads name the globals: the unit count (+0xF9F0A),
     // the word count (+0xF9F21), the words (+0xF9F28), the heap's first byte
     // (+0xFA093). The heap's start (+0x5ACF100) stores the heap and its size
@@ -2781,31 +2765,6 @@ mod tests {
         assert_eq!(p.rva + p.old.len() + p.old[34] as usize, meet);
         // The title's own flags-off path (the `je`) meets there too, five bytes on.
         assert_eq!(p.rva + 9 + p.old[8] as usize + 5, meet);
-    }
-
-    /// The plain saves' patch: the whole function, `dec ecx; test ecx, ~8;
-    /// sete al; ret` (yes for kinds 1 and 9), becomes `cmp ecx, 9; sete al;
-    /// ret`: no for the story (kind 1), the rest as it was.
-    #[test]
-    fn the_plain_save_patch_answers_no_for_the_story_alone() {
-        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
-            .and_then(|h| h.save_plain)
-            .expect("the build's entry");
-        assert_eq!(p.old.len(), p.new.len());
-        assert_eq!(p.old[..2], [0xFF, 0xC9], "dec ecx");
-        assert_eq!(p.old[2..4], [0xF7, 0xC1], "test ecx, imm32");
-        assert_eq!(i32::from_le_bytes(p.old[4..8].try_into().unwrap()), !8);
-        assert_eq!(p.old[8..], [0x0F, 0x94, 0xC0, 0xC3], "sete al; ret");
-        assert_eq!(p.new[..3], [0x83, 0xF9, 0x09], "cmp ecx, 9");
-        assert_eq!(p.new[3..7], [0x0F, 0x94, 0xC0, 0xC3], "sete al; ret");
-        assert!(p.new[7..].iter().all(|&b| b == 0xCC));
-        // What each answers, for every kind the title passes (and others).
-        let original = |kind: u32| kind.wrapping_sub(1) & !8 == 0;
-        let patched = |kind: u32| kind == 9;
-        assert_eq!((0..16).filter(|&k| original(k)).collect::<Vec<_>>(), [1, 9]);
-        for kind in (0..64).chain([u32::MAX, 0x8000_0009]) {
-            assert_eq!(patched(kind), original(kind) && kind != 1, "kind {kind:#x}");
-        }
     }
 
     /// The phase queue's call sites call what the table says they call: a
