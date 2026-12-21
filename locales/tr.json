@@ -243,7 +243,7 @@
         "look.start.fg_backend.label": "Kare üretimi ritmi",
         "look.start.fixed": "Ortam veya komut satırı tarafından sabitlendi: burada değiştirilmez.",
         "look.start.fixed_by": "{0} ile sabitlendi: menü seçimi kullanılmaz.",
-        "look.start.flight_mouse.about": "Uçak veya helikopterin pilot koltuğunda fare kamera yerine yunuslama ve yatışı kontrol eder; uçuş tuşları çalışmaya devam eder. Uçuş tuşları gerekir (Classic veya Modern PC).",
+        "look.start.flight_mouse.about": "Uçak, helikopter veya zeplinin pilot koltuğunda fare kamera yerine yunuslama ve yatışı kontrol eder; uçuş tuşları çalışmaya devam eder. Uçuş tuşları gerekir: Klasik PC ve Modern PC'de vardır; onlarsız bir Özel profil ne tuşlarla ne fareyle uçar (sıfırlayın ya da Klasik PC veya Modern PC'yi seçin).",
         "look.start.flight_mouse.label": "Fareyle uç (pilot koltuğu)",
         "look.start.graphics_preset.about": "Geri alınabilir bir grafik profili uygular: Ultra Performance yükseltme ve iki kademe düşük doku ayrıntısı. Çözünürlük, kare oluşturma, bellek bütçeleri ve diğer ayarlar değişmez. Uygulamak veya önceki değerleri geri yüklemek için A tuşuna basın.",
         "look.start.graphics_preset.label": "Performans profili",

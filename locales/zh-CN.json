@@ -246,7 +246,7 @@
         "look.start.fg_backend.label": "帧生成节奏",
         "look.start.fixed": "已由环境变量或命令行固定：此处不更改。",
         "look.start.fixed_by": "已由 {0} 固定：不使用菜单中的选择。",
-        "look.start.flight_mouse.about": "在飞机或直升机的驾驶座上，鼠标控制俯仰和横滚，而不是镜头；飞行按键照常可用。需要飞行按键（Classic 或 Modern PC）。",
+        "look.start.flight_mouse.about": "在飞机、直升机或飞艇的驾驶座上，鼠标控制俯仰和横滚，而不是镜头；飞行按键照常可用。需要飞行按键：经典 PC 和现代 PC 都有；没有飞行按键的自定义配置既不能用按键也不能用鼠标驾驶（请重置，或选择经典 PC 或现代 PC）。",
         "look.start.flight_mouse.label": "用鼠标驾驶（驾驶座）",
         "look.start.graphics_preset.about": "应用可撤销的图形性能预设：超高性能缩放，并将纹理细节降低两级。不会更改分辨率、帧生成、显存预算或其他设置。按 A 应用预设或恢复之前的数值。",
         "look.start.graphics_preset.label": "性能预设",

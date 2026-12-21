@@ -1331,7 +1331,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let flight_mouse = custom
             .get("flight_mouse")
             .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("CLANCY_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+            .unwrap_or_else(flight_mouse_default);
         let wheel_radial_panels = custom
             .get("wheel_radial_panels")
             .map(|v| on_off(v))
@@ -1544,6 +1544,14 @@ pub(crate) fn flight_mouse() -> bool {
     FLIGHT_MOUSE.load(Ordering::Relaxed)
 }
 
+/// `flight_mouse` when `controls.ini` has no line: `CLANCY_FLIGHT_MOUSE`, else off.
+fn flight_mouse_default() -> bool {
+    std::env::var("CLANCY_FLIGHT_MOUSE").is_ok_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    })
+}
+
 /// Sets `flight_mouse` (F10): at once, and saved to `controls.ini`.
 pub(crate) fn set_flight_mouse(on: bool) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
@@ -1676,6 +1684,7 @@ pub(crate) struct ControlsImport {
     pub(crate) wheel_invert: Option<bool>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
     pub(crate) keyboard_driving: Option<bool>,
+    pub(crate) flight_mouse: Option<bool>,
     /// Control key and its checked key text, or `None` to restore the default.
     pub(crate) binds: Vec<(&'static str, Option<String>)>,
 }
@@ -1691,6 +1700,7 @@ impl ControlsImport {
             self.wheel_invert.is_some(),
             self.vehicle_auto_center.is_some(),
             self.keyboard_driving.is_some(),
+            self.flight_mouse.is_some(),
         ]
         .into_iter()
         .filter(|&b| b)
@@ -1747,6 +1757,12 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             let val = if on { "1" } else { "0" };
             s.entries.insert("keyboard_driving".to_owned(), val.to_owned());
             s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
+        }
+        if let Some(on) = c.flight_mouse {
+            FLIGHT_MOUSE.store(on, Ordering::Relaxed);
+            let val = if on { "1" } else { "0" };
+            s.entries.insert("flight_mouse".to_owned(), val.to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, "flight_mouse", &[], val);
         }
         for (key, value) in &c.binds {
             let Some((key, aliases)) = binding_spec(key) else { continue };
@@ -2283,6 +2299,8 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.wheel_invert = false;
         s.vehicle_auto_center = default_vehicle_auto_center();
         s.enabled = controls_mode() != ControlsMode::Pad;
+        // The file loses its `flight_mouse` line: the mouse flies as a file without one says.
+        FLIGHT_MOUSE.store(flight_mouse_default(), Ordering::Relaxed);
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
     })

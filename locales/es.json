@@ -244,7 +244,7 @@
         "look.start.fg_backend.label": "Reparto de la generación de fotogramas",
         "look.start.fixed": "Fijado por el entorno o la línea de órdenes: aquí no se cambia.",
         "look.start.fixed_by": "Fijado por {0}: no se usa la elección del menú.",
-        "look.start.flight_mouse.about": "En el asiento del piloto de un avión o helicóptero, el ratón controla el cabeceo y el alabeo en lugar de la cámara; las teclas de vuelo siguen funcionando. Requiere las teclas de vuelo (Classic o Modern PC).",
+        "look.start.flight_mouse.about": "En el asiento del piloto de un avión, helicóptero o dirigible, el ratón controla el cabeceo y el alabeo en lugar de la cámara; las teclas de vuelo siguen funcionando. Necesita las teclas de vuelo: PC clásico y PC moderno las tienen; un perfil Personalizado sin ellas no vuela ni con teclas ni con el ratón (restablécelo o elige PC clásico o PC moderno).",
         "look.start.flight_mouse.label": "Volar con el ratón (asiento del piloto)",
         "look.start.graphics_preset.about": "Aplica un perfil gráfico reversible: escalado Ultra Performance y texturas dos niveles más bajas. No cambia la resolución, la generación de fotogramas, los presupuestos de memoria ni otros ajustes. Pulsa A para aplicar o restaurar los valores anteriores.",
         "look.start.graphics_preset.label": "Perfil de rendimiento",

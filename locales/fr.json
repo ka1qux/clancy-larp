@@ -246,7 +246,7 @@
         "look.start.fg_backend.label": "Rythme de la génération d’images",
         "look.start.fixed": "Fixé par l’environnement ou la ligne de commande : non modifié ici.",
         "look.start.fixed_by": "Fixé par {0} : le choix du menu n’est pas utilisé.",
-        "look.start.flight_mouse.about": "Aux commandes d'un avion ou d'un hélicoptère, la souris gère le tangage et le roulis au lieu de la caméra ; les touches de vol restent actives. Nécessite les touches de vol (Classic ou Modern PC).",
+        "look.start.flight_mouse.about": "Aux commandes d'un avion, d'un hélicoptère ou d'un dirigeable, la souris gère le tangage et le roulis au lieu de la caméra ; les touches de vol restent actives. Il faut les touches de vol : PC classique et PC moderne les ont ; un profil Personnalisé sans elles ne vole ni au clavier ni à la souris (réinitialisez-le ou choisissez PC classique ou PC moderne).",
         "look.start.flight_mouse.label": "Piloter à la souris (siège du pilote)",
         "look.start.graphics_preset.about": "Applique un préréglage graphique réversible : mise à l’échelle Ultra Performance et textures deux niveaux plus bas. La résolution, la génération d’images, les budgets mémoire et les autres réglages restent inchangés. Appuyez sur A pour appliquer ou restaurer les valeurs précédentes.",
         "look.start.graphics_preset.label": "Préréglage de performances",

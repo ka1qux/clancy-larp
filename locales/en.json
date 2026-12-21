@@ -243,7 +243,7 @@
         "look.start.fg_backend.label": "Frame generation pacing",
         "look.start.fixed": "Fixed by the environment or the command line: not changed here.",
         "look.start.fixed_by": "Fixed by {0}: the menu’s choice is not used.",
-        "look.start.flight_mouse.about": "In the pilot's seat of a plane or helicopter the mouse moves the nose (pitch and roll) instead of the camera; the flight keys keep working. Needs the flight keys (Classic or Modern PC).",
+        "look.start.flight_mouse.about": "In the pilot's seat of a plane, helicopter or blimp the mouse moves the nose (pitch and roll) instead of the camera; the flight keys keep working. It needs the flight keys: Classic PC and Modern PC have them, a Custom profile without them flies by neither keys nor mouse (reset it, or choose Classic PC or Modern PC).",
         "look.start.flight_mouse.label": "Fly with the mouse (pilot seat)",
         "look.start.graphics_preset.about": "Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.",
         "look.start.graphics_preset.label": "Performance preset",

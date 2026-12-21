@@ -1942,6 +1942,13 @@ pub(super) mod tests {
             for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto", "flight_mouse = 1"] {
                 assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
             }
+            // Reset to defaults takes the line away, and the row and the mouse follow at once.
+            if std::env::var_os("CLANCY_FLIGHT_MOUSE").is_none() {
+                mouse::reset_defaults().unwrap();
+                assert!(!mouse::flight_mouse());
+                assert!(selection(s, start("flight_mouse").unwrap()).selected(0));
+                assert!(!std::fs::read_to_string(path).unwrap().contains("flight_mouse"));
+            }
         });
     }
 

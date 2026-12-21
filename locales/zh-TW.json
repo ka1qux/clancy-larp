@@ -245,7 +245,7 @@
         "look.start.fg_backend.label": "影格生成節奏",
         "look.start.fixed": "已由環境變數或命令列固定：此處不變更。",
         "look.start.fixed_by": "已由 {0} 固定：不使用選單中的選擇。",
-        "look.start.flight_mouse.about": "在飛機或直升機的駕駛座上，滑鼠控制俯仰與橫滾，而非鏡頭；飛行按鍵照常可用。需要飛行按鍵（Classic 或 Modern PC）。",
+        "look.start.flight_mouse.about": "在飛機、直升機或飛船的駕駛座上，滑鼠控制俯仰與橫滾，而非鏡頭；飛行按鍵照常可用。需要飛行按鍵：經典 PC 與現代 PC 都有；沒有飛行按鍵的自訂設定檔既不能用按鍵也不能用滑鼠駕駛（請重設，或選擇經典 PC 或現代 PC）。",
         "look.start.flight_mouse.label": "用滑鼠駕駛（駕駛座）",
         "look.start.graphics_preset.about": "套用可復原的圖形效能預設：超高效能縮放，並將材質細節降低兩級。不會變更解析度、影格生成、記憶體預算或其他設定。按 A 套用預設或還原先前的數值。",
         "look.start.graphics_preset.label": "效能預設",

@@ -246,7 +246,7 @@
         "look.start.fg_backend.label": "Takt der Bildgenerierung",
         "look.start.fixed": "Durch Umgebung oder Befehlszeile festgelegt: hier nicht geändert.",
         "look.start.fixed_by": "Durch {0} festgelegt: die Wahl im Menü wird nicht verwendet.",
-        "look.start.flight_mouse.about": "Auf dem Pilotensitz eines Flugzeugs oder Hubschraubers steuert die Maus Nicken und Rollen statt der Kamera; die Flugtasten funktionieren weiter. Braucht die Flugtasten (Classic oder Modern PC).",
+        "look.start.flight_mouse.about": "Auf dem Pilotensitz eines Flugzeugs, Hubschraubers oder Luftschiffs steuert die Maus Nicken und Rollen statt der Kamera; die Flugtasten funktionieren weiter. Dafür braucht es die Flugtasten: Klassischer PC und Moderner PC haben sie, ein Profil Benutzerdefiniert ohne sie fliegt weder mit Tasten noch mit der Maus (zurücksetzen oder Klassischer PC bzw. Moderner PC wählen).",
         "look.start.flight_mouse.label": "Mit der Maus fliegen (Pilotensitz)",
         "look.start.graphics_preset.about": "Wendet ein umkehrbares Grafikprofil an: Upscaling-Modus Ultra Performance und Texturdetails zwei Stufen niedriger. Auflösung, Frame Generation, Speicherbudgets und andere Einstellungen bleiben unverändert. A wendet an oder stellt die vorherigen Werte wieder her.",
         "look.start.graphics_preset.label": "Leistungsprofil",
