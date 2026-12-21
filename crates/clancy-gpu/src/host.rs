@@ -8589,6 +8589,49 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
 }
 
 #[cfg(test)]
+mod unlock_around_tests {
+    use super::unlock_around;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn the_wait_runs_once_with_or_without_the_lock() {
+        for ahead in [true, false] {
+            let lock = Mutex::new(());
+            let mut waits = 0;
+            unlock_around(lock.lock().unwrap(), ahead, || {
+                waits += 1;
+                assert_eq!(lock.try_lock().is_ok(), ahead);
+            });
+            assert_eq!(waits, 1);
+            assert!(lock.try_lock().is_ok());
+        }
+    }
+
+    /// Two submitting threads: what each sends is put in order under the
+    /// lock, so the one that takes it during the other's wait is behind it,
+    /// and the first sends again only once its wait has ended.
+    #[test]
+    fn a_submission_made_during_the_wait_is_behind_the_waiting_one() {
+        let sent = Mutex::new(Vec::new());
+        let (landed, lands) = mpsc::channel();
+        std::thread::scope(|threads| {
+            let mut held = sent.lock().unwrap();
+            held.push("first");
+            threads.spawn(|| {
+                sent.lock().unwrap().push("other queue");
+                landed.send(()).unwrap();
+            });
+            // The other's submission is what ends this wait: with the lock
+            // held it would never end.
+            unlock_around(held, true, || lands.recv_timeout(Duration::from_secs(10)).unwrap());
+            sent.lock().unwrap().push("second");
+        });
+        assert_eq!(*sent.lock().unwrap(), ["first", "other queue", "second"]);
+    }
+}
+
+#[cfg(test)]
 mod late_signal_tests {
     use super::{Late, Line, settle_late_signal};
     use crate::object::{self, S_OK, This};
@@ -8881,6 +8924,32 @@ fn warm_plane_pipelines() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    line_wait(why, true, done);
+}
+
+/// Lets go of the submission lock `held` ahead of `wait` (`ahead`) or
+/// behind it.
+///
+/// Ahead is as good for the order of submissions: the caller's lists are on
+/// the queue and in the line of flights already, both done under the lock,
+/// so whoever takes it next comes behind them either way; and the caller
+/// itself goes on (to its next submission, a signal, its return to the
+/// title) only after `wait`, as before. What ends the wait, the thread that
+/// lands flights, never takes the lock.
+fn unlock_around<G>(held: G, ahead: bool, wait: impl FnOnce()) {
+    if ahead {
+        drop(held);
+        wait();
+    } else {
+        wait();
+        drop(held);
+    }
+}
+
+/// [`relay_wait`], by a caller that holds the submission lock (`locked`) or
+/// has let it go: only the first stops the clock of the lock's holder
+/// ([`working`]), which may be another thread's by now.
+fn line_wait(why: usize, locked: bool, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
@@ -8890,7 +8959,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if line.line.iter().any(|item| matches!(item, Late::Run(f) if f.queue == crate::queues::COMPUTE)) {
         crate::queues::settled();
     }
-    let was_working = working(false);
+    let was_working = locked && working(false);
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
@@ -8901,7 +8970,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     drop(line);
     drop(zone);
     stood(waiting);
-    working(was_working);
+    if locked {
+        working(was_working);
+    }
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
@@ -12700,16 +12771,19 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
-        if most {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
-        } else {
+        if !most {
             LINE_MOVED.notify_one();
         }
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
+        let ahead = crate::perf_flags::most_wait_unlocked();
+        unlock_around(submitted, ahead, || {
+            if most {
+                // Until there are fewer, not until there are none.
+                line_wait(WHY_MOST, !ahead, |line| line.lists < LATE_MOST);
+            }
+        });
     }
 
     /// Runs `list`, a closed list of frame generation's

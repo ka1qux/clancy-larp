@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 197] = [
+const RUNTIME_ONLY: [&str; 198] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -510,6 +510,9 @@ const RUNTIME_ONLY: [&str; 197] = [
     // Whether the settings menu and the pipelines' progress are 2.0's painted cards
     // (`crate::overlay::cards`): what the overlay draws, not the title's pipelines.
     "CLANCY_MENU_CARD",
+    // Whether a submission waits for fewer lists in the air without the submission lock
+    // (`crate::perf_flags`): how submissions wait, not a pipeline.
+    "CLANCY_MOST_WAIT_UNLOCKED",
     // Whether a pipeline nobody asked for is let go during a present (`crate::warm_release`):
     // when one is released, not how it is made.
     "CLANCY_PRESENT_RELEASE_TURN",
