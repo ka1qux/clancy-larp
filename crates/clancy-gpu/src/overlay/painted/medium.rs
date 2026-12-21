@@ -30,12 +30,12 @@ const GRAPH_H: f32 = 50.0;
 // The palette (sRGB), the small panel's too: greys for labels, white for values, Clancy's red for
 // the name and the unit of the rate, green, amber and red only for states.
 pub(super) const WHITE: [u8; 3] = [242, 243, 246];
-const SOFT: [u8; 3] = [196, 200, 208];
+pub(super) const SOFT: [u8; 3] = [196, 200, 208];
 pub(super) const LABEL: [u8; 3] = [148, 153, 162];
 pub(super) const QUIET: [u8; 3] = [116, 121, 131];
 pub(super) const ACCENT: [u8; 3] = [229, 57, 53];
 pub(super) const GREEN: [u8; 3] = [102, 187, 106];
-const AMBER: [u8; 3] = [255, 179, 64];
+pub(super) const AMBER: [u8; 3] = [255, 179, 64];
 const RED: [u8; 3] = [239, 83, 80];
 /// The graph's colour while frames come evenly.
 const CALM: [u8; 3] = [112, 196, 152];
@@ -784,7 +784,7 @@ pub(super) fn paint(f: &Figures, height: u32, widest: &mut f32) -> Canvas {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::overlay::perf::{Pools, Vram};
 
@@ -793,7 +793,7 @@ mod tests {
 
     /// Figures as a run with frame generation, an upscaler and the card's memory well used gives
     /// them: the same each time, so the card can be looked at without the game.
-    fn sample() -> Figures {
+    pub(in crate::overlay) fn sample() -> Figures {
         // A steady 72 fps with a little jitter, two hitches and a slow patch.
         let times: Vec<f32> = (0..120)
             .map(|i| {

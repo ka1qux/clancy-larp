@@ -9,6 +9,8 @@
 
 mod canvas;
 mod medium;
+pub mod menu;
+pub(crate) mod notice;
 mod paint;
 mod small;
 
@@ -310,8 +312,17 @@ fn shows(strip: Strip) -> super::Painter {
 /// panels' previews.
 #[cfg(test)]
 fn over_a_scene(w: u32, h: u32, card: &canvas::Canvas) -> Vec<[u8; 3]> {
+    let at = super::panels::place((card.w, card.h), (w, h), (14 * h).div_ceil(941));
+    let mut px = a_scene(w, h);
+    lay_over(&mut px, w, h, card, at);
+    px
+}
+
+/// A picture like a game's (a bright sky, a dark ground) `w` by `h`.
+#[cfg(test)]
+fn a_scene(w: u32, h: u32) -> Vec<[u8; 3]> {
     use medium::mix;
-    let mut px: Vec<[u8; 3]> = (0..w * h)
+    (0..w * h)
         .map(|i| {
             let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
             if y < 0.55 {
@@ -322,9 +333,13 @@ fn over_a_scene(w: u32, h: u32, card: &canvas::Canvas) -> Vec<[u8; 3]> {
                 mix([92, 84, 70], [28, 30, 26], t + 0.1 * (x * 23.0).sin())
             }
         })
-        .collect();
+        .collect()
+}
+
+/// `card` blended over `px` (`w` by `h`) with its corner at `(x0, y0)`, as the overlay's pass does.
+#[cfg(test)]
+fn lay_over(px: &mut [[u8; 3]], w: u32, h: u32, card: &canvas::Canvas, (x0, y0): (u32, u32)) {
     let shown = straight(&card.px);
-    let (x0, y0) = super::panels::place((card.w, card.h), (w, h), (14 * h).div_ceil(941));
     for y in 0..card.h.min(h - y0) {
         for x in 0..card.w.min(w - x0) {
             let [r, g, b, a] = shown[(y * card.w + x) as usize];
@@ -333,7 +348,6 @@ fn over_a_scene(w: u32, h: u32, card: &canvas::Canvas) -> Vec<[u8; 3]> {
             *d = [blend(d[0], r), blend(d[1], g), blend(d[2], b)];
         }
     }
-    px
 }
 
 #[cfg(test)]
@@ -374,6 +388,100 @@ mod tests {
         let mut r = recorder_with(200);
         r.minute[0].1 = 90.0;
         assert_eq!(r.snapshot(2000.0, 0).low1_fps, 20.0);
+    }
+
+    /// The settings menu's card and the pipelines' progress card over a scene, at the screens'
+    /// sizes, painted by the code the game paints them with: the menu with a row picked and
+    /// another under the pointer, with a list of values open, with the reset question, in a
+    /// larger text, and the progress loading and compiling. Written as PNG files into the folder
+    /// `CLANCY_OVERLAY_PREVIEW` names (nothing is written without it).
+    #[test]
+    #[ignore = "writes pictures to look at: CLANCY_OVERLAY_PREVIEW=<folder> cargo test -p clancy-gpu overlay_cards_preview -- --ignored"]
+    fn overlay_cards_preview() {
+        let Some(dir) = std::env::var_os("CLANCY_OVERLAY_PREVIEW") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("the folder");
+        let write = |name: String, w: u32, h: u32, px: &[[u8; 3]]| {
+            let raw: Vec<u8> = px.iter().flatten().copied().collect();
+            std::fs::write(dir.join(name), crate::capture::png_rgb(w, h, &raw)).expect("written");
+        };
+        let base = menu::tests::sample();
+        let mut choosing = base.clone();
+        choosing.choosing = Some(2);
+        choosing.hover = Some(menu::Hit::Choice(3));
+        let mut asking = base.clone();
+        asking.ask_reset = true;
+        asking.hover = Some(menu::Hit::Reset(1));
+        let mut larger = base.clone();
+        larger.text = 1.25;
+        larger.hover = Some(menu::Hit::Arrow(3, true));
+        let mut scrolled = base.clone();
+        scrolled.tab = 4;
+        scrolled.picked = 25;
+        scrolled.help_title = "EXPORT SETTINGS".into();
+        scrolled.pad = true;
+        scrolled.hover = Some(menu::Hit::Tab(6));
+        let menus = [("f10", &base), ("f10-list", &choosing), ("f10-reset", &asking), ("f10-text-large", &larger), ("f10-pad-scrolled", &scrolled)];
+        for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for (name, m) in menus {
+                let (card, _) = menu::paint(m, (w, h));
+                let mut px = a_scene(w, h);
+                let at = super::super::anchored(super::super::Anchor::Right, (card.w, card.h), (w, h));
+                lay_over(&mut px, w, h, &card, at);
+                write(format!("{name}-{w}x{h}.png"), w, h, &px);
+            }
+            for (name, made, of, loading) in [("pipelines-compiling", 1873u64, 4210u64, false), ("pipelines-loading", 46016, 84251, true)] {
+                let card = notice::paint(made, of, loading, h);
+                let mut px = a_scene(w, h);
+                let at = super::super::anchored(super::super::Anchor::Top, (card.w, card.h), (w, h));
+                lay_over(&mut px, w, h, &card, at);
+                write(format!("{name}-{w}x{h}.png"), w, h, &px);
+            }
+        }
+    }
+
+    /// The time to paint the menu's card against the medium performance panel's (which the
+    /// performance panel paints four times a second, the menu at each change), and the pixels
+    /// each blends over the frame at each present; printed (`--nocapture`), and the menu's no
+    /// more than three times the panel's.
+    #[test]
+    #[ignore = "a measure: cargo test --release -p clancy-gpu overlay_cards_cost -- --ignored --nocapture"]
+    fn overlay_cards_cost() {
+        fn best(mut f: impl FnMut()) -> f64 {
+            f();
+            (0..15)
+                .map(|_| {
+                    let t = Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::MAX, f64::min)
+        }
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+            let m = menu::tests::sample();
+            let figures = medium::tests::sample();
+            let mut menu_px = 0;
+            let mut panel_px = 0;
+            let menu_ms = best(|| {
+                let (c, _) = menu::paint(&m, (w, h));
+                menu_px = c.w * c.h;
+                std::hint::black_box(straight(&c.px));
+            });
+            let panel_ms = best(|| {
+                let c = medium::paint(&figures, h, &mut 0.0);
+                panel_px = c.w * c.h;
+                std::hint::black_box(straight(&c.px));
+            });
+            let notice_ms = best(|| {
+                std::hint::black_box(straight(&notice::paint(1873, 4210, false, h).px));
+            });
+            println!(
+                "{w}x{h}: menu card {menu_ms:.2} ms, {menu_px} px blended; medium panel {panel_ms:.2} ms, {panel_px} px; progress {notice_ms:.2} ms"
+            );
+            assert!(menu_ms < panel_ms * 3.0, "{menu_ms} against {panel_ms}");
+        }
     }
 
     /// The panel over a grey picture, at several screens' sizes, written where

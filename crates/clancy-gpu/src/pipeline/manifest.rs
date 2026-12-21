@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 177] = [
+const RUNTIME_ONLY: [&str; 178] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -467,6 +467,9 @@ const RUNTIME_ONLY: [&str; 177] = [
     // pipeline made later (`super::release_code`): the same code, by its BLAKE3, or the
     // same bindings; memory, not how a pipeline is described.
     "CLANCY_RELEASE_SHADER_CODE",
+    // Whether the settings menu and the pipelines' progress are 2.0's painted cards
+    // (`crate::overlay::cards`): what the overlay draws, not the title's pipelines.
+    "CLANCY_MENU_CARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

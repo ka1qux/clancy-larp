@@ -20,6 +20,11 @@ mod sensors;
 mod painted;
 pub mod panels;
 
+/// The settings menu (F10) as a painted card at the right of the output, with the mouse
+/// (`painted/menu.rs`); and whether the menu and the pipelines' progress are painted cards.
+pub use painted::menu as card;
+pub(crate) use painted::notice;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -167,11 +172,89 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
-/// What a place shows: a panel of text, or a picture painted by its owner.
+/// What a place shows: a panel of text, or a picture painted by its owner and where it goes.
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
-    Painted(Painter),
+    Painted(Painter, Anchor),
+}
+
+/// Where a painted picture is put on the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    /// In the middle.
+    Centre,
+    /// Against the right edge, a margin from it, in the middle of the height (the menu's card).
+    Right,
+    /// In the middle of the top, a margin below it (the pipelines' progress card).
+    Top,
+    /// In the corner the panels' menu chose (the performance panels).
+    Corner,
+}
+
+/// The margin a painted card keeps from the output's edges: 14 pixels of a screen 941 high.
+fn card_margin(height: u32) -> u32 {
+    (14 * height).div_ceil(941)
+}
+
+/// Where a picture `(w, h)` goes on an output `(width, height)` as `anchor` says.
+fn anchored(anchor: Anchor, (w, h): (u32, u32), (width, height): (u32, u32)) -> (u32, u32) {
+    let margin = card_margin(height);
+    let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
+    match anchor {
+        Anchor::Centre => (room_x / 2, room_y / 2),
+        Anchor::Right => (room_x.saturating_sub(margin), room_y / 2),
+        Anchor::Top => (room_x / 2, margin.min(room_y)),
+        Anchor::Corner => panels::place((w, h), (width, height), margin),
+    }
+}
+
+/// The output's size at the last present that drew a panel, as `width << 32 | height` (0: none).
+static OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+/// The output's size the panels were last drawn on, if any were.
+pub fn output() -> Option<(u32, u32)> {
+    match OUTPUT.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some(((v >> 32) as u32, v as u32)),
+    }
+}
+
+/// Where the picture in the middle was last put: the output's size, its corner and its size there
+/// (after the window's squeeze), for the mouse over the menu's card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    pub output: (u32, u32),
+    pub at: (u32, u32),
+    pub size: (u32, u32),
+}
+
+static PLACED: Mutex<Option<Placed>> = Mutex::new(None);
+
+/// Where the picture in the middle was last put, while one shows.
+pub fn placed() -> Option<Placed> {
+    if !SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire) {
+        return None;
+    }
+    *PLACED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the settings menu and the pipelines' progress are the painted cards of 2.0
+/// (`CLANCY_MENU_CARD`, on unless `0`, `off` or `false`): the menu at the right of the output with
+/// the mouse, the progress a card at the top. Off, both are as in 1.x.
+pub fn cards() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = cards_from(std::env::var("CLANCY_MENU_CARD").ok().as_deref());
+        if !on {
+            tracing::info!("overlay: the 1.x settings menu and pipelines' progress (CLANCY_MENU_CARD=0)");
+        }
+        on
+    });
+    *ON
+}
+
+fn cards_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -210,7 +293,19 @@ pub fn show(panel: Panel) {
 /// Shows in the middle, from the next present on, the picture `painter`
 /// paints for the output (called again on each show and output change).
 pub fn show_painted(painter: Painter) {
-    put_content(Place::Middle, Content::Painted(painter));
+    put_content(Place::Middle, Content::Painted(painter, Anchor::Centre));
+}
+
+/// Shows in the middle of the right edge, from the next present on, the picture `painter` paints
+/// (the menu's card).
+pub(crate) fn show_painted_right(painter: Painter) {
+    put_content(Place::Middle, Content::Painted(painter, Anchor::Right));
+}
+
+/// Shows in the middle of the top, from the next present on, the picture `painter` paints (the
+/// pipelines' progress card).
+pub(crate) fn show_painted_at_top(painter: Painter) {
+    put_content(Place::Top, Content::Painted(painter, Anchor::Top));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -220,7 +315,7 @@ pub fn hide() {
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
 pub(crate) fn show_painted_in_corner(painter: Painter) {
-    put_content(Place::Corner, Content::Painted(painter));
+    put_content(Place::Corner, Content::Painted(painter, Anchor::Corner));
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
@@ -634,7 +729,7 @@ fn picture(
     output: (u32, u32),
     squeeze_by: (f32, f32),
     draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+) -> Option<(u64, Picture, u32, Option<Anchor>)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -646,16 +741,16 @@ fn picture(
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
-            Some((number, picture, inset))
+            Some((number, picture, inset, None))
         }
-        Content::Painted(paint) => {
+        Content::Painted(paint, anchor) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0, Some(anchor)))
         }
     }
 }
@@ -933,7 +1028,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Anchor, Look, PLACES, Panel, Place, SLOTS, Texel, anchored, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -948,6 +1043,8 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// Where a painted picture goes (none: a panel of text, at its place's own).
+        anchor: Option<Anchor>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -992,6 +1089,7 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        super::OUTPUT.store((u64::from(width) << 32) | u64::from(height), std::sync::atomic::Ordering::Relaxed);
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
@@ -1018,7 +1116,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, anchor: None });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1036,7 +1134,8 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        if let Some((number, picture, inset, anchor)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+            d.anchor = anchor;
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1088,11 +1187,16 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+        let (x, y) = match (place, d.anchor) {
+            (_, Some(anchor)) => anchored(anchor, (f.Width, f.Height), (width, height)),
+            (Place::Middle, None) => ((width - f.Width) / 2, (height - f.Height) / 2),
+            (Place::Corner, None) => super::panels::place((f.Width, f.Height), (width, height), inset),
+            (Place::Top, None) => ((width - f.Width) / 2, inset),
         };
+        if place == Place::Middle {
+            *super::PLACED.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(super::Placed { output: (width, height), at: (x, y), size: (f.Width, f.Height) });
+        }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1129,10 +1233,12 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
-        };
+        let anchor = d.anchor.unwrap_or(if place == Place::Corner { Anchor::Corner } else { Anchor::Centre });
+        let at = anchored(anchor, (f.Width, f.Height), (width, height));
+        if place == Place::Middle {
+            *super::PLACED.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(super::Placed { output: (width, height), at, size: (f.Width, f.Height) });
+        }
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }
