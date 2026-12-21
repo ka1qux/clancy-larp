@@ -19,6 +19,10 @@ pub const DLSS_INT8: &str = "dlss_int8";
 /// lacks (`preload-status`) and stops when asked (`logs\prepare-stop`): [`crate::preload`].
 pub const PRELOAD_PROGRESS: &str = "preload_progress";
 
+/// A story save of a PlayStation 5 or an Xbox brought into the game's (`save-import`):
+/// [`crate::saveimport`].
+pub const SAVE_IMPORT: &str = "save_import";
+
 /// The features of a `clancy.exe` and the version of each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Caps {

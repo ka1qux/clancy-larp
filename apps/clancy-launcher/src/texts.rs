@@ -350,6 +350,25 @@ mod tests {
     }
 
     #[test]
+    fn the_console_save_texts_are_in_every_language() {
+        let keys = [
+            "csave", "csave_ask", "csave_autosave", "csave_bringing", "csave_done", "csave_e_backup", "csave_e_bad", "csave_e_full", "csave_e_none", "csave_e_other", "csave_e_read", "csave_e_sealed",
+            "csave_e_zip", "csave_folder", "csave_kept", "csave_looking", "csave_note", "csave_note_more", "csave_pick", "csave_skipped", "csave_wait",
+        ];
+        for lang in Lang::ALL {
+            let limit = if matches!(lang, Lang::ZhCn | Lang::ZhTw) { 60 } else { 115 };
+            for key in keys {
+                let t = table(lang).get(key).copied().unwrap_or("");
+                assert!(!t.trim().is_empty(), "{}: {key}", lang.code());
+                // "Folder..." is Polish too.
+                assert!(lang == Lang::En || key == "csave_folder" || t != table(Lang::En)[key], "{}: {key} is English's", lang.code());
+            }
+            let note = table(lang)["csave_note"];
+            assert!(note.chars().count() <= limit, "{}: csave_note is {} characters", lang.code(), note.chars().count());
+        }
+    }
+
+    #[test]
     fn every_backslash_is_an_escape() {
         // A lone backslash is eaten (`logs\prepare.log` showed as `logsprepare.log`): a path's
         // is written `\\`.

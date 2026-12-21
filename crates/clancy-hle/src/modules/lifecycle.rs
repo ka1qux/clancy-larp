@@ -307,6 +307,10 @@ extern "system" fn window_proc(
         end_title(why, Box::new(|| {}));
         return 0;
     }
+    // A preload run's window, kept minimized: opened by the player alone.
+    if clancy_gpu::preloadwindow::message(hwnd, message, wparam) {
+        return 0;
+    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and

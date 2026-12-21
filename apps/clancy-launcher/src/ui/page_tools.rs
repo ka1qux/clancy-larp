@@ -301,6 +301,18 @@ impl App {
                 act = "import";
             }
         });
+        // A save of a PlayStation 5 or an Xbox, where clancy.exe takes one.
+        if self.has_cap(caps::SAVE_IMPORT) {
+            let why = self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None });
+            card_help(ui, self.t("csave"), self.help_of("csave_note", None), why, |ui| {
+                if button(ui, self.t("csave_file"), false, bw, 32.0).clicked() {
+                    act = "console_file";
+                }
+                if button(ui, self.t("csave_folder"), false, bw, 32.0).clicked() {
+                    act = "console_folder";
+                }
+            });
+        }
         // The shader caches: Clancy's (this version's and the old ones'), the driver's, and the
         // preparation of the shaders.
         head(ui, self.t("grp_cache"), false);
@@ -456,6 +468,18 @@ impl App {
                         let _ = tx.send(paths::pick_folder(&title, &start, false));
                     });
                     self.folder_rx = Some((rx, "import"));
+                }
+            }
+            "console_file" | "console_folder" => {
+                if self.game_running_here() {
+                    self.say(self.t("m_close_game"), Kind::Warning);
+                } else if self.title_data().is_some() && !self.picking() {
+                    let (tx, rx) = channel();
+                    let (title, folder) = (self.t("csave_pick").to_owned(), act == "console_folder");
+                    std::thread::spawn(move || {
+                        let _ = tx.send(if folder { paths::pick_folder(&title, "", false) } else { paths::pick_any_file(&title) });
+                    });
+                    self.folder_rx = Some((rx, "console_save"));
                 }
             }
             "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),

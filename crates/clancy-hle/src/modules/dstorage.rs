@@ -18,7 +18,9 @@
 //!
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
-//! there when not ([`store`]); every other request is decoded.
+//! there when not ([`store`]). A plain zlib request may be served from
+//! the bytes the same request decoded to a little earlier, kept in memory
+//! ([`inflate_cache`]); every other request is decoded.
 //! Diagnostics builds count the requests and their time ([`stats`]); every
 //! build counts their waits (`clancy_gpu::streamwait`). What is done while
 //! requests are late, on request: [`catchup`].
@@ -41,6 +43,7 @@ use clancy_gpu::mips::Destination;
 mod catchup;
 mod destinations;
 mod inflate;
+mod inflate_cache;
 mod stats;
 mod store;
 
@@ -301,6 +304,9 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// This open's number, of all opens of the run: what the decoded zlib
+    /// kept in memory knows the file by ([`inflate_cache`]).
+    open: u64,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
@@ -373,8 +379,10 @@ impl File {
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         let side_by_side = seeks == Some(false) && side_by_side_reads();
         let path = path_of(&file);
+        static OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         File {
             file,
+            open: OPENS.fetch_add(1, Ordering::Relaxed),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(!side_by_side),
             id,
@@ -1716,6 +1724,24 @@ fn execute_once(request: &Request, into: Option<&Destination>) -> Result<Served,
         }
         return written.map(|()| Served::Plain).map_err(|hr| fail(hr, "copying"));
     }
+    // Decoded zlib kept in memory: a plain zlib request decoded a little
+    // earlier is copied from there, with no read and no inflate.
+    let reuse = if bc == 0 { inflate_cache::look(request) } else { None };
+    if let Some(inflate_cache::Reuse::Hit(hit)) = &reuse {
+        let n = hit.bytes.len().min(size);
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&hit.bytes[..n]);
+                Ok(n)
+            })
+        })?;
+        hit.served();
+        return Ok(Served::Reused);
+    }
+    let miss = match reuse {
+        Some(inflate_cache::Reuse::Miss(key)) => Some((key, std::time::Instant::now())),
+        _ => None,
+    };
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
@@ -1741,15 +1767,23 @@ fn execute_once(request: &Request, into: Option<&Destination>) -> Result<Served,
     }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
+    let mut decoded = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
+            if let Some((_, from)) = &miss {
+                let ns = u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                decoded = Some((out[..n].to_vec(), ns));
+            }
             Ok(n)
         })
     })?;
+    if let (Some((key, _)), Some((bytes, ns))) = (miss, decoded) {
+        inflate_cache::keep(key, bytes, ns);
+    }
     if let Cow::Owned(source) = source {
         kept::give(source);
     }
@@ -3002,6 +3036,62 @@ mod queue_tests {
             Destination::Buffer(_)
         ));
         (handle, ptr)
+    }
+
+    /// The decoded zlib kept in memory, through the whole request: a plain
+    /// zlib request from memory asked again is copied from the cache with the
+    /// same bytes and the same length written (its output shorter than the
+    /// destination: the tail is left as it was both times), and other source
+    /// bytes are decoded anew.
+    #[test]
+    fn a_zlib_request_asked_again_is_served_from_memory_with_the_same_bytes() {
+        let compress = |data: &[u8]| {
+            let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+            let mut out = vec![0; c.zlib_compress_bound(data.len())];
+            let n = c.zlib_compress(data, &mut out).unwrap();
+            out.truncate(n);
+            out
+        };
+        // Bytes no other test decodes (the key of a memory source is its bytes).
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ 0x5c).collect();
+        let size: u32 = 32 << 10;
+        let mut source = compress(&data);
+        let (handle, ptr) = mip_handle_with_buffer(u64::from(size));
+        let into = clancy_gpu::mips::destination(ptr as usize, size as usize);
+        let request = |source: &[u8]| Request {
+            options: ZLIB | MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: size,
+            source: source.as_ptr().cast(),
+            offset: 0,
+            source_size: source.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        // SAFETY: the mip buffer holds `size` bytes until the handle is released.
+        let out = || unsafe { std::slice::from_raw_parts_mut(ptr, size as usize) };
+
+        out().fill(0xaa);
+        assert!(matches!(execute_once(&request(&source), Some(&into)), Ok(Served::Decoded)));
+        let first = out().to_vec();
+        assert_eq!(&first[..data.len()], &data[..]);
+        assert!(first[data.len()..].iter().all(|&b| b == 0xaa));
+
+        out().fill(0xaa);
+        assert!(matches!(execute_once(&request(&source), Some(&into)), Ok(Served::Reused)));
+        assert_eq!(out(), &first[..]);
+
+        // Other source bytes (the title may write them where the first were): not the kept entry.
+        let mut other = data.clone();
+        other[100] ^= 0xff;
+        source = compress(&other);
+        out().fill(0xaa);
+        assert!(matches!(execute_once(&request(&source), Some(&into)), Ok(Served::Decoded)));
+        assert_eq!(&out()[..other.len()], &other[..]);
+
+        clancy_gpu::mips::release(handle);
     }
 
     #[test]

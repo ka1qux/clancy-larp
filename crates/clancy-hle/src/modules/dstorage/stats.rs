@@ -38,6 +38,9 @@ pub(super) enum Served {
     Decoded,
     /// Its decoded bytes came from the store.
     Stored,
+    /// Its decoded bytes were kept in memory from the same request before
+    /// (`super::inflate_cache`).
+    Reused,
     Failed,
 }
 
@@ -137,8 +140,9 @@ mod on {
     use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
     use super::{PHASES, Served, Spent, Stamp};
 
-    /// Plain, decoded, stored (failed requests are counted, not timed).
-    const SERVED: usize = 3;
+    /// Plain, decoded, stored, kept in memory (failed requests are counted,
+    /// not timed).
+    const SERVED: usize = 4;
     /// Kinds: plain, zlib, BCPack by BC format (2 + format), zlib then
     /// BCPack (18 + format).
     const KINDS: usize = 34;
@@ -195,6 +199,7 @@ mod on {
             Served::Plain => 0,
             Served::Decoded => 1,
             Served::Stored => 2,
+            Served::Reused => 3,
             Served::Failed => {
                 FAILED.fetch_add(1, Relaxed);
                 return;
@@ -289,7 +294,7 @@ mod on {
             sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7]
         );
         let mut busy = 0;
-        let served: Vec<String> = ["plain", "decoded", "from the store"]
+        let served: Vec<String> = ["plain", "decoded", "from the store", "kept in memory"]
             .iter()
             .enumerate()
             .map(|(s, what)| {
