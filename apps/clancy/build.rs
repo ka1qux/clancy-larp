@@ -174,7 +174,6 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
-
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays. With
 /// `any_width`, the source's form for host waves of any width (`CLANCY_WAVE_ANY`).

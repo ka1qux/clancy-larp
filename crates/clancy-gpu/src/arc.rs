@@ -278,11 +278,41 @@ pub(crate) fn keep_command_memory() -> bool {
     *KEEP.get_or_init(|| keep_command_memory_for(std::env::var("CLANCY_COMMAND_MEMORY").ok().as_deref(), card()))
 }
 
+/// The host's wave widths (`WaveLaneCountMin`, `WaveLaneCountMax`), once the
+/// device says them ([`set_wave_lanes`]): the minimum in the high 32 bits, 0
+/// before.
+static WAVE_LANES: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps the host's wave widths, as `D3D12_FEATURE_D3D12_OPTIONS1` says them,
+/// before [`set_host`].
+pub(crate) fn set_wave_lanes(min: u32, max: u32) {
+    WAVE_LANES.store(u64::from(min) << 32 | u64::from(max), Ordering::Relaxed);
+}
+
+/// The widths the forms for host waves of any width are written for: at most
+/// 8 waves of a 64-thread group (one dword each in a meeting), at least one.
+const WAVE_ANY_LANES: std::ops::RangeInclusive<u32> = 8..=64;
+
 /// Whether the shader replacements built for host waves of any width are
 /// taken (`CLANCY_ARC_WAVE_ANY`): a set value wins on any card; unset, on an
-/// Intel card under Windows.
-fn wave_any_for(env: Option<&str>, card: Card) -> bool {
-    said("CLANCY_ARC_WAVE_ANY", env, &[]).unwrap_or(card.intel)
+/// Intel card under Windows. Never on a host whose wave widths (`lanes`, min
+/// and max) are not all within 8 to 64 lanes, or not known: those forms are
+/// written for that range, so such a host keeps the 32-lane build (said).
+fn wave_any_for(env: Option<&str>, card: Card, lanes: Option<(u32, u32)>) -> bool {
+    if !said("CLANCY_ARC_WAVE_ANY", env, &[]).unwrap_or(card.intel) {
+        return false;
+    }
+    match lanes {
+        Some((min, max)) if WAVE_ANY_LANES.contains(&min) && WAVE_ANY_LANES.contains(&max) => true,
+        _ => {
+            tracing::warn!(
+                ?lanes,
+                "CLANCY_ARC_WAVE_ANY: the host's wave widths are not all within 8 to 64 lanes (or not known); \
+                 the replacements' 32-lane builds are used"
+            );
+            false
+        }
+    }
 }
 
 /// [`wave_any_for`] of this host, read once after the device is made
@@ -292,7 +322,11 @@ pub(crate) fn wave_any() -> bool {
     if VENDOR.load(Ordering::Relaxed) == 0 {
         return false;
     }
-    *ON.get_or_init(|| wave_any_for(std::env::var("CLANCY_ARC_WAVE_ANY").ok().as_deref(), card()))
+    *ON.get_or_init(|| {
+        let lanes = WAVE_LANES.load(Ordering::Relaxed);
+        let lanes = (lanes != 0).then_some(((lanes >> 32) as u32, lanes as u32));
+        wave_any_for(std::env::var("CLANCY_ARC_WAVE_ANY").ok().as_deref(), card(), lanes)
+    })
 }
 
 /// Since the last frame line: mesh pipelines bound with the rest on, rest
@@ -449,20 +483,36 @@ mod tests {
             assert_eq!(list_cut_for(None, card), 0);
             assert!(!keep_command_memory_for(None, card));
             assert!(!background_off_for(None, card));
-            assert!(!wave_any_for(None, card));
+            assert!(!wave_any_for(None, card, Some((32, 32))));
         }
     }
 
     #[test]
     fn the_any_width_replacements_are_on_every_intel_card_by_default() {
-        assert!(wave_any_for(None, card_of(A770, true)));
-        assert!(wave_any_for(None, card_of(B580, true)));
-        assert!(wave_any_for(Some(""), card_of(A770, true)));
-        assert!(!wave_any_for(Some("0"), card_of(A770, true)));
-        assert!(!wave_any_for(Some("off"), card_of(B580, true)));
-        assert!(wave_any_for(Some("1"), card_of(RX7800, true)));
-        assert!(wave_any_for(Some("x"), card_of(B580, true)), "a word it does not know: the default");
-        assert!(!wave_any_for(Some("x"), card_of(RTX4070, true)));
+        const INTEL_LANES: Option<(u32, u32)> = Some((8, 32));
+        assert!(wave_any_for(None, card_of(A770, true), INTEL_LANES));
+        assert!(wave_any_for(None, card_of(B580, true), Some((16, 32))));
+        assert!(wave_any_for(Some(""), card_of(A770, true), INTEL_LANES));
+        assert!(!wave_any_for(Some("0"), card_of(A770, true), INTEL_LANES));
+        assert!(!wave_any_for(Some("off"), card_of(B580, true), INTEL_LANES));
+        assert!(wave_any_for(Some("1"), card_of(RX7800, true), Some((32, 64))));
+        assert!(wave_any_for(Some("1"), card_of(RTX4070, true), Some((32, 32))));
+        assert!(wave_any_for(Some("x"), card_of(B580, true), INTEL_LANES), "a word it does not know: the default");
+        assert!(!wave_any_for(Some("x"), card_of(RTX4070, true), Some((32, 32))));
+    }
+
+    #[test]
+    fn the_any_width_replacements_need_waves_of_8_to_64_lanes() {
+        let a770 = card_of(A770, true);
+        let amd = card_of(RX7800, true);
+        assert!(wave_any_for(None, a770, Some((8, 8))));
+        assert!(wave_any_for(Some("1"), amd, Some((64, 64))));
+        // WARP's 4 lanes: a meeting of 16 waves would reach the next one's dwords.
+        assert!(!wave_any_for(None, a770, Some((4, 32))));
+        assert!(!wave_any_for(Some("1"), amd, Some((4, 4))));
+        // 128 lanes: no wave of a 64-thread group would be read.
+        assert!(!wave_any_for(Some("1"), amd, Some((32, 128))));
+        assert!(!wave_any_for(None, a770, None), "widths not known");
     }
 
     #[test]

@@ -106,6 +106,8 @@
 // of them, at most 8: each meeting has 8 dwords, one a host wave, and its readers OR (or take the minimum,
 // the maximum, the first wave with a lane) over the 64 / W written. The quad reads stay WaveReadLaneAt of
 // the quad's lanes (lane & ~3), the same at every width. Every value is the two-wave form's.
+// Written for W of 8 to 64 only (W = 4 would write past a meeting's 8 dwords, W = 128 read none): the layer
+// takes this form only on a host whose wave widths are all in that range (crates/clancy-gpu arc.rs).
 
 #include "view_heap_layout.hlsli"
 
