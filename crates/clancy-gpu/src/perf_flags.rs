@@ -257,6 +257,15 @@ pub fn global_table_locks() -> bool {
     asked_once(&ON, "CLANCY_GLOBAL_TABLE_LOCKS", "a global block's table is rewritten under a lock of its own")
 }
 
+/// The table of the bottom levels alive is made again by the 4 MiB pages of
+/// their names that changed, in place of whole (`CLANCY_RT_LIVE_PAGES=1`,
+/// off by default; `crate::rt` `live`).
+#[inline]
+pub(crate) fn rt_live_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    asked_once(&ON, "CLANCY_RT_LIVE_PAGES", "host ray tracing: the table of bottom levels made again by changed pages")
+}
+
 /// An opt-in switch (`CLANCY_OPT_SKIP_UNTOUCHED_LISTS`, `CLANCY_RETIRE_HOLD`):
 /// on only with `1` or `on`.
 fn skip_untouched_asked(value: Option<&std::ffi::OsStr>) -> bool {
