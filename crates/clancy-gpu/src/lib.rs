@@ -66,6 +66,7 @@ mod heaps;
 mod hitch;
 mod sparse;
 pub mod cardmem;
+mod cardheld;
 mod hostmem;
 mod lowram;
 pub use lowram::{memory_pressure, on_memory_pressure};

@@ -409,9 +409,14 @@ fn look() -> (Option<Figures>, u64) {
     }
     small_margin();
     let asked = ASKED.load(Relaxed);
+    // What the card really holds of ours, where the system counts more (`CLANCY_CARD_RESIDENT`,
+    // read on a thread of its own): the budget goes by the lower of the two.
+    crate::cardheld::start();
+    let held = crate::cardheld::room();
     l.figures = host.video_memory().map(|[system, used, ..]| {
         let named = follow_look(asked, system);
-        Figures { budget: if named == 0 { system } else { system.min(named) }, system, used }
+        let budget = if named == 0 { system } else { system.min(named) };
+        Figures { budget: crate::cardheld::budget_with_room(budget, held), system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
@@ -1225,6 +1230,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         held_for_lists_peak_by_kind_mb = %held_by_kind_text(&peak_by_kind),
         lists_since_oldest_live = lists_behind(serial, oldest),
         system_budget_mb = mb(f.system),
+        // `CLANCY_CARD_RESIDENT`: ours on the card and counted off it at the last reading, and
+        // the room gone by (none: the system's budget).
+        on_card_mb = crate::cardheld::seen().map(|[on, _]| mb(on)),
+        off_card_mb = crate::cardheld::seen().map(|[_, off]| mb(off)),
+        card_room_mb = crate::cardheld::room().map(mb),
         "card memory summary"
     );
 }
