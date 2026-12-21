@@ -1009,6 +1009,10 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
+/// A read of at least this many bytes is a save being loaded (a slot's
+/// header for the load menu is a few hundred): the log says it at info.
+const READ_LOGGED: usize = 64 << 10;
+
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
@@ -1016,14 +1020,97 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
+    let blobs: Vec<(String, Vec<u8>)> = names
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
             let data = read_blob(&c.dir, &version.blob(i), &name)?;
             Ok((name, data))
         })
-        .collect()
+        .collect::<Result<_, HRESULT>>()?;
+    let bytes: usize = blobs.iter().map(|(_, d)| d.len()).sum();
+    let folder = version.dir.file_name().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+    if bytes >= READ_LOGGED {
+        tracing::info!(container = %c.name, version = %folder, bytes, "game save: read");
+    } else {
+        tracing::debug!(container = %c.name, version = %folder, bytes, "game save: read");
+    }
+    Ok(blobs)
+}
+
+/// The provider's layout for tools that run without the title (`clancy
+/// save-import`), so that a container they put in place is one the title
+/// finds as if it had saved it.
+pub mod outside {
+    use std::path::{Path, PathBuf};
+
+    use super::{Source, commit, container_dir, file_name, saves_lock_now, valid_container, xuser};
+
+    /// The folder of the provider for the only user and service
+    /// configuration `config` under the title's `saves` folder, as the
+    /// title opens it.
+    pub fn provider_root(saves: &Path, config: &str) -> PathBuf {
+        saves.join(format!("{:016X}", xuser::XUID)).join(file_name(config))
+    }
+
+    /// Whether `root` holds a container named `name`, in either layout
+    /// (whole or not).
+    pub fn taken(root: &Path, name: &str) -> bool {
+        container_dir(root, name).exists() || root.join(file_name(name)).exists()
+    }
+
+    /// A new container `name` in `root` with `blobs`, its first version
+    /// written as the title's own updates are (staged, flushed, then one
+    /// rename). Its folder is claimed first: a container already there is
+    /// an `AlreadyExists` error and nothing of it is touched. The folder
+    /// made.
+    pub fn install(root: &Path, name: &str, display: &str, blobs: &[(&str, &[u8])]) -> std::io::Result<PathBuf> {
+        if !valid_container(name) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a container name"));
+        }
+        if root.join(file_name(name)).exists() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        std::fs::create_dir_all(root)?;
+        let dir = container_dir(root, name);
+        std::fs::create_dir(&dir)?;
+        let _saves = saves_lock_now();
+        let sources: Vec<(&str, Source<'_>)> = blobs.iter().map(|(n, d)| (*n, Source::Data(d))).collect();
+        if let Err(e) = commit(&dir, 1, name, display, &sources) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        Ok(dir)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_container_installed_from_outside_is_read_as_the_titles_own_and_never_overwritten() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let saves = std::env::temp_dir().join(format!("clancy-outside-{}-{unique}", std::process::id()));
+    let root = outside::provider_root(&saves, "00000000-0000-0000-0000-00007952987a");
+    assert!(root.ends_with("0009000000000001/00000000-0000-0000-0000-00007952987a"));
+    assert!(!outside::taken(&root, "SARC0003"));
+    let blobs: [(&str, &[u8]); 2] = [("Save Game Data", b"data"), ("Save Game Header", b"head")];
+    let dir = outside::install(&root, "SARC0003", "SARC0003", &blobs).unwrap();
+    assert!(outside::taken(&root, "SARC0003"));
+    assert_eq!(dir, container_dir(&root, "SARC0003"));
+    // The folders the title's story saves were given in play.
+    assert!(container_dir(&root, "SARC0001").ends_with("SARC0001~f3a9b5e1a0576e49"));
+    assert!(container_dir(&root, "SARC0015").ends_with("SARC0015~f3ad35e1a05a7da0"));
+    let found = containers(&root);
+    assert_eq!(found, vec![("SARC0003".to_owned(), dir.clone())]);
+    let c = Container { name: "SARC0003".into(), dir: dir.clone() };
+    let read = read(&c, None).unwrap();
+    assert_eq!(read, vec![("Save Game Data".to_owned(), b"data".to_vec()), ("Save Game Header".to_owned(), b"head".to_vec())]);
+    // Again: refused, the first left as it was.
+    let again: [(&str, &[u8]); 1] = [("Save Game Data", b"other")];
+    let e = outside::install(&root, "SARC0003", "SARC0003", &again).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(dir.join("v1").join("0")).unwrap(), b"data");
+    assert!(outside::install(&root, "../x", "", &again).is_err());
+    std::fs::remove_dir_all(&saves).unwrap();
 }
 
 /// Reads one blob file. The API's size field is a `u32`, so a blob past
