@@ -657,15 +657,12 @@ pub fn gpu_tier(gpu: &str) -> Tier {
 }
 
 /// The game's own options the suggestion sets for `hw` (in its `settings.ini`): the crowd and
-/// traffic by the processor and, on cards under 7 GB or of the two lowest [`Tier`]s (1.9), the
-/// distances of the Light profile (the detail kept farther away takes the card's memory the
-/// textures need, and its drawing the card's time). Motion blur off on every card (7). On cards
-/// under 10 GB (2.0) every option of [`above_default_keys`] at `default`, the title's own.
+/// traffic by the processor, and motion blur off on every card (7). On cards under 10 GB (2.0)
+/// every option of [`above_default_keys`] at `default`, the title's own. No distance is shortened on
+/// any card (2.0): detail, grass or textures drawn nearer is seen coming in as the player moves, and
+/// the suggestion never trades that for speed.
 pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
     let mut out = population_for(hw).map_or_else(Vec::new, |part| vec![("crowd_density", part.to_owned()), ("traffic_density", part.to_owned())]);
-    if (hw.vram_gb > 0.0 && hw.vram_gb < 7.0) || gpu_tier(&hw.gpu) <= Tier::Entry {
-        out.extend([("object_detail_distance", "0.75".to_owned()), ("grass_lod", "0.5".to_owned()), ("texture_distance_all", "0.75".to_owned())]);
-    }
     out.push(("motion_blur", "off".to_owned()));
     // Why: the only pair of logs measured, the game's preset 3 with the global illumination,
     // reflections and ray-traced shadows high (and XeFG on), took 803 MB of the alias pool against
@@ -772,7 +769,8 @@ pub fn expand_back_to_default(entries: Vec<(&'static str, String)>) -> Vec<(&'st
 /// the Light distances on the two lowest tiers, more texture upgrades only on the strongest.
 /// 7 (1.9.6): the upscaler's sharpening at 0.5 and motion blur off on every card; on cards of
 /// 12 GB and more the anisotropic filtering at 16x, and on AMD's of them the sharper distant
-/// textures ([`wants_sharper_textures`]). See [`RECO_VERSION_UNDER_10`] for 8.
+/// textures ([`wants_sharper_textures`]). See [`RECO_VERSION_UNDER_10`] for 8. In 2.0 the Light
+/// distances were taken out on every card with no new version: nothing more is offered by it.
 pub const RECO_VERSION: &str = "7";
 
 /// The version of [`recommendation`] for cards under 10 GB ([`under_10_gb`]). 8 (2.0): a 1080p
@@ -1010,19 +1008,10 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
     if profile == Profile::High {
         ours.extend(sharper_textures(hw));
     }
-    let (render, grass, textures, people) = match profile {
-        Profile::Light => ("0.75", "0.5", "0.75", "50%"),
-        Profile::Balanced => ("1", "1", "1", "100%"),
-        Profile::High => ("1.5", "1", "1", "100%"),
-        Profile::Ps5Pro => ("1", "1", "1", "100%"),
-    };
-    let mut game = vec![
-        ("object_detail_distance", render.to_owned()),
-        ("grass_lod", grass.to_owned()),
-        ("texture_distance_all", textures.to_owned()),
-        ("crowd_density", people.to_owned()),
-        ("traffic_density", people.to_owned()),
-    ];
+    // The distances (detail, grass, textures) are the player's alone (2.0): nearer is seen coming in
+    // as the player moves, and no profile sets them, up or down.
+    let people = if profile == Profile::Light { "50%" } else { "100%" };
+    let mut game = vec![("crowd_density", people.to_owned()), ("traffic_density", people.to_owned())];
     if profile == Profile::Ps5Pro {
         game.push((PS5_PRO_KEY, String::new()));
     }
@@ -1307,9 +1296,9 @@ mod tests {
         assert_eq!(cpu_short("13th Gen Intel(R) Core(TM) i5-13600KF"), "13th Gen Intel Core i5-13600KF");
         assert_eq!(cpu_short("AMD Ryzen 5 5600 6-Core Processor             "), "AMD Ryzen 5 5600");
         assert_eq!(cpu_short("Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz"), "Intel Xeon E5-2670 v3");
-        // An RX 6600 is of the entry tier: the Light distances too (1.9), and motion blur off; its
-        // 8 GB the options that the PS5 Pro and ultra quality raise at `default` as well (2.0).
-        assert_eq!(recommendation_game(&with("AMD Ryzen 5 5600 6-Core Processor", 12)).len(), 6 + above_default_keys().len());
+        // The crowd and the traffic, motion blur off, and on an 8 GB card the options that the PS5 Pro
+        // and ultra quality raise at `default` (2.0); no distance.
+        assert_eq!(recommendation_game(&with("AMD Ryzen 5 5600 6-Core Processor", 12)).len(), 3 + above_default_keys().len());
     }
 
     #[test]
@@ -1342,7 +1331,12 @@ mod tests {
         assert_eq!(get(&ours, "upscaler").unwrap(), "dlss quality");
         assert_eq!(get(&ours, "texture_detail").unwrap(), "full");
         assert_eq!(get(&ours, "quality_ultra"), None);
-        assert_eq!(get(&game, "object_detail_distance").unwrap(), "1.5");
+        // No profile sets a distance.
+        for p in [Profile::Light, Profile::Balanced, Profile::High, Profile::Ps5Pro] {
+            let (_, game) = profile(&rtx, p);
+            assert!(["object_detail_distance", "grass_lod", "texture_distance_all"].iter().all(|k| get(&game, k).is_none()), "{p:?}");
+        }
+        assert_eq!(get(&game, "crowd_density").unwrap(), "100%");
         let (ours, _) = profile(&hw("NVIDIA GeForce RTX 3050", 6.0, 1920, 1080, 60), Profile::Light);
         assert_eq!(get(&ours, "upscaler").unwrap(), "dlss performance");
         assert_eq!(get(&ours, "texture_detail").unwrap(), "2 levels down");
@@ -1590,10 +1584,13 @@ mod tests {
         assert_eq!(pick(&recommendation(&on), "hdr").as_deref(), Some("on"));
         on.hdr = Some(false);
         assert_eq!(pick(&recommendation(&on), "hdr").as_deref(), Some("off"));
-        // The Light distances on cards under 7 GB and on the two lowest tiers.
-        assert_eq!(pick(&recommendation_game(&hw("NVIDIA GeForce RTX 2060", 6.0, 1920, 1080, 60)), "grass_lod").as_deref(), Some("0.5"));
-        assert_eq!(pick(&recommendation_game(&hw("NVIDIA GeForce RTX 3060", 12.0, 1920, 1080, 60)), "grass_lod").as_deref(), Some("0.5"));
-        assert_eq!(pick(&recommendation_game(&hw("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080, 60)), "grass_lod"), None);
+        // No distance shortened, on any card (2.0): it is seen as pop-in.
+        for (gpu, vram) in [("NVIDIA GeForce RTX 2060", 6.0), ("NVIDIA GeForce RTX 3060", 12.0), ("Intel(R) UHD Graphics 770", 1.0), ("NVIDIA GeForce RTX 4070", 12.0)] {
+            let game = recommendation_game(&hw(gpu, vram, 1920, 1080, 60));
+            for key in ["object_detail_distance", "grass_lod", "texture_distance_all"] {
+                assert_eq!(pick(&game, key), None, "{gpu}: {key}");
+            }
+        }
         // Never the native size; the part drawn by the card's tier.
         let up = |g: &str, v: f64, w: u32, h: u32| recommendation(&hw(g, v, w, h, 60))[1].1.clone();
         assert_eq!(up("NVIDIA GeForce RTX 3060", 12.0, 1920, 1080), "dlss balanced");
