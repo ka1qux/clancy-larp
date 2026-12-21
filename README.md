@@ -688,7 +688,7 @@ Two commands measure the game and propose settings from what they measured:
   have the same `place` and their `draws_p50` are within about 10%.
 - `clancy autoconfig --from <result> [--target-fps N]
   [--prefer quality|balanced|performance] [--measured-only]
-  [--upscalers dlss,fsr]`: the settings that reach `N` (default 30) frames a
+  [--upscalers dlss,fsr]`: the settings that reach `N` (default 60) frames a
   second, proposed and not written: `autoconfig 1`, `target_fps`,
   `measured_fps`, `predicted_fps` (with nothing changed, the measured one),
   `reachable yes|no` (yes only with 5% to spare, or already met), `basis
