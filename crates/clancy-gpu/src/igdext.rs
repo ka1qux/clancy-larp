@@ -7,10 +7,19 @@
 //! `32.0.101.9175`) was reported to refuse 109 of the 153 mesh pipelines of
 //! see-through things (glass, hair, blood, see-through clothes), for their
 //! pixel programs' 64-bit unsigned maximum on a typed view, and none with the
-//! emulation asked for. The emulation is right for the unsigned maximum only,
-//! the one 64-bit operation those programs use. Not on the B-series
-//! (Battlemage) by default, whose driver makes those pipelines without it: a
-//! B580 lost its device in a list that drew three of them.
+//! emulation asked for. Off unless `CLANCY_ARC_ATOMIC64=1`, until it is tried
+//! on an A-series card here; never on the B-series (Battlemage), whose driver
+//! makes those pipelines without it: a B580 lost its device in a list that
+//! drew three of them.
+//!
+//! The emulation was found right for the unsigned maximum only (Intel's
+//! documents name no operation; they ask for textures made through the
+//! extension, which the title's are not). The translation makes every 64-bit
+//! image atomic of the console's (`image_atomic_*` of two dwords, four for
+//! `cmpswap`), so with the emulation asked for a pipeline is made only when
+//! every 64-bit image atomic of its programs is `image_atomic_umax`; one with
+//! another is refused as before, said once per operation
+//! ([`unemulated_atomic64`]).
 //!
 //! The library (`igdext64.dll`) is the one Intel's driver installs beside its
 //! own D3D12 driver: it is taken from the folder of that driver once it is
@@ -25,6 +34,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
@@ -34,7 +44,8 @@ use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, IDXGIAdapter1};
 use windows::core::{HRESULT, Interface};
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    LoadLibraryExW,
 };
 
 const INTEL: u32 = 0x8086;
@@ -47,22 +58,19 @@ fn a_series(device: u32) -> bool {
 }
 
 /// Whether the emulation is asked for (`CLANCY_ARC_ATOMIC64`) on a card of
-/// `vendor` and `device` under native Windows (`native`): only on an Intel
-/// card under Windows; there `0` (`off`) never, `1` (`on`) on any Intel card,
-/// unset on an A-series card only.
+/// `vendor` and `device` under native Windows (`native`): off unless set; `1`
+/// (`on`) asks for it on an A-series card under Windows only, never on another
+/// card (a B-series card makes those pipelines without it).
 fn typed_atomic64_for(env: Option<&str>, vendor: u32, device: u32, native: bool) -> bool {
-    if vendor != INTEL || !native {
-        return false;
-    }
-    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => false,
+    let asked = match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true" | "yes") => true,
-        Some("") | None => a_series(device),
+        Some("" | "0" | "off" | "false" | "no") | None => false,
         Some(v) => {
-            tracing::warn!("CLANCY_ARC_ATOMIC64: {v:?} is not a switch word; its default holds");
-            a_series(device)
+            tracing::warn!("CLANCY_ARC_ATOMIC64: {v:?} is not a switch word; off");
+            false
         }
-    }
+    };
+    asked && vendor == INTEL && native && a_series(device)
 }
 
 #[allow(dead_code, reason = "the library's structure: fields it reads or fills")]
@@ -228,8 +236,9 @@ fn ask(adapter: &IDXGIAdapter1) -> Result<String, String> {
     }
     let path = library_path().ok_or("no igdext64.dll beside the Intel D3D12 driver")?;
     let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain([0]).collect();
-    // SAFETY: a full, NUL-terminated path to the Intel driver's own library; kept loaded for the run.
-    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    // SAFETY: a full, NUL-terminated path to the Intel driver's own library, its own dependencies looked
+    // for in its folder and System32 only; kept loaded for the run.
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if module.is_null() {
         return Err(format!("{} does not load", path.display()));
     }
@@ -297,13 +306,71 @@ fn ask(adapter: &IDXGIAdapter1) -> Result<String, String> {
     let _ = unsafe { destroy(&mut context) };
     drop(device);
     result.ok().map_err(|e| format!("SetFeatureSupport refused ({e})"))?;
+    EMULATED.store(true, Ordering::Relaxed);
     Ok(format!(
-        "Intel's emulation asked for ({}, extensions {}.{}.{})",
+        "Intel's emulation asked for ({}, extensions {}.{}.{}); pipelines with a 64-bit image atomic other than the \
+         unsigned maximum stay refused",
         path.display(),
         version.hw_feature_level,
         version.api_version,
         version.revision
     ))
+}
+
+/// Whether Intel's emulation was asked for ([`ask`]): the host card has no
+/// 64-bit atomics on typed resources of its own, and the runtime takes every
+/// pipeline that uses them.
+static EMULATED: AtomicBool = AtomicBool::new(false);
+
+/// The 64-bit image atomic the emulation does not do right (see the module)
+/// that the console programs of `containers` (a pipeline's
+/// stages) use, when the emulation was asked for: the pipeline is then not
+/// made, as without the emulation. `None` without the emulation, or when
+/// every 64-bit image atomic is `image_atomic_umax`. Said once per operation.
+pub(crate) fn unemulated_atomic64<'a>(containers: impl Iterator<Item = &'a [u8]>) -> Option<&'static str> {
+    if !EMULATED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let op = containers.find_map(|container| {
+        // (no console program to read, as for a replacement made without a translation: nothing to tell)
+        let c = clancy_shader::Container::parse(container).ok()?;
+        let part = c.part(clancy_shader::FourCC::DXIL)?;
+        let programs = clancy_shader::native_programs(part.data).ok()?;
+        programs.iter().find_map(|p| unemulated_in(&p.code, p.wave64))
+    })?;
+    static SAID: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&op) {
+        said.push(op);
+        tracing::warn!(
+            "host pipeline: none for pipelines whose 64-bit image atomic is {op}, which Intel's emulation \
+             (CLANCY_ARC_ATOMIC64) does not do right; only image_atomic_umax is taken"
+        );
+    }
+    Some(op)
+}
+
+/// The first 64-bit image atomic of console `code` that is not the unsigned
+/// maximum: as the translation tells them, an `image_atomic_*` of two data
+/// dwords (`dmask` 3), or of four for `image_atomic_cmpswap` (`dmask` 15).
+/// Code that does not decode counts as one.
+fn unemulated_in(code: &[u8], wave64: bool) -> Option<&'static str> {
+    use clancy_shader::gfx10::{Encoding, Fields, decode};
+    let Ok(code) = decode(code) else {
+        return Some("code that does not decode");
+    };
+    code.iter().find_map(|i| {
+        if i.encoding != Encoding::Mimg {
+            return None;
+        }
+        let name = i.name()?;
+        let op = name.strip_prefix("image_atomic_")?;
+        let Fields::Image { dmask, .. } = i.fields(wave64) else {
+            return None;
+        };
+        let wide = if op == "cmpswap" { dmask == 15 } else { dmask == 3 };
+        (wide && op != "umax").then_some(name)
+    })
 }
 
 #[cfg(test)]
@@ -318,31 +385,64 @@ mod tests {
     const METEOR_LAKE: u32 = 0x7d55;
 
     #[test]
-    fn on_by_default_on_an_a_series_card_only() {
+    fn off_unless_asked_for() {
+        for device in [A750, A770, A580, B580, B570, METEOR_LAKE] {
+            assert!(!typed_atomic64_for(None, INTEL, device, true), "{device:#x}");
+            assert!(!typed_atomic64_for(Some(" "), INTEL, device, true), "{device:#x}");
+            assert!(!typed_atomic64_for(Some("0"), INTEL, device, true), "{device:#x}");
+            assert!(!typed_atomic64_for(Some("x"), INTEL, device, true), "a word it does not know: off");
+        }
+    }
+
+    #[test]
+    fn asked_for_on_an_a_series_card_only() {
         for device in [A750, A770, A580] {
-            assert!(typed_atomic64_for(None, INTEL, device, true), "{device:#x}");
-            assert!(typed_atomic64_for(Some(" "), INTEL, device, true), "{device:#x}");
+            assert!(typed_atomic64_for(Some("1"), INTEL, device, true), "{device:#x}");
+            assert!(typed_atomic64_for(Some(" On "), INTEL, device, true), "{device:#x}");
         }
         for device in [B580, B570, METEOR_LAKE] {
-            assert!(!typed_atomic64_for(None, INTEL, device, true), "{device:#x}");
+            assert!(!typed_atomic64_for(Some("1"), INTEL, device, true), "{device:#x}");
         }
     }
 
     #[test]
     fn never_under_wine_nor_on_another_vendor() {
-        assert!(!typed_atomic64_for(None, INTEL, A750, false));
         assert!(!typed_atomic64_for(Some("1"), INTEL, A750, false));
         assert!(!typed_atomic64_for(Some("1"), 0x1002, 0x73bf, true));
         assert!(!typed_atomic64_for(Some("1"), 0x10de, 0x2786, true));
     }
 
+    /// One MIMG instruction (opcode `op`, `dmask`) and `s_endpgm`, as code bytes.
+    fn image(op: u32, dmask: u32) -> Vec<u8> {
+        [0xf000_0000 | (op << 18) | (dmask << 8), 0, 0xbf81_0000].iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
     #[test]
-    fn a_set_switch_wins_on_an_intel_card() {
-        assert!(!typed_atomic64_for(Some("0"), INTEL, A750, true));
-        assert!(!typed_atomic64_for(Some(" Off "), INTEL, A750, true));
-        assert!(typed_atomic64_for(Some("1"), INTEL, B580, true));
-        assert!(typed_atomic64_for(Some("on"), INTEL, METEOR_LAKE, true));
-        assert!(typed_atomic64_for(Some("x"), INTEL, A750, true), "a word it does not know: the default");
-        assert!(!typed_atomic64_for(Some("x"), INTEL, B580, true));
+    fn only_the_wide_unsigned_maximum_is_taken() {
+        const SWAP: u32 = 0x0f;
+        const CMPSWAP: u32 = 0x10;
+        const ADD: u32 = 0x11;
+        const UMIN: u32 = 0x15;
+        const UMAX: u32 = 0x17;
+        const OR: u32 = 0x19;
+        const STORE: u32 = 0x08;
+        assert_eq!(unemulated_in(&image(UMAX, 3), false), None, "64-bit unsigned maximum");
+        assert_eq!(unemulated_in(&image(UMAX, 1), false), None);
+        assert_eq!(unemulated_in(&image(ADD, 1), false), None, "a 32-bit add is no 64-bit atomic");
+        assert_eq!(unemulated_in(&image(CMPSWAP, 3), false), None, "a 32-bit compare-exchange");
+        assert_eq!(unemulated_in(&image(STORE, 3), false), None);
+        assert_eq!(unemulated_in(&image(ADD, 3), false), Some("image_atomic_add"));
+        assert_eq!(unemulated_in(&image(UMIN, 3), true), Some("image_atomic_umin"));
+        assert_eq!(unemulated_in(&image(OR, 3), false), Some("image_atomic_or"));
+        assert_eq!(unemulated_in(&image(SWAP, 3), false), Some("image_atomic_swap"));
+        assert_eq!(unemulated_in(&image(CMPSWAP, 15), false), Some("image_atomic_cmpswap"));
+        assert_eq!(unemulated_in(&[0xff; 4], false), Some("code that does not decode"));
+    }
+
+    #[test]
+    fn nothing_is_refused_without_the_emulation() {
+        // (EMULATED is set only by a successful request, which no test makes)
+        let code = image(0x11, 3);
+        assert_eq!(unemulated_atomic64(std::iter::once(&code[..])), None);
     }
 }
