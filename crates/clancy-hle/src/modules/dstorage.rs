@@ -2748,6 +2748,62 @@ mod queue_tests {
         (handle, ptr)
     }
 
+    /// The decoded zlib kept in memory, through the whole request: a plain
+    /// zlib request from memory asked again is copied from the cache with the
+    /// same bytes and the same length written (its output shorter than the
+    /// destination: the tail is left as it was both times), and other source
+    /// bytes are decoded anew.
+    #[test]
+    fn a_zlib_request_asked_again_is_served_from_memory_with_the_same_bytes() {
+        let compress = |data: &[u8]| {
+            let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+            let mut out = vec![0; c.zlib_compress_bound(data.len())];
+            let n = c.zlib_compress(data, &mut out).unwrap();
+            out.truncate(n);
+            out
+        };
+        // Bytes no other test decodes (the key of a memory source is its bytes).
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ 0x5c).collect();
+        let size: u32 = 32 << 10;
+        let mut source = compress(&data);
+        let (handle, ptr) = mip_handle_with_buffer(u64::from(size));
+        let into = clancy_gpu::mips::destination(ptr as usize, size as usize);
+        let request = |source: &[u8]| Request {
+            options: ZLIB | MEMORY_SOURCE,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: size,
+            source: source.as_ptr().cast(),
+            offset: 0,
+            source_size: source.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        // SAFETY: the mip buffer holds `size` bytes until the handle is released.
+        let out = || unsafe { std::slice::from_raw_parts_mut(ptr, size as usize) };
+
+        out().fill(0xaa);
+        assert!(matches!(execute_once(&request(&source), Some(&into)), Ok(Served::Decoded)));
+        let first = out().to_vec();
+        assert_eq!(&first[..data.len()], &data[..]);
+        assert!(first[data.len()..].iter().all(|&b| b == 0xaa));
+
+        out().fill(0xaa);
+        assert!(matches!(execute_once(&request(&source), Some(&into)), Ok(Served::Reused)));
+        assert_eq!(out(), &first[..]);
+
+        // Other source bytes (the title may write them where the first were): not the kept entry.
+        let mut other = data.clone();
+        other[100] ^= 0xff;
+        source = compress(&other);
+        out().fill(0xaa);
+        assert!(matches!(execute_once(&request(&source), Some(&into)), Ok(Served::Decoded)));
+        assert_eq!(&out()[..other.len()], &other[..]);
+
+        clancy_gpu::mips::release(handle);
+    }
+
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
         let q = queue_for_test();

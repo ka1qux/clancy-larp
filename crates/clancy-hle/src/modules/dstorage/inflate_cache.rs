@@ -16,9 +16,13 @@
 //! How much: `CLANCY_INFLATE_CACHE_MB`, by default by the PC's memory
 //! ([`default_mb`]): none under 15 GiB (a PC sold with 16 GB reports 15),
 //! 192 MB to 23 GiB, 512 MB to 47 GiB, 768 MB above. Under the layer's
-//! memory pressure (`clancy_gpu::memory_pressure`) it holds half while
-//! tight and nothing while critical, the entries past that let go at the
-//! next request ([`Cache::trim`]).
+//! memory pressure (`clancy_gpu::memory_pressure`: Windows' commit headroom,
+//! and the PC's free memory and paging a step ahead of the warning of the
+//! PC's memory) it holds half while tight and nothing while critical. The
+//! entries past that go when the pressure changes, from the layer's hook
+//! (`clancy_gpu::on_memory_pressure`, [`pressure_changed`]) on its own
+//! thread, whether requests come or not; a storage worker only keeps nothing
+//! more while the pressure is above what the shards are held to.
 //!
 //! The budget is split over [`SHARDS`] shards, each with its own lock and at
 //! most [`MOST_ENTRIES`] entries. Each lets entries go in clock order with a
@@ -140,8 +144,9 @@ struct Cache {
 }
 
 impl Cache {
-    fn new(budget: usize) -> Cache {
-        Cache { shards: std::array::from_fn(|_| Mutex::default()), budget, pressure: AtomicU8::new(0) }
+    /// A cache of `budget` bytes, held to `pressure` from the start.
+    fn new(budget: usize, pressure: u8) -> Cache {
+        Cache { shards: std::array::from_fn(|_| Mutex::default()), budget, pressure: AtomicU8::new(pressure) }
     }
 
     /// What a shard may hold at `pressure`: its part of the budget, half of
@@ -170,23 +175,44 @@ impl Cache {
         self.shard(key).lock().unwrap_or_else(|e| e.into_inner()).get(key)
     }
 
-    fn put(&self, key: Key, bytes: Arc<Vec<u8>>, decode_ns: u64) -> Put {
-        let limit = self.shard_limit(self.pressure.load(Relaxed));
-        self.shard(&key).lock().unwrap_or_else(|e| e.into_inner()).put(key, bytes, decode_ns, limit)
+    /// Keeps `bytes` within the limit the shards are held to. With the
+    /// pressure `now` above that, nothing is kept: the hook
+    /// ([`pressure_changed`]) holds the shards to the new limit, off the
+    /// storage workers, and a worker never lets many entries go at once.
+    fn put(&self, key: Key, bytes: Arc<Vec<u8>>, decode_ns: u64, now: u8) -> Put {
+        let mut shard = self.shard(&key).lock().unwrap_or_else(|e| e.into_inner());
+        // Read under the lock: `trim` sets it before it takes the shards, so
+        // nothing is kept past the new limit after its pass.
+        let held = self.pressure.load(Relaxed);
+        if now > held {
+            return Put::TooLarge;
+        }
+        shard.put(key, bytes, decode_ns, self.shard_limit(held))
     }
 
-    /// Holds the shards to `pressure` if it rose since the last look; how
-    /// many entries went.
-    fn trim(&self, pressure: u8) -> u64 {
+    /// The limit a look at the pressure `now` keys requests within: the
+    /// lower of the one the shards are held to and the one `now` asks for.
+    fn look_limit(&self, now: u8) -> usize {
+        self.shard_limit(now.max(self.pressure.load(Relaxed)))
+    }
+
+    /// Holds the shards to `pressure` if it rose since they were held to
+    /// one; how many entries and bytes went. From the hook alone.
+    fn trim(&self, pressure: u8) -> (u64, usize) {
         if self.pressure.load(Relaxed) == pressure {
-            return 0;
+            return (0, 0);
         }
         let was = self.pressure.swap(pressure, Relaxed);
         if pressure <= was {
-            return 0;
+            return (0, 0);
         }
         let limit = self.shard_limit(pressure);
-        self.shards.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).make_room(0, limit)).sum()
+        self.shards.iter().fold((0, 0), |(gone, freed), s| {
+            let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+            let before = s.used;
+            let n = s.make_room(0, limit);
+            (gone + n, freed + (before - s.used))
+        })
     }
 
     /// Bytes and entries held.
@@ -236,7 +262,8 @@ fn cache() -> Option<&'static Cache> {
     CACHE
         .get_or_init(|| {
             let asked = std::env::var("CLANCY_INFLATE_CACHE_MB").ok();
-            let ram_gib = super::total_ram_gib();
+            // Tests go through the cache whatever the memory of the PC that runs them.
+            let ram_gib = if cfg!(test) { Some(64) } else { super::total_ram_gib() };
             let (mb, why) = decide_mb(asked.as_deref(), ram_gib);
             if why == Why::Unreadable {
                 tracing::warn!(value = asked.as_deref().unwrap_or(""), "dstorage: CLANCY_INFLATE_CACHE_MB is not a number of MB; the default for this PC's memory is used");
@@ -249,11 +276,35 @@ fn cache() -> Option<&'static Cache> {
                     Why::PcMemory | Why::Unreadable => "by the PC's memory (none under 15 GiB)",
                 },
                 "dstorage: decoded zlib kept in memory for requests asked again (CLANCY_INFLATE_CACHE_MB; half while \
-                 Windows' commit headroom is tight, none while critical)"
+                 Windows' commit headroom or the PC's free memory is tight, none while critical)"
             );
-            (mb > 0).then(|| Cache::new(mb * MIB))
+            if mb == 0 {
+                return None;
+            }
+            clancy_gpu::on_memory_pressure(pressure_changed);
+            Some(Cache::new(mb * MIB, clancy_gpu::memory_pressure()))
         })
         .as_ref()
+}
+
+/// The layer's hook (`clancy_gpu::on_memory_pressure`), on its own thread a
+/// second or so after the pressure changed: holds the shards to the new
+/// level at once, requests or none (none while critical).
+fn pressure_changed(pressure: u8) {
+    let Some(cache) = cache() else { return };
+    let (gone, freed) = cache.trim(pressure);
+    count(&LET_GO, gone);
+    if gone > 0 {
+        let (held, entries) = cache.held();
+        tracing::info!(
+            pressure,
+            gone,
+            freed_mb = freed >> 20,
+            held_mb = held >> 20,
+            entries,
+            "dstorage: memory pressure; decoded zlib kept in memory let go (half while tight, all while critical)"
+        );
+    }
 }
 
 /// The key of `request` if it may be kept within a shard's `limit`: plain
@@ -312,9 +363,7 @@ impl Hit {
 pub(super) fn look(request: &Request) -> Option<Reuse> {
     let cache = cache()?;
     let from = Instant::now();
-    let trimmed = cache.trim(clancy_gpu::memory_pressure());
-    count(&LET_GO, trimmed);
-    let key = key_of(request, cache.shard_limit(cache.pressure.load(Relaxed)))?;
+    let key = key_of(request, cache.look_limit(clancy_gpu::memory_pressure()))?;
     count(&LOOKS, 1);
     let found = cache.get(&key);
     count(&LOOK_NS, ns_since(from));
@@ -332,7 +381,7 @@ pub(super) fn look(request: &Request) -> Option<Reuse> {
 pub(super) fn keep(key: Key, bytes: Vec<u8>, decode_ns: u64) {
     let Some(cache) = cache() else { return };
     let len = bytes.len() as u64;
-    match cache.put(key, Arc::new(bytes), decode_ns) {
+    match cache.put(key, Arc::new(bytes), decode_ns, clancy_gpu::memory_pressure()) {
         Put::Kept(gone) => {
             count(&KEPT, 1);
             count(&KEPT_BYTES, len);
@@ -384,7 +433,8 @@ fn minute(cache: &Cache) {
     tracing::info!(
         "dstorage: decoded zlib kept in memory ({} of {} MB, {entries} entries, pressure {}): in the last {} s, \
          {} looked up, {} served from memory ({:.1} MB; {:.0} ms of reading and inflating not spent, {:.0} ms \
-         copying), {} decoded, {} kept ({:.1} MB), {} let go, {} too large to keep; {:.0} ms looking up",
+         copying), {} decoded, {} kept ({:.1} MB), {} let go, {} not kept (too large, or the pressure rose); \
+         {:.0} ms looking up",
         held >> 20,
         cache.budget >> 20,
         cache.pressure.load(Relaxed),
@@ -479,31 +529,38 @@ mod tests {
 
     #[test]
     fn pressure_holds_the_cache_to_half_then_to_nothing() {
-        let cache = Cache::new(SHARDS * 64);
+        let cache = Cache::new(SHARDS * 64, 0);
         for i in 0..400 {
-            cache.put(key(i), bytes(1, 8), 0);
+            cache.put(key(i), bytes(1, 8), 0, 0);
         }
         let full = cache.held().0;
         assert!(full <= SHARDS * 64 && full > SHARDS * 32, "{full}");
-        assert!(cache.trim(1) > 0);
+        // The pressure rose and the hook has not run yet: a worker keeps
+        // nothing more, and lets nothing go itself; a look keys to the half.
+        assert_eq!(cache.put(key(1000), bytes(1, 8), 0, 1), Put::TooLarge);
+        assert_eq!(cache.held().0, full);
+        assert_eq!(cache.look_limit(1), SHARDS * 32 / SHARDS);
+        let (gone, freed) = cache.trim(1);
+        assert!(gone > 0 && freed == full - cache.held().0, "{gone} {freed}");
         assert!(cache.held().0 <= SHARDS * 32);
         // The same pressure again trims nothing; a put keeps to the half.
-        assert_eq!(cache.trim(1), 0);
+        assert_eq!(cache.trim(1), (0, 0));
         for i in 400..800 {
-            cache.put(key(i), bytes(1, 8), 0);
+            cache.put(key(i), bytes(1, 8), 0, 1);
         }
         assert!(cache.held().0 <= SHARDS * 32);
         cache.trim(2);
         assert_eq!(cache.held(), (0, 0));
-        assert_eq!(cache.put(key(1), bytes(1, 8), 0), Put::TooLarge);
+        assert_eq!(cache.look_limit(0), 0);
+        assert_eq!(cache.put(key(1), bytes(1, 8), 0, 2), Put::TooLarge);
         // Back to normal: the whole budget again, nothing trimmed on the way down.
-        assert_eq!(cache.trim(0), 0);
-        assert!(matches!(cache.put(key(1), bytes(1, 8), 0), Put::Kept(_)));
+        assert_eq!(cache.trim(0), (0, 0));
+        assert!(matches!(cache.put(key(1), bytes(1, 8), 0, 0), Put::Kept(_)));
     }
 
     #[test]
     fn workers_side_by_side_keep_every_shard_within_its_limit() {
-        let cache = Arc::new(Cache::new(SHARDS * 4096));
+        let cache = Arc::new(Cache::new(SHARDS * 4096, 0));
         let threads: Vec<_> = (0..8u64)
             .map(|t| {
                 let cache = cache.clone();
@@ -520,7 +577,7 @@ mod tests {
                             None => {
                                 let n = 64 + (i as usize * 13) % 900;
                                 let n = if i % 2 == 0 { 64 + (i as usize % 512) } else { n };
-                                cache.put(k, bytes((n % 251) as u8, n), 1);
+                                cache.put(k, bytes((n % 251) as u8, n), 1, 0);
                             }
                         }
                     }

@@ -64,7 +64,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod lowram;
-pub use lowram::memory_pressure;
+pub use lowram::{memory_pressure, on_memory_pressure};
 mod pagefile;
 mod drivercache;
 mod poolheap;
