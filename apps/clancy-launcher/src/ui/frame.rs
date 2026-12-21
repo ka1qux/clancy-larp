@@ -135,18 +135,24 @@ impl App {
 
     pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
-        // The mark and the name, the version under them, and where it is made.
-        let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.top() + 26.0), vec2(28.0, 34.0));
+        // The mark and the name, and under them the version with where it is made, then the author (their
+        // page on X): each line centred over the search and the pages.
+        const MARK: egui::Vec2 = vec2(28.0, 34.0);
+        const MARK_GAP: f32 = 12.0;
+        let axis = rect.center().x.round() + 1.0;
+        let size = |ui: &egui::Ui, text: &str, font: FontId| ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, c::TEXT).size());
+        let name_w = size(ui, "CLANCY", cond(21.0)).x;
+        let mark = Rect::from_min_size(pos2((axis - (MARK.x + MARK_GAP + name_w) / 2.0).round(), rect.top() + 26.0), MARK);
         super::brand::paint_mark(ui.painter(), mark);
-        let name = paint_text(ui, pos2(mark.right() + 12.0, mark.center().y - 3.0), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
-        let version = paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
-        // The stamp, from the mark's edge: Portuguese to its own, English to everyone else, then the
-        // author (their page on X).
-        let tiny = FontId::new(pt(7.5), small().family);
+        paint_text(ui, pos2(mark.right() + MARK_GAP, mark.center().y), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
+        // Portuguese to its own, English to everyone else.
+        let tiny = FontId::new(pt(8.0), small().family);
         let made = if self.lang == Lang::Pt { "Feito no Brasil" } else { "Made in Brazil" };
-        let made = paint_text(ui, pos2(mark.left(), version.bottom() + 1.0), Align2::LEFT_TOP, &format!("{made} \u{b7} by "), tiny.clone(), c::DIM);
-        let room = ui.fonts_mut(|f| f.layout_no_wrap(paths::AUTHOR.to_owned(), tiny.clone(), c::SUB).size());
-        let author = Rect::from_min_size(made.right_top(), room);
+        let made = paint_text(ui, pos2(axis, mark.bottom() + 8.0), Align2::CENTER_TOP, &format!("v{}  \u{b7}  {made}", self.root.version), tiny.clone(), c::DIM);
+        let (by, author) = (size(ui, "by ", tiny.clone()), size(ui, paths::AUTHOR, tiny.clone()));
+        let left = (axis - (by.x + author.x) / 2.0).round();
+        paint_text(ui, pos2(left, made.bottom() + 2.0), Align2::LEFT_TOP, "by ", tiny.clone(), c::DIM);
+        let author = Rect::from_min_size(pos2(left + by.x, made.bottom() + 2.0), author);
         let resp = ui.interact(author.expand(2.0), ui.scope_id().with("author"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, paths::AUTHOR));
         paint_text(ui, author.min, Align2::LEFT_TOP, paths::AUTHOR, tiny, if resp.hovered() { c::TEXT } else { c::SUB });
@@ -160,7 +166,7 @@ impl App {
         // and beside it the button of the options changed from their default.
         let ctx = ui.ctx().clone();
         self.refresh_changed(&ctx);
-        let line = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 34.0), vec2(rect.width() - 26.0, 36.0));
+        let line = Rect::from_min_size(pos2(rect.left() + 14.0, author.bottom() + 14.0), vec2(rect.width() - 26.0, 36.0));
         let search = Rect::from_min_max(line.min, pos2(line.right() - CHANGED_W - CHANGED_GAP, line.bottom()));
         let changed = Rect::from_min_max(pos2(line.right() - CHANGED_W, line.top()), line.max);
         let resp = ui.interact(search, ui.scope_id().with("search"), Sense::click()).on_hover_text(self.t("search_tip"));
