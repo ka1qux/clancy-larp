@@ -5,6 +5,10 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use clancy_hle::cpucounts;
+
+use crate::tablewriters::{Claim, Writers};
+
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -1535,6 +1539,12 @@ thread_local! {
     /// may bind another block).
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+/// With `CLANCY_GLOBAL_TABLE_LOCKS`, in place of that lock: which thread rewrites which block's
+/// table.
+static GLOBAL_TABLE_WRITERS: Writers<GLOBAL_TABLES_MOST> = Writers::new();
+/// More than the title's blocks (62); a block past them, which the title does not have, would
+/// share the last one.
+const GLOBAL_TABLES_MOST: usize = 64;
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
@@ -1560,9 +1570,16 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if written {
         return original(context, block);
     }
+    if clancy_hle::global_table_locks() {
+        return global_table_written_apart(index, || original(context, block));
+    }
+    if GLOBAL_TABLE_INSIDE.get() {
+        return original(context, block);
+    }
+    let since = cpucounts::clock();
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1575,15 +1592,72 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            let held = GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            cpucounts::add(cpucounts::N::TableWaits, 1);
+            cpucounts::spent(cpucounts::N::TableWaitNs, since);
+            held
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     GLOBAL_TABLE_INSIDE.set(true);
+    let since = cpucounts::clock();
     let result = original(context, block);
+    cpucounts::add(cpucounts::N::TableFirsts, 1);
+    cpucounts::spent(cpucounts::N::TableWriteNs, since);
     GLOBAL_TABLE_INSIDE.set(false);
     drop(held);
     result
+}
+
+/// [`global_table_bound`]'s first bind of block `index` in a frame with a lock a block
+/// (`CLANCY_GLOBAL_TABLE_LOCKS`, [`crate::tablewriters`]): only a thread that comes for this
+/// block's table waits for the one that rewrites it. A setter that binds another block asks for
+/// that one's too.
+fn global_table_written_apart(index: usize, bind: impl FnOnce() -> u64) -> u64 {
+    let written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+    };
+    let since = cpucounts::clock();
+    let waited = std::cell::Cell::new(false);
+    let claim = GLOBAL_TABLE_WRITERS.claim(index.min(GLOBAL_TABLES_MOST - 1), crate::tablewriters::me(), written, || waited.set(true));
+    if waited.get() {
+        cpucounts::add(cpucounts::N::TableWaits, 1);
+        cpucounts::spent(cpucounts::N::TableWaitNs, since);
+        let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if waited.is_power_of_two() {
+            tracing::debug!(
+                "global tables: a frame's first bind found another thread in the same one {waited} times so far, of {} \
+                 first binds",
+                GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+            );
+        }
+    }
+    match claim {
+        Claim::Mine(writing) => {
+            GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            let since = cpucounts::clock();
+            let result = bind();
+            cpucounts::add(cpucounts::N::TableFirsts, 1);
+            cpucounts::spent(cpucounts::N::TableWriteNs, since);
+            drop(writing);
+            result
+        }
+        Claim::Around => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    block = index,
+                    "global tables: a thread that rewrites one went on past another thread's rewrite of this one, whose \
+                     end its own might have held up (said once; counted by CLANCY_CPU_COUNTS)"
+                );
+            });
+            cpucounts::add(cpucounts::N::TableCircles, 1);
+            bind()
+        }
+        Claim::Done | Claim::Inside => bind(),
+    }
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {

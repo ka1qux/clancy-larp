@@ -247,6 +247,16 @@ pub(crate) fn slot_views_skip() -> bool {
     asked_once(&ON, "CLANCY_SLOT_VIEWS_SKIP", "slot views looked for only where a program takes some")
 }
 
+/// The first bind of a global block in a frame keeps out only the threads
+/// that come for the same block's table, in place of those of every block's
+/// (`CLANCY_GLOBAL_TABLE_LOCKS=1`, off by default; `apps/clancy`
+/// `tablewriters`).
+#[inline]
+pub fn global_table_locks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    asked_once(&ON, "CLANCY_GLOBAL_TABLE_LOCKS", "a global block's table is rewritten under a lock of its own")
+}
+
 /// An opt-in switch (`CLANCY_OPT_SKIP_UNTOUCHED_LISTS`, `CLANCY_RETIRE_HOLD`):
 /// on only with `1` or `on`.
 fn skip_untouched_asked(value: Option<&std::ffi::OsStr>) -> bool {
