@@ -392,6 +392,7 @@ const RUNTIME_ONLY: [&str; 187] = [
     "CLANCY_LIST_CUT_MESH",
     "CLANCY_COMMAND_MEMORY",
     "CLANCY_D3D12_BACKGROUND",
+    "CLANCY_ARC_ATOMIC64",
     // Whether the title's reactive and transparency masks are given to FSR
     // (`crate::fsr`): an upscaler's input, not how a pipeline is made.
     "CLANCY_FSR_MASKS",

@@ -769,6 +769,21 @@ code came from:
   crates/clancy-gpu/src/shader_replace.rs wave_width; src/arc.rs wave_any).
   Its quad reads and its bound on the highest light were not taken. The
   commit keeps the author line of e96ce0c0, where that form comes from.
+- larp-on-arc (https://git.gtahub.st/ArcVI/larp-on-arc, by ArcVI and its
+  contributors), GPL-3.0-or-later, in 2.0: from commit 806dd0b3 by lezmox,
+  Intel's emulation of 64-bit atomics on typed resources asked for on a
+  device of its own before the host device is made, here off unless
+  CLANCY_ARC_ATOMIC64=1, on an Arc A-series card only, with the pipelines
+  whose 64-bit image atomics are not all the unsigned maximum kept refused
+  (crates/clancy-gpu/src/igdext.rs; src/host.rs select_host_adapter); from
+  commit e96ce0c0 by VIctory Arc Port, the loading of igdext64.dll and the
+  extension context, here only from the folder of the Intel D3D12 driver
+  loaded in the process. The rest of 806dd0b3 (the culling waits, the log
+  of left-out draws) was not taken. The commit keeps the original author
+  line. The structures follow igdext.h of Intel's D3D12 extensions SDK
+  (https://github.com/GameTechDev/d3dext-sdk, MIT, "Copyright (C) 2026
+  Intel Corporation", the MIT licence below); no file of it is here, and
+  igdext64.dll is the one Intel's driver installs.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

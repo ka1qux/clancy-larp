@@ -136,6 +136,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
+mod igdext;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

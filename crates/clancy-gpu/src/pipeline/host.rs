@@ -1000,6 +1000,11 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
+        // With Intel's emulation of 64-bit typed atomics asked for, a pipeline whose 64-bit image
+        // atomic is one it does not do right stays refused (`crate::igdext`).
+        if crate::igdext::unemulated_atomic64(shaders.iter().map(|s| &s.container[..])).is_some() {
+            return refuse("a 64-bit image atomic Intel's emulation does not do right (CLANCY_ARC_ATOMIC64)", shaders);
+        }
         for &(s, _, quad) in &stages {
             stage_translation(s, quad, unreplaced_of(s, quad))?;
         }
