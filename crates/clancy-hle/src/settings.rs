@@ -36,9 +36,10 @@ use clancy_game::hooks::SettingsManager;
 use clancy_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use catalogue::text as catalogue;
+pub use look::Mouse as MenuMouse;
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    input_with_state, is_open, mouse as menu_mouse,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};

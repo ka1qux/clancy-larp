@@ -327,8 +327,7 @@ fn png(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
 }
 
 /// A PNG of `w` x `h` RGB pixels (rows top to bottom, three bytes a pixel), at full size: the
-/// performance panel's preview (`overlay::painted`).
-#[cfg(test)]
+/// performance panel's and the cards' previews (`overlay::painted`).
 pub(crate) fn png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     let row = w as usize * 3;
     let mut raw = Vec::with_capacity((row + 1) * h as usize);

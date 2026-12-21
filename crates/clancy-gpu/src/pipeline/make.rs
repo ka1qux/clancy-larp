@@ -2855,9 +2855,14 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+            let cards = crate::overlay::cards();
+            if (hold || of >= SHOWN_FROM) && (shown != Some((made, of, loading_cache)) || (cards && crate::overlay::notice::stale())) {
                 shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                if cards {
+                    crate::overlay::notice::show(made, of, loading_cache);
+                } else {
+                    crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                }
             }
         }
     });
@@ -2875,7 +2880,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
     let title = clancy_core::i18n::text(key);
-    const HINT: &str = "You can continue once the pipelines are compiled.";
+    let hint = clancy_core::i18n::text("overlay.pipelines_hint");
     let count = format!("{made} / {of}");
     let count_w = clancy_core::i18n::display_width(&count) as u16;
     let filled = (made * u64::from(u16::MAX)).checked_div(of).map_or(u16::MAX, |f| f as u16);
@@ -2890,7 +2895,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
                 ],
             },
             Row { band: Band::Meter { parts: vec![(filled, [220, 36, 60])], mark: None, thick: 4 }, spans: Vec::new() },
-            Row { band: Band::Plain, spans: vec![Span { column: 0, text: HINT.into(), tone: Tone::Dim }] },
+            Row { band: Band::Plain, spans: vec![Span { column: 0, text: hint.into(), tone: Tone::Dim }] },
         ],
     }
     .fit(COLUMNS)

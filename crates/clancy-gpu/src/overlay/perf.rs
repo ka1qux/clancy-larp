@@ -67,6 +67,33 @@ pub fn size() -> Size {
     Size::of(toggles())
 }
 
+/// The play time, as the settings give it (`clancy_hle::playtime`): this session's minutes and
+/// all sessions' (each one more, 0: not known yet).
+static SESSION_MINUTES: AtomicU64 = AtomicU64::new(0);
+static TOTAL_MINUTES: AtomicU64 = AtomicU64::new(0);
+
+/// The play time of the moment: this session's minutes, and all sessions' if known. The
+/// performance panels show it at their top.
+pub fn set_playtime(session: u64, total: Option<u64>) {
+    SESSION_MINUTES.store(session.saturating_add(1), Ordering::Relaxed);
+    TOTAL_MINUTES.store(total.map_or(0, |t| t.saturating_add(1)), Ordering::Relaxed);
+}
+
+/// The play time as the panels show it ("Session 0:42   Total 31:05", translated); none before
+/// it is known.
+pub(super) fn playtime_line() -> Option<String> {
+    let session = SESSION_MINUTES.load(Ordering::Relaxed).checked_sub(1)?;
+    let total = TOTAL_MINUTES.load(Ordering::Relaxed).checked_sub(1);
+    Some(playtime_text(session, total))
+}
+
+/// `session` and `total` minutes as the line says them.
+pub(super) fn playtime_text(session: u64, total: Option<u64>) -> String {
+    let time = |minutes: u64| format!("{}:{:02}", minutes / 60, minutes % 60);
+    let total = total.map_or_else(|| "?".to_owned(), time);
+    clancy_core::i18n::format("menu.playtime", &[&time(session), &total])
+}
+
 /// Whether F9 is held, as last seen.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -254,6 +281,8 @@ pub(super) fn classic() -> bool {
 /// from it here. A figure the system did not give is `None` (or NaN).
 #[derive(Clone, Default)]
 pub(super) struct Figures {
+    /// The play time ([`playtime_line`]).
+    pub playtime: Option<String>,
     /// The title's rate and frame time over the last second (none before a
     /// frame counts).
     pub rate: Option<(f32, f32)>,
@@ -677,6 +706,7 @@ mod sampler {
                 pools: super::pools(g[0][0], g[0][1]),
             });
             Figures {
+                playtime: super::playtime_line(),
                 rate: (n > 0).then(|| (n as f32 * 1000.0 / sum, sum / n as f32)),
                 shown,
                 times: self.times.iter().copied().collect(),

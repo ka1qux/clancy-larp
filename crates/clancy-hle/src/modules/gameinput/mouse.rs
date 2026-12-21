@@ -3111,6 +3111,49 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
+/// What a window message is for the settings menu's card ([`crate::settings::menu_mouse`]), with
+/// the pointer's place in the client area: a move, a click of the left button, a turn of the wheel.
+/// None for any other message.
+#[cfg(windows)]
+fn menu_mouse_event(message: u32, wparam: usize) -> Option<crate::settings::MenuMouse> {
+    use crate::settings::MenuMouse;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_MOUSEMOVE => Some(MenuMouse::Move),
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => Some(MenuMouse::Click),
+        wm::WM_MOUSEWHEEL => Some(MenuMouse::Wheel(i32::from((wparam >> 16) as u16 as i16))),
+        _ => None,
+    }
+}
+
+/// While the settings menu shows: a move, a click or the wheel over the window goes to its card.
+/// `Some(true)`: the menu took a click or the wheel, which nothing else is to see; `Some(false)`:
+/// the menu saw a move, which goes on as before; `None`: not the menu's.
+#[cfg(windows)]
+fn menu_mouse(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let event = menu_mouse_event(message, wparam)?;
+    if REBIND_CAPTURING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut p = POINT { x: i32::from(lparam as u16 as i16), y: i32::from((lparam >> 16) as u16 as i16) };
+    let mut rc = RECT::default();
+    // SAFETY: the window the message is for, and our stack values. The wheel's point is on the
+    // screen, the others' in the client area.
+    let ok = unsafe {
+        (message != windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL || ScreenToClient(hwnd, &mut p) != 0)
+            && GetClientRect(hwnd, &mut rc) != 0
+    };
+    if !ok {
+        return None;
+    }
+    let size = ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32);
+    let taken = crate::settings::menu_mouse(event, (p.x, p.y), size);
+    Some(taken && !matches!(event, crate::settings::MenuMouse::Move))
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -3136,6 +3179,9 @@ pub fn handle_window_message(
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
+        }
+        if crate::settings::is_open() && menu_mouse(hwnd, message, wparam, lparam) == Some(true) {
+            return true;
         }
         return message == pad_cursor::SETTINGS_OPENED
             || pad_cursor::hide_client_cursor(hwnd, message, lparam);
@@ -3179,6 +3225,12 @@ pub fn handle_window_message(
         if menu_open && controls_mode() == ControlsMode::Auto {
             pad_cursor::restore_for_settings(hwnd);
         }
+        return true;
+    }
+
+    // The menu's card under the pointer: its clicks and wheel are not the title's (the mouse is
+    // let go while the menu shows, so neither the camera nor a shot sees it).
+    if menu_open && !owns_capture(target) && menu_mouse(hwnd, message, wparam, lparam) == Some(true) {
         return true;
     }
 
