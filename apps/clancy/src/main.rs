@@ -30,6 +30,7 @@ macro_rules! eprintln {
 
 mod advisor;
 mod agility;
+mod capabilities;
 mod census;
 mod constant_heap;
 mod copyback;
@@ -367,6 +368,9 @@ enum Command {
     /// that keeps each one, its values and its name in the display language (`--lang`). For
     /// the launcher.
     SettingsCatalog,
+    /// Print what this executable can do, a line each: the feature's name and
+    /// its version, separated by a tab. For the launcher.
+    Capabilities,
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -588,6 +592,7 @@ fn main() -> Result<()> {
             print!("{}", clancy_hle::settings::catalogue());
             Ok(())
         }
+        Command::Capabilities => capabilities::run(),
         Command::Run {
             exe,
             unimplemented,
@@ -742,6 +747,12 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn capabilities_takes_no_arguments() {
+        assert!(Cli::try_parse_from(["clancy", "capabilities"]).is_ok());
+        assert!(Cli::try_parse_from(["clancy", "capabilities", "extra"]).is_err());
+    }
+
     #[test]
     fn nv_profile_remove_rejects_install_and_executable_arguments() {
         for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
