@@ -16,4 +16,6 @@ pub(super) struct Snapshot {
     /// The last counted frames' times (ms), oldest first, at most `small::FRAMES`.
     pub(super) times: Vec<f32>,
     pub(super) height: u32,
+    /// The play time (`perf::playtime_line`).
+    pub(super) playtime: Option<String>,
 }

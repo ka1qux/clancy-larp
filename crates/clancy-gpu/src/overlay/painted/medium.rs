@@ -150,8 +150,8 @@ fn meter(share: f32, colour: [u8; 3]) -> Meter {
 /// A line of the card, top to bottom.
 #[derive(Clone, Debug)]
 enum Line {
-    /// The build, and the processor and the card.
-    Brand(String),
+    /// The build, the play time, and the processor and the card.
+    Brand(String, Option<String>),
     /// The rate and the frame time, and the rate shown with frame generation.
     Hero(Option<(f32, f32)>, Option<f64>),
     /// The last frames' times and how many the graph has room for.
@@ -227,7 +227,7 @@ fn lines(f: &Figures) -> Vec<Line> {
     let (cpu, gpu) = &f.hardware;
     let machine: Vec<&str> = [cpu.as_str(), gpu.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
     let mut lines = vec![
-        Line::Brand(machine.join("  \u{b7}  ")),
+        Line::Brand(machine.join("  \u{b7}  "), f.playtime.clone()),
         Line::Hero(f.rate, f.shown),
         Line::Graph(f.times.clone(), f.frames),
     ];
@@ -429,7 +429,7 @@ impl Card<'_> {
 
     fn line(&mut self, line: &Line) {
         match line {
-            Line::Brand(machine) => self.brand(machine),
+            Line::Brand(machine, playtime) => self.brand(machine, playtime.as_deref()),
             Line::Hero(rate, shown) => self.hero(*rate, *shown),
             Line::Graph(times, frames) => self.graph(times, *frames),
             Line::Head(title) => self.head(title),
@@ -440,17 +440,31 @@ impl Card<'_> {
     }
 
     /// The build at the left in Clancy's red, so a screenshot says which version a player runs,
-    /// and the processor and the card at the right (under it where the line has not the room).
-    fn brand(&mut self, machine: &str) {
+    /// the play time at the right of it, and the processor and the card at the right (under it
+    /// where the line has not the room, as with the play time there).
+    fn brand(&mut self, machine: &str, playtime: Option<&str>) {
         let (left, right) = (self.left, self.right);
         let name = self.wide(BRAND, "CLANCY");
         let version = self.wide(SMALL, env!("CARGO_PKG_VERSION"));
         let own = name + 5.0 + version;
         let hw = self.wide(SMALL, machine);
-        self.need = self.need.max(own).max(hw);
         let baseline = self.y + 10.0;
         self.write(left, baseline, BRAND, ACCENT, 1.0, Align::Left, "CLANCY");
         self.write(left + name + 5.0, baseline, SMALL, LABEL, 1.0, Align::Left, env!("CARGO_PKG_VERSION"));
+        if let Some(time) = playtime {
+            // The play time at the right of the build; the machine on the line under.
+            let tw = self.wide(SMALL, time);
+            self.need = self.need.max(own + GAP + tw).max(hw);
+            self.write(right, baseline, SMALL, LABEL, 1.0, Align::Right, time);
+            if machine.is_empty() {
+                self.y += 15.0;
+            } else {
+                self.write(left, baseline + 15.0, SMALL, LABEL, 1.0, Align::Left, machine);
+                self.y += 30.0;
+            }
+            return;
+        }
+        self.need = self.need.max(own).max(hw);
         if machine.is_empty() {
             self.y += 15.0;
         } else if own + 14.0 + hw <= right - left {
@@ -830,6 +844,7 @@ pub(super) mod tests {
             ("the smaller ones", 40 * MB, [136, 140, 150]),
         ];
         Figures {
+            playtime: Some(super::super::super::perf::playtime_text(42, Some(1865))),
             rate: Some((72.4, 13.8)),
             shown: Some(144.6),
             times,

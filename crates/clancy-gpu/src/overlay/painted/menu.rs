@@ -1,6 +1,6 @@
 //! The settings menu (F10) as a card, in the performance panels' look: a dark translucent box
 //! with rounded corners against the right edge of the output, as tall as the output less a margin.
-//! At its top the build in Clancy's red and the play time, the menu's title, and its tabs as
+//! At its top the build in Clancy's red, the menu's title, and its tabs as
 //! rounded tags that wrap onto a second line; then the list of the tab's rows (a section's heading
 //! small and spaced with a hairline, a row's label at the left and its value at the right, a switch
 //! or the value between two arrows); under the list what the row picked does, and at the foot the
@@ -84,7 +84,6 @@ pub struct Words {
 /// What the card shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
-    pub playtime: Option<String>,
     pub tabs: Vec<String>,
     pub tab: usize,
     pub lines: Vec<Line>,
@@ -341,7 +340,7 @@ pub(super) fn paint(m: &Menu, output: (u32, u32)) -> (Canvas, Shown) {
     let inner = right - left;
     pen.hit((0.0, 0.0, WIDTH, tall), Hit::Card);
 
-    // The build in Clancy's red, the play time, and the cross that closes the menu.
+    // The build in Clancy's red, and the cross that closes the menu.
     let mut y = PAD_TOP;
     let baseline = y + 10.0;
     let name = pen.wide(BRAND, "CLANCY");
@@ -354,10 +353,6 @@ pub(super) fn paint(m: &Menu, output: (u32, u32)) -> (Canvas, Shown) {
         pen.c.polyline(&[((cx + a.0) * k, (cy + a.1) * k), ((cx + b.0) * k, (cy + b.1) * k)], &[cross], 1.5 * k, 1.0);
     }
     pen.hit(close, Hit::Close);
-    if let Some(time) = &m.playtime {
-        let time = pen.fit(SMALL, time, inner - name - 70.0);
-        pen.write(right - 24.0, baseline, SMALL, LABEL, Align::Right, &time);
-    }
     y += 20.0;
 
     // The title.
@@ -789,7 +784,15 @@ static POINTER: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 /// The pointer is at `at` of the card (none: off the window or no card): the overlay lights what
 /// is under it from the next present on, with nothing painted again. What is under it.
 pub fn hover(at: Option<(f32, f32)>) -> Option<Hit> {
-    *POINTER.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    // (The pointer's lock held while its light is made: a light made for an older place cannot
+    // be set after a newer one's, `relight`.)
+    let mut pointer = POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    *pointer = at;
+    light_at(at)
+}
+
+/// The light for the pointer at `at`, set; what is under it. Called with the pointer's lock held.
+fn light_at(at: Option<(f32, f32)>) -> Option<Hit> {
     let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let (hit, light) = match shown.as_ref() {
         Some(s) => {
@@ -820,10 +823,11 @@ fn light_of(s: &Shown, hit: Hit, (x, y): (f32, f32)) -> Option<super::super::Lig
     Some(super::super::Light { rect: (rx * k, ry * k, rw * k, rh * k), radius: radius * k, alpha })
 }
 
-/// The light at the pointer again, over a card painted anew (its parts may have moved).
+/// The light at the pointer again, over a card painted anew (its parts may have moved): at the
+/// place the pointer has while the lock is held, never an older one written back.
 fn relight() {
-    let at = *POINTER.lock().unwrap_or_else(|e| e.into_inner());
-    hover(at);
+    let pointer = POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    light_at(*pointer);
 }
 
 fn hit_in(s: &Shown, (x, y): (f32, f32)) -> Option<Hit> {
@@ -1036,7 +1040,6 @@ pub(super) mod tests {
             *dim = true;
         }
         Menu {
-            playtime: Some("Session 0:42   Total 31:05".into()),
             tabs: ["DISPLAY", "CONTROLS", "HUD", "MEMORY", "UPSCALING", "FRAMES", "QUALITY", "SHADOWS", "TEXTURES", "WATER"]
                 .iter()
                 .map(|t| (*t).to_owned())
@@ -1206,4 +1209,3 @@ pub(super) mod tests {
         assert_eq!(shown.hits.iter().filter(|(_, h)| matches!(h, Hit::Reset(_))).count(), 3);
     }
 }
-

@@ -1216,6 +1216,11 @@ mod copy {
         anchor: Option<Anchor>,
         /// A painted picture's size as painted (the light over it is in its pixels).
         painted: (u32, u32),
+        /// The upload buffer a picture was just copied from into the card's memory, and the
+        /// thread whose list holds that copy: until that thread records again (its list with the
+        /// copy then submitted), a list recorded on another thread (frame generation's pacer)
+        /// reads the upload buffer, which the copy might not have reached yet on the queue.
+        staging: Option<(ID3D12Resource, std::thread::ThreadId)>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1309,7 +1314,11 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, anchor: None, painted: (0, 0) });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, anchor: None, painted: (0, 0), staging: None });
+        // The thread that copied records again: its list with the copy was submitted before.
+        if d.staging.as_ref().is_some_and(|(_, on)| *on == std::thread::current().id()) {
+            d.staging = None;
+        }
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1363,11 +1372,17 @@ mod copy {
                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                             )]);
                         }
-                        kept.push(upload);
+                        // (Both kept until the list has run, whether or not the blend draws.)
+                        kept.push(card.clone());
+                        kept.push(upload.clone());
+                        d.staging = Some((upload, std::thread::current().id()));
                         card
                     }
                     // (No room in the card's memory: read from the upload buffer, as before.)
-                    None => upload,
+                    None => {
+                        d.staging = None;
+                        upload
+                    }
                 };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
@@ -1490,6 +1505,12 @@ mod copy {
         place: Place,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
+        // On another thread than the one whose list copies it, while that list may not be
+        // submitted yet: the upload buffer, which holds the same picture.
+        let buffer = match &d.staging {
+            Some((upload, on)) if *on != std::thread::current().id() => upload,
+            _ => buffer,
+        };
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
             return None;

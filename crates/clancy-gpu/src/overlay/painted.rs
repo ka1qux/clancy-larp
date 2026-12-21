@@ -167,6 +167,7 @@ impl Recorder {
         let (times, _, amd, streamline) = super::perf::generation();
         let (_, height) = output();
         Snapshot {
+            playtime: super::perf::playtime_line(),
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
@@ -408,6 +409,13 @@ mod tests {
             for (name, m, hover) in menus {
                 std::fs::write(dir.join(format!("{name}-{w}x{h}.png")), menu::preview_png(m, (w, h), hover)).expect("written");
             }
+            // The performance panels (F9) with the play time at their top.
+            let small_card = small::paint(&small::tests::sample(true), h, &mut [0.0; 2]);
+            let medium_card = medium::paint(&medium::tests::sample(), h, &mut 0.0);
+            for (name, card) in [("f9-small", &small_card), ("f9-medium", &medium_card)] {
+                let px: Vec<u8> = over_a_scene(w, h, card).iter().flatten().copied().collect();
+                std::fs::write(dir.join(format!("{name}-{w}x{h}.png")), crate::capture::png_rgb(w, h, &px)).expect("written");
+            }
             for (name, made, of, loading) in [("pipelines-compiling", 1873u64, 4210u64, false), ("pipelines-loading", 46016, 84251, true)] {
                 std::fs::write(dir.join(format!("{name}-{w}x{h}.png")), notice::preview_png(made, of, loading, (w, h))).expect("written");
             }
@@ -471,6 +479,27 @@ mod tests {
         clancy_core::i18n::set_language(None);
     }
 
+    /// The play time is the performance panels' (F9), at their top, and no longer the settings
+    /// menu's (F10): the small and medium cards show it, the menu's card paints the same with it
+    /// known or not.
+    #[test]
+    fn the_play_time_is_on_the_f9_cards_and_not_on_the_f10_card() {
+        let with = small::tests::sample(false);
+        let without = Snapshot { playtime: None, ..with.clone() };
+        let (a, b) = (small::paint(&with, 1080, &mut [0.0; 2]), small::paint(&without, 1080, &mut [0.0; 2]));
+        assert!(a.px != b.px, "the small card shows the play time");
+        let figures = medium::tests::sample();
+        let bare = super::super::perf::Figures { playtime: None, ..figures.clone() };
+        let (a, b) = (medium::paint(&figures, 1080, &mut 0.0), medium::paint(&bare, 1080, &mut 0.0));
+        assert!(a.px != b.px || a.h != b.h, "the medium card shows the play time");
+        // The menu's card has no play time to show: the same pixels whatever it is.
+        let m = menu::tests::sample();
+        let before = menu::painted(&m, (1920, 1080)).2;
+        super::super::perf::set_playtime(42, Some(1865));
+        assert!(menu::painted(&m, (1920, 1080)).2 == before);
+        assert_eq!(super::super::perf::playtime_text(42, Some(1865)), clancy_core::i18n::format("menu.playtime", &[&"0:42", &"31:05"]));
+    }
+
     /// The time to paint the menu's card against the medium performance panel's (which the
     /// performance panel paints four times a second, the menu at each change), and the pixels
     /// each blends over the frame at each present; printed (`--nocapture`), and the menu's no
@@ -529,6 +558,7 @@ mod tests {
             (2560, 1600),
         ] {
             let s = Snapshot {
+                playtime: Some(super::super::perf::playtime_text(42, Some(1865))),
                 fps: 60.0,
                 frame_ms: 16.7,
                 low1_fps: 56.0,

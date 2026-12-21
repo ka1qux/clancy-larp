@@ -85,7 +85,9 @@ fn start(out: &mut Vec<String>, i: usize) {
     let o = &STARTS[i];
     let file = match o.store {
         Store::Menu => "menu",
-        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::VehicleAutoCenter => "controls",
+        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::VehicleAutoCenter | Store::FlightMouse => {
+            "controls"
+        }
     };
     out.push(format!(
         "option\t{file}\t-\t{}\tstart\t{}\t{}\t{}",

@@ -107,7 +107,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.vehicle", &["*keyboard_driving", "+flight_mouse"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
@@ -539,7 +539,6 @@ impl ListLayout {
 struct View {
     chinese: bool,
     title: String,
-    playtime: Option<String>,
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
@@ -924,7 +923,6 @@ fn view(s: &mut State) -> View {
     View {
         chinese,
         title: t("look.title").to_owned(),
-        playtime: menu::playtime_line(s),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
@@ -981,7 +979,6 @@ fn card_of(s: &mut State, v: View) -> card::Menu {
         })
         .collect();
     card::Menu {
-        playtime: v.playtime,
         tabs: v.tabs,
         tab,
         lines,
@@ -1887,11 +1884,6 @@ fn paint_menu(v: &View, w: u32, h: u32, skip_covered: bool) -> Option<(u32, u32,
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    if let Some(line) = &v.playtime {
-        let font = (BODY_FACE, geo.px(24.0), 400);
-        let x = geo.x(1884.0) - c.width(line, font);
-        c.text(x, geo.y(45.0), line, font, WHITE);
-    }
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -2183,20 +2175,29 @@ pub(super) mod tests {
             assert!(selection(s, sens).selected(one));
             // The first F10 save converts the UTF-16 fixture to UTF-8.
             assert!(std::fs::read_to_string(path).unwrap().starts_with(untouched));
-            for key in ["invert_y", "wheel_invert", "vehicle_auto_center"] {
+            for key in ["invert_y", "wheel_invert", "vehicle_auto_center", "flight_mouse"] {
                 assert!(selection(s, start(key).unwrap()).selected(0), "{key} from controls.ini");
             }
-            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto")] {
+            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto"), ("flight_mouse", "1")] {
                 let i = start(key).unwrap();
                 let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
                 set_to(s, Item::Start(i), choice);
                 assert!(selection(s, i).selected(choice), "{key}");
             }
+            // The mouse flies at once, not at the next start.
+            assert!(mouse::flight_mouse());
             mouse::rebind_control("jump", b'Q').unwrap();
             let after = std::fs::read_to_string(path).unwrap();
             assert!(after.starts_with(untouched));
-            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
+            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto", "flight_mouse = 1"] {
                 assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
+            }
+            // Reset to defaults takes the line away, and the row and the mouse follow at once.
+            if std::env::var_os("CLANCY_FLIGHT_MOUSE").is_none() {
+                mouse::reset_defaults().unwrap();
+                assert!(!mouse::flight_mouse());
+                assert!(selection(s, start("flight_mouse").unwrap()).selected(0));
+                assert!(!std::fs::read_to_string(path).unwrap().contains("flight_mouse"));
             }
         });
     }
@@ -2284,6 +2285,19 @@ pub(super) mod tests {
         );
     }
 
+    #[test]
+    fn the_vehicle_section_has_the_mouse_flight_row() {
+        let controls = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.controls").expect("controls tab");
+        let vehicle = controls.1.iter().find(|(section, _)| *section == "look.section.vehicle").expect("vehicle section");
+        assert!(vehicle.1.contains(&"+flight_mouse"));
+        let i = super::super::extra::start("flight_mouse").expect("a start option");
+        assert!(super::super::extra::live_now(&super::super::extra::STARTS[i]));
+        // Every catalog has every key (checked in clancy-core); English has these.
+        for key in ["look.start.flight_mouse.label", "look.start.flight_mouse.about", "controls.saved.flight_mouse"] {
+            assert!(clancy_core::i18n::lookup(key).is_some(), "{key}");
+        }
+    }
+
     fn row(label: &str, control: Control) -> Line {
         Line::Row {
             label: label.into(),
@@ -2301,7 +2315,6 @@ pub(super) mod tests {
             layout: ListLayout::new(&lines, 1, 0.0),
             chinese: false,
             title: "CLANCY SETTINGS".into(),
-            playtime: Some("Session 0:15   Total 2:30".into()),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines,
