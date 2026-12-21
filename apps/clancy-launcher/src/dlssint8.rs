@@ -690,7 +690,7 @@ pub fn install(bin: &Path, progress: &Progress) -> std::result::Result<Vec<Strin
     }
     let work = fresh_dir(&std::env::temp_dir(), "clancy-dlss-int8").map_err(Failed::Local)?;
     let zip = work.join(ZIP_NAME);
-    let result = crate::deps::save_checked(URL, &zip, SHA, &say).map_err(Failed::Download).and_then(|()| install_zip(bin, &zip, &work, &PINNED, &say));
+    let result = crate::deps::save_checked_at_most(URL, &zip, SHA, SIZE, &say).map_err(Failed::Download).and_then(|()| install_zip(bin, &zip, &work, &PINNED, &say));
     let _ = std::fs::remove_dir_all(&work);
     result
 }
