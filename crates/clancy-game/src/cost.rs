@@ -195,6 +195,8 @@ pub const COSTS: &[Cost] = &[
     // --- HUD and panels -----------------------------------------------------
     free("hud_placement"),
     free("hud_scale"),
+    // About 80 us of a thread of its own each second; the card is painted only while it shows.
+    free("perf_warnings"),
     free("advisor"),
     // The medium panel's paint, one at a time, at 1080p (test `overlay_cards_cost`, release): 4 paints a second.
     measured("perf_overlay", ANY, [N, N, L, N], "panel", "panel_paint", &[4.4, 17.6]),
