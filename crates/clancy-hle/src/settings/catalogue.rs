@@ -27,7 +27,9 @@
 //! heap, the panel shown now) are not listed.
 //!
 //! An option's `cost` lines follow its values (`clancy_game::cost`): the
-//! row for any value (`*`) first, then those of values that cost otherwise.
+//! row for any value (`*`) first, then for an option of the settings file a
+//! `default` line (the row F10 shows at its default), then those of values
+//! that cost otherwise.
 //! A level is `none`, `low`, `medium` or `high`; `<amount>` is the measured
 //! number in words, `-` for an estimate. A reader of format 1 that does not
 //! know `cost` lines passes them over.
@@ -85,7 +87,7 @@ fn setting(out: &mut Vec<String>, def: &Setting) {
     for c in def.choices {
         out.push(format!("value\t{}\t{}", c.text, clean(&super::display_choice(def.target, c.text))));
     }
-    out.extend(super::cost::catalogue_lines(def.key, clean));
+    out.extend(super::cost::catalogue_lines(def.key, super::cost::of_setting(def, 0), clean));
 }
 
 /// One of the layer's start options ([`STARTS`]): its row and values.
@@ -105,7 +107,7 @@ fn start(out: &mut Vec<String>, i: usize) {
     for &(kept, shown) in o.values {
         out.push(format!("value\t{kept}\t{}", clean(extra::name(shown))));
     }
-    out.extend(super::cost::catalogue_lines(o.key, clean));
+    out.extend(super::cost::catalogue_lines(o.key, None, clean));
 }
 
 /// The list, in the language chosen (`clancy_core::i18n`).

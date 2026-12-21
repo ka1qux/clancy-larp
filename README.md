@@ -464,8 +464,9 @@ text and change nothing:
   shaders and pipelines; `dlss_int8`: `CLANCY_DLSS_INT8`, the DLSS INT8
   package's loading (experimental, off unless asked); `prompts`: the button
   prompt looks the settings catalog offers; `controls`: the `controls-*`
-  commands below; `cost`: the settings catalog's `cost` lines (see
-  [docs/environment-variables.md](docs/environment-variables.md)).
+  commands below (for the variables, see
+  [docs/environment-variables.md](docs/environment-variables.md)); `cost`:
+  the settings catalog's `cost` lines.
 The launcher reads and writes the layer's settings through `clancy.exe`, so
 that it and the menu over the game (F10) never disagree. Each prints UTF-8, one
 record a line, its fields apart by tabs; `--lang <tag>` (`en`, `de`, `es`,
@@ -480,9 +481,12 @@ the names.
   cost	<key>	<value or *>	<gpu>	<vram>	<cpu>	<ram>	<measured|estimated>	<amount or ->	<text>
   ```
 
-  The `*` line comes first and is the option at its dearest value; a line
-  for one value (as kept, as its `value` line has it) wins over `*` for that
-  value and says what the value adds over the option's cheapest one. Each
+  The `*` line comes first and is the option at its dearest value. An option
+  of the settings file then has a `default` line: what its `default` value
+  costs, the row F10 shows there (for one of the layer's options, the row of
+  the value its default is). A line for one value (as kept, as its `value`
+  line has it) wins over `*` for that value and says what the value adds over
+  the option's cheapest one; a value with no line of its own takes `*`. Each
   level is `none`, `low`, `medium` or `high`: GPU (card time) under ~3% of a
   frame, ~3-10%, over ~10%; VRAM under ~100 MB, ~100-300 MB, over ~300 MB;
   CPU as GPU (or a thread's background work for low); RAM under ~200 MB,

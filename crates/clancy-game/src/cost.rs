@@ -133,13 +133,13 @@ pub const COSTS: &[Cost] = &[
     est("resolution", "5120x2160", [H, H, N, N], "resolution"),
     est("resolution", "5120x1440", [H, H, N, N], "resolution"),
     est("resolution", "3840x1600", [H, H, N, N], "resolution"),
-    est("resolution", "3440x1440", [M, M, N, N], "resolution"),
-    est("resolution", "2560x1440", [M, M, N, N], "resolution"),
-    est("resolution", "3840x1080", [M, M, N, N], "resolution"),
-    est("resolution", "2560x1080", [L, L, N, N], "resolution"),
-    est("resolution", "1920x1080", [L, L, N, N], "resolution"),
-    est("resolution", "1664x936", [N, N, N, N], "resolution"),
-    est("resolution", "1600x900", [N, N, N, N], "resolution"),
+    est("resolution", "3440x1440", [H, M, N, N], "resolution"),
+    est("resolution", "2560x1440", [H, M, N, N], "resolution"),
+    est("resolution", "3840x1080", [H, M, N, N], "resolution"),
+    est("resolution", "2560x1080", [M, M, N, N], "resolution"),
+    est("resolution", "1920x1080", [M, M, N, N], "resolution"),
+    est("resolution", "1664x936", [L, L, N, N], "resolution"),
+    est("resolution", "1600x900", [L, L, N, N], "resolution"),
     est("resolution", "1280x720", [N, N, N, N], "resolution"),
     all("frame_rate", [H, N, H, N], "frame_rate"),
     est("frame_rate", "30", [N, N, N, N], "frame_rate"),
@@ -192,7 +192,8 @@ pub const COSTS: &[Cost] = &[
     free("hud_placement"),
     free("hud_scale"),
     free("advisor"),
-    measured("perf_overlay", ANY, [N, N, L, N], "panel", "panel_paint", &[18.7, 75.0]),
+    // The medium panel's paint, one at a time, at 1080p (test `overlay_cards_cost`, release): 4 paints a second.
+    measured("perf_overlay", ANY, [N, N, L, N], "panel", "panel_paint", &[4.4, 17.6]),
     est("perf_overlay", "mini", [N, N, L, N], "panel"),
     est("perf_overlay", "0", [N, N, N, N], "panel"),
     free("panel_corner"),
@@ -226,10 +227,14 @@ pub const COSTS: &[Cost] = &[
     est("texture_detail", "1 level down", [N, M, N, N], "texture_detail"),
     est("texture_detail", "2 levels down", [N, N, N, N], "texture_detail"),
     // --- Frames -------------------------------------------------------------
-    measured("frame_generation", ANY, [H, M, L, L], "frame_generation", "fg_context", &[119.0]),
+    // No number for frame generation as such: the one measured is one generator's (below).
+    all("frame_generation", [H, M, L, L], "frame_generation"),
     est("frame_generation", "off", [N, N, N, N], "frame_generation"),
-    measured("frame_generation", "2x", [M, M, L, L], "frame_generation", "fg_context", &[119.0]),
+    est("frame_generation", "2x", [M, M, L, L], "frame_generation"),
     all("frame_generator", [M, M, L, L], "frame_generator"),
+    // The context of this generator in a player's log (RX 7600); the others are not measured.
+    measured("frame_generator", "fsr", [M, M, L, L], "frame_generator", "fg_context", &[119.0]),
+    est("frame_generator", "dlss", [M, M, L, L], "frame_generator"),
     all("fg_backend", [N, N, L, N], "frame_generator"),
     all("mfg_unlocker", [N, N, N, N], "frame_generator"),
     all("reflex", [N, N, N, N], "latency"),
@@ -391,6 +396,20 @@ mod tests {
                 assert!(s.choices.iter().any(|ch| ch.text == c.value), "{} has no value {}", c.key, c.value);
             }
         }
+    }
+
+    #[test]
+    fn frame_generation_carries_no_one_generators_number() {
+        // The number measured is the FSR generator's: only its own value shows it, never DLSS's
+        // nor frame generation as such (what an NVIDIA card sees by default).
+        for value in [None, Some("2x"), Some("4x")] {
+            assert!(of("frame_generation", value).expect("frame_generation").amount.is_none(), "{value:?}");
+        }
+        assert!(of("frame_generator", None).expect("any").amount.is_none());
+        assert!(of("frame_generator", Some("dlss")).expect("dlss").amount.is_none());
+        assert!(of("frame_generator", Some("mvfg")).expect("mvfg").amount.is_none());
+        assert_eq!(of("frame_generator", Some("fsr")).and_then(|c| c.amount).map(|a| a.id), Some("fg_context"));
+        assert!(COSTS.iter().filter(|c| c.amount.is_some_and(|a| a.id == "fg_context")).all(|c| c.value == "fsr"));
     }
 
     #[test]
