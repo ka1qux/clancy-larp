@@ -661,6 +661,11 @@ impl Seasons {
 
     /// How far on in the year `[set, cycle]` is: the season's place, then
     /// the cycle's.
+    /// The season of `[set, cycle]`, its place in the year, whatever its cycle.
+    fn season(&self, at: [u32; 2]) -> Option<usize> {
+        self.rank(at).map(|r| r / MAX_CYCLES)
+    }
+
     fn rank(&self, at: [u32; 2]) -> Option<usize> {
         if !self.has(at) {
             return None;
@@ -732,8 +737,11 @@ impl Settled {
 /// trusted only at the run's first load or where the flags were cleared
 /// since the load before, and a clear with no load (a new game) leaves flags
 /// of the game begun. A game that goes back with no load and no clear seen
-/// (the clock or the season earlier, many flags fewer: a new game or a load
-/// not counted) counts as a load with no clear.
+/// (an earlier date or season, many flags fewer: a new game or a load not
+/// counted) counts as a load with no clear. Only outside missions and
+/// cutscenes, and against the last look outside them: those set the hour back,
+/// repeat checkpoints and pick a season of their own. Nor the hour alone, nor
+/// a cycle of the same season.
 #[derive(Debug)]
 struct Story {
     seen: (u64, u64),
@@ -744,14 +752,20 @@ struct Story {
     /// the year and its flags.
     was: Option<Where>,
     trusted: bool,
+    /// What made the game go back, for the log.
+    why: Option<&'static str>,
 }
 
 /// Where a look finds the game ([`Story`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Where {
+    /// The clock (`clock_minutes`): only its date counts.
     minutes: i64,
+    /// The season (not its cycle).
     season: Option<usize>,
     flags: u32,
+    /// A mission or a cutscene has the weather.
+    busy: bool,
 }
 
 /// Flags fewer than at the look before that are not taken for a new game:
@@ -759,16 +773,23 @@ struct Where {
 const FLAGS_GONE: u32 = 8;
 
 impl Where {
-    /// Whether `self` is earlier in a story than `was`.
-    fn behind(&self, was: &Where) -> bool {
-        let season = matches!((self.season, was.season), (Some(now), Some(then)) if now < then);
-        self.minutes < was.minutes || season || self.flags.saturating_add(FLAGS_GONE) < was.flags
+    /// What makes `self` earlier in a story than `was`, if anything.
+    fn behind(&self, was: &Where) -> Option<&'static str> {
+        if self.minutes.div_euclid(24 * 60) < was.minutes.div_euclid(24 * 60) {
+            Some("an earlier date")
+        } else if matches!((self.season, was.season), (Some(now), Some(then)) if now < then) {
+            Some("an earlier season")
+        } else if self.flags.saturating_add(FLAGS_GONE) < was.flags {
+            Some("story flags fewer")
+        } else {
+            None
+        }
     }
 }
 
 impl Story {
     const fn new() -> Self {
-        Self { seen: (0, 0), in_play: None, was: None, trusted: true }
+        Self { seen: (0, 0), in_play: None, was: None, trusted: true, why: None }
     }
 
     /// One look: the loads and clears counted so far, and where the game is.
@@ -776,8 +797,14 @@ impl Story {
     /// whether the flags are trusted.
     fn look(&mut self, loads: u64, clears: u64, now: Where) -> (bool, bool) {
         let cleared = clears != self.seen.1;
-        let back = !cleared && loads == self.seen.0 && self.was.is_some_and(|was| now.behind(&was));
+        let why = (!cleared && !now.busy && loads == self.seen.0).then(|| self.was.and_then(|was| now.behind(&was))).flatten();
+        let back = why.is_some();
         let load = loads != self.seen.0 || back;
+        if load || cleared {
+            // Another story from here: nothing to compare it with.
+            self.was = None;
+        }
+        self.why = why;
         if load {
             self.trusted = !back && self.in_play.is_none_or(|before| clears > before);
             // From the next load on, a clear since this one is needed.
@@ -786,7 +813,9 @@ impl Story {
             self.trusted = true;
         }
         self.seen = (loads, clears);
-        self.was = Some(now);
+        if !now.busy {
+            self.was = Some(now);
+        }
         (load, self.trusted)
     }
 
@@ -1105,8 +1134,12 @@ unsafe fn look(state: &mut State) {
     // SAFETY: the hook is placed, the title's weather thread.
     let busy = unsafe { mission(base, &mut state.atmospheres) };
     let (loads, clears) = (LOADS.load(Relaxed), CLEARS.load(Relaxed));
-    let now = Where { minutes: clock_minutes(&clock), season: seasons.rank(active), flags: used };
+    let season = seasons.season(active);
+    let now = Where { minutes: clock_minutes(&clock), season, flags: used, busy };
     let (load, trusted) = state.story.look(loads, clears, now);
+    if let Some(why) = state.story.why {
+        tracing::warn!(%date, why, loads, clears, "weather fix: the game went back with no load or clear seen; taken for a load");
+    }
     if load {
         // All seen of the save before is of no use: started over.
         state.session = Session::new();
@@ -1668,7 +1701,7 @@ mod tests {
 
     /// Where a save is, minute `m` of a day, in winter, with 40 flags.
     fn at(m: i64) -> Where {
-        Where { minutes: 1_000_000 + m, season: Some(0), flags: 40 }
+        Where { minutes: 1_000_000 + m, season: Some(0), flags: 40, busy: false }
     }
 
     #[test]
@@ -1710,35 +1743,78 @@ mod tests {
         assert_eq!(s.look(2, 1, at(1)), (true, true));
     }
 
+    /// A save in play, in autumn with 300 flags, at minute 600 of a day.
+    fn late() -> (Story, Where) {
+        let mut s = Story::new();
+        let was = Where { minutes: 1_000_000 + 600, season: Some(3), flags: 300, busy: false };
+        assert_eq!(s.look(1, 0, was), (true, true));
+        s.in_play();
+        (s, was)
+    }
+
     /// A new game begun over a save in play (or a load not counted), with no
     /// clear seen: the game goes back, and it counts as a load with no clear.
+    /// Each sign on its own.
     #[test]
     fn a_game_that_goes_back_with_no_load_and_no_clear_is_not_trusted() {
-        let back = [
-            Where { minutes: 900_000, ..at(0) },
-            Where { season: Some(0), ..at(0) },
-            Where { flags: 2, ..at(0) },
-        ];
-        for (i, now) in back.into_iter().enumerate() {
-            let mut s = Story::new();
-            let was = Where { season: Some(24), flags: 300, ..at(0) };
-            assert_eq!(s.look(1, 0, was), (true, true));
-            s.in_play();
-            assert_eq!(s.look(1, 0, Where { minutes: was.minutes + 5, ..was }), (false, true));
-            let now = Where { season: now.season.or(was.season), flags: if i == 2 { 2 } else { 300 }, ..now };
-            let now = if i == 1 { Where { minutes: was.minutes + 6, ..now } } else { now };
-            assert_eq!(s.look(1, 0, now), (true, false), "{now:?}");
+        let signs = |was: Where| {
+            [
+                (Where { minutes: was.minutes - 24 * 60, ..was }, "an earlier date"),
+                (Where { minutes: was.minutes + 5, season: Some(2), ..was }, "an earlier season"),
+                (Where { minutes: was.minutes + 5, flags: was.flags - 9, ..was }, "story flags fewer"),
+            ]
+        };
+        let (_, was) = late();
+        for (now, why) in signs(was) {
+            let (mut s, _) = late();
+            assert_eq!(s.look(1, 0, now), (true, false), "{why}");
+            assert_eq!(s.why, Some(why));
             // Until a clear.
             assert_eq!(s.look(1, 0, Where { minutes: now.minutes + 1, ..now }), (false, false));
             assert_eq!(s.look(1, 1, Where { minutes: now.minutes + 2, ..now }), (false, true));
+            assert_eq!(s.why, None);
         }
-        // What goes on in a save is not going back: the clock and the season
-        // forward, a few flags taken away.
-        let mut s = Story::new();
-        assert_eq!(s.look(1, 0, at(0)), (true, true));
-        for (m, season, flags) in [(10, 0, 40), (20, 8, 45), (30, 9, 38)] {
-            assert_eq!(s.look(1, 0, Where { minutes: 1_000_000 + m, season: Some(season), flags }), (false, true));
+        // Eight flags fewer is not going back; nine is.
+        let (mut s, was) = late();
+        assert_eq!(s.look(1, 0, Where { minutes: was.minutes + 5, flags: was.flags - 8, ..was }), (false, true));
+        assert_eq!(s.look(1, 0, Where { minutes: was.minutes + 6, flags: was.flags - 9, ..was }), (false, true));
+        let (mut s, was) = late();
+        assert_eq!(s.look(1, 0, Where { minutes: was.minutes + 5, flags: was.flags - 9, ..was }), (true, false));
+    }
+
+    /// What goes on in a save does not stop the season: the hour set back in
+    /// a mission or out of one, a checkpoint played again, a mission's own
+    /// season, a cycle back within a season, a few flags taken away.
+    #[test]
+    fn what_goes_on_in_a_save_is_not_going_back() {
+        let (_, was) = late();
+        let at = |minutes: i64, season, flags, busy| Where { minutes: was.minutes + minutes, season: Some(season), flags, busy };
+        let cases: [(&str, Vec<Where>); 6] = [
+            ("the hour set back the same day", vec![at(-300, 3, 300, false)]),
+            ("the hour set back in a mission", vec![at(10, 3, 300, true), at(-500, 3, 300, true), at(-480, 3, 300, false)]),
+            ("a checkpoint played again", vec![at(10, 3, 330, true), at(-200, 3, 290, true), at(30, 3, 300, true), at(60, 3, 320, false)]),
+            ("a mission's own season", vec![at(10, 0, 300, true), at(20, 0, 300, true), at(30, 3, 300, false)]),
+            ("a cycle back in the season", vec![at(10, seasons().season([3, 0]).unwrap(), 300, false)]),
+            ("a few flags taken away", vec![at(10, 3, 296, false), at(20, 3, 292, false), at(30, 3, 288, false)]),
+        ];
+        for (what, looks) in cases {
+            let (mut s, _) = late();
+            for now in looks {
+                assert_eq!(s.look(1, 0, now), (false, true), "{what}: {now:?}");
+            }
         }
+        // The cycle is not the season: autumn's two are one.
+        let s = seasons();
+        assert_eq!((s.season([3, 1]), s.season([3, 0]), s.season([2, 1])), (Some(3), Some(3), Some(2)));
+        // The date and the season compared are of the look outside a mission
+        // before it: a mission that ends a day later is not back either.
+        let (mut s, _) = late();
+        assert_eq!(s.look(1, 0, at(-1500, 0, 300, true)), (false, true));
+        assert_eq!(s.look(1, 0, at(1500, 3, 300, false)), (false, true));
+        // A load in a mission: the next look outside it is the new save's own.
+        let (mut s, _) = late();
+        assert_eq!(s.look(2, 1, at(-5000, 0, 40, true)), (true, true));
+        assert_eq!(s.look(2, 1, at(-4990, 0, 40, false)), (false, true));
     }
 
     /// Back to the title's menu, then a save loaded: the session's end
@@ -1763,7 +1839,8 @@ mod tests {
         let seasons = seasons();
         let (mut session, mut settled, mut story) = (Session::new(), Settled::default(), Story::new());
         let mut look = |minutes: i64, step: usize, active: [u32; 2], loads: u64, clears: u64| {
-            let (load, trusted) = story.look(loads, clears, Where { minutes, season: seasons.rank(active), flags: 40 });
+            let season = seasons.season(active);
+            let (load, trusted) = story.look(loads, clears, Where { minutes, season, flags: 40, busy: false });
             if load {
                 (session, settled) = (Session::new(), Settled::default());
             }
