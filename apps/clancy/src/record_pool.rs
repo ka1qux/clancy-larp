@@ -21,10 +21,6 @@
 //! let go of holds 40,000 entries and has no bound check; a pool of 39,000
 //! keeps a thousand entries of margin, against an index the title would let
 //! go of twice.
-
-/// The words every line about the pool's size starts with, to find them in
-/// the log.
-const SIZE_LINE: &str = "graphics records: pool size:";
 //!
 //! A thread of ours counts the records taken (a byte each in the title's
 //! pool, copied through the kernel, which fails without a fault where a
@@ -42,6 +38,10 @@ use clancy_game::hooks::RecordPool;
 
 const SWITCH: &str = "CLANCY_POOL48";
 const SCRATCH_SWITCH: &str = "CLANCY_POOL48_SCRATCH";
+
+/// The words every line about the pool's size starts with, to find them in
+/// the log.
+const SIZE_LINE: &str = "graphics records: pool size:";
 
 /// The records [`SWITCH`]'s `value` asks for, between the title's `stock`
 /// and `most`, and what is to be said of a value not taken as it is.
