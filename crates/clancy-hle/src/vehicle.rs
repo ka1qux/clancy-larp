@@ -421,7 +421,10 @@ pub fn seat() -> Seat {
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(
+        // Info, not debug: a release build's play.log keeps info only, and a
+        // report about driving or flying needs to show where the player sat.
+        // It is written only on a change, a few lines a session.
+        tracing::info!(
             ?seat,
             reason,
             ped_handle = %format!("{ped_handle:#010x}"),
@@ -480,7 +483,8 @@ pub fn is_cinematic_camera_active() -> bool {
         unsafe { cinematic_camera_active_in(base) }
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
-        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+        // Info for the same reason as the seat line: once a change, not a frame.
+        tracing::info!(cinematic = active, director, "vehicle controls: cinematic camera changed");
     }
     active
 }
