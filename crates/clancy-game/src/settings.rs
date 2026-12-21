@@ -42,6 +42,9 @@ pub enum Target {
     Upscaler,
     /// NVIDIA DLSS Ray Reconstruction (`clancy_gpu::dlssd`): 0 off, 1 on.
     DlssRr,
+    /// Which FSR 4 model AMD's library runs (`clancy_gpu::fsr::ask_fsr4_model`): 0 its own
+    /// pick (auto), 1 INT8, 2 INT8 for RX 6000, 3 Lite.
+    Fsr4Model,
     /// Title RT denoiser patch mode (`clancy_hle::settings::title_denoisers`):
     /// 0 on (default), 1 reflections (spatial filters off), 2 reflections raw
     /// (reflection filters + reflection temporal history off, GI preserved),
@@ -124,6 +127,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::DlssRr => Some("off"),
+            Target::Fsr4Model => Some("auto"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
@@ -162,6 +166,7 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::Fsr4Model
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
@@ -238,6 +243,10 @@ pub const UPSCALER_OWN_AT_START: &str = "a change to or from the title's own ups
 /// `shadow_alpha_tinted_shadows` from off to on while playing and crashed
 /// at once reading address 8 there; another crashed there right after
 /// `shadow_long_shadows` and `shadow_particle_shadows` were switched.
+/// Why the FSR 4 model waits for the next start: it is put in AMD's library once, when FSR is
+/// made ready (`clancy_gpu::fsr4model::install`), and the contexts made since keep theirs.
+pub const FSR4_MODEL_AT_START: &str = "AMD's library is given the model once, when FSR is made ready at start";
+
 pub const SHADOW_TEXTURE_AT_START: &str =
     "the title makes the texture these shadows read only at start; switched while it runs, it crashed";
 
@@ -478,6 +487,17 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start(UPSCALER_AT_START),
         env: Some("CLANCY_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "fsr4_model",
+        page: Page::Picture,
+        label: "FSR 4 model (experimental)",
+        about: "Experimental: which of the FSR 4 models in AMD's library upscales the picture. The default leaves AMD's own pick for the card and changes nothing. Lite, INT8 for RX 6000 and INT8 take different card time. They were not tried on an RX 6000 card, and their pictures were not compared side by side. AMD RX 6000, RX 7000 and RX 9000 cards, while FSR 4 runs.",
+        target: Target::Fsr4Model,
+        // The texts CLANCY_FSR4_MODEL takes.
+        choices: &[c("int8", 1.0), c("int8-rdna2", 2.0), c("lite", 3.0)],
+        when: When::Start(FSR4_MODEL_AT_START),
+        env: Some("CLANCY_FSR4_MODEL"),
     },
     Setting {
         key: "dlss_rr",

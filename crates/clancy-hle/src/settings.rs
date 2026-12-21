@@ -582,6 +582,8 @@ fn env_with(
         Target::DlssRr | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze | Target::VSync => {
             switch_value(&text)
         }
+        // The words `clancy_gpu`'s FSR 4 model takes, `auto` its own pick (0).
+        Target::Fsr4Model => fsr4_model_value(&text),
         Target::TitleDenoisers => match text.trim().to_ascii_lowercase().as_str() {
             "on" | "1" | "true" | "yes" => Some(0.0),
             "reflections" => Some(1.0),
@@ -617,6 +619,24 @@ fn env_with(
     }
 }
 
+/// The FSR 4 model as `CLANCY_FSR4_MODEL` gives it: `auto` (or `default`) 0, `int8` 1,
+/// `int8-rdna2` (or `rdna2`) 2, `lite` (or `int8-lite`) 3, any case, the spaces around it left out.
+fn fsr4_model_value(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "auto" | "default" => Some(0.0),
+        "int8" => Some(1.0),
+        "int8-rdna2" | "int8_rdna2" | "rdna2" => Some(2.0),
+        "lite" | "int8-lite" | "int8_lite" => Some(3.0),
+        _ => None,
+    }
+}
+
+/// Whether option `def` is left out of the menu on this PC: the FSR 4 model on any card that is
+/// not AMD's (never offered on NVIDIA's or Intel's).
+pub(super) fn hidden(def: &Setting) -> bool {
+    def.target == Target::Fsr4Model && !clancy_gpu::fsr::fsr4_model_offered()
+}
+
 /// A switch's value as a variable gives it: `0`, `off`, `false`, `no` or
 /// `1`, `on`, `true`, `yes`, any case, the spaces around it left out.
 fn switch_value(text: &str) -> Option<f64> {
@@ -650,6 +670,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => clancy_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::DlssRr => clancy_gpu::dlssd::set(value == Some(1.0)),
+        Target::Fsr4Model => clancy_gpu::fsr::ask_fsr4_model(value.map(|v| v as u32)),
         Target::TitleDenoisers => {
             TITLE_DENOISERS.store(value.map_or(0, |v| (v as u32).min(3)), Ordering::Relaxed);
         }
@@ -715,6 +736,9 @@ fn display_choice(target: Target, text: &str) -> String {
         "auto" => Some("menu.choice.auto"),
         "centered" => Some("menu.choice.centered"),
         "screen edges" => Some("menu.choice.screen_edges"),
+        "int8" => Some("menu.choice.fsr4_int8"),
+        "int8-rdna2" => Some("menu.choice.fsr4_int8_rdna2"),
+        "lite" => Some("menu.choice.fsr4_lite"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| clancy_core::i18n::text(k).to_owned())
@@ -730,6 +754,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => clancy_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => clancy_gpu::dlss::status(),
         Target::DlssRr => clancy_gpu::dlssd::status(),
+        Target::Fsr4Model => clancy_gpu::fsr::fsr4_model_status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -1361,6 +1386,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::Fsr4Model
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
@@ -1427,6 +1453,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::Fsr4Model
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
@@ -2079,6 +2106,29 @@ mod tests {
         }
         for junk in ["", "2", "boost"] {
             assert_eq!(from_env("dlss_rr", VAR, junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn fsr4_model_takes_the_variables_words_and_its_numbers_are_the_gpus() {
+        let s = SETTINGS.iter().find(|s| s.key == "fsr4_model").expect("the FSR 4 model option");
+        assert_eq!(s.env, Some("CLANCY_FSR4_MODEL"));
+        assert!(matches!(s.when, clancy_game::settings::When::Start(_)), "taken once, when FSR is made ready");
+        assert_eq!(parse(s, "default"), Some(None));
+        assert_eq!(parse(s, "int8"), Some(Some(0)));
+        assert_eq!(parse(s, "INT8-RDNA2"), Some(Some(1)));
+        assert_eq!(parse(s, "lite"), Some(Some(2)));
+        assert_eq!(parse(s, "fp8"), None);
+        const VAR: &str = "CLANCY_TEST_FSR4_MODEL";
+        for (text, v) in [("auto", 0.0), (" Default ", 0.0), ("int8", 1.0), ("rdna2", 2.0), ("int8-rdna2", 2.0), (" LITE ", 3.0), ("int8-lite", 3.0)] {
+            assert_eq!(from_env("fsr4_model", VAR, text), Some(v), "{text:?}");
+        }
+        for junk in ["", "fp8", "4", "on"] {
+            assert_eq!(from_env("fsr4_model", VAR, junk), None, "{junk:?}");
+        }
+        // Each choice's number is the one the variable's same word gives.
+        for c in s.choices {
+            assert_eq!(super::fsr4_model_value(c.text), Some(c.value), "{}", c.text);
         }
     }
 
