@@ -3798,6 +3798,9 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("device-removed data asked (CLANCY_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
+        // The DLSS INT8 package, when asked for (`CLANCY_DLSS_INT8`): it hooks
+        // NGX, so before Streamline and before the device.
+        crate::dlssint8::load();
         // Streamline, only on explicit opt-in (`CLANCY_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
         if crate::slfg::backend_streamline() {
@@ -4133,20 +4136,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool, CardCaps, bool)> {
     // SAFETY: device creation and plain queries; the device is dropped here.
     let (device, desc) = unsafe { select_host_adapter() }.ok()?;
-    let desc = match desc {
-        Some(d) => d,
-        None => {
-            // The default adapter's description, by its LUID.
-            // SAFETY: plain queries.
-            let adapter = unsafe {
-                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-                    .ok()?
-                    .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
-                    .ok()?
-            };
-            crate::realcard::desc1(&adapter).ok()?
-        }
-    };
+    let desc = chosen_desc(&device, desc)?;
     let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: a plain query into a struct of its size.
@@ -4165,6 +4155,33 @@ pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool, Car
     let caps = CardCaps::of(&device);
     let omm = crate::rt_hw::omm_on(&device, desc.VendorId, desc.DeviceId);
     Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64, desc.VendorId, maps, bar, lacks, caps, omm))
+}
+
+/// The description of `device`'s adapter, by its own ids: `desc` where the enumeration gave it,
+/// else the default adapter's, by its LUID.
+fn chosen_desc(device: &ID3D12Device, desc: Option<DXGI_ADAPTER_DESC1>) -> Option<DXGI_ADAPTER_DESC1> {
+    if let Some(desc) = desc {
+        return Some(desc);
+    }
+    // SAFETY: plain queries of a live device and the factory.
+    let adapter = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .ok()?
+            .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+            .ok()?
+    };
+    crate::realcard::desc1(&adapter).ok()
+}
+
+/// The card [`create_host_device`] will make the host device on, by the same choice (its device
+/// made and dropped here): its own vendor id ([`crate::realcard`]) and its name. For what has
+/// to be loaded before that device, by the card it will be on.
+pub(crate) fn chosen_card() -> Option<(u32, String)> {
+    // SAFETY: device creation and plain queries; the device is dropped here.
+    let (device, desc) = unsafe { select_host_adapter() }.ok()?;
+    let desc = chosen_desc(&device, desc)?;
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    Some((desc.VendorId, String::from_utf16_lossy(&desc.Description[..end])))
 }
 
 /// [`create_host_device`]'s choice: the device and, where the enumeration
