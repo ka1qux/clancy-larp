@@ -521,8 +521,13 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
 /// manifest before (the paths themselves are still read by their own code,
 /// with its own rules). Not
 /// `CLANCY_SHADER_REPLACE`, whose replacements a description is made from, nor
-/// `CLANCY_GAME_DIR`, the title itself.
-const PLACES: [&str; 12] = [
+/// `CLANCY_GAME_DIR`, the title itself. The measuring files too (`CLANCY_METRICS`, the card
+/// times' CSVs): a run that records them (the launcher's box names the file by the hour, and
+/// `clancy benchmark` sets them all) kept no manifest for the next plain run.
+const PLACES: [&str; 15] = [
+    "CLANCY_METRICS",
+    "CLANCY_CARD_TIMES_CSV",
+    "CLANCY_CARD_PHASES_CSV",
     "CLANCY_DATA_DIR",
     "CLANCY_CACHE_DIR",
     "CLANCY_CAPTURE",
@@ -1309,6 +1314,8 @@ mod tests {
                 ("CLANCY_CAPTURE", "\"D:\\runs\\a\\cap\""),
                 ("CLANCY_INPUT_SCRIPT", "0:A;3:A"),
                 ("CLANCY_DLSS_PATH", "D:\\dlss"),
+                ("CLANCY_METRICS", "D:\\runs\\a\\metrics-20261221-1200.csv"),
+                ("CLANCY_CARD_PHASES_CSV", "D:\\runs\\a\\phases.csv"),
             ]
             .into_iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
