@@ -639,9 +639,9 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// ([`unasked`]).
 const SMALL_THREADS: usize = 6;
 
-/// The switch of [`Fit::Weak`]: on by default on a weak processor only
-/// (`clancy_core::processors::on_when_weak`), `0` gives it the small
-/// processor's [`SMALL_THREADS`].
+/// The switch of [`Fit::Weak`], off by default: a 4-core A/B (affinity
+/// 0x55) showed worse tails with the title's own five than with six. `1`
+/// gives a weak processor the title's five; elsewhere it changes nothing.
 const WEAK_SWITCH: &str = "CLANCY_WEAK_RECORDERS";
 
 /// The processor, as it bounds the recording threads run unasked.
@@ -659,12 +659,17 @@ enum Fit {
 
 /// [`Fit`] of this process's processors.
 fn fit() -> Fit {
-    if !clancy_core::processors::small() {
-        Fit::Large
-    } else if clancy_core::processors::weak() && clancy_core::processors::on_when_weak(WEAK_SWITCH) {
-        Fit::Weak
-    } else {
-        Fit::Small
+    let small = clancy_core::processors::small();
+    let weak = small && clancy_core::processors::weak();
+    fit_of(small, weak, weak && clancy_core::switch::on(WEAK_SWITCH))
+}
+
+/// [`Fit`] of a `small` or `weak` processor, with [`WEAK_SWITCH`] `asked` on.
+fn fit_of(small: bool, weak: bool, asked: bool) -> Fit {
+    match (small, weak && asked) {
+        (false, _) => Fit::Large,
+        (true, true) => Fit::Weak,
+        (true, false) => Fit::Small,
     }
 }
 
@@ -681,7 +686,7 @@ fn asked(most: usize) -> Option<usize> {
         match fit {
             Fit::Weak if !rdna4 && most > BUILT => tracing::info!(
                 "recording threads: the title's own {BUILT} on 8 logical processors or fewer, not {most} \
-                 ({WEAK_SWITCH}=0 gives {SMALL_THREADS}; CLANCY_SUBRENDER_WORKERS asks for more)"
+                 (asked with {WEAK_SWITCH}=1; CLANCY_SUBRENDER_WORKERS asks for a count)"
             ),
             Fit::Small if threads.is_some_and(|n| n < most) => tracing::info!(
                 "recording threads: {SMALL_THREADS} on 12 logical processors or fewer, not {most} \
@@ -886,7 +891,15 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::{BUILT, Fit, SMALL_THREADS, unasked};
+    use super::{BUILT, Fit, SMALL_THREADS, fit_of, unasked};
+
+    #[test]
+    fn a_weak_processor_keeps_the_title_s_own_only_when_asked() {
+        assert_eq!(fit_of(true, true, false), Fit::Small, "off by default");
+        assert_eq!(fit_of(true, true, true), Fit::Weak);
+        assert_eq!(fit_of(true, false, true), Fit::Small);
+        assert_eq!(fit_of(false, false, true), Fit::Large);
+    }
 
     #[test]
     fn a_small_processor_runs_six_recording_threads_unasked() {
