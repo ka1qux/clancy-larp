@@ -165,6 +165,10 @@ pub(crate) struct Shadow {
     /// buffer's): counted alive ([`AWAY_ALIVE`]), and let go to be made again
     /// on the card once the card is calm (`crate::memrecover`, [`recover`]).
     away: bool,
+    /// Shaders were recorded writing the copy ([`Shadow::gpu_writes`]).
+    written: std::sync::atomic::AtomicBool,
+    /// The recovery took the copy out of its table ([`Recoverable::leave`]).
+    left: std::sync::atomic::AtomicBool,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1846,6 +1850,127 @@ pub(crate) fn away_alive() -> (u64, u64) {
 /// The most entries of [`AWAY_BUFFERS`] one [`recover`] looks at.
 const RECOVER_LOOKS: usize = 256;
 
+/// Past this many entries, [`AWAY_BUFFERS`] drops those whose copy is gone
+/// at its next push ([`push_away`]): with the card never calm the recovery
+/// never looks at the list, and copies the title let go would stay listed.
+const AWAY_LISTED_MOST: usize = 4096;
+
+/// A copy let go by [`recover`] larger than this is said in the log: it is
+/// made again whole in one frame.
+const RECOVER_SAID_OVER: u64 = 64 << 20;
+
+/// The list of copies made in the PC's memory for want of room, by their
+/// key in the table ([`AWAY_BUFFERS`]).
+type AwayList<S> = std::collections::VecDeque<((u64, usize), std::sync::Weak<S>)>;
+
+/// Why a copy away stays where it is at a look of [`recover`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stay {
+    /// Something besides its table holds it (`CLANCY_MEM_RECOVER=idle` only).
+    Held,
+    /// A view slot shows its buffer.
+    Slot,
+    /// Shaders were recorded writing it.
+    Written,
+    /// A range shaders write is still to be copied back.
+    Pending,
+}
+
+/// What [`recover`] asks of a copy: [`Shadow`], or a test's.
+trait Recoverable {
+    /// The bytes it takes on the card once made again there.
+    fn card_bytes(&self) -> u64;
+    /// Why it stays now ([`Stay`]), `holders` holding it besides its table
+    /// (the look's own hold); `None`: it may go.
+    fn stays(this: &Arc<Self>, holders: usize) -> Option<Stay>;
+    /// Marks it as leaving its table, under the table's write lock; `false`,
+    /// with the mark taken back, where shaders were recorded writing it
+    /// meanwhile ([`Shadow::gpu_writes`]).
+    fn leave(&self) -> bool;
+}
+
+/// Lists `copy` at `key` in `list`; past [`AWAY_LISTED_MOST`] entries, those
+/// whose copy is gone are dropped first.
+fn push_away<S>(list: &mut AwayList<S>, key: (u64, usize), copy: std::sync::Weak<S>) {
+    if list.len() >= AWAY_LISTED_MOST {
+        list.retain(|(_, w)| w.strong_count() > 0);
+    }
+    list.push_back((key, copy));
+}
+
+/// The first step of [`recover`], under the list's lock: of the first `looks`
+/// entries of `list`, the copies that may go now ([`Recoverable::stays`])
+/// and for which `room(planned, bytes)` says the card has room, with the
+/// bytes of those picked before; each picked is taken off the list, the
+/// others go to its end, and gone copies are dropped. `stayed` is told why
+/// each stays.
+fn pick_away<S: Recoverable>(
+    list: &mut AwayList<S>,
+    looks: usize,
+    mut room: impl FnMut(u64, u64) -> bool,
+    mut stayed: impl FnMut(Stay),
+) -> Vec<((u64, usize), std::sync::Weak<S>, u64)> {
+    let mut picked = Vec::new();
+    let mut planned = 0u64;
+    for _ in 0..list.len().min(looks) {
+        let Some((key, weak)) = list.pop_front() else { break };
+        let Some(copy) = weak.upgrade() else { continue };
+        let bytes = copy.card_bytes();
+        // Held by this look too.
+        match S::stays(&copy, 1) {
+            Some(why) => {
+                stayed(why);
+                list.push_back((key, weak));
+            }
+            None if room(planned, bytes) => {
+                planned += bytes;
+                picked.push((key, weak, bytes));
+            }
+            None => list.push_back((key, weak)),
+        }
+    }
+    picked
+}
+
+/// The second step of [`recover`], under the table's write lock: each copy
+/// `picked` that its table entry still holds and that may still go leaves
+/// the entry (`changed` told of the entry's range, as every change of the
+/// table is told under its lock); one that may not goes back to `list` (the
+/// list's lock is taken under the table's, as in [`lookup`]); one its entry
+/// no longer holds is dropped. Returns the copies taken out and their bytes.
+fn take_away<S: Recoverable>(
+    map: &mut BTreeMap<(u64, usize), Entry<Arc<S>>>,
+    picked: Vec<((u64, usize), std::sync::Weak<S>, u64)>,
+    list: &Mutex<AwayList<S>>,
+    mut changed: impl FnMut(u64, u64),
+    mut stayed: impl FnMut(Stay),
+) -> Vec<(Arc<S>, u64)> {
+    let mut gone = Vec::new();
+    for (key, weak, bytes) in picked {
+        let Some(entry) = map.get_mut(&key) else { continue };
+        let Some(copy) = entry.shadow.as_ref().filter(|s| std::ptr::eq(Arc::as_ptr(s), weak.as_ptr())) else {
+            continue;
+        };
+        match S::stays(copy, 0) {
+            None if copy.leave() => {
+                if let Some(copy) = entry.shadow.take() {
+                    changed(key.0, entry.end);
+                    gone.push((copy, bytes));
+                }
+            }
+            why => {
+                if let Some(why) = why {
+                    stayed(why);
+                } else {
+                    stayed(Stay::Written);
+                }
+                push_away(&mut list.lock().unwrap_or_else(|e| e.into_inner()), key, weak);
+            }
+        }
+    }
+    gone
+}
+
 impl Shadow {
     /// Made in the PC's memory for want of room ([`Shadow::away`]): counted.
     fn set_away(&mut self) {
@@ -1857,79 +1982,118 @@ impl Shadow {
         COUNT[AWAY_BYTES].fetch_add(self.len, Ordering::Relaxed);
     }
 
-    /// Whether a copy made in the PC's memory for want of room may be let go
-    /// now, under its table's write lock, `holders` holding it beside the
-    /// table: held by nothing else (no list not yet reset, no memo, no pass
-    /// over the heap, no numbering of `crate::memory`, no submission
-    /// comparing it), its host buffer by nothing else (no view slot), and no
-    /// range shaders may still be writing: [`let_go_idle`]'s condition.
-    fn may_go_back(self: &Arc<Shadow>, holders: usize) -> bool {
-        self.away
-            && !self.owned
-            && Arc::strong_count(self) == 1 + holders
-            && crate::host::references(&self.buffer) == 1
-            && self.pending.try_lock().is_ok_and(|p| p.list.is_empty() && p.set.is_empty())
+    /// Shaders are recorded writing the copy ([`Shadow::gpu_writes`]): it no
+    /// longer leaves its table for the recovery ([`Recoverable::leave`]). A
+    /// copy that left it already is said: what the write leaves in it is in
+    /// title memory only once the submission landed, and a read of the copy
+    /// made since may miss it for that frame.
+    fn note_written(&self) {
+        if self.written.load(Ordering::Relaxed) {
+            return;
+        }
+        self.written.store(true, Ordering::SeqCst);
+        if self.left.load(Ordering::SeqCst) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            crate::memrecover::COUNT[crate::memrecover::LATE_WRITES].fetch_add(1, Ordering::Relaxed);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    start = format_args!("{:#x}", self.start),
+                    len = self.len,
+                    "card memory recovery: shaders recorded writing a copy that had just left its table for the card \
+                     (CLANCY_MEM_RECOVER=idle leaves copies in use alone)"
+                );
+            }
+        }
+    }
+}
+
+impl Recoverable for Shadow {
+    fn card_bytes(&self) -> u64 {
+        self.len.next_multiple_of(1 << 16)
+    }
+
+    /// A copy away that its table holds goes, with the default
+    /// `CLANCY_MEM_RECOVER`, while lists hold it too: those keep it until
+    /// they have run ([`retire_copy`]) and read it as before, and the lists
+    /// made from then on read the copy made again on the card. So only
+    /// where both copies hold the same bytes: shaders never recorded writing
+    /// it, nothing of it waiting to be copied back, and no view slot showing
+    /// its buffer (a slot keeps the copy it was made with). With `idle`, only
+    /// where nothing but its table holds it, as [`let_go_idle`] has it.
+    fn stays(this: &Arc<Self>, holders: usize) -> Option<Stay> {
+        if !this.away || this.owned {
+            return Some(Stay::Held);
+        }
+        if crate::memrecover::mode() == crate::memrecover::Mode::Idle && Arc::strong_count(this) != 1 + holders {
+            return Some(Stay::Held);
+        }
+        if crate::host::references(&this.buffer) != 1 {
+            return Some(Stay::Slot);
+        }
+        if this.written.load(Ordering::SeqCst) {
+            return Some(Stay::Written);
+        }
+        let pending = this.pending.try_lock().map(|p| p.list.is_empty() && p.set.is_empty());
+        let flights = this.flights.try_lock().map(|f| f.0.is_empty());
+        if !matches!((pending, flights), (Ok(true), Ok(true))) {
+            return Some(Stay::Pending);
+        }
+        None
+    }
+
+    fn leave(&self) -> bool {
+        self.left.store(true, Ordering::SeqCst);
+        if self.written.load(Ordering::SeqCst) {
+            self.left.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
     }
 }
 
 /// The recovery's step (`crate::memrecover`): lets go of copies made in the
-/// PC's memory for want of room that nothing but their table holds, while
-/// the card has room for each by `crate::cardmem::may_place`'s rule, up to
-/// `left` bytes (the first whatever its size): each is made again at the
-/// next read of its memory, on the card, as at a first use. Title buffers'
-/// first, then windows outside buffers (those idle for four frames, as
-/// [`let_go_idle`] has them). Returns the bytes let go.
+/// PC's memory for want of room, while the card has room for each by
+/// `crate::cardmem::may_place`'s rule, up to `left` bytes (the first whatever
+/// its size): each is made again at the next read of its memory, on the
+/// card, as at a first use. Title buffers' first ([`Recoverable::stays`]
+/// says which), then windows outside buffers (those nothing holds, idle for
+/// four frames, as [`let_go_idle`] has them). Returns the bytes let go.
 pub(crate) fn recover(left: u64) -> u64 {
-    use crate::memrecover::{BACK_ALL, BACK_BUFFERS, BACK_BYTES, BACK_WINDOWS, COUNT, takes};
-    // None alive (nearly always): no lock taken, no system call made.
+    use crate::memrecover::{BACK_ALL, BACK_BUFFERS, BACK_BYTES, BACK_WINDOWS, COUNT, stay_counted, takes};
     if AWAY_ALIVE[0].load(Ordering::Relaxed) == 0 {
         return 0;
     }
     let mut spent = 0u64;
     let room = |spent: u64, bytes: u64| takes(left, spent, bytes) && crate::cardmem::room_to_place(spent + bytes);
-    // Title buffers': looked at in turn, at most [`RECOVER_LOOKS`] a step.
-    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    let mut gone: Vec<(Arc<Shadow>, u64)> = Vec::new();
     if crate::host::host_ram_ok() {
-        let picked: Vec<((u64, usize), std::sync::Weak<Shadow>, u64)> = {
+        let picked = {
             let mut away = AWAY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
-            let mut picked = Vec::new();
-            let mut planned = 0u64;
-            for _ in 0..away.len().min(RECOVER_LOOKS) {
-                let Some((key, weak)) = away.pop_front() else { break };
-                let Some(copy) = weak.upgrade() else { continue };
-                let size = copy.len.next_multiple_of(1 << 16);
-                let fits = CARD_BYTES[0].load(Ordering::Relaxed) + planned + size <= CARD_MOST;
-                // Held by this look too.
-                if fits && copy.may_go_back(1) && room(spent + planned, size) {
-                    planned += size;
-                    picked.push((key, weak, size));
-                } else {
-                    away.push_back((key, weak));
-                }
-            }
-            picked
+            let card = CARD_BYTES[0].load(Ordering::Relaxed);
+            pick_away(
+                &mut away,
+                RECOVER_LOOKS,
+                |planned, bytes| card + planned + bytes <= CARD_MOST && room(planned, bytes),
+                stay_counted,
+            )
         };
         if !picked.is_empty() {
             let mut map = buffers_mut();
-            for (key, weak, size) in picked {
-                let entry = map.get_mut(&key).filter(|e| {
-                    e.shadow.as_ref().is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), weak.as_ptr()) && s.may_go_back(0))
-                });
-                let Some(entry) = entry else { continue };
-                if let Some(copy) = entry.shadow.take() {
-                    // Another copy answers for its range from the next ask on
-                    // (told under the lock, as every change is).
-                    crate::descriptor::stage::changed(key.0, entry.end);
-                    spent += size;
-                    COUNT[BACK_BUFFERS].fetch_add(1, Ordering::Relaxed);
-                    gone.push(copy);
-                }
-            }
+            gone = take_away(&mut map, picked, &AWAY_BUFFERS, crate::descriptor::stage::changed, stay_counted);
         }
     }
-    for copy in gone {
+    for (copy, bytes) in gone {
+        spent += bytes;
+        COUNT[BACK_BUFFERS].fetch_add(1, Ordering::Relaxed);
         COUNT[BACK_BYTES].fetch_add(copy.len, Ordering::Relaxed);
         COUNT[BACK_ALL].fetch_add(1, Ordering::Relaxed);
+        if bytes > RECOVER_SAID_OVER {
+            tracing::info!(
+                start = format_args!("{:#x}", copy.start),
+                mb = bytes >> 20,
+                "card memory recovery: a large copy goes back to the card, made again whole at its next read"
+            );
+        }
         retire_copy(copy);
     }
     // Windows outside buffers'.
@@ -1937,6 +2101,7 @@ pub(crate) fn recover(left: u64) -> u64 {
     let windows: Vec<Arc<Shadow>> = {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let mut keys = Vec::new();
+        let mut planned = 0u64;
         for (key, s) in map.iter() {
             if !s.away || s.mapped || s.card.is_some() {
                 continue;
@@ -1944,13 +2109,16 @@ pub(crate) fn recover(left: u64) -> u64 {
             if !takes(left, spent, s.len) {
                 break;
             }
-            let fits = MAPPED[0].load(Ordering::Relaxed) + s.len <= WINDOW_MAPPED_MOST;
+            let fits = MAPPED[0].load(Ordering::Relaxed) + planned + s.len <= WINDOW_MAPPED_MOST;
             if fits
-                && s.may_go_back(0)
+                && Arc::strong_count(s) == 1
+                && crate::host::references(&s.buffer) == 1
+                && s.pending.try_lock().is_ok_and(|p| p.list.is_empty() && p.set.is_empty())
                 && crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, IDLE_FRAMES)
                 && crate::cardmem::room_to_place(spent + s.len)
             {
                 spent += s.len;
+                planned += s.len;
                 keys.push(*key);
             }
         }
@@ -2343,6 +2511,8 @@ impl Shadow {
             written_counted: 0,
             pool_token: None,
             away: false,
+            written: std::sync::atomic::AtomicBool::new(false),
+            left: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2671,6 +2841,7 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = clancy_tracy::zone_fine!("mirror: shader writes declared");
+        self.note_written();
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
@@ -5536,7 +5707,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // recovery (`crate::memrecover`). The list's lock is taken under
             // the table's and never the other way round.
             if copy.away {
-                AWAY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push_back((key, Arc::downgrade(&copy)));
+                push_away(&mut AWAY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()), key, Arc::downgrade(&copy));
             }
             entry.shadow = Some(copy.clone());
             drop(map);
@@ -6598,5 +6769,156 @@ mod offlock_tests {
         assert!(done.load(Ordering::Acquire));
         drop(held);
         second.wait();
+    }
+}
+
+#[cfg(test)]
+mod recover_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A copy for [`pick_away`] and [`take_away`]: what it stays for (none: it
+    /// may go), and whether shaders get recorded writing it as it leaves.
+    struct Fake {
+        bytes: u64,
+        stay: Mutex<Option<Stay>>,
+        written_as_it_leaves: AtomicBool,
+        left: AtomicBool,
+    }
+
+    impl Fake {
+        fn new(bytes: u64) -> Arc<Fake> {
+            Arc::new(Fake {
+                bytes,
+                stay: Mutex::new(None),
+                written_as_it_leaves: AtomicBool::new(false),
+                left: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl Recoverable for Fake {
+        fn card_bytes(&self) -> u64 {
+            self.bytes
+        }
+        fn stays(this: &Arc<Self>, _holders: usize) -> Option<Stay> {
+            *this.stay.lock().unwrap()
+        }
+        fn leave(&self) -> bool {
+            if self.written_as_it_leaves.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.left.store(true, Ordering::SeqCst);
+            true
+        }
+    }
+
+    const MB: u64 = 1 << 20;
+
+    fn table(copies: &[(u64, &Arc<Fake>)]) -> BTreeMap<(u64, usize), Entry<Arc<Fake>>> {
+        copies
+            .iter()
+            .map(|&(start, copy)| {
+                ((start, 1), Entry { end: start + copy.bytes, shadow: Some(copy.clone()), taken: false, upload: false, object: None })
+            })
+            .collect()
+    }
+
+    fn listed(copies: &[(u64, &Arc<Fake>)]) -> AwayList<Fake> {
+        copies.iter().map(|&(start, copy)| ((start, 1), Arc::downgrade(copy))).collect()
+    }
+
+    /// Copies lists hold too go (the look's own hold is not asked about by
+    /// the fake): out of the table, the change told, off the list, with
+    /// their bytes; the lists keep the old one alive.
+    #[test]
+    fn a_copy_that_may_go_leaves_its_table_and_its_list() {
+        let (a, b) = (Fake::new(4 * MB), Fake::new(8 * MB));
+        let held_by_a_list = a.clone();
+        let mut map = table(&[(0x1000_0000, &a), (0x2000_0000, &b)]);
+        let list = Mutex::new(listed(&[(0x1000_0000, &a), (0x2000_0000, &b)]));
+        let picked = pick_away(&mut list.lock().unwrap(), 16, |_, _| true, |_| panic!("none stays"));
+        assert_eq!(picked.len(), 2);
+        let mut told = Vec::new();
+        let gone = take_away(&mut map, picked, &list, |s, e| told.push((s, e)), |_| panic!("none stays"));
+        assert_eq!(gone.iter().map(|g| g.1).sum::<u64>(), 12 * MB);
+        assert!(map.values().all(|e| e.shadow.is_none()));
+        assert_eq!(told, vec![(0x1000_0000, 0x1000_0000 + 4 * MB), (0x2000_0000, 0x2000_0000 + 8 * MB)]);
+        assert!(list.lock().unwrap().is_empty());
+        assert!(a.left.load(Ordering::SeqCst));
+        assert_eq!(Arc::strong_count(&held_by_a_list), 3);
+    }
+
+    /// A copy that came to stay between the two steps (a slot made, a write
+    /// recorded) keeps its table entry and goes back to the list, to be
+    /// looked at again.
+    #[test]
+    fn a_copy_refused_in_the_second_step_goes_back_to_the_list() {
+        let (a, b) = (Fake::new(4 * MB), Fake::new(4 * MB));
+        let mut map = table(&[(0x1000_0000, &a), (0x2000_0000, &b)]);
+        let list = Mutex::new(listed(&[(0x1000_0000, &a), (0x2000_0000, &b)]));
+        let picked = pick_away(&mut list.lock().unwrap(), 16, |_, _| true, |_| {});
+        assert_eq!(picked.len(), 2);
+        *a.stay.lock().unwrap() = Some(Stay::Slot);
+        b.written_as_it_leaves.store(true, Ordering::SeqCst);
+        let mut stayed = Vec::new();
+        let gone = take_away(&mut map, picked, &list, |_, _| {}, |why| stayed.push(why));
+        assert!(gone.is_empty());
+        assert_eq!(stayed, vec![Stay::Slot, Stay::Written]);
+        assert!(map.values().all(|e| e.shadow.is_some()));
+        let list = list.lock().unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(std::ptr::eq(list[0].1.as_ptr(), Arc::as_ptr(&a)));
+        assert!(!b.left.load(Ordering::SeqCst));
+    }
+
+    /// The first step: what stays and what has no room go to the list's end,
+    /// what is gone is dropped, and the room is asked with the bytes picked
+    /// before; the second drops a copy its entry no longer holds.
+    #[test]
+    fn the_first_step_counts_the_room_picked_and_the_second_drops_copies_no_longer_in_the_table() {
+        let (a, b, c, d) = (Fake::new(20 * MB), Fake::new(20 * MB), Fake::new(4 * MB), Fake::new(4 * MB));
+        *c.stay.lock().unwrap() = Some(Stay::Pending);
+        let gone_copy = Fake::new(MB);
+        let mut list = listed(&[(1 << 28, &a), (2 << 28, &gone_copy), (3 << 28, &b), (4 << 28, &c), (5 << 28, &d)]);
+        drop(gone_copy);
+        let mut asked = Vec::new();
+        let mut stayed = Vec::new();
+        let picked = pick_away(
+            &mut list,
+            16,
+            |planned, bytes| {
+                asked.push((planned, bytes));
+                planned + bytes <= 32 * MB
+            },
+            |why| stayed.push(why),
+        );
+        assert_eq!(picked.iter().map(|p| p.0.0).collect::<Vec<_>>(), vec![1 << 28, 5 << 28]);
+        assert_eq!(asked, vec![(0, 20 * MB), (20 * MB, 20 * MB), (20 * MB, 4 * MB)]);
+        assert_eq!(stayed, vec![Stay::Pending]);
+        assert_eq!(list.iter().map(|l| l.0.0).collect::<Vec<_>>(), vec![3 << 28, 4 << 28]);
+        // The table holds another copy for `d`'s range now: `d` is dropped.
+        let other = Fake::new(4 * MB);
+        let mut map = table(&[(1 << 28, &a), (5 << 28, &other)]);
+        let list = Mutex::new(AwayList::new());
+        let gone = take_away(&mut map, picked, &list, |_, _| {}, |_| {});
+        assert_eq!(gone.len(), 1);
+        assert!(Arc::ptr_eq(&gone[0].0, &a));
+        assert!(map[&(5 << 28, 1)].shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &other)));
+        assert!(list.lock().unwrap().is_empty());
+    }
+
+    /// Past its most entries the list drops those whose copy is gone.
+    #[test]
+    fn the_list_drops_gone_copies_once_it_is_long() {
+        let alive = Fake::new(MB);
+        let mut list: AwayList<Fake> = AwayList::new();
+        for i in 0..AWAY_LISTED_MOST as u64 {
+            let gone = Fake::new(MB);
+            push_away(&mut list, (i, 1), Arc::downgrade(&gone));
+        }
+        assert_eq!(list.len(), AWAY_LISTED_MOST);
+        push_away(&mut list, (1 << 40, 1), Arc::downgrade(&alive));
+        assert_eq!(list.len(), 1);
     }
 }

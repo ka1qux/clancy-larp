@@ -12,17 +12,24 @@
 //! waits for the disk, and it still does once the memory is back.
 //!
 //! Here, once the card's use has stayed at or under [`CALM`] of its budget
-//! for [`CALM_FOR`], the copies made in the PC's memory for want of room are
-//! let go a few at a time ([`Recover`]: at most [`PER_FRAME`] bytes a frame,
-//! as a budget a large copy may overdraw and the next frames pay back), each
-//! only while the card has room for it by the same rule that placed it, and
-//! only where nothing but the table holds it (no list not yet reset, no view
-//! slot, no submission comparing it): the same condition under which an idle
-//! window is let go (`crate::shadow::let_go_idle`). The next read of that
-//! memory makes the copy again, now on the card, and copies title memory
-//! into it before the submission that reads it runs: nothing is read late
-//! and nothing of the picture changes. A use back over [`HOLD`] of the
-//! budget stops it at once, and the calm is waited for again.
+//! for [`CALM_FOR_MS`], the copies made in the PC's memory for want of room
+//! leave their table a few at a time ([`Recover`]: at most [`PER_FRAME`]
+//! bytes a frame, as a budget a large copy may overdraw and the next frames
+//! pay back), each only while the card has room for it by the same rule that
+//! placed it. The next read of that memory makes the copy again, now on the
+//! card, and copies title memory into it before the submission that reads it
+//! runs: nothing is read late and nothing of the picture changes. A use back
+//! over [`HOLD`] of the budget stops it at once, and the calm is waited for
+//! again.
+//!
+//! Which copies may leave (`crate::shadow`'s `Recoverable::stays`): by
+//! default also those lists still hold, the copies read every frame, which
+//! cost the most over the bus ("copy, swap, retire": the lists that hold the
+//! old copy keep it until they have run, and it is let go after them). Only
+//! where both copies then hold the same bytes: shaders never recorded
+//! writing it, nothing of it waiting to be copied back, no view slot showing
+//! its buffer. `CLANCY_MEM_RECOVER=idle` lets go only copies nothing but
+//! their table holds (`crate::shadow::let_go_idle`'s condition).
 //!
 //! `CLANCY_MEM_RECOVER=0` (or `off`) leaves every copy where it was made, as
 //! before, and has `may_place` go by an AMD driver's budget of 0 as by any
@@ -33,18 +40,49 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::cardmem::Figures;
 
-/// `CLANCY_MEM_RECOVER`: on unless `0` or another word for off. Read once.
-pub(crate) fn on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let on = clancy_core::switch::on_by_default("CLANCY_MEM_RECOVER");
-        if !on {
-            tracing::info!(
+/// Which copies the recovery lets go (`CLANCY_MEM_RECOVER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// `0`, `off`, `false`, `no`: none, as before.
+    Off,
+    /// `idle`: those nothing but their table holds.
+    Idle,
+    /// Unset or anything else: also those lists still hold, where both copies
+    /// hold the same bytes.
+    InUse,
+}
+
+fn mode_of(value: Option<&str>) -> Mode {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => Mode::InUse,
+        Some(v) if v == "idle" => Mode::Idle,
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => Mode::Off,
+        Some(_) => Mode::InUse,
+    }
+}
+
+/// `CLANCY_MEM_RECOVER` ([`Mode`]). Read once.
+pub(crate) fn mode() -> Mode {
+    static MODE: std::sync::LazyLock<Mode> = std::sync::LazyLock::new(|| {
+        let mode = mode_of(std::env::var("CLANCY_MEM_RECOVER").ok().as_deref());
+        match mode {
+            Mode::Off => tracing::info!(
                 "card memory: copies placed in the PC's memory for want of room stay there (CLANCY_MEM_RECOVER=0)"
-            );
+            ),
+            Mode::Idle => tracing::info!(
+                "card memory: of the copies placed in the PC's memory for want of room only those nothing holds go \
+                 back to the card (CLANCY_MEM_RECOVER=idle)"
+            ),
+            Mode::InUse => {}
         }
-        on
+        mode
     });
-    *ON
+    *MODE
+}
+
+/// Whether the recovery is on ([`mode`]).
+pub(crate) fn on() -> bool {
+    mode() != Mode::Off
 }
 
 /// The share of the budget, in thousandths, the use must stay at or under
@@ -130,17 +168,39 @@ pub(crate) fn takes(left: u64, spent: u64, bytes: u64) -> bool {
 static RECOVER: Mutex<Recover> = Mutex::new(Recover { calm_since: None, active: false, left: 0 });
 /// The title's frame last stepped.
 static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The recovery's state was started over with no copy away ([`tick`]).
+static IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Since the last line: copies let go (buffers, windows) and their bytes;
-/// copies made in the PC's memory for want of room; and, in all, copies
-/// let go.
-pub(crate) static COUNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// copies made in the PC's memory for want of room; in all, copies let go;
+/// the looks at a copy away that left it where it is, by why
+/// (`crate::shadow::Stay`); shaders recorded writing a copy that had just
+/// left its table.
+pub(crate) static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 pub(crate) const BACK_BUFFERS: usize = 0;
 pub(crate) const BACK_WINDOWS: usize = 1;
 pub(crate) const BACK_BYTES: usize = 2;
 pub(crate) const AWAY: usize = 3;
 pub(crate) const AWAY_BYTES: usize = 4;
 pub(crate) const BACK_ALL: usize = 5;
+pub(crate) const STAY_HELD: usize = 6;
+pub(crate) const STAY_SLOT: usize = 7;
+pub(crate) const STAY_WRITTEN: usize = 8;
+pub(crate) const STAY_PENDING: usize = 9;
+pub(crate) const LATE_WRITES: usize = 10;
+const COUNTS: usize = 11;
+
+/// Counts a look at a copy away that left it where it is.
+pub(crate) fn stay_counted(why: crate::shadow::Stay) {
+    use crate::shadow::Stay;
+    let at = match why {
+        Stay::Held => STAY_HELD,
+        Stay::Slot => STAY_SLOT,
+        Stay::Written => STAY_WRITTEN,
+        Stay::Pending => STAY_PENDING,
+    };
+    COUNT[at].fetch_add(1, Relaxed);
+}
 
 /// Once a frame, before a submission starts, on the thread that submits
 /// (`crate::host`): steps the recovery and lets go of the copies it allows.
@@ -153,6 +213,18 @@ pub(crate) fn tick() {
     if last == frame || FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    // No copy away (nearly always): the state starts over, nothing is looked at.
+    let away = crate::shadow::away_alive().0 != 0;
+    if !away {
+        if IDLE.swap(true, Relaxed) {
+            return;
+        }
+        if let Ok(mut r) = RECOVER.lock() {
+            *r = Recover::default();
+        }
+        return;
+    }
+    IDLE.store(false, Relaxed);
     let Ok(mut r) = RECOVER.try_lock() else { return };
     let was = r.active();
     let left = r.step(crate::host::now_ms(), crate::cardmem::recover_figures());
@@ -186,14 +258,16 @@ pub(crate) fn tick() {
 /// The minute's line of the recovery (with the memory line), if anything
 /// moved; the counts are since the last call.
 pub(crate) fn line() -> Option<String> {
-    let c: [u64; 6] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
-    if c.iter().all(|&n| n == 0) {
+    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+    let (now, bytes) = crate::shadow::away_alive();
+    if c.iter().all(|&n| n == 0) && now == 0 {
         return None;
     }
-    let (now, bytes) = crate::shadow::away_alive();
     Some(format!(
         "card memory recovery: {} copies made in the PC's memory for want of room ({} MB); {} let go to be made \
-         again on the card ({} buffers, {} windows, {} MB); {} such copies alive now ({} MB)",
+         again on the card ({} buffers, {} windows, {} MB); {} such copies alive now ({} MB); looks that left one \
+         where it was: {} held (idle mode), {} shown by a view slot, {} written by shaders, {} with writes to copy \
+         back; {} shaders' writes recorded on a copy that had just left its table",
         c[AWAY],
         c[AWAY_BYTES] >> 20,
         c[BACK_ALL],
@@ -201,7 +275,12 @@ pub(crate) fn line() -> Option<String> {
         c[BACK_WINDOWS],
         c[BACK_BYTES] >> 20,
         now,
-        bytes >> 20
+        bytes >> 20,
+        c[STAY_HELD],
+        c[STAY_SLOT],
+        c[STAY_WRITTEN],
+        c[STAY_PENDING],
+        c[LATE_WRITES]
     ))
 }
 
@@ -213,6 +292,15 @@ mod tests {
 
     fn at(used: u64) -> Option<Figures> {
         Some(Figures { budget: 10 * GB, system: 10 * GB, used })
+    }
+
+    #[test]
+    fn the_switch_reads_off_idle_and_on() {
+        assert_eq!(mode_of(None), Mode::InUse);
+        assert_eq!(mode_of(Some("1")), Mode::InUse);
+        assert_eq!(mode_of(Some(" IDLE ")), Mode::Idle);
+        assert_eq!(mode_of(Some("0")), Mode::Off);
+        assert_eq!(mode_of(Some("off")), Mode::Off);
     }
 
     #[test]
