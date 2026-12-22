@@ -1061,6 +1061,19 @@ code came from:
   interface (FidelityFX SDK v2.4.0, Kits/FidelityFX/denoisers/include/
   ffx_denoiser.h, MIT), fed from this tree's Ray Reconstruction inputs
   (crates/clancy-gpu/src/rayregen.rs, CLANCY_FSR_RAY_REGEN); no code taken.
+- Jaxe (https://github.com/JaxeMaster/Jaxe, by SovietBearz0r, MrEikka,
+  JaxeMaster and its contributors, GPL-3.0-or-later), read at tag
+  v2026.12.21.2 (commit 07ee75c), in 2.0: its "Native Mochi" pass
+  (crates/jaxe-gpu/src/nr.rs), which it adapted from vodka-rdna
+  (https://github.com/VGLALALA/vodka-rdna, by VGLALALA, GPL-3.0-or-later,
+  v1.4.2, native/nr/vodka_nr.h and its nr.rs): the declarations of the
+  library's C interface (ABI 2), its frame and status layouts, the motion
+  vector scale, the ticket returned when a list is done, the release that
+  waits for running lists, the render-size copy of the colour before the
+  upscaler and the stop after repeated refusals. Rewritten here as
+  crates/clancy-gpu/src/nrnet.rs (CLANCY_NEURAL_RENDERING), fed from FSR's
+  dispatch in crates/clancy-gpu/src/fsr.rs, with the library loaded only
+  from the launcher's folder and only at a pinned SHA-256.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
@@ -1126,6 +1139,18 @@ NVIDIA; kernel packs derived from NVIDIA's kernels and network weights,
 binary only; Intel's XeSS frame generation shaders and weights (MIT); and
 MFG-Unlocker's port of them (by Michael Robles, MIT). Its
 THIRD_PARTY_NOTICES.txt, installed beside it, lists them.
+
+Fetched by the launcher on the player's computer when neural rendering is
+chosen on an AMD RX 7000 or RX 9000 card, not in Clancy's zip nor in this
+repository, and loaded by CLANCY_NEURAL_RENDERING only at its pinned SHA-256:
+the neural rendering library of vodka-rdna (https://github.com/VGLALALA/
+vodka-rdna, release v1.4.2, vodka-nr-win64.zip, by VGLALALA,
+GPL-3.0-or-later; its source is native/nr of that tree), built over
+DLSSNR-AMD (https://gitlab.com/mochizuki0323/DLSSNR-AMD, by mochizuki0323,
+MIT) and the components its licences folder lists. The network it runs is
+NVIDIA's: no part of it is in that release or here; the launcher makes the
+model on the player's computer from the player's own copy of NVIDIA's
+nvngx_dlssnr.dll, which remains NVIDIA's property under NVIDIA's terms.
 
 Fetched by the launcher on the player's computer when the benchmark runs, not
 in Clancy's zip nor in this repository: the benchmark's scene
