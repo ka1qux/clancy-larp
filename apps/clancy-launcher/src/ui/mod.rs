@@ -3614,24 +3614,53 @@ impl App {
         if self.task.is_some() {
             return;
         }
+        self.ask_version_as(l, false);
+    }
+
+    /// [`App::ask_version`], a newer one installed clean (`clean`: its files put in place of these,
+    /// which go to a backup) instead of over the folder.
+    pub(super) fn ask_version_as(&mut self, l: &update::Listed, clean: bool) {
+        if self.task.is_some() {
+            return;
+        }
         let rel = l.release.clone();
         let mb = (l.size.unwrap_or(18 << 20) as f64 / f64::from(1u32 << 20)).round().max(1.0);
         let (from, to) = (self.root.version.clone(), rel.version_text());
         match update::act_of(&from, &rel) {
-            update::Act::Update => {
+            update::Act::Update if !clean => {
                 let ask = fmt(self.t("m_update"), &[&from, &to, &format!("{mb:.0}")]);
                 self.ask(ask, Kind::Question, Then::Update(rel));
             }
-            act => {
-                let backup = clean::backup_dir(&self.root.dir, &from, &paths::stamp_now());
-                let mut ask = if act == update::Act::Reinstall { fmt(self.t("m_reinstall"), &[&to, &format!("{mb:.0}")]) } else { fmt(self.t("m_clean"), &[&from, &to, &format!("{mb:.0}")]) };
-                if act == update::Act::Back {
-                    ask = format!("{ask}\n\n{}", self.t("m_clean_older"));
-                }
-                let detail = fmt(self.t("m_clean_detail"), &[&backup.display().to_string()]);
-                self.ask_detail(ask, detail, if act == update::Act::Back { Kind::Warning } else { Kind::Question }, Then::Clean(rel, backup));
-            }
+            act => self.ask_clean(rel, mb, act),
         }
+    }
+
+    /// A clean install of `rel` asked (`mb` its zip): newer (a clean update), the same again, or older
+    /// (said to be riskier); the backup folder in its detail.
+    fn ask_clean(&mut self, rel: Release, mb: f64, act: update::Act) {
+        let (from, to) = (self.root.version.clone(), rel.version_text());
+        let backup = clean::backup_dir(&self.root.dir, &from, &paths::stamp_now());
+        let mut ask = if act == update::Act::Reinstall { fmt(self.t("m_reinstall"), &[&to, &format!("{mb:.0}")]) } else { fmt(self.t("m_clean"), &[&from, &to, &format!("{mb:.0}")]) };
+        if act == update::Act::Back {
+            ask = format!("{ask}\n\n{}", self.t("m_clean_older"));
+        }
+        let detail = fmt(self.t("m_clean_detail"), &[&backup.display().to_string()]);
+        self.ask_detail(ask, detail, if act == update::Act::Back { Kind::Warning } else { Kind::Question }, Then::Clean(rel, backup));
+    }
+
+    /// The new version installed clean (Settings' card): its files in place of these, which go to a
+    /// backup; nothing the new one lacks is left behind.
+    pub(super) fn on_clean_update(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
+        let Some(rel) = self.check.release().cloned() else {
+            self.start_check(true);
+            return;
+        };
+        let bytes = clancy_net::size(&rel.zip_url()).unwrap_or(18 << 20);
+        let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
+        self.ask_clean(rel, mb, update::Act::Update);
     }
 
     fn on_update(&mut self) {
