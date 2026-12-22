@@ -3862,6 +3862,10 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
 fn boost_maker(p: &Pending) {
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
+        // `CLANCY_SLOW_FIRST`, `CLANCY_SMT_SPLIT`: on any processor while it is waited for.
+        if handle != 0 {
+            clancy_core::cpusets::any_processor(handle as isize);
+        }
         // SAFETY: a handle of ours with the right to set the priority, never closed.
         handle != 0
             && unsafe {
@@ -3989,6 +3993,9 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
         register_worker(slot);
+        // `CLANCY_SLOW_FIRST`, `CLANCY_SMT_SPLIT`: the background cores
+        // preferred while nothing waits for this worker.
+        clancy_core::cpusets::background_thread();
         // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a worker past
         // them (a replacement for one the compiler crashed under, [`lost`])
         // has its own, which no waiter raises by.
@@ -4020,7 +4027,10 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             };
             // A draw asked for it before this worker took it: raised from the
             // start, and set back after it ([`after_made`]).
-            if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
+            if boost_on_pop(lock, mark, &p, || {
+                clancy_core::cpusets::any_processor_current();
+                set_own_thread_priority(true)
+            }) {
                 BOOSTS.fetch_add(1, Ordering::Relaxed);
             }
             // Below the title's own threads (loading, recording), but not
@@ -4052,6 +4062,12 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             // Raised by a waiter: only the worker sets itself back, at its
             // next pipeline ([`after_made`]).
             raised = after_made(lock, mark, raised);
+            // Raised for it (a waiter's raise, or its own on taking it): back
+            // to the background cores before the next, while it holds none
+            // a waiter could raise it for.
+            if clancy_core::cpusets::placing() {
+                clancy_core::cpusets::background_thread();
+            }
             let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
             WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
             WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);

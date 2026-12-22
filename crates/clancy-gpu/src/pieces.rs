@@ -439,8 +439,65 @@ static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// took copies ([`take`]), or a copy was given up ([`release_room`]).
 static DRAINED: Condvar = Condvar::new();
 
-fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+/// The holder of [`STATE`], for `CLANCY_LOCK_BOOST` (`clancy_core::lockboost`):
+/// the title's threads make pieces at their own level and the layer's frame
+/// threads wait behind them for the table.
+static STATE_HOLDER: clancy_core::lockboost::Holder = clancy_core::lockboost::Holder::new();
+
+/// [`STATE`] held, its holder noted ([`STATE_HOLDER`]) and let go when
+/// dropped. (An `Option` only so that [`StateGuard::wait_timeout`] can hand
+/// the lock to a condition variable: `Some` otherwise.)
+struct StateGuard(Option<std::sync::MutexGuard<'static, Option<State>>>);
+
+impl std::ops::Deref for StateGuard {
+    type Target = Option<State>;
+    fn deref(&self) -> &Option<State> {
+        self.0.as_ref().expect("the table's lock is held")
+    }
+}
+
+impl std::ops::DerefMut for StateGuard {
+    fn deref_mut(&mut self) -> &mut Option<State> {
+        self.0.as_mut().expect("the table's lock is held")
+    }
+}
+
+impl Drop for StateGuard {
+    fn drop(&mut self) {
+        // (Before the lock itself goes, with the field after this.)
+        if self.0.is_some() {
+            clancy_core::lockboost::letting_go(&STATE_HOLDER);
+        }
+    }
+}
+
+impl StateGuard {
+    /// `wait.wait_timeout` with the table's lock: let go while asleep, held
+    /// (and noted) again after.
+    fn wait_timeout(mut self, wait: &Condvar, left: std::time::Duration) -> StateGuard {
+        clancy_core::lockboost::letting_go(&STATE_HOLDER);
+        let g = self.0.take().expect("the table's lock is held");
+        let g = wait.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        clancy_core::lockboost::taken(&STATE_HOLDER);
+        StateGuard(Some(g))
+    }
+}
+
+fn state() -> StateGuard {
+    let g = if clancy_core::lockboost::on() {
+        match STATE.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                clancy_core::lockboost::contended(&STATE_HOLDER);
+                STATE.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    } else {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    clancy_core::lockboost::taken(&STATE_HOLDER);
+    StateGuard(Some(g))
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
@@ -1045,7 +1102,7 @@ fn wait_for_room(len: u64) {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            g = g.wait_timeout(&DRAINED, left);
         }
     }
     g.get_or_insert_with(State::default).bytes += len;
@@ -1055,7 +1112,7 @@ fn wait_for_room(len: u64) {
 /// upload memory, or its piece gone): its bytes go, under `g` (the table's
 /// lock), and a making waiting for room is woken once the lock is let go.
 /// Left unwoken, it slept out its whole second.
-fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+fn release_room(mut g: StateGuard, len: u64) {
     let Some(s) = g.as_mut() else { return };
     s.bytes = s.bytes.saturating_sub(len);
     drop(g);

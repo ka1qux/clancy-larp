@@ -413,6 +413,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::vehicle::install(&hash, image.base()) };
+    // For processors of few or slow cores (`CLANCY_TITLE_CAS_ADD`, `CLANCY_TITLE_FAST_SCAN`,
+    // `CLANCY_TITLE_JOB_RING` on by default, `CLANCY_TITLE_PSO_CACHE` checking by default): after
+    // clancy's other hooks, so that none takes a place one of those wants; before the title runs.
+    crate::title_cpu::install(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
