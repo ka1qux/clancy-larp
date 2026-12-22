@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 280] = [
+const RUNTIME_ONLY: [&str; 281] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -686,6 +686,9 @@ const RUNTIME_ONLY: [&str; 280] = [
     // The script host of `mods\vise` started before the title (`apps/clancy/src/script_host.rs`):
     // a mod, not a pipeline.
     "CLANCY_VISE",
+    // The console instructions replaced where they first fault (`clancy_loader::console_patch`):
+    // the title's processor code, not its pipelines.
+    "CLANCY_CONSOLE_INSN_PATCH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

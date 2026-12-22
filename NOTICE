@@ -1079,6 +1079,13 @@ code came from:
   system refuses for want of memory tried once more after letting go of what
   is kept (crates/larp-gpu/src/cardmem/commit.rs;
   crates/clancy-gpu/src/oomretry.rs, CLANCY_OOM_RETRY).
+- larp-more-better (see above), commit 862f596 (v0.7.0-experimental) by
+  larp-more-better, in 2.0, rewritten here: the console's insertq replaced
+  where it first faults on a processor without SSE4a by a call to a thunk of
+  SSE2 code with unwind data, and monitorx and mwaitx by a nop and a pause on
+  one without them (crates/larp-loader/src/console_insn/insertq_thunk.rs and
+  console_insn.rs; crates/clancy-loader/src/console_patch.rs,
+  CLANCY_CONSOLE_INSN_PATCH).
 - VODKA (https://github.com/skuza-oss/vodka, by skuza), commit bc10254
   (v0.6.2) by skuzadev, after MrHumanRebel's pull request #5698 to larp
   (https://github.com/larpcity/larp), GPL-3.0-or-later, in 2.0: a mip

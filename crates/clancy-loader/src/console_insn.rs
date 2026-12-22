@@ -333,7 +333,7 @@ fn extrq(value: u64, len: u8, index: u8) -> u64 {
 
 /// `insertq`: `dst` with its field at `index` replaced by the low bits of
 /// `src`. The bits of a field that would run past bit 63 are dropped.
-fn insertq(dst: u64, src: u64, len: u8, index: u8) -> u64 {
+pub(crate) fn insertq(dst: u64, src: u64, len: u8, index: u8) -> u64 {
     let mask = field_mask(len);
     let at = index & 63;
     (dst & !(mask << at)) | ((src & mask) << at)
@@ -516,9 +516,53 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// The emulated count of each kind, by the bit of [`Op::kind`] (in the report).
 #[cfg(windows)]
 static BY_KIND: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
-/// A thread is replacing a `clwb` (see [`jump_over`]).
+/// The kinds' names, by the bit of [`Op::kind`].
+const NAMES: [&str; 10] = [
+    "clzero",
+    "clzero loop",
+    "rdpru",
+    "rdpid",
+    "monitorx",
+    "mwaitx",
+    "clwb",
+    "extrq",
+    "insertq",
+    "replaced clwb",
+];
+/// A thread is changing the title's code: a `clwb` (see [`jump_over`]), or
+/// an instruction `crate::console_patch` replaces.
 #[cfg(windows)]
-static REPLACING: AtomicBool = AtomicBool::new(false);
+pub(crate) static REPLACING: AtomicBool = AtomicBool::new(false);
+
+/// The faults handled, by kind.
+#[cfg(windows)]
+pub(crate) fn faults() -> [(&'static str, u64); 10] {
+    std::array::from_fn(|i| (NAMES[i], BY_KIND[i].load(Relaxed)))
+}
+
+/// What `op` becomes where it first faults (`crate::console_patch`): the
+/// immediate form of `insertq` with a field that ends by bit 63, `monitorx`
+/// and `mwaitx`. Anything else stays emulated.
+fn replacement(op: Op) -> Option<crate::console_patch::Replacement> {
+    use crate::console_patch::Replacement;
+    match op {
+        Op::Insertq { dst, src, field: Field::Immediate { len, index } } => {
+            let bits = match len & 63 {
+                0 => 64,
+                n => u32::from(n),
+            };
+            (bits + u32::from(index & 63) <= 64 && dst < 16 && src < 16).then_some(Replacement::Insertq {
+                dst: dst as u8,
+                src: src as u8,
+                len,
+                index,
+            })
+        }
+        Op::Monitorx => Some(Replacement::Monitorx),
+        Op::Mwaitx => Some(Replacement::Mwaitx),
+        _ => None,
+    }
+}
 
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. Returns -1
@@ -538,14 +582,31 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
+        #[cfg(test)]
+        tests::between_reads(rip);
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
         // which Windows said is readable.
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
     }
+    // A site being replaced, or replaced: what is there now does the work.
+    // Asked after every read of the bytes, which never go back to the old
+    // ones: a site not found faulted on the bytes read, and a read of the
+    // gate or of new bytes finds it. The fence keeps the reads before it.
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    if crate::console_patch::resume(rip) {
+        return -1;
+    }
     let Some(op) = decoded.op else { return 0 };
+    // Replaced where it faults, the thread going on at the same address;
+    // or done here.
+    let len = decoded.next.wrapping_sub(rip) as usize;
+    let replaced = replacement(op).is_some_and(|r| {
+        // SAFETY: the address faulted, and these are its bytes.
+        bytes.get(..len).is_some_and(|b| unsafe { crate::console_patch::replace(rip, b, r) })
+    });
     // SAFETY: forwarded from the caller.
-    if !unsafe { apply(ctx, op, decoded.next) } {
+    if !replaced && !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
     }
     let (name, bit) = op.kind();
@@ -560,9 +621,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     }
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
     if count >= REPORT_FROM && count.is_power_of_two() {
-        let names = ["clzero", "clzero loop", "rdpru", "rdpid", "monitorx", "mwaitx", "clwb", "extrq", "insertq", "replaced clwb"];
         let by_kind: Vec<String> =
-            names.iter().zip(&BY_KIND).map(|(n, c)| (n, c.load(Relaxed))).filter(|(_, c)| *c > 0).map(|(n, c)| format!("{n} {c}")).collect();
+            NAMES.iter().zip(&BY_KIND).map(|(n, c)| (n, c.load(Relaxed))).filter(|(_, c)| *c > 0).map(|(n, c)| format!("{n} {c}")).collect();
         tracing::debug!(
             emulated = count,
             memory_queries = QUERIES.load(Relaxed),
@@ -936,8 +996,46 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A test's step between the handler's two reads of an instruction that
+    /// crosses a page: the address it waits for, and the step.
+    pub(crate) static BETWEEN_AT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static BETWEEN: std::sync::Mutex<Option<fn(u64)>> = std::sync::Mutex::new(None);
+
+    pub(super) fn between_reads(rip: u64) {
+        if BETWEEN_AT.load(Relaxed) == rip
+            && let Some(step) = *BETWEEN.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            step(rip);
+        }
+    }
+
+    /// What the handler decodes at a fault, and what it is replaced by: the
+    /// immediate form of `insertq` with its registers and field, the waits;
+    /// nothing else.
+    #[test]
+    fn the_immediate_insertq_and_the_waits_are_replaced_and_nothing_else() {
+        use crate::console_patch::Replacement;
+        let at = |b: &[u8]| {
+            let d = classify(b, 0x1000);
+            (d.op.and_then(replacement), d.next - 0x1000)
+        };
+        let insertq = |dst, src, len, index| Some(Replacement::Insertq { dst, src, len, index });
+        assert_eq!(at(&[0xF2, 0x0F, 0x78, 0xCA, 8, 16]), (insertq(1, 2, 8, 16), 6));
+        assert_eq!(at(&[0xF2, 0x45, 0x0F, 0x78, 0xCA, 0, 0]), (insertq(9, 10, 0, 0), 7));
+        // A field that runs past bit 63, and the register form: emulated.
+        assert_eq!(at(&[0xF2, 0x0F, 0x78, 0xCA, 60, 8]).0, None);
+        assert_eq!(at(&[0xF2, 0x0F, 0x79, 0xCA]).0, None);
+        assert_eq!(at(&[0x0F, 0x01, 0xFA]), (Some(Replacement::Monitorx), 3));
+        assert_eq!(at(&[0x67, 0x0F, 0x01, 0xFA]), (Some(Replacement::Monitorx), 4));
+        assert_eq!(at(&[0x0F, 0x01, 0xFB]), (Some(Replacement::Mwaitx), 3));
+        // clzero, extrq, rdpru: emulated.
+        assert_eq!(at(&[0x67, 0x0F, 0x01, 0xFC]).0, None);
+        assert_eq!(at(&[0x66, 0x0F, 0x78, 0xC2, 8, 16]).0, None);
+        assert_eq!(at(&[0x0F, 0x01, 0xFD]).0, None);
+    }
 
     #[test]
     fn an_answer_is_forgotten_after_its_uses() {
