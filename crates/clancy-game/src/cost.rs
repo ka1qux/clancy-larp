@@ -244,6 +244,11 @@ pub const COSTS: &[Cost] = &[
     // 280 MB; 2560x1440 5.3 ms, about 460 MB) are theirs, not measured in the game: estimated.
     all("fsr_ray_regen", [H, H, N, N], "ray_regeneration"),
     est("fsr_ray_regen", "off", [N, N, N, N], "ray_regeneration"),
+    // Its authors' figures for the network alone, outside the game, on one RX 7900 XTX (1920x1080
+    // 9.3 ms and 826 MB; 2560x1440 15.2 ms and 1.2 GB) are theirs, not measured in the game:
+    // estimated.
+    all("neural_rendering", [H, H, N, N], "neural_rendering"),
+    est("neural_rendering", "off", [N, N, N, N], "neural_rendering"),
     all("title_denoisers", [L, N, N, N], "denoisers"),
     est("title_denoisers", "off", [N, N, N, N], "denoisers"),
     all("upscaler_sharpening", [L, N, N, N], "sharpening"),

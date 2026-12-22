@@ -589,7 +589,7 @@ fn env_with(
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::DlssRr | Target::FsrRayRegen | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze | Target::VSync => {
+        Target::DlssRr | Target::FsrRayRegen | Target::NeuralRendering | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze | Target::VSync => {
             switch_value(&text)
         }
         // The words `clancy_gpu`'s FSR 4 model takes, `auto` its own pick (0).
@@ -643,8 +643,6 @@ fn fsr4_model_value(text: &str) -> Option<f64> {
     }
 }
 
-/// Whether option `def` is left out of the menu on this PC: the FSR 4 model and FSR Ray
-/// Regeneration on any card that is not AMD's (never offered on NVIDIA's or Intel's).
 /// A choice the settings menu does not offer on this card: AMD's FSR on an NVIDIA card and NVIDIA's DLSS on an AMD
 /// card, as upscaler and as frame generator (the owner's rule; the launcher hides them too).
 pub(super) fn choice_hidden(target: Target, text: &str) -> bool {
@@ -687,10 +685,14 @@ pub(super) fn index_hidden(def: &Setting, at: usize) -> bool {
     at > 0 && choice_hidden(def.target, def.choices[at - 1].text)
 }
 
+/// Whether option `def` is left out of the menu on this PC: the FSR 4 model, FSR Ray
+/// Regeneration and the neural rendering network on any card that is not AMD's (never offered on
+/// NVIDIA's or Intel's).
 pub(super) fn hidden(def: &Setting) -> bool {
     match def.target {
         Target::Fsr4Model => !clancy_gpu::fsr::fsr4_model_offered(),
         Target::FsrRayRegen => !clancy_gpu::rayregen::offered(),
+        Target::NeuralRendering => !clancy_gpu::nrnet::offered(),
         Target::DlssStabilise => !clancy_gpu::stabilise::offered(),
         _ => false,
     }
@@ -730,6 +732,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => clancy_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::DlssRr => clancy_gpu::dlssd::set(value == Some(1.0)),
         Target::FsrRayRegen => clancy_gpu::rayregen::set(value == Some(1.0)),
+        Target::NeuralRendering => clancy_gpu::nrnet::set(value == Some(1.0)),
         Target::Fsr4Model => clancy_gpu::fsr::ask_fsr4_model(value.map(|v| v as u32)),
         Target::DlssStabilise => clancy_gpu::stabilise::ask(clancy_gpu::stabilise::Mode::of_value(value)),
         Target::TitleDenoisers => {
@@ -820,6 +823,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => clancy_gpu::dlss::status(),
         Target::DlssRr => clancy_gpu::dlssd::status(),
         Target::FsrRayRegen => clancy_gpu::rayregen::status(),
+        Target::NeuralRendering => clancy_gpu::nrnet::status(),
         Target::Fsr4Model => clancy_gpu::fsr::fsr4_model_status(),
         Target::DlssStabilise => clancy_gpu::stabilise::status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
@@ -1635,6 +1639,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::DlssRr
             | Target::FsrRayRegen
+            | Target::NeuralRendering
             | Target::Fsr4Model
             | Target::DlssStabilise
             | Target::TitleDenoisers
@@ -1705,6 +1710,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::DlssRr
             | Target::FsrRayRegen
+            | Target::NeuralRendering
             | Target::Fsr4Model
             | Target::DlssStabilise
             | Target::TitleDenoisers

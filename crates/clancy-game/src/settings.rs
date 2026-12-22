@@ -44,6 +44,9 @@ pub enum Target {
     DlssRr,
     /// AMD FSR Ray Regeneration before FSR upscales (`clancy_gpu::rayregen`): 0 off, 1 on.
     FsrRayRegen,
+    /// The neural rendering network on AMD RX 7000 and RX 9000 cards (`clancy_gpu::nrnet`):
+    /// 0 off, 1 on.
+    NeuralRendering,
     /// Which FSR 4 model AMD's library runs (`clancy_gpu::fsr::ask_fsr4_model`): 0 its own
     /// pick (auto), 1 INT8, 2 INT8 for RX 6000, 3 Lite.
     Fsr4Model,
@@ -137,6 +140,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::DlssRr => Some("off"),
             Target::FsrRayRegen => Some("off"),
+            Target::NeuralRendering => Some("off"),
             Target::Fsr4Model => Some("auto"),
             Target::DlssStabilise => Some("off"),
             Target::TitleDenoisers => Some("on"),
@@ -179,6 +183,7 @@ impl Target {
             | Target::Upscaler
             | Target::DlssRr
             | Target::FsrRayRegen
+            | Target::NeuralRendering
             | Target::Fsr4Model
             | Target::DlssStabilise
             | Target::TitleDenoisers
@@ -547,6 +552,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("CLANCY_FSR_RAY_REGEN"),
+    },
+    Setting {
+        key: "neural_rendering",
+        page: Page::Picture,
+        label: "Neural rendering (experimental, third party)",
+        about: "Experimental, off by default: runs NVIDIA's DLSS neural rendering network on the picture before FSR upscales it, through a third-party library the launcher fetches into bin\\nr (not ours, not signed), with a model made from your own copy of NVIDIA's nvngx_dlssnr.dll. It changes the look of the picture. Heavy: about 9 ms a frame at 1920x1080 on an RX 7900 XTX by its authors' measure, and close to 1 GB of card memory. AMD RX 7000 and RX 9000 cards, while FSR is the upscaler; dimmed elsewhere, with the reason.",
+        target: Target::NeuralRendering,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("CLANCY_NEURAL_RENDERING"),
     },
     Setting {
         key: "title_denoisers",

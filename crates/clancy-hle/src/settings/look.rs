@@ -146,6 +146,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "dlss_rr",
                     "dlss_stabilise",
                     "fsr_ray_regen",
+                    "neural_rendering",
                     "title_denoisers",
                     "upscaler_sharpening",
                 ],
@@ -1292,6 +1293,7 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
         "fsr4_model" => clancy_gpu::fsr::fsr4_model_unused().is_some(),
         "dlss_stabilise" => clancy_gpu::stabilise::unused(),
         "fsr_ray_regen" => clancy_gpu::rayregen::dimmed(),
+        "neural_rendering" => clancy_gpu::nrnet::dimmed(),
         "hud_placement" | "hud_scale" => clancy_gpu::hud_layout::hud_rows_unused().is_some(),
         _ => false,
     }
