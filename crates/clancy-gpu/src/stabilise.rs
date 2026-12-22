@@ -68,19 +68,16 @@ pub enum Mode {
     Temporal = 2,
     /// Both.
     On = 3,
-    /// Both, with wider thresholds, and the flicker followed on moving pixels too: acts on much more of the
-    /// picture.
-    Strong = 4,
 }
 
 impl Mode {
-    /// The mode of the settings' number (0 off, 1 notch, 2 temporal, 3 on, 4 strong); any other, and none: off.
+    /// The mode of the settings' number (0 off, 1 notch, 2 temporal, 3 on); any other, and none: off. (No mode
+    /// with wider thresholds: under 0.45 the notch takes one-pixel lines and dots of the textures too.)
     pub fn of_value(value: Option<f64>) -> Mode {
         match value {
             Some(1.0) => Mode::Notch,
             Some(2.0) => Mode::Temporal,
             Some(3.0) => Mode::On,
-            Some(4.0) => Mode::Strong,
             _ => Mode::Off,
         }
     }
@@ -92,17 +89,16 @@ impl Mode {
             "notch" | "1" => Mode::Notch,
             "temporal" | "2" => Mode::Temporal,
             "on" | "3" | "true" | "yes" => Mode::On,
-            "strong" | "4" => Mode::Strong,
             _ => return None,
         })
     }
 
     fn notch(self) -> bool {
-        matches!(self, Mode::Notch | Mode::On | Mode::Strong)
+        matches!(self, Mode::Notch | Mode::On)
     }
 
     fn temporal(self) -> bool {
-        matches!(self, Mode::Temporal | Mode::On | Mode::Strong)
+        matches!(self, Mode::Temporal | Mode::On)
     }
 
     /// Its word, as the settings and the log write it.
@@ -112,7 +108,6 @@ impl Mode {
             Mode::Notch => "notch",
             Mode::Temporal => "temporal",
             Mode::On => "on",
-            Mode::Strong => "strong",
         }
     }
 }
@@ -140,9 +135,6 @@ pub fn mode() -> Mode {
 /// white noise to about 0.16, a pure checker or stripes to 1.
 pub(crate) const NOTCH_FROM: f32 = 0.45;
 pub(crate) const NOTCH_FULL: f32 = 0.75;
-/// [`Mode::Strong`]'s: from a little over white noise.
-pub(crate) const WIDE_NOTCH_FROM: f32 = 0.2;
-pub(crate) const WIDE_NOTCH_FULL: f32 = 0.4;
 /// Added to the window's variance (of tone-mapped luma), so a pattern of a few thousandths in a flat area is left
 /// alone.
 pub(crate) const NOTCH_FLOOR: f32 = 1e-6;
@@ -153,19 +145,14 @@ const FLICKER_KEPT: f32 = 0.75;
 /// Added to the neighbourhood's luma variance the flicker is weighed against.
 const FLICKER_FLOOR: f32 = 1e-6;
 /// Taken off the flicker's ratio to the neighbourhood's variance before the history counts: a pixel must change
-/// this much more than its neighbours differ ([`Mode::Strong`]: any change counts).
+/// this much more than its neighbours differ.
 const FLICKER_OVER: f32 = 0.5;
-const WIDE_FLICKER_OVER: f32 = 0.0;
 /// Motion under this many output pixels a frame counts as still.
 const STILL_PIXELS: f32 = 1.0;
-/// [`Mode::Strong`]'s: the flicker is followed up to this fast, so reflections stay steady while the camera turns
-/// or the car drives (the box keeps the history from trailing).
-const WIDE_STILL_PIXELS: f32 = 64.0;
 /// The least weight this frame has against the history, where the history is trusted most.
 const LEAST_KEPT: f32 = 0.1;
 /// Motion of this many output pixels a frame takes the history out.
 const MOVING_PIXELS: f32 = 8.0;
-const WIDE_MOVING_PIXELS: f32 = 32.0;
 /// Neighbours' vectors parting by more than this many output pixels start to take the history out; this many more
 /// take it out whole.
 const PARTING_FROM: f32 = 0.5;
@@ -178,19 +165,14 @@ fn source() -> String {
     let defines = [
         ("NOTCH_FROM", NOTCH_FROM),
         ("NOTCH_FULL", NOTCH_FULL),
-        ("WIDE_NOTCH_FROM", WIDE_NOTCH_FROM),
-        ("WIDE_NOTCH_FULL", WIDE_NOTCH_FULL),
         ("NOTCH_FLOOR", NOTCH_FLOOR),
         ("FLICKER_FOLLOW", FLICKER_FOLLOW),
         ("FLICKER_KEPT", FLICKER_KEPT),
         ("FLICKER_FLOOR", FLICKER_FLOOR),
         ("FLICKER_OVER", FLICKER_OVER),
-        ("WIDE_FLICKER_OVER", WIDE_FLICKER_OVER),
         ("STILL_PIXELS", STILL_PIXELS),
-        ("WIDE_STILL_PIXELS", WIDE_STILL_PIXELS),
         ("LEAST_KEPT", LEAST_KEPT),
         ("MOVING_PIXELS", MOVING_PIXELS),
-        ("WIDE_MOVING_PIXELS", WIDE_MOVING_PIXELS),
         ("PARTING_FROM", PARTING_FROM),
         ("PARTING_RANGE", PARTING_RANGE),
     ];
@@ -218,7 +200,6 @@ const NO_VECTORS: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
 /// The shader's `flags`.
 const FOLLOWS: u32 = 1;
 const LINEAR: u32 = 2;
-const WIDE: u32 = 4;
 
 /// The shader's constants (`cbuffer Constants`), in its packing.
 #[repr(C)]
@@ -571,8 +552,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
         notch: if parts.notch { 1.0 } else { 0.0 },
         temporal: if parts.temporal { 1.0 } else { 0.0 },
         flags: (if follows && parts.temporal { FOLLOWS } else { 0 })
-            | (if frame.hdr { LINEAR } else { 0 })
-            | (if mode == Mode::Strong { WIDE } else { 0 }),
+            | (if frame.hdr { LINEAR } else { 0 }),
     };
     let (history_read, history_written) = (&textures.history[read], &textures.history[1 - read]);
     let slot = pass.next.fetch_add(1, Relaxed) % SLOTS * VIEWS;
@@ -701,7 +681,7 @@ mod tests {
         assert!(at.windows(2).all(|w| w[0] < w[1]), "the cbuffer's order changed: {at:?}");
         assert!(SHADER.contains("static const uint FOLLOWS = 1;") && FOLLOWS == 1);
         assert!(SHADER.contains("static const uint LINEAR = 2;") && LINEAR == 2);
-        assert!(SHADER.contains("static const uint WIDE = 4;") && WIDE == 4);
+        assert!(!SHADER.contains("WIDE"), "no wider thresholds");
         assert!(SHADER.contains("#define SIDE 16") && SIDE == 16);
     }
 
@@ -709,9 +689,9 @@ mod tests {
     fn every_number_the_shader_uses_is_defined_once() {
         let text = source();
         let names = [
-            "NOTCH_FROM", "NOTCH_FULL", "WIDE_NOTCH_FROM", "WIDE_NOTCH_FULL", "NOTCH_FLOOR", "FLICKER_FOLLOW", "FLICKER_KEPT",
-            "FLICKER_FLOOR", "FLICKER_OVER", "WIDE_FLICKER_OVER", "STILL_PIXELS", "WIDE_STILL_PIXELS", "LEAST_KEPT",
-            "MOVING_PIXELS", "WIDE_MOVING_PIXELS", "PARTING_FROM", "PARTING_RANGE",
+            "NOTCH_FROM", "NOTCH_FULL", "NOTCH_FLOOR", "FLICKER_FOLLOW", "FLICKER_KEPT",
+            "FLICKER_FLOOR", "FLICKER_OVER", "STILL_PIXELS", "LEAST_KEPT",
+            "MOVING_PIXELS", "PARTING_FROM", "PARTING_RANGE",
         ];
         for name in names {
             assert_eq!(text.matches(&format!("#define {name} ")).count(), 1, "{name}");
@@ -741,7 +721,6 @@ mod tests {
     fn a_frame_neither_part_runs_at_records_no_pass() {
         let both = Some(Parts { notch: true, temporal: true });
         assert_eq!(parts(Mode::On, true, true), both);
-        assert_eq!(parts(Mode::Strong, true, true), both);
         assert_eq!(parts(Mode::On, false, false), None, "scaled, jittered vectors");
         assert_eq!(parts(Mode::Notch, false, true), None, "the notch alone below native");
         assert_eq!(parts(Mode::Temporal, true, false), None, "the blend alone without vectors");
@@ -755,14 +734,16 @@ mod tests {
         assert_eq!(Mode::of_value(None), Mode::Off);
         assert_eq!(Mode::of_value(Some(f64::NAN)), Mode::Off);
         assert_eq!(Mode::of_value(Some(9.0)), Mode::Off);
-        for (m, n) in [(Mode::Off, 0.0), (Mode::Notch, 1.0), (Mode::Temporal, 2.0), (Mode::On, 3.0), (Mode::Strong, 4.0)] {
+        for (m, n) in [(Mode::Off, 0.0), (Mode::Notch, 1.0), (Mode::Temporal, 2.0), (Mode::On, 3.0)] {
             assert_eq!(Mode::of_value(Some(n)), m);
             assert_eq!(Mode::of_text(m.name()), Some(m));
             assert_eq!(Mode::of_text(&format!(" {} ", m.name().to_uppercase())), Some(m));
         }
         assert_eq!(Mode::of_text("1"), Some(Mode::Notch));
         assert_eq!(Mode::of_text("maybe"), None);
-        assert!(Mode::Strong.notch() && Mode::Strong.temporal());
+        assert!(Mode::On.notch() && Mode::On.temporal());
+        assert_eq!(Mode::of_value(Some(4.0)), Mode::Off, "no strong mode");
+        assert_eq!(Mode::of_text("strong"), None);
         assert!(Mode::Notch.notch() && !Mode::Notch.temporal());
         assert!(!Mode::Temporal.notch() && Mode::Temporal.temporal());
         assert!(!Mode::Off.notch() && !Mode::Off.temporal());
@@ -1038,6 +1019,13 @@ mod tests {
         let line: Vec<f32> = (0..w * h).map(|n| if n % w == 8 { 0.9 } else { 0.2 }).collect();
         let out = notched(&line, w, h, NOTCH_FROM, NOTCH_FULL);
         assert!((out[w * 8 + 8] - 0.9).abs() < 0.02, "the line's centre: {}", out[w * 8 + 8]);
+        // A one-pixel dot too, and a line along the other axis.
+        let dot: Vec<f32> = (0..w * h).map(|n| if n == w * 8 + 8 { 0.9 } else { 0.2 }).collect();
+        let out = notched(&dot, w, h, NOTCH_FROM, NOTCH_FULL);
+        assert!((out[w * 8 + 8] - 0.9).abs() < 0.02, "the dot: {}", out[w * 8 + 8]);
+        let row: Vec<f32> = (0..w * h).map(|n| if n / w == 8 { 0.9 } else { 0.2 }).collect();
+        let out = notched(&row, w, h, NOTCH_FROM, NOTCH_FULL);
+        assert!((out[w * 8 + 8] - 0.9).abs() < 0.02, "the row: {}", out[w * 8 + 8]);
         // Flat stays flat.
         let flat = vec![0.3; w * h];
         assert!(notched(&flat, w, h, NOTCH_FROM, NOTCH_FULL).iter().all(|v| (v - 0.3).abs() < 1e-6));

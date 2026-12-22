@@ -231,8 +231,9 @@ pub const COSTS: &[Cost] = &[
     measured("fsr4_model", "int8-rdna2", [L, N, N, N], "upscaler_model", "fsr4_pass", &[1.59, 0.89]),
     measured("fsr4_model", "lite", [N, N, N, N], "upscaler_model", "fsr4_pass", &[0.95, 0.89]),
     all("dlss_rr", [M, L, N, N], "ray_reconstruction"),
-    // Not measured: a compute pass at the output size and two RGBA16F histories (about 66 MB at 4K) and a copy.
-    all("dlss_stabilise", [L, L, N, N], "stabilise"),
+    // Not measured: a compute pass at the output size. Card memory by the count: two RGBA16F histories (2 x 66 MB at
+    // 3840x2160) and a copy of the output (33 or 66 MB): 166 to 199 MB at 4K, 74 to 88 MB at 1440p.
+    all("dlss_stabilise", [L, M, N, N], "stabilise"),
     est("dlss_stabilise", "off", [N, N, N, N], "stabilise"),
     est("dlss_rr", "off", [N, N, N, N], "ray_reconstruction"),
     all("title_denoisers", [L, N, N, N], "denoisers"),

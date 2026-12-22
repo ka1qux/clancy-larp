@@ -184,8 +184,30 @@ fn asked_upscaler() -> u32 {
 fn resolve(which: u32) -> u32 {
     match which {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+        XESS if crate::xess::refused() => xess_refused_to(),
         u if ready(u) => u,
         _ => OWN,
+    }
+}
+
+/// Where XeSS asked for goes when Intel's library refused the card or the
+/// driver: the upscaler of the card's maker ([`maker_upscaler`]).
+fn xess_refused_to() -> u32 {
+    let host = crate::host::host_if_initialized();
+    maker_upscaler(host.is_some_and(|h| h.is_nvidia()), host.is_some_and(|h| h.is_amd()), ready(DLSS), ready(FSR))
+}
+
+/// The upscaler of the card's maker, where one is ready: DLSS on an NVIDIA
+/// card that has it (RTX; a GTX has none), FSR on an AMD card, else the
+/// title's own (GTX, Intel, any other). Never FSR on NVIDIA nor DLSS on AMD,
+/// whatever else is ready, and never DittoSR.
+fn maker_upscaler(nvidia: bool, amd: bool, dlss_ready: bool, fsr_ready: bool) -> u32 {
+    if nvidia && dlss_ready {
+        DLSS
+    } else if amd && fsr_ready {
+        FSR
+    } else {
+        OWN
     }
 }
 
@@ -2084,10 +2106,26 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
     }
     let upscaler = match upscaler_of(taken()) {
         OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
-        // XeSS refused by the card or driver (said once, and in the menu): the default's.
-        XESS if !crate::xess::probe() => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        // XeSS refused by the card or driver (said once, and in the menu): the maker's upscaler, which the title
+        // is answered with from its next frame reset on ([`resolve`]).
+        XESS if !crate::xess::probe() => xess_refused_to(),
         u => u,
     };
+    if upscaler == OWN {
+        // The maker's upscaler is the title's own (GTX, Intel): no context of the layer's. The title's queries
+        // are answered as FSR's, its dispatches leave the output as it is, until its frame reset (asked for at
+        // its next frame) takes its own path again.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "upscaler: XeSS refused on this card, whose maker's upscaler is the title's own; no upscaler of the \
+                 layer's until the title's frame reset (said once)"
+            );
+        }
+        // SAFETY: the title's slot for the context.
+        unsafe { context.write(std::ptr::null_mut()) };
+        return FFX_ERROR;
+    }
     let made = crate::fsr::made_of(desc);
     let (fsr, code) = match upscaler {
         FSR | DITTO => {
@@ -3639,5 +3677,22 @@ mod xess_size_tests {
         }
         // Never past the output.
         assert_eq!(size_up_to(40, 20, 0.1), (16, 16));
+    }
+}
+
+#[cfg(test)]
+mod xess_refused_tests {
+    use super::{DLSS, FSR, OWN, maker_upscaler};
+
+    /// XeSS refused: the card's maker's upscaler where it is ready, else the title's own.
+    #[test]
+    fn a_refused_xess_goes_to_the_makers_upscaler_only() {
+        // (NVIDIA, AMD, DLSS ready, FSR ready)
+        assert_eq!(maker_upscaler(true, false, true, true), DLSS, "RTX");
+        assert_eq!(maker_upscaler(true, false, false, true), OWN, "GTX: never FSR on NVIDIA");
+        assert_eq!(maker_upscaler(false, true, false, true), FSR, "AMD");
+        assert_eq!(maker_upscaler(false, true, true, false), OWN, "AMD without FSR: never DLSS on AMD");
+        assert_eq!(maker_upscaler(false, false, true, true), OWN, "Intel or another maker");
+        assert_eq!(maker_upscaler(false, false, false, false), OWN, "no host yet");
     }
 }

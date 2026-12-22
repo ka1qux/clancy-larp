@@ -266,7 +266,7 @@ pub(crate) fn probe() -> bool {
                 Ok(api) => api,
                 Err(why) => {
                     crate::dlss::missing(crate::dlss::XESS, why);
-                    tracing::warn!("XeSS: {why}; the title's upscaler goes to another");
+                    tracing::warn!("XeSS: {why}; the card's maker's upscaler answers from the title's next frame reset");
                     return Err(why.clone());
                 }
             };
@@ -278,7 +278,7 @@ pub(crate) fn probe() -> bool {
             if !succeeded(code) || handle.is_null() {
                 let why = format!("Intel XeSS refused this card or driver (code {code})");
                 crate::dlss::missing(crate::dlss::XESS, &why);
-                tracing::warn!("XeSS: {why}; the title's upscaler goes to another");
+                tracing::warn!("XeSS: {why}; the card's maker's upscaler answers from the title's next frame reset");
                 return Err(why);
             }
             // SAFETY: the context just made, never used.
@@ -286,6 +286,12 @@ pub(crate) fn probe() -> bool {
             Ok(())
         })
         .is_ok()
+}
+
+/// Intel's library failed to load, or refused the host's card or driver (asked at the title's first context made
+/// for XeSS): XeSS asked for goes to the card's maker's upscaler (`crate::dlss` `resolve`).
+pub(crate) fn refused() -> bool {
+    PROBED.get().is_some_and(Result::is_err)
 }
 
 /// The version of Intel's library, where it loaded.

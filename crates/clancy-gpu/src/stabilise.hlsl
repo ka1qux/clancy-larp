@@ -19,7 +19,6 @@ cbuffer Constants : register(b0)
 
 static const uint FOLLOWS = 1; // the history holds the frame before, at this output
 static const uint LINEAR = 2;  // linear HDR output: not held to 1
-static const uint WIDE = 4;    // the wider thresholds (`Mode::Strong`)
 
 #define SIDE 16                      // a group's tile, in pixels
 #define REACH 4                      // the notch's half window (3) and the neighbourhood (1)
@@ -130,9 +129,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint index 
     }
     GroupMemoryBarrierWithGroupSync();
 
-    const bool wide = (flags & WIDE) != 0;
-    const float from = wide ? WIDE_NOTCH_FROM : NOTCH_FROM;
-    const float full = wide ? WIDE_NOTCH_FULL : NOTCH_FULL;
+    const float from = NOTCH_FROM;
+    const float full = NOTCH_FULL;
     if (notch > 0.0)
     {
         // Along x: loaded columns 3 to 20 are the RING columns 0 to 17.
@@ -245,11 +243,11 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint index 
             {
                 const float moved = length(v * to_pixels);
                 const float change = now.x - h.x;
-                const float still = wide ? WIDE_STILL_PIXELS : STILL_PIXELS;
-                const float gone = wide ? WIDE_MOVING_PIXELS : MOVING_PIXELS;
+                const float still = STILL_PIXELS;
+                const float gone = MOVING_PIXELS;
                 // The flicker follows a still pixel's squared change of luma; on a moving one it fades.
                 flicker = moved < still ? lerp(max(h.a, 0.0), change * change, FLICKER_FOLLOW) : max(h.a, 0.0) * FLICKER_KEPT;
-                const float over = wide ? WIDE_FLICKER_OVER : FLICKER_OVER;
+                const float over = FLICKER_OVER;
                 const float flickers = saturate(flicker / (deviation.x * deviation.x + FLICKER_FLOOR) - over);
                 keep = lerp(1.0, LEAST_KEPT, saturate(max(2.0 * taken, flickers)) * temporal);
                 keep = max(keep, saturate(moved / gone));

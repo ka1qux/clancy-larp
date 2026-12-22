@@ -46,7 +46,7 @@ pub enum Target {
     /// pick (auto), 1 INT8, 2 INT8 for RX 6000, 3 Lite.
     Fsr4Model,
     /// The pass after DLSS super resolution that steadies the title's ray-traced stipple
-    /// (`clancy_gpu::stabilise`): 0 off, 1 notch, 2 temporal, 3 on, 4 strong.
+    /// (`clancy_gpu::stabilise`): 0 off, 1 notch, 2 temporal, 3 on.
     DlssStabilise,
     /// Title RT denoiser patch mode (`clancy_hle::settings::title_denoisers`):
     /// 0 on (default), 1 reflections (spatial filters off), 2 reflections raw
@@ -518,9 +518,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "dlss_stabilise",
         page: Page::Picture,
         label: "DLSS stabiliser (experimental)",
-        about: "Experimental: a pass after DLSS that steadies the fine stipple of the ray-traced reflections and shadows, which DLSS keeps and the title's own anti-aliasing smooths away (hair, chrome and glossy paint that shimmer). Notch: only at the native size (DLAA), takes out the pattern that alternates every pixel. Temporal: blends in the frames before where a still pixel flickers. On: both. Strong: both, on far more of the picture, also while moving. Not with Ray Reconstruction, FSR, XeSS or DittoSR. Off by default: the picture stays as DLSS made it. NVIDIA cards.",
+        about: "Experimental: a pass after DLSS that steadies the fine stipple of the ray-traced reflections and shadows, which DLSS keeps and the title's own anti-aliasing smooths away (hair, chrome and glossy paint that shimmer). Notch: only at the native size (DLAA), takes out the pattern that alternates every pixel. Temporal: blends in the frames before where a still pixel flickers. On: both. Not with Ray Reconstruction, FSR, XeSS or DittoSR. Off by default: the picture stays as DLSS made it. NVIDIA cards.",
         target: Target::DlssStabilise,
-        choices: &[c("off", 0.0), c("notch", 1.0), c("temporal", 2.0), c("on", 3.0), c("strong", 4.0)],
+        choices: &[c("off", 0.0), c("notch", 1.0), c("temporal", 2.0), c("on", 3.0)],
         when: When::Now,
         env: Some("CLANCY_DLSS_STABILISE"),
     },
