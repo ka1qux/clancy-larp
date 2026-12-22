@@ -265,7 +265,7 @@ impl App {
         }
         if all.clicked() {
             let ask = fmt(self.t("ck_reset_all_ask"), &[cat.profile_name(cat.reset_profile())]);
-            self.ask(ask, Kind::Question, Then::KeysResetAll);
+            self.ask_verb(ask, "b_reset_now", Then::KeysResetAll);
         }
         match act {
             Some(KeyAct::Change(key)) => {

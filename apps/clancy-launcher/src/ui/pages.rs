@@ -237,7 +237,12 @@ impl App {
         }
         if let Some((n, yes)) = answered {
             let then = match self.notices.remove(n) {
-                Notice::Saves(_, folder) => Then::Saves(yes.then_some(folder)),
+                // Copied only after a look again (saves here by now are asked about first).
+                Notice::Saves(_, folder) if yes => {
+                    self.copy_saves_from(folder);
+                    Then::Nothing
+                }
+                Notice::Saves(..) => Then::Saves(None),
                 Notice::Crash(_, crash, when) if yes => Then::Report(crash, when),
                 Notice::Crash(..) => Then::Nothing,
             };

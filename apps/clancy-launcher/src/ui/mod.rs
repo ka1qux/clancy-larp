@@ -1573,6 +1573,27 @@ impl App {
         self.memory = (Some(std::time::Instant::now()), system::memory_check(self.lang), pagefile::restart_pending(&self.root.dir));
     }
 
+    /// This folder's game already open: closing it asked, its yes "Close the game" and never Enter (the
+    /// Enter that pressed PLAY, in this frame or a later one, must not close a game with its progress).
+    fn ask_end_running(&mut self, here: Vec<u32>) {
+        self.ask_verb(self.t("m_running_here"), "b_end_now", Then::EndGame(here));
+        if let Some(d) = self.dialogs.back_mut() {
+            d.kind = Kind::Warning;
+        }
+    }
+
+    /// The saves of another folder copied here, from Home's card: looked at again first, and where this
+    /// folder has saves by now (the game played meanwhile), asked before they are replaced (the copy
+    /// writes over them).
+    fn copy_saves_from(&mut self, folder: PathBuf) {
+        let here = self.root.layer.as_ref().map_or(0, |l| services::saves_in(&l.data).0);
+        if here > 0 {
+            self.ask_verb(fmt(self.t("m_saves_now_here"), &[&here.to_string()]), "b_replace", Then::Saves(Some(folder)));
+        } else {
+            self.import_saves(&folder);
+        }
+    }
+
     /// A question whose yes undoes something (closes the game, deletes, resets): its yes says what it
     /// does (`verb`), its other button Cancel, and Enter is not its yes.
     fn ask_verb(&mut self, text: impl Into<String>, verb: &str, yes: Then) {
@@ -2452,7 +2473,7 @@ impl App {
         if from <= 3 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
-                self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                self.ask_end_running(here);
                 return;
             }
         }
@@ -2509,7 +2530,7 @@ impl App {
         if from >= 8 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
-                self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                self.ask_end_running(here);
                 return;
             }
         }
@@ -3086,7 +3107,10 @@ impl App {
             if !self.old_offered && sizes.old_mb >= 3072 && sizes.old_mb >= seen + 2048 && !self.game_running_here() {
                 self.old_offered = true;
                 let text = fmt(self.t("m_cache_old_offer"), &[&cachesize::gb(sizes.old_mb, self.comma())]);
-                self.ask_or(text, Kind::Question, Then::RemoveOld(sizes.old.clone()), Then::DeclineOld(sizes.old_mb));
+                self.ask_verb(text, "b_delete_now", Then::RemoveOld(sizes.old.clone()));
+                if let Some(d) = self.dialogs.back_mut() {
+                    d.no = Then::DeclineOld(sizes.old_mb);
+                }
             }
             self.cache_sizes = Some(sizes);
             ctx.request_repaint();
@@ -3178,7 +3202,7 @@ impl App {
                 Int8Next::Stop => self.int8_wait = false,
                 Int8Next::Running => {
                     self.int8_wait = false;
-                    self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                    self.ask_end_running(here);
                 }
                 Int8Next::Play => {
                     self.int8_wait = false;
@@ -3867,6 +3891,40 @@ mod tests {
     /// done is said, and the game is not started by itself.
     /// A question whose yes undoes something says what it does, its other button is Cancel, and
     /// Enter is not its yes (closing the game, deleting the cache, resetting).
+    /// B1: this folder's game open at PLAY: closing it is asked with "Close the game", a careful
+    /// question (Enter, the one that pressed PLAY, is not its yes).
+    #[test]
+    fn the_game_already_open_is_not_closed_by_plays_enter() {
+        let (dir, mut app) = folder("running-here");
+        app.ask_end_running(vec![42]);
+        let d = app.dialogs.back().unwrap();
+        assert!(d.careful && d.kind == Kind::Warning && d.text == app.t("m_running_here"));
+        assert!(matches!(&d.yes, Then::EndGame(p) if *p == vec![42]) && matches!(d.no, Then::Nothing));
+        assert_eq!(d.labels, Some((app.t("b_end_now"), app.t("b_cancel"))));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B3: the saves' card, answered after this folder got saves of its own: asked before they are
+    /// replaced (carefully), never copied over at once.
+    #[test]
+    fn saves_found_by_now_are_not_written_over_without_asking() {
+        let (dir, mut app) = folder("saves-now");
+        let data = app.root.layer.as_ref().unwrap().data.clone();
+        let saves = data.join("PPSA01547").join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("save0.dat"), b"x").unwrap();
+        let other = dir.join("other");
+        app.copy_saves_from(other.clone());
+        assert_eq!(app.dialogs.len(), 1);
+        let d = app.dialogs.back().unwrap();
+        assert!(d.careful);
+        assert!(matches!(&d.yes, Then::Saves(Some(f)) if *f == other));
+        assert_eq!(d.labels, Some((app.t("b_replace"), app.t("b_cancel"))));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_question_that_undoes_says_its_verb_and_enter_is_not_its_yes() {
         let (dir, mut app) = folder("verb");
