@@ -390,6 +390,7 @@ version = "1.11.0"
 dependencies = [
  "anyhow",
  "clancy-net",
+ "clancy-nrmodel",
  "eframe",
  "sevenz-rust2",
  "wgpu",
