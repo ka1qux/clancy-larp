@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 249] = [
+const RUNTIME_ONLY: [&str; 253] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -532,6 +532,16 @@ const RUNTIME_ONLY: [&str; 249] = [
     // Which stops of the title's own it goes on from (`apps/clancy` `title_stops`): the
     // title's CPU code, not a pipeline.
     "CLANCY_SKIP_TITLE_STOPS",
+    // The batch contexts of the title's frame jobs and the wait for a free one (`apps/clancy`
+    // `job_contexts`, `clancy_loader::wait_for_job_contexts`): the title's CPU jobs, not a pipeline.
+    "CLANCY_JOB_CONTEXTS",
+    "CLANCY_JOB_CONTEXT_WAIT",
+    // Whether a push onto the title's full ring of render-phase jobs waits for room (`apps/clancy`
+    // `phase_room`): which thread records a phase and when, not how.
+    "CLANCY_PHASE_QUEUE_WAIT",
+    // Whether a put into a queue of the title yields its core while it waits for its turn
+    // (`apps/clancy` `queue_put`): the title's CPU code, not a pipeline.
+    "CLANCY_QUEUE_PUT_YIELD",
     // Whether a submission waits for fewer lists in the air without the submission lock
     // (`crate::perf_flags`): how submissions wait, not a pipeline.
     "CLANCY_MOST_WAIT_UNLOCKED",
