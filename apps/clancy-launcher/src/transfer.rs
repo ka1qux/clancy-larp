@@ -51,7 +51,7 @@ pub const LAUNCHER_KEYS: &[&str] = &[
     "screen_size",
     "frame_rate",
     "vsync",
-    "even_pacing",
+    "frame_pacing",
     "hdr",
     "exposure",
     "upscaler",

@@ -917,6 +917,10 @@ pub fn fg_warning(hw: &Hardware, frame_generation: &str, upscaler: &str) -> Opti
     Some(spare_upscaler(hw, frame_generation, upscaler).map_or(FgWarning::Plain, FgWarning::Spare))
 }
 
+/// The effects of the game's own look, as F10's catalogue names them: no suggestion,
+/// profile or automatic set-up of the launcher turns one off (the owner's, 2.0: the original picture, as the game makes it). The player may.
+pub const LOOK_EFFECTS: &[&str] = &["motion_blur", "vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"];
+
 /// The suggestion for `hw`: resolution, upscaler, frame rate, texture detail, console,
 /// streaming budget, texture upgrades a frame and, on cards under 10 GB, frame generation (off)
 /// and HDR (off), with a 1080p output and no native upscaling (2.0).
@@ -929,10 +933,6 @@ pub fn fg_warning(hw: &Hardware, frame_generation: &str, upscaler: &str) -> Opti
 /// by the card since 1.6.4 (`clancy_gpu` `pager`): a value pinned in the launcher stays the
 /// same on every card. On cards of 12 GB and more the budget is not what holds textures
 /// back: the title upgrades at most 5 a frame, and more fill a new scene sooner.
-/// The effects of the game's own look, as F10's catalogue names them: no suggestion, profile or automatic set-up of the launcher
-/// turns one off (the owner's, 2.0: the original picture, as the game makes it). The player may.
-pub const LOOK_EFFECTS: &[&str] = &["motion_blur", "vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"];
-
 /// The Graphics page's profiles: a set of choices for the whole picture at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
@@ -1441,7 +1441,7 @@ mod tests {
 
     /// The suggestion's sharpening at 0.5 on every card, and no effect of the game's look turned off.
     #[test]
-    fn the_suggestion_sharpens_and_turns_motion_blur_off_on_every_card() {
+    fn the_suggestion_sharpens_and_leaves_motion_blur_as_the_game_has_it_on_every_card() {
         let get = |list: &[(&str, String)], k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
         for card in [
             hw("AMD Radeon RX 7800 XT", 15.98, 2560, 1440, 144),

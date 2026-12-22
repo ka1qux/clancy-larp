@@ -49,7 +49,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("screen_size", "on"),
     ("frame_rate", "60"),
     ("vsync", "off"),
-    ("even_pacing", "off"),
+    ("frame_pacing", "on"),
     ("hdr", "off"),
     ("exposure", "0"),
     ("upscaler", "fsr native"),
