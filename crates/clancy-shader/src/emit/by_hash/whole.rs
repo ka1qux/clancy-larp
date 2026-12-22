@@ -336,4 +336,14 @@
     (0xeae3498e6553afa8, Rule::LanePairs),
     (0x67353810417f6c19, Rule::LanePairs),
     (0x4e9b58cc637d9272, Rule::LanePairs),
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the reflections' ray pre-passes (64 x 1
+    // x 1, one console wave). With no rule a host of 32-lane waves runs them in the forms that
+    // leave branches out (`stripped_gone.rs`: 54 and 20 of them), whose half-waves decide for
+    // their own 32 lanes what the console decides for the wave's 64 (reported as a reflection
+    // mask in 4 x 4-pixel steps on car paint, polished metal and glass). As the console runs them
+    // the whole wave takes those branches; where that form cannot be made, the forms without
+    // the branches are still tried after it (`emit` order). Only while
+    // `by_hash::ssr_wave_wide` is on (`CLANCY_SSR_WAVE_WIDE`).
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

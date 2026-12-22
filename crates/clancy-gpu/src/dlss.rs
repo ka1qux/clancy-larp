@@ -737,11 +737,63 @@ fn taken() -> u64 {
     }
 }
 
+/// How long what is asked must stay the same before the title's frame reset is
+/// asked for it, by default. Each reset has the title make its render-size
+/// targets again, and the card holds the old ones until the lists that use
+/// them have run: walking the F10 **Upscaler mode** row from one end to the
+/// other asked for a reset at each step, and a card near its budget then took
+/// the peak by sending copies to the PC's memory, where they stay. A step of
+/// the row comes well within this of the one before it.
+const SETTLE_DEFAULT_MS: u64 = 1200;
+
+/// What is asked and since when, for [`settled`]: the render thread's.
+static SETTLING: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+
+/// `CLANCY_UPSCALER_SETTLE_MS`, read once: how long what is asked must stay
+/// the same before the frame reset is asked for it ([`SETTLE_DEFAULT_MS`]
+/// unset or not a number; `0` asks at once, as before).
+fn settle_time() -> std::time::Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let ms = settle_ms(std::env::var("CLANCY_UPSCALER_SETTLE_MS").ok().as_deref());
+        if ms != SETTLE_DEFAULT_MS {
+            tracing::info!(ms, "upscaler: the frame reset is asked for once the choice has stayed this long (CLANCY_UPSCALER_SETTLE_MS)");
+        }
+        ms
+    });
+    std::time::Duration::from_millis(ms)
+}
+
+/// A `CLANCY_UPSCALER_SETTLE_MS` value: whole milliseconds (spaces around
+/// them left out, at most 10 s), [`SETTLE_DEFAULT_MS`] for none or anything else.
+fn settle_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(SETTLE_DEFAULT_MS, |ms| ms.min(10_000))
+}
+
+/// Whether `asked` has stayed what is asked for `settle` at `now`; `since`
+/// holds what was asked and since when, and starts again with a new `asked`.
+fn settled(
+    since: &mut Option<(u64, std::time::Instant)>,
+    asked: u64,
+    now: std::time::Instant,
+    settle: std::time::Duration,
+) -> bool {
+    match *since {
+        Some((was, at)) if was == asked => now.saturating_duration_since(at) >= settle,
+        _ => {
+            *since = Some((asked, now));
+            settle.is_zero()
+        }
+    }
+}
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it; once what is asked has stayed the same for
+/// `CLANCY_UPSCALER_SETTLE_MS` ([`settled`]), so that a walk through the
+/// menu's modes asks for one reset and not one a step.
 ///
 /// A change the layer makes by itself ([`in_place`]) is taken here instead,
 /// and no reset is asked for it.
@@ -755,6 +807,8 @@ pub fn render_frame_begins() {
     }
     let asked = asked_for();
     if taken == asked {
+        // (a choice left before it settled does not count its time again)
+        *SETTLING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return;
     }
     if live_change() && in_place(taken, asked) {
@@ -772,6 +826,13 @@ pub fn render_frame_begins() {
     }
     let request = RESET_REQUEST.load(Relaxed);
     if request != 0 {
+        let held = {
+            let mut since = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
+            !settled(&mut since, asked, std::time::Instant::now(), settle_time())
+        };
+        if held {
+            return;
+        }
         if let Some(why) = read_state().and_then(|s| unsteady(&s)) {
             waits(asked, why);
             return;
@@ -3411,6 +3472,38 @@ mod tests {
         parse_preset, perf_quality, size_at, ultra_performance_l,
     };
     use crate::mfg::Arch;
+
+    #[test]
+    fn a_walk_through_the_modes_asks_for_one_reset() {
+        use super::settled;
+        use std::time::{Duration, Instant};
+        let settle = Duration::from_millis(1200);
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut since = None;
+        assert!(!settled(&mut since, 2, at(0), settle));
+        assert!(!settled(&mut since, 2, at(1100), settle));
+        // The next step before the first one settled: only it is asked for.
+        assert!(!settled(&mut since, 3, at(1150), settle));
+        assert!(!settled(&mut since, 3, at(2300), settle));
+        assert!(settled(&mut since, 3, at(2350), settle));
+        assert!(settled(&mut since, 3, at(2400), settle), "until the reset has taken it");
+        // No wait asked: at once, as before.
+        let mut since = None;
+        assert!(settled(&mut since, 4, at(0), Duration::ZERO));
+    }
+
+    #[test]
+    fn the_settle_time_reads_whole_milliseconds() {
+        use super::{SETTLE_DEFAULT_MS, settle_ms};
+        assert_eq!(settle_ms(None), SETTLE_DEFAULT_MS);
+        assert_eq!(settle_ms(Some("0")), 0);
+        assert_eq!(settle_ms(Some(" 800 ")), 800);
+        assert_eq!(settle_ms(Some("99999")), 10_000);
+        for other in ["", "x", "-5", "1.5"] {
+            assert_eq!(settle_ms(Some(other)), SETTLE_DEFAULT_MS, "{other:?}");
+        }
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;

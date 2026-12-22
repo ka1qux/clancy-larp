@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 305] = [
+const RUNTIME_ONLY: [&str; 307] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -204,6 +204,7 @@ const RUNTIME_ONLY: [&str; 305] = [
     "CLANCY_HITCH_MS",
     // Whether sparse texture heaps are compacted (`crate::mips`): no pipeline changes.
     "CLANCY_TEXHEAP_COMPACT",
+    "CLANCY_TEXHEAP_COMPACT_MS",
     // Whether streamed mip reads are detiled on the card (`crate::gpudetile`): a pass of the
     // layer's own, no pipeline of the title's changes.
     "CLANCY_GPU_DETILE",
@@ -429,6 +430,7 @@ const RUNTIME_ONLY: [&str; 305] = [
     // title runs (`crate::dlss::live_change`): which upscaler runs, not how
     // a pipeline is made.
     "CLANCY_UPSCALER_LIVE",
+    "CLANCY_UPSCALER_SETTLE_MS",
     // Whether, on an AMD card, a change of the upscaler that takes the
     // title's frame reset waits for the next start
     // (`crate::dlss::reset_held_on_amd`): when the change comes, not how a
