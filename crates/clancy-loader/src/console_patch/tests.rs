@@ -349,7 +349,9 @@ fn ready() -> usize {
 }
 
 /// Two pages of code near the block, executable and not writable, as the
-/// title's; freed when dropped.
+/// title's. Never freed: the table of sites keeps its addresses for the
+/// run, as it does the title's, and a test given the same address again
+/// would find another test's site there (a busy one: it waited for ever).
 struct Code2(usize);
 
 impl Code2 {
@@ -367,13 +369,6 @@ impl Code2 {
             FlushInstructionCache(GetCurrentProcess(), at as _, 8192);
         }
         Code2(at)
-    }
-}
-
-impl Drop for Code2 {
-    fn drop(&mut self) {
-        // SAFETY: made by `new`, freed once; no thread runs it any more.
-        unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
     }
 }
 
@@ -517,14 +512,15 @@ fn a_stack_walk_inside_a_thunk_finds_its_caller() {
         let entry = unsafe { RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut()) };
         assert!(!entry.is_null(), "{pc:#x}");
         assert_eq!(base, block);
-        // SAFETY: plain data.
-        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        // SAFETY: plain data; aligned as the system's contexts are.
+        let mut aligned = crate::crash::Aligned16(unsafe { std::mem::zeroed::<CONTEXT>() });
+        let ctx = &mut aligned.0;
         ctx.Rip = pc;
         ctx.Rsp = rsp;
         let (mut data, mut frame) = (std::ptr::null_mut(), 0);
         // SAFETY: the entry just found; the context's stack is `stack`, which
         // the unwinder reads.
-        unsafe { RtlVirtualUnwind(0, base, pc, entry, &mut ctx, &mut data, &mut frame, std::ptr::null_mut()) };
+        unsafe { RtlVirtualUnwind(0, base, pc, entry, ctx, &mut data, &mut frame, std::ptr::null_mut()) };
         assert_eq!(ctx.Rip, 0x7ff6_1234_5678, "{pc:#x}");
         assert_eq!(ctx.Rsp, unwound_rsp, "{pc:#x}");
     }
@@ -562,19 +558,20 @@ fn threads_that_fault_at_once_all_get_the_right_answer() {
     if sse4a && monitorx {
         return;
     }
-    let (routine, site) = insertq_routine(5, 13, 20, 40, 0, 0x30B);
-    let code = Code2::new(&[(0, routine), (0x1000, WAIT_ROUTINE.to_vec())]);
+    // The insertq across the page (7 bytes from 0xFFD).
+    let (routine, site) = insertq_routine(5, 13, 20, 40, 0xF00, 0xFFD);
+    let code = Code2::new(&[(0xF00, routine), (0x1800, WAIT_ROUTINE.to_vec())]);
     FAULT_PAGES.store(code.0 as u64, Release);
     // SAFETY: a handler of ours, removed below.
     let veh = unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
     assert!(!veh.is_null());
-    let wait_at = code.0 + 0x1000;
+    let wait_at = code.0 + 0x1800;
     // SAFETY: a routine of no arguments, of ours; run only where its waits
     // fault (a processor's own would watch whatever RAX holds).
     let wait: extern "C" fn() = unsafe { std::mem::transmute(wait_at) };
     let threads: Vec<_> = (0..8u64)
         .map(|k| {
-            let at = code.0;
+            let at = code.0 + 0xF00;
             std::thread::spawn(move || {
                 let mut next = values(k + 5);
                 for _ in 0..2000 {
@@ -591,7 +588,7 @@ fn threads_that_fault_at_once_all_get_the_right_answer() {
         .collect();
     let joined: Vec<_> = threads.into_iter().map(|t| t.join()).collect();
     let before = FAULTS_SEEN.load(Relaxed);
-    let _ = run_routine(code.0, [1, 2], [3, 4]);
+    let _ = run_routine(code.0 + 0xF00, [1, 2], [3, 4]);
     if !monitorx {
         wait();
     }
@@ -611,4 +608,43 @@ fn threads_that_fault_at_once_all_get_the_right_answer() {
     eprintln!("faults: {before}, sites resumed: {}", RESUMED.load(Relaxed));
     assert!(before > 0, "the path was taken");
     assert!(before < 8 * 2000 * 3 / 4, "a few faults, not one a run: {before}");
+}
+
+/// An `insertq` across a page whose first bytes the handler read before
+/// another thread began to replace it, and the rest after that thread wrote
+/// the gate: the handler finds the site and resumes, instead of taking the
+/// gate (or a mix of old and new bytes) for the instruction.
+#[test]
+fn a_site_across_a_page_replaced_between_the_handlers_reads_resumes() {
+    use crate::console_insn::tests::{BETWEEN, BETWEEN_AT};
+    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
+    let (routine, site) = insertq_routine(11, 12, 6, 3, 0xF00, 0xFFD);
+    let code = Code2::new(&[(0xF00, routine)]);
+    let at = (code.0 + site) as u64;
+    // What another thread does meanwhile: the site taken, its gate written.
+    fn another_thread_gates(at: u64) {
+        locked(|| claim(at).map(|_| ())).unwrap();
+        let mut old = 0;
+        // SAFETY: the test's code, made writable for the byte.
+        unsafe {
+            VirtualProtect(at as _, 1, PAGE_EXECUTE_READWRITE, &mut old);
+            (at as *mut u8).write_volatile(GATE);
+            VirtualProtect(at as _, 1, old, &mut old);
+        }
+    }
+    *BETWEEN.lock().unwrap() = Some(another_thread_gates);
+    BETWEEN_AT.store(at, Release);
+    // SAFETY: plain data; aligned as the system's contexts are.
+    let mut aligned = crate::crash::Aligned16(unsafe { std::mem::zeroed::<CONTEXT>() });
+    let ctx = &mut aligned.0;
+    ctx.Rip = at;
+    // SAFETY: a context as one faulting at `at` has it.
+    let r = unsafe { crate::console_insn::emulate(ctx) };
+    BETWEEN_AT.store(0, Release);
+    *BETWEEN.lock().unwrap() = None;
+    assert_eq!(find(at).map(|s| s.state.load(Acquire)), Some(BUSY), "the step ran");
+    assert_eq!(r, -1, "resumed, not left to the caller as an unknown instruction");
+    assert_eq!(ctx.Rip, at, "at the same address");
+    // SAFETY: the union's registers, untouched.
+    assert!(unsafe { ctx.Anonymous.FltSave.XmmRegisters }.iter().all(|x| x.Low == 0 && x.High == 0));
 }

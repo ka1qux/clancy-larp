@@ -580,18 +580,22 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from.
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
-    // A site being replaced, or replaced: what is there now does the work.
-    // Asked after the bytes were read, which never go back to the old ones:
-    // a site not found faulted on the bytes read.
-    if crate::console_patch::resume(rip) {
-        return -1;
-    }
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
+        #[cfg(test)]
+        tests::between_reads(rip);
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
         // which Windows said is readable.
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
+    }
+    // A site being replaced, or replaced: what is there now does the work.
+    // Asked after every read of the bytes, which never go back to the old
+    // ones: a site not found faulted on the bytes read, and a read of the
+    // gate or of new bytes finds it. The fence keeps the reads before it.
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    if crate::console_patch::resume(rip) {
+        return -1;
     }
     let Some(op) = decoded.op else { return 0 };
     // Replaced where it faults, the thread going on at the same address;
@@ -992,8 +996,21 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A test's step between the handler's two reads of an instruction that
+    /// crosses a page: the address it waits for, and the step.
+    pub(crate) static BETWEEN_AT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static BETWEEN: std::sync::Mutex<Option<fn(u64)>> = std::sync::Mutex::new(None);
+
+    pub(super) fn between_reads(rip: u64) {
+        if BETWEEN_AT.load(Relaxed) == rip
+            && let Some(step) = *BETWEEN.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            step(rip);
+        }
+    }
 
     /// What the handler decodes at a fault, and what it is replaced by: the
     /// immediate form of `insertq` with its registers and field, the waits;
