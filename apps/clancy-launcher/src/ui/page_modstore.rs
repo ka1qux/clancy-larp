@@ -195,12 +195,18 @@ impl App {
                 tags.push(self.t("mcat_network_said").to_owned());
             }
             let description: String = e.description.chars().take(180).collect();
-            let note = format!("{}\n{description}", tags.join(" · "));
+            let mut note = format!("{}\n{description}", tags.join(" · "));
+            // Why it is not offered, in the row's words (its control a short word).
+            if e.incompatible {
+                note = format!("{note}\n{}", self.t("mcat_incompatible"));
+            } else if e.redundant {
+                note = format!("{note}\n{}", self.t("mcat_redundant"));
+            }
             store_row(ui, &e.name, &note, |ui| {
                 if e.redundant {
-                    ui.label(RichText::new(self.t("mcat_redundant")).color(c::SUB));
+                    ui.add(egui::Label::new(RichText::new(self.t("mcat_redundant_short")).color(c::SUB)).wrap());
                 } else if e.incompatible {
-                    ui.label(RichText::new(self.t("mcat_incompatible")).color(c::SUB));
+                    ui.add(egui::Label::new(RichText::new(self.t("mcat_incompatible_short")).color(c::SUB)).wrap());
                 } else if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_install"), e.verified, 0.0, 30.0)).inner.clicked() {
                     ask = Some((*e).clone());
                 }
@@ -287,14 +293,20 @@ fn clashes<'a>(id: &str, installed: impl Iterator<Item = &'a str> + Clone) -> Ve
 fn store_row(ui: &mut egui::Ui, title: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new().fill(c::FIELD).corner_radius(CornerRadius::same(R_MD)).inner_margin(egui::Margin::same(SP_MD as i8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        // The words on the left, the control in a column of its own width on the right: nothing it
+        // holds goes over the words nor past the row.
+        const CONTROL: f32 = 150.0;
         ui.horizontal(|ui| {
-            let words = (ui.available_width() - 160.0).max(200.0);
+            let words = (ui.available_width() - CONTROL - SP_MD).max(160.0);
             ui.vertical(|ui| {
                 ui.set_width(words);
-                ui.label(RichText::new(title).strong().color(c::TEXT));
-                ui.label(RichText::new(note).font(desc()).color(c::SUB));
+                ui.add(egui::Label::new(RichText::new(title).strong().color(c::TEXT)).wrap());
+                ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::SUB)).wrap());
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), control);
+            ui.allocate_ui_with_layout(vec2(CONTROL, 0.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.set_max_width(CONTROL);
+                control(ui);
+            });
         });
     });
     ui.add_space(4.0);
