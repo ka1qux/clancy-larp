@@ -1743,7 +1743,7 @@ mod gpu {
             }
             if std::env::var_os("CLANCY_AMD_LEGACY_MUL_MIN").is_none() {
                 assert_eq!(made(None, false, &dynamic), made(Some(false), false, &dynamic), "not AMD's: as it was");
-                assert_eq!(made(None, true, &dynamic), made(Some(true), true, &dynamic), "AMD's, unasked: on by default");
+                assert_eq!(made(None, true, &dynamic), made(Some(false), true, &dynamic), "nor AMD's, unasked: off by default");
             }
         }
 
