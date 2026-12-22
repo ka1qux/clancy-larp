@@ -1190,7 +1190,9 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     if few {
         out.push(("frame_generation", "off".to_owned()));
     }
-    // The upscaler's sharpening a little stronger than its default, on every card.
+    // The upscaler's sharpening at 0.5 on every card: its default since 2.0 (0.2 before, when this
+    // was a little stronger). Kept as a number: changed to `default`, the suggestion would be offered
+    // again to everyone who took it, for no change on the screen.
     out.push(("sharpening", "0.5".to_owned()));
     out.extend(sharper_textures(hw));
     if holds_few_pipelines(hw) {
