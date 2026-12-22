@@ -20,7 +20,23 @@ again. Rust has no fast-math, so floating-point results are the same.
 
 ## Build time and size
 
-PLACEHOLDER
+Measured on the development machine, `cargo build -p clancy -j 6` from an
+empty `target` folder (dependencies included), `CARGO_INCREMENTAL=0`:
+
+| Build | Time | `clancy.exe` | `clancy.pdb` |
+|---|---|---|---|
+| release before (`lto = "thin"`, 16 units) | 5.3 min | 34.1 MB | 84.1 MB |
+| release now (`lto = "fat"`, 1 unit) | 10.9 min | 27.4 MB | 69.3 MB |
+| `pgo.ps1 -Stage Instrument` (profile `pgo-gen`) | 13.2 min | 43.6 MB | |
+| `pgo.ps1 -Stage Build` (`-Cprofile-use`) | 8.4 min | 21.8 MB | |
+
+The last line was built with a profile of two short command-line runs, not of
+the game (to test the stages): nearly everything counted as never run is
+optimized for size, which is why it is small and quick. With a profile of a
+game session its time and size come near the plain release ones. A release
+with PGO takes about 25 minutes of building (instrumented build and final
+build) plus the training session. The `diag` and `tracy` builds take as long
+as the release one, which they inherit.
 
 ## Steps
 
@@ -75,8 +91,8 @@ would fill the profile with the translator instead of the game.
 
 ## Keeping a release reproducible
 
-The profile is not kept in the repository (PLACEHOLDER MB, a binary file
-that changes with every training). It is kept with the release's `.pdb`
+The profile is not kept in the repository (about 8.5 MB for the 25,326
+functions counted, a binary file that changes with every training). It is kept with the release's `.pdb`
 files, under the version, with its SHA-256 (also in `clancy.exe.pgo`). The
 same commit, the toolchain of `rust-toolchain.toml` and that file build the
 same code again:
@@ -96,8 +112,9 @@ Every cargo stage of `pgo.ps1` remaps the paths the compiler writes into the
 program (`--remap-path-prefix`): the user's folder to `user`, the cargo and
 rustup folders to `cargo` and `rustup`, the checkout to `clancy`, and a
 `target` folder that is a link to its real place to `clancy\target`. The
-training build and the final build then name the same functions whatever
-folder the checkout is in, and no path with the user's name reaches the
+training build and the final build then name the same functions (checked:
+only `main` differed, before the call that starts the timer was made the
+same in both builds), and no path with the user's name reaches the
 program: `pgo.ps1 -Stage Build` and `package.ps1` look for the user name in
 the program and stop if it is there. The profile itself holds function
 names, not paths. The `-Cprofile-use` path is not written into the program.
