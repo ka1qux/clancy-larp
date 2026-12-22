@@ -223,6 +223,12 @@ impl App {
             (Some(_), None) => rows.push(("st_cache", Dot::Good, self.t("cache_measuring").to_owned(), String::new(), None)),
             _ => rows.push(("st_cache", Dot::Bad, "-".to_owned(), String::new(), None)),
         }
+        let pt = self.playtime.snapshot(std::time::Instant::now());
+        let pt_val = match pt.session_secs {
+            Some(sess) => fmt(self.t("playtime_live"), &[&crate::playtime::format_session(sess), &crate::playtime::format_total(pt.total_secs)]),
+            None => crate::playtime::format_total(pt.total_secs),
+        };
+        rows.push(("playtime_row", Dot::Good, pt_val, self.t("playtime_tip").to_owned(), None));
         let busy = self.task.is_some();
         let mut get: Option<deps::Set> = None;
         egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
@@ -243,7 +249,14 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(self.t(key)).font(body())).truncate());
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(set) = set {
+                        if *key == "playtime_row" {
+                            if button(ui, self.t("playtime_history"), false, 80.0, 26.0)
+                                .on_hover_text(self.t("playtime_tip"))
+                                .clicked()
+                            {
+                                self.show_playtime_history = true;
+                            }
+                        } else if let Some(set) = set {
                             let url = match set {
                                 deps::Set::Agility => paths::AGILITY_PAGE,
                                 deps::Set::Fsr => paths::FSR_PAGE,

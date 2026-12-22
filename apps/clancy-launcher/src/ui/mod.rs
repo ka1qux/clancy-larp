@@ -202,6 +202,9 @@ pub struct App {
     key_wait: Option<(usize, bool)>,
     /// What the key editor's last change did.
     key_note: String,
+    /// Live playtime tracker sharing `data\<title_id>\playtime.txt` with the game.
+    playtime: crate::playtime::Tracker,
+    show_playtime_history: bool,
 }
 
 /// The Game options page's state: F10's catalogue (asked of `clancy.exe` once a language) and
@@ -276,6 +279,8 @@ impl App {
             old_offered: false,
             key_wait: None,
             key_note: String::new(),
+            playtime: crate::playtime::Tracker::default(),
+            show_playtime_history: false,
             root,
         };
         app.take_f10_changes();
@@ -1553,6 +1558,11 @@ impl App {
         {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
+        self.playtime.tick(
+            !self.running.1.is_empty(),
+            crate::playtime::path(&self.s, self.root.layer.as_ref()),
+            std::time::Instant::now(),
+        );
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -1591,7 +1601,86 @@ impl App {
                 play = true;
             }
         });
-        play && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && self.folder_rx.is_none()
+        play && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.dialogs.is_empty() && !self.show_playtime_history && self.folder_rx.is_none()
+    }
+
+    fn show_playtime_history(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        let pt = self.playtime.snapshot(now);
+        let active_started = self.playtime.active_started_unix();
+        let sessions = self.playtime.sessions();
+        let count = sessions.len() + usize::from(pt.session_secs.is_some());
+        let title = self.t("playtime_history_title").to_owned();
+        let summary = fmt(
+            self.t("playtime_history_summary"),
+            &[&crate::playtime::format_total(pt.total_secs), &count.to_string()],
+        );
+        let active_label = self.t("playtime_active").to_owned();
+        let empty_label = self.t("playtime_history_empty").to_owned();
+        let close_label = self.t("playtime_history_close").to_owned();
+        let mut close = false;
+        let frame = egui::Frame::new()
+            .fill(c::CARD)
+            .stroke(Stroke::new(1.0, c::CARD_LINE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(20));
+        let shown = egui::Modal::new(egui::Id::unique("playtime_history"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                let w = (ctx.content_rect().width() - 120.0).clamp(320.0, 520.0);
+                ui.set_width(w);
+                ui.label(RichText::new(&title).font(head_font(18.0)).color(c::TEXT));
+                ui.label(RichText::new(&summary).font(desc()).color(c::SUB));
+                ui.add_space(12.0);
+                if pt.session_secs.is_none() && sessions.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&empty_label).font(body()).color(c::SUB)).wrap());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 280.0).clamp(140.0, 340.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if let (Some(sess), Some(started_unix)) = (pt.session_secs, active_started) {
+                                let row = ui.horizontal(|ui| {
+                                    ui.set_min_height(30.0);
+                                    let (dot, _) = ui.allocate_exact_size(vec2(12.0, 28.0), Sense::hover());
+                                    ui.painter().circle_filled(dot.center(), 4.0, c::GOOD);
+                                    ui.label(RichText::new(paths::local_time(started_unix)).font(body()).color(c::TEXT));
+                                    ui.label(RichText::new(&active_label).font(desc()).color(c::GOOD));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(RichText::new(crate::playtime::format_session(sess)).font(strong()).color(c::TEXT));
+                                    });
+                                });
+                                ui.painter().hline(row.response.rect.x_range(), row.response.rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
+                            }
+                            for (i, rec) in sessions.iter().enumerate() {
+                                let started = paths::local_time(rec.started_unix);
+                                let ended = paths::local_time(rec.ended_unix);
+                                let tip = format!("{started} \u{2192} {ended}");
+                                let row = ui.horizontal(|ui| {
+                                    ui.set_min_height(28.0);
+                                    ui.label(RichText::new(&started).font(body()).color(c::SUB)).on_hover_text(&tip);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(RichText::new(crate::playtime::format_total(rec.duration_secs)).font(strong()).color(c::TEXT))
+                                            .on_hover_text(&tip);
+                                    });
+                                });
+                                if i + 1 < sessions.len() {
+                                    ui.painter().hline(row.response.rect.x_range(), row.response.rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
+                                }
+                            }
+                        });
+                }
+                ui.add_space(16.0);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, &close_label, true, 96.0, 32.0).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close || shown.should_close() {
+            self.show_playtime_history = false;
+        }
     }
 }
 
@@ -1640,6 +1729,9 @@ impl eframe::App for App {
         }
         if enter && self.root.layer.is_some() {
             self.play(&ctx, 0);
+        }
+        if self.show_playtime_history && self.dialogs.is_empty() {
+            self.show_playtime_history(&ctx);
         }
         if let Some(then) = self.show_dialog(&ctx) {
             self.run(then, &ctx);
