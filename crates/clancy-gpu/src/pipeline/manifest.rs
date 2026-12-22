@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 260] = [
+const RUNTIME_ONLY: [&str; 266] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -568,6 +568,8 @@ const RUNTIME_ONLY: [&str; 260] = [
     "CLANCY_GLOBAL_TABLE_LOCKS",
     "CLANCY_RT_LIVE_PAGES",
     "CLANCY_BUFOBJ_PAGES",
+    // How many calls a submission's lists go to the queue in (`crate::host` `Host::submit`).
+    "CLANCY_SUBMIT_MERGE",
     "CLANCY_CPU_COUNTS",
     "CLANCY_AB",
     // The variables below are the menu's options and the launcher's choices. What the title
@@ -611,6 +613,8 @@ const RUNTIME_ONLY: [&str; 260] = [
     "CLANCY_UPSCALER",
     "CLANCY_UPSCALER_SCALE",
     "CLANCY_DLSS_RR",
+    // AMD's denoiser before FSR (`crate::rayregen`): its prepass and its context are the layer's.
+    "CLANCY_FSR_RAY_REGEN",
     "CLANCY_DLSS_RR_SHARPEN",
     "CLANCY_DLSS_STABILISE",
     "CLANCY_XESS_JITTER",
@@ -644,6 +648,16 @@ const RUNTIME_ONLY: [&str; 260] = [
     // (`crate::descriptor::stage::mips_changed`): which staged views are made again, not the
     // title's pipelines.
     "CLANCY_MIP_CHANGES_APART",
+    // On a small card, freed copy ranges placed again and geometry in 2 MB chunks (`crate::cardmem`):
+    // memory.
+    "CLANCY_SMALL_CARD_PACK",
+    // Fewer drawn pipelines kept on a small card (`super::created`): memory.
+    "CLANCY_SMALL_CARD_PIPELINES",
+    // The budget by what the card really holds of ours (`crate::cardheld`): memory.
+    "CLANCY_CARD_RESIDENT",
+    // Textures made for placed views let go when the pager unmaps their memory (`crate::resource`):
+    // memory.
+    "CLANCY_PLACED_UNMAP_RELEASE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

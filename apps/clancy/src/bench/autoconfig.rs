@@ -758,7 +758,7 @@ mod tests {
         "decal_quality", "deepsurface_quality", "depth_of_field", "desired_fps", "directional_screen_space_shadow_quality",
         "display_mode", "dlss_rr", "dlss_stabilise", "ds_haptics", "ds_lightbar", "ds_trigger_strength", "ds_triggers", "exposure", "fg_backend",
         "film_grain", "first_person", "flight_mouse", "fov_first_on_foot", "fov_first_vehicle", "fov_third_on_foot",
-        "fov_third_vehicle", "frame_generator", "fsr4_model", "fur_display_quality", "gamma", "graphics_quality_preset", "hair_simulation_quality",
+        "fov_third_vehicle", "frame_generator", "fsr4_model", "fsr_ray_regen", "fur_display_quality", "gamma", "graphics_quality_preset", "hair_simulation_quality",
         "haptics_gain", "hdr", "hdr_paper_white", "hdr_peak_nits", "heat_haze", "hud_placement", "hud_scale", "invert_y", "language",
         "lens_flares", "lens_flares_screen_res_div_exponent", "map_msaa", "mfg_unlocker", "motion_blur", "motion_blur_limit",
         "motion_blur_scale", "nvapi_cvv", "output", "panel_color", "panel_corner", "panel_opacity", "panel_scale",

@@ -5,7 +5,9 @@ use super::*;
 
 impl App {
     pub(super) fn page_performance(&mut self, ui: &mut egui::Ui) {
-        self.cache_group(ui);
+        let bench = self.has_cap(caps::BENCHMARK);
+        self.bench_group(ui);
+        self.cache_group(ui, !bench);
         head(ui, self.t("grp_pipelines"), false);
         // A standing word, not a state: under the heading as a note (D3).
         self.foot(ui, "adv_show_note");
@@ -36,8 +38,8 @@ impl App {
 
     /// The shader caches: Clancy's (this version's and the old ones'), the driver's, the preparation
     /// of the shaders and the cache's folder.
-    fn cache_group(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_cache"), true);
+    fn cache_group(&mut self, ui: &mut egui::Ui, first: bool) {
+        head(ui, self.t("grp_cache"), first);
         let bw = self.buttons_w(ui, &["b_clear", "b_clear_old", "b_prepare", "browse", "b_default"]);
         let mut act = "";
         let comma = self.comma();

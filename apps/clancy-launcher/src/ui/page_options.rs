@@ -6,6 +6,9 @@ use super::*;
 /// The tab of F10's catalogue that holds the controls (shown on the Controls page).
 pub(super) const CONTROLS_TAB: &str = "look.tab.controls";
 
+/// F10's FSR Ray Regeneration row: AMD cards only, and it runs on an RX 9000.
+pub(super) const RAY_REGEN: &str = "fsr_ray_regen";
+
 /// Whether an option of F10 is a row of the game options (not one the launcher's own pages choose,
 /// `managed`, nor the distances and the crowd, which Graphics draws as rows of their own).
 pub(super) fn shown_in_f10(managed: &[&str], o: &options::Opt) -> bool {
@@ -13,6 +16,17 @@ pub(super) fn shown_in_f10(managed: &[&str], o: &options::Opt) -> bool {
 }
 
 impl App {
+    /// The keys of F10 the launcher does not show as its rows: its own pages' ([`options::managed`]),
+    /// and another maker's card's: FSR Ray Regeneration on an AMD card only (never offered on an
+    /// NVIDIA or Intel card, nor while the card is not known).
+    pub(super) fn f10_hidden(&self) -> Vec<&'static str> {
+        let mut keys = options::managed(&self.s);
+        if !self.hw.as_ref().is_some_and(|h| system::amd(&h.gpu)) {
+            keys.push(RAY_REGEN);
+        }
+        keys
+    }
+
     /// F10's catalogue, asked of `clancy.exe` once a language (in the launcher's language, on a
     /// thread of its own) and taken when it comes: the pages that show it ask for it as they are
     /// drawn, and the search as it opens, so that its options are found before those pages were.
@@ -124,8 +138,11 @@ impl App {
         let is_controls = |t: &options::Tab| t.id == CONTROLS_TAB;
         let mine: Vec<usize> = (0..cat.tabs.len()).filter(|&n| is_controls(&cat.tabs[n]) == controls).collect();
         let Some(&first_tab) = mine.first() else { return };
-        let managed = options::managed(&self.s);
+        let managed = self.f10_hidden();
         let shows = |o: &options::Opt| shown_in_f10(&managed, o);
+        // Ray Regeneration on an AMD card before the RX 9000: shown off, saying why.
+        let rx9000 = self.hw.as_ref().is_some_and(|h| system::rdna4(&h.gpu));
+        let rr_off = self.t("rr_rx9000_only");
         // Controls: one tab, no buttons; a tab with nothing left to show is not offered.
         let mine: Vec<usize> = mine.into_iter().filter(|&n| cat.tabs[n].sections.iter().any(|s| s.opts.iter().any(&shows))).collect();
         if mine.is_empty() {
@@ -174,7 +191,11 @@ impl App {
             ui.label(RichText::new(section.title.to_uppercase()).font(desc()).color(c::SUB));
             ui.add_space(2.0);
             for opt in opts {
-                self.option_row(ui, &files, opt, None, None);
+                if opt.key == RAY_REGEN && !rx9000 {
+                    ui.add_enabled_ui(false, |ui| self.option_row(ui, &files, opt, None, Some((rr_off, ""))));
+                } else {
+                    self.option_row(ui, &files, opt, None, None);
+                }
                 shown.push(opt);
             }
         }
@@ -241,6 +262,7 @@ pub(super) struct RowCost<'a> {
     s: &'a Settings,
     fsr: bool,
     dlss: bool,
+    nvidia: bool,
 }
 
 impl RowCost<'_> {
@@ -252,7 +274,7 @@ impl RowCost<'_> {
     /// The cost of the launcher's `setting` at `value`: the game option it writes at that value
     /// ([`options::cost_of_setting`]), as the catalogue gives it; none where that is not sure.
     pub(super) fn at(&self, setting: &str, value: &str) -> Option<CostShown> {
-        let of = options::cost_of_setting(setting, value, self.s, self.fsr, self.dlss)?;
+        let of = options::cost_of_setting(setting, value, self.s, self.fsr, self.dlss, self.nvidia)?;
         let (cost, also) = self.cat.cost_for(&of)?;
         Some(cost_shown(&self.words, cost, also))
     }
@@ -297,7 +319,7 @@ impl App {
         } else {
             (false, false)
         };
-        Some(RowCost { words, cat, s: &self.s, fsr, dlss })
+        Some(RowCost { words, cat, s: &self.s, fsr, dlss, nvidia: self.has_nvidia })
     }
 }
 

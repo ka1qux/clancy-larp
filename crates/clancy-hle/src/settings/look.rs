@@ -145,6 +145,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "fsr4_model",
                     "dlss_rr",
                     "dlss_stabilise",
+                    "fsr_ray_regen",
                     "title_denoisers",
                     "upscaler_sharpening",
                 ],
@@ -1281,6 +1282,7 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
         "upscaler_mode" => !upscaler_on(s),
         "fsr4_model" => clancy_gpu::fsr::fsr4_model_unused().is_some(),
         "dlss_stabilise" => clancy_gpu::stabilise::unused(),
+        "fsr_ray_regen" => clancy_gpu::rayregen::dimmed(),
         _ => false,
     }
 }

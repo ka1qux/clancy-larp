@@ -14,7 +14,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{cachesize, caps, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
+use crate::{bench, cachesize, caps, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
 
 mod brand;
 mod theme;
@@ -24,6 +24,7 @@ mod page_game;
 mod page_display;
 mod page_quality;
 mod page_performance;
+mod page_bench;
 mod page_controls;
 mod page_options;
 mod page_saves;
@@ -266,6 +267,15 @@ struct Reco {
 
 /// The changes `ours` (the launcher's) then `game` (the game's own) that `keep` leaves ticked:
 /// the boxes stand in that order.
+/// A first start (no suggestion seen) on an NVIDIA card with the upscaler still the default,
+/// FSR's anti-aliasing at native size: the card maker's own in its place, DLAA on an RTX, the
+/// game's own on another. FSR is never left on an NVIDIA card by the launcher itself.
+fn first_upscaler(s: &mut Settings, gpu: &str) {
+    if s.get("reco_version").is_empty() && Some(s.get("upscaler")) == crate::settings::default_of("upscaler") && gpu.to_ascii_uppercase().contains("NVIDIA") {
+        s.set("upscaler", system::card_upscaler(gpu, "native"));
+    }
+}
+
 fn picked<A, B>(ours: Vec<A>, game: Vec<B>, keep: &[bool]) -> (Vec<A>, Vec<B>) {
     let n = ours.len();
     let ours = ours.into_iter().enumerate().filter(|(i, _)| keep.get(*i).copied().unwrap_or(true)).map(|(_, x)| x).collect();
@@ -345,6 +355,8 @@ pub struct App {
     /// few seconds old, as the game may have crashed since the page was first shown (#1163: the
     /// report of a crash of the day before was opened with five newer ones in the log).
     last_crash: Option<(std::time::Instant, Option<services::Crash>)>,
+    /// The Performance page's benchmark: a run under way, and the last one's outcome.
+    bench: page_bench::BenchView,
     /// The supporters' running line of the side bar (empty: none to show), and the list being
     /// fetched (on a thread of its own, once, beside the update check).
     donors: (Vec<donors::Donor>, Option<Receiver<Vec<donors::Donor>>>),
@@ -776,6 +788,7 @@ impl App {
             running: (None, Vec::new()),
             tdr: (None, None),
             last_crash: None,
+            bench: page_bench::BenchView::default(),
             donors: (Vec::new(), None),
             preparing: None,
             prep: PrepView::default(),
@@ -825,6 +838,10 @@ impl App {
     }
 
     /// Whether this folder's `clancy.exe` has `name` (version 1 or newer); not while it has not said.
+    pub(super) fn has_cap_at(&self, name: &str, version: u32) -> bool {
+        self.caps.as_ref().is_some_and(|c| c.has(name, version))
+    }
+
     pub(super) fn has_cap(&self, name: &str) -> bool {
         self.caps.as_ref().is_some_and(|c| c.has(name, 1))
     }
@@ -2022,6 +2039,8 @@ impl App {
                     .collect()
             }
             "frame_rate" => ["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
+            "bench_scene" => vec![("default".into(), t("v_scene_default")), ("save".into(), t("v_scene_save"))],
+            "bench_target" => bench::TARGETS.iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
             "upscaler" => {
                 let mut v = Vec::new();
                 if self.has_nvidia {
@@ -2030,9 +2049,13 @@ impl App {
                         v.push((format!("dlss {m}"), self.t(&key).to_owned()));
                     }
                 }
-                for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
-                    let key = format!("v_fsr_{}", m.replace(' ', "_"));
-                    v.push((format!("fsr {m}"), self.t(&key).to_owned()));
+                // FSR is never offered on an NVIDIA card: only its RTX cards are supported, and
+                // DLSS is theirs (a choice of FSR made before runs as DLSS, `play::menu_choices`).
+                if !self.has_nvidia {
+                    for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
+                        let key = format!("v_fsr_{}", m.replace(' ', "_"));
+                        v.push((format!("fsr {m}"), self.t(&key).to_owned()));
+                    }
                 }
                 v.push(("game taa".into(), t("v_game_taa")));
                 v
@@ -2053,13 +2076,16 @@ impl App {
             }
             "fg_backend" => vec![("ngx".into(), t("v_fg_clancy")), ("streamline".into(), "NVIDIA Streamline".into())],
             "frame_generation" => {
-                let mut v = vec![
-                    ("off".to_owned(), t("v_off_f")),
-                    ("fsr 2x".to_owned(), "FSR 2×".to_owned()),
+                let mut v = vec![("off".to_owned(), t("v_off_f"))];
+                // FSR's frame generation not on an NVIDIA card either (off there, `play::menu_choices`).
+                if !self.has_nvidia {
+                    v.push(("fsr 2x".to_owned(), "FSR 2×".to_owned()));
+                }
+                v.extend([
                     ("mvfg 2x".to_owned(), "MVFG 2×".to_owned()),
                     ("mvfg 3x".to_owned(), "MVFG 3×".to_owned()),
                     ("mvfg 4x".to_owned(), "MVFG 4×".to_owned()),
-                ];
+                ]);
                 // On RTX 40 and 50 cards NVIDIA's own frame generation is the recommended one (it
                 // runs on their hardware); Intel XeSS on every other card (1.7.2).
                 let rtx = self.hw.as_ref().and_then(|h| system::rtx_series(&h.gpu)).unwrap_or(0);
@@ -2149,6 +2175,11 @@ impl App {
     /// on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         let Some(layer) = self.root.layer.clone() else { return };
+        // A benchmark runs the game: nothing else starts until it ends.
+        if self.benchmarking() {
+            self.say(self.t("m_bench_running"), Kind::Warning);
+            return;
+        }
         // Clancy's keys being written: the game reads the file as it starts.
         if self.keys.write.is_some() {
             return;
@@ -2348,6 +2379,10 @@ impl App {
     /// Performance's and Home's Prepare: the game started only to make the shaders earlier games used
     /// ([`play::prepare`]), when there is a list of them and the game is not running.
     fn prepare_shaders(&mut self) {
+        if self.benchmarking() {
+            self.say(self.t("m_bench_running"), Kind::Warning);
+            return;
+        }
         self.begin_prepare(false);
     }
 
@@ -2355,6 +2390,11 @@ impl App {
     /// game started once it has ended): never with this folder's game open, nor without a list of
     /// pipelines. Whether it started.
     fn begin_prepare(&mut self, then_play: bool) -> bool {
+        // A benchmark runs the game (or fetches its scene): nothing else starts until it ends.
+        if self.benchmarking() {
+            self.say(self.t("m_bench_running"), Kind::Warning);
+            return false;
+        }
         // A PLAY waiting for DLSS INT8's files is given up: this runs the game instead.
         self.int8_wait = false;
         if self.preparing.is_some() {
@@ -2809,6 +2849,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_bench();
         // The shader caches' sizes, measured once (again after a cleanup); with old pipeline
         // folders past 3 GB, their removal is offered once a session.
         if self.cache_sizes.is_none()
@@ -2939,6 +2980,7 @@ impl App {
             {
                 dlssint8::warm(dlssint8::folder(layer));
             }
+            first_upscaler(&mut self.s, &hw.gpu);
             self.hw = Some(hw);
             self.hw_rx = None;
             self.fill_prepared_driver();
@@ -3816,6 +3858,28 @@ mod tests {
         title(&mut app, 1);
         assert_eq!(app.subs[GRAPHICS], PART_QUALITY);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A first start on an NVIDIA card does not keep the default FSR: DLAA on an RTX, the game's
+    /// own on a GTX; another card, a choice made, or a suggestion seen are left as they are.
+    #[test]
+    fn a_first_start_on_nvidia_leaves_no_fsr() {
+        let first = |gpu: &str, upscaler: Option<&str>, seen: bool| {
+            let mut s = Settings::default();
+            if let Some(u) = upscaler {
+                s.set("upscaler", u);
+            }
+            if seen {
+                s.set("reco_version", "7");
+            }
+            first_upscaler(&mut s, gpu);
+            s.get("upscaler").to_owned()
+        };
+        assert_eq!(first("NVIDIA GeForce RTX 3060", None, false), "dlss native");
+        assert_eq!(first("NVIDIA GeForce GTX 1660 SUPER", None, false), "game taa");
+        assert_eq!(first("AMD Radeon RX 7800 XT", None, false), "fsr native");
+        assert_eq!(first("NVIDIA GeForce RTX 3060", Some("fsr quality"), false), "fsr quality");
+        assert_eq!(first("NVIDIA GeForce RTX 3060", None, true), "fsr native");
     }
 
     /// A key editor waits for a key only while it is in sight: leaving Controls stops it, and so does
