@@ -103,6 +103,8 @@ mod bitcode;
 mod buffer_tests;
 #[cfg(test)]
 mod gi_reflect_tests;
+#[cfg(test)]
+mod loop_exit_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for, rules_for_versioned};
 pub mod sites;
@@ -267,8 +269,56 @@ fn windows_switch(name: &str) -> bool {
 /// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_EXIT.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("CLANCY_LOOP_EXIT"))
+}
+
+/// `CLANCY_LOOP_STUCK`: with [`loop_exit`], a lane that a loop of that kind stops at its limit
+/// marks itself in a variable of its own (an internal global, HLSL's `static`), and from then on
+/// every loop of that kind it runs leaves at its next latch. Without it a stuck inner loop goes
+/// on after its limit, the loop around it enters it again with its count back at 0, and it runs
+/// to its limit again on each pass of the outer loop: the limits multiply (up to 4,096 x 4,096
+/// iterations a lane in a compute program), long enough for Windows to reset the card. A loop
+/// whose own branch goes straight back is not covered, as before. With it, a program that
+/// would run as lane pairs and has such a loop is not paired (the flag is each lane's own).
+/// On unless `0`, `off`, `false` or `no`; nothing changes where [`loop_exit`] is off (Wine).
+/// Part of the translation: the shader cache keys on it when set ([`crate::LATER_SWITCHES`]).
+pub fn loop_stuck() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_STUCK.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !switch_said_off(std::env::var("CLANCY_LOOP_STUCK").ok().as_deref()))
+}
+
+/// Whether a switch's value turns it off: `0`, `off`, `false` or `no` (any case, surrounding
+/// whitespace ignored); unset and anything else leaves it on.
+fn switch_said_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`loop_exit`] and [`loop_stuck`], whatever the environment says.
+    pub(crate) static TEST_LOOP_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_LOOP_STUCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn loop_stuck_is_on_unless_said_off() {
+    for off in ["0", " off ", "FALSE", "no"] {
+        assert!(switch_said_off(Some(off)), "{off:?}");
+    }
+    for on in [None, Some("1"), Some("on"), Some(""), Some("maybe")] {
+        assert!(!switch_said_off(on), "{on:?}");
+    }
+    assert!(crate::LATER_SWITCHES.contains(&"CLANCY_LOOP_STUCK"));
+    assert!(!crate::SWITCHES.contains(&"CLANCY_LOOP_STUCK"));
 }
 
 /// `CLANCY_JOIN_EDGES`: empty edge blocks are left out of the module

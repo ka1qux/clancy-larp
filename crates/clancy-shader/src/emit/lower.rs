@@ -90,6 +90,10 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: each thread's own variable of the lowered IR (the loop limit's stopped-lane
+    /// flag, [`Lower::stuck`]), before clean-up, as (loads, stores) that name it.
+    #[cfg(test)]
+    pub(super) private_globals: Vec<(usize, usize)>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -862,6 +866,12 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// `CLANCY_LOOP_STUCK` ([`super::loop_stuck`]): the thread's own variable (i32, 0 at the
+    /// start) that says a folded loop ([`Self::folded_latch`]) stopped the lane at its iteration
+    /// limit. From then on every folded loop leaves at its next latch, so the work after a limit
+    /// stays bounded: a stuck inner loop no longer starts over, to its limit again, on each pass
+    /// of the loop around it (limit x limit per lane, up to 4,096 x 4,096 in a compute program).
+    stuck: Option<V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -4371,6 +4381,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             wave_loops: HashSet::new(),
             latch_next: HashMap::new(),
+            stuck: None,
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -5369,6 +5380,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let private_globals = self.s.m.private_global_uses();
         super::mesh_link::apply(&mut self.s).map_err(Stop::Fail)?;
         let dxil = {
             let _zone = clancy_tracy::zone!("shader: write DXIL");
@@ -5381,6 +5394,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            private_globals,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -17584,7 +17599,38 @@ impl<'a> Lower<'a> {
                 // AMD driver.)
                 // (`CLANCY_LOOP_EXIT`: a latch of its own behind this branch is counted here,
                 // and the limit leaves through the branch's other side, the loop's exit)
-                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
+                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken)
+                    && super::loop_stuck()
+                {
+                    // (`cond` stays in the loop; a lane stopped here, or by an earlier limit,
+                    // leaves, `halt_folded`)
+                    let (over, next) = self.count_ahead(h, pred::IUGE);
+                    let no = self.s.m.bool(false);
+                    if super::loop_report() {
+                        let stop = self.s.m.select(self.cur, cond, over, no);
+                        self.report_limit(h, stop);
+                    }
+                    let halt = self.halt_folded(over);
+                    let stopped = self.s.m.select(self.cur, cond, halt, no);
+                    self.mark_stuck(stopped);
+                    self.latch_next.insert(taken, next);
+                    self.s.m.select(self.cur, halt, no, cond)
+                } else if let Some(h) = self.folded_latch(b, not_taken, taken)
+                    && super::loop_stuck()
+                {
+                    // (`cond` leaves the loop)
+                    let (over, next) = self.count_ahead(h, pred::IUGE);
+                    let no = self.s.m.bool(false);
+                    if super::loop_report() {
+                        let stopped = self.s.m.select(self.cur, cond, no, over);
+                        self.report_limit(h, stopped);
+                    }
+                    let halt = self.halt_folded(over);
+                    let stopped = self.s.m.select(self.cur, cond, no, halt);
+                    self.mark_stuck(stopped);
+                    self.latch_next.insert(not_taken, next);
+                    self.s.m.bin(self.cur, Bin::Or, cond, halt)
+                } else if let Some(h) = self.folded_latch(b, taken, not_taken) {
                     let (ok, next) = self.count_ahead(h, pred::IULT);
                     if super::loop_report() {
                         let over = self.over_limit(h, next);
@@ -17713,6 +17759,38 @@ impl<'a> Lower<'a> {
             }
         }
         (!inside.contains(&other)).then_some(h)
+    }
+
+    /// `CLANCY_LOOP_STUCK`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the
+    /// current block: at its own limit (`over`), or because the lane already met a limit in some
+    /// folded loop ([`Self::stuck`]).
+    fn halt_folded(&mut self, over: V) -> V {
+        let flag = self.stuck_flag();
+        let f = self.s.m.load(self.cur, flag);
+        let zero = self.s.m.i32(0);
+        let was = self.s.m.cmp(self.cur, pred::NE, f, zero);
+        self.s.m.bin(self.cur, Bin::Or, over, was)
+    }
+
+    /// `CLANCY_LOOP_STUCK`: the lanes where `stopped` holds have been stopped by a limit
+    /// ([`Self::stuck`]).
+    fn mark_stuck(&mut self, stopped: V) {
+        let flag = self.stuck_flag();
+        let f = self.s.m.load(self.cur, flag);
+        let one = self.s.m.i32(1);
+        let v = self.s.m.select(self.cur, stopped, one, f);
+        self.s.m.store(self.cur, flag, v);
+    }
+
+    /// The variable [`Self::stuck`] lives in, made at its first use.
+    fn stuck_flag(&mut self) -> V {
+        if let Some(g) = self.stuck {
+            return g;
+        }
+        let zero = self.s.m.i32(0);
+        let g = self.s.m.private_global("loop_stuck", zero);
+        self.stuck = Some(g);
+        g
     }
 
     /// The loop report ([`super::loop_report`]): the lanes where `stop` holds (stopped by the

@@ -1462,7 +1462,9 @@ impl Module {
             | Op::Extract(..)
             | Op::Gep(..) => Effect::Pure,
             Op::Load(p) => {
-                // A constant table reads the same whatever is stored.
+                // A constant table reads the same whatever is stored. (Not a thread's own
+                // variable, `Module::private_global`: a load after a store to it reads what was
+                // stored, not what an earlier load read.)
                 let base = match *p {
                     V::Inst(g) => match &self.insts[g as usize].op {
                         Op::Gep(_, base, _) => *base,
@@ -1471,7 +1473,7 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g) if self.globals[g as usize].is_constant_table() => Effect::Pure,
                     _ => Effect::Reads,
                 }
             }
@@ -3768,6 +3770,90 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The loads of `b` that read a global.
+    fn global_loads(m: &Module, b: usize) -> usize {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Load(V::Global(_))))
+            .count()
+    }
+
+    /// A thread's own variable (`Module::private_global`) is read as memory, not as a constant
+    /// table: a load in a later block, after a store, is not the earlier block's load.
+    #[test]
+    fn a_threads_own_variable_is_read_again_after_a_store() {
+        let mut k = kit();
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let own = k.m.private_global("own", k0);
+        let x = k.m.new_block();
+        let before = k.m.load(k.b, own);
+        k.m.store(k.b, own, k1);
+        k.m.terminate(k.b, Term::Br(x));
+        let after = k.m.load(x, own);
+        k.m.call(x, k.writes, vec![before, after]);
+        k.m.terminate(x, Term::Ret);
+
+        k.m.optimise(MODULE);
+        let calls = stores(&k.m, x)
+            .into_iter()
+            .chain(stores(&k.m, k.b))
+            .collect::<Vec<_>>();
+        let [args] = &calls[..] else { panic!("one write: {calls:?}") };
+        assert_ne!(args[0], args[1], "the load after the store is not the one before it");
+        let load_of = |v: V| match v {
+            V::Inst(i) => matches!(k.m.insts[i as usize].op, Op::Load(g) if g == own),
+            _ => false,
+        };
+        assert!(load_of(args[1]) || args[1] == k1, "{:?}", args[1]);
+        k.m.write();
+    }
+
+    /// The same shape with a constant table: its load in the later block is the first one.
+    #[test]
+    fn a_constant_table_is_read_once_over_the_blocks() {
+        let mut k = kit();
+        let k0 = k.m.i32(0);
+        let table = k.m.constant_global("table", k0);
+        let x = k.m.new_block();
+        let before = k.m.load(k.b, table);
+        k.m.terminate(k.b, Term::Br(x));
+        let after = k.m.load(x, table);
+        k.m.call(x, k.writes, vec![before, after]);
+        k.m.terminate(x, Term::Ret);
+
+        k.m.optimise(MODULE);
+        assert_eq!(global_loads(&k.m, x), 0, "the later load is the first one");
+    }
+
+    /// The loop-invariant code motion leaves a load of a thread's own variable in the loop that
+    /// stores to it.
+    #[test]
+    fn licm_keeps_a_threads_own_variable_in_its_loop() {
+        let mut k = kit();
+        let (k0, k1, k8) = (k.m.i32(0), k.m.i32(1), k.m.i32(8));
+        let own = k.m.private_global("own", k0);
+        let (h, x) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(h));
+        let now = k.m.load(h, own);
+        let next = k.m.bin(h, Bin::Add, now, k1);
+        k.m.store(h, own, next);
+        let more = k.m.cmp(h, pred::IULT, next, k8);
+        k.m.terminate(h, Term::CondBr(more, h, x));
+        k.m.call(x, k.writes, vec![next, k1]);
+        k.m.terminate(x, Term::Ret);
+
+        k.m.optimise_extra(MODULE, LICM);
+        assert_eq!(global_loads(&k.m, h), 1, "the loop reads the variable on every pass");
+        let stores = k.m.blocks[h]
+            .body
+            .iter()
+            .filter(|&&i| matches!(k.m.insts[i as usize].op, Op::Store(V::Global(_), _)))
+            .count();
+        assert_eq!(stores, 1, "the loop writes the variable on every pass");
+        k.m.write();
     }
 
     #[test]
