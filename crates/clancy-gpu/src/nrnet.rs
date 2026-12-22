@@ -5,7 +5,7 @@
 //! The network is NVIDIA's DLSS neural rendering network, run on the card's own D3D12 device by a
 //! third-party library the launcher fetches into `nr\` beside `clancy.exe` ([`LIBRARY`]), with a
 //! model the launcher makes from the player's own copy of NVIDIA's `nvngx_dlssnr.dll`
-//! (`nr\dlssnr-amd\`). Nothing of it ships with the layer. The library is loaded from that folder
+//! (in the model folder beside the library). Nothing of it ships with the layer. The library is loaded from that folder
 //! only, and only when its SHA-256 is the one pinned here ([`LIBRARY_SHA256`]); the file is held
 //! open against writes from the check until it is loaded. Any other file, or none, and nothing is
 //! loaded.
@@ -37,9 +37,16 @@ pub const LIBRARY: &str = "neural_amd.dll";
 /// The SHA-256 of the only build of the library that is loaded (its 1.4.2 release, ABI 2,
 /// 7,335,246 bytes), lower case.
 pub const LIBRARY_SHA256: &str = "1e33ee940b99813d2d5749af0d3095300b45666b810e378f3f5f5ab2c4378c94";
+/// Its size: another is refused before a byte is read.
+pub const LIBRARY_BYTES: u64 = 7_335_246;
+/// What the library loads by name itself, later (AMD's driver extension, the Vulkan loader, the
+/// shader compiler): loaded first from System32, so that its own loads by name get these and
+/// never search the program's folder, the current folder or the PATH.
+const PRELOADED: [&str; 3] = ["amdxc64.dll", "vulkan-1.dll", "d3dcompiler_47.dll"];
 /// The folder beside `clancy.exe` the launcher puts it in.
 pub const FOLDER: &str = "nr";
-/// The model's folder beside the library, and the models it takes (one is enough).
+/// The model's folder beside the library, by the name the library looks for, and the models it
+/// takes (one is enough).
 const MODEL_FOLDER: &str = "dlssnr-amd";
 const MODELS: [&str; 2] = ["CC_SMALL_FP8.bin", "CC_SILVER_AARDWOLD.bin"];
 /// The version of the library's C interface these declarations follow.
@@ -368,8 +375,13 @@ fn open_pinned(path: &Path) -> Result<std::fs::File, Failure> {
         .share_mode(FILE_SHARE_READ)
         .open(path)
         .map_err(|e| Failure::Refused(format!("{} could not be opened: {e}", path.display())))?;
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
+    let size = file.metadata().map_or(0, |m| m.len());
+    if size != LIBRARY_BYTES {
+        tracing::warn!(path = %path.display(), size, pinned = LIBRARY_BYTES, "neural rendering: the library is not the pinned build's size; not loaded");
+        return Err(Failure::Files(Unused::Pinned));
+    }
+    let mut data = Vec::with_capacity(LIBRARY_BYTES as usize);
+    (&mut file).take(LIBRARY_BYTES).read_to_end(&mut data)
         .map_err(|e| Failure::Refused(format!("{} could not be read: {e}", path.display())))?;
     let digest = crate::dlssint8::sha256(&data).ok_or_else(|| Failure::Refused("SHA-256 not available".to_owned()))?;
     let found = hex(&digest);
@@ -385,6 +397,42 @@ fn open_pinned(path: &Path) -> Result<std::fs::File, Failure> {
     Ok(file)
 }
 
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: a junction or a link.
+const REPARSE_POINT: u32 = 0x400;
+
+/// Whether `attributes` are a reparse point's (a junction or a link, whose target can change
+/// between the check and the load).
+pub(crate) fn is_reparse(attributes: u32) -> bool {
+    attributes & REPARSE_POINT != 0
+}
+
+/// Refuses `nr\` or the library when either is a junction or a link.
+fn refuse_links(folder: &Path, path: &Path) -> Result<(), Failure> {
+    use std::os::windows::fs::MetadataExt;
+    for p in [folder, path] {
+        let attributes = std::fs::symlink_metadata(p).map_err(|e| Failure::Refused(format!("{}: {e}", p.display())))?.file_attributes();
+        if is_reparse(attributes) {
+            return Err(Failure::Refused(format!("{} is a junction or a link; the library is loaded only from a real folder", p.display())));
+        }
+    }
+    Ok(())
+}
+
+/// Loads [`PRELOADED`] from System32 (kept for the run; one already in the process is taken as
+/// it is).
+fn preload() -> Result<(), Failure> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    for name in PRELOADED {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a NUL-ended name, looked for in System32 only.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return Err(Failure::Refused(format!("{name} is not in System32 ({})", std::io::Error::last_os_error())));
+        }
+    }
+    Ok(())
+}
+
 fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, Failure> {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     // SAFETY: a loaded module and a NUL-ended name.
@@ -397,9 +445,7 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, Failure> {
 /// Checks and loads the library in `folder` and gives it the host's device.
 fn load(device: &ID3D12Device, folder: &Path) -> Result<Api, Failure> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-    };
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     if let Some(why) = files_missing(folder) {
         return Err(Failure::Files(why));
     }
@@ -407,14 +453,14 @@ fn load(device: &ID3D12Device, folder: &Path) -> Result<Api, Failure> {
     if !path.is_absolute() {
         return Err(Failure::Refused(format!("{} is not an absolute path", path.display())));
     }
+    refuse_links(folder, &path)?;
     // Held open, read-shared only, from the hash to the load: the file loaded is the file checked.
     let held = open_pinned(&path)?;
+    preload()?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: a NUL-ended absolute path to the checked file; what it imports comes from its own
-    // folder and System32, never the current folder or the PATH.
-    let module = unsafe {
-        LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
-    };
+    // SAFETY: a NUL-ended absolute path to the checked file; what it imports (all the system's)
+    // comes from System32 only, never its folder, the current folder or the PATH.
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     drop(held);
     if module.is_null() {
         return Err(Failure::Refused(format!("{} did not load: {}", path.display(), std::io::Error::last_os_error())));
@@ -1020,6 +1066,18 @@ mod tests {
         std::fs::write(models.join(MODELS[1]), b"weights").unwrap();
         assert_eq!(files_missing(&dir), None);
         assert!(matches!(open_pinned(&dir.join(LIBRARY)), Err(Failure::Files(Unused::Pinned))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn junctions_and_links_are_refused() {
+        assert!(is_reparse(0x400));
+        assert!(is_reparse(0x410), "a junction is a folder too");
+        assert!(!is_reparse(0x10) && !is_reparse(0x20) && !is_reparse(0));
+        let dir = std::env::temp_dir().join(format!("clancy-nrnet-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(LIBRARY), b"x").unwrap();
+        assert!(refuse_links(&dir, &dir.join(LIBRARY)).is_ok(), "a real folder and file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -347,3 +347,32 @@ fn the_players_dll_makes_the_tested_models() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_tree_of_shared_directories_is_bounded() {
+    // Eight levels, each a directory of 16 entries all naming the next level's one directory:
+    // 16^8 paths in 4 KB.
+    const LEVELS: usize = 8;
+    const STEP: usize = 0x100;
+    let mut tree = vec![0u8; STEP * (LEVELS + 1)];
+    for level in 0..LEVELS {
+        let at = level * STEP;
+        tree[at + 14..at + 16].copy_from_slice(&16u16.to_le_bytes());
+        let next = if level + 1 < LEVELS { 0x8000_0000u32 | ((level + 1) * STEP) as u32 } else { (LEVELS * STEP) as u32 };
+        for i in 0..16 {
+            let e = at + 16 + 8 * i;
+            tree[e..e + 4].copy_from_slice(&(i as u32).to_le_bytes());
+            tree[e + 4..e + 8].copy_from_slice(&next.to_le_bytes());
+        }
+    }
+    // The one data entry: 4 bytes at RVA 0x1000.
+    let d = LEVELS * STEP;
+    tree[d..d + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+    tree[d + 4..d + 8].copy_from_slice(&4u32.to_le_bytes());
+    let len = tree.len() as u64;
+    let pe = Pe { data: &tree, sections: vec![Section { rva: 0x1000, file_offset: 0, file_size: len }], resource_rva: 0x1000, resource_size: len };
+    let started = std::time::Instant::now();
+    let err = pe.resources("WEIGHTS_HT").unwrap_err();
+    assert!(err.to_string().contains("too many entries"), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}

@@ -816,7 +816,7 @@
         "status.neural_rendering_building": "正在準備網路；首次啟動可能需要一段時間。在此期間畫面依 FSR 的結果顯示。",
         "status.neural_rendering_card": "僅限 AMD RX 7000 與 RX 9000 顯示卡：該網路的程式庫不支援較舊的顯示卡。",
         "status.neural_rendering_library": "bin\\nr 中沒有神經渲染程式庫；請在啟動器中開啟此選項以下載。",
-        "status.neural_rendering_model": "bin\\nr\\dlssnr-amd 中沒有模型：啟動器會用你自己的 NVIDIA nvngx_dlssnr.dll 副本產生它。",
+        "status.neural_rendering_model": "bin\\nr 中沒有模型：啟動器會用你自己的 NVIDIA nvngx_dlssnr.dll 副本產生它。",
         "status.neural_rendering_pinned": "bin\\nr 中的程式庫不是本版本驗證過的建置，因此未載入；請在啟動器中重新下載。",
         "status.neural_rendering_refused": "本次執行中該程式庫未能在這張顯示卡上啟動（見 play.log）；畫面維持原樣。",
         "status.neural_rendering_running": "執行中：每幀顯示卡時間 {0} 毫秒，顯示記憶體 {1} MB。",

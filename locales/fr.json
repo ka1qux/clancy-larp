@@ -817,7 +817,7 @@
         "status.neural_rendering_building": "Préparation du réseau ; le premier lancement peut prendre du temps. En attendant, les images restent telles que FSR les produit.",
         "status.neural_rendering_card": "Seulement sur les cartes AMD RX 7000 et RX 9000 : la bibliothèque du réseau n'a pas de code pour les cartes plus anciennes.",
         "status.neural_rendering_library": "La bibliothèque de rendu neuronal n'est pas dans bin\\nr ; activez l'option dans le launcher pour la télécharger.",
-        "status.neural_rendering_model": "Aucun modèle dans bin\\nr\\dlssnr-amd : le launcher le crée à partir de votre propre copie de nvngx_dlssnr.dll de NVIDIA.",
+        "status.neural_rendering_model": "Aucun modèle dans bin\\nr : le launcher le crée à partir de votre propre copie de nvngx_dlssnr.dll de NVIDIA.",
         "status.neural_rendering_pinned": "La bibliothèque dans bin\\nr n'est pas la version avec laquelle cette version a été vérifiée, elle n'a donc pas été chargée ; téléchargez-la à nouveau dans le launcher.",
         "status.neural_rendering_refused": "La bibliothèque n'a pas démarré sur cette carte pendant cette session (voir play.log) ; l'image reste telle quelle.",
         "status.neural_rendering_running": "En cours : {0} ms de carte par image, {1} Mo de mémoire de la carte.",

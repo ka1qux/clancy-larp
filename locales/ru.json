@@ -816,7 +816,7 @@
         "status.neural_rendering_building": "Сеть готовится; первый запуск может занять время. Пока кадры идут так, как их делает FSR.",
         "status.neural_rendering_card": "Только на видеокартах AMD RX 7000 и RX 9000: в библиотеке сети нет кода для более старых карт.",
         "status.neural_rendering_library": "Библиотеки нейронного рендеринга нет в bin\\nr; включите опцию в лаунчере, чтобы скачать её.",
-        "status.neural_rendering_model": "Нет модели в bin\\nr\\dlssnr-amd: лаунчер делает её из вашей собственной копии nvngx_dlssnr.dll от NVIDIA.",
+        "status.neural_rendering_model": "Нет модели в bin\\nr: лаунчер делает её из вашей собственной копии nvngx_dlssnr.dll от NVIDIA.",
         "status.neural_rendering_pinned": "Библиотека в bin\\nr — не та сборка, с которой проверялась эта версия, поэтому она не загружена; скачайте её заново в лаунчере.",
         "status.neural_rendering_refused": "Библиотека не запустилась на этой видеокарте в этом сеансе (см. play.log); изображение остаётся как было.",
         "status.neural_rendering_running": "Работает: {0} мс видеокарты на кадр, {1} МБ памяти видеокарты.",

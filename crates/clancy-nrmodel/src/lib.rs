@@ -151,11 +151,10 @@ struct Tables {
 pub fn sha256_hex(data: &[u8]) -> String {
     use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
     let mut digest = [0u8; 32];
-    // SAFETY: the system's SHA-256 pseudo-handle, no secret, `data` and a 32-byte output. Inputs
-    // past 4 GiB are refused before this (LARGEST_INPUT).
-    let status = unsafe {
-        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, data.as_ptr(), data.len() as u32, digest.as_mut_ptr(), 32)
-    };
+    // Inputs past 1 GiB are refused before this (LARGEST_INPUT).
+    let len = u32::try_from(data.len()).expect("under 4 GiB");
+    // SAFETY: the system's SHA-256 pseudo-handle, no secret, `data` and a 32-byte output.
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, data.as_ptr(), len, digest.as_mut_ptr(), 32) };
     assert!(status == 0, "BCryptHash failed ({status:#x})");
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -193,6 +192,9 @@ fn add(a: u64, b: u64) -> Result<u64> {
 }
 
 // --- PE32+ and its resource tree ----------------------------------------------------
+
+/// Resource entries walked at most (the DLL's tree has a few dozen).
+const WALK_BUDGET: u32 = 1 << 16;
 
 struct Section {
     rva: u64,
@@ -261,7 +263,8 @@ impl<'a> Pe<'a> {
         let root = self.offset(self.resource_rva, self.resource_size)?;
         let tree = checked(self.data, root, self.resource_size)?;
         let mut active = HashSet::new();
-        self.walk(tree, 0, 0, false, resource, &mut active, &mut out)?;
+        let mut budget = WALK_BUDGET;
+        self.walk(tree, 0, 0, false, resource, &mut active, &mut budget, &mut out)?;
         Ok(out)
     }
 
@@ -274,14 +277,17 @@ impl<'a> Pe<'a> {
         under: bool,
         resource: &str,
         active: &mut HashSet<u64>,
+        budget: &mut u32,
         out: &mut Vec<&'a [u8]>,
     ) -> Result<()> {
         if active.contains(&rel) || depth > 8 {
             return fail("cyclic or excessively deep resource tree");
         }
+        let n = u32::from(rd16(tree, rel + 12)?) + u32::from(rd16(tree, rel + 14)?);
+        // A tree whose directories share subdirectories is walked once per path: bounded.
+        *budget = budget.checked_sub(n).map_or_else(|| fail("resource tree with too many entries"), Ok)?;
         active.insert(rel);
-        let n = u64::from(rd16(tree, rel + 12)?) + u64::from(rd16(tree, rel + 14)?);
-        for i in 0..n {
+        for i in 0..u64::from(n) {
             let name = rd32(tree, rel + 16 + 8 * i)?;
             let child = rd32(tree, rel + 20 + 8 * i)?;
             let mut named = false;
@@ -296,7 +302,7 @@ impl<'a> Pe<'a> {
                 named = units.len() == resource.len() && units.iter().zip(resource.bytes()).all(|(&u, b)| u == u16::from(b));
             } // a numeric id is never the name
             if child & 0x8000_0000 != 0 {
-                self.walk(tree, u64::from(child & 0x7fff_ffff), depth + 1, under || named, resource, active, out)?;
+                self.walk(tree, u64::from(child & 0x7fff_ffff), depth + 1, under || named, resource, active, budget, out)?;
             } else {
                 let child = u64::from(child);
                 let rva = u64::from(rd32(tree, child)?);
@@ -967,8 +973,9 @@ fn build_with(dll: &[u8], network: Network, tables: &Tables) -> Result<Vec<u8>> 
     pack(&plan, tables.entries)
 }
 
-/// The model file of `network` from the bytes of `nvngx_dlssnr.dll`, checked entry by entry.
-pub fn build(dll: &[u8], network: Network) -> Result<Vec<u8>> {
+/// The model file of `network` from the bytes of `nvngx_dlssnr.dll`, checked entry by entry
+/// (reached from outside through [`make_models`], which takes only the two pinned DLLs).
+pub(crate) fn build(dll: &[u8], network: Network) -> Result<Vec<u8>> {
     build_with(dll, network, &network.tables())
 }
 

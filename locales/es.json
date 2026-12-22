@@ -815,7 +815,7 @@
         "status.neural_rendering_building": "Preparando la red; el primer inicio puede tardar. Mientras tanto los fotogramas siguen como los hace FSR.",
         "status.neural_rendering_card": "Solo en tarjetas AMD RX 7000 y RX 9000: la biblioteca de la red no tiene código para tarjetas anteriores.",
         "status.neural_rendering_library": "La biblioteca de renderizado neuronal no está en bin\\nr; activa la opción en el launcher para descargarla.",
-        "status.neural_rendering_model": "No hay modelo en bin\\nr\\dlssnr-amd: el launcher lo crea a partir de tu propia copia de nvngx_dlssnr.dll de NVIDIA.",
+        "status.neural_rendering_model": "No hay modelo en bin\\nr: el launcher lo crea a partir de tu propia copia de nvngx_dlssnr.dll de NVIDIA.",
         "status.neural_rendering_pinned": "La biblioteca en bin\\nr no es la versión con la que se comprobó esta versión, así que no se cargó; descárgala de nuevo en el launcher.",
         "status.neural_rendering_refused": "La biblioteca no se inició en esta tarjeta en esta sesión (ver play.log); la imagen queda como estaba.",
         "status.neural_rendering_running": "En marcha: {0} ms de tarjeta por fotograma, {1} MB de memoria de la tarjeta.",

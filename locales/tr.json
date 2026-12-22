@@ -814,7 +814,7 @@
         "status.neural_rendering_building": "Ağ hazırlanıyor; ilk başlatma zaman alabilir. Bu arada kareler FSR'nin yaptığı gibi devam eder.",
         "status.neural_rendering_card": "Yalnızca AMD RX 7000 ve RX 9000 kartlarında: ağın kitaplığında eski kartlar için kod yok.",
         "status.neural_rendering_library": "Nöral işleme kitaplığı bin\\nr içinde değil; indirmek için başlatıcıda seçeneği açın.",
-        "status.neural_rendering_model": "bin\\nr\\dlssnr-amd içinde model yok: başlatıcı onu NVIDIA'nın nvngx_dlssnr.dll dosyasının kendi kopyanızdan yapar.",
+        "status.neural_rendering_model": "bin\\nr içinde model yok: başlatıcı onu NVIDIA'nın nvngx_dlssnr.dll dosyasının kendi kopyanızdan yapar.",
         "status.neural_rendering_pinned": "bin\\nr içindeki kitaplık bu sürümün denetlendiği derleme değil, bu yüzden yüklenmedi; başlatıcıdan yeniden indirin.",
         "status.neural_rendering_refused": "Kitaplık bu oturumda bu kartta başlamadı (play.log'a bakın); görüntü olduğu gibi kalır.",
         "status.neural_rendering_running": "Çalışıyor: kare başına {0} ms kart süresi, {1} MB kart belleği.",

@@ -813,7 +813,7 @@
         "status.neural_rendering_building": "Przygotowanie sieci; pierwsze uruchomienie może potrwać. W tym czasie klatki idą tak, jak robi je FSR.",
         "status.neural_rendering_card": "Tylko na kartach AMD RX 7000 i RX 9000: biblioteka sieci nie ma kodu dla starszych kart.",
         "status.neural_rendering_library": "Biblioteki renderowania neuronowego nie ma w bin\\nr; włącz opcję w launcherze, aby ją pobrać.",
-        "status.neural_rendering_model": "Brak modelu w bin\\nr\\dlssnr-amd: launcher tworzy go z twojej własnej kopii nvngx_dlssnr.dll NVIDII.",
+        "status.neural_rendering_model": "Brak modelu w bin\\nr: launcher tworzy go z twojej własnej kopii nvngx_dlssnr.dll NVIDII.",
         "status.neural_rendering_pinned": "Biblioteka w bin\\nr nie jest wersją, z którą sprawdzono tę wersję, więc nie została wczytana; pobierz ją ponownie w launcherze.",
         "status.neural_rendering_refused": "Biblioteka nie uruchomiła się na tej karcie w tej sesji (zob. play.log); obraz zostaje bez zmian.",
         "status.neural_rendering_running": "Działa: {0} ms karty na klatkę, {1} MB pamięci karty.",
