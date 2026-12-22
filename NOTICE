@@ -1088,6 +1088,17 @@ binary only; Intel's XeSS frame generation shaders and weights (MIT); and
 MFG-Unlocker's port of them (by Michael Robles, MIT). Its
 THIRD_PARTY_NOTICES.txt, installed beside it, lists them.
 
+Fetched by the launcher on the player's computer when the benchmark runs, not
+in Clancy's zip nor in this repository: the benchmark's scene
+(clancy-bench-scene-1.zip, SHA-256
+88ece9966961110ec37d9a5563da4999180ed6000936cfa013e7a253c586a2ce, read by
+`clancy benchmark --scene`). It is the "downtown" benchmark save of tequila
+(https://github.com/neon-agi/tequila), by neon-agi (commit 02a6ecf, as its
+v3.1.1 installer carries it): one story save of the game's build 1.0.2.1 and
+its Player container, unchanged, with the blob count files Clancy writes added
+and the author's game options (SettingsProfileSettings) left out. The save is
+game data from the author's own play; no licence names it.
+
 Changes in this tree were made with Claude Code (https://claude.com/claude-code).
 
 This repository contains no game files, code or assets, and it is not
