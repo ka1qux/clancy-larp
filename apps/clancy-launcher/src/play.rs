@@ -699,16 +699,23 @@ fn record_saves_kept(data: &Path, at: &str, kept: Option<&Path>) -> std::io::Res
     result
 }
 
-/// Whether the game's `settings.ini` at `path` holds none of the player's choices: not there, or each of
-/// its `key = value` lines (comments and sections aside) one the launcher wrote there itself, as its
-/// record beside it ([`WRITTEN`]) says (a PLAY before the suggestion wrote its own choices).
+/// Whether the game's `settings.ini` at `path` holds nothing: not there, or with no `key = value` line
+/// (comments and sections aside). One that is there but cannot be read is not empty.
 pub fn game_settings_empty(path: &Path) -> bool {
-    let text = crate::options::read_text(path);
-    let written = path.parent().map(|d| crate::options::read_text(&d.join(WRITTEN))).unwrap_or_default();
-    !text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with([';', '#', '['])).filter_map(|l| l.split_once('=')).any(|(k, v)| {
-        let (k, v) = (k.trim(), v.trim());
-        !crate::options::value_in(&written, &format!("settings.{k}")).is_some_and(|w| w.eq_ignore_ascii_case(v))
-    })
+    match std::fs::read(path) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(bytes) => !crate::options::decode(&bytes).lines().map(str::trim).any(|l| !l.is_empty() && !l.starts_with([';', '#', '[']) && l.contains('=')),
+    }
+}
+
+/// Whether this folder's game was never started: its title's data has no record of a start (the
+/// launcher writes [`WRITTEN`] at each, PLAY, a preparation or a benchmark; neither a reset nor a lost
+/// `launcher.ini` takes it away), no save, an empty or missing `settings.ini`, and the folder no
+/// `logs\play.log`.
+pub fn never_played(home: &Path, data: &Path) -> bool {
+    // Saves are counted in the data folder's titles (this one's `saves` among them).
+    let saves = data.parent().map_or(0, |all| crate::services::saves_in(all).0);
+    !data.join(WRITTEN).exists() && saves == 0 && game_settings_empty(&data.join("settings.ini")) && !home.join("logs").join("play.log").exists()
 }
 
 /// The title's data folder, where its id is known.

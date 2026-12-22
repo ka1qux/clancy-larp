@@ -1318,15 +1318,25 @@ impl App {
             return FirstReco::Go;
         }
         let Some(layer) = self.root.layer.clone() else { return FirstReco::Go };
+        // This folder's game open: nothing here (PLAY's own question about it comes next).
+        if !paths::game_processes_of(&layer.exe).is_empty() {
+            return FirstReco::Go;
+        }
         let Some(files) = options::Files::of(&layer, self.s.get("game_dir")) else { return FirstReco::Go };
-        if !play::game_settings_empty(&files.settings) {
+        // A folder whose game was ever started (a reset, a lost launcher.ini aside): never by itself.
+        if !files.settings.parent().is_some_and(|data| play::never_played(&layer.home, data)) {
             return FirstReco::Go;
         }
         // The PC not read yet: PLAY waits for it ([`App::poll_reco_wait`]), unless that gave up already.
         let Some(hw) = self.hw.clone() else {
             return if self.reco_wait_over || self.hw_rx.is_none() { FirstReco::Go } else { FirstReco::Wait };
         };
-        let chosen = system::recommendation(&hw).iter().any(|(k, _)| crate::settings::default_of(k).is_some_and(|d| self.s.get(k) != d));
+        // A choice of the player's: one not as it came. The upscaler the launcher itself puts on an NVIDIA
+        // card at its first start ([`first_upscaler`]) is not the player's.
+        let launchers = system::card_upscaler(&hw.gpu, "native");
+        let chosen = system::recommendation(&hw).iter().any(|(k, _)| {
+            crate::settings::default_of(k).is_some_and(|d| self.s.get(k) != d && !(*k == "upscaler" && self.s.get(k) == launchers))
+        });
         if chosen {
             return FirstReco::Go;
         }
@@ -4581,9 +4591,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Enter is never a yes to a careful question (an import, the game's options put back): its No
-    /// has the keyboard, so Enter there is a no; its Yes is a click, or Tab and then Enter; and its
-    /// changes scroll by the arrows and the Page keys, whatever the window's size.
     /// A new folder's first PLAY gets the suggestion for its card (said in the log and on Home); a game
     /// settings file with the player's choices, or a launcher choice of the player's, is left as it is;
     /// and it is never applied twice.
@@ -4630,19 +4637,54 @@ mod tests {
         assert!(app.s.get("reco_version").is_empty() && app.s.get("upscaler") == "fsr performance");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
-        // A PLAY before the suggestion wrote the launcher's own choices: still none of the player's.
-        let (dir, mut app, settings) = setup("first-reco-written");
-        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        std::fs::write(&settings, "resolution = 3840x2160\r\nvsync = off\r\n").unwrap();
-        std::fs::write(settings.with_file_name("launcher_written.ini"), "settings.resolution = 3840x2160\r\nsettings.vsync = off\r\n").unwrap();
-        assert!(play::game_settings_empty(&settings));
-        assert_eq!(app.reco_on_first_play(), FirstReco::Go);
-        assert!(!app.s.get("reco_version").is_empty());
-        // One the player changed since (in F10): theirs.
-        std::fs::write(&settings, "resolution = 1920x1080\r\nvsync = off\r\n").unwrap();
-        assert!(!play::game_settings_empty(&settings));
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
+        // A folder whose game was started before (its start's record, a save or play.log), then the
+        // launcher reset (reco_version emptied): nothing changes.
+        for (what, make) in [("record", 0), ("save", 1), ("play.log", 2)] {
+            let (dir, mut app, settings) = setup(&format!("first-reco-played-{what}"));
+            let data = settings.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&data).unwrap();
+            match make {
+                0 => std::fs::write(data.join("launcher_written.ini"), "settings.resolution = default\r\n").unwrap(),
+                1 => {
+                    std::fs::create_dir_all(data.join("saves")).unwrap();
+                    std::fs::write(data.join("saves").join("x.bin"), b"s").unwrap();
+                }
+                _ => {
+                    let logs = app.root.layer.as_ref().unwrap().home.join("logs");
+                    std::fs::create_dir_all(&logs).unwrap();
+                    std::fs::write(logs.join("play.log"), "a game").unwrap();
+                }
+            }
+            let dir_game = PathBuf::from(app.s.get("game_dir"));
+            app.s.reset(&dir_game.display().to_string());
+            let before = app.s.clone();
+            assert_eq!(app.reco_on_first_play(), FirstReco::Go, "{what}");
+            assert_eq!(app.s, before, "{what}: nothing applied");
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // An NVIDIA card: the upscaler the launcher put at its first start is not the player's; applied,
+        // and DLSS INT8 (where this clancy.exe has it) never turned on by itself.
+        for gpu in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 3070"] {
+            let (dir, mut app, _) = setup(&format!("first-reco-nv-{}", &gpu[gpu.len() - 4..]));
+            app.has_nvidia = true;
+            app.hw = Some(card(gpu, 11.99, 2560, 1440));
+            app.caps = Some(caps::Caps::parse("dlss_int8\t1\n"));
+            first_upscaler(&mut app.s, gpu);
+            assert_ne!(Some(app.s.get("upscaler")), crate::settings::default_of("upscaler"), "the launcher's own first upscaler");
+            assert_eq!(app.reco_on_first_play(), FirstReco::Go);
+            assert_eq!(app.s.get("reco_auto"), "1", "{gpu}: applied");
+            assert!(!app.s.on(dlssint8::KEY), "{gpu}: DLSS INT8 not by itself");
+            assert!(app.dialogs.is_empty(), "{gpu}: nothing asked");
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // A settings.ini there but not readable is not empty; missing is.
+        let d = std::env::temp_dir().join(format!("clancy-first-reco-unread-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("settings.ini")).unwrap();
+        assert!(!play::game_settings_empty(&d.join("settings.ini")), "a folder in its place: not read");
+        assert!(play::game_settings_empty(&d.join("other.ini")));
+        let _ = std::fs::remove_dir_all(&d);
         assert!(play::game_settings_empty(Path::new("C:\\no such\\settings.ini")));
     }
 
@@ -4686,6 +4728,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Enter is never a yes to a careful question (an import, the game's options put back): its No
+    /// has the keyboard, so Enter there is a no; its Yes is a click, or Tab and then Enter; and its
+    /// changes scroll by the arrows and the Page keys, whatever the window's size.
     #[test]
     fn a_careful_question_is_not_answered_yes_by_enter_and_its_changes_scroll_by_the_keys() {
         let (dir, mut app) = folder("careful");
