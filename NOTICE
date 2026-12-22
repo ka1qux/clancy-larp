@@ -1299,7 +1299,7 @@ code came from:
   (crates/clancy-shader/src/emit/by_hash/whole.rs, CLANCY_SSR_WAVE_WIDE);
   from commit 0feb1b3e by Davetheshrew-git (Davetheshrew-git on
   git.gtahub.st), after its pull request #921, and its measurement, the
-  title's thread priorities held on every processor, no code taken
+  title's thread priorities held on every processor with =all, no code taken
   (crates/clancy-hle/src/modules/placement.rs, CLANCY_TITLE_PRIORITY_CAP);
   from commit bfa34126 by trustno1-coder, after LarpCity's pull request 5691
   (https://github.com/larpcity/larp, GPL-3.0-or-later) as VODKA carries it,
