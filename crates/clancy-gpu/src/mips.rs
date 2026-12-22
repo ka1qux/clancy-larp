@@ -2304,6 +2304,42 @@ const SPARSE_MILLI: u64 = 500;
 const COMPACT_EVERY: u64 = 4;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
+/// The processor time a look takes at most by default, in milliseconds
+/// (`CLANCY_TEXHEAP_COMPACT_MS`): it runs on the submitting thread under the
+/// handles' lock, so on a slow processor a look of many textures held up the
+/// frame and every thread that shows a texture.
+const COMPACT_MOST_MS_DEFAULT: u64 = 1;
+
+/// `CLANCY_TEXHEAP_COMPACT_MS`, read once: the most time a look of the
+/// compaction takes before it moves nothing more; `None` for no limit (`0`).
+fn compact_most_time() -> Option<std::time::Duration> {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| compact_most_ms(std::env::var("CLANCY_TEXHEAP_COMPACT_MS").ok().as_deref()));
+    (ms != 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+/// A `CLANCY_TEXHEAP_COMPACT_MS` value: whole milliseconds (spaces around them
+/// left out, at most 100), [`COMPACT_MOST_MS_DEFAULT`] for none or anything else.
+fn compact_most_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(COMPACT_MOST_MS_DEFAULT, |ms| ms.min(100))
+}
+
+/// Whether a look of the compaction stops before its next move: it moved
+/// `moved` textures of `bytes`, had `refused` moves refused, and its moves
+/// have run for `spent` of its `most` time (none: no limit). The time stops
+/// a look only after its first move, so every look moves one texture at least.
+fn compact_look_done(
+    moved: usize,
+    bytes: u64,
+    refused: u32,
+    spent: std::time::Duration,
+    most: Option<std::time::Duration>,
+) -> bool {
+    moved >= COMPACT_MOST_TEXTURES
+        || bytes >= COMPACT_MOST_BYTES
+        || refused >= COMPACT_MOST_REFUSED
+        || (moved > 0 && most.is_some_and(|most| spent >= most))
+}
 
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
 /// Since the start: textures moved and their bytes, kept ones dropped from
@@ -2419,8 +2455,11 @@ fn compact(m: &mut Mips) {
         .collect();
     order.sort_by_key(|g| g.rank);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    // The time limit counts the moves alone: the look of the handles before them is the same
+    // whatever is moved, and counted with it a slow processor would move nothing at all.
+    let (start, most_time) = (std::time::Instant::now(), compact_most_time());
     for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+        if compact_look_done(moved, bytes, refused, start.elapsed(), most_time) {
             break;
         }
         let Some(old) = g.hosted.made() else { continue };
@@ -3557,6 +3596,67 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod compact_limit_tests {
+    use std::time::Duration;
+
+    use super::{
+        COMPACT_MOST_BYTES, COMPACT_MOST_MS_DEFAULT, COMPACT_MOST_REFUSED, COMPACT_MOST_TEXTURES, compact_look_done,
+        compact_most_ms,
+    };
+
+    #[test]
+    fn a_look_stops_at_its_time_as_at_its_counts() {
+        let ms = Duration::from_millis;
+        let most = Some(ms(1));
+        assert!(!compact_look_done(0, 0, 0, Duration::ZERO, most));
+        assert!(!compact_look_done(0, 0, 0, ms(5), most), "no move yet: one at least");
+        assert!(!compact_look_done(3, 4 << 20, 1, Duration::from_micros(999), most));
+        assert!(compact_look_done(3, 4 << 20, 1, ms(1), most), "its time");
+        assert!(compact_look_done(COMPACT_MOST_TEXTURES, 0, 0, Duration::ZERO, most));
+        assert!(compact_look_done(0, COMPACT_MOST_BYTES, 0, Duration::ZERO, most));
+        assert!(compact_look_done(0, 0, COMPACT_MOST_REFUSED, Duration::ZERO, most));
+        // No limit: the counts alone, as before.
+        assert!(!compact_look_done(3, 4 << 20, 1, ms(50), None));
+    }
+
+    /// A look whose search of the handles alone took past the limit still moves: the clock
+    /// starts at the moves, and the first move is never held back by time.
+    #[test]
+    fn a_long_search_of_the_handles_still_leaves_a_move() {
+        let most = Some(Duration::from_millis(1));
+        // The search took 3 ms; each move takes 0.4 ms (the clocks as the look reads them).
+        let search = Duration::from_millis(3);
+        let per_move = Duration::from_micros(400);
+        let moves = |clock_from_search: bool| {
+            let mut moved = 0usize;
+            for _ in 0..10 {
+                let spent = per_move * moved as u32 + if clock_from_search { search } else { Duration::ZERO };
+                if compact_look_done(moved, 0, 0, spent, most) {
+                    break;
+                }
+                moved += 1;
+            }
+            moved
+        };
+        assert_eq!(moves(false), 3, "1 ms of moves after the search");
+        // Even a clock counted from the search's start leaves the first move.
+        assert_eq!(moves(true), 1);
+    }
+
+    #[test]
+    fn the_limit_reads_whole_milliseconds() {
+        assert_eq!(compact_most_ms(None), COMPACT_MOST_MS_DEFAULT);
+        assert_eq!(COMPACT_MOST_MS_DEFAULT, 1);
+        assert_eq!(compact_most_ms(Some("0")), 0);
+        assert_eq!(compact_most_ms(Some(" 4 ")), 4);
+        assert_eq!(compact_most_ms(Some("1000")), 100);
+        for other in ["", "x", "-1", "0.5"] {
+            assert_eq!(compact_most_ms(Some(other)), COMPACT_MOST_MS_DEFAULT, "{other:?}");
+        }
     }
 }
 

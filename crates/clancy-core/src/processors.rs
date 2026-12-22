@@ -19,7 +19,7 @@ pub fn usable() -> usize {
     static USABLE: OnceLock<usize> = OnceLock::new();
     *USABLE.get_or_init(|| {
         let usable = counted(process_mask(), std::thread::available_parallelism().map_or(4, |n| n.get()));
-        tracing::info!(usable, small = is_small(usable), "processors: the process may run on {usable}");
+        tracing::info!(usable, small = is_small(usable), weak = is_weak(usable), "processors: the process may run on {usable}");
         usable
     })
 }
@@ -32,6 +32,37 @@ pub fn is_small(usable: usize) -> bool {
 /// [`is_small`] of this process's [`usable`] processors.
 pub fn small() -> bool {
     is_small(usable())
+}
+
+/// At most this many logical processors is a weak processor (four cores
+/// with two threads each, or fewer): there each thread of the layer's, and
+/// each of the title's past the console's own count, takes a core the frame
+/// needs, and the layer does less work of its own unasked.
+pub const WEAK: usize = 8;
+
+/// Whether `usable` logical processors make a weak processor ([`WEAK`]).
+pub fn is_weak(usable: usize) -> bool {
+    usable <= WEAK
+}
+
+/// [`is_weak`] of this process's [`usable`] processors: of its affinity
+/// mask, so a process limited to a few processors is weak too.
+pub fn weak() -> bool {
+    is_weak(usable())
+}
+
+/// A switch that is on by default on a weak processor only ([`weak`]): as
+/// `name` says when it is set ([`crate::switch::on`]), else [`weak`].
+pub fn on_when_weak(name: &str) -> bool {
+    on_when_weak_in(name, std::env::var_os(name).as_deref(), weak)
+}
+
+/// [`on_when_weak`] from a value already read, `weak` asked only when unset.
+fn on_when_weak_in(name: &str, value: Option<&std::ffi::OsStr>, weak: impl FnOnce() -> bool) -> bool {
+    match value {
+        None => weak(),
+        Some(_) => crate::switch::value_on(name, value),
+    }
 }
 
 /// The processors of `mask`, or `otherwise` (at least 1) with no mask: the
@@ -131,7 +162,7 @@ fn core_classes(records: &[u8], mask: Option<usize>) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{SMALL, core_classes, counted, is_small, usable};
+    use super::{SMALL, WEAK, core_classes, counted, is_small, is_weak, on_when_weak_in, usable};
 
     #[test]
     fn the_mask_counts_its_processors() {
@@ -154,6 +185,28 @@ mod tests {
         assert!(is_small(SMALL));
         assert!(!is_small(SMALL + 1));
         assert!(!is_small(20));
+    }
+
+    #[test]
+    fn eight_processors_or_fewer_are_weak() {
+        assert!(is_weak(4));
+        assert!(is_weak(WEAK));
+        assert!(!is_weak(WEAK + 1));
+        assert!(!is_weak(12));
+        // Every weak processor is a small one too.
+        assert!(WEAK <= SMALL);
+    }
+
+    #[test]
+    fn a_weak_default_follows_the_processor_unless_set() {
+        let os = |v: &'static str| Some(std::ffi::OsStr::new(v));
+        assert!(on_when_weak_in("X", None, || true));
+        assert!(!on_when_weak_in("X", None, || false));
+        assert!(on_when_weak_in("X", os("1"), || false));
+        assert!(!on_when_weak_in("X", os("0"), || true));
+        assert!(!on_when_weak_in("X", os(""), || true));
+        // Set, the processor is not asked.
+        assert!(on_when_weak_in("X", os("1"), || unreachable!()));
     }
 
     /// A core's record as Windows lays it out on a 64-bit PC: kind, size,

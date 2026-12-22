@@ -455,9 +455,10 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
             out.push((key, v));
         }
     }
+    // On only where the file says on: off, `default` (the game's own: off, 2.0) or anything else is off.
     match st(WEATHER).as_deref() {
-        Some("off" | "0") => out.push((WEATHER, "off".into())),
-        Some(_) => out.push((WEATHER, "on".into())),
+        Some("on" | "1") => out.push((WEATHER, "on".into())),
+        Some(_) => out.push((WEATHER, "off".into())),
         None => {}
     }
     if let Some(v) = st("language") {
@@ -699,6 +700,25 @@ fn record_saves_kept(data: &Path, at: &str, kept: Option<&Path>) -> std::io::Res
     result
 }
 
+/// Whether the game's `settings.ini` at `path` holds nothing: not there, or with no `key = value` line
+/// (comments and sections aside). One that is there but cannot be read is not empty.
+pub fn game_settings_empty(path: &Path) -> bool {
+    match std::fs::read(path) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(bytes) => !crate::options::decode(&bytes).lines().map(str::trim).any(|l| !l.is_empty() && !l.starts_with([';', '#', '[']) && l.contains('=')),
+    }
+}
+
+/// Whether this folder's game was never started: its title's data has no record of a start (the
+/// launcher writes [`WRITTEN`] at each, PLAY, a preparation or a benchmark; neither a reset nor a lost
+/// `launcher.ini` takes it away), no save, an empty or missing `settings.ini`, and the folder no
+/// `logs\play.log`.
+pub fn never_played(home: &Path, data: &Path) -> bool {
+    // Saves are counted in the data folder's titles (this one's `saves` among them).
+    let saves = data.parent().map_or(0, |all| crate::services::saves_in(all).0);
+    !data.join(WRITTEN).exists() && saves == 0 && game_settings_empty(&data.join("settings.ini")) && !home.join("logs").join("play.log").exists()
+}
+
 /// The title's data folder, where its id is known.
 fn title_data(s: &Settings, layer: &Layer) -> Option<PathBuf> {
     crate::paths::title_id(s.get("game_dir")).map(|id| layer.data.join(id))
@@ -776,7 +796,7 @@ pub fn effects_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
 }
 
 /// A line in `logs\launcher.log`: what the launcher changed by itself.
-fn launcher_log(home: &Path, what: &str) {
+pub(crate) fn launcher_log(home: &Path, what: &str) {
     use std::io::Write;
     let logs = home.join("logs");
     let _ = std::fs::create_dir_all(&logs);
@@ -785,18 +805,16 @@ fn launcher_log(home: &Path, what: &str) {
     }
 }
 
-/// The weather fix turned on once for settings from before it was the default (`launcher.ini` with no
-/// `weather_version`), and saved to `ini`. Not where this title's data says it was already: an older
-/// launcher in between dropped the version, and a choice made since is the player's.
-pub fn turn_weather_on_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
+/// Settings from before 2.0 (`launcher.ini` with no `weather_version`) given the version once, and saved
+/// to `ini`; their choice of the weather fix kept as it is. It is never turned on by the launcher (2.0,
+/// the owner's: off by default, as it writes the season into the saves); the record says the choice is
+/// settled, for an older launcher that drops the version.
+pub fn weather_version_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
     use crate::settings::WEATHER_VERSION;
     if s.get("weather_version") == WEATHER_VERSION {
         return;
     }
     let data = layer.and_then(|l| title_data(s, l));
-    if !data.as_deref().is_some_and(|d| weather_recorded(d, TURNED_ON).as_deref() == Some("1")) {
-        s.set(WEATHER, "on");
-    }
     s.set("weather_version", WEATHER_VERSION);
     if s.save(ini).is_ok()
         && let Some(d) = data.filter(|d| d.is_dir())
@@ -851,17 +869,18 @@ fn weather_wanted(s: &Settings, data: &Path) -> bool {
     if !to_write("settings", &vec![(WEATHER, s.get(WEATHER).to_owned())], &before, &now).is_empty() {
         return s.on(WEATHER);
     }
-    !matches!(crate::options::value_in(&now, WEATHER).as_deref(), Some("off" | "0"))
+    // On only where the file says so: not said, or `default`, is the game's own, off (2.0).
+    matches!(crate::options::value_in(&now, WEATHER).as_deref(), Some("on" | "1"))
 }
 
 /// Whether the game about to start is told to go without the weather fix (the variable, for that game
-/// alone), by what `settings.ini` says once the Play has written it: on there (or not said: on is
-/// `clancy.exe`'s default), but with no copy of the saves of before it, or with the page's off not
-/// written (a file made read-only by hand). Without the title's id, always.
+/// alone), by what `settings.ini` says once the Play has written it: on there (not said, or `default`,
+/// is `clancy.exe`'s own, off since 2.0), but with no copy of the saves of before it, or with the page's
+/// off not written (a file made read-only by hand). Without the title's id, always.
 pub fn weather_withheld(s: &Settings, layer: &Layer) -> bool {
     let Some(data) = title_data(s, layer) else { return true };
     let file = std::fs::read_to_string(data.join("settings.ini")).unwrap_or_default();
-    let on = !matches!(crate::options::value_in(&file, WEATHER).as_deref(), Some("off" | "0"));
+    let on = matches!(crate::options::value_in(&file, WEATHER).as_deref(), Some("on" | "1"));
     on && (weather_recorded(&data, SAVES_KEPT).is_none() || !weather_wanted(s, &data))
 }
 
@@ -2098,18 +2117,21 @@ mod tests {
         let on: Values = vec![("weather_fix", "on".to_owned())];
         assert!(to_write("settings", &on, before, "weather_fix = off\n").is_empty());
         assert_eq!(f10_changes(before, "weather_fix = off\n", "", "", false), [("weather_fix", "off".to_owned())]);
-        assert_eq!(f10_changes("settings.weather_fix = off\n", "weather_fix = default\n", "", "", false), [("weather_fix", "on".to_owned())]);
+        // The game's own (`default`) is off since 2.0: taken as off.
+        assert_eq!(f10_changes("settings.weather_fix = off\n", "weather_fix = default\n", "", "", false), [("weather_fix", "off".to_owned())]);
+        assert_eq!(f10_changes("settings.weather_fix = on\n", "weather_fix = default\n", "", "", false), [("weather_fix", "off".to_owned())]);
         assert!(f10_changes(before, "weather_fix = on\n", "", "", false).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
     fn weather_file_on(data: &Path) -> bool {
         let text = std::fs::read_to_string(data.join("settings.ini")).unwrap_or_default();
-        !matches!(crate::options::value_in(&text, "weather_fix").as_deref(), Some("off" | "0"))
+        matches!(crate::options::value_in(&text, "weather_fix").as_deref(), Some("on" | "1"))
     }
 
-    /// Every way settings.ini can be when a game starts: with the weather fix on in it (or not said),
-    /// the game is told off unless the saves were copied and that is the player's choice.
+    /// Every way settings.ini can be when a game starts: with the weather fix on in it, the game is told
+    /// off unless the saves were copied and that is the player's choice; not said, or `default`, is the
+    /// game's own, off (2.0), and nothing is said to it.
     #[test]
     fn no_game_has_the_weather_fix_without_a_copy_of_the_saves() {
         let d = scratch("weather-env");
@@ -2132,11 +2154,12 @@ mod tests {
             ("on", "weather_fix = off\n", true, false),
             ("on", "weather_fix = off\n", false, false),
             ("off", "weather_fix = off\n", false, false),
-            // The page's off that could not be written: read-only, with the line on, default or missing.
+            // The page's off that could not be written: read-only, with the line on.
             ("off", "weather_fix = on\n", true, true),
-            ("off", "weather_fix = default\n", true, true),
-            ("off", "", true, true),
-            ("off", "", false, true),
+            // The game's own (default or not said): off since 2.0, nothing to say.
+            ("off", "weather_fix = default\n", true, false),
+            ("off", "", true, false),
+            ("off", "", false, false),
         ] {
             s.set("weather_fix", page);
             std::fs::write(data.join("settings.ini"), file).unwrap();
@@ -2431,10 +2454,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// Turned on once; an older launcher that drops the version does not have it turned on again over
-    /// the player's choice, unless it went in before any copy of the saves.
+    /// Never turned on by the launcher (2.0): settings from before keep their choice and get the version;
+    /// a new folder has it off.
     #[test]
-    fn the_weather_fix_is_turned_on_once_through_older_launchers_too() {
+    fn the_weather_fix_is_never_turned_on_by_the_launcher() {
+        let d = scratch("weather-never");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let layer = layer_in(&d, false, false);
+        let ini = d.join("launcher.ini");
+        assert!(!Settings::default().on("weather_fix"), "off by default");
+        for (before, after) in [("off", false), ("on", true)] {
+            let mut s = Settings::parse(&format!("game_dir = {}\r\nweather_fix = {before}\r\n", game.display()));
+            assert!(s.get("weather_version").is_empty());
+            weather_version_once(&mut s, Some(&layer), &ini);
+            assert_eq!(s.on("weather_fix"), after, "{before}: the player's choice kept");
+            assert_eq!(s.get("weather_version"), crate::settings::WEATHER_VERSION);
+            assert_eq!(Settings::load(&ini).on("weather_fix"), after);
+        }
+        // Settings from before with no line at all: the default, off.
+        let mut s = Settings::parse(&format!("game_dir = {}\r\n", game.display()));
+        weather_version_once(&mut s, Some(&layer), &ini);
+        assert!(!s.on("weather_fix"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Turned on by the player; an older launcher that drops the version does not have it turned on
+    /// again over the player's choice, unless it went in before any copy of the saves.
+    #[test]
+    fn the_weather_fix_turned_on_goes_through_older_launchers_too() {
         let d = scratch("weather-once");
         let game = d.join("game");
         std::fs::create_dir_all(&game).unwrap();
@@ -2445,14 +2494,16 @@ mod tests {
         std::fs::write(data.join("saves").join("x.bin"), b"winter").unwrap();
         let ini = d.join("launcher.ini");
         let old = |weather: &str| Settings::parse(&format!("game_dir = {}\r\nweather_fix = {weather}\r\n", game.display()));
-        let mut s = old("off");
-        turn_weather_on_once(&mut s, Some(&layer), &ini);
+        // Turned on by the player.
+        let mut s = old("on");
+        weather_version_once(&mut s, Some(&layer), &ini);
         assert!(s.on("weather_fix") && Settings::load(&ini).on("weather_fix"));
         // An older version before any game with it: off there, on again back here.
         weather_before_older(&mut s, Some(&layer));
         assert!(!s.on("weather_fix"));
-        let mut s = old(s.get("weather_fix"));
-        turn_weather_on_once(&mut s, Some(&layer), &ini);
+        // Turned on again by the player, back here.
+        let mut s = old("on");
+        weather_version_once(&mut s, Some(&layer), &ini);
         assert!(s.on("weather_fix"));
         // A Play whose copy failed left it on in settings.ini: an older version finds it off there, and
         // its off is not taken here as F10's.
@@ -2462,8 +2513,8 @@ mod tests {
         let read = |name: &str| std::fs::read_to_string(data.join(name)).unwrap();
         assert_eq!(crate::options::value_in(&read("settings.ini"), "weather_fix").as_deref(), Some("off"));
         assert!(f10_changes(&read(WRITTEN), &read("settings.ini"), "", "", false).is_empty());
-        let mut s = old(s.get("weather_fix"));
-        turn_weather_on_once(&mut s, Some(&layer), &ini);
+        let mut s = old("on");
+        weather_version_once(&mut s, Some(&layer), &ini);
         assert!(s.on("weather_fix"));
         // The saves copied: an older version may have it on.
         assert!(weather_withheld(&s, &layer) || !weather_file_on(&data));
@@ -2484,7 +2535,7 @@ mod tests {
         assert_eq!(weather_recorded(&data, TURNED_ON).as_deref(), Some("1"));
         // Turned off here, then the version dropped by an older launcher: still off.
         let mut s = old("off");
-        turn_weather_on_once(&mut s, Some(&layer), &ini);
+        weather_version_once(&mut s, Some(&layer), &ini);
         assert!(!s.on("weather_fix") && s.get("weather_version") == crate::settings::WEATHER_VERSION);
         // Turned on in F10 with the page's choice off, and other saves since: copied before that game.
         std::fs::write(data.join(WRITTEN), "settings.weather_fix = off\n").unwrap();

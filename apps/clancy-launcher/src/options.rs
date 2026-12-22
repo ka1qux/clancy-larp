@@ -460,7 +460,7 @@ pub fn controls_path(layer: &Layer) -> PathBuf {
 }
 
 /// A file's text: UTF-16 by its byte order mark, else UTF-8 (a byte that is not, replaced).
-fn decode(bytes: &[u8]) -> String {
+pub(crate) fn decode(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return String::from_utf16_lossy(&units);

@@ -9,7 +9,10 @@
 //! at once; the order of results is the order of commands. With
 //! `CLANCY_AUDIO_DECODE_THREAD=1` ([`decode_thread`]) commands run on decoder
 //! threads of ours instead, as the console's decoder works beside the title's
-//! CPU, and a result is "pending" until its command has run.
+//! CPU, and a result is "pending" until its command has run. A packet that
+//! follows the same packets as one decoded before since its decoder's reset
+//! takes that one's samples, bit for bit, on a weak processor
+//! (`CLANCY_OPUS_CACHE`, [`kept`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -20,13 +23,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use opus_pure::OpusDecoder;
+use kept::Decoder as OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
+
+mod kept;
 
 const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;

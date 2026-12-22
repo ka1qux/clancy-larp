@@ -284,6 +284,43 @@ code came from:
   ported by boludoz), FIocker's single-hook form, and sov87's larp-weather-fix
   (GPL-3.0-or-later, ported by maxdoorman); the story flags and their seasons
   from VI-Patch's Weather fix (ZiZc3, TaPiOn-, idarius).
+- The rain fix (crates/clancy-hle/src/rain.rs, the `rain_fix` option), in 2.0,
+  after VODKA's Rain Fix (https://github.com/skuza-oss/vodka,
+  apps/larp/src/rain.rs, GPL-3.0-or-later) as of its commit def5a82c by
+  skuzadev: from Enlil's rain fix (GPL-3.0-or-later as stated there and in
+  VODKA's pull request #1652), brought to VODKA in its pull request #1652 by
+  Gierek (kGierek) and in #2326, the rebase of #1652 by Alf (SixEyedVixen)
+  with Gierek as co-author ("@kGierek's rebase" in the file's header), the sky and the rain's strength by CCKa_max
+  (CUWF, #4407), and skuzadev's commits e8e1a6c2, 3f8b7d78, 3bfdc0f4 and
+  6cbc42c8. It is based on KetcappDev's Larp Universal Rain Fix
+  (https://github.com/KetcappDev/Larp-Universal-Rain-Fix, MIT):
+
+    MIT License
+
+    Copyright (c) 2026 Larp-Universal-Rain-Fix contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the
+    "Software"), to deal in the Software without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sublicense, and/or sell copies of the Software, and to permit
+    persons to whom the Software is furnished to do so, subject to the
+    following conditions:
+
+    The above copyright notice and this permission notice shall be included
+    in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+
+  The weather fix's test of a mission (its flag and the atmospheres put on),
+  in 2.0, after sov87's larp-weather-fix as VODKA carries it
+  (apps/larp/src/weather.rs, GPL-3.0-or-later).
 - The DLSS reactive mask's transition, in 1.9.4 (crates/clancy-gpu/src/dlss.rs,
   ported by M-Jardim): after ZerefDragnee1l's pull request #1558 to larp
   (https://git.larpcity.xyz/larpcity/larp), through VODKA
@@ -1095,6 +1132,27 @@ code came from:
   one without them (crates/larp-loader/src/console_insn/insertq_thunk.rs and
   console_insn.rs; crates/clancy-loader/src/console_patch.rs,
   CLANCY_CONSOLE_INSN_PATCH).
+- bandaid (https://github.com/dasidk/bandaid, by dasidk), GPL-3.0-or-later,
+  commit c42c70b (0.0.4), in 2.0, rewritten here for weak processors: a
+  lock's holder raised to the title's top worker level while a thread waits
+  for it, and set back as it lets go (crates/larp-tracy/src/locks.rs;
+  crates/clancy-core/src/lockboost.rs, CLANCY_LOCK_BOOST); the threads
+  nobody waits for on the slowest cores of a hybrid processor until one is
+  waited for (crates/larp-gpu/src/front.rs; crates/clancy-core/src/cpusets.rs,
+  CLANCY_SLOW_FIRST); decoded Opus kept by the packets a decoder was given
+  since its reset (crates/larp-hle/src/modules/apu.rs;
+  crates/clancy-hle/src/modules/apu/kept.rs, CLANCY_OPUS_CACHE); and the
+  idea of keeping the title's own recording threads on a small processor
+  (apps/larp/src/subrender.rs; apps/clancy/src/subrender.rs,
+  CLANCY_WEAK_RECORDERS).
+- larp-more-better (see above, account larp-more-better), v0.8.1 (82a3657),
+  in 2.0, written anew here: the title's division by four at +0x4D9F200 made
+  a shift (apps/larp/src/title_opt.rs; apps/clancy/src/title_spin.rs,
+  CLANCY_TITLE_DIV, here with the remainder and the whole quotient kept),
+  which it credits to LarpCeption (https://github.com/larpalpatin/LarpCeption,
+  GPL-3.0); and the idea of placing frame and helper threads on a core's two
+  hardware threads apart by CPU sets (crates/larp-core/src/thread_policy.rs;
+  crates/clancy-core/src/cpusets.rs, CLANCY_SMT_SPLIT).
 - VODKA (https://github.com/skuza-oss/vodka, by skuza), commit bc10254
   (v0.6.2) by skuzadev, after MrHumanRebel's pull request #5698 to larp
   (https://github.com/larpcity/larp), GPL-3.0-or-later, in 2.0: a mip
@@ -1241,6 +1299,51 @@ code came from:
   its patch's bytes and the setup's address and slots, checked here against
   build 1.0.2.1 (crates/clancy-hle/src/gi_after_ultra.rs,
   CLANCY_GI_AFTER_ULTRA, off by default).
+- Darner (https://git.gtahub.st/TrustNo1/Darner, by TrustNo1 and its
+  contributors), read at tag v2026.12.22.01 (commit bfa34126),
+  GPL-3.0-or-later, in 2.0, written anew here unless named:
+  from commit 850db4ef by trustno1-coder (GitHub trustno1-coder), the
+  upscaler mode's frame reset asked for once the choice has stayed the same
+  for 1.2 s, with its test (crates/clancy-gpu/src/dlss.rs settled,
+  CLANCY_UPSCALER_SETTLE_MS); from commit 02e12016 by trustno1-coder, which
+  ports it from VODKA (https://git.gtahub.st/skuza/vodka, also
+  https://github.com/skuza-oss/vodka, by skuza, GPL-3.0-or-later) after
+  megafist-dragon's report there, the ray-traced local shadows' atlas byte
+  with the value above the class: its changes to the seven replacements of
+  the atlas (shaders/replace, now through shadow_atlas.hlsli, with the
+  console's layout kept as a build of its own) and the two translated
+  writers' replaced instructions, whose words are taken
+  (crates/clancy-shader/src/emit/by_hash/code.rs, CLANCY_SHADOW_ATLAS); the
+  tile classifier in lane pairs and the wave-wide rule for every host of
+  eb9a057a81d18c42 (here on NVIDIA only, as before) of the same commit were
+  not taken; from commit
+  22f97436 by luoshengjin (luoshengjin on git.gtahub.st), the reflections' two
+  ray pre-passes run wave-wide on hosts of 32-lane waves
+  (crates/clancy-shader/src/emit/by_hash/whole.rs, CLANCY_SSR_WAVE_WIDE);
+  from commit 0feb1b3e by Davetheshrew-git (Davetheshrew-git on
+  git.gtahub.st), after its pull request #921, and its measurement, the
+  title's thread priorities held on every processor with =all, no code taken
+  (crates/clancy-hle/src/modules/placement.rs, CLANCY_TITLE_PRIORITY_CAP);
+  from commit bfa34126 by trustno1-coder, after LarpCity's pull request 5691
+  (https://github.com/larpcity/larp, GPL-3.0-or-later) as VODKA carries it,
+  the idea of a time limit on a look of the texture heaps' compaction, no
+  code taken (crates/clancy-gpu/src/mips.rs compact_look_done,
+  CLANCY_TEXHEAP_COMPACT_MS).
+- larp-more-better (see above, account larp-more-better), release v0.8.1
+  (82a3657), GPL-3.0-or-later, in 2.0, written anew here from its ideas, each
+  behind its own switch, off by default, for processors of few or slow cores
+  (apps/clancy/src/title_cpu.rs and title_cpu/): the title's 44 loops of
+  lock cmpxchg on the graphics context's count made one locked add each
+  (apps/larp/src/title_opt.rs, CAS_TO_LOCK_ADD; title_cpu/cas.rs,
+  CLANCY_TITLE_CAS_ADD), the context's slots swept 128 bytes at a time with
+  AVX2 (FAST_SCAN_4DA9EC0; title_cpu/scan.rs, CLANCY_TITLE_FAST_SCAN), each
+  thread's pipeline objects kept by the lookup's inputs until the title tears
+  its table down (PSO_CACHE; title_cpu/pso.rs, CLANCY_TITLE_PSO_CACHE), and
+  the job ring's next place found without its division
+  (crates/larp-recomp/src/jobs.rs; title_cpu/ring.rs, CLANCY_TITLE_JOB_RING).
+  bandaid (https://github.com/dasidk/bandaid, by dasidk) credits those levers
+  of title_opt.rs to LarpCeption (https://github.com/larpalpatin/LarpCeption,
+  GPL-3.0).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

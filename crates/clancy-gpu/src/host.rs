@@ -2334,6 +2334,8 @@ pub fn on_frame_thread(start: fn()) {
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
+    // `CLANCY_SMT_SPLIT`: each core's first hardware thread preferred.
+    clancy_core::cpusets::frame_thread();
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }

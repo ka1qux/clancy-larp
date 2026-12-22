@@ -168,6 +168,7 @@ pub const COSTS: &[Cost] = &[
     all("fov_first_vehicle", [L, N, L, N], "fov"),
     free("language"),
     all("weather_fix", [N, N, N, N], "none"),
+    all("rain_fix", [L, N, N, N], "rain"),
     // Not measured: what the title does with fewer probes and two tile lists after Ultra.
     all("gi_after_ultra", [L, L, N, N], "gi_after_ultra"),
     est("gi_after_ultra", "off", [N, N, N, N], "gi_after_ultra"),

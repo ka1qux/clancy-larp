@@ -106,7 +106,7 @@ mod gi_reflect_tests;
 #[cfg(test)]
 mod loop_exit_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for, rules_for_versioned};
+pub use by_hash::{code_key, rules_for, rules_for_versioned, shadow_atlas_layout};
 pub mod sites;
 mod container;
 mod counted;
@@ -286,21 +286,17 @@ pub fn loop_exit() -> bool {
 /// whose own branch goes straight back is not covered, as before, nor a loop where the group
 /// meets or that holds a whole-wave section (they keep their own count alone, as before), nor
 /// the lane-pairs form (two console lanes a host thread would share the flag).
-/// On unless `0`, `off`, `false` or `no`; nothing changes where [`loop_exit`] is off (Wine).
-/// Part of the translation: the shader cache keys on it when set ([`crate::LATER_SWITCHES`]).
+/// Off by default in 2.0: a directional shadow regression (shadows move with the camera) is under
+/// investigation; an on word (`1`, `on`, `true`, `yes`) turns it on. Nothing changes where
+/// [`loop_exit`] is off (Wine). Part of the translation: the shader cache keys on it when set
+/// ([`crate::LATER_SWITCHES`]).
 pub fn loop_stuck() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_LOOP_STUCK.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !switch_said_off(std::env::var("CLANCY_LOOP_STUCK").ok().as_deref()))
-}
-
-/// Whether a switch's value turns it off: `0`, `off`, `false` or `no` (any case, surrounding
-/// whitespace ignored); unset and anything else leaves it on.
-fn switch_said_off(value: Option<&str>) -> bool {
-    value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+    *ON.get_or_init(|| switch_said_on(std::env::var("CLANCY_LOOP_STUCK").ok().as_deref()))
 }
 
 #[cfg(test)]
@@ -311,12 +307,12 @@ thread_local! {
 }
 
 #[test]
-fn loop_stuck_is_on_unless_said_off() {
-    for off in ["0", " off ", "FALSE", "no"] {
-        assert!(switch_said_off(Some(off)), "{off:?}");
+fn loop_stuck_is_off_unless_said_on() {
+    for on in ["1", " on ", "TRUE", "yes"] {
+        assert!(switch_said_on(Some(on)), "{on:?}");
     }
-    for on in [None, Some("1"), Some("on"), Some(""), Some("maybe")] {
-        assert!(!switch_said_off(on), "{on:?}");
+    for off in [None, Some("0"), Some("off"), Some(""), Some("maybe")] {
+        assert!(!switch_said_on(off), "{off:?}");
     }
     assert!(crate::LATER_SWITCHES.contains(&"CLANCY_LOOP_STUCK"));
     assert!(!crate::SWITCHES.contains(&"CLANCY_LOOP_STUCK"));
@@ -391,9 +387,11 @@ pub fn shader_extra() -> u32 {
     })
 }
 
-/// The further passes on with their switch unset: the loop-invariant code
-/// motion, since 2.0 (`CLANCY_SHADER_LICM=0` turns it off).
-pub const SHADER_EXTRA_ON_BY_DEFAULT: &[&str] = &["CLANCY_SHADER_LICM"];
+/// The further passes on with their switch unset: none. The loop-invariant
+/// code motion (`CLANCY_SHADER_LICM`) is off by default in 2.0: a directional
+/// shadow regression (shadows move with the camera) is under investigation;
+/// `=1` turns it on.
+pub const SHADER_EXTRA_ON_BY_DEFAULT: &[&str] = &[];
 
 /// Whether the further pass of the switch `name` runs for its `value`: an on
 /// word turns it on ([`switch_said_on`]); unset, those of
@@ -446,12 +444,11 @@ fn the_further_passes_are_each_their_own_later_switch_and_off_by_default_but_lic
     assert!(switch_said_on(Some(" On ")) && switch_said_on(Some("1")) && switch_said_on(Some("yes")));
     assert!(!switch_said_on(None) && !switch_said_on(Some("0")) && !switch_said_on(Some("2")));
     for &(name, _) in SHADER_EXTRA_SWITCHES {
-        let by_default = name == "CLANCY_SHADER_LICM";
-        assert_eq!(extra_on(name, None), by_default, "{name} unset");
+        assert!(!extra_on(name, None), "{name} unset");
         assert!(!extra_on(name, Some("0")) && !extra_on(name, Some("off")), "{name} off");
         assert!(extra_on(name, Some("1")), "{name} on");
     }
-    assert_eq!(SHADER_EXTRA_ON_BY_DEFAULT, ["CLANCY_SHADER_LICM"]);
+    assert!(SHADER_EXTRA_ON_BY_DEFAULT.is_empty());
 }
 
 /// `CLANCY_SHADER_LOWER_OPT`: shader lowering optimizations (on by default on NVIDIA hosts

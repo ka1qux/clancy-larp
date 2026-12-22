@@ -611,7 +611,7 @@ fn env_with(
         // Nits, any number of the variable's range (`clancy_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
-        Target::WeatherFix | Target::GiAfterUltra | Target::UltrawideMenus => match text.trim().to_ascii_lowercase().as_str() {
+        Target::WeatherFix | Target::RainFix | Target::GiAfterUltra | Target::UltrawideMenus => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -784,6 +784,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => clancy_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::RainFix => crate::rain::set(value.map(|v| v >= 0.5)),
         Target::GiAfterUltra => crate::gi_after_ultra::set(value.map(|v| v >= 0.5)),
         Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => {
             if let Some(effect) = screen_effect(target) {
@@ -868,6 +869,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => clancy_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => clancy_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::RainFix => crate::rain::status(),
         Target::GiAfterUltra => crate::gi_after_ultra::status(),
         Target::Language
         | Target::TitleDenoisers
@@ -1683,6 +1685,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::RainFix
             | Target::GiAfterUltra
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -1755,6 +1758,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::RainFix
             | Target::GiAfterUltra
             | Target::NvapiCvv
             | Target::FirstPerson

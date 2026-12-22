@@ -446,6 +446,8 @@ impl App {
             let status = match missing {
                 // PLAY waiting for DLSS INT8's files to be checked.
                 None if self.int8_wait => self.t("int8_play_wait").to_owned(),
+                // The first PLAY held for the PC to be read (its suggestion).
+                None if self.reco_wait.is_some() => self.t("reco_wait").to_owned(),
                 // PLAY asking what the shader cache lacks.
                 None if self.prep.asking() => self.t("prep_checking").to_owned(),
                 None => self.t("ready").to_owned(),

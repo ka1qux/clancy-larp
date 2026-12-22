@@ -190,18 +190,16 @@ pub const SWITCHES: &[&str] = &[
 /// every player's kept translations stay as they were.
 pub const LATER_SWITCHES: &[&str] = &[
     "CLANCY_AMD_HELPER_NARROW",
-    // One compare in the legacy multiply (`lower::legacy_mul_one_compare`): AMD hosts, on there
-    // by default since 2.0.
+    // One compare in the legacy multiply (`lower::legacy_mul_one_compare`): AMD hosts, off by default.
     "CLANCY_AMD_LEGACY_MUL_MIN",
     "CLANCY_AMD_PLAIN_BRANCHES",
     "CLANCY_AMD_REPEAT_FIX",
-    // The loop limit's stopped-lane flag (`emit::loop_stuck`): on unless said off.
+    // The loop limit's stopped-lane flag (`emit::loop_stuck`): off by default in 2.0.
     "CLANCY_LOOP_STUCK",
     "CLANCY_MEMORY_40BIT",
     "CLANCY_PS_KEEP_WATERFALL",
     "CLANCY_RT_TMIN",
-    // The further clean-up passes (`emit::SHADER_EXTRA_SWITCHES`), off by default but the
-    // loop-invariant code motion (on since 2.0).
+    // The further clean-up passes (`emit::SHADER_EXTRA_SWITCHES`), all off by default.
     "CLANCY_SHADER_BARRIER_DEDUP",
     "CLANCY_SHADER_DOM_LOADS",
     "CLANCY_SHADER_MEM_FENCE",

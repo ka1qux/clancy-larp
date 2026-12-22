@@ -51,6 +51,11 @@ impl App {
                 });
                 ui.add_space(8.0);
             }
+            // The suggestion applied by itself at the first PLAY: said, until Graphics is opened.
+            if self.s.get("reco_auto") == "1" {
+                ui.add(egui::Label::new(RichText::new(self.t("reco_auto_note")).font(desc()).color(c::SUB)).wrap());
+                ui.add_space(8.0);
+            }
             // After an update or another driver: PLAY prepares the shaders first (never by itself here).
             if ok && self.prepare_waits() {
                 ui.add(egui::Label::new(RichText::new(self.t("hero_prepare")).font(desc()).color(c::TEXT)).wrap());
@@ -252,6 +257,10 @@ impl App {
     }
 
     pub(super) fn page_graphics(&mut self, ui: &mut egui::Ui) {
+        // Home's word on the suggestion applied by itself: seen once Graphics is open.
+        if self.s.get("reco_auto") == "1" {
+            self.s.set("reco_auto", "2");
+        }
         // The profile is of the whole page: over its sub-tabs, whichever is open.
         self.profile_card(ui);
         ui.add_space(SP_MD);

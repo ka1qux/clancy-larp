@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 295] = [
+const RUNTIME_ONLY: [&str; 309] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -197,11 +197,14 @@ const RUNTIME_ONLY: [&str; 295] = [
     // reaches no pipeline's description, and its off, on and probe runs
     // must start from the same warm manifest to be compared at all.
     "CLANCY_WATER_DISTURBER_ORDER",
+    "CLANCY_RAIN_FIX",
+    "CLANCY_WEATHER_TEST",
     // Whether prebuilt ray tracing structures are compacted (`crate::rt`): no pipeline changes.
     "CLANCY_RT_COMPACT_PREBUILT",
     "CLANCY_HITCH_MS",
     // Whether sparse texture heaps are compacted (`crate::mips`): no pipeline changes.
     "CLANCY_TEXHEAP_COMPACT",
+    "CLANCY_TEXHEAP_COMPACT_MS",
     // Whether streamed mip reads are detiled on the card (`crate::gpudetile`): a pass of the
     // layer's own, no pipeline of the title's changes.
     "CLANCY_GPU_DETILE",
@@ -429,6 +432,7 @@ const RUNTIME_ONLY: [&str; 295] = [
     // title runs (`crate::dlss::live_change`): which upscaler runs, not how
     // a pipeline is made.
     "CLANCY_UPSCALER_LIVE",
+    "CLANCY_UPSCALER_SETTLE_MS",
     // Whether, on an AMD card, a change of the upscaler that takes the
     // title's frame reset waits for the next start
     // (`crate::dlss::reset_held_on_amd`): when the change comes, not how a
@@ -678,6 +682,24 @@ const RUNTIME_ONLY: [&str; 295] = [
     "CLANCY_VEHICLE_POOL_GUARD",
     "CLANCY_RECORD_SET_GUARD",
     "CLANCY_POOL_EMPTY_GUARD",
+    // For weak processors and thread placement: the title's recording-thread count
+    // (`apps/clancy` `subrender`), its division by four (`title_spin`), the audio decoder's
+    // store of decoded Opus (`clancy_hle` `apu`), a lock holder's priority
+    // (`clancy_core::lockboost`) and CPU set preferences (`clancy_core::cpusets`): processor
+    // work, not a pipeline.
+    "CLANCY_WEAK_RECORDERS",
+    "CLANCY_TITLE_DIV",
+    "CLANCY_OPUS_CACHE",
+    "CLANCY_LOCK_BOOST",
+    "CLANCY_SLOW_FIRST",
+    "CLANCY_SMT_SPLIT",
+    // Four changes to the title's processor code for processors of few or slow cores
+    // (`apps/clancy` `title_cpu`): processor code and the title's own pipeline objects, not a
+    // pipeline of ours.
+    "CLANCY_TITLE_CAS_ADD",
+    "CLANCY_TITLE_FAST_SCAN",
+    "CLANCY_TITLE_PSO_CACHE",
+    "CLANCY_TITLE_JOB_RING",
     // Whether a mip handle's change is told apart from the changes of buffer memory
     // (`crate::descriptor::stage::mips_changed`): which staged views are made again, not the
     // title's pipelines.

@@ -1,5 +1,7 @@
 //! The rules of the reflections' temporal resolves ([`super::by_hash::GI_REFLECT`]): their code
-//! rules and group memory, as the lowering and the cache key read them, without game files.
+//! rules and group memory, as the lowering and the cache key read them, without game files; and
+//! the other rules a switch turns off (the local shadows' atlas writers, the reflections' ray
+//! pre-passes).
 
 use super::by_hash::{CODE, Code, GI_REFLECT, LDS_BYTES, TEST_GI_REFLECT_FIX, gi_reflect_fix_asked, lds_bytes, lds_rule, switched_on};
 use crate::native::ComputeIo;
@@ -179,4 +181,96 @@ fn the_cache_fits_its_group_memory() {
             assert!(positions + 4 * 256 <= lds_rule(length(fnv), fnv).unwrap());
         }
     });
+}
+
+// The other two switched rules: the local shadows' atlas writers (`CLANCY_SHADOW_ATLAS`) and the
+// reflections' ray pre-passes (`CLANCY_SSR_WAVE_WIDE`).
+
+/// Runs `f` with [`super::by_hash::shadow_atlas_layout`] as `on`, put back after.
+fn with_atlas<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = super::by_hash::TEST_SHADOW_ATLAS.replace(Some(on));
+    let out = f();
+    super::by_hash::TEST_SHADOW_ATLAS.set(was);
+    out
+}
+
+/// Runs `f` with [`super::by_hash::ssr_wave_wide`] as `on`, put back after.
+fn with_ssr<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = super::by_hash::TEST_SSR_WAVE_WIDE.replace(Some(on));
+    let out = f();
+    super::by_hash::TEST_SSR_WAVE_WIDE.set(was);
+    out
+}
+
+#[test]
+fn the_atlas_writers_store_the_value_above_the_class() {
+    use super::by_hash::SHADOW_ATLAS_WRITERS;
+    with_atlas(true, || {
+        let [(full_len, full), (checker_len, checker)] = SHADOW_ATLAS_WRITERS;
+        for (len, fnv, at) in [(full_len, full, &[0x60d8, 0x6318][..]), (checker_len, checker, &[0x6cd4, 0x6f94][..])] {
+            assert!(rules_for(len, fnv).map(|r| r.from).eq(at.iter().copied()));
+            let mut occupied = vec![false; len];
+            for r in rules_for(len, fnv) {
+                assert!(r.every_host);
+                assert_eq!(r.to, r.from + 4 * r.words.len());
+                assert!(!occupied[r.from..r.to].contains(&true));
+                occupied[r.from..r.to].fill(true);
+            }
+            assert_eq!(lds_rule(len, fnv), None, "no group memory of their own");
+        }
+        let words = |fnv: u64, len: usize| -> Vec<u32> { rules_for(len, fnv).flat_map(|r| r.words.iter().copied()).collect() };
+        // eb9a057a81d18c42: one exec save, the value's round, the shift, and the save's reader.
+        let full_text = text(&words(full, full_len));
+        let ops: Vec<&str> = full_text.iter().map(|t| t.split(' ').next().unwrap()).collect();
+        assert_eq!(ops, ["s_mov_b64", "v_fma_f32", "v_cvt_u32_f32", "v_lshlrev_b32", "s_mov_b64"]);
+        assert!(full_text[0].contains("s[36:37]") && full_text[4].contains("s[36:37]"), "{full_text:?}");
+        assert!(full_text[3].starts_with("v_lshlrev_b32 v5, 2, v5"), "{full_text:?}");
+        // e6ac855a4cddb16d: the two ands as one, the round, the shift, and the pair's store.
+        let checker_text = text(&words(checker, checker_len));
+        let ops: Vec<&str> = checker_text.iter().map(|t| t.split(' ').next().unwrap()).collect();
+        assert_eq!(ops, ["s_and_b32", "s_mov_b32", "v_fma_f32", "v_cvt_u32_f32", "v_lshlrev_b32", "v_lshl_or_b32"]);
+        assert!(checker_text[4].starts_with("v_lshlrev_b32 v5, 2, v5"), "{checker_text:?}");
+        assert!(checker_text[5].starts_with("v_lshl_or_b32 v6, v6, 2, v7"), "{checker_text:?}");
+    });
+}
+
+#[test]
+fn switched_off_the_atlas_writers_are_the_titles() {
+    use super::by_hash::SHADOW_ATLAS_WRITERS;
+    with_atlas(false, || {
+        for (len, fnv) in SHADOW_ATLAS_WRITERS {
+            assert_eq!(rules_for(len, fnv).count(), 0);
+            assert!(!switched_on(len, fnv));
+        }
+        assert!(
+            CODE.iter()
+                .filter(|r| !SHADOW_ATLAS_WRITERS.contains(&(r.len, r.fnv)) && !GI_REFLECT.contains(&(r.len, r.fnv)))
+                .all(|r| switched_on(r.len, r.fnv))
+        );
+    });
+}
+
+#[test]
+fn the_ray_pre_passes_run_wave_wide_while_switched_on() {
+    use super::by_hash::{Rule, SSR_PRE_PASSES, STRIPPED_GONE, rule_of};
+    for h in SSR_PRE_PASSES {
+        assert_eq!(with_ssr(true, || rule_of(h)), Some(Rule::WaveWide), "{h:016x}");
+        assert_eq!(with_ssr(false, || rule_of(h)), None, "{h:016x}");
+        // The forms without their branches stay the fallback.
+        assert!(STRIPPED_GONE.contains(&h), "{h:016x}");
+    }
+    // Another program's rule does not follow the switch.
+    let other = 0xeae3_498e_6553_afa8;
+    assert_eq!(with_ssr(false, || rule_of(other)), Some(Rule::LanePairs));
+}
+
+#[test]
+fn the_new_switches_read_off_from_0_off_and_false_only() {
+    use super::by_hash::on_unless_off;
+    for off in ["0", "off", " OFF ", "false"] {
+        assert!(!on_unless_off(Some(off)), "{off:?}");
+    }
+    for on in [None, Some(""), Some("1"), Some("on")] {
+        assert!(on_unless_off(on), "{on:?}");
+    }
 }

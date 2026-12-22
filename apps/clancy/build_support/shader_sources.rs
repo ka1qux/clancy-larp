@@ -39,3 +39,15 @@ pub(crate) fn uses_wave_any(source: &str) -> bool {
             .is_some_and(|rest| rest.trim() == "CLANCY_WAVE_ANY")
     })
 }
+
+/// Whether a replacement's source stores or reads the local shadows' atlas through its layout's
+/// include: a line `#include "shadow_atlas.hlsli"`. The build compiles it again, with
+/// `CLANCY_ATLAS_CONSOLE` defined (the console's layout), into the output's `atlas-console/`
+/// folder, which the layer takes with `CLANCY_SHADOW_ATLAS=0`.
+pub(crate) fn uses_shadow_atlas(source: &str) -> bool {
+    source.lines().any(|line| {
+        line.trim()
+            .strip_prefix("#include")
+            .is_some_and(|rest| matches!(rest.trim(), "\"shadow_atlas.hlsli\"" | "<shadow_atlas.hlsli>"))
+    })
+}
