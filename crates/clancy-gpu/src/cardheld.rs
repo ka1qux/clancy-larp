@@ -1,5 +1,5 @@
-//! What of the process's memory the card really holds (`CLANCY_CARD_RESIDENT=1`, off by
-//! default until measured).
+//! What of the process's memory the card really holds (`CLANCY_CARD_RESIDENT`: unset, on by
+//! default since 2.0 on a card under 10 GB and off on a larger one; `1` or `0` for every card).
 //!
 //! The system's budget and use (`IDXGIAdapter3::QueryVideoMemoryInfo`) count an allocation the
 //! system moved to the PC's memory as the card's: on an 8 GB card the budget can read 6.7 GB
@@ -125,20 +125,19 @@ fn next_room(room: Option<u64>, system: u64, used: u64, off: u64, on: u64) -> Op
     (next < system).then_some(next)
 }
 
-/// Whether `CLANCY_CARD_RESIDENT=1` asks for the readings. Off unless set; read once.
+/// Whether `CLANCY_CARD_RESIDENT` asks for the readings: set, as it says on every card; unset,
+/// on a card under 10 GB (`crate::cardmem::small_card_default`), where the system moves memory
+/// off the card. `false` until the card is known.
 fn asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| clancy_core::switch::on("CLANCY_CARD_RESIDENT"))
+    crate::cardmem::small_card_default("CLANCY_CARD_RESIDENT", &ON)
 }
 
-/// Starts the thread that reads the counters, once, where `CLANCY_CARD_RESIDENT=1` asks for it
+/// Starts the thread that reads the counters, once, where `CLANCY_CARD_RESIDENT` asks for it
 /// and the host is made. Cheap to call at every look.
 pub(crate) fn start() {
-    if !asked() {
-        return;
-    }
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if crate::host::host_if_initialized().is_none() {
+    if ONCE.is_completed() || crate::host::host_if_initialized().is_none() || !asked() {
         return;
     }
     ONCE.call_once(|| {
@@ -499,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn with_the_switch_unset_no_room_is_found() {
+    fn with_the_switch_unset_and_no_card_known_no_room_is_found() {
         if std::env::var_os("CLANCY_CARD_RESIDENT").is_none() {
             start();
             assert_eq!(room(), None);

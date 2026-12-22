@@ -26,7 +26,8 @@
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 //!
-//! **Ranges placed again** (`CLANCY_SLAB_REUSE=1`, off by default). The
+//! **Ranges placed again** (`CLANCY_SLAB_REUSE=1`; unset, on a card under
+//! 10 GB only, by `CLANCY_SMALL_CARD_PACK`, on by default since 2.0). The
 //! heaps of [`reuse_buffer`] place a copy in a range freed by another. The
 //! range of a copy is freed at its buffer's last release (a tag the buffer
 //! holds, [`Freed`]), once the submissions running then have finished
@@ -262,9 +263,10 @@ fn make() -> Option<ID3D12Heap> {
 }
 
 /// `CLANCY_SLAB_REUSE=1`: copies placed in ranges freed by others
-/// ([`reuse_buffer`]), with `CLANCY_COPY_SLAB` on. Off by default; unset,
-/// on a small card with `CLANCY_SMALL_CARD_PACK=1`
-/// (`crate::cardmem::small_card_pack`), settled once the card is known.
+/// ([`reuse_buffer`]), with `CLANCY_COPY_SLAB` on. Unset, on a small card
+/// with `CLANCY_SMALL_CARD_PACK` on (its default since 2.0;
+/// `crate::cardmem::small_card_pack`) and off on a larger one, settled once
+/// the card is known.
 pub(crate) fn reuse_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {

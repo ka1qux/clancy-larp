@@ -142,7 +142,7 @@ const CHUNK: u64 = 4 << 20;
 /// operations on the graphics queue. For cards of 8 GB, where streamed geometry is the second
 /// largest pool past the budget (700-800 MB of the card's 7.4-7.6 GB in a run at their limits);
 /// not yet measured. Read once, at the first large buffer. Unset, 2 MB on a small card with
-/// `CLANCY_SMALL_CARD_PACK=1` (`crate::cardmem::small_card_pack`), settled once the card is
+/// `CLANCY_SMALL_CARD_PACK` on (its default since 2.0; `crate::cardmem::small_card_pack`), settled once the card is
 /// known (4 MB before).
 fn chunk() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();

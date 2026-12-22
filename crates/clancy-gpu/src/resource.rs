@@ -3637,9 +3637,13 @@ impl Drop for Placed {
     }
 }
 
-/// `CLANCY_PLACED_UNMAP_RELEASE=1`: the textures made for placed views of
-/// memory the pager unmaps are let go ([`PlacedUnmapped`]). Off by default
-/// until measured; read once.
+/// `CLANCY_PLACED_UNMAP_RELEASE`: the textures made for placed views of
+/// memory the pager unmaps are let go ([`PlacedUnmapped`]). Unset, on by
+/// default since 2.0 on a card under 10 GB (`crate::cardmem::small_card`)
+/// and off on a larger one; `1` or `0` says it for every card. Settled at
+/// the first ask, never changed after: the answers kept while it is off
+/// ([`texture_at`]'s cache of the table, which only grows then) must not
+/// meet textures let go. A card not known yet at that ask leaves it off.
 fn unmap_release() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
@@ -3647,15 +3651,26 @@ fn unmap_release() -> bool {
         return true;
     }
     *ON.get_or_init(|| {
-        let on = clancy_core::switch::on("CLANCY_PLACED_UNMAP_RELEASE");
-        if on {
-            tracing::info!(
-                "placed textures: those of memory the pager unmaps are let go once nothing uses them \
-                 (CLANCY_PLACED_UNMAP_RELEASE)"
-            );
-        }
+        let name = "CLANCY_PLACED_UNMAP_RELEASE";
+        let set = std::env::var_os(name).is_some();
+        let small = crate::cardmem::small_card();
+        let on = unmap_release_for(set.then(|| clancy_core::switch::on(name)), small);
+        tracing::info!(
+            on,
+            set,
+            small_card = small,
+            "placed textures: those of memory the pager unmaps are let go once nothing uses them \
+             (CLANCY_PLACED_UNMAP_RELEASE)"
+        );
         on
     })
+}
+
+/// [`unmap_release`] for the switch as `set` (`None` unset) and the card's
+/// `crate::cardmem::small_card` answer `small` at the first ask: unset, on
+/// only on a card known to be small.
+fn unmap_release_for(set: Option<bool>, small: Option<bool>) -> bool {
+    set.unwrap_or(small == Some(true))
 }
 
 /// The entries at `address`, held.
@@ -5398,6 +5413,15 @@ mod placed_release_tests {
     /// Memory for placed textures, of its own per test.
     fn memory() -> Box<[u8; 4096]> {
         Box::new([0u8; 4096])
+    }
+
+    #[test]
+    fn unset_it_lets_go_only_on_a_card_known_to_be_small() {
+        assert!(unmap_release_for(None, Some(true)));
+        assert!(!unmap_release_for(None, Some(false)));
+        assert!(!unmap_release_for(None, None), "a card not known yet leaves it off");
+        assert!(unmap_release_for(Some(true), Some(false)) && unmap_release_for(Some(true), None));
+        assert!(!unmap_release_for(Some(false), Some(true)));
     }
 
     /// The entries the table holds at `address`.

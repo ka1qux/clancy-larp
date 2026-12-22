@@ -1178,14 +1178,15 @@ fn base_plane(planes: &[Plane]) -> usize {
         .unwrap_or(0)
 }
 
-/// With `CLANCY_MMCSS=1` (the launcher's Performance > Processor switch), the title's presenting thread joins
-/// Windows' "Games" multimedia task (MMCSS), once per thread: the scheduler then runs it ahead of
-/// ordinary threads, as Windows does for a game's frame thread. Off by default until measured.
+/// Unless `CLANCY_MMCSS` is off (`0`; on by default since 2.0, as the launcher's Performance >
+/// Processor switch already was), the title's presenting thread joins Windows' "Games" multimedia
+/// task (MMCSS), once per thread: the scheduler then runs it ahead of ordinary threads, as Windows
+/// does for a game's frame thread.
 fn games_task() {
     use std::cell::Cell;
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     thread_local!(static JOINED: Cell<bool> = const { Cell::new(false) });
-    if !*ASKED.get_or_init(|| std::env::var("CLANCY_MMCSS").is_ok_and(|v| v.trim() == "1")) || JOINED.get() {
+    if !*ASKED.get_or_init(|| clancy_core::switch::on_by_default("CLANCY_MMCSS")) || JOINED.get() {
         return;
     }
     JOINED.set(true);

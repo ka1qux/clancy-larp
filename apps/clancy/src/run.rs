@@ -324,10 +324,10 @@ pub fn run(
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     // The vehicles' buffer pool is the range allocator's: its walks guarded
-    // (`CLANCY_VEHICLE_POOL_GUARD`, off); the title's spins and contention
-    // (`CLANCY_TITLE_SPIN`, off); the record sets' 16-bit limit
-    // (`CLANCY_RECORD_SET_GUARD`, off); the empty element pool's stop
-    // (`CLANCY_POOL_EMPTY_GUARD`, on).
+    // (`CLANCY_VEHICLE_POOL_GUARD`, on); the title's spins and contention
+    // (`CLANCY_TITLE_SPIN`, on); the record sets' 16-bit limit
+    // (`CLANCY_RECORD_SET_GUARD`, on); the empty element pool's stop
+    // (`CLANCY_POOL_EMPTY_GUARD`, on). Each `0` leaves the title's code.
     crate::vehicle_pool::install(&hash, image.base());
     crate::title_spin::install(&hash, image.base());
     crate::record_set::install(&hash, image.base());

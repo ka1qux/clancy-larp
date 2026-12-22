@@ -1033,20 +1033,20 @@ pub(crate) fn small_card() -> Option<bool> {
     (memory != 0).then_some(memory < SMALL_CARD)
 }
 
-/// `CLANCY_SMALL_CARD_PACK=1`: on a small card ([`small_card`]) the host copies' freed ranges
-/// are placed again (`CLANCY_SLAB_REUSE`) and streamed geometry gets its card memory in chunks
-/// of 2 MB (`CLANCY_GEOMETRY_CHUNK_MB`), each only where its own variable is not set. Off by
-/// default until an in-game A/B on 8 GB; `Some(false)` with it off, on any card; `None` while
-/// the card is not known (a reader then keeps its own default and asks again).
+/// `CLANCY_SMALL_CARD_PACK` (on by default since 2.0, `0` turns it off): on a small card
+/// ([`small_card`]) the host copies' freed ranges are placed again (`CLANCY_SLAB_REUSE`) and
+/// streamed geometry gets its card memory in chunks of 2 MB (`CLANCY_GEOMETRY_CHUNK_MB`), each
+/// only where its own variable is not set. Nothing on a larger card; `Some(false)` with it off,
+/// on any card; `None` while the card is not known (a reader then keeps its own default and
+/// asks again).
 pub(crate) fn small_card_pack() -> Option<bool> {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
-        let on = clancy_core::switch::on("CLANCY_SMALL_CARD_PACK");
-        if on {
-            tracing::info!(
-                "card memory: on a small card, freed copy ranges placed again and geometry in 2 MB chunks (CLANCY_SMALL_CARD_PACK)"
-            );
-        }
+        let on = clancy_core::switch::on_by_default("CLANCY_SMALL_CARD_PACK");
+        tracing::info!(
+            on,
+            "card memory: on a small card, freed copy ranges placed again and geometry in 2 MB chunks (CLANCY_SMALL_CARD_PACK)"
+        );
         on
     });
     pack_for(asked, small_card())
@@ -1082,6 +1082,29 @@ pub(crate) fn small_card_switch(name: &'static str, cell: &std::sync::OnceLock<b
         tracing::info!(on, small_card = small_card(), "{name}");
         on
     })
+}
+
+/// A switch `name` read as [`clancy_core::switch`] reads one, that unset is on on a small card
+/// ([`small_card`]) and off on a larger one; set, it says it for every card. Settled once the
+/// card is known (`false` before, asked again at the next call).
+pub(crate) fn small_card_default(name: &'static str, cell: &std::sync::OnceLock<bool>) -> bool {
+    if let Some(&on) = cell.get() {
+        return on;
+    }
+    let set = std::env::var_os(name).is_some();
+    let Some(on) = small_default_for(set.then(|| clancy_core::switch::on(name)), small_card()) else {
+        return false;
+    };
+    *cell.get_or_init(|| {
+        tracing::info!(on, set, small_card = small_card(), "{name}");
+        on
+    })
+}
+
+/// [`small_card_default`] for the switch as `set` (`None` unset) and the card's [`small_card`]
+/// answer `small`: `None` while unset and the card is not known.
+fn small_default_for(set: Option<bool>, small: Option<bool>) -> Option<bool> {
+    set.or(small)
 }
 
 /// Whether the streaming pressure thins textures on this card ([`pressure_on`]): the performance
@@ -1813,6 +1836,16 @@ mod spill_tests {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_small_card_default_follows_its_variable_else_the_card() {
+        assert_eq!(small_default_for(Some(true), Some(false)), Some(true));
+        assert_eq!(small_default_for(Some(false), Some(true)), Some(false));
+        assert_eq!(small_default_for(Some(true), None), Some(true));
+        assert_eq!(small_default_for(None, Some(true)), Some(true));
+        assert_eq!(small_default_for(None, Some(false)), Some(false));
+        assert_eq!(small_default_for(None, None), None);
+    }
 
     #[test]
     fn small_card_pack_is_off_unless_asked_and_waits_for_the_card() {

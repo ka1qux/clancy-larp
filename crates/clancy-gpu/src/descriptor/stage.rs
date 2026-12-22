@@ -594,8 +594,8 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// Whether a change of what a mip handle shows (`crate::texevents`: its
 /// texture exchanged, made, released) is told apart from the changes of
-/// buffer memory ([`mips_changed`]): `CLANCY_MIP_CHANGES_APART`, off unless
-/// set to an on word.
+/// buffer memory ([`mips_changed`]): `CLANCY_MIP_CHANGES_APART`, on by
+/// default since 2.0, off with an off word (`0`).
 ///
 /// A handle is a name with [`crate::mips::HANDLE`] set, never an address of
 /// memory, so no buffer view and no host copy of a buffer can meet it. Told
@@ -609,7 +609,7 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 pub(crate) fn mips_apart() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = clancy_core::switch::on("CLANCY_MIP_CHANGES_APART");
+        let on = clancy_core::switch::on_by_default("CLANCY_MIP_CHANGES_APART");
         tracing::info!(
             on,
             "staged views: a mip handle's exchange told apart from the changes of buffer memory, the draw states' \
