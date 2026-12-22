@@ -141,13 +141,16 @@ impl App {
             let mut act = None;
             store_row(ui, name, &note, |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
-                    if button(ui, self.t("b_remove"), false, 0.0, 30.0).clicked() {
+                    if button(ui, self.t("b_remove"), false, 130.0, 30.0).clicked() {
                         act = Some(false);
                     }
-                    if newer.is_some() && button(ui, self.t("b_update_mod"), false, 0.0, 30.0).clicked() {
+                    if newer.is_some() && button(ui, self.t("b_update_mod"), false, 130.0, 30.0).clicked() {
                         act = Some(true);
                     }
                 });
+                if button(ui, self.t("b_mod_page"), false, 130.0, 30.0).clicked() {
+                    open_repo(&rec.repo);
+                }
             });
             match act {
                 Some(true) => {
@@ -207,8 +210,11 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(self.t("mcat_redundant_short")).color(c::SUB)).wrap());
                 } else if e.incompatible {
                     ui.add(egui::Label::new(RichText::new(self.t("mcat_incompatible_short")).color(c::SUB)).wrap());
-                } else if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_install"), e.verified, 0.0, 30.0)).inner.clicked() {
+                } else if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_install"), e.verified, 130.0, 30.0)).inner.clicked() {
                     ask = Some((*e).clone());
+                }
+                if button(ui, self.t("b_mod_page"), false, 130.0, 30.0).clicked() {
+                    open_repo(&e.repo);
                 }
             });
         }
@@ -288,6 +294,14 @@ fn clashes<'a>(id: &str, installed: impl Iterator<Item = &'a str> + Clone) -> Ve
         .collect()
 }
 
+/// A mod's page on GitHub opened (`owner/repo`, its name checked: no other address is opened).
+fn open_repo(repo: &str) {
+    let fine = repo.split('/').count() == 2 && !repo.contains("..") && repo.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
+    if fine {
+        paths::open(&format!("https://github.com/{repo}"));
+    }
+}
+
 /// A row of the catalogue: its name and note on the left, its buttons on the right (not one of the
 /// pages' rows the search finds: the list is the network's).
 fn store_row(ui: &mut egui::Ui, title: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
@@ -309,7 +323,8 @@ fn store_row(ui: &mut egui::Ui, title: &str, note: &str, control: impl FnOnce(&m
                 ui.add(egui::Label::new(RichText::new(title).strong().color(c::TEXT)).wrap());
                 ui.add(egui::Label::new(RichText::new(note).font(desc()).color(c::SUB)).wrap());
             });
-            ui.allocate_ui_with_layout(vec2(CONTROL, 0.0), Layout::right_to_left(Align::Center), |ui| {
+            // Its buttons one under the other, on the right.
+            ui.allocate_ui_with_layout(vec2(CONTROL, 0.0), Layout::top_down(Align::Max), |ui| {
                 ui.set_max_width(CONTROL);
                 control(ui);
             });

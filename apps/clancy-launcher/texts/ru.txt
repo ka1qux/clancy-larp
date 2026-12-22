@@ -38,6 +38,7 @@ b_get_rr = Скачать (9 MB)
 b_import = Импорт...
 b_install = Установить
 b_list_next = Показать ещё
+b_mod_page = Страница мода
 b_no = Нет
 b_notes = Список изменений
 b_ok = OK

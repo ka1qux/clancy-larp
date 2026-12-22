@@ -38,6 +38,7 @@ b_get_rr = İndir (9 MB)
 b_import = İçe aktar...
 b_install = Yükle
 b_list_next = Daha fazla göster
+b_mod_page = Mod sayfası
 b_no = Hayır
 b_notes = Sürüm notları
 b_ok = Tamam

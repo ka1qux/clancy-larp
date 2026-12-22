@@ -38,6 +38,7 @@ b_get_rr = Descargar (9 MB)
 b_import = Importar...
 b_install = Instalar
 b_list_next = Mostrar más
+b_mod_page = Página del mod
 b_no = No
 b_notes = Notas de la versión
 b_ok = Aceptar

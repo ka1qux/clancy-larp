@@ -38,6 +38,7 @@ b_get_rr = 取得（9 MB）
 b_import = 匯入...
 b_install = 安裝
 b_list_next = 顯示更多
+b_mod_page = 模組頁面
 b_no = 否
 b_notes = 版本資訊
 b_ok = 確定
