@@ -556,7 +556,7 @@
         "setting.fsr4_model.about": "Experimental: qual dos modelos do FSR 4 na biblioteca da AMD amplia a imagem. O padrão mantém a escolha da AMD para a placa e não muda nada. Lite, INT8 para RX 6000 e INT8 gastam tempos diferentes da placa. Não foram testados numa RX 6000, e as imagens não foram comparadas lado a lado. Placas AMD RX 6000, RX 7000 e RX 9000, com o FSR 4 em uso.",
         "setting.fsr4_model.label": "Modelo do FSR 4 (experimental)",
         "setting.fsr_ray_regen.about": "Experimental, desligado por padrão: o filtro de ruído Ray Regeneration da AMD (amd_fidelityfx_denoiser_dx12.dll, junto dos arquivos do FSR) limpa a imagem antes que o FSR a amplie, guiado pelo G-buffer, profundidade, movimento e câmera do jogo. Custa tempo e memória da placa. A biblioteca da AMD só o roda em placas RX 9000, enquanto o FSR é o upscaler; nas outras fica apagado, com o motivo. Placas AMD.",
-        "setting.fsr_ray_regen.label": "FSR Ray Regeneration (Experimental)",
+        "setting.fsr_ray_regen.label": "FSR Ray Regeneration (experimental)",
         "setting.fur_display_quality.about": "Qualidade da pelagem.",
         "setting.fur_display_quality.label": "Qualidade de pelagem",
         "setting.gamma.about": "O gama da imagem: 2,40 por padrão, o padrão para SDR.",

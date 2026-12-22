@@ -67,6 +67,9 @@ pub const CREATE_DENOISER: u64 = 0x0005_0001;
 pub const DISPATCH_DENOISER: u64 = 0x0005_0041;
 pub const DISPATCH_DENOISER_DIRECT_DIFFUSE: u64 = 0x0005_0044;
 pub const QUERY_DENOISER_GPU_MEMORY: u64 = 0x0005_0082;
+/// Its settings: the library's own value of one, and setting one.
+pub const QUERY_DENOISER_DEFAULT_KEYVALUE: u64 = 0x0005_0081;
+pub const CONFIGURE_DENOISER_KEYVALUE: u64 = 0x0005_0021;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
@@ -505,15 +508,36 @@ fn load(library: Library) -> Result<String, String> {
     match library {
         Library::Amd => {
             let framegeneration = names(CREATE_FRAMEGENERATION);
-            let denoiser = names(CREATE_DENOISER);
-            Ok(format!(
-                "FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}; \
-                 ray regeneration versions {denoiser}"
-            ))
+            // Ray Regeneration's versions only where it is asked for: asking the loader for an
+            // effect's versions may load that effect's library (`crate::rayregen` checks it is not
+            // in the process otherwise).
+            let denoiser = crate::rayregen::requested().then(|| names(CREATE_DENOISER));
+            crate::rayregen::check_not_loaded();
+            Ok(loader_line(&path, &upscaler, &framegeneration, denoiser.as_deref()))
         }
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+/// The loader's line for `play.log`: Ray Regeneration's versions only where they were asked for.
+fn loader_line(path: &str, upscaler: &str, framegeneration: &str, denoiser: Option<&str>) -> String {
+    let mut line = format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}");
+    if let Some(denoiser) = denoiser {
+        line.push_str(&format!("; ray regeneration versions {denoiser}"));
+    }
+    line
+}
+
+#[cfg(test)]
+mod loader_line_tests {
+    #[test]
+    fn ray_regeneration_is_named_only_where_asked_for() {
+        let off = super::loader_line("fsr\\l.dll", "4.1.2", "4.0.0", None);
+        assert!(!off.contains("ray regeneration"), "{off}");
+        let on = super::loader_line("fsr\\l.dll", "4.1.2", "4.0.0", Some("1.2.1"));
+        assert!(on.ends_with("; ray regeneration versions 1.2.1"), "{on}");
     }
 }
 

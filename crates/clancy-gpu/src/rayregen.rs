@@ -21,9 +21,13 @@
 //! frame (no G-buffer pass, no camera), FSR gets the title's colour as it
 //! would without this.
 //!
-//! A prepass of the layer's own ([`Prep`]) puts the inputs into the forms
-//! the library asks for: signed linear depth, motion in UV with the depth
-//! change, octahedral normals with roughness, linear albedo.
+//! A prepass of the layer's own ([`Pass::prepass`]) puts the inputs into the
+//! forms the library asks for: signed linear depth, motion in UV (the jitter
+//! taken off) with the depth change, octahedral normals with roughness,
+//! linear albedo, and the light alone: the colour over the albedo, as the
+//! library takes its signals without the first surface's albedo. A second
+//! pass of ours ([`Pass::remodulation`]) multiplies the denoised light by the
+//! albedo again, so the textures' detail never goes through the denoiser.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -138,46 +142,80 @@ fn env_requested() -> bool {
     })
 }
 
-/// Whether the player asked for it (the row, else the variable).
-pub fn requested() -> bool {
-    match WANTED.load(Relaxed) {
+/// The row's state (`WANTED`) with the variable under it: the row wins once touched.
+fn wants(wanted: u8, env: impl FnOnce() -> bool) -> bool {
+    match wanted {
         WANT_ON => true,
         WANT_OFF => false,
-        _ => env_requested(),
+        _ => env(),
     }
 }
 
-/// The settings' row, live: off drops the context once the lists that use it are done.
+/// Whether the player asked for it (the row, else the variable).
+pub fn requested() -> bool {
+    wants(WANTED.load(Relaxed), env_requested)
+}
+
+/// The settings' row, live: off lets go of the context and the textures once the lists that use
+/// them are done.
 pub fn set(on: bool) {
     WANTED.store(if on { WANT_ON } else { WANT_OFF }, Relaxed);
     if !on {
-        let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        session.denoiser = None;
-        session.textures = None;
-        session.history = false;
-        session.camera = None;
+        release();
     }
 }
 
-/// Whether the host card is AMD's, by its own vendor id (`None` before the device is made).
-fn amd_host() -> Option<bool> {
-    static AMD: OnceLock<bool> = OnceLock::new();
-    if let Some(&amd) = AMD.get() {
-        return Some(amd);
+/// Lets go of the library's context and the layer's textures (each list that used them keeps its
+/// share until it has run): when the row is turned off, when FSR stops upscaling (its context
+/// dropped while another upscaler answers), and when the row stops applying.
+pub(crate) fn release() {
+    let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if session.denoiser.is_some() || session.textures.is_some() {
+        tracing::info!("FSR Ray Regeneration: context and textures let go");
+    }
+    session.denoiser = None;
+    session.textures = None;
+    session.history = false;
+    session.camera = None;
+    session.jitter = None;
+}
+
+/// PCI vendor ids.
+const AMD: u32 = 0x1002;
+const NVIDIA: u32 = 0x10de;
+
+/// The host card's vendor, by the card's own id (`crate::realcard`): AMD's, NVIDIA's, or 0 for
+/// any other; `None` before the device is made.
+fn host_vendor() -> Option<u32> {
+    static VENDOR: OnceLock<u32> = OnceLock::new();
+    if let Some(&v) = VENDOR.get() {
+        return Some(v);
     }
     let host = crate::host::host_if_initialized()?;
-    Some(*AMD.get_or_init(|| host.is_amd()))
+    Some(*VENDOR.get_or_init(|| if host.is_amd() { AMD } else if host.is_nvidia() { NVIDIA } else { 0 }))
+}
+
+/// [`offered`] for a card of `vendor`: AMD's only.
+pub(crate) fn offered_for(vendor: Option<u32>) -> bool {
+    vendor == Some(AMD)
 }
 
 /// Whether the row is shown at all: on an AMD card only (never on NVIDIA's or Intel's, nor
 /// before the device is made).
 pub fn offered() -> bool {
-    amd_host() == Some(true)
+    offered_for(host_vendor())
 }
 
-/// Whether the G-buffer's passes are followed for it this run: asked for, on an RX 9000 card.
+/// [`tracking`] from its parts: asked for, on an AMD card, and nothing keeping it from running.
+pub(crate) fn tracking_for(requested: bool, amd: bool, unused: Option<Unused>) -> bool {
+    requested && amd && unused.is_none()
+}
+
+/// Whether the G-buffer's passes are followed for it this run: asked for, on an AMD card where it
+/// runs (RX 9000, FSR upscaling, the library there, not refused).
 pub(crate) fn tracking() -> bool {
-    requested() && crate::amdgen::host() == Some(crate::amdgen::AmdGen::Rdna4) && offered()
+    // The request first: off (the default) is one atomic load and nothing else.
+    requested() && tracking_for(true, offered(), unused())
 }
 
 /// Why it does nothing as things stand.
@@ -341,19 +379,26 @@ pub(crate) fn srv_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
-// --- The prepass -----------------------------------------------------------------
+// --- The prepass and the remodulation ------------------------------------------------
+
+/// Below this, a channel of the albedo is taken as no albedo: the colour goes to the library as it
+/// is and comes back as it is (the same test both ways, so a pixel the library passes through is
+/// given back exactly).
+pub(crate) const ALBEDO_LEAST: f32 = 0.01;
 
 const PREP_HLSL: &str = r#"
 cbuffer Prep : register(b0)
 {
     uint Width;
     uint Height;
-    uint MvWidth;
+    uint MvWidth;      // the vectors' extent in use (render, or output for vectors at the output's size)
     uint MvHeight;
     float2 MvToUv;
     uint HavePrev;
-    uint Pad;
-    float4 DepthCoef; // P32, P33, P23, P22 of the view-to-clip matrix (row vectors)
+    float AlbedoLeast;
+    float4 DepthCoef;  // P32, P33, P23, P22 of the view-to-clip matrix (row vectors)
+    float2 JitterUv;   // taken off the vectors: the jitter's change in UV (vectors made with jitter)
+    float2 Pad;
 };
 
 Texture2D<float> tDepth : register(t0);
@@ -362,14 +407,17 @@ Texture2D<float4> tNormals : register(t2);   // world normal, roughness in w
 Texture2D<float4> tDiffuse : register(t3);   // linear diffuse albedo
 Texture2D<float4> tSpecular : register(t4);  // linear specular albedo
 Texture2D<float> tPrevDepth : register(t5);  // the previous frame's linear depth
+Texture2D<float4> tColor : register(t6);     // the colour the title hands its upscaler
 
 RWTexture2D<float> uDepth : register(u0);
 RWTexture2D<float4> uMotion : register(u1);
 RWTexture2D<float4> uNormals : register(u2);
 RWTexture2D<float4> uAlbedo : register(u3);
+RWTexture2D<float4> uLight : register(u4);   // the colour without the albedo
 
 static const float FAR = 3.0e38;
 static const float DELTA_MOST = 60000.0;
+static const float HALF_MOST = 65504.0;
 
 float linear_depth(float d)
 {
@@ -406,7 +454,7 @@ void main(uint3 id : SV_DispatchThreadID)
     uDepth[id.xy] = z;
 
     uint2 mc = min((id.xy * uint2(MvWidth, MvHeight)) / uint2(Width, Height), uint2(MvWidth - 1, MvHeight - 1));
-    float2 mv = tVectors.Load(int3(mc, 0)).xy * MvToUv;
+    float2 mv = tVectors.Load(int3(mc, 0)).xy * MvToUv - JitterUv;
     if (any(isnan(mv)) || any(isinf(mv)))
     {
         mv = float2(0.0, 0.0);
@@ -429,6 +477,45 @@ void main(uint3 id : SV_DispatchThreadID)
 
     float3 albedo = saturate(tDiffuse.Load(c).rgb + tSpecular.Load(c).rgb);
     uAlbedo[id.xy] = float4(albedo, 1.0);
+
+    // The light alone: the colour over the albedo, channel by channel, where there is albedo.
+    float3 color = tColor.Load(c).rgb;
+    if (any(isnan(color)) || any(isinf(color)))
+    {
+        color = float3(0.0, 0.0, 0.0);
+    }
+    float3 light = albedo >= AlbedoLeast ? color / max(albedo, AlbedoLeast) : color;
+    uLight[id.xy] = float4(min(max(light, 0.0), HALF_MOST), 1.0);
+}
+"#;
+
+const REMOD_HLSL: &str = r#"
+cbuffer Remod : register(b0)
+{
+    uint Width;
+    uint Height;
+    float AlbedoLeast;
+    uint Pad;
+};
+
+Texture2D<float4> tLight : register(t0);   // the library's output: the light, denoised
+Texture2D<float4> tAlbedo : register(t1);  // the prepass's albedo
+
+RWTexture2D<float4> uColor : register(u0); // the colour FSR upscales
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= Width || id.y >= Height)
+    {
+        return;
+    }
+    int3 c = int3(id.xy, 0);
+    float3 light = tLight.Load(c).rgb;
+    float3 albedo = tAlbedo.Load(c).rgb;
+    // The same test as the prepass's: where it divided, multiply back; elsewhere as it came.
+    float3 color = albedo >= AlbedoLeast ? light * max(albedo, AlbedoLeast) : light;
+    uColor[id.xy] = float4(color, 1.0);
 }
 "#;
 
@@ -442,20 +529,29 @@ pub(crate) struct PrepConstants {
     pub mv_height: u32,
     pub mv_to_uv: [f32; 2],
     pub have_prev: u32,
-    pub pad: u32,
+    pub albedo_least: f32,
     pub depth_coef: [f32; 4],
+    pub jitter_uv: [f32; 2],
+    pub pad: [f32; 2],
 }
 
-const PREP_DWORDS: u32 = (std::mem::size_of::<PrepConstants>() / 4) as u32;
-const PREP_SRVS: u32 = 6;
-const PREP_UAVS: u32 = 4;
-const PREP_PER_SLOT: u32 = PREP_SRVS + PREP_UAVS;
-/// Ring slots of the prepass's views: more than the frames in flight.
-const PREP_SLOTS: u32 = 16;
-const PREP_GROUP: u32 = 8;
+/// The remodulation's constants (`cbuffer Remod`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RemodConstants {
+    pub width: u32,
+    pub height: u32,
+    pub albedo_least: f32,
+    pub pad: u32,
+}
 
-/// The prepass's root signature, pipeline and its own views.
-pub(crate) struct Prep {
+/// Ring slots of a pass's views: more than the frames in flight.
+const SLOTS: u32 = 16;
+const GROUP: u32 = 8;
+
+/// A compute pass of the layer's: root signature (constants, then one table of views), pipeline
+/// and its own shader-visible views.
+pub(crate) struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -463,35 +559,38 @@ pub(crate) struct Prep {
     next: AtomicU32,
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
+    srvs: u32,
+    uavs: u32,
+    dwords: u32,
 }
 
 // SAFETY: D3D12 device objects are free-threaded.
-unsafe impl Send for Prep {}
+unsafe impl Send for Pass {}
 // SAFETY: as above.
-unsafe impl Sync for Prep {}
+unsafe impl Sync for Pass {}
 
-impl Prep {
-    pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Prep> {
+impl Pass {
+    fn new(device: &ID3D12Device, hlsl: &str, srvs: u32, uavs: u32, dwords: u32) -> windows::core::Result<Pass> {
         use windows::core::s;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: PREP_SRVS,
+                NumDescriptors: srvs,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
             },
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                NumDescriptors: PREP_UAVS,
+                NumDescriptors: uavs,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
-                OffsetInDescriptorsFromTableStart: PREP_SRVS,
+                OffsetInDescriptorsFromTableStart: srvs,
             },
         ];
         let params = [
-            crate::host::root_param_constants(0, PREP_DWORDS),
+            crate::host::root_param_constants(0, dwords),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -510,9 +609,9 @@ impl Prep {
             pStaticSamplers: std::ptr::null(),
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        let code = crate::host::compile(PREP_HLSL, s!("main"), s!("cs_5_1"))?;
+        let code = crate::host::compile(hlsl, s!("main"), s!("cs_5_1"))?;
         // SAFETY: the descriptions point at live locals; the blob's bytes are read before it is
-        // dropped; the root signature lives in `Prep`.
+        // dropped; the root signature lives in `Pass`.
         unsafe {
             let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
@@ -526,11 +625,11 @@ impl Prep {
             })?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: PREP_SLOTS * PREP_PER_SLOT,
+                NumDescriptors: SLOTS * (srvs + uavs),
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
-            Ok(Prep {
+            Ok(Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
@@ -538,33 +637,47 @@ impl Prep {
                 next: AtomicU32::new(0),
                 root,
                 pipeline,
+                srvs,
+                uavs,
+                dwords,
             })
         }
     }
 
-    /// Records the prepass into `cmd`: `srvs` the depth, the motion vectors, the unpacked
-    /// normals, diffuse and specular albedo and the previous linear depth, each readable by
-    /// compute; `uavs` the linear depth, motion, normals and albedo it writes, each in a layout
-    /// that takes unordered access. No barrier: the caller's.
-    pub(crate) fn record(
+    /// The prepass: depth, vectors, normals, diffuse and specular albedo, previous depth, colour in;
+    /// linear depth, motion, normals, albedo and the light out.
+    pub(crate) fn prepass(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        Pass::new(device, PREP_HLSL, 7, 5, (std::mem::size_of::<PrepConstants>() / 4) as u32)
+    }
+
+    /// The remodulation: the denoised light and the albedo in, the colour out.
+    pub(crate) fn remodulation(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        Pass::new(device, REMOD_HLSL, 2, 1, (std::mem::size_of::<RemodConstants>() / 4) as u32)
+    }
+
+    /// Records the pass into `cmd` over `size`: `srvs` each readable by compute, `uavs` each in a
+    /// layout that takes unordered access. No barrier: the caller's.
+    pub(crate) fn record<C: Copy>(
         &self,
         device: &ID3D12Device,
         cmd: &ID3D12GraphicsCommandList,
-        srvs: [&ID3D12Resource; 6],
-        uavs: [&ID3D12Resource; 4],
-        constants: &PrepConstants,
+        srvs: &[&ID3D12Resource],
+        uavs: &[&ID3D12Resource],
+        constants: &C,
+        size: [u32; 2],
     ) {
-        let slot = self.next.fetch_add(1, Relaxed) % PREP_SLOTS;
-        let base = slot * PREP_PER_SLOT;
+        debug_assert_eq!((srvs.len() as u32, uavs.len() as u32), (self.srvs, self.uavs), "the pass's views");
+        debug_assert_eq!(std::mem::size_of::<C>() as u32, self.dwords * 4, "the pass's constants");
+        let per = self.srvs + self.uavs;
+        let base = (self.next.fetch_add(1, Relaxed) % SLOTS) * per;
         let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + ((base + i) * self.step) as usize };
         // SAFETY: live resources and a heap of ours; each slot is written only when its turn of
         // the ring comes back, by then the list that read it is done (more slots than frames in
         // flight).
         unsafe {
             for (i, texture) in srvs.iter().enumerate() {
-                let format = srv_format(texture.GetDesc().Format);
                 let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: format,
+                    Format: srv_format(texture.GetDesc().Format),
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -579,31 +692,97 @@ impl Prep {
                     ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
                 };
-                device.CreateUnorderedAccessView(*texture, None::<&ID3D12Resource>, Some(&view), cpu(PREP_SRVS + i as u32));
+                device.CreateUnorderedAccessView(*texture, None::<&ID3D12Resource>, Some(&view), cpu(self.srvs + i as u32));
             }
             cmd.SetDescriptorHeaps(&[Some(self.views.clone())]);
             cmd.SetComputeRootSignature(&self.root);
             cmd.SetPipelineState(&self.pipeline);
-            cmd.SetComputeRoot32BitConstants(0, PREP_DWORDS, (constants as *const PrepConstants).cast(), 0);
+            cmd.SetComputeRoot32BitConstants(0, self.dwords, (constants as *const C).cast(), 0);
             cmd.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(base * self.step) });
-            cmd.Dispatch(constants.width.div_ceil(PREP_GROUP), constants.height.div_ceil(PREP_GROUP), 1);
+            cmd.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         }
     }
 }
 
-fn prep(device: &ID3D12Device) -> Option<&'static Prep> {
-    static PREP: OnceLock<Option<Prep>> = OnceLock::new();
-    PREP.get_or_init(|| match Prep::new(device) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            tracing::warn!(error = %e, "FSR Ray Regeneration: the prepass could not be made; off for the run");
-            None
-        }
-    })
-    .as_ref()
+/// The two passes, made once.
+fn passes(device: &ID3D12Device) -> Option<&'static (Pass, Pass)> {
+    static PASSES: OnceLock<Option<(Pass, Pass)>> = OnceLock::new();
+    PASSES
+        .get_or_init(|| match (Pass::prepass(device), Pass::remodulation(device)) {
+            (Ok(p), Ok(r)) => Some((p, r)),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, "FSR Ray Regeneration: its passes could not be made; off for the run");
+                None
+            }
+        })
+        .as_ref()
+}
+
+/// What takes the vectors' jitter off: the change of the jitter from the last frame to this one,
+/// in UV, for vectors made with it (`MV_JITTERED`); none otherwise or without the last frame's.
+/// A still point's jittered vector is `(last - now) / render` (pixels as the jitter is given, the
+/// picture's y down, as FSR takes both).
+pub(crate) fn jitter_uv(jittered: bool, last: Option<[f32; 2]>, now: [f32; 2], render: [u32; 2]) -> [f32; 2] {
+    match (jittered, last) {
+        (true, Some(last)) => std::array::from_fn(|i| (last[i] - now[i]) / render[i].max(1) as f32),
+        _ => [0.0; 2],
+    }
 }
 
 // --- The library's context and the textures ----------------------------------------
+
+/// `ffxQueryDescDenoiserGetDefaultKeyValue`.
+#[repr(C)]
+struct DefaultKeyValue {
+    header: Header,
+    key: u64,
+    count: u64,
+    data: *mut c_void,
+}
+
+/// `ffxConfigureDescDenoiserKeyValue`.
+#[repr(C)]
+struct ConfigureKeyValue {
+    header: Header,
+    key: u64,
+    count: u64,
+    data: *const c_void,
+}
+
+/// `ffxQueryDescDenoiserGetGPUMemoryUsage`.
+#[repr(C)]
+struct GpuMemory {
+    header: Header,
+    device: *mut c_void,
+    max_render: [u32; 2],
+    signal_flags: u32,
+    checkerboard_flags: u32,
+    flags: u32,
+    /// `FfxApiEffectMemoryUsage`: total, aliasable.
+    usage: *mut [u64; 2],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<DefaultKeyValue>() == 40);
+    assert!(std::mem::size_of::<ConfigureKeyValue>() == 40);
+    assert!(std::mem::offset_of!(GpuMemory, usage) == 48);
+};
+
+/// `FFX_API_CONFIGURE_DENOISER_KEY_MAX_RADIANCE`, `..._RADIANCE_CLIP_STD_K`.
+const KEY_MAX_RADIANCE: u64 = 3;
+const KEY_RADIANCE_CLIP_STD_K: u64 = 4;
+/// The largest half float: the light given is held under it.
+pub(crate) const HALF_MOST: f32 = 65504.0;
+
+/// The ceiling to give the library's radiance clamp: its own where it is already at the light's
+/// own ceiling (or it said none), else the light's ceiling, so that no headlight, neon or sun the
+/// title drew is cut down.
+pub(crate) fn radiance_ceiling(default: Option<f32>) -> Option<f32> {
+    match default {
+        Some(d) if d.is_finite() && d < HALF_MOST => Some(HALF_MOST),
+        _ => None,
+    }
+}
 
 /// A context of AMD's library; destroyed when the last list that used it is done.
 struct Denoiser {
@@ -645,7 +824,65 @@ impl Denoiser {
         if code != ffx::OK || context.is_null() {
             return Err(format!("AMD's library refused the context (code {code})"));
         }
-        Ok(Denoiser { api, context: Mutex::new(context), max })
+        let made = Denoiser { api, context: Mutex::new(context), max };
+        made.settle(backend.device);
+        Ok(made)
+    }
+
+    /// One of the library's own settings for its context.
+    fn default_of(&self, ctx: &mut ffx::Context, key: u64) -> Option<f32> {
+        let mut value = 0f32;
+        let mut q = DefaultKeyValue {
+            header: Header::new(ffx::QUERY_DENOISER_DEFAULT_KEYVALUE),
+            key,
+            count: 1,
+            data: (&raw mut value).cast(),
+        };
+        // SAFETY: the library's query on its context, writing one float.
+        (unsafe { (self.api.query)(ctx, &mut q.header) } == ffx::OK).then_some(value)
+    }
+
+    /// Says the context's card memory and its radiance settings, and lifts its radiance ceiling
+    /// to the light's ([`radiance_ceiling`]).
+    fn settle(&self, device: *mut c_void) {
+        let mut ctx = self.context.lock().unwrap_or_else(|e| e.into_inner());
+        let mut usage = [0u64; 2];
+        let mut q = GpuMemory {
+            header: Header::new(ffx::QUERY_DENOISER_GPU_MEMORY),
+            device,
+            max_render: self.max,
+            signal_flags: SIGNAL_DIRECT_DIFFUSE,
+            checkerboard_flags: 0,
+            flags: 0,
+            usage: &mut usage,
+        };
+        // SAFETY: the library's query on its context, writing two numbers.
+        let memory = (unsafe { (self.api.query)(&mut *ctx, &mut q.header) } == ffx::OK).then_some(usage);
+        let max_radiance = self.default_of(&mut ctx, KEY_MAX_RADIANCE);
+        let clip_k = self.default_of(&mut ctx, KEY_RADIANCE_CLIP_STD_K);
+        let lifted = radiance_ceiling(max_radiance).filter(|&ceiling| {
+            let c = ConfigureKeyValue {
+                header: Header::new(ffx::CONFIGURE_DENOISER_KEYVALUE),
+                key: KEY_MAX_RADIANCE,
+                count: 1,
+                data: (&raw const ceiling).cast(),
+            };
+            // SAFETY: the library's configure on its context, reading one float.
+            unsafe { (self.api.configure)(&mut *ctx, &c.header) == ffx::OK }
+        });
+        let versions: Vec<String> =
+            ffx::versions(ffx::Library::Amd, ffx::CREATE_DENOISER).into_iter().map(|(_, name)| name).collect();
+        tracing::info!(
+            size = format_args!("{}x{}", self.max[0], self.max[1]),
+            versions = %versions.join(", "),
+            context_mb = memory.map(|u| (u[0] >> 20) as i64).unwrap_or(-1),
+            aliasable_mb = memory.map(|u| (u[1] >> 20) as i64).unwrap_or(-1),
+            max_radiance = ?max_radiance,
+            radiance_clip_std_k = ?clip_k,
+            max_radiance_given = ?lifted,
+            "FSR Ray Regeneration: context made (direct diffuse signal on the light without the albedo, before FSR \
+             upscales)"
+        );
     }
 }
 
@@ -658,9 +895,16 @@ struct Textures {
     motion: ID3D12Resource,
     normals: ID3D12Resource,
     albedo: ID3D12Resource,
-    /// The denoised picture FSR upscales.
+    /// The colour without the albedo, given to the library.
+    light: ID3D12Resource,
+    /// The library's output, the light denoised.
     output: ID3D12Resource,
+    /// The light times the albedo again: what FSR upscales.
+    color: ID3D12Resource,
 }
+
+/// Bytes a pixel of [`Textures`]: two R32 and six RGBA16F.
+pub(crate) const TEXTURE_BYTES_PER_PIXEL: u64 = 2 * 4 + 6 * 8;
 
 fn texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
@@ -695,14 +939,23 @@ fn texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option
 
 impl Textures {
     fn make(device: &ID3D12Device, size: [u32; 2]) -> Option<Textures> {
-        Some(Textures {
+        let half = |device| texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        let made = Textures {
             size,
             depth: [texture(device, size, DXGI_FORMAT_R32_FLOAT)?, texture(device, size, DXGI_FORMAT_R32_FLOAT)?],
-            motion: texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
-            normals: texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
-            albedo: texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
-            output: texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
-        })
+            motion: half(device)?,
+            normals: half(device)?,
+            albedo: half(device)?,
+            light: half(device)?,
+            output: half(device)?,
+            color: half(device)?,
+        };
+        tracing::info!(
+            size = format_args!("{}x{}", size[0], size[1]),
+            textures_mb = (u64::from(size[0]) * u64::from(size[1]) * TEXTURE_BYTES_PER_PIXEL) >> 20,
+            "FSR Ray Regeneration: the layer's textures made"
+        );
+        Some(made)
     }
 }
 
@@ -717,16 +970,29 @@ struct Session {
     frame_index: u32,
     /// The camera's world position in the last frame denoised.
     camera: Option<[f32; 3]>,
+    /// The last frame's jitter, in pixels.
+    jitter: Option<[f32; 2]>,
+    /// The library's dispatches that failed in a row.
+    failures: u32,
 }
 
-static SESSION: Mutex<Session> =
-    Mutex::new(Session { denoiser: None, textures: None, turn: 0, history: false, frame_index: 0, camera: None });
+static SESSION: Mutex<Session> = Mutex::new(Session {
+    denoiser: None,
+    textures: None,
+    turn: 0,
+    history: false,
+    frame_index: 0,
+    camera: None,
+    jitter: None,
+    failures: 0,
+});
+
+/// The library's dispatches that may fail in a row before it is given up for the run.
+const FAILURES_MOST: u32 = 30;
 
 /// One upscaler dispatch's inputs, all on its list, readable by compute where they stand.
 pub(crate) struct Inputs<'a> {
     pub color: &'a ID3D12Resource,
-    /// The state the colour is described in to AMD's library (as FSR's dispatch states it).
-    pub color_state: u32,
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
     pub targets: Option<crate::gbuffer::FrameTargets>,
@@ -734,6 +1000,7 @@ pub(crate) struct Inputs<'a> {
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
     pub vectors_at_output: bool,
+    pub vectors_jittered: bool,
     pub jitter: [f32; 2],
     pub planes: [f32; 2],
     pub fov: f32,
@@ -754,11 +1021,42 @@ fn barrier(texture: &ID3D12Resource, sync: [u32; 2], access: [u32; 2], layout: [
 const SYNC_COMPUTE: u32 = 0x80;
 const LAYOUT_SHADER_RESOURCE: u32 = 6;
 
-/// Runs the prepass and AMD's library on `list` where FSR's dispatch stands, with FSR's inputs:
-/// the denoised picture, left in the common layout, for FSR to upscale in place of the colour;
-/// `None` where it did not run this frame (the colour goes to FSR as it is).
+/// The barriers that take `written` from the common layout to unordered access and `read` to
+/// shader reading, and the ones back.
+fn around(written: &[&ID3D12Resource], read: &[&ID3D12Resource]) -> [Vec<crate::barriers::Texture>; 2] {
+    let to = written
+        .iter()
+        .map(|t| barrier(t, [SYNC_ALL, SYNC_COMPUTE], [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS], [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS]))
+        .chain(read.iter().map(|t| {
+            barrier(t, [SYNC_ALL, SYNC_COMPUTE], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE], [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE])
+        }))
+        .collect();
+    let back = written
+        .iter()
+        .map(|t| barrier(t, [SYNC_COMPUTE, SYNC_ALL], [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON], [LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON]))
+        .chain(read.iter().map(|t| {
+            barrier(t, [SYNC_COMPUTE, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON])
+        }))
+        .collect();
+    [to, back]
+}
+
+/// Runs the prepass, AMD's library and the remodulation on `list` where FSR's dispatch stands,
+/// with FSR's inputs: the picture for FSR to upscale in place of the colour, left in the common
+/// layout; `None` where it did not run this frame (the colour goes to FSR as it is).
 pub(crate) fn run(list: &HostList, state: &mut crate::draw::State, i: &Inputs<'_>) -> Option<ID3D12Resource> {
-    if !requested() || unused().is_some() {
+    if !requested() {
+        return None;
+    }
+    if unused().is_some() {
+        // A refusal, or the library gone from beside the loader: nothing kept for it.
+        let busy = {
+            let s = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+            s.denoiser.is_some() || s.textures.is_some()
+        };
+        if busy {
+            release();
+        }
         return None;
     }
     let _zone = clancy_tracy::zone!("upscaler: FSR Ray Regeneration");
@@ -778,7 +1076,7 @@ pub(crate) fn run(list: &HostList, state: &mut crate::draw::State, i: &Inputs<'_
         return None;
     };
     let device = &host.device;
-    let prep = prep(device)?;
+    let (prep, remod) = passes(device)?;
 
     let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     // The context: made at the first frame, again for a larger render size.
@@ -787,10 +1085,6 @@ pub(crate) fn run(list: &HostList, state: &mut crate::draw::State, i: &Inputs<'_
         session.denoiser = None;
         match Denoiser::make(api, i.render) {
             Ok(d) => {
-                tracing::info!(
-                    size = format_args!("{}x{}", i.render[0], i.render[1]),
-                    "FSR Ray Regeneration: context made (direct diffuse signal, before FSR upscales)"
-                );
                 session.denoiser = Some(Arc::new(d));
                 session.history = false;
             }
@@ -818,50 +1112,33 @@ pub(crate) fn run(list: &HostList, state: &mut crate::draw::State, i: &Inputs<'_
     let reset = i.reset || !session.history;
     let turn = session.turn;
     let (now_depth, last_depth) = (&textures.depth[turn], &textures.depth[1 - turn]);
+    // The extent the vectors are given over (a texture larger than that holds them in a corner).
     let extent = if i.vectors_at_output { i.upscale } else { i.render };
-    // SAFETY: a live resource.
-    let mv_desc = unsafe { i.vectors.GetDesc() };
     let constants = PrepConstants {
         width: i.render[0],
         height: i.render[1],
-        mv_width: (mv_desc.Width as u32).max(1),
-        mv_height: mv_desc.Height.max(1),
+        mv_width: extent[0].max(1),
+        mv_height: extent[1].max(1),
         mv_to_uv: vectors_to_uv(i.vectors_scale, extent),
         have_prev: u32::from(!reset),
-        pad: 0,
+        albedo_least: ALBEDO_LEAST,
         depth_coef: depth_coefficients(&projection),
+        jitter_uv: jitter_uv(i.vectors_jittered, session.jitter.filter(|_| !reset), i.jitter, i.render),
+        pad: [0.0; 2],
     };
-    let written = [now_depth, &textures.motion, &textures.normals, &textures.albedo];
-    let to_write: Vec<_> = written
-        .iter()
-        .map(|t| barrier(t, [SYNC_ALL, SYNC_COMPUTE], [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS], [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS]))
-        .chain(std::iter::once(barrier(
-            last_depth,
-            [SYNC_ALL, SYNC_COMPUTE],
-            [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
-            [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE],
-        )))
-        .collect();
-    let to_common: Vec<_> = written
-        .iter()
-        .map(|t| barrier(t, [SYNC_COMPUTE, SYNC_ALL], [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON], [LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON]))
-        .chain(std::iter::once(barrier(
-            last_depth,
-            [SYNC_COMPUTE, SYNC_ALL],
-            [ACCESS_SHADER_RESOURCE, ACCESS_COMMON],
-            [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON],
-        )))
-        .collect();
+    let written = [now_depth, &textures.motion, &textures.normals, &textures.albedo, &textures.light];
+    let [to, back] = around(&written, &[last_depth]);
     crate::cardzones::own(list, "layer: FSR Ray Regeneration");
-    crate::barriers::record_textures(&list.list, &to_write);
+    crate::barriers::record_textures(&list.list, &to);
     prep.record(
         device,
         &list.list,
-        [i.depth, i.vectors, &unpacked.normals, &unpacked.diffuse_albedo, &unpacked.specular_albedo, last_depth],
-        written,
+        &[i.depth, i.vectors, &unpacked.normals, &unpacked.diffuse_albedo, &unpacked.specular_albedo, last_depth, i.color],
+        &written,
         &constants,
+        i.render,
     );
-    crate::barriers::record_textures(&list.list, &to_common);
+    crate::barriers::record_textures(&list.list, &back);
     crate::gbuffer::finish_unpack_barriers(list, &unpacked);
 
     let position = camera_position(&view);
@@ -872,7 +1149,7 @@ pub(crate) fn run(list: &HostList, state: &mut crate::draw::State, i: &Inputs<'_
     let mut signal = DispatchSignal {
         header: Header::new(ffx::DISPATCH_DENOISER_DIRECT_DIFFUSE),
         signal: Signal {
-            input: ffx::resource(i.color, i.color_state),
+            input: ffx::resource(&textures.light, STATE_COMMON),
             output: ffx::resource(&textures.output, STATE_COMMON),
             checkerboard_origin: 0,
         },
@@ -885,7 +1162,7 @@ pub(crate) fn run(list: &HostList, state: &mut crate::draw::State, i: &Inputs<'_
         normals: ffx::resource(&textures.normals, STATE_COMMON),
         specular_albedo: ffx::Resource::NONE,
         diffuse_albedo: ffx::resource(&textures.albedo, STATE_COMMON),
-        // The prepass writes the motion in UV and the depth's change as it is.
+        // The prepass writes the motion in UV, the jitter taken off, and the depth's change as it is.
         motion_vector_scale: [1.0, 1.0, 1.0],
         jitter: i.jitter,
         camera_delta,
@@ -903,25 +1180,51 @@ pub(crate) fn run(list: &HostList, state: &mut crate::draw::State, i: &Inputs<'_
         // through the call.
         unsafe { (api.dispatch)(&mut *context, &desc.header) }
     };
+    let ran = code == ffx::OK;
+    if ran {
+        // The light denoised, times the albedo again (the same test as the prepass's).
+        let [to, back] = around(&[&textures.color], &[&textures.output, &textures.albedo]);
+        crate::barriers::record_textures(&list.list, &to);
+        let constants = RemodConstants { width: i.render[0], height: i.render[1], albedo_least: ALBEDO_LEAST, pad: 0 };
+        remod.record(device, &list.list, &[&textures.output, &textures.albedo], &[&textures.color], &constants, i.render);
+        crate::barriers::record_textures(&list.list, &back);
+    }
     state.after_foreign(list);
-    for t in [&textures.depth[0], &textures.depth[1], &textures.motion, &textures.normals, &textures.albedo, &textures.output] {
+    for t in [
+        &textures.depth[0],
+        &textures.depth[1],
+        &textures.motion,
+        &textures.normals,
+        &textures.albedo,
+        &textures.light,
+        &textures.output,
+        &textures.color,
+    ] {
         list.keep(t);
     }
     list.hold(Box::new(denoiser));
-    if code != ffx::OK {
+    if !ran {
+        session.history = false;
+        session.failures += 1;
+        SKIPPED.fetch_add(1, Relaxed);
+        SKIPPED_LAST.store(true, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(code, "FSR Ray Regeneration: AMD's library did not record the frame (said once); FSR gets the title's colour");
         }
-        session.history = false;
-        SKIPPED.fetch_add(1, Relaxed);
-        SKIPPED_LAST.store(true, Relaxed);
+        if session.failures >= FAILURES_MOST {
+            let why = format!("AMD's library did not record {FAILURES_MOST} frames in a row (code {code})");
+            tracing::warn!(why, "FSR Ray Regeneration: off for the run");
+            let _ = REFUSED.set(why);
+        }
         return None;
     }
+    session.failures = 0;
     session.frame_index = session.frame_index.wrapping_add(1);
     session.turn = 1 - turn;
     session.history = true;
     session.camera = Some(position);
+    session.jitter = Some(i.jitter);
     SKIPPED_LAST.store(false, Relaxed);
     if DENOISED.fetch_add(1, Relaxed) == 0 {
         tracing::info!(
@@ -929,7 +1232,25 @@ pub(crate) fn run(list: &HostList, state: &mut crate::draw::State, i: &Inputs<'_
             "FSR Ray Regeneration: first frame denoised before FSR upscales it"
         );
     }
-    Some(textures.output.clone())
+    Some(textures.color.clone())
+}
+
+/// Whether AMD's library is in the process: said at the loader's start where nobody asked for it
+/// (`crate::ffx`), as a check that nothing loads it without the row or the variable.
+pub(crate) fn library_loaded() -> bool {
+    let wide: Vec<u16> = LIBRARY.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a NUL-ended name; only looks up a module already loaded, takes no reference.
+    !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(wide.as_ptr()) }.is_null()
+}
+
+/// After the loader's start: a warning where AMD's library was loaded with nobody asking for it.
+pub(crate) fn check_not_loaded() {
+    if !requested() && library_loaded() {
+        tracing::warn!(
+            library = LIBRARY,
+            "FSR Ray Regeneration: AMD's library is in the process although nobody asked for it (FSR's loader loaded it)"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1038,11 +1359,59 @@ mod tests {
     }
 
     #[test]
-    fn the_prepass_compiles() {
+    fn both_passes_compile() {
         use windows::core::s;
-        let code = crate::host::compile(PREP_HLSL, s!("main"), s!("cs_5_1")).expect("the prepass compiles");
-        assert!(!code.is_empty());
-        assert_eq!(PREP_DWORDS, 12);
+        for hlsl in [PREP_HLSL, REMOD_HLSL] {
+            let code = crate::host::compile(hlsl, s!("main"), s!("cs_5_1")).expect("the pass compiles");
+            assert!(!code.is_empty());
+        }
+        assert_eq!(std::mem::size_of::<PrepConstants>(), 16 * 4);
+        assert_eq!(std::mem::size_of::<RemodConstants>(), 4 * 4);
+    }
+
+    #[test]
+    fn the_row_is_offered_on_amd_cards_only() {
+        assert!(offered_for(Some(0x1002)));
+        assert!(!offered_for(Some(0x10de)), "NVIDIA");
+        assert!(!offered_for(Some(0x8086)), "Intel");
+        assert!(!offered_for(Some(0)), "another");
+        assert!(!offered_for(None), "before the device");
+    }
+
+    #[test]
+    fn nothing_is_followed_without_the_request() {
+        // Off (the default): no G-buffer pass is followed, whatever the card.
+        assert!(!tracking_for(false, true, None));
+        assert!(!tracking_for(false, false, None));
+        // Asked for: only on an AMD card where it runs.
+        assert!(tracking_for(true, true, None));
+        assert!(!tracking_for(true, false, None));
+        for why in [Unused::Card, Unused::Upscaler, Unused::Library, Unused::Refused] {
+            assert!(!tracking_for(true, true, Some(why)), "{why:?}");
+        }
+    }
+
+    #[test]
+    fn the_row_wins_over_the_variable_once_touched_and_off_is_the_default() {
+        assert!(!wants(WANT_UNSET, || false), "the default: off");
+        assert!(wants(WANT_UNSET, || true));
+        assert!(!wants(WANT_OFF, || true));
+        assert!(wants(WANT_ON, || false));
+    }
+
+    #[test]
+    fn jittered_vectors_lose_the_change_of_the_jitter() {
+        assert_eq!(jitter_uv(true, Some([0.5, -0.25]), [-0.5, 0.25], [100, 50]), [0.01, -0.01]);
+        assert_eq!(jitter_uv(false, Some([0.5, -0.25]), [-0.5, 0.25], [100, 50]), [0.0, 0.0]);
+        assert_eq!(jitter_uv(true, None, [-0.5, 0.25], [100, 50]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_radiance_ceiling_is_lifted_to_the_lights_own() {
+        assert_eq!(radiance_ceiling(Some(10.0)), Some(HALF_MOST));
+        assert_eq!(radiance_ceiling(Some(HALF_MOST)), None);
+        assert_eq!(radiance_ceiling(Some(f32::INFINITY)), None);
+        assert_eq!(radiance_ceiling(None), None);
     }
 
     /// The prepass on WARP: linear depth, motion in UV with the depth's change, octahedral normals
@@ -1186,7 +1555,8 @@ mod tests {
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("WARP device");
                 device.expect("device")
             };
-            let prep = Prep::new(&device).expect("the prepass");
+            let prep = Pass::prepass(&device).expect("the prepass");
+            let remod = Pass::remodulation(&device).expect("the remodulation");
             let p = super::reversed(0.1, Some(5000.0));
             let coef = depth_coefficients(&p);
             let n = (W * H) as usize;
@@ -1198,8 +1568,10 @@ mod tests {
             // Every texel moves a quarter of the picture right (in pixels times the scale 2).
             let vectors: Vec<f32> = (0..n).flat_map(|_| [0.5f32, 0.0]).collect();
             let normals: Vec<f32> = (0..n).flat_map(|i| if i == 0 { [0.0f32, 0.0, -2.0, 0.25] } else { [0.0, 1.0, 0.0, 0.5] }).collect();
-            let diffuse: Vec<f32> = (0..n).flat_map(|_| [0.2f32, 0.3, 0.9, 1.0]).collect();
-            let specular: Vec<f32> = (0..n).flat_map(|_| [0.04f32, 0.04, 0.3, 1.0]).collect();
+            // Texel 1 has no albedo: its colour goes through as it is.
+            let diffuse: Vec<f32> = (0..n).flat_map(|i| if i == 1 { [0.0f32; 4] } else { [0.2f32, 0.3, 0.9, 1.0] }).collect();
+            let specular: Vec<f32> = (0..n).flat_map(|i| if i == 1 { [0.0f32; 4] } else { [0.04f32, 0.04, 0.3, 1.0] }).collect();
+            let color: Vec<f32> = (0..n).flat_map(|_| [2.4f32, 0.68, 5.0, 1.0]).collect();
             // The last frame: everything 10 further away.
             let prev: Vec<f32> = (0..n).map(|i| view_z(i) - 10.0).collect();
 
@@ -1216,7 +1588,10 @@ mod tests {
                 let t_diffuse = input(&device, &list, &mut keep, DXGI_FORMAT_R32G32B32A32_FLOAT, 4, &diffuse);
                 let t_specular = input(&device, &list, &mut keep, DXGI_FORMAT_R32G32B32A32_FLOAT, 4, &specular);
                 let t_prev = input(&device, &list, &mut keep, DXGI_FORMAT_R32_FLOAT, 1, &prev);
-                let formats = [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT];
+                let t_color = input(&device, &list, &mut keep, DXGI_FORMAT_R32G32B32A32_FLOAT, 4, &color);
+                // Depth, motion, normals, albedo, light; then the remodulated colour.
+                let wide = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                let formats = [DXGI_FORMAT_R32_FLOAT, wide, wide, wide, wide, wide];
                 let outs: Vec<ID3D12Resource> =
                     formats.iter().map(|&f| tex(&device, f, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true)).collect();
                 let constants = PrepConstants {
@@ -1226,22 +1601,34 @@ mod tests {
                     mv_height: H,
                     mv_to_uv: vectors_to_uv([2.0, 2.0], [W, H]),
                     have_prev: 1,
-                    pad: 0,
+                    albedo_least: ALBEDO_LEAST,
                     depth_coef: coef,
+                    // The vectors carry 0.05 of the width of jitter change, taken off.
+                    jitter_uv: [0.05, 0.0],
+                    pad: [0.0; 2],
                 };
                 prep.record(
                     &device,
                     &list,
-                    [&t_depth, &t_vectors, &t_normals, &t_diffuse, &t_specular, &t_prev],
-                    [&outs[0], &outs[1], &outs[2], &outs[3]],
+                    &[&t_depth, &t_vectors, &t_normals, &t_diffuse, &t_specular, &t_prev, &t_color],
+                    &[&outs[0], &outs[1], &outs[2], &outs[3], &outs[4]],
                     &constants,
+                    [W, H],
                 );
+                // The library left out: the light straight back, times the albedo again.
+                let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                for o in [&outs[3], &outs[4]] {
+                    list.ResourceBarrier(&[transition(o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read)]);
+                }
+                let back_constants = RemodConstants { width: W, height: H, albedo_least: ALBEDO_LEAST, pad: 0 };
+                remod.record(&device, &list, &[&outs[4], &outs[3]], &[&outs[5]], &back_constants, [W, H]);
                 let backs: Vec<ID3D12Resource> = outs
                     .iter()
                     .map(|_| buffer(&device, D3D12_HEAP_TYPE_READBACK, u64::from(PITCH * H), D3D12_RESOURCE_STATE_COPY_DEST))
                     .collect();
-                for (o, (b, f)) in outs.iter().zip(backs.iter().zip(formats)) {
-                    list.ResourceBarrier(&[transition(o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                for (k, (o, (b, f))) in outs.iter().zip(backs.iter().zip(formats)).enumerate() {
+                    let from = if k == 3 || k == 4 { read } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+                    list.ResourceBarrier(&[transition(o, from, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     list.CopyTextureRegion(&location(b, f), 0, 0, 0, &whole(o), None);
                 }
                 list.Close().expect("close");
@@ -1251,7 +1638,7 @@ mod tests {
                 fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).expect("wait");
                 backs
                     .iter()
-                    .zip([1usize, 4, 4, 4])
+                    .zip([1usize, 4, 4, 4, 4, 4])
                     .map(|(b, channels)| {
                         let mut p = std::ptr::null_mut();
                         b.Map(0, None, Some(&mut p)).expect("map");
@@ -1271,8 +1658,8 @@ mod tests {
                 let z = out[0][i];
                 assert!(near(z, view_z(i), view_z(i).abs() * 1e-3), "texel {i}: depth {z}, wanted {}", view_z(i));
                 let m = &out[1][i * 4..i * 4 + 4];
-                // 0.5 pixel x scale 2 = 1 pixel = 0.25 of the width.
-                assert!(near(m[0], 0.25, 1e-5) && near(m[1], 0.0, 1e-6), "texel {i}: motion {m:?}");
+                // 0.5 pixel x scale 2 = 1 pixel = 0.25 of the width, less the jitter's 0.05.
+                assert!(near(m[0], 0.2, 1e-5) && near(m[1], 0.0, 1e-6), "texel {i}: motion {m:?}");
                 let to = if x + 1 < W as usize { Some(y * W as usize + x + 1) } else { None };
                 let want = to.map_or(0.0, |j| prev[j] - view_z(i));
                 assert!(near(m[2], want, 1e-2), "texel {i}: depth change {}, wanted {want}", m[2]);
@@ -1281,7 +1668,15 @@ mod tests {
                 let (oct, rough) = if i == 0 { ([1.0f32, 1.0], 0.25) } else { ([0.5f32, 1.0], 0.5) };
                 assert!(near(nr[0], oct[0], 1e-5) && near(nr[1], oct[1], 1e-5) && near(nr[2], rough, 1e-6), "texel {i}: normals {nr:?}");
                 let a = &out[3][i * 4..i * 4 + 4];
-                assert!(near(a[0], 0.24, 1e-5) && near(a[1], 0.34, 1e-5) && near(a[2], 1.0, 1e-6), "texel {i}: albedo {a:?}");
+                let albedo = if i == 1 { [0.0f32, 0.0, 0.0] } else { [0.24, 0.34, 1.0] };
+                assert!((0..3).all(|k| near(a[k], albedo[k], 1e-5)), "texel {i}: albedo {a:?}");
+                // The light: the colour over the albedo; as it is where there is none.
+                let l = &out[4][i * 4..i * 4 + 4];
+                let light = if i == 1 { [2.4f32, 0.68, 5.0] } else { [10.0, 2.0, 5.0] };
+                assert!((0..3).all(|k| near(l[k], light[k], light[k] * 1e-5)), "texel {i}: light {l:?}");
+                // And back: the colour again, exactly as it came.
+                let c = &out[5][i * 4..i * 4 + 4];
+                assert!((0..3).all(|k| near(c[k], color[i * 4 + k], color[i * 4 + k] * 1e-5)), "texel {i}: colour back {c:?}");
             }
         }
     }

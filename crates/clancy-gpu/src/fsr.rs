@@ -358,6 +358,11 @@ impl Drop for Runtime {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
         DESTROYED.fetch_add(1, Relaxed);
+        // FSR given up for another upscaler: Ray Regeneration's context and textures go too (a
+        // context made again for FSR itself, at a new size, keeps them).
+        if self.library == ffx::Library::Amd && crate::dlss::upscaler() != crate::dlss::FSR {
+            crate::rayregen::release();
+        }
     }
 }
 
@@ -808,7 +813,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             {
                 let inputs = crate::rayregen::Inputs {
                     color,
-                    color_state: d.resources[0].state,
                     depth,
                     vectors,
                     targets: gbuffer,
@@ -816,6 +820,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     upscale: title.upscale,
                     vectors_scale: title.vectors_scale,
                     vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                    vectors_jittered: ctx_flags & MV_JITTERED != 0,
                     jitter: title.jitter,
                     planes: title.planes,
                     fov: title.fov,
