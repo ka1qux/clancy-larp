@@ -112,6 +112,7 @@ pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 pub mod rayregen;
+pub mod nrnet;
 mod fsr4model;
 mod fsrfg;
 mod xefg;
