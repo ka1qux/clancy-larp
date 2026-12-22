@@ -283,8 +283,8 @@ pub fn loop_exit() -> bool {
 /// on after its limit, the loop around it enters it again with its count back at 0, and it runs
 /// to its limit again on each pass of the outer loop: the limits multiply (up to 4,096 x 4,096
 /// iterations a lane in a compute program), long enough for Windows to reset the card. A loop
-/// whose own branch goes straight back is not covered, as before. With it, a program that
-/// would run as lane pairs and has such a loop is not paired (the flag is each lane's own).
+/// whose own branch goes straight back is not covered, as before, nor a loop where the group
+/// meets, nor the lane-pairs form (two console lanes a host thread would share the flag).
 /// On unless `0`, `off`, `false` or `no`; nothing changes where [`loop_exit`] is off (Wine).
 /// Part of the translation: the shader cache keys on it when set ([`crate::LATER_SWITCHES`]).
 pub fn loop_stuck() -> bool {
