@@ -26,6 +26,11 @@ pub const WEATHER_VERSION: &str = "1";
 /// [`crate::play::distances_back_once`].
 pub const DISTANCES_VERSION: &str = "1";
 
+/// Motion blur, turned off by the suggestion (from 7) and the PS5 Pro profile before 2.0, is put back
+/// to the game's own once, for settings saved before (with no `effects_version`):
+/// [`crate::play::effects_back_once`].
+pub const EFFECTS_VERSION: &str = "1";
+
 /// The Ultimate Edition and the Vice City Pack are on by default since 2.0 (the owner's); settings
 /// saved before (with no `store_version`) are turned on once, and a choice made after that stays
 /// ([`crate::play::store_on_once`]).
@@ -77,6 +82,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("weather_fix", "on"),
     ("weather_version", WEATHER_VERSION),
     ("distances_version", DISTANCES_VERSION),
+    ("effects_version", EFFECTS_VERSION),
     ("store_version", STORE_VERSION),
     ("cache_dir", ""),
     ("data_dir", ""),
@@ -137,6 +143,7 @@ pub const RESET_KEEPS: &[&str] = &[
     "prepared_for", "prepare_asked", "prepare_tries",
     "weather_version",
     "distances_version",
+    "effects_version",
     "store_version",
 ];
 
@@ -178,6 +185,7 @@ impl Settings {
         let mut priority_version = None;
         let mut stay_version = None;
         let (mut known, mut weather_version, mut distances_version, mut store_version) = (false, false, false, false);
+        let mut effects_version = false;
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -197,6 +205,7 @@ impl Settings {
             known |= default_of(key).is_some();
             weather_version |= key == "weather_version";
             distances_version |= key == "distances_version";
+            effects_version |= key == "effects_version";
             store_version |= key == "store_version";
             s.set(key, value.trim());
         }
@@ -207,6 +216,9 @@ impl Settings {
         // Likewise for the distances put back once, and the store's content turned on once.
         if known && !distances_version {
             s.set("distances_version", "");
+        }
+        if known && !effects_version {
+            s.set("effects_version", "");
         }
         if known && !store_version {
             s.set("store_version", "");

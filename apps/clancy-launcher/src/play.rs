@@ -677,6 +677,32 @@ pub fn distances_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) 
     let _ = s.save(ini);
 }
 
+/// Once, for settings from before 2.0 (`launcher.ini` with no `effects_version`): motion blur `off`
+/// in the title's `settings.ini` where the launcher may have written it (the old suggestion, from 7,
+/// once offered; or the PS5 Pro profile, all of whose other options are still as it set them) is put
+/// back to the game's own, and said in `logs\launcher.log`. Off with neither, it was the player's and
+/// stays. Saved to `ini` once the title's data was looked at; else tried again at the next start.
+pub fn effects_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
+    use crate::settings::EFFECTS_VERSION;
+    if s.get("effects_version") == EFFECTS_VERSION {
+        return;
+    }
+    let Some((l, data)) = layer.and_then(|l| title_data(s, l).map(|d| (l, d))) else { return };
+    let file = data.join("settings.ini");
+    let text = crate::options::read_text(&file);
+    let is = |k: &str, v: &str| crate::options::value_in(&text, k).is_some_and(|now| now.trim().eq_ignore_ascii_case(v));
+    let suggested = !s.get("reco_version").is_empty();
+    let ps5_pro = crate::system::PS5_PRO.iter().all(|(k, v)| is(k, v));
+    if is("motion_blur", "off") && (suggested || ps5_pro) {
+        if crate::options::set_values(&file, &[("motion_blur", "default".to_owned())]).is_err() {
+            return;
+        }
+        launcher_log(&l.home, "motion blur, turned off by an older suggestion or the PS5 Pro profile, put back to the game's own");
+    }
+    s.set("effects_version", EFFECTS_VERSION);
+    let _ = s.save(ini);
+}
+
 /// A line in `logs\launcher.log`: what the launcher changed by itself.
 fn launcher_log(home: &Path, what: &str) {
     use std::io::Write;
@@ -2128,6 +2154,54 @@ mod tests {
         assert!(s.get("distances_version").is_empty());
         // A new install has the version: nothing done.
         assert_eq!(Settings::default().get("distances_version"), crate::settings::DISTANCES_VERSION);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Motion blur put back once where the launcher may have turned it off (the suggestion seen, or
+    /// the PS5 Pro profile still as it wrote it); a player's own off stays; the data not found, again later.
+    #[test]
+    fn motion_blur_the_launcher_turned_off_goes_back_once() {
+        let d = scratch("effects-back");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let layer = layer_in(&d, false, false);
+        let data = layer.data.join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        let ini = d.join("launcher.ini");
+        let file = data.join("settings.ini");
+        let at = |k: &str| crate::options::value_in(&crate::options::read_text(&file), k);
+        let ps5: String = crate::system::PS5_PRO.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        for (reco, text, back) in [
+            // The suggestion seen: its off goes back.
+            ("7", "motion_blur = off\nvsync = on\n".to_owned(), true),
+            // Never seen, but the PS5 Pro profile's options all as it wrote them: back.
+            ("", format!("motion_blur = off\n{ps5}"), true),
+            // Neither: the player's own off stays.
+            ("", "motion_blur = off\nvsync = on\n".to_owned(), false),
+            // On, or the game's own: nothing to do.
+            ("7", "motion_blur = on\n".to_owned(), false),
+        ] {
+            std::fs::write(&file, &text).unwrap();
+            let mut s = Settings::parse(&format!("game_dir = {}\r\nreco_version = {reco}\r\n", game.display()));
+            assert!(s.get("effects_version").is_empty());
+            effects_back_once(&mut s, Some(&layer), &ini);
+            assert_eq!(s.get("effects_version"), crate::settings::EFFECTS_VERSION);
+            assert_eq!(at("motion_blur").as_deref() == Some("default"), back, "{reco} {text}");
+            if back {
+                assert!(std::fs::read_to_string(d.join("logs").join("launcher.log")).unwrap().contains("motion blur"));
+            }
+            // Once: the same file again is left alone.
+            std::fs::write(&file, "motion_blur = off\n").unwrap();
+            effects_back_once(&mut s, Some(&layer), &ini);
+            assert_eq!(at("motion_blur").as_deref(), Some("off"));
+        }
+        // The title's data not found yet: nothing kept, looked at again at the next start.
+        let mut s = Settings::parse("game_dir = D:\\nowhere\r\nreco_version = 7\r\n");
+        effects_back_once(&mut s, Some(&layer), &ini);
+        assert!(s.get("effects_version").is_empty());
+        // A new install has the version: nothing done.
+        assert_eq!(Settings::default().get("effects_version"), crate::settings::EFFECTS_VERSION);
         let _ = std::fs::remove_dir_all(&d);
     }
 
