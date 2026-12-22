@@ -2,9 +2,9 @@
 # `clancy shader-manifest` (docs/shader-cache.md), never by hand: a damaged one keys every
 # program on the translator's sources again.
 format 2
-sources f0d9b22e0b3784ff34c90f236c18eb61bdef1304b4d49f660f7b062adc496a02
+sources 87d9fda0b430fd6488532321e47bc52d9e14f27868f3233247db8f389c126457
 baseline 290cb6fb8c87a80dccd8a0b58843ab64
-epoch 16
+epoch 17
 profile amd 6ca1441e9851eb5fa57edc258a6a56c5 diagnostics=0 wave=64 wave32=0 amd=1 rdna2=0 nvidia=0 wine=0 float=0 view_heap=2097151 view_title=1703934 single_return=0 bvh_fences=1 heap_first_lane=1 quad_live=1 coherent_views=0 loop_exit=1 join_edges=1 heap_nonuniform= no_live_quads=35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a rt_omm=0 shader_opt=127 loop_limit=1048576 CLANCY_AMD_WIDEN=- CLANCY_BVH_FENCES=- CLANCY_COHERENT_VIEWS=- CLANCY_DEFER_DISCARDS=- CLANCY_HEAP_FIRST_LANE=- CLANCY_HEAP_NONUNIFORM=- CLANCY_HOST_WAVE=- CLANCY_JOIN_EDGES=- CLANCY_LOOP_EXIT=- CLANCY_LOOP_REPORT=- CLANCY_MESH_COUNTS=- CLANCY_MESH_EDGE_FLAGS=- CLANCY_QUAD_LIVE=- CLANCY_SHADER_LOOP_LIMIT=- CLANCY_SHADER_OPT=- CLANCY_WAVE32_PROGRAMS=-
 profile amd-rdna2 cc45c41b14ac032767b2be756889dda0 diagnostics=0 wave=64 wave32=0 amd=1 rdna2=1 nvidia=0 wine=0 float=0 view_heap=2097151 view_title=1703934 single_return=0 bvh_fences=1 heap_first_lane=1 quad_live=1 coherent_views=0 loop_exit=1 join_edges=1 heap_nonuniform=3e28ebd6128bd351 no_live_quads=35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a rt_omm=0 shader_opt=127 loop_limit=1048576 CLANCY_AMD_WIDEN=- CLANCY_BVH_FENCES=- CLANCY_COHERENT_VIEWS=- CLANCY_DEFER_DISCARDS=- CLANCY_HEAP_FIRST_LANE=- CLANCY_HEAP_NONUNIFORM=- CLANCY_HOST_WAVE=- CLANCY_JOIN_EDGES=- CLANCY_LOOP_EXIT=- CLANCY_LOOP_REPORT=- CLANCY_MESH_COUNTS=- CLANCY_MESH_EDGE_FLAGS=- CLANCY_QUAD_LIVE=- CLANCY_SHADER_LOOP_LIMIT=- CLANCY_SHADER_OPT=- CLANCY_WAVE32_PROGRAMS=-
 profile nvidia 9d80cb9dbefb81ca091edb3e8d20a1c9 diagnostics=0 wave=32 wave32=1 amd=0 rdna2=0 nvidia=1 wine=0 float=15 view_heap=999999 view_title=606782 single_return=0 bvh_fences=0 heap_first_lane=0 quad_live=1 coherent_views=0 loop_exit=1 join_edges=1 clamp_hdr=1 heap_nonuniform= no_live_quads= rt_omm=0 shader_opt=127 lower_opt=1 native_f16=1 native_bit_ops=1 quad_swizzle=1 lds_batch=1 uniform_loads=1 wide_loads=1 nvidia_forms=1 loop_limit=1048576 CLANCY_AMD_WIDEN=- CLANCY_BVH_FENCES=- CLANCY_COHERENT_VIEWS=- CLANCY_DEFER_DISCARDS=- CLANCY_HEAP_FIRST_LANE=- CLANCY_HEAP_NONUNIFORM=- CLANCY_HOST_WAVE=- CLANCY_JOIN_EDGES=- CLANCY_LOOP_EXIT=- CLANCY_LOOP_REPORT=- CLANCY_MESH_COUNTS=- CLANCY_MESH_EDGE_FLAGS=- CLANCY_QUAD_LIVE=- CLANCY_SHADER_LOOP_LIMIT=- CLANCY_SHADER_OPT=- CLANCY_WAVE32_PROGRAMS=-
@@ -1868,7 +1868,7 @@ programs 25985
 11ee3cb9db5e7652 7 amd=14 nvidia=13
 11eeb27c2d15980d 12 amd=14 nvidia=13
 11ef2e7bc596738e 4 amd=14 nvidia=13
-11f05e25425baf60 7 amd=14 nvidia=13
+11f05e25425baf60 7 amd=14 nvidia=17
 11f60daa85075500 12 amd=14 nvidia=13
 11ff2b04d243d103 12 amd=14 nvidia=13
 12003e0a91d841b6 7 amd=14 nvidia=13
@@ -2656,7 +2656,7 @@ programs 25985
 19a594ef1d1b924f 12 amd=14 nvidia=13
 19a64192cb75d43f 7 nvidia=13
 19aa82bd870fc9da 7 amd=14 nvidia=13
-19acd330dacc8f32 7 amd=14 nvidia=13
+19acd330dacc8f32 7 amd=14 nvidia=17
 19aed6a95b98db52 nvidia=13
 19b016f8eefc8642 7 amd=14 nvidia=13
 19b14e55eff94114 4 amd=14 nvidia=13
@@ -4398,7 +4398,7 @@ programs 25985
 2ae4442f7f75af0f 12 amd=14 nvidia=13
 2ae59bd4c3646a6f
 2ae6b6698d7736b4 7 amd=14 nvidia=13
-2af15279e972b948 7 amd=14 nvidia=13
+2af15279e972b948 7 amd=14 nvidia=17
 2af2776a40748f7f 12 amd=14 nvidia=13
 2af98cf415e05294 amd=14 nvidia=13
 2af9e55fed730ba7 12 amd=14 nvidia=13
@@ -4693,7 +4693,7 @@ programs 25985
 2dc1a06791036e46 7 amd=14 nvidia=13
 2dc300328b06cea3 7 nvidia=13
 2dc35754e0d5b022 4 amd=14 nvidia=13
-2dc364df5d3278b8 7 amd=14 nvidia=13
+2dc364df5d3278b8 7 amd=14 nvidia=17
 2dc521a2175477fc 12 amd=14 nvidia=13
 2dc602192abf6288 7 nvidia=13
 2dc61792b4ef5542 7 amd=14 nvidia=13
@@ -4906,7 +4906,7 @@ programs 25985
 2fd44051e6a3fa83 amd=14
 2fd87e3bf6ca992f 7 amd=14 nvidia=13
 2fdaf6ae28f14b0a 7 amd=14 nvidia=13
-2fe078146e7045ff 4 amd=14 nvidia=13
+2fe078146e7045ff 4 amd=14 nvidia=17
 2fe3f6dc4344d7ff 4 amd=14 nvidia=13
 2fe89831b0a9f42d 4 amd=14 nvidia=13
 2fe98cdecf7fbb10 12 amd=14 nvidia=13
@@ -6045,7 +6045,7 @@ programs 25985
 3b89c0ea9582c6e0 12 amd=14 nvidia=13
 3b8db526def32004 4 amd=14 nvidia=13
 3b8de403aa616e09 amd=14 nvidia=13
-3b8e20bfbc47af72 7 amd=14 nvidia=13
+3b8e20bfbc47af72 7 amd=14 nvidia=17
 3b8fd77bac3dce6c
 3b90165a77d95cdf
 3b91b8b7fbd36f87 7 amd=14 nvidia=13
@@ -6977,7 +6977,7 @@ programs 25985
 43dad859e3503bf7 4 amd=14 nvidia=13
 43df33625595fc5d 4 amd=14 nvidia=13
 43e192c253699344 7 amd=14 nvidia=13
-43e24028d4a1faef 7 amd=14 nvidia=13
+43e24028d4a1faef 7 amd=14 nvidia=17
 43e3fa0b7a8ee923 9 amd=14 nvidia=13
 43ea771691a86b63 7 amd=14
 43eb6e51a824f705 nvidia=13
@@ -6991,7 +6991,7 @@ programs 25985
 43f7b7aad5e45cca 12 amd=14 nvidia=13
 43f8043e10175e49 12 amd=14 nvidia=13
 43fba4644854c38e 12 amd=14 nvidia=13
-43fc2af1f70920f1 7 amd=14 nvidia=13
+43fc2af1f70920f1 7 amd=14 nvidia=17
 43fea37627bc8f69 7
 4400476af0e4c8a7 12 amd=14 nvidia=13
 44028e845f6d9825 4 amd=14 nvidia=13
@@ -7720,7 +7720,7 @@ programs 25985
 4b341ca77b57b942
 4b363c36312e0544 nvidia=13
 4b3a67c94a932ebb 7
-4b3d2c8f7a15e7a1 7 amd=14 nvidia=13
+4b3d2c8f7a15e7a1 7 amd=14 nvidia=17
 4b44468c3b9147fa amd=14 nvidia=13
 4b4661fd9113cd4a 15
 4b48fc47929c54a0 12 amd=14 nvidia=13
@@ -9909,7 +9909,7 @@ programs 25985
 60a50defd311ed8d amd=14 nvidia=13
 60a6ea4042f0dc5c 12 amd=14 nvidia=13
 60a9ef3f1dc2daf4
-60aa3af524b8e3d4 9 amd=14 nvidia=13
+60aa3af524b8e3d4 9 amd=14 nvidia=17
 60b09004fef7f2f1 5 amd=14 nvidia=13
 60b13597703dc891 12 amd=14 nvidia=13
 60b227610d3c32bc 9 amd=14 nvidia=13
@@ -11599,7 +11599,7 @@ programs 25985
 71579671dcfbed82 amd=14 nvidia=13
 71592d0dd59d4dac amd=14 nvidia=13
 715da27a0501263f amd=14 nvidia=13
-7168dd781ca7efb9 7 amd=14 nvidia=13
+7168dd781ca7efb9 7 amd=14 nvidia=17 intel=17
 7169adfee3fc41d9 7 amd=14 nvidia=13
 716a55dd2aae62da nvidia=13
 716b89fbad597c6c 12 amd=14 nvidia=13
@@ -11943,7 +11943,7 @@ programs 25985
 74ca9c97a4c3604e 7 amd=14 nvidia=13
 74cb99ceb454f355 12 amd=14 nvidia=13
 74cd17a59749fc12 nvidia=13
-74d016634e50b80e 7 amd=14 nvidia=13
+74d016634e50b80e 7 amd=14 nvidia=17
 74d0ebdf42728160 12 amd=14 nvidia=13
 74d1020bc9d2c798 amd=14 nvidia=13
 74d20ecab07b3659 4 amd=14 nvidia=13
@@ -12700,7 +12700,7 @@ programs 25985
 7bda9d458e73dcd9 7
 7bde202916a75a97 nvidia=13
 7bde9fc3609fba6d 7 nvidia=13
-7bdefdfde461f6e3 7 amd=14 nvidia=13
+7bdefdfde461f6e3 7 amd=14 nvidia=17
 7be579145c5c23fa 4 amd=14 nvidia=13
 7be8631eee285b1b 7 amd=14 nvidia=13
 7bec4bcc61893b32 7
@@ -13943,7 +13943,7 @@ programs 25985
 87d4a303ffade74e 7
 87d96816af1389bd 7 amd=14
 87dbf6a1647a97eb 7 amd=14 nvidia=13
-87df99711607dd60 7 amd=14 nvidia=13
+87df99711607dd60 7 amd=14 nvidia=17
 87e1b24c2ba5f304 12 amd=14 nvidia=13
 87e375f72c2cfc4d amd=14 nvidia=13
 87e62495fdd9e178 4 amd=14 nvidia=13
@@ -14721,7 +14721,7 @@ programs 25985
 8f90ddbddada3412 7 amd=14 nvidia=13
 8f987d264440bdb9 7 amd=14 nvidia=13
 8f988b3fa3746bdc 7 amd=14 nvidia=13
-8f9eb68d0c6dd5cf 5 amd=14 nvidia=13
+8f9eb68d0c6dd5cf 5 amd=14 nvidia=17
 8fa1f9c6ccec61e5 7 amd=14 nvidia=13
 8fa2f4eba1ec708d nvidia=13
 8faa764a30faa4f5 12 amd=14 nvidia=13
@@ -16933,7 +16933,7 @@ a533c2e590fd6b3f 7 amd=14
 a535d73a12ff3504 4 amd=14 nvidia=13
 a5363b6630b7d5cf 4 amd=14 nvidia=13
 a5399b214713f180 15
-a53a7977fe762268 7 amd=14 nvidia=13
+a53a7977fe762268 7 amd=14 nvidia=17
 a53c77d73f49f4cf 7 amd=14 nvidia=13
 a53f129ddd468816 7 amd=14 nvidia=13
 a53f2a556ac8aa89 7 amd=14 nvidia=13
@@ -17096,7 +17096,7 @@ a6cc788cde9b9ceb 7 nvidia=13
 a6cd3206a3e6a858 4 amd=14 nvidia=13
 a6cff891eaaa8566 7 amd=14 nvidia=13
 a6dd09ff9cb18b30 12 amd=14 nvidia=13
-a6e15c9b7799fbf5 7 amd=14 nvidia=13
+a6e15c9b7799fbf5 7 amd=14 nvidia=17
 a6e8fe3bb6595442 4 amd=14 nvidia=13
 a6ec157a97b45cfa amd=14 nvidia=13
 a6ec6ad946da7aaa amd=14 nvidia=13
@@ -19465,7 +19465,7 @@ be6991243d260649 4 amd=14 nvidia=13
 be6a7a8340b68dba 7 amd=14 nvidia=13
 be6b43c3d41c32d4 12 amd=14 nvidia=13
 be6c0f3d3d65f706 4 amd=14 nvidia=13
-be6ce5d849d51127 8 amd=14 nvidia=13
+be6ce5d849d51127 8 amd=14 nvidia=17
 be6e4c10b764f8df amd=14 nvidia=13
 be6e5f4df4fca58e amd=14
 be6fc7e17498a52f 7 amd=14 nvidia=13
@@ -21416,7 +21416,7 @@ d2aa6845b5aa168e 7 amd=14 nvidia=13
 d2aaf06fbc78675d amd=14 nvidia=13
 d2acc0bad48916d2 7 amd=14 nvidia=13
 d2b073bdd272bda7 12 amd=15 amd-rdna2=15 nvidia=13
-d2b169b82f67ec5b 7 amd=14 nvidia=13
+d2b169b82f67ec5b 7 amd=14 nvidia=17 intel=17
 d2b2f9ccd15aa1ff 12 amd=14 nvidia=13
 d2b3c1ca3e6f529d 12 amd=14 nvidia=13
 d2b6da7d02bd1925 7 nvidia=13
@@ -21559,7 +21559,7 @@ d41887e8bdbd64c9 12 amd=14 nvidia=13
 d420631890616bb0 amd=14 nvidia=13
 d423e1148eb81afb 12 amd=14 nvidia=13
 d424ac66ee949f36 12 amd=14 nvidia=13
-d42a2d8a9d2c954a 7 amd=14 nvidia=13
+d42a2d8a9d2c954a 7 amd=14 nvidia=17
 d42a640660651285 amd=14 nvidia=13
 d42ab2dbcf123f5b 4 amd=14 nvidia=13
 d42ea436aeb33a84 4 amd=14 nvidia=13
@@ -21644,7 +21644,7 @@ d4e40c4618d79f18 12 amd=14 nvidia=13
 d4e5362a7083f83c 7 nvidia=13
 d4e5b7d99da9171a 4 amd=14 nvidia=13
 d4f67ba4e4e695fa 12 amd=14 amd-rdna2=14 nvidia=13
-d4f7cbbbf181e452 12 amd=14 nvidia=13
+d4f7cbbbf181e452 12 amd=14 nvidia=17
 d4f89b80c2844c17 12 amd=14 nvidia=13
 d4f89c123135c307 4 amd=14 nvidia=13
 d4fac2b3fa414fce 7 nvidia=13
@@ -22148,7 +22148,7 @@ d9f4a1f277e5b67d amd=14 nvidia=13
 d9f4fe465c83a928 amd=14 nvidia=13
 d9f6f9af3c86f602 amd=14 nvidia=13
 d9f86d52f584cf83 amd=14 nvidia=13
-d9fcb8a4425fc59b 7 amd=14 nvidia=13
+d9fcb8a4425fc59b 7 amd=14 nvidia=17
 da0573a1e310eb69 7 amd=14 nvidia=13
 da09adfcf6f127e0 7 amd=14 nvidia=13
 da0aa8507703acca 4 amd=14 nvidia=13
@@ -23323,7 +23323,7 @@ e5df99128ee09cfb nvidia=13
 e5e0f0e5e4d42603 7 amd=14 nvidia=13
 e5e280f7fad39712 7 amd=14 nvidia=13
 e5e760c0730adab0 7 amd=14
-e5e9af2bbd2c006a 7 amd=14 nvidia=13
+e5e9af2bbd2c006a 7 amd=14 nvidia=17
 e5ea51d818947e66 7 amd=14 nvidia=13
 e5ea613e93de8461 7 amd=14 nvidia=13
 e5ead9d37fbd064a 7
@@ -23409,7 +23409,7 @@ e69e7cd5fc2fe5bc 5 amd=14 nvidia=13
 e6a32775a6bb91c8 amd=14 nvidia=13
 e6a6100161998273 7 amd=14
 e6a98876f93e149d 12 amd=14 nvidia=13
-e6ac855a4cddb16d 4 amd=14 nvidia=13
+e6ac855a4cddb16d 17
 e6b1160ee45c1666 5 amd=14 nvidia=13
 e6b472df75fa4296 12 amd=14 nvidia=13
 e6b73b12eaf89c61 7 nvidia=13
@@ -23914,7 +23914,7 @@ eb903aa45369fa7c
 eb9162956cb86018 7 amd=14 nvidia=13
 eb9241c0073c0eec 12 amd=14 nvidia=13
 eb989edff37a39f2 7 amd=14 nvidia=13
-eb9a057a81d18c42 4 amd=14 nvidia=13
+eb9a057a81d18c42 17
 eb9d2586426f6aa4 5 amd=14 nvidia=13
 eb9e05679fa85e13 amd=14 nvidia=13
 eb9e61d26fbc29ee 7 amd=14 nvidia=13
@@ -25556,7 +25556,7 @@ fb81e061b6695736 amd=14
 fb84ae9735621743 4 amd=14 nvidia=13
 fb8c4600dd68a56c 9 amd=14 nvidia=13
 fb92ea586d7aee01 7 amd=14 nvidia=13
-fb93cb23cbe58dc0 7 amd=14 nvidia=13
+fb93cb23cbe58dc0 7 amd=14 nvidia=17
 fb9ae35a925ff971 4 amd=14 nvidia=13
 fb9c36bbcd83055f 12 amd=14 nvidia=13
 fb9c7f430da14c4c amd=14 nvidia=13
@@ -25894,7 +25894,7 @@ fef340f6a22ad59d 7 amd=14 nvidia=13
 fef345f89e85fa86
 fef7c913d65ac121 2 amd=14 nvidia=13
 fef8b47d9b838325 12 amd=14 nvidia=13
-fef8be53b868d7db 7 amd=14 nvidia=13
+fef8be53b868d7db 7 amd=14 nvidia=17
 fefade2c1502ebc8 4 amd=14 nvidia=13
 ff095e846f942bd2 amd=14 nvidia=13
 ff0dd7b95cf2cc05 4 amd=14 nvidia=13
