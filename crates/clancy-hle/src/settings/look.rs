@@ -281,8 +281,12 @@ fn t(key: &str) -> &str {
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
         Item::Opt(o) if s.opts[o].env.is_none() => {
-            // Counted among the choices this card is offered (`super::choice_hidden`).
             let def = s.opts[o].def;
+            // A switch: its two sides, off and on, and no default between them.
+            if is_switch(def) {
+                return Some((2, usize::from(shown_on(&s.opts[o]))));
+            }
+            // Counted among the choices this card is offered (`super::choice_hidden`).
             let shown = |upto: usize| (0..upto).filter(|&at| !super::index_hidden(def, at)).count();
             Some((shown(def.choices.len() + 1), shown(menu::index(s.opts[o].wanted))))
         }
@@ -303,6 +307,8 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 /// The row given its value `to`, an index as [`values_of`] counts.
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
+        // A switch's `to` is its side, which is its choice: written out, never the default.
+        Item::Opt(o) if is_switch(s.opts[o].def) => menu::change(s, o, Some(to.min(1))),
         Item::Opt(o) => {
             // `to` counts the values the list shows, the hidden ones left out.
             let to = super::raw_index(s.opts[o].def, to);
@@ -513,6 +519,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(clancy_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
+                // A switch goes to its other side, either way, as the other off and on rows do.
+                None if is_switch(s.opts[o].def) => turn_over(s, o),
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
@@ -786,30 +794,37 @@ fn view(s: &mut State) -> View {
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
+                    let switch = is_switch(opt.def);
                     match &opt.env {
-                        Some((text, _)) => Line::Row {
+                        Some((text, number)) => Line::Row {
                             label,
                             value: text.clone(),
                             values: vec![text.clone()],
-                            control: Control::Choice,
+                            // Fixed by a variable: its side, dimmed, and no press moves it.
+                            control: if switch { Control::Switch(*number >= 0.5) } else { Control::Choice },
                             dim: true,
                             pending: false,
                         },
+                        // Off and on: always a switch, on the side the row stands on (the default's
+                        // while it is left at default), never a list with the default among its values.
+                        None if switch => {
+                            let on = shown_on(opt);
+                            // A change that waits for the next start is one that moves the side.
+                            let pending = side(opt, opt.wanted) != side(opt, opt.running) && matches!(opt.when(s.live), When::Start(_));
+                            pending_any |= pending;
+                            let words = [t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()];
+                            Line::Row { label, value: words[usize::from(on)].clone(), values: words.to_vec(), control: Control::Switch(on), dim: unused(s, opt), pending }
+                        }
                         None => {
                             // The choices this card is offered (`super::choice_hidden`), the default first.
                             let picks: Vec<Option<usize>> = std::iter::once(None)
                                 .chain((0..opt.def.choices.len()).filter(|&i| !super::index_hidden(opt.def, i + 1)).map(Some))
                                 .collect();
-                            let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
-                            let control = match opt.wanted {
-                                Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
-                                _ => Control::Choice,
-                            };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             let values: Vec<String> = picks.iter().map(|&p| with_size(s, opt, p, opt.display_text(p))).collect();
                             let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
-                            Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                            Line::Row { label, value, values, control: Control::Choice, dim: unused(s, opt), pending }
                         }
                     }
                 }
@@ -938,8 +953,16 @@ fn view(s: &mut State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).filter(|&i| !super::index_hidden(opt.def, i + 1)).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let switch = is_switch(opt.def);
+            let options: Vec<(String, bool)> = if switch {
+                // The two sides, the one the row stands on marked; the default is told below.
+                let on = shown_on(opt);
+                (0..2).map(|i| (opt.display_text(Some(i)), on == (i == 1))).collect()
+            } else {
+                let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
+                options.extend((0..opt.def.choices.len()).filter(|&i| !super::index_hidden(opt.def, i + 1)).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+                options
+            };
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -962,7 +985,14 @@ fn view(s: &mut State) -> View {
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
             }
-            if opt.env.is_none() {
+            if opt.env.is_none() && switch {
+                // The default is not a value of the switch (the reset key goes back to it): what it is.
+                let default = match default_on(opt) {
+                    Some(on) => format!("{whose}: {}", t(if on { "menu.choice.on" } else { "menu.choice.off" })),
+                    None => whose.to_owned(),
+                };
+                notes.push(format!("\t{default}"));
+            } else if opt.env.is_none() {
                 // What the first value, the default, is.
                 let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
                 notes.push(format!("	{}", t(key)));
@@ -1222,15 +1252,71 @@ fn pick_row(s: &mut State, row: usize) {
     s.menu.look.row[tab] = row;
 }
 
+/// Whether the option's values are off and on, in that order: the menu draws it as a switch,
+/// always, and a press moves the switch to its other side and writes it out. Left at default it
+/// is a switch too, on the side the default is ([`shown_on`]); only the reset key goes back to
+/// the default, and no press passes through it.
+fn is_switch(def: &clancy_game::settings::Setting) -> bool {
+    matches!(def.choices, [off, on] if off.text == "off" && on.text == "on")
+}
+
+/// The side of an off/on option a number is: on, off, or none if it is neither of its values.
+fn side_of(def: &clancy_game::settings::Setting, number: f64) -> Option<bool> {
+    let [off, on] = def.choices else { return None };
+    let is = |at: f64| (number - at).abs() < 1e-4;
+    if is(on.value) {
+        Some(true)
+    } else if is(off.value) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The side an off/on option's default is: for one of the layer's own it is what the layer does
+/// left at default (`Target::layer_default`); for a field of the title's it is the title's own
+/// value, read when the title first applied its settings (`Opt::title`). None where it is not
+/// known: such a field before the title applied them.
+fn default_on(opt: &super::Opt) -> Option<bool> {
+    match opt.def.target.layer_default() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(_) => None,
+        None => opt.title.and_then(|number| side_of(opt.def, number)),
+    }
+}
+
+/// The side an off/on option's `pick` stands for: its choice's, or the default's for none.
+fn side(opt: &super::Opt, pick: super::Pick) -> Option<bool> {
+    match pick {
+        Some(i) => Some(i == 1),
+        None => default_on(opt),
+    }
+}
+
+/// The side the row's switch is drawn on: the variable's if one fixes it, else the file's value,
+/// else the default's; off where that is not known (a field of the title's before the title
+/// applied its settings: the one value the menu cannot tell, and does not make up).
+fn shown_on(opt: &super::Opt) -> bool {
+    match &opt.env {
+        Some((_, number)) => *number >= 0.5,
+        None => side(opt, opt.wanted).unwrap_or(false),
+    }
+}
+
+/// The option `o`, a switch, on its other side, written out (the file then says `off` or `on`,
+/// never `default`).
+fn turn_over(s: &mut State, o: usize) {
+    let on = shown_on(&s.opts[o]);
+    menu::change(s, o, Some(usize::from(!on)));
+}
+
 /// Whether the tab's row is drawn as a switch, and on: an option whose values are off and on
-/// (with one of them chosen), a start option of off and on, keyboard driving.
+/// (at default too: on the default's side), a start option of off and on, keyboard driving. None
+/// for a row a variable or the command line fixes: it is drawn, dimmed, and does not turn.
 fn switch_of(s: &State, item: Item) -> Option<bool> {
     match item {
-        Item::Opt(o) if s.opts[o].env.is_none() => {
-            let opt = &s.opts[o];
-            let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
-            opt.wanted.filter(|_| texts == ["off", "on"]).map(|i| i == 1)
-        }
+        Item::Opt(o) if s.opts[o].env.is_none() => is_switch(s.opts[o].def).then(|| shown_on(&s.opts[o])),
         Item::Start(i) if !super::extra::locked(i) => {
             let o = &super::extra::STARTS[i];
             let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
@@ -1249,10 +1335,10 @@ fn click_value(s: &mut State, row: usize) {
         return;
     };
     match (item, switch_of(s, item)) {
-        (Item::Opt(o), Some(on)) => {
+        (Item::Opt(o), Some(_)) => {
             s.menu.note = None;
             s.menu.look.follow = true;
-            menu::change(s, o, Some(usize::from(!on)));
+            turn_over(s, o);
         }
         (_, Some(_)) => act_on(s, RIGHT),
         _ => act_on(s, CONFIRM),
@@ -2581,31 +2667,203 @@ pub(super) mod tests {
         assert_eq!(s.menu.note.as_deref(), Some(t("look.restart.again")));
     }
 
-    /// A click on a switch drawn goes to its other side, written out; with the default chosen the
-    /// row is a list (its default stays reachable): the click opens it. Enter and the reset key
-    /// do as before.
+    /// Shows every tab once: the first look at the card finds out the host's card, and the rows
+    /// of the card's maker (the FSR 4 model's) come and go with it, moving the rows after them.
+    fn warm(s: &mut State) {
+        let tab = s.menu.look.tab;
+        for t in 0..tabs(s).len() {
+            s.menu.look.tab = t;
+            let _ = view(s);
+        }
+        s.menu.look.tab = tab;
+    }
+
+    /// The cursor on the row of the option `key` (its tab and place), and the option's index.
+    fn go_to(s: &mut State, key: &str) -> usize {
+        warm(s);
+        let o = s.opts.iter().position(|o| o.def.key == key).unwrap_or_else(|| panic!("{key} is no option"));
+        let tabs = tabs(s);
+        let (tab, row) = tabs
+            .iter()
+            .enumerate()
+            .find_map(|(t, tab)| rows(tab).iter().position(|&i| i == Item::Opt(o)).map(|r| (t, r)))
+            .unwrap_or_else(|| panic!("{key} has no row"));
+        s.menu.look.row.resize(tabs.len(), 0);
+        s.menu.look.tab = tab;
+        s.menu.look.row[tab] = row;
+        o
+    }
+
+    /// What the card shows of the row under the cursor: its control and the value it says.
+    fn shown(s: &mut State) -> (Control, String) {
+        let v = view(s);
+        match &v.lines[v.picked] {
+            Line::Row { control, value, .. } => (*control, value.clone()),
+            Line::Heading(h) => panic!("a heading, {h}"),
+        }
+    }
+
+    /// An option that is off and on is a switch from the start, at default too, on the side its
+    /// default is: the layer's own on what the layer does left at default, a field of the title's
+    /// on the title's own value (off while the title has not applied its settings, which is not
+    /// known). Never a list with the default in it.
     #[test]
-    fn a_click_on_a_switch_turns_it_over() {
+    fn an_off_on_option_at_default_is_a_switch_on_its_defaults_side() {
+        let mut s = a_state();
+        for (key, on) in [("vignette", false), ("film_grain", true), ("antilag2", true), ("weather_fix", false), ("first_person", false), ("ultrawide_menus", true), ("vsync", false), ("hdr", false)] {
+            let o = go_to(&mut s, key);
+            assert_eq!(s.opts[o].wanted, None, "{key}");
+            let (control, value) = shown(&mut s);
+            assert_eq!(control, Control::Switch(on), "{key} at default");
+            assert_eq!(value, t(if on { "menu.choice.on" } else { "menu.choice.off" }), "{key}");
+            assert_eq!(switch_of(&s, Item::Opt(o)), Some(on), "{key}");
+            assert_eq!(values_of(&s, &Item::Opt(o)), Some((2, usize::from(on))), "{key}: two sides");
+        }
+        // A field of the title's: its value as the title had it, off while that is not known.
+        let o = go_to(&mut s, "motion_blur");
+        assert_eq!(shown(&mut s).0, Control::Switch(false), "the title's value not read yet");
+        for (title, on) in [(1.0, true), (0.0, false)] {
+            s.opts[o].title = Some(title);
+            assert_eq!(shown(&mut s).0, Control::Switch(on), "the title's {title}");
+            assert_eq!(s.opts[o].wanted, None);
+        }
+        // The file's value wins over the default, either way.
+        s.opts[o].wanted = Some(1);
+        assert_eq!(shown(&mut s).0, Control::Switch(true));
+    }
+
+    /// Every option of the menu that is off and on is drawn as a switch, whatever its default,
+    /// and its default is a side the menu can tell: the layer's says `on` or `off`, or it is a
+    /// field of the title's, whose default is the title's value.
+    #[test]
+    fn every_off_on_option_is_a_switch() {
+        use clancy_game::settings::Target;
+        let mut s = a_state();
+        warm(&mut s);
+        let (mut seen, mut fixed) = (0, 0);
+        for o in 0..s.opts.len() {
+            if !is_switch(s.opts[o].def) {
+                continue;
+            }
+            let def = s.opts[o].def;
+            match def.target.layer_default() {
+                Some(text) => assert!(matches!(text, "on" | "off"), "{}: the default `{text}` is neither side", def.key),
+                None => assert!(matches!(def.target, Target::Field { .. }), "{}: no default told", def.key),
+            }
+            if super::super::hidden(def) {
+                continue;
+            }
+            let tabs = tabs(&s);
+            let Some((tab, row)) = tabs.iter().enumerate().find_map(|(t, tab)| rows(tab).iter().position(|&i| i == Item::Opt(o)).map(|r| (t, r))) else {
+                panic!("{} has no row", def.key);
+            };
+            s.menu.look.row.resize(tabs.len(), 0);
+            (s.menu.look.tab, s.menu.look.row[tab]) = (tab, row);
+            assert!(matches!(shown(&mut s).0, Control::Switch(_)), "{} is not a switch", def.key);
+            // And a variable fixing it (for an option that has one): the switch, dimmed, on the
+            // variable's side; no press turns it.
+            if def.env.is_some() {
+                s.opts[o].env = Some(("on".to_owned(), 1.0));
+                let v = view(&mut s);
+                let Line::Row { control, dim, .. } = &v.lines[v.picked] else { panic!("a heading") };
+                assert_eq!((*control, *dim), (Control::Switch(true), true), "{} fixed by a variable", def.key);
+                for act in [CONFIRM, RIGHT, LEFT, RESET] {
+                    act_on(&mut s, act);
+                    assert_eq!((s.opts[o].wanted, s.menu.look.choosing), (None, None), "{} fixed, act {act}", def.key);
+                }
+                assert_eq!(switch_of(&s, Item::Opt(o)), None, "{}: a click does what Enter does, which is to say why not", def.key);
+                s.opts[o].env = None;
+                fixed += 1;
+            }
+            seen += 1;
+        }
+        assert!(seen >= 20, "{seen} off and on options seen");
+        assert!(fixed >= 5, "{fixed} of them with a variable seen");
+    }
+
+    /// A press on a switch goes to its other side and writes it out: the keys that choose, the
+    /// click, the pad's A. It never passes through the default, and no list opens; the reset key
+    /// is what goes back to the default.
+    #[test]
+    fn a_press_on_a_switch_turns_it_over_without_passing_the_default() {
         use card::Hit;
         let mut s = a_state();
-        let o = s.opts.iter().position(|o| o.def.key == "vignette").expect("vignette");
+        // Off by default: the first press is on, the next off (written out, though it is the
+        // default's side), and so on.
+        let o = go_to(&mut s, "vignette");
+        for act in [CONFIRM, RIGHT, LEFT, CONFIRM, RIGHT, LEFT] {
+            let before = shown(&mut s).0;
+            act_on(&mut s, act);
+            assert_eq!(s.menu.look.choosing, None, "no list opens");
+            let Control::Switch(was) = before else { panic!("a switch") };
+            assert_eq!(s.opts[o].wanted, Some(usize::from(!was)), "act {act} from {was}");
+            assert_eq!(shown(&mut s).0, Control::Switch(!was));
+        }
+        // On by default: the first press is off, written out; the default's side is not left alone.
+        let o = go_to(&mut s, "film_grain");
+        assert_eq!(shown(&mut s).0, Control::Switch(true));
+        act_on(&mut s, CONFIRM);
+        assert_eq!((s.opts[o].wanted, shown(&mut s).0), (Some(0), Control::Switch(false)));
+        act_on(&mut s, CONFIRM);
+        assert_eq!((s.opts[o].wanted, shown(&mut s).0), (Some(1), Control::Switch(true)));
+        // The reset key goes back to the default, and the switch stays on its side.
+        act_on(&mut s, RESET);
+        assert_eq!((s.opts[o].wanted, shown(&mut s).0), (None, Control::Switch(true)));
+        // The click does as the keys do, from the default as from a value written out.
         let line = line_of(&s, Item::Opt(o));
-        assert_eq!(switch_of(&s, Item::Opt(o)), None, "the default: no switch drawn");
-        assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
-        assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (Some(0), None), "the list opens on the default");
-        on_mouse(&mut s, Mouse::Click, Some(Hit::Choice(2)));
-        assert_eq!(s.opts[o].wanted, Some(1));
-        assert_eq!(switch_of(&s, Item::Opt(o)), Some(true));
         for want in [Some(0), Some(1), Some(0)] {
             assert!(on_mouse(&mut s, Mouse::Click, Some(Hit::Value(line))));
             assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (None, want));
         }
-        // Enter on the row opens the list of three, as before; Space takes the default.
+        // A field of the title's, the title's value known: from its side.
+        let o = go_to(&mut s, "motion_blur");
+        s.opts[o].title = Some(1.0);
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.opts[o].wanted, Some(0), "on by the title, so the first press is off");
+        // The file says so: what a restart reads back is the side, not `default`.
+        let in_file = |s: &State| s.file.entries().find(|e| e.key == "motion_blur").map(|e| e.value.to_owned());
+        assert_eq!(in_file(&s).as_deref(), Some("off"));
+        // Resetting the tab (A on the question) takes every switch of it back to the default.
+        act_on(&mut s, RESET_ALL);
+        assert!(s.menu.look.ask_reset);
         act_on(&mut s, CONFIRM);
-        assert_eq!(s.menu.look.choosing, Some(1));
-        act_on(&mut s, BACK);
-        act_on(&mut s, RESET);
+        assert!(!s.menu.look.ask_reset);
         assert_eq!(s.opts[o].wanted, None);
+    }
+
+    /// A switch that waits for the next start says so only when its side moves: on and back off
+    /// is where it began, though the file now says `off` rather than `default`.
+    #[test]
+    fn a_switch_turned_back_to_where_it_ran_does_not_wait_for_a_restart() {
+        let mut s = a_state();
+        let o = go_to(&mut s, "weather_fix");
+        s.opts[o].running = s.opts[o].wanted;
+        let waits = |s: &mut State| view(s).foot_note.as_deref() == Some(t("look.pending_restart"));
+        assert!(!waits(&mut s));
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[o].wanted, Some(1));
+        assert!(waits(&mut s), "on, to be read at the next start");
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[o].wanted, Some(0));
+        assert!(!waits(&mut s), "off again: what runs");
+    }
+
+    /// The help beside a switch lists its two sides, the one it stands on marked, and says what
+    /// the default is.
+    #[test]
+    fn the_help_beside_a_switch_names_its_sides_and_its_default() {
+        let mut s = a_state();
+        go_to(&mut s, "film_grain");
+        let v = view(&mut s);
+        assert_eq!(v.options, vec![(t("menu.choice.off").to_owned(), false), (t("menu.choice.on").to_owned(), true)]);
+        let told = format!("\t{}: {}", t("look.default.layer_name"), t("menu.choice.on"));
+        assert!(v.notes.contains(&told), "{:?}", v.notes);
+        // A field of the title's: its own value once read, only whose it is before.
+        let o = go_to(&mut s, "motion_blur");
+        assert!(view(&mut s).notes.contains(&format!("\t{}", t("look.default.title_name"))));
+        s.opts[o].title = Some(0.0);
+        let told = format!("\t{}: {}", t("look.default.title_name"), t("menu.choice.off"));
+        assert!(view(&mut s).notes.contains(&told));
     }
 
     /// With the menus' wide stage the title lays the HUD out with them: the HUD placement and
