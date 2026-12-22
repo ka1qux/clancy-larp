@@ -219,8 +219,9 @@ impl App {
         let mut answered = None;
         for (n, notice) in self.notices.iter().enumerate() {
             let (words, edge, yes, no) = match notice {
-                Notice::Saves(words, _) => (words, c::SUB, "b_saves_copy", "b_not_now"),
-                Notice::Crash(words, ..) => (words, c::WARN, "b_crash_report", "b_dismiss"),
+                Notice::Saves(words, _) => (words.as_str(), c::SUB, "b_saves_copy", "b_not_now"),
+                Notice::Crash(words, ..) => (words.as_str(), c::WARN, "b_crash_report", "b_dismiss"),
+                Notice::Rate => (self.t("rate_default_now"), c::SUB, "tab_graphics", "b_dismiss"),
             };
             let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_MD)).inner_margin(egui::Margin { left: 18, right: 16, top: 12, bottom: 12 });
             let shown = frame.show(ui, |ui| {
@@ -250,6 +251,11 @@ impl App {
                 Notice::Saves(..) => Then::Saves(None),
                 Notice::Crash(_, crash, when) if yes => Then::Report(crash, when),
                 Notice::Crash(..) => Then::Nothing,
+                Notice::Rate if yes => {
+                    self.page = GRAPHICS;
+                    Then::Nothing
+                }
+                Notice::Rate => Then::Nothing,
             };
             let ctx = ui.ctx().clone();
             self.run(then, &ctx);

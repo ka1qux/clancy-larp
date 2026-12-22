@@ -5,6 +5,11 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
+/// The frame rate the automatic configuration aims at: the player's cap (Graphics), 30 by default (2.0).
+pub(super) fn bench_target(s: &Settings) -> u32 {
+    play::frame_rate(s.get("frame_rate"))
+}
+
 /// The benchmark's state: a run under way, and the last one's outcome.
 #[derive(Default)]
 pub(super) struct BenchView {
@@ -51,8 +56,12 @@ impl App {
         if self.has_cap_at(caps::BENCHMARK, 2) {
             self.picker_card(ui, "bench_scene", "bench_scene", "bench_scene_note", !running);
         }
+        // The target is the player's cap (Graphics; 30 by default, 2.0), not a choice of its own.
         if self.has_cap(caps::AUTOCONFIG) {
-            self.picker_card(ui, "bench_target", "bench_target", "bench_target_note", !running);
+            let target = format!("{} FPS", bench_target(&self.s));
+            card(ui, self.t("bench_target"), self.t("bench_target_note"), !running, |ui| {
+                ui.label(RichText::new(target).font(body()));
+            });
         }
         // Off while a game, a preparation or a download runs, and without the game's folder.
         let why = if running {
@@ -103,7 +112,7 @@ impl App {
         let autoconfig = self.has_cap(caps::AUTOCONFIG).then(|| {
             let l = Some(&layer);
             let ups = bench::upscalers_here(self.has_nvidia, play::dlss_answers(l, self.has_nvidia), play::has_fsr(l));
-            (self.s.get("bench_target").to_owned(), self.lang.code().to_owned(), ups)
+            (bench_target(&self.s).to_string(), self.lang.code().to_owned(), ups)
         });
         let progress: Progress = Arc::new(Mutex::new(String::new()));
         let stop = Arc::new(AtomicBool::new(false));

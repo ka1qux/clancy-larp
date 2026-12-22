@@ -208,7 +208,7 @@ const ROWS: &[Row] = &[
     row(SAVES, "grp_saves", "t_saves", "t_saves_note"),
     row_if(SAVES, "grp_saves", "csave", "csave_note", Need::SaveImport),
     row_if(PERFORMANCE, "grp_bench", "bench_scene", "bench_scene_note", Need::BenchScene).sets("bench_scene"),
-    row_if(PERFORMANCE, "grp_bench", "bench_target", "bench_target_note", Need::Autoconfig).sets("bench_target"),
+    row_if(PERFORMANCE, "grp_bench", "bench_target", "bench_target_note", Need::Autoconfig),
     row_if(PERFORMANCE, "grp_bench", "t_bench", "t_bench_note", Need::Bench),
     row(PERFORMANCE, "grp_cache", "t_cache", "t_cache_note"),
     row(PERFORMANCE, "grp_cache", "t_prepare", "t_prepare_note"),

@@ -240,9 +240,10 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
     // only ([`resolution_variable`]), the file left at the game's own.
     let res = resolution_of(s.get("resolution"), s.get("monitor")).filter(|r| RES_SIZES.contains(&r.as_str()));
     file.push(("resolution", res.unwrap_or_else(|| "default".into())));
-    // The menu's own steps go to the file (F10 can change them); any other rate is a variable.
-    let rate = frame_rate(s.get("frame_rate"));
-    file.push(("frame_rate", if RATE_STEPS.contains(&rate) { rate.to_string() } else { "default".into() }));
+    // The menu's own steps go to the file (F10 can change them); any other rate is a variable, and
+    // the default is the game's own (30, 2.0).
+    let rate = chosen_rate(s.get("frame_rate"));
+    file.push(("frame_rate", rate.filter(|r| RATE_STEPS.contains(r)).map_or_else(|| "default".into(), |r| r.to_string())));
     // A DLSS choice with no DLSS here (the DLL not fetched, or another card now): the same mode by FSR.
     let series_s = s.get("console") == "series-s";
     let mut up = upscaler_for_console(s.get("upscaler"), series_s, series_s && native_stopped_as_series_s(layer));
@@ -784,7 +785,8 @@ pub fn effects_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
     let text = crate::options::read_text(&file);
     let is = |k: &str, v: &str| crate::options::value_in(&text, k).is_some_and(|now| now.trim().eq_ignore_ascii_case(v));
     let suggested = s.get("reco_version").trim().parse::<u32>().is_ok_and(|v| v >= 7);
-    let ps5_pro = crate::system::PS5_PRO.iter().all(|(k, v)| is(k, v));
+    // The profile's frame rate was 60 before 2.0 (it has no reader in the game).
+    let ps5_pro = crate::system::PS5_PRO.iter().all(|(k, v)| is(k, v) || *k == "desired_fps");
     if is("motion_blur", "off") && (suggested || ps5_pro) {
         if crate::options::set_values(&file, &[("motion_blur", "default".to_owned())]).is_err() {
             return;
@@ -793,6 +795,34 @@ pub fn effects_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
     }
     s.set("effects_version", EFFECTS_VERSION);
     let _ = s.save(ini);
+}
+
+/// Once, for settings from before the default of 30 (2.0, the owner's; `launcher.ini` with no
+/// `rate_version`): a cap of 60, the launcher's default until then and so not known to be the
+/// player's, is put back to the game's own (`default`, 30) and said in `logs\launcher.log`. Not where
+/// F10 changed the cap in the title's `settings.ini` since the last Play: that one is the player's.
+/// `true` when it was put back (Home says so once). Saved to `ini`; without `clancy.exe`, tried again at
+/// the next start.
+pub fn rate_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) -> bool {
+    use crate::settings::RATE_VERSION;
+    if s.get("rate_version") == RATE_VERSION {
+        return false;
+    }
+    let Some(l) = layer else { return false };
+    let f10 = title_data(s, l).is_some_and(|d| {
+        let read = |name: &str| std::fs::read_to_string(d.join(name)).unwrap_or_default();
+        let written = crate::options::value_in(&read(WRITTEN), "settings.frame_rate");
+        let now = crate::options::value_in(&read("settings.ini"), "frame_rate");
+        matches!((written, now), (Some(w), Some(n)) if !w.trim().eq_ignore_ascii_case(n.trim()))
+    });
+    let back = s.get("frame_rate").trim() == "60" && !f10;
+    if back {
+        s.set("frame_rate", "default");
+        launcher_log(&l.home, "the frame rate cap of 60, the default before 2.0, put back to the game's own (30)");
+    }
+    s.set("rate_version", RATE_VERSION);
+    let _ = s.save(ini);
+    back
 }
 
 /// A line in `logs\launcher.log`: what the launcher changed by itself.
@@ -1032,9 +1062,19 @@ const RATE_STEPS: [u32; 5] = [30, 40, 60, 120, 240];
 /// The frame-rate caps the launcher offers: any whole number between.
 pub const RATE_RANGE: std::ops::RangeInclusive<u32> = 15..=240;
 
-/// The frame-rate cap a settings value asks for, within [`RATE_RANGE`]; 60 for anything else.
+/// The game's own frame-rate cap (`default`, and the launcher's default): 30 since 2.0 (the owner's),
+/// frame generation multiplying it on the screen.
+pub const DEFAULT_RATE: u32 = 30;
+
+/// The frame-rate cap a settings value asks for, within [`RATE_RANGE`]; `None` for the game's own
+/// (`default`, or anything else).
+pub fn chosen_rate(value: &str) -> Option<u32> {
+    value.trim().parse::<u32>().ok().filter(|r| RATE_RANGE.contains(r))
+}
+
+/// The frame-rate cap a settings value comes to: its own ([`chosen_rate`]), else [`DEFAULT_RATE`].
 pub fn frame_rate(value: &str) -> u32 {
-    value.trim().parse::<u32>().ok().filter(|r| RATE_RANGE.contains(r)).unwrap_or(60)
+    chosen_rate(value).unwrap_or(DEFAULT_RATE)
 }
 
 /// `values` set in the ini file at `path`, every other line kept: the last line of a key
@@ -1200,8 +1240,7 @@ fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         set(&mut e, "CLANCY_RT_OMM", "0".into());
     }
     // A cap between the menu's steps (45, 50, 75...): the variable takes any whole number.
-    let rate = frame_rate(s.get("frame_rate"));
-    if !RATE_STEPS.contains(&rate) {
+    if let Some(rate) = chosen_rate(s.get("frame_rate")).filter(|r| !RATE_STEPS.contains(r)) {
         set(&mut e, "CLANCY_FRAME_RATE", rate.to_string());
     }
     // Nintendo and other pads through SDL3 (its own folder, so that it is read only when asked
@@ -1829,10 +1868,16 @@ mod tests {
         assert_eq!(frame_rate("45"), 45);
         assert_eq!(frame_rate(" 60 "), 60);
         assert_eq!(frame_rate("15"), 15);
-        assert_eq!(frame_rate("14"), 60);
-        assert_eq!(frame_rate("241"), 60);
-        assert_eq!(frame_rate("x"), 60);
+        assert_eq!(frame_rate("14"), DEFAULT_RATE);
+        assert_eq!(frame_rate("241"), DEFAULT_RATE);
+        assert_eq!(frame_rate("x"), DEFAULT_RATE);
+        assert_eq!((frame_rate("default"), chosen_rate("default"), chosen_rate("30")), (30, None, Some(30)));
         let mut s = Settings::default();
+        // The default (30 since 2.0) is the game's own; a 30 chosen is written as 30.
+        assert_eq!(s.get("frame_rate"), "default");
+        assert!(menu_choices(&s, None).0.contains(&("frame_rate", "default".to_owned())));
+        s.set("frame_rate", "30");
+        assert!(menu_choices(&s, None).0.contains(&("frame_rate", "30".to_owned())));
         s.set("frame_rate", "45");
         assert!(menu_choices(&s, None).0.contains(&("frame_rate", "default".to_owned())));
         s.set("frame_rate", "40");
@@ -2268,6 +2313,57 @@ mod tests {
         s.set("frame_pacing", "off");
         assert_eq!(var(&s, "CLANCY_PACING").as_deref(), Some("off"));
         assert_eq!(var(&s, "CLANCY_EVEN_PACING"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_cap_of_60_from_before_the_default_of_30_goes_back_once() {
+        let d = scratch("rate-back");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let layer = layer_in(&d, false, false);
+        let data = layer.data.join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        let ini = d.join("launcher.ini");
+        let log = || std::fs::read_to_string(d.join("logs").join("launcher.log")).unwrap_or_default();
+        for (rate, written, file, back) in [
+            // 60, the old default (or a 60 chosen: not told apart), the file as the launcher wrote it: back.
+            ("60", "settings.frame_rate = 60\n", "frame_rate = 60\n", true),
+            // Never played: back.
+            ("60", "", "", true),
+            // F10 changed the cap since the last Play: the player's, it stays.
+            ("60", "settings.frame_rate = 60\n", "frame_rate = 40\n", false),
+            // Any other cap is the player's: it stays.
+            ("30", "settings.frame_rate = 30\n", "frame_rate = 30\n", false),
+            ("45", "", "", false),
+            ("120", "settings.frame_rate = 120\n", "frame_rate = 120\n", false),
+        ] {
+            let _ = std::fs::remove_file(d.join("logs").join("launcher.log"));
+            std::fs::write(data.join(WRITTEN), written).unwrap();
+            std::fs::write(data.join("settings.ini"), file).unwrap();
+            let mut s = Settings::parse(&format!("game_dir = {}\r\nframe_rate = {rate}\r\n", game.display()));
+            assert!(s.get("rate_version").is_empty());
+            assert_eq!(rate_back_once(&mut s, Some(&layer), &ini), back, "{rate} {file}");
+            assert_eq!(s.get("frame_rate"), if back { "default" } else { rate }, "{rate} {file}");
+            assert_eq!(s.get("rate_version"), crate::settings::RATE_VERSION);
+            assert_eq!(log().contains("frame rate cap of 60"), back);
+            assert_eq!(Settings::load(&ini).get("frame_rate"), s.get("frame_rate"), "saved");
+            // Once: a 60 chosen after it stays.
+            s.set("frame_rate", "60");
+            assert!(!rate_back_once(&mut s, Some(&layer), &ini));
+            assert_eq!(s.get("frame_rate"), "60");
+        }
+        // Without clancy.exe: nothing kept, looked at again at the next start.
+        let mut s = Settings::parse("frame_rate = 60\r\n");
+        assert!(!rate_back_once(&mut s, None, &ini));
+        assert_eq!((s.get("frame_rate"), s.get("rate_version")), ("60", ""));
+        // No title id yet (no game folder): the launcher's own 60 goes back all the same.
+        assert!(rate_back_once(&mut s, Some(&layer), &ini));
+        assert_eq!(s.get("frame_rate"), "default");
+        // A new install: the default, and the version.
+        let new = Settings::default();
+        assert_eq!((new.get("frame_rate"), new.get("rate_version")), ("default", crate::settings::RATE_VERSION));
         let _ = std::fs::remove_dir_all(&d);
     }
 
