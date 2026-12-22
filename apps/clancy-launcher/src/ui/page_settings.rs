@@ -46,6 +46,7 @@ impl App {
         let prev = self.prev_version();
         let ready = self.root.packaged && self.task.is_none() && self.running.1.is_empty();
         let (mut others, mut back): (Option<egui::Response>, Option<egui::Response>) = (None, None);
+        let mut clean = false;
         let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_LG)).inner_margin(egui::Margin::symmetric(SP_LG as i8, SP_MD as i8));
         let card = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -124,6 +125,13 @@ impl App {
                 if let Some(v) = &prev {
                     back = Some(ui.add_enabled_ui(ready, |ui| quiet_link(ui, &fmt(self.t("b_back_to"), &[v]))).inner.on_hover_text(self.t("upd_back_note")));
                 }
+                // A new version installed clean instead of over the folder (the update above is the usual way).
+                if new.is_some() {
+                    // While its size is asked of the server: said, and not clicked again.
+                    let asking = self.clean_size_rx.is_some();
+                    let words = self.t(if asking { "b_clean_checking" } else { "b_clean_update" });
+                    clean = ui.add_enabled_ui(ready && self.root.packaged && !asking, |ui| quiet_link(ui, words)).inner.on_hover_text(self.t("upd_clean_note")).clicked();
+                }
             });
         });
         seek(ui, title, card.response.rect, false);
@@ -154,6 +162,9 @@ impl App {
         }
         if update {
             self.on_update();
+        }
+        if clean {
+            self.on_clean_update();
         }
         if notes && let Some((_, url)) = &new {
             paths::open(url);
@@ -237,7 +248,18 @@ impl App {
                                     let r = ui.add_enabled_ui(ready, |ui| button(ui, self.t(key), primary, 110.0, CTL_H_SM)).inner;
                                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, &spoken));
                                     if r.clicked() {
-                                        pick = Some(l.clone());
+                                        pick = Some((l.clone(), false));
+                                    }
+                                    // A newer one may be installed clean too (left of its update, plain).
+                                    if *act == update::Act::Update {
+                                        #[cfg(test)]
+                                        ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<(String, &'static str)>>(versions_drawn_id()).push((version.clone(), "b_ver_clean")));
+                                        let spoken = fmt(self.t("b_ver_clean_v"), &[&l.release.version_text()]);
+                                        let c = ui.add_enabled_ui(ready, |ui| button(ui, self.t("b_ver_clean"), false, 0.0, CTL_H_SM)).inner.on_hover_text(self.t("upd_clean_note"));
+                                        c.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, &spoken));
+                                        if c.clicked() {
+                                            pick = Some((l.clone(), true));
+                                        }
                                     }
                                 },
                             );
@@ -250,8 +272,8 @@ impl App {
             self.versions.error = None;
             self.load_versions();
         }
-        if let Some(l) = pick {
-            self.ask_version(&l);
+        if let Some((l, clean)) = pick {
+            self.ask_version_as(&l, clean);
         }
     }
 
@@ -514,6 +536,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A new version: its clean update offered beside the usual one (a link on the card, a button
+    /// in the list), and asked as a clean install (its backup folder said), never as the update.
+    #[test]
+    fn a_new_version_may_be_installed_clean() {
+        let (dir, mut app) = folder("clean-update");
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        app.root.version = "1.9.9".to_owned();
+        app.root.packaged = true;
+        let new = update::release_of_tag("v1.9.10").unwrap();
+        app.check = Check::Latest;
+        let drawn = draw(&mut app, &ctx, CONTENT_W);
+        assert!(!drawn.has(app.t("b_clean_update")), "no new version, no clean update");
+        app.check = Check::New(new.clone());
+        let drawn = draw(&mut app, &ctx, CONTENT_W);
+        assert!(drawn.has(app.t("b_clean_update")), "{:?}", drawn.said);
+        let l = update::Listed { release: new.clone(), date: String::new(), size: Some(20 << 20) };
+        app.ask_version_as(&l, true);
+        let d = app.dialogs.pop_back().unwrap();
+        assert!(matches!(&d.yes, Then::Clean(r, _) if r.version_text() == "1.9.10"), "a clean install");
+        assert!(d.careful, "Enter is not its yes");
+        assert!(d.detail.starts_with(app.t("m_clean_detail").split('{').next().unwrap()), "{}", d.detail);
+        assert!(d.kind == Kind::Question);
+        // The usual way stays the update over the folder.
+        app.ask_version_as(&l, false);
+        assert!(matches!(app.dialogs.pop_back().unwrap().yes, Then::Update(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The card's links: the other versions always (a packaged launcher), the one of before where
     /// there was one.
     #[test]
@@ -618,7 +670,8 @@ mod tests {
             (ctx.data(|d| d.get_temp::<Vec<(String, &'static str)>>(versions_drawn_id())).unwrap_or_default(), drawn)
         };
         let (got, drawn) = rows(&mut app);
-        assert_eq!(got, [("v1.9.10".to_owned(), "b_ver_update"), ("v1.9.8".to_owned(), "b_ver_reinstall"), ("v1.9.7".to_owned(), "b_ver_back")]);
+        // A newer one: its update, and its clean install beside it.
+        assert_eq!(got, [("v1.9.10".to_owned(), "b_ver_update"), ("v1.9.10".to_owned(), "b_ver_clean"), ("v1.9.8".to_owned(), "b_ver_reinstall"), ("v1.9.7".to_owned(), "b_ver_back")]);
         for w in ["2026-12-15", "2026-11-20", app.t("upd_tag_installed"), app.t("b_ver_update"), app.t("b_ver_back"), app.t("b_ver_reinstall"), app.t("upd_versions"), app.t("b_versions_hide")] {
             assert!(drawn.has(w), "{w}: {:?}", drawn.said);
         }
@@ -629,7 +682,7 @@ mod tests {
         // The test channel on: the test build too, as an update.
         app.s.set("update_tests", "on");
         let (got, drawn) = rows(&mut app);
-        assert_eq!(got.iter().map(|(v, a)| (v.as_str(), *a)).collect::<Vec<_>>(), [("v1.9.10", "b_ver_update"), ("v1.9.9-test.1", "b_ver_update"), ("v1.9.8", "b_ver_reinstall"), ("v1.9.7", "b_ver_back")]);
+        assert_eq!(got.iter().map(|(v, a)| (v.as_str(), *a)).collect::<Vec<_>>(), [("v1.9.10", "b_ver_update"), ("v1.9.10", "b_ver_clean"), ("v1.9.9-test.1", "b_ver_update"), ("v1.9.9-test.1", "b_ver_clean"), ("v1.9.8", "b_ver_reinstall"), ("v1.9.7", "b_ver_back")]);
         assert!(drawn.has(app.t("upd_tag_test")));
         // A version of before: the card's "Back to" with it, noted for the search, as the index has it.
         app.s.set("prev_version", "1.9.7");
@@ -644,7 +697,8 @@ mod tests {
         app.versions.open = true;
         app.versions.error = Some("rate limited".to_owned());
         let (got, drawn) = rows(&mut app);
-        assert_eq!(got.len(), 4);
+        // Four rows (the two newer ones with their clean install as well).
+        assert_eq!(got.len(), 6);
         assert!(drawn.has(&fmt(app.t("upd_list_failed"), &["rate limited"])) && drawn.has(app.t("b_retry")));
         // A failed read: its words and the button to try again, no rows.
         app.versions.open = true;

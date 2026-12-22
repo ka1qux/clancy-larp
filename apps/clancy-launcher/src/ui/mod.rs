@@ -388,6 +388,8 @@ pub struct App {
     mods_view: Option<ModsView>,
     /// The page file's Administrator run (`reg.exe`), how it ended.
     pagefile_rx: Option<Receiver<pagefile::Outcome>>,
+    /// The new version's zip size being asked for its clean update's question.
+    clean_size_rx: Option<Receiver<(Release, u64)>>,
     /// Neural rendering's files here (read on a thread), that read under way, and its row to be turned
     /// back off (its question declined).
     neural: (Option<neural::State>, Option<Receiver<neural::State>>, bool),
@@ -867,6 +869,7 @@ impl App {
             rtss: (None, false),
             mods_view: None,
             pagefile_rx: None,
+            clean_size_rx: None,
             neural: (None, None, false),
             neural_pick_rx: None,
             mcat: page_modstore::ModStoreView::default(),
@@ -3199,6 +3202,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_pagefile();
+        self.poll_clean_size();
         self.poll_neural_pick();
         self.poll_memory();
         self.poll_bench();
@@ -3569,7 +3573,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
-        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
+        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -3745,24 +3749,82 @@ impl App {
         if self.task.is_some() {
             return;
         }
+        self.ask_version_as(l, false);
+    }
+
+    /// [`App::ask_version`], a newer one installed clean (`clean`: its files put in place of these,
+    /// which go to a backup) instead of over the folder.
+    pub(super) fn ask_version_as(&mut self, l: &update::Listed, clean: bool) {
+        if self.task.is_some() {
+            return;
+        }
         let rel = l.release.clone();
         let mb = (l.size.unwrap_or(18 << 20) as f64 / f64::from(1u32 << 20)).round().max(1.0);
         let (from, to) = (self.root.version.clone(), rel.version_text());
         match update::act_of(&from, &rel) {
-            update::Act::Update => {
+            update::Act::Update if !clean => {
                 let ask = fmt(self.t("m_update"), &[&from, &to, &format!("{mb:.0}")]);
                 self.ask(ask, Kind::Question, Then::Update(rel));
             }
-            act => {
-                let backup = clean::backup_dir(&self.root.dir, &from, &paths::stamp_now());
-                let mut ask = if act == update::Act::Reinstall { fmt(self.t("m_reinstall"), &[&to, &format!("{mb:.0}")]) } else { fmt(self.t("m_clean"), &[&from, &to, &format!("{mb:.0}")]) };
-                if act == update::Act::Back {
-                    ask = format!("{ask}\n\n{}", self.t("m_clean_older"));
-                }
-                let detail = fmt(self.t("m_clean_detail"), &[&backup.display().to_string()]);
-                self.ask_detail(ask, detail, if act == update::Act::Back { Kind::Warning } else { Kind::Question }, Then::Clean(rel, backup));
-            }
+            act => self.ask_clean(rel, mb, act),
         }
+    }
+
+    /// A clean install of `rel` asked (`mb` its zip): newer (a clean update), the same again, or older
+    /// (said to be riskier); the backup folder in its detail, with the older backups' pruning. A careful
+    /// question: its yes says what it does, its other button Cancel, and Enter is not its yes.
+    fn ask_clean(&mut self, rel: Release, mb: f64, act: update::Act) {
+        let (from, to) = (self.root.version.clone(), rel.version_text());
+        let backup = clean::backup_dir(&self.root.dir, &from, &paths::stamp_now());
+        let mut ask = if act == update::Act::Reinstall { fmt(self.t("m_reinstall"), &[&to, &format!("{mb:.0}")]) } else { fmt(self.t("m_clean"), &[&from, &to, &format!("{mb:.0}")]) };
+        if act == update::Act::Back {
+            ask = format!("{ask}\n\n{}", self.t("m_clean_older"));
+        }
+        let detail = format!("{}\n{}", fmt(self.t("m_clean_detail"), &[&backup.display().to_string()]), fmt(self.t("m_clean_pruned"), &[&clean::KEEP_BACKUPS.to_string()]));
+        let verb = match act {
+            update::Act::Update => "b_clean_now",
+            update::Act::Reinstall => "b_ver_reinstall",
+            update::Act::Back => "b_ver_back",
+        };
+        let labels = (self.t(verb), self.t("b_cancel"));
+        self.ask_careful(ask, detail, if act == update::Act::Back { Kind::Warning } else { Kind::Question }, Then::Clean(rel, backup));
+        if let Some(d) = self.dialogs.back_mut() {
+            d.labels = Some(labels);
+        }
+    }
+
+    /// The new version installed clean (Settings' card): its files in place of these, which go to a
+    /// backup; nothing the new one lacks is left behind.
+    pub(super) fn on_clean_update(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
+        let Some(rel) = self.check.release().cloned() else {
+            self.start_check(true);
+            return;
+        };
+        if self.clean_size_rx.is_some() {
+            return;
+        }
+        // The zip's size asked of its server off the window's thread; the question when it answers.
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let bytes = clancy_net::size(&rel.zip_url()).unwrap_or(18 << 20);
+            let _ = tx.send((rel, bytes));
+        });
+        self.clean_size_rx = Some(rx);
+    }
+
+    fn poll_clean_size(&mut self) {
+        let Some(rx) = &self.clean_size_rx else { return };
+        let Ok((rel, bytes)) = rx.try_recv() else { return };
+        self.clean_size_rx = None;
+        // A task begun meanwhile (an update, another install): not asked over it.
+        if self.task.is_some() {
+            return;
+        }
+        let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
+        self.ask_clean(rel, mb, update::Act::Update);
     }
 
     fn on_update(&mut self) {
@@ -4183,6 +4245,45 @@ mod tests {
             }
             assert!(app.dialogs.is_empty(), "kind {n} left a dialog");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clean install (a newer version, the same again, an older one) is never started by Enter: a
+    /// careful question, its yes saying what it does, the older backups' pruning said.
+    #[test]
+    fn a_clean_install_is_not_started_by_enter() {
+        let (dir, mut app) = folder("clean-enter");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        app.root.version = "1.9.9".to_owned();
+        let enter = || {
+            let event = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            vec![event(true), event(false)]
+        };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events, ..Default::default() };
+            let mut led = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                if let Some(then) = app.show_dialog(ui.ctx()) {
+                    led = Some(then);
+                }
+            });
+            out.textures_delta.clear();
+            led
+        };
+        for (tag, act, verb) in [("v1.9.10", update::Act::Update, "b_clean_now"), ("v1.9.9", update::Act::Reinstall, "b_ver_reinstall"), ("v1.9.7", update::Act::Back, "b_ver_back")] {
+            app.ask_clean(update::release_of_tag(tag).unwrap(), 20.0, act);
+            let d = app.dialogs.back().unwrap();
+            assert!(d.careful && matches!(d.yes, Then::Clean(..)), "{tag}");
+            assert_eq!(d.labels, Some((app.t(verb), app.t("b_cancel"))), "{tag}");
+            assert!(d.detail.contains(&fmt(app.t("m_clean_pruned"), &[&clean::KEEP_BACKUPS.to_string()])), "{tag}: {}", d.detail);
+            frame(&mut app, Vec::new());
+            let led = frame(&mut app, enter());
+            assert!(matches!(led, Some(Then::Nothing)), "{tag}: Enter started a clean install");
+            assert!(app.dialogs.is_empty());
+        }
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4700,7 +4801,8 @@ mod tests {
             assert_eq!(r.tag, tag);
             assert_eq!(backup.parent(), Some(dir.join("backups").as_path()));
             assert!(backup.file_name().unwrap().to_string_lossy().starts_with("before-1.9.9-"), "{}", backup.display());
-            assert_eq!(d.detail, fmt(app.t("m_clean_detail"), &[&backup.display().to_string()]));
+            assert!(d.detail.starts_with(&fmt(app.t("m_clean_detail"), &[&backup.display().to_string()])), "{}", d.detail);
+            assert!(d.careful, "{tag}: Enter is not its yes");
             assert_eq!(d.text.contains(app.t("m_clean_older")), older, "{tag}");
             assert!(d.text.contains("19 MB"), "{}", d.text);
             assert!(d.kind == if older { Kind::Warning } else { Kind::Question }, "{tag}");
