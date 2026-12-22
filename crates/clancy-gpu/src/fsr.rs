@@ -759,6 +759,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
+        // FSR Ray Regeneration (`crate::rayregen`): the frame's G-buffer pass, drained at every
+        // dispatch while it is followed (after the inputs, as the DLSS path does).
+        let gbuffer = (runtime.library == ffx::Library::Amd && crate::rayregen::tracking())
+            .then(|| crate::gbuffer::finish_frame(list, title.render, named[0], named[1], named[2]))
+            .flatten();
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         // An alias's texture is not: it is one the title does not track,
@@ -793,6 +798,33 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
                 };
+            }
+            // Experimental, asked for on an RX 9000 card: AMD's Ray Regeneration denoises the
+            // colour first, and FSR upscales what it gives back (the title's colour where it did
+            // not run this frame).
+            if runtime.library == ffx::Library::Amd
+                && crate::rayregen::requested()
+                && let (Some(color), Some(depth), Some(vectors)) = (host[0], host[1], host[2])
+            {
+                let inputs = crate::rayregen::Inputs {
+                    color,
+                    color_state: d.resources[0].state,
+                    depth,
+                    vectors,
+                    targets: gbuffer,
+                    render: title.render,
+                    upscale: title.upscale,
+                    vectors_scale: title.vectors_scale,
+                    vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                    jitter: title.jitter,
+                    planes: title.planes,
+                    fov: title.fov,
+                    depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                    reset: title.reset != 0,
+                };
+                if let Some(denoised) = crate::rayregen::run(list, state, &inputs) {
+                    d.resources[0] = ffx::resource(&denoised, STATE_COMMON);
+                }
             }
             crate::cardzones::own(list, card_name(runtime.library));
             let sharpness = crate::sharpen::strength();

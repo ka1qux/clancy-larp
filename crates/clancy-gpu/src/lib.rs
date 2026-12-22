@@ -110,6 +110,7 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+pub mod rayregen;
 mod fsr4model;
 mod fsrfg;
 mod xefg;
