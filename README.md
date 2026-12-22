@@ -684,7 +684,9 @@ Two commands measure the game and propose settings from what they measured:
   `warmup_s`, `world_s`, `place`: 8 hex digits of a hash of the data of the
   newest story save, the one it started from, or with `--scene` `scene-` and
   the first 12 hex digits of the scene's SHA-256 (of its zip, or of a folder's
-  files), then `scene_sha256` (the whole of it),
+  files), then `scene_sha256` (the whole of it) and `scene_options` (`player`:
+  the player's own options of the title's menus went beside the scene's save;
+  `none`: the player has none, so the title's defaults),
   `console`, `resolution` (the output size the game's log gives, else the
   settings'; `resolution_from game|settings`), `by_variable`: the options a variable fixes, as
   `<key>=<variable>`, `config.<key>` for every option of the settings file),
@@ -698,7 +700,10 @@ Two commands measure the game and propose settings from what they measured:
   own frames: generated ones are not counted. The `place` does not lead back
   to a save or a person, but two codes made from the same save have the same
   one, and who has that save can tell. Two results compare when they
-  have the same `place` and their `draws_p50` are within about 10%.
+  have the same `place` and their `draws_p50` are within about 10%; with a
+  scene, also the same `scene_options` (the menus' options are the player's,
+  and options the settings file leaves at `default` may follow them: with
+  different ones, the comparison is only indicative).
 - `clancy autoconfig --from <result> [--target-fps N]
   [--prefer quality|balanced|performance] [--measured-only]
   [--upscalers dlss,fsr]`: the settings that reach `N` (default 60) frames a

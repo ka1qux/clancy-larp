@@ -383,11 +383,12 @@ fn remove_leftovers(parent: &Path, alive: impl Fn(u32) -> bool) {
 }
 
 /// The entries of the folder `from` a run copies: all but [`NOT_COPIED`], and but the saves
-/// with `saves` false (a scene's run).
+/// with `saves` false (a scene's run), whatever they are (a link too: nothing of them is copied).
 fn copied_entries(from: &Path, saves: bool) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
     walkdir::WalkDir::new(from).min_depth(1).into_iter().filter_entry(move |e| {
         let left = |n: &str| e.file_name().eq_ignore_ascii_case(n);
-        !(e.depth() == 1 && e.file_type().is_dir() && (NOT_COPIED.iter().any(|n| left(n)) || (!saves && left("saves"))))
+        let not_copied = e.file_type().is_dir() && NOT_COPIED.iter().any(|n| left(n));
+        !(e.depth() == 1 && (not_copied || (!saves && left("saves"))))
     })
 }
 
@@ -601,9 +602,13 @@ pub(crate) fn run(o: Options) -> Result<()> {
     let data = scratch.path.join("data");
     let title = data.join(&folder);
     let mut copied = copy_data(&from, &title, own_saves)?;
+    // Whose options of the title's menus the scene's run has: the player's, or none (the title's
+    // own defaults).
+    let mut scene_options = "none";
     if let Some(scene) = &scene {
         // The player's own options of the title's menus beside the scene's save.
         let options = super::scene::player_options(&from, id);
+        scene_options = if options.is_some() { "player" } else { "none" };
         copied += super::scene::install(scene, &title.join("saves"), options.as_deref(), id).context("placing the scene's save in the copy")?;
         for (entry, why) in &scene.skipped {
             tracing::info!(entry = %entry, why = %why, "benchmark: a scene's entry passed over");
@@ -629,6 +634,7 @@ pub(crate) fn run(o: Options) -> Result<()> {
     r.set("place", &place);
     if let Some(scene) = &scene {
         r.set("scene_sha256", scene.sha256_hex());
+        r.set("scene_options", scene_options);
     }
 
     let log = out.with_extension("log");
@@ -831,6 +837,16 @@ mod tests {
         assert_eq!(copy_data(&from, &scene_copy, false).unwrap(), 10);
         assert!(scene_copy.join("settings.ini").is_file() && !scene_copy.join("saves").exists());
         assert_eq!(data_size(&from, false).unwrap(), 10);
+        // Saves in a junction elsewhere: the player's run refuses them, a scene's leaves them out.
+        let elsewhere = d.join("elsewhere");
+        std::fs::rename(from.join("saves"), &elsewhere).unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(from.join("saves")).arg(&elsewhere).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        assert!(data_size(&from, true).is_err());
+        assert_eq!(data_size(&from, false).unwrap(), 10);
+        assert_eq!(copy_data(&from, &d.join("to4"), false).unwrap(), 10);
+        assert!(!d.join("to4").join("saves").exists());
+        std::fs::remove_dir(from.join("saves")).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

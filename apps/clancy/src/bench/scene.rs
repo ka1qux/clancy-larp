@@ -205,6 +205,10 @@ fn layout(entries: Vec<(String, Vec<u8>)>, id: u32) -> Result<(Vec<(String, Vec<
         if !version(version_dir) || !version_file(file) {
             return Err(format!("{name}: not a save's file"));
         }
+        // One folder on a disk that does not tell the cases apart.
+        if let Some(other) = versions.keys().find(|k| k.eq_ignore_ascii_case(container) && k.as_str() != container) {
+            return Err(format!("{container}: and {other}, one container's folder in two cases"));
+        }
         match versions.get(container) {
             Some(v) if v != version_dir => return Err(format!("{container}: two versions ({v}, {version_dir}); a scene holds one")),
             _ => {
@@ -216,6 +220,10 @@ fn layout(entries: Vec<(String, Vec<u8>)>, id: u32) -> Result<(Vec<(String, Vec<
             return Err(format!("{name}: twice"));
         }
         files.push((path, bytes));
+    }
+    let players = versions.keys().filter(|c| c.starts_with(PLAYER)).count();
+    if players > 1 {
+        return Err(format!("{players} Player containers; a scene holds one"));
     }
     let stories: Vec<&String> = versions.keys().filter(|c| container_folder(c).is_some_and(story)).collect();
     let [only] = stories.as_slice() else {
@@ -381,6 +389,17 @@ mod tests {
         assert!(second.contains("2 story saves"), "{second}");
         // No story save at all.
         assert!(refused(&|e| e.retain(|(n, _)| !n.contains(STORY))).contains("0 story saves"));
+        // One container's folder in two cases (one folder on the disk), and two Players.
+        let upper = PLAYER_DIR.to_ascii_uppercase().replace("PLAYER~", "Player~");
+        let cased = refused(&|e| e.push((format!("{ROOT}/{upper}/v13/0"), vec![1])));
+        assert!(cased.contains("two cases"), "{cased}");
+        let players = refused(&|e| {
+            let dir = format!("{ROOT}/Player~0123456789abcdef/v1");
+            e.push((format!("{dir}/0"), vec![1]));
+            e.push((format!("{dir}/1"), vec![2]));
+            e.push((format!("{dir}/manifest"), manifest(&["Player", "Player", "Save Game Data", "Save Game Header"])));
+        });
+        assert!(players.contains("2 Player containers"), "{players}");
         // Two versions of one container.
         assert!(refused(&|e| e.push((format!("{ROOT}/{STORY}/v4/0"), vec![1]))).contains("two versions"));
         // A data blob changed: its header blob no longer agrees.
