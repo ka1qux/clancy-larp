@@ -531,6 +531,7 @@ mcat_note_radio = Es lädt beim ersten Gebrauch Programme Dritter (yt-dlp, ffmpe
 mcat_redundant = das macht der Launcher selbst
 mcat_redundant_short = Schon im Launcher
 mcat_removed = Entfernt: {0} Dateien. Seine .ini liegen im Backup-Ordner.
+mcat_restored = Diese Code-Dateien waren verändert; sie wurden durch die der Version ersetzt: {0}.
 mcat_search = Im Katalog suchen
 mcat_signed = {0} signiert von {1}
 mcat_unlisted_short = Nicht gelistet

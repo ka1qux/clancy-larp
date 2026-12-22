@@ -531,6 +531,7 @@ mcat_note_radio = İlk kullanımda üçüncü taraf programları (yt-dlp, ffmpeg
 mcat_redundant = başlatıcı bunu zaten yapıyor
 mcat_redundant_short = Başlatıcıda zaten var
 mcat_removed = Kaldırıldı: {0} dosya. .ini dosyaları yedek klasöründe tutuldu.
+mcat_restored = Bu kod dosyaları değiştirilmişti; sürümdekilerle değiştirildi: {0}.
 mcat_search = Katalogda ara
 mcat_signed = {0}, {1} tarafından imzalı
 mcat_unlisted_short = Listede yok

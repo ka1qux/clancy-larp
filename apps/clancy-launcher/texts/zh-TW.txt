@@ -531,6 +531,7 @@ mcat_note_radio = 首次使用時會下載第三方程式（yt-dlp、ffmpeg）�
 mcat_redundant = 啟動器已內建此功能
 mcat_redundant_short = 啟動器已內建
 mcat_removed = 已移除 {0} 個檔案。其 .ini 檔案保留在備份資料夾中。
+mcat_restored = 這些程式碼檔案曾被修改，已換回該版本的檔案：{0}。
 mcat_search = 搜尋目錄
 mcat_signed = {0} 由 {1} 簽署
 mcat_unlisted_short = 不在清單中

@@ -130,6 +130,9 @@ const MOD_DEFAULTS: [(&str, &str, &str); 6] = [
     ("vise", "reload_key", "Insert"),
 ];
 
+/// What marks a file of code put back, among an install's lines for the page.
+pub const RESTORED: &str = "\u{1}";
+
 /// A mod's own note, said where it is offered and asked for: `(id, text key)`.
 pub const NOTES: [(&str, &str); 2] = [("gta-6-custom-radio-station", "mcat_note_radio"), ("leonida-exchange", "mcat_note_f10")];
 
@@ -235,13 +238,16 @@ pub fn catalog(mods: &str, flagged: &HashSet<String>, vise: bool) -> Option<Vec<
             })
         })
         .collect();
-    // What runs on the loader Clancy does not start, and that loader itself.
-    // What runs on VISE: where this clancy.exe starts it, those of the curated list (their files known)
-    // are offered; the others, and all of them where it does not, are not.
+    // What runs on VISE. A mod of the curated list runs on it only where the list says so (VISE itself,
+    // a mod that needs it): offered where this clancy.exe starts VISE; any other of the list (whose words
+    // may name VISE, "VISE: recommended") on any clancy.exe. A mod not of the list whose words or needs
+    // name VISE is never offered (its files are not known).
     let on_loader: Vec<bool> = out.iter().map(|e| e.incompatible || needs(e, &out).iter().any(|n| n == UNSUPPORTED_LOADER)).collect();
     for (e, no) in out.iter_mut().zip(on_loader) {
-        let listed = curated().iter().any(|c| c.id == e.id && c.repo.eq_ignore_ascii_case(&e.repo));
-        e.incompatible = no && !(vise && listed);
+        e.incompatible = match curated().iter().find(|c| c.id == e.id && c.repo.eq_ignore_ascii_case(&e.repo)) {
+            Some(c) => (c.id == UNSUPPORTED_LOADER || c.needs.as_deref() == Some(UNSUPPORTED_LOADER)) && !vise,
+            None => no,
+        };
     }
     out.sort_by(|a, b| b.verified.cmp(&a.verified).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Some(out)
@@ -430,6 +436,10 @@ pub fn plan(members: &[Member]) -> Result<Plan, String> {
     let mut bytes = 0u64;
     for (kept, name, size) in &files {
         let Some(rel) = name.strip_prefix(&root) else { continue };
+        // VISE's folder is the curated list's alone: a mod not of it never writes there.
+        if rel.split('/').next().is_some_and(|first| first.eq_ignore_ascii_case(UNSUPPORTED_LOADER)) && rel.contains('/') {
+            return Err(format!("the package has files for VISE's folder, which only the checked list installs: {name}"));
+        }
         let top = !rel.contains('/');
         if never_copied(rel) || (top && !matches!(lower_ext(rel).as_str(), "asi" | "dll")) {
             continue;
@@ -518,6 +528,8 @@ pub struct Installed {
     pub network: bool,
     /// The keys written for it (a verified mod's).
     pub keys: Vec<String>,
+    /// Its files of code changed since its earlier install, put back as the release's.
+    pub restored: Vec<String>,
 }
 
 fn say(progress: &Progress, text: String) {
@@ -691,8 +703,8 @@ pub fn commit(home: &Path, mods: &Path, ready: &Prepared) -> Result<Installed> {
     // The files this copy makes that were not there, taken out again if it fails half way.
     let mut made: Vec<PathBuf> = Vec::new();
     let copied = copy_plan(mods, ready, before.as_ref(), &mut made);
-    let files = match copied {
-        Ok(files) => files,
+    let (files, restored) = match copied {
+        Ok(done) => done,
         Err(e) => {
             for p in &made {
                 let _ = std::fs::remove_file(p);
@@ -700,21 +712,41 @@ pub fn commit(home: &Path, mods: &Path, ready: &Prepared) -> Result<Installed> {
             return Err(e);
         }
     };
-    finish(home, mods, ready, &record, before, files)
+    let mut done = finish(home, mods, ready, &record, before, files)?;
+    done.restored = restored;
+    Ok(done)
 }
 
 /// The plan's files copied into `mods` (each that was not there put in `made`): each and its SHA-256.
-fn copy_plan(mods: &Path, ready: &Prepared, before: Option<&Record>, made: &mut Vec<PathBuf>) -> Result<Vec<(String, String)>> {
+/// [`copy_plan`]'s files with their SHA-256, and the files of code it put back.
+type Copied = (Vec<(String, String)>, Vec<String>);
+
+/// A file that runs (a library, a plugin, a script): never left as someone else changed it.
+fn is_code(rel: &str) -> bool {
+    matches!(lower_ext(rel).as_str(), "dll" | "asi" | "luau")
+}
+
+/// The plan's files copied into `mods` (each that was not there put in `made`): each and its SHA-256,
+/// and the files of code that were changed since and put back as the release's.
+fn copy_plan(mods: &Path, ready: &Prepared, before: Option<&Record>, made: &mut Vec<PathBuf>) -> Result<Copied> {
     let mut files = Vec::new();
+    let mut restored = Vec::new();
     for (kept, rel) in &ready.plan {
         let src = ready.from.join(kept.replace('/', "\\"));
-        let to = mods.join(rel.replace('/', "\\"));
-        // The player's .ini of an earlier install stays the player's, and so does any file the player
-        // changed since (its SHA-256 no more the one recorded: a menu's settings, its words).
+        let on = mods.join(rel.replace('/', "\\"));
+        // One the player turned off (`.off`) stays off.
+        let off = on.with_file_name(format!("{}{}", file_name(&on), crate::mods::OFF));
+        let to = if !on.exists() && off.is_file() { off } else { on };
+        // Changed since the earlier install (its SHA-256 no more the one recorded).
         let changed = before.and_then(|b| b.files.iter().find(|(f, _)| f.eq_ignore_ascii_case(rel))).is_some_and(|(_, sha)| {
             to.is_file() && !sha.is_empty() && !clancy_net::sha256_file(&to).is_ok_and(|now| now.eq_ignore_ascii_case(sha))
         });
-        let keep = (lower_ext(rel) == "ini" && to.exists()) || changed;
+        // The player's settings and data stay the player's (an .ini, a menu's settings, its words); a
+        // file of code is put back as the release's, and said.
+        let keep = !is_code(rel) && ((lower_ext(rel) == "ini" && to.exists()) || changed);
+        if changed && is_code(rel) {
+            restored.push(rel.clone());
+        }
         if !keep {
             if let Some(dir) = to.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -726,7 +758,7 @@ fn copy_plan(mods: &Path, ready: &Prepared, before: Option<&Record>, made: &mut 
         }
         files.push((rel.clone(), clancy_net::sha256_file(&to).unwrap_or_default()));
     }
-    Ok(files)
+    Ok((files, restored))
 }
 
 /// The rest of a commit, the files copied: the earlier install's files it has no more taken out,
@@ -753,7 +785,7 @@ fn finish(home: &Path, mods: &Path, ready: &Prepared, record: &Path, before: Opt
     std::fs::create_dir_all(records_dir(home))?;
     std::fs::write(record, rec.text())?;
     let (signers, network) = looked_at(mods, &rec);
-    Ok(Installed { record: rec, signers, network, keys })
+    Ok(Installed { record: rec, signers, network, keys, restored: Vec::new() })
 }
 
 /// The signer of each `.dll`/`.asi` of an installed mod ("" where it is not signed), and whether
@@ -893,6 +925,11 @@ fn write_cfg(mods: &Path, c: &Curated) -> Vec<String> {
             continue;
         }
         let Some((key, value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else { continue };
+        // One there that cannot be read (held by another program) is left as it is: written from
+        // nothing, it would lose its other lines.
+        if path.exists() && std::fs::read(&path).is_err() {
+            continue;
+        }
         let text = crate::options::read_text(&path);
         let now = match in_section {
             Some(s) => value_in_section(&text, s, key),
@@ -1227,6 +1264,70 @@ mod tests {
         assert_eq!(of(&with, "other"), Some((true, false)), "not listed: its files unknown");
         let shops = with.iter().find(|e| e.id == "extendedshops").unwrap();
         assert_eq!(needs(shops, &with), ["vise"]);
+    }
+
+    #[test]
+    fn a_listed_mod_that_only_names_vise_is_offered_on_any_clancy() {
+        let mods = r#"{"mods": [
+            {"id": "leonida-map-tracker", "name": "Leonida-Map-Tracker", "repo": "dimouch-design/Leonida-Map-Tracker", "category": "other", "gh": {"description": "Collectibles on the map (ViceHook, or VISE: recommended)"}},
+            {"id": "no-honor", "name": "No Honor", "repo": "noburuboer/gta6-no-honor", "category": "fun", "gh": {"description": "A script"}}
+        ]}"#;
+        for vise in [false, true] {
+            let list = catalog(mods, &HashSet::new(), vise).unwrap();
+            let of = |id: &str| list.iter().find(|e| e.id == id).map(|e| e.incompatible).unwrap();
+            assert!(!of("leonida-map-tracker"), "vise {vise}");
+            assert_eq!(of("no-honor"), !vise, "a mod that needs VISE: only where it starts");
+        }
+    }
+
+    #[test]
+    fn a_mod_not_listed_never_writes_into_vises_folder() {
+        assert!(plan(&members(&["a.asi", "vise/vise_core.dll"])).is_err());
+        assert!(plan(&members(&["a.asi", "VISE/plugins/x.asi"])).is_err());
+        assert!(plan(&members(&["a.asi", "visea/x.txt", "vise.txt"])).is_ok(), "only the folder itself");
+    }
+
+    #[test]
+    fn every_update_line_of_the_list_turns_an_update_off() {
+        for c in curated() {
+            for (_, line) in &c.cfg {
+                if let Some((k, v)) = line.split_once('=')
+                    && k.to_ascii_lowercase().contains("update")
+                {
+                    assert!(["0", "false", "off"].contains(&v.trim()), "{}: {line}", c.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_update_puts_code_back_and_keeps_a_players_data_and_what_was_off() {
+        let dir = std::env::temp_dir().join(format!("clancy-modupdate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (src, mods) = (dir.join("src"), dir.join("mods"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&mods).unwrap();
+        for f in ["a.asi", "b.json", "c.asi"] {
+            std::fs::write(src.join(f), b"new").unwrap();
+        }
+        std::fs::write(mods.join("a.asi"), b"tampered").unwrap();
+        std::fs::write(mods.join("b.json"), b"player's").unwrap();
+        std::fs::write(mods.join("c.asi.off"), b"old").unwrap();
+        let sha = |b: &[u8]| {
+            let p = dir.join("t");
+            std::fs::write(&p, b).unwrap();
+            clancy_net::sha256_file(&p).unwrap()
+        };
+        let before = Record { id: "m".into(), files: vec![("a.asi".into(), sha(b"old")), ("b.json".into(), sha(b"old")), ("c.asi".into(), sha(b"old"))], ..Record::default() };
+        let plan: Plan = vec![("a.asi".into(), "a.asi".into()), ("b.json".into(), "b.json".into()), ("c.asi".into(), "c.asi".into())];
+        let ready = Prepared { entry: Entry::default(), curated: None, tag: String::new(), asset: String::new(), sha256: String::new(), plan, from: src.clone(), work: dir.join("work-none") };
+        let mut made = Vec::new();
+        let (_, restored) = copy_plan(&mods, &ready, Some(&before), &mut made).unwrap();
+        assert_eq!(std::fs::read(mods.join("a.asi")).unwrap(), b"new", "code put back");
+        assert_eq!(restored, ["a.asi"]);
+        assert_eq!(std::fs::read(mods.join("b.json")).unwrap(), b"player's", "data the player changed kept");
+        assert!(!mods.join("c.asi").exists() && std::fs::read(mods.join("c.asi.off")).unwrap() == b"new", "off stays off");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

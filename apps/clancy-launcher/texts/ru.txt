@@ -531,6 +531,7 @@ mcat_note_radio = При первом запуске скачивает стор
 mcat_redundant = лаунчер делает это сам
 mcat_redundant_short = Уже есть в лаунчере
 mcat_removed = Удалено файлов: {0}. Его .ini сохранены в папке резервных копий.
+mcat_restored = Эти файлы кода были изменены; их заменили файлами из версии: {0}.
 mcat_search = Поиск в каталоге
 mcat_signed = {0} подписан {1}
 mcat_unlisted_short = Нет в списке

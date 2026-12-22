@@ -2847,7 +2847,12 @@ impl App {
                 let entries = entries.clone();
                 let dir = mods::main_dir(&layer);
                 std::thread::spawn(move || {
-                    let done = modstore::install_all(&layer.home, &dir, &entries, &p).map(|all| all.into_iter().flat_map(|i| i.keys).collect());
+                    // The keys written, then the files of code put back (marked), for the page's words.
+                    let done = modstore::install_all(&layer.home, &dir, &entries, &p).map(|all| {
+                        let mut lines: Vec<String> = all.iter().flat_map(|i| i.keys.clone()).collect();
+                        lines.extend(all.iter().flat_map(|i| i.restored.iter().map(|r| format!("{}{r}", modstore::RESTORED))));
+                        lines
+                    });
                     let _ = tx.send(done.map_err(told));
                 });
             }

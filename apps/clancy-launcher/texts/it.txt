@@ -531,6 +531,7 @@ mcat_note_radio = Scarica programmi di terzi (yt-dlp, ffmpeg) senza controllo al
 mcat_redundant = lo fa già il launcher
 mcat_redundant_short = Già nel launcher
 mcat_removed = Rimossa: {0} file. I suoi .ini restano nella cartella dei backup.
+mcat_restored = Questi file di codice erano stati cambiati; sono stati rimessi quelli della versione: {0}.
 mcat_search = Cerca nel catalogo
 mcat_signed = {0} firmato da {1}
 mcat_unlisted_short = Fuori lista

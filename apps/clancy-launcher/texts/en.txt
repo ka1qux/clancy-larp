@@ -531,6 +531,7 @@ mcat_note_radio = It downloads third-party programs (yt-dlp, ffmpeg) without any
 mcat_redundant = the launcher does this itself
 mcat_redundant_short = Already in the launcher
 mcat_removed = Removed: {0} files. Its .ini files are kept in the backups folder.
+mcat_restored = These files of code had been changed since; they were put back as the release's: {0}.
 mcat_search = Search the catalogue
 mcat_signed = {0} signed by {1}
 mcat_unlisted_short = Not listed

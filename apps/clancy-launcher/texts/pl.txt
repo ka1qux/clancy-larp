@@ -531,6 +531,7 @@ mcat_note_radio = Przy pierwszym użyciu pobiera programy osób trzecich (yt-dlp
 mcat_redundant = launcher robi to sam
 mcat_redundant_short = Już jest w launcherze
 mcat_removed = Usunięto: {0} plików. Jego pliki .ini zostały w folderze kopii.
+mcat_restored = Te pliki kodu były zmienione; przywrócono je z wydania: {0}.
 mcat_search = Szukaj w katalogu
 mcat_signed = {0} podpisany przez {1}
 mcat_unlisted_short = Poza listą
