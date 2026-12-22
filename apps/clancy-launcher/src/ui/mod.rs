@@ -3843,6 +3843,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Where Intel's upscaler refused, the page names what the runtime ran instead by the game's card:
+    /// FSR on AMD, DLSS on an NVIDIA RTX, else the game's own (never FSR on an Intel card or NVIDIA).
+    #[test]
+    fn a_refused_xess_names_the_runtimes_fallback_by_the_card() {
+        let (dir, mut app) = folder("xess-fallback");
+        let bin = app.root.layer.as_ref().unwrap().bin.clone();
+        std::fs::create_dir_all(bin.join("fsr")).unwrap();
+        std::fs::write(bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
+        std::fs::create_dir_all(bin.join("dlss")).unwrap();
+        std::fs::write(bin.join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
+        let own = app.t("xess_own_aa").to_owned();
+        for (gpu, want) in [("AMD Radeon RX 7800 XT", "FSR"), ("NVIDIA GeForce RTX 4070", "DLSS"), ("Intel(R) Arc(TM) B580 Graphics", own.as_str()), ("NVIDIA GeForce GTX 1660", own.as_str())] {
+            app.hw = Some(card(gpu, 12.0, 2560, 1440));
+            assert_eq!(app.runtime_fallback(), want, "{gpu}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Intel's upscaler is offered only where this clancy.exe has it, as experimental, and is not
     /// the default.
     #[test]

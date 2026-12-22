@@ -97,17 +97,33 @@ impl App {
         }
         match self.xess_seen.as_ref()?.2.as_ref()? {
             crate::services::XessSeen::Ran { render, output, .. } => Some((fmt(self.t("xess_ran"), &[render, output]), false)),
-            crate::services::XessSeen::Not(why) if why.contains("refused this card or driver") => Some((fmt(self.t("xess_refused"), &[&self.makers_fallback()]), true)),
-            crate::services::XessSeen::Not(why) => Some((fmt(self.t("xess_not_run"), &[why, &self.makers_fallback()]), true)),
+            crate::services::XessSeen::Not(why) if why.contains("refused this card or driver") => Some((fmt(self.t("xess_refused"), &[&self.runtime_fallback()]), true)),
+            crate::services::XessSeen::Not(why) => Some((fmt(self.t("xess_not_run"), &[why, &self.runtime_fallback()]), true)),
         }
     }
 
-    /// What upscales where Intel's does not run, as `play::menu_choices` falls back: DLSS on an
-    /// NVIDIA card where it answers, else the game's own anti-aliasing; FSR on another card where
+    /// What upscales where Intel's library is not here, as `play::menu_choices` falls back: DLSS on
+    /// an NVIDIA card where it answers, else the game's own anti-aliasing; FSR on another card where
     /// its files are.
     fn makers_fallback(&self) -> String {
         let layer = self.root.layer.as_ref();
         let by = if self.has_nvidia { play::dlss_answers(layer, true).then_some("DLSS") } else { play::has_fsr(layer).then_some("FSR") };
+        by.map_or_else(|| self.t("xess_own_aa").to_owned(), str::to_owned)
+    }
+
+    /// What upscaled where Intel's refused the card or did not load, as the runtime falls back, by the
+    /// game's card (`hw.gpu`): FSR on an AMD card, DLSS on an NVIDIA RTX, each where its files are;
+    /// else (an Intel card, a GTX) the game's own anti-aliasing.
+    pub(super) fn runtime_fallback(&self) -> String {
+        let layer = self.root.layer.as_ref();
+        let gpu = self.hw.as_ref().map(|h| h.gpu.to_ascii_uppercase()).unwrap_or_default();
+        let by = if gpu.contains("NVIDIA") && gpu.contains("RTX") {
+            play::dlss_answers(layer, true).then_some("DLSS")
+        } else if gpu.contains("AMD") || gpu.contains("RADEON") {
+            play::has_fsr(layer).then_some("FSR")
+        } else {
+            None
+        };
         by.map_or_else(|| self.t("xess_own_aa").to_owned(), str::to_owned)
     }
 
