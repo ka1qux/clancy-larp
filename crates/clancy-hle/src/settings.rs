@@ -714,6 +714,31 @@ fn nits_value(text: &str, least: f64, most: f64) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(least, most))
 }
 
+/// The screen effect an option of the title's looks is the switch of.
+fn screen_effect(target: Target) -> Option<crate::screenfx::Effect> {
+    use crate::screenfx::Effect;
+    match target {
+        Target::Vignette => Some(Effect::Vignette),
+        Target::FilmGrain => Some(Effect::FilmGrain),
+        Target::LensFlares => Some(Effect::LensFlares),
+        Target::DepthOfField => Some(Effect::DepthOfField),
+        Target::HeatHaze => Some(Effect::HeatHaze),
+        _ => None,
+    }
+}
+
+/// Whether a screen effect's value leaves it out: only an explicit off. At
+/// default, as on, it is as the title draws it.
+fn screen_effect_left_out(value: Option<f64>) -> bool {
+    value == Some(0.0)
+}
+
+/// The strength the upscaler's sharpening is asked for: the value chosen,
+/// else the default.
+fn sharpening_asked(value: Option<f64>) -> f64 {
+    value.unwrap_or(clancy_gpu::sharpen::DEFAULT)
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -741,7 +766,7 @@ fn ours(target: Target, value: Option<f64>) {
         // Native size as Series S too (1.9): it ran at 1080p and 1440p, on 8 and 16 GB; the
         // launcher goes back to quality after a stop at boot there (+0x2219650).
         Target::UpscalerScale => clancy_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => clancy_gpu::sharpen::ask(value.unwrap_or(clancy_gpu::sharpen::DEFAULT)),
+        Target::Sharpening => clancy_gpu::sharpen::ask(sharpening_asked(value)),
         Target::Exposure => clancy_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => clancy_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => clancy_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
@@ -754,12 +779,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => clancy_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
-        // Each of these is as the title draws it unless asked to be left out.
-        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
-        Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
-        Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
-        Target::DepthOfField => crate::screenfx::set(crate::screenfx::Effect::DepthOfField, value == Some(0.0)),
-        Target::HeatHaze => crate::screenfx::set(crate::screenfx::Effect::HeatHaze, value == Some(0.0)),
+        Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => {
+            if let Some(effect) = screen_effect(target) {
+                crate::screenfx::set(effect, screen_effect_left_out(value));
+            }
+        }
         Target::VSync => clancy_gpu::set_vsync(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::Crowd => crate::population::set_crowd(value.map_or(1.0, |v| v as f32)),
@@ -2474,32 +2498,28 @@ mod tests {
         // The text the menu and the catalogue show for the default, and a value the file takes.
         assert_eq!(def.target.layer_default(), Some(default.to_string().as_str()));
         assert!(def.choices.iter().any(|c| c.value == default && c.text == default.to_string()));
-        // What the layer asks when nothing was chosen.
-        super::ours(Target::Sharpening, Some(0.0));
-        assert_eq!(clancy_gpu::sharpen::strength(), 0.0);
-        super::ours(Target::Sharpening, None);
-        assert_eq!(f64::from(clancy_gpu::sharpen::strength()), default);
+        // What the layer asks when nothing was chosen, and when something was. No state of the
+        // layer is touched: the menu's tests drive the same rows.
+        assert_eq!(super::sharpening_asked(None), default);
+        assert_eq!(super::sharpening_asked(Some(0.0)), 0.0);
+        assert_eq!(super::sharpening_asked(Some(0.3)), 0.3);
     }
 
     #[test]
     fn every_screen_effect_is_left_in_at_default_and_out_only_when_asked_off() {
-        use crate::screenfx::{Effect, is_off};
-        for (effect, target) in [
-            (Effect::Vignette, Target::Vignette),
-            (Effect::FilmGrain, Target::FilmGrain),
-            (Effect::LensFlares, Target::LensFlares),
-            (Effect::DepthOfField, Target::DepthOfField),
-            (Effect::HeatHaze, Target::HeatHaze),
-        ] {
-            super::ours(target, Some(0.0));
-            assert!(is_off(effect), "{target:?}: off is left out");
-            super::ours(target, None);
-            assert!(!is_off(effect), "{target:?}: the default draws it as the title does");
-            super::ours(target, Some(0.0));
-            super::ours(target, Some(1.0));
-            assert!(!is_off(effect), "{target:?}: on draws it");
-            super::ours(target, None);
-        }
+        use crate::screenfx::Effect;
+        // Each option is the switch of its own effect, and every effect has one.
+        let effects: Vec<_> = [Target::Vignette, Target::FilmGrain, Target::LensFlares, Target::DepthOfField, Target::HeatHaze]
+            .into_iter()
+            .map(|target| super::screen_effect(target).unwrap_or_else(|| panic!("{target:?} is no effect's switch")))
+            .collect();
+        assert_eq!(effects, Effect::ALL);
+        assert_eq!(super::screen_effect(Target::VSync), None);
+        // Left at default and on draw it as the title does; only off leaves it out. Pure: the
+        // effects' own state is not touched, as the menu's tests drive the same rows.
+        assert!(!super::screen_effect_left_out(None), "the default draws it as the title does");
+        assert!(!super::screen_effect_left_out(Some(1.0)), "on draws it");
+        assert!(super::screen_effect_left_out(Some(0.0)), "off leaves it out");
     }
 
     #[test]
