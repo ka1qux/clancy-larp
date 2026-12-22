@@ -699,11 +699,16 @@ fn record_saves_kept(data: &Path, at: &str, kept: Option<&Path>) -> std::io::Res
     result
 }
 
-/// Whether the game's `settings.ini` at `path` holds none of the player's choices: not there, or with no
-/// `key = value` line (comments and sections aside).
+/// Whether the game's `settings.ini` at `path` holds none of the player's choices: not there, or each of
+/// its `key = value` lines (comments and sections aside) one the launcher wrote there itself, as its
+/// record beside it ([`WRITTEN`]) says (a PLAY before the suggestion wrote its own choices).
 pub fn game_settings_empty(path: &Path) -> bool {
     let text = crate::options::read_text(path);
-    !text.lines().map(str::trim).any(|l| !l.is_empty() && !l.starts_with([';', '#', '[']) && l.contains('='))
+    let written = path.parent().map(|d| crate::options::read_text(&d.join(WRITTEN))).unwrap_or_default();
+    !text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with([';', '#', '['])).filter_map(|l| l.split_once('=')).any(|(k, v)| {
+        let (k, v) = (k.trim(), v.trim());
+        !crate::options::value_in(&written, &format!("settings.{k}")).is_some_and(|w| w.eq_ignore_ascii_case(v))
+    })
 }
 
 /// The title's data folder, where its id is known.
