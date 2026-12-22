@@ -129,13 +129,19 @@ struct Change {
 
 /// Installs only after every instruction has been checked against the
 /// original image and decoded. Roll back earlier writes if a later one fails.
-pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> Result<()> {
+/// `stage` is the interface size the title starts with: the experimental
+/// virtual HUD's choice, or the menus' wide stage
+/// (`clancy_gpu::hud_layout::wide_menus_stage`). Returns the patches placed.
+pub fn install(base: usize, hash: &str, original: &[u8], stage: (u32, u32)) -> Result<usize> {
     ensure!(hash == RETAIL, "virtual HUD supports the retail executable only");
     let info = ImageInfo::parse(original)?;
     let memory = clancy_loader::near_data(base, 16)?;
     ensure!(memory % std::mem::align_of::<AtomicU64>() == 0, "unaligned HUD size storage");
-    let (virtual_width, virtual_height) = clancy_hle::modules::d3d12x::selected_virtual_size(output)
-        .context("HUD dimensions exceed supported texture limits")?;
+    let (virtual_width, virtual_height) = stage;
+    ensure!(
+        (16..=16384).contains(&virtual_width) && (16..=16384).contains(&virtual_height),
+        "HUD dimensions exceed supported texture limits"
+    );
     // SAFETY: near_data gives this process a fresh aligned writable allocation.
     unsafe { (memory as *mut AtomicU64).write(AtomicU64::new(u64::from(virtual_width) | (u64::from(virtual_height) << 32))) };
     let mut changes = Vec::with_capacity(REFERENCES.len());
@@ -179,6 +185,16 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
         ensure!(mapped == before, "HUD rectangle branch differs from the original");
         changes.push(Change { address, before: before.to_vec(), after: vec![0xeb, 0x2c] });
     }
+    // The title normally rebuilds these resources only when its legacy UI
+    // flag changes. This checked stub can request the same path for a size
+    // change, while retaining the original comparison on all other resets.
+    // Placed first: until a size change asks, it compares as the title does,
+    // so a refusal of the size patches below leaves the title as it was.
+    let compare = base + 0x0248_d829;
+    let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
+    let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, base + 0x0a94_38f4);
+    // SAFETY: the title image is hash-verified and no title thread runs yet.
+    unsafe { clancy_loader::call_stub(compare, &expected, &stub) }?;
     let mut applied = 0;
     for change in &changes {
         // SAFETY: all sites were validated before title threads start.
@@ -193,17 +209,6 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
         }
         applied += 1;
     }
-    // The title normally rebuilds these resources only when its legacy UI
-    // flag changes. This checked stub can request the same path for a size
-    // change, while retaining the original comparison on all other resets.
-    let compare = base + 0x0248_d829;
-    let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
-    let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, base + 0x0a94_38f4);
-    // SAFETY: the title image is hash-verified and no title thread runs yet.
-    unsafe { clancy_loader::call_stub(compare, &expected, &stub) }?;
-    // SAFETY: memory remains allocated until process termination.
-    let actual = unsafe { (*(memory as *const AtomicU64)).load(Ordering::Relaxed) };
     STAGE_ADDRESS.store(memory, Ordering::Release);
-    println!("hud            experimental virtual stage {}x{} ({} verified patches)", actual as u32, actual >> 32, applied);
-    Ok(())
+    Ok(applied)
 }
