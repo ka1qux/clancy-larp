@@ -5,6 +5,14 @@ static EDGES: AtomicBool = AtomicBool::new(false);
 static SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static LIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_STAGE: AtomicU64 = AtomicU64::new(0);
+/// The `ultrawide_menus` option (`CLANCY_UW_MENUS`): on unless asked off.
+static WIDE_MENUS_ASKED: AtomicBool = AtomicBool::new(true);
+/// The stage of the output's shape the title lays its interface out on in
+/// this run, once it is placed (0: none, the 16:9 stage).
+static WIDE_STAGE: AtomicU64 = AtomicU64::new(0);
+/// Asked for on a wide output, but left out at start (another build, the
+/// Series S profile, or the title's bytes not as expected).
+static WIDE_MENUS_LEFT_OUT: AtomicBool = AtomicBool::new(false);
 
 pub fn enable_live(stage: (u32, u32)) {
     set_active_virtual_size(stage);
@@ -47,8 +55,92 @@ fn virtual_hud_said(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+/// The `ultrawide_menus` option, read before the title starts: whether the
+/// interface may take the output's shape on a screen wider than 16:9.
+pub fn ask_wide_menus(value: Option<f64>) {
+    WIDE_MENUS_ASKED.store(value.is_none_or(|v| v >= 0.5), Ordering::Relaxed);
+}
+
+pub fn wide_menus_asked() -> bool {
+    WIDE_MENUS_ASKED.load(Ordering::Relaxed)
+}
+
+/// The stage the title lays its interface out on for the menus to reach the
+/// screen edges: the output's own shape, 2160 high (the height the interface
+/// is made for, so text and buttons keep their 4K size), e.g. 5160x2160 on
+/// 3440x1440 and 7680x2160 on 5120x1440. `None` on an output narrower than
+/// [`WIDE_MENUS_FROM`] (37:20, 1.85:1), which keeps the title's 3840x2160
+/// stage: 16:9, 16:10, and the screens a hair wider than 16:9 (1366x768,
+/// 1.779:1, gave a stage of 3842 pixels and a HUD of other rows for nothing).
+pub fn wide_menus_stage(output: (u32, u32)) -> Option<(u32, u32)> {
+    let (width, height) = output;
+    let (w, h) = WIDE_MENUS_FROM;
+    if height == 0 || u64::from(width) * u64::from(h) < u64::from(height) * u64::from(w) {
+        return None;
+    }
+    virtual_size(output, true, 1.0)
+}
+
+/// The least shape, width to height, the menus are spread at: 1.85:1, past
+/// every 16:9 size rounded to whole pixels and below 2560x1080 (2.37:1).
+pub const WIDE_MENUS_FROM: (u32, u32) = (37, 20);
+
+/// Why the HUD placement and HUD scale rows do nothing in this run: the
+/// locale key of the reason, while the menus' wide stage lays the HUD out
+/// with them (under the experimental virtual HUD the rows choose its stage
+/// and act).
+pub fn hud_rows_unused() -> Option<&'static str> {
+    hud_rows_unused_why(wide_stage().is_some())
+}
+
+fn hud_rows_unused_why(wide: bool) -> Option<&'static str> {
+    wide.then_some("status.hud_follows_menus")
+}
+
+/// The HUD rows' line in the menu: the reason they do nothing, if so.
+pub fn hud_rows_status() -> String {
+    hud_rows_unused().map(|key| clancy_core::i18n::text(key).to_owned()).unwrap_or_default()
+}
+
+/// The wide stage is in the title for this run (`apps/clancy` after its
+/// patches went in).
+pub fn set_wide_stage(stage: (u32, u32)) {
+    WIDE_STAGE.store(u64::from(stage.0) | u64::from(stage.1) << 32, Ordering::Release);
+    set_active_virtual_size(stage);
+}
+
+/// The wide stage was asked for on a wide output but not placed.
+pub fn wide_menus_left_out() {
+    WIDE_MENUS_LEFT_OUT.store(true, Ordering::Relaxed);
+}
+
+/// The wide stage of this run, if one was placed.
+pub fn wide_stage() -> Option<(u32, u32)> {
+    let value = WIDE_STAGE.load(Ordering::Acquire);
+    (value != 0).then_some((value as u32, (value >> 32) as u32))
+}
+
+/// The `ultrawide_menus` row's line in the menu: the stage in use, or why
+/// there is none.
+pub fn wide_menus_status() -> String {
+    match wide_stage() {
+        Some((width, height)) => format!("the interface spans {width}x{height}"),
+        None if clancy_core::NATIVE_OUTPUT.get().is_none() => "nothing to do: the screen is not wider than 16:9".to_owned(),
+        None if virtual_hud() => "the experimental virtual HUD lays the interface out".to_owned(),
+        None if WIDE_MENUS_LEFT_OUT.load(Ordering::Relaxed) => "left out at start (see the log)".to_owned(),
+        None if wide_menus_asked() => "on from the next start".to_owned(),
+        None => String::new(),
+    }
+}
+
+/// Whether the title's interface size is ours in this run: the experimental
+/// virtual HUD's, or the wide stage of the menus.
+pub fn stage_redirected() -> bool {
+    virtual_hud() || wide_stage().is_some()
+}
+
 pub(crate) fn active() -> bool {
-    !virtual_hud()
+    !stage_redirected()
         && clancy_core::NATIVE_OUTPUT.get().is_some()
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
@@ -137,7 +229,67 @@ fn viewport_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{viewport_rect, virtual_hud_said, virtual_size};
+    use super::{hud_rows_unused_why, viewport_rect, virtual_hud_said, virtual_size, wide_menus_stage};
+
+    /// Screens a hair wider than 16:9 (1366x768, 1360x768) keep the title's
+    /// stage; 2560x1080 (21:9) and the rest past 1.85:1 get the wide one.
+    #[test]
+    fn only_screens_from_1_85_to_1_get_the_wide_stage() {
+        assert_eq!(wide_menus_stage((1366, 768)), None);
+        assert_eq!(wide_menus_stage((1360, 768)), None);
+        assert_eq!(wide_menus_stage((1920, 1080)), None);
+        assert_eq!(wide_menus_stage((1920, 1200)), None);
+        assert_eq!(wide_menus_stage((2560, 1080)), Some((5120, 2160)));
+        // At the line: 1.85:1 itself is wide, a pixel less is not.
+        assert_eq!(wide_menus_stage((1998, 1080)), Some((3996, 2160)));
+        assert_eq!(wide_menus_stage((1997, 1080)), None);
+    }
+
+    /// The HUD rows say why they do nothing only while the wide stage is in.
+    #[test]
+    fn the_hud_rows_say_why_with_the_wide_stage() {
+        assert_eq!(hud_rows_unused_why(true), Some("status.hud_follows_menus"));
+        assert_eq!(hud_rows_unused_why(false), None);
+        assert!(clancy_core::i18n::lookup("status.hud_follows_menus").is_some());
+    }
+
+    /// 21:9 and 32:9: the interface is laid out on a stage of the output's
+    /// shape, 2160 high, so the menus reach the screen edges at the size
+    /// they have on a 4K screen.
+    #[test]
+    fn wide_menus_take_the_output_shape_at_4k_height() {
+        assert_eq!(wide_menus_stage((2560, 1080)), Some((5120, 2160)));
+        assert_eq!(wide_menus_stage((3440, 1440)), Some((5160, 2160)));
+        assert_eq!(wide_menus_stage((3840, 1600)), Some((5184, 2160)));
+        assert_eq!(wide_menus_stage((5120, 2160)), Some((5120, 2160)));
+        assert_eq!(wide_menus_stage((3840, 1080)), Some((7680, 2160)));
+        assert_eq!(wide_menus_stage((5120, 1440)), Some((7680, 2160)));
+        assert_eq!(wide_menus_stage((7680, 2160)), Some((7680, 2160)));
+        for output in [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 2160), (3840, 1080), (5120, 1440), (7680, 2160)] {
+            let (width, height) = wide_menus_stage(output).unwrap();
+            // The output's shape, so the plane is spread over it unstretched.
+            let stage = f64::from(width) / f64::from(height);
+            let screen = f64::from(output.0) / f64::from(output.1);
+            assert!((stage - screen).abs() / screen < 0.001, "{output:?}");
+            // The 16:9 middle is the 3840x2160 the menus are drawn for.
+            assert_eq!(height, 2160);
+            assert!(width > 3840);
+        }
+    }
+
+    /// 16:9, and anything not wider (16:10, 4:3, portrait): no stage of
+    /// ours, the title keeps its own 3840x2160 one and nothing changes.
+    #[test]
+    fn a_16_9_output_keeps_the_title_stage() {
+        for output in [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320)] {
+            assert_eq!(wide_menus_stage(output), None, "{output:?}");
+        }
+        for output in [(1920, 1200), (2560, 1600), (1024, 768), (1440, 2560), (0, 0), (3440, 0)] {
+            assert_eq!(wide_menus_stage(output), None, "{output:?}");
+        }
+        // A stage past the largest texture is not made.
+        assert_eq!(wide_menus_stage((16384, 360)), None);
+    }
 
     /// cmd keeps the space in `set CLANCY_EXPERIMENTAL_VIRTUAL_HUD=1 && clancy ...`.
     #[test]

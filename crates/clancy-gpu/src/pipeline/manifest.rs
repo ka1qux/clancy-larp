@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 266] = [
+const RUNTIME_ONLY: [&str; 275] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -607,6 +607,7 @@ const RUNTIME_ONLY: [&str; 266] = [
     "CLANCY_VSYNC",
     "CLANCY_HUD_PLACEMENT",
     "CLANCY_HUD_SCALE",
+    "CLANCY_UW_MENUS",
     // NVIDIA's latency markers and its frame warp (`crate::reflex`, `crate::latewarp`).
     "CLANCY_REFLEX",
     "CLANCY_REFLEX_WARP",
@@ -618,6 +619,9 @@ const RUNTIME_ONLY: [&str; 266] = [
     "CLANCY_DLSS_RR",
     // AMD's denoiser before FSR (`crate::rayregen`): its prepass and its context are the layer's.
     "CLANCY_FSR_RAY_REGEN",
+    "CLANCY_DLSS_RR_SHARPEN",
+    "CLANCY_DLSS_STABILISE",
+    "CLANCY_XESS_JITTER",
     "CLANCY_SHARPENING",
     "CLANCY_EXPOSURE",
     "CLANCY_FRAME_GENERATION",
@@ -660,6 +664,13 @@ const RUNTIME_ONLY: [&str; 266] = [
     "CLANCY_PLACED_UNMAP_RELEASE",
     // The mods loader's order and tries (`apps/clancy/src/mods.rs`).
     "CLANCY_MODS_LEGACY_ORDER",
+    // Intel's XeSS frame generation, its limit off Intel's cards, its frames' pace and where XeLL waits
+    // (`crate::xefg`): Intel's own shaders and what is shown, not the title's pipelines.
+    "CLANCY_XESS_FG_UNLOCK",
+    "CLANCY_XESS_FG_PACING",
+    "CLANCY_XESS_FG_XELL_TICK",
+    "CLANCY_XESS_FG_STEADY",
+    "CLANCY_XESS_FG_RING2",
     // The script host of `mods\vise` started before the title (`apps/clancy/src/script_host.rs`):
     // a mod, not a pipeline.
     "CLANCY_VISE",
@@ -677,7 +688,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
 /// `CLANCY_GAME_DIR`, the title itself. The measuring files too (`CLANCY_METRICS`, the card
 /// times' CSVs): a run that records them (the launcher's box names the file by the hour, and
 /// `clancy benchmark` sets them all) kept no manifest for the next plain run.
-const PLACES: [&str; 15] = [
+const PLACES: [&str; 16] = [
     "CLANCY_METRICS",
     "CLANCY_CARD_TIMES_CSV",
     "CLANCY_CARD_PHASES_CSV",
@@ -689,6 +700,7 @@ const PLACES: [&str; 15] = [
     "CLANCY_DLSS_PATH",
     "CLANCY_FSR_PATH",
     "CLANCY_DITTOSR_PATH",
+    "CLANCY_XESS_PATH",
     "CLANCY_STREAMLINE_DIR",
     "CLANCY_SDL_PATH",
     "CLANCY_MFG_UNLOCKER_DLL",
