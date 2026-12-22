@@ -204,7 +204,7 @@ impl App {
             }
             // F10's sections as smaller titles under the page's own heading.
             ui.add_space(6.0);
-            ui.label(RichText::new(section.title.to_uppercase()).font(desc()).color(c::SUB));
+            ui.label(RichText::new(&section.title).font(strong()).color(c::SUB));
             ui.add_space(2.0);
             for opt in opts {
                 if opt.key == RAY_REGEN && !rx9000 {
