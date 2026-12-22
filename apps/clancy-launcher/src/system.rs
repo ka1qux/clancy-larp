@@ -269,6 +269,31 @@ pub fn animations_on() -> bool {
     read == 0 || on != 0
 }
 
+/// Whether a card is AMD's RDNA 4 by its name: a Radeon RX 9000 (RX 9060, RX 9070...) or a Radeon
+/// AI PRO R9000 (R9700...). FSR Ray Regeneration runs on these only.
+pub fn rdna4(gpu: &str) -> bool {
+    let g = gpu.to_ascii_uppercase();
+    let four_digits_after = |mark: &str| {
+        g.match_indices(mark).any(|(at, _)| {
+            let rest = &g[at + mark.len()..];
+            rest.len() >= 3 && rest.as_bytes()[..3].iter().all(u8::is_ascii_digit) && rest.as_bytes().get(3).is_none_or(|b| !b.is_ascii_digit())
+        })
+    };
+    (g.contains("AMD") || g.contains("RADEON")) && (four_digits_after("RX 9") || four_digits_after("PRO R9"))
+}
+
+/// Whether the cards Windows lists hold an RX 9000 ([`rdna4`]; `CLANCY_LAUNCHER_RDNA4=1` says yes,
+/// for testing).
+pub fn has_rdna4() -> bool {
+    std::env::var("CLANCY_LAUNCHER_RDNA4").is_ok_and(|v| v.trim() == "1") || adapters().iter().any(|(n, _, _)| rdna4(n))
+}
+
+/// Whether a card is AMD's, by its name.
+pub fn amd(gpu: &str) -> bool {
+    let g = gpu.to_ascii_uppercase();
+    g.contains("AMD") || g.contains("RADEON")
+}
+
 /// An NVIDIA card in this PC (`CLANCY_LAUNCHER_NVIDIA=1` says yes, for testing).
 pub fn has_nvidia() -> bool {
     std::env::var("CLANCY_LAUNCHER_NVIDIA").is_ok_and(|v| v.trim() == "1")
@@ -1532,6 +1557,17 @@ mod tests {
         for other in ["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 4090 Laptop GPU", "AMD Radeon RX 6600", "Intel(R) Arc(TM) B580 Graphics", "NVIDIA RTX A2000", "?"] {
             assert!(!is_nvidia_gtx(other), "{other}");
         }
+    }
+
+    #[test]
+    fn an_rx_9000_is_told_by_its_name() {
+        for yes in ["AMD Radeon RX 9070 XT", "AMD Radeon RX 9070", "AMD Radeon RX 9060 XT", "AMD Radeon AI PRO R9700"] {
+            assert!(rdna4(yes), "{yes}");
+        }
+        for no in ["AMD Radeon RX 7900 XTX", "AMD Radeon RX 6950 XT", "AMD Radeon RX 590", "AMD Radeon R9 290X", "NVIDIA GeForce RTX 5090", "Intel(R) Arc(TM) B580 Graphics", "AMD Radeon(TM) 890M"] {
+            assert!(!rdna4(no), "{no}");
+        }
+        assert!(amd("AMD Radeon RX 7800 XT") && amd("AMD Radeon(TM) Graphics") && !amd("NVIDIA GeForce RTX 4070"));
     }
 
     #[test]

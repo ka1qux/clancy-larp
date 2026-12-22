@@ -71,6 +71,11 @@ pub fn has_sdl(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("sdl").join("SDL3.dll").is_file())
 }
 
+/// FSR Ray Regeneration's denoiser beside FSR's files (fetched for an RX 9000 card only).
+pub fn has_fsr_denoiser(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| l.bin.join("fsr").join(crate::deps::FSR_DENOISER).is_file())
+}
+
 pub fn has_xess(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
 }

@@ -85,7 +85,7 @@ pub const LAUNCHER_KEYS: &[&str] = &[
 /// the file says: those that load code. MFG Unlocker loads a DLL from `mfg\` at the start;
 /// DLSS Ray Reconstruction and Reflex Warp load their own DLLs from `bin\`. Each can be set by
 /// hand in F10 or in the game's files, but a file from someone else cannot turn it on.
-pub const NEVER_SHARED: &[&str] = &["mfg_unlocker", "dlss_rr", "reflex_warp"];
+pub const NEVER_SHARED: &[&str] = &["mfg_unlocker", "dlss_rr", "reflex_warp", "fsr_ray_regen"];
 
 /// Whether a game option never goes in a file nor comes from one: [`NEVER_SHARED`], what is of this
 /// PC ([`machine_specific`]), and by its name what unlocks, plugs in, scripts, injects or is
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn what_loads_code_never_travels_and_the_rest_of_the_games_options_do() {
-        for key in ["mfg_unlocker", "MFG_UNLOCKER", "dlss_rr", "reflex_warp", "cache_dir", "pipeline_cache_folder", "card_budget", "output_device", "my_plugin", "ext_script", "inject_x", "external_dll"] {
+        for key in ["mfg_unlocker", "MFG_UNLOCKER", "dlss_rr", "reflex_warp", "fsr_ray_regen", "cache_dir", "pipeline_cache_folder", "card_budget", "output_device", "my_plugin", "ext_script", "inject_x", "external_dll"] {
             assert!(never_shared(key), "{key}");
         }
         for key in ["shadow_quality", "gamma", "wheel_invert", "grass_lod", "texture_distance_all", "music_volume", "dlss_version", "frame_generation", "reflex"] {
