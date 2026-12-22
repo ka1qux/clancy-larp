@@ -159,11 +159,11 @@ fn compare(memory: &[u8], file: &[u8], moved: u64, compared: std::ops::Range<usi
 /// What the check found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Found {
-    /// The same as the file.
-    Same,
-    /// Different, at `rva` (the first byte that differs); `written`: in a page something in the
-    /// process wrote.
-    Differs { rva: usize, differs: Differs, written: bool },
+    /// The same as the file, over `compared` bytes.
+    Same { compared: usize },
+    /// Different, at `rva` (the first byte that differs), of `compared` bytes; `written`: in a
+    /// page something in the process wrote.
+    Differs { rva: usize, differs: Differs, written: bool, compared: usize },
 }
 
 /// The bytes around `at` (an offset in the image `image` describes, mapped at `image.base`):
@@ -189,13 +189,14 @@ fn check(
     file.read_exact(&mut in_file[..n]).ok()?;
     let compared = at.saturating_sub(SIDE).max(low) - low..at.saturating_add(SIDE).min(high) - low;
     let moved = (image.base as u64).wrapping_sub(image.preferred);
+    let count = compared.len();
     let Some(differs) = compare(&in_memory[..n], &in_file[..n], moved, compared) else {
-        return Some(Found::Same);
+        return Some(Found::Same { compared: count });
     };
     let (first, last) = (low + differs.first, low + differs.last);
     // Where the memory manager cannot say, as written: never taken for a fault.
     let written = (first / PAGE..=last / PAGE).any(|page| written(page * PAGE).unwrap_or(true));
-    Some(Found::Differs { rva: first, differs, written })
+    Some(Found::Differs { rva: first, differs, written, compared: count })
 }
 
 /// Whether the page at `address` is the process's own copy: written since it was mapped. An
@@ -253,15 +254,15 @@ pub(crate) fn report_lines(at: usize) -> Vec<String> {
 /// The report's words for what was found.
 fn lines(found: Found) -> Vec<String> {
     match found {
-        Found::Same => vec![format!("  the code around the fault: as in the file ({} bytes compared)", 2 * SIDE)],
-        Found::Differs { rva, differs: d, written } => {
+        Found::Same { compared } => vec![format!("  the code around the fault: as in the file ({compared} bytes compared)")],
+        Found::Differs { rva, differs: d, written, compared } => {
             let what = format!(
                 "+{rva:#x} {:02x} in memory, {:02x} in the file; {} bit(s) in {} byte(s) of {} compared",
                 d.memory,
                 d.file,
                 d.bits,
                 d.bytes,
-                2 * SIDE
+                compared
             );
             if !written && d.few() {
                 vec![
@@ -341,12 +342,13 @@ mod tests {
     #[test]
     fn the_code_as_the_loader_moved_it_is_the_same() {
         let memory = mapped(&file(), BASE);
-        for at in [0x1000, 0x1020, 0x103c, 0x1044, 0x1050, 0x17ff] {
-            assert_eq!(run(&memory, at), Some(Found::Same), "{at:#x}");
+        // At the section's edges fewer bytes are compared: those of the code only.
+        for (at, compared) in [(0x1000, 16), (0x1020, 32), (0x103c, 32), (0x1044, 32), (0x1050, 32), (0x17ff, 17)] {
+            assert_eq!(run(&memory, at), Some(Found::Same { compared }), "{at:#x}");
         }
         // At its preferred base nothing is moved.
         let memory = mapped(&file(), PREFERRED as usize);
-        assert_eq!(run_with(&memory, PREFERRED as usize, 0x1040, &[]), Some(Found::Same));
+        assert_eq!(run_with(&memory, PREFERRED as usize, 0x1040, &[]), Some(Found::Same { compared: 32 }));
     }
 
     #[test]
@@ -354,7 +356,7 @@ mod tests {
         let mut memory = mapped(&file(), BASE);
         // `48 8b 0e` read as `48 8f 0e`.
         memory[0x1021] = 0x8f;
-        let Some(found @ Found::Differs { rva: 0x1021, differs, written: false }) = run(&memory, 0x1020) else {
+        let Some(found @ Found::Differs { rva: 0x1021, differs, written: false, .. }) = run(&memory, 0x1020) else {
             panic!("{:?}", run(&memory, 0x1020));
         };
         assert_eq!((differs.memory, differs.file, differs.bits, differs.bytes), (0x8f, 0x8b, 1, 1));
@@ -364,7 +366,7 @@ mod tests {
         // A few bytes from the fault, and beside the moved word.
         assert!(matches!(run(&memory, 0x1030), Some(Found::Differs { rva: 0x1021, written: false, .. })));
         // Too far from the fault to be compared.
-        assert_eq!(run(&memory, 0x1060), Some(Found::Same));
+        assert_eq!(run(&memory, 0x1060), Some(Found::Same { compared: 32 }));
     }
 
     #[test]
@@ -373,7 +375,7 @@ mod tests {
         memory[0x1045] ^= 0x10;
         assert!(matches!(
             run(&memory, 0x1040),
-            Some(Found::Differs { rva: 0x1045, differs: Differs { bits: 1, bytes: 1, .. }, written: false })
+            Some(Found::Differs { rva: 0x1045, differs: Differs { bits: 1, bytes: 1, .. }, written: false, .. })
         ));
     }
 
@@ -443,7 +445,8 @@ mod tests {
         let mut memory = mapped(&file(), BASE);
         // The byte before the code section: not compared even when it differs.
         memory[0xfff] ^= 1;
-        assert_eq!(run(&memory, 0x1000), Some(Found::Same));
+        assert_eq!(run(&memory, 0x1000), Some(Found::Same { compared: 16 }));
+        assert_eq!(lines(Found::Same { compared: 16 }), ["  the code around the fault: as in the file (16 bytes compared)"]);
         memory[0x1000] ^= 1;
         assert!(matches!(run(&memory, 0x1000), Some(Found::Differs { rva: 0x1000, .. })));
         memory[0x17ff] ^= 4;
