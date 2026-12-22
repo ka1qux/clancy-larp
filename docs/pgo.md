@@ -33,7 +33,10 @@ empty `target` folder (dependencies included), `CARGO_INCREMENTAL=0`:
 The last line was built with a profile of two short command-line runs, not of
 the game (to test the stages): nearly everything counted as never run is
 optimized for size, which is why it is small and quick. With a profile of a
-game session its time and size come near the plain release ones. A release
+game session its time and size come near the plain release ones. After a change to
+`apps/clancy` alone (the dependencies built), the release build takes 7.3 min
+and the instrumented one 8.4 min: the whole program is optimized again at
+each link. A release
 with PGO takes about 25 minutes of building (instrumented build and final
 build) plus the training session. The `diag` and `tracy` builds take as long
 as the release one, which they inherit.
