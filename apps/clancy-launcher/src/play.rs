@@ -622,6 +622,20 @@ fn title_data(s: &Settings, layer: &Layer) -> Option<PathBuf> {
 /// all three at once: what neither does any more (they made things come in as the player moved).
 const OLD_LIGHT: [(&str, &str); 3] = [("object_detail_distance", "0.75"), ("grass_lod", "0.5"), ("texture_distance_all", "0.75")];
 
+/// The Ultimate Edition and the Vice City Pack turned on once for settings from before they were
+/// on by default (`launcher.ini` with no `store_version`), and saved to `ini`; a choice made after
+/// that stays.
+pub fn store_on_once(s: &mut Settings, ini: &Path) {
+    use crate::settings::STORE_VERSION;
+    if s.get("store_version") == STORE_VERSION {
+        return;
+    }
+    s.set("store_ultimate", "on");
+    s.set("store_vice_city", "on");
+    s.set("store_version", STORE_VERSION);
+    let _ = s.save(ini);
+}
+
 /// Once, for settings from before 2.0 (`launcher.ini` with no `distances_version`): the title's
 /// `settings.ini` with all three distances as [`OLD_LIGHT`] has them is put back to the title's own,
 /// and said in `logs\launcher.log`. Any other mix was the player's and stays. Saved to `ini` once the
@@ -2008,6 +2022,26 @@ mod tests {
     /// The old Light profile's three distances, all of them, go back to the game's own once; any other
     /// mix stays, and a version said does nothing.
     #[test]
+    fn the_store_content_is_on_by_default_and_turned_on_once_for_older_settings() {
+        let d = scratch("storeon");
+        let ini = d.join("launcher.ini");
+        // New settings: on, nothing to do.
+        let fresh = Settings::default();
+        assert!(fresh.on("store_ultimate") && fresh.on("store_vice_city") && fresh.get("store_version") == crate::settings::STORE_VERSION);
+        // Saved before 2.0, both off: turned on once, and saved.
+        let mut old = Settings::parse("store_ultimate = off\r\nstore_vice_city = off\r\n");
+        assert_eq!(old.get("store_version"), "");
+        store_on_once(&mut old, &ini);
+        assert!(old.on("store_ultimate") && old.on("store_vice_city"));
+        assert_eq!(Settings::load(&ini).get("store_version"), crate::settings::STORE_VERSION);
+        // Turned off after that: stays off.
+        let mut later = Settings::parse(&format!("store_ultimate = off\r\nstore_version = {}\r\n", crate::settings::STORE_VERSION));
+        store_on_once(&mut later, &ini);
+        assert!(!later.on("store_ultimate"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn the_old_light_distances_go_back_once() {
         let d = scratch("distances");
         let game = d.join("game");
@@ -2272,8 +2306,10 @@ mod tests {
                 .map(|(_, v)| v)
         };
 
-        // Unchecked toggles + empty text field: CLANCY_OWNED is not set.
+        // Unchecked toggles (on by default since 2.0) + empty text field: CLANCY_OWNED is not set.
         let mut s = Settings::default();
+        s.set("store_ultimate", "off");
+        s.set("store_vice_city", "off");
         assert_eq!(owned_env(&s), None);
 
         // Ultimate Edition toggle alone.

@@ -4,15 +4,32 @@ use super::*;
 
 impl App {
     pub(super) fn page_game_mods(&mut self, ui: &mut egui::Ui) {
-        match self.root.layer.clone() {
-            Some(layer) => {
-                self.native_keys_card(ui);
+        let layer = self.root.layer.clone();
+        match (self.sub_tabs(ui, MODS), layer) {
+            (PART_INSTALLED, Some(layer)) => {
                 self.mods_group(ui, &layer);
-                self.catalog_group(ui, &layer);
+                self.catalog_installed(ui, &layer);
             }
-            None => banner(ui, self.t("m_no_layer"), true),
+            (PART_CATALOG, Some(layer)) => self.catalog_group(ui, &layer),
+            (PART_INSTALLED | PART_CATALOG, None) => banner(ui, self.t("m_no_layer"), true),
+            (_, layer) => {
+                if layer.is_some() {
+                    self.native_keys_card(ui);
+                }
+                self.store_group(ui, layer.is_none());
+            }
         }
-        self.store_group(ui);
+    }
+
+    /// The first opening of Mods this session: the catalogue where nothing is installed, else what is.
+    pub(super) fn first_mods_tab(&mut self) {
+        if std::mem::replace(&mut self.mods_opened, true) {
+            return;
+        }
+        let none = self.root.layer.as_ref().is_none_or(|l| mods::list(&mods::dirs(l)).is_empty() && crate::modstore::installed(&l.home).is_empty());
+        if none {
+            self.subs[MODS] = PART_CATALOG;
+        }
     }
 
     /// What is in the mods folders and what is installed for frame generation, read once a visit of
@@ -47,7 +64,7 @@ impl App {
     /// is renamed to `.off`), the switch for all of them, and the folder.
     fn mods_group(&mut self, ui: &mut egui::Ui, layer: &paths::Layer) {
         let view = self.mods_seen(layer);
-        head(ui, self.t("grp_mods"), false);
+        head(ui, self.t("grp_mods"), true);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
         let keys = ["b_open", "b_refresh"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(100.0, f32::max);
@@ -346,8 +363,8 @@ impl App {
     }
 
     /// What the offline store says is owned.
-    fn store_group(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_store"), false);
+    fn store_group(&mut self, ui: &mut egui::Ui, first: bool) {
+        head(ui, self.t("grp_store"), first);
         self.toggle_card(ui, "store_ultimate", "store_ultimate", "store_ultimate_note", true);
         self.toggle_card(ui, "store_vice_city", "store_vice_city", "store_vice_city_note", true);
         let mut store_owned = self.s.get("store_owned").to_owned();
