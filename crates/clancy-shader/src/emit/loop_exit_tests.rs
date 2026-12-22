@@ -205,14 +205,14 @@ fn nested_folded_loops_share_one_stuck_flag_only_with_the_switch_on() {
     }
 }
 
-/// A loop where the group meets leaves by its own count alone: a lane, or a whole wave, stopped
-/// in an earlier loop would otherwise leave it before the others and leave them waiting at its
-/// barrier. Loop I still reads the flag (2 loads and a store); loop O, with the barrier, only
-/// marks it at its own limit (1 load and a store).
+/// A loop where the group meets leaves by its own count alone, as before: a lane, or a whole
+/// wave, stopped in an earlier loop would otherwise leave it before the others and leave them
+/// waiting at its barrier. Loop I still has the flag (2 loads and a store); loop O, with the
+/// barrier, has none of it, and lowers as with the switch off.
 #[test]
 fn a_loop_where_the_group_meets_does_not_read_the_flag() {
     let l = lowered_words(&nested(true), true, true);
-    assert_eq!(l.private_globals, [(3, 2)]);
+    assert_eq!(l.private_globals, [(2, 1)]);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = l.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");

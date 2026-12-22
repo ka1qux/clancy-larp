@@ -17609,6 +17609,7 @@ impl<'a> Lower<'a> {
                 // and the limit leaves through the branch's other side, the loop's exit)
                 let cond = if let Some(h) = self.folded_latch(b, taken, not_taken)
                     && stuck_flag_on()
+                    && !self.keeps_own_count(h, taken)
                 {
                     // (`cond` stays in the loop; a lane stopped here, or by an earlier limit,
                     // leaves, `halt_folded`)
@@ -17618,13 +17619,14 @@ impl<'a> Lower<'a> {
                         let stop = self.s.m.select(self.cur, cond, over, no);
                         self.report_limit(h, stop);
                     }
-                    let halt = self.halt_folded(h, taken, over);
+                    let halt = self.halt_folded(over);
                     let stopped = self.s.m.select(self.cur, cond, halt, no);
                     self.mark_stuck(stopped);
                     self.latch_next.insert(taken, next);
                     self.s.m.select(self.cur, halt, no, cond)
                 } else if let Some(h) = self.folded_latch(b, not_taken, taken)
                     && stuck_flag_on()
+                    && !self.keeps_own_count(h, not_taken)
                 {
                     // (`cond` leaves the loop)
                     let (over, next) = self.count_ahead(h, pred::IUGE);
@@ -17633,7 +17635,7 @@ impl<'a> Lower<'a> {
                         let stopped = self.s.m.select(self.cur, cond, no, over);
                         self.report_limit(h, stopped);
                     }
-                    let halt = self.halt_folded(h, not_taken, over);
+                    let halt = self.halt_folded(over);
                     let stopped = self.s.m.select(self.cur, cond, no, halt);
                     self.mark_stuck(stopped);
                     self.latch_next.insert(not_taken, next);
@@ -17769,21 +17771,25 @@ impl<'a> Lower<'a> {
         (!inside.contains(&other)).then_some(h)
     }
 
-    /// `CLANCY_LOOP_STUCK`: whether the folded loop headed by `h` with latch `latch`
-    /// ([`Self::folded_latch`]) leaves now, in the current block: at its own limit (`over`), or
-    /// because the lane already met a limit in some folded loop ([`Self::stuck`]). Not the second
-    /// in a loop where the group meets ([`Self::loop_meets`]): a lane, or a whole wave, that left
-    /// it early would leave the others waiting at its meeting (NVIDIA's group barrier waits for
-    /// every thread), so such a loop keeps its own count alone, as before.
-    fn halt_folded(&mut self, h: usize, latch: usize, over: V) -> V {
-        if self.loop_meets(h, latch) {
-            return over;
-        }
+    /// `CLANCY_LOOP_STUCK`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the
+    /// current block: at its own limit (`over`), or because the lane already met a limit in some
+    /// folded loop ([`Self::stuck`]).
+    fn halt_folded(&mut self, over: V) -> V {
         let flag = self.stuck_flag();
         let f = self.s.m.load(self.cur, flag);
         let zero = self.s.m.i32(0);
         let was = self.s.m.cmp(self.cur, pred::NE, f, zero);
         self.s.m.bin(self.cur, Bin::Or, over, was)
+    }
+
+    /// `CLANCY_LOOP_STUCK`: whether the folded loop of the back edge `latch` -> `h` keeps its own
+    /// count alone, as before, with no stopped-lane flag ([`Self::stuck`]): a loop where the
+    /// group meets ([`Self::loop_meets`]), which a lane, or a whole wave, leaving before the
+    /// others would leave waiting at its meeting (NVIDIA's group barrier waits for every thread),
+    /// and a loop holding a whole-wave section ([`Self::wave_loops`]), which ends by the lanes'
+    /// own values, at most once a value.
+    fn keeps_own_count(&self, h: usize, latch: usize) -> bool {
+        self.wave_loops.contains(&h) || self.loop_meets(h, latch)
     }
 
     /// Whether the group meets inside the loop of the back edge `latch` -> `h`: a group barrier
