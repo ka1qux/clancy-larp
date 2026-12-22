@@ -762,7 +762,7 @@ mod tests {
         "haptics_gain", "hdr", "hdr_paper_white", "hdr_peak_nits", "heat_haze", "hud_placement", "hud_scale", "invert_y", "language",
         "lens_flares", "lens_flares_screen_res_div_exponent", "map_msaa", "mfg_unlocker", "motion_blur", "motion_blur_limit",
         "motion_blur_scale", "neural_rendering", "nvapi_cvv", "output", "panel_color", "panel_corner", "panel_opacity", "panel_scale",
-        "panel_small_detail", "perf_overlay", "perf_warnings", "pom_quality", "prompts", "reflex", "reflex_warp", "resolution",
+        "panel_small_detail", "perf_overlay", "perf_warnings", "pom_quality", "prompts", "rain_fix", "reflex", "reflex_warp", "resolution",
         "rt_dynamic_shadows", "scaling_mode", "sensitivity", "shadow_alpha_tinted_shadows", "shadow_long_shadows",
         "shadow_particle_shadows", "sharpen_intensity", "ssro_sample_count", "stretch", "subsurface_scatter_quality",
         "sync_interval", "taa", "tessellation", "timecycle_quality", "title_denoisers", "traffic_density", "transfer_queues_enabled", "ultrawide_menus",

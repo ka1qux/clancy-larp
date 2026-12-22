@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 293] = [
+const RUNTIME_ONLY: [&str; 295] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -197,6 +197,8 @@ const RUNTIME_ONLY: [&str; 293] = [
     // reaches no pipeline's description, and its off, on and probe runs
     // must start from the same warm manifest to be compared at all.
     "CLANCY_WATER_DISTURBER_ORDER",
+    "CLANCY_RAIN_FIX",
+    "CLANCY_WEATHER_TEST",
     // Whether prebuilt ray tracing structures are compacted (`crate::rt`): no pipeline changes.
     "CLANCY_RT_COMPACT_PREBUILT",
     "CLANCY_HITCH_MS",

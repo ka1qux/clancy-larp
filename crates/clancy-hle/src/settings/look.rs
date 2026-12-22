@@ -103,7 +103,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.effects", &["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
-            ("look.section.weather", &["weather_fix"]),
+            ("look.section.weather", &["weather_fix", "rain_fix"]),
             ("look.section.population", &["crowd_density", "traffic_density"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
@@ -2429,13 +2429,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
+    fn the_display_tab_has_the_weather_rows_and_each_is_an_option() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
-        assert_eq!(section, Some(&["weather_fix"][..]));
-        assert!(clancy_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
+        assert_eq!(section, Some(&["weather_fix", "rain_fix"][..]));
+        for key in ["weather_fix", "rain_fix"] {
+            assert!(clancy_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+        }
         // Its strings are in the catalog (every locale has every English key: `clancy_core::i18n`).
-        for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
+        for key in [
+            "look.section.weather",
+            "setting.weather_fix.label",
+            "setting.weather_fix.about",
+            "setting.rain_fix.label",
+            "setting.rain_fix.about",
+        ] {
             assert_ne!(clancy_core::i18n::text(key), key, "{key} has no text");
         }
     }
@@ -2594,9 +2602,11 @@ pub(super) mod tests {
         c.px().copy_from_slice(&bgra);
         assert_eq!(c.finish(), want);
         // One byte off a word: the byte path gives the same.
-        let mut bytes = [0u8; 13];
-        bytes[1..].copy_from_slice(&bgra);
-        let off = &bytes[1..];
+        #[repr(align(4))]
+        struct Word([u8; 13]);
+        let mut bytes = Word([0; 13]);
+        bytes.0[1..].copy_from_slice(&bgra);
+        let off = &bytes.0[1..];
         assert_ne!(off.as_ptr() as usize % 4, 0, "the slice is meant to be off a word");
         assert_eq!(to_rgba(off), want);
     }
@@ -2731,7 +2741,7 @@ pub(super) mod tests {
     #[test]
     fn an_off_on_option_at_default_is_a_switch_on_its_defaults_side() {
         let mut s = a_state();
-        for (key, on) in [("vignette", true), ("film_grain", true), ("antilag2", true), ("weather_fix", false), ("first_person", false), ("ultrawide_menus", true), ("vsync", false), ("hdr", false)] {
+        for (key, on) in [("vignette", true), ("film_grain", true), ("antilag2", true), ("weather_fix", clancy_game::settings::WEATHER_FIX_ON), ("rain_fix", true), ("first_person", false), ("ultrawide_menus", true), ("vsync", false), ("hdr", false)] {
             let o = go_to(&mut s, key);
             assert_eq!(s.opts[o].wanted, None, "{key}");
             let (control, value) = shown(&mut s);
@@ -2890,7 +2900,7 @@ pub(super) mod tests {
         let mut s = a_state();
         // Off by default: the first press is on, the next off (written out, though it is the
         // default's side), and so on.
-        let o = go_to(&mut s, "weather_fix");
+        let o = go_to(&mut s, "first_person");
         for act in [CONFIRM, RIGHT, LEFT, CONFIRM, RIGHT, LEFT] {
             let before = shown(&mut s).0;
             act_on(&mut s, act);
@@ -2936,7 +2946,8 @@ pub(super) mod tests {
     #[test]
     fn a_switch_turned_back_to_where_it_ran_does_not_wait_for_a_restart() {
         let mut s = a_state();
-        let o = go_to(&mut s, "weather_fix");
+        // Off by default, and read at the next start (the weather fix holds at once).
+        let o = go_to(&mut s, "hdr");
         s.opts[o].running = s.opts[o].wanted;
         let waits = |s: &mut State| view(s).foot_note.as_deref() == Some(t("look.pending_restart"));
         assert!(!waits(&mut s));
