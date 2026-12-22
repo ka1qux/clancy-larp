@@ -765,7 +765,7 @@ mod tests {
         "panel_small_detail", "perf_overlay", "perf_warnings", "pom_quality", "prompts", "reflex", "reflex_warp", "resolution",
         "rt_dynamic_shadows", "scaling_mode", "sensitivity", "shadow_alpha_tinted_shadows", "shadow_long_shadows",
         "shadow_particle_shadows", "sharpen_intensity", "ssro_sample_count", "stretch", "subsurface_scatter_quality",
-        "sync_interval", "taa", "tessellation", "timecycle_quality", "title_denoisers", "traffic_density", "transfer_queues_enabled",
+        "sync_interval", "taa", "tessellation", "timecycle_quality", "title_denoisers", "traffic_density", "transfer_queues_enabled", "ultrawide_menus",
         "upscaler_sharpening", "vehicle_auto_center", "vignette", "vrs_enabled",
         "vsync", "water_reflection_res_x", "water_reflection_res_y", "water_reflection_ssr", "water_simulation_quality",
         "water_surface_wave_sim_quality", "water_tessellation_quality", "weather_fix", "wheel_invert", "world_height_shadow_quality",

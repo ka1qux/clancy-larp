@@ -195,6 +195,10 @@ pub const COSTS: &[Cost] = &[
     // --- HUD and panels -----------------------------------------------------
     free("hud_placement"),
     free("hud_scale"),
+    // Past 16:9 only: the interface's two targets at the stage's width (5160 or 7680 instead of 3840
+    // pixels, 2160 high): ~25 MB more at 21:9 and ~67 MB at 32:9 (`ui_pool_bytes_for_layout`).
+    all("ultrawide_menus", [L, L, N, N], "interface_width"),
+    est("ultrawide_menus", "off", [N, N, N, N], "interface_width"),
     // About 80 us of a thread of its own each second; the card is painted only while it shows.
     free("perf_warnings"),
     free("advisor"),

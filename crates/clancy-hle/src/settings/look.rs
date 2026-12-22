@@ -97,7 +97,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+output", "+display_mode", "resolution", "frame_rate", "vsync", "sync_interval"]),
+            ("look.section.output", &["*console", "+output", "+display_mode", "resolution", "ultrawide_menus", "frame_rate", "vsync", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits", "*hdr_calibrate"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"]),

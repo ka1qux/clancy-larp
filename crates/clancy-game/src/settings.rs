@@ -65,6 +65,10 @@ pub enum Target {
     HdrPeakNits,
     HudPlacement,
     HudScale,
+    /// The menus over the whole width of a screen wider than 16:9 (`apps/clancy`
+    /// `uw_menus`, `clancy_gpu::hud_layout::ask_wide_menus`): 0 off (16:9 in the
+    /// middle), 1 on.
+    UltrawideMenus,
     /// The pictures frame generation makes to each of the title's frames
     /// (`clancy_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -137,6 +141,7 @@ impl Target {
             Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
+            Target::UltrawideMenus => Some("on"),
             Target::Reflex => Some("on"),
             Target::ReflexWarp => Some("off"),
             Target::AntiLag2 => Some("on"),
@@ -171,6 +176,7 @@ impl Target {
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::UltrawideMenus
             | Target::Exposure
             | Target::HdrOutput
             | Target::HdrPaperWhite
@@ -246,6 +252,10 @@ pub const UPSCALER_OWN_AT_START: &str = "a change to or from the title's own ups
 /// Why the FSR 4 model waits for the next start: it is put in AMD's library once, when FSR is
 /// made ready (`clancy_gpu::fsr4model::install`), and the contexts made since keep theirs.
 pub const FSR4_MODEL_AT_START: &str = "AMD's library is given the model once, when FSR is made ready at start";
+
+/// Why the menus' width waits for the next start: the title sizes its
+/// interface, and the memory it draws it in, once, before it runs.
+pub const ULTRAWIDE_MENUS_AT_START: &str = "the game lays its interface out once, at start";
 
 pub const SHADOW_TEXTURE_AT_START: &str =
     "the title makes the texture these shadows read only at start; switched while it runs, it crashed";
@@ -565,6 +575,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
         env: Some("CLANCY_HUD_SCALE"),
+    },
+    Setting {
+        key: "ultrawide_menus",
+        page: Page::Picture,
+        label: "Ultrawide menus",
+        about: "On a screen wider than 16:9 (21:9, 32:9), the game lays its menus, map, phone and shops out over the whole width, text and buttons at their usual size; loading pictures keep their 16:9 shape. The HUD goes to the screen edges too, so HUD placement and HUD scale do not apply. Off keeps the interface in a 16:9 middle, as before. Nothing changes on a 16:9 screen. Game build 1.0.2.1, Series X profile.",
+        target: Target::UltrawideMenus,
+        choices: SWITCH,
+        when: When::Start(ULTRAWIDE_MENUS_AT_START),
+        env: Some("CLANCY_UW_MENUS"),
     },
     Setting {
         key: "exposure",
@@ -1181,5 +1201,22 @@ mod locale_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ultrawide_menus_tests {
+    use super::{SETTINGS, Target, When};
+
+    #[test]
+    fn the_ultrawide_menus_are_a_switch_read_at_start_and_on_by_default() {
+        let s = SETTINGS.iter().find(|s| s.key == "ultrawide_menus").expect("ultrawide_menus is no option");
+        assert_eq!((s.target, s.env), (Target::UltrawideMenus, Some("CLANCY_UW_MENUS")));
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        // The title sizes its interface once, before it runs.
+        assert_eq!(s.when, When::Start(super::ULTRAWIDE_MENUS_AT_START));
+        // The layer's own, on unless asked off (it only acts past 16:9).
+        assert!(!s.target.in_block());
+        assert_eq!(s.target.layer_default(), Some("on"));
     }
 }
