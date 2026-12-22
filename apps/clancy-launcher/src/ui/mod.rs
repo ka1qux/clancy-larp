@@ -576,8 +576,9 @@ struct StatusRow {
 }
 
 /// The DLLs a folder without the Agility SDK is offered at once (Home's block, PLAY): the SDK,
-/// FSR and, on an NVIDIA card, DLSS, each where it is not here yet.
-fn deps_bundle(agility: bool, fsr: bool, dlss_all: bool, nvidia: bool) -> Vec<deps::Set> {
+/// FSR, on an NVIDIA card DLSS, and Intel's XeSS last (its frame generation, on any card: the
+/// owner's), each where it is not here yet. Fetched in this order ([`fetch_sets`]).
+fn deps_bundle(agility: bool, fsr: bool, xess: bool, dlss_all: bool, nvidia: bool) -> Vec<deps::Set> {
     let mut sets = Vec::new();
     if !agility {
         sets.push(deps::Set::Agility);
@@ -588,7 +589,39 @@ fn deps_bundle(agility: bool, fsr: bool, dlss_all: bool, nvidia: bool) -> Vec<de
     if nvidia && !dlss_all {
         sets.push(deps::Set::Dlss);
     }
+    if !xess {
+        sets.push(deps::Set::Xess);
+    }
     sets
+}
+
+/// `sets` fetched in their order by `install`: the lines of what was done. The Agility SDK, without
+/// which the game does not start, stops the rest where it fails (an error, with what was done before
+/// it); another's failure (FSR, DLSS, XeSS) is said among the lines and the rest goes on, so PLAY
+/// still has what it needs. Where none was fetched (one file asked, or every one failing) it is an
+/// error: "downloaded and checked" is said only of something that was.
+fn fetch_sets(sets: &[deps::Set], mut install: impl FnMut(deps::Set) -> anyhow::Result<Vec<String>>, told: impl Fn(anyhow::Error) -> String, not_fetched: &str) -> Result<Vec<String>, String> {
+    let (mut lines, mut failed, mut got) = (Vec::new(), Vec::new(), false);
+    for &set in sets {
+        match install(set) {
+            Ok(mut done) => {
+                got = true;
+                lines.append(&mut done);
+            }
+            Err(e) if set == deps::Set::Agility => {
+                return Err(format!("{}{}", lines.iter().map(|l| format!("{l}\n")).collect::<String>(), told(e)));
+            }
+            Err(e) => {
+                let said = told(e);
+                lines.push(format!("{not_fetched} {said}"));
+                failed.push(said);
+            }
+        }
+    }
+    if !got && !failed.is_empty() {
+        return Err(failed.join("\n"));
+    }
+    Ok(lines)
 }
 
 /// What PLAY waiting for DLSS INT8's files does at a look ([`App::poll`]).
@@ -1065,7 +1098,7 @@ impl App {
     /// The DLLs this folder is offered at once ([`deps_bundle`]).
     fn missing_sets(&self) -> Vec<deps::Set> {
         let l = self.root.layer.as_ref();
-        deps_bundle(play::has_agility(l), play::has_fsr(l), play::has_dlss_all(l), self.has_nvidia)
+        deps_bundle(play::has_agility(l), play::has_fsr(l), play::has_xess(l), play::has_dlss_all(l), self.has_nvidia)
     }
 
     /// A row's or a block's fix, done.
@@ -3012,19 +3045,9 @@ impl App {
         match &work {
             Work::Deps(sets) => {
                 let sets = sets.clone();
+                let not_fetched = self.t("deps_not_fetched").to_owned();
                 std::thread::spawn(move || {
-                    let mut lines = Vec::new();
-                    for set in sets {
-                        match deps::install(&layer.bin, set, &p) {
-                            Ok(mut done) => lines.append(&mut done),
-                            Err(e) => {
-                                let _ = tx.send(Err(format!("{}{}", lines.iter().map(|l| format!("{l}
-")).collect::<String>(), told(e))));
-                                return;
-                            }
-                        }
-                    }
-                    let _ = tx.send(Ok(lines));
+                    let _ = tx.send(fetch_sets(&sets, |set| deps::install(&layer.bin, set, &p), told, &not_fetched));
                 });
             }
             Work::Update(release) => {
@@ -4053,15 +4076,49 @@ mod tests {
     }
 
     #[test]
-    fn a_new_folder_is_offered_the_agility_sdk_with_fsr_and_dlss_on_nvidia_only() {
+    fn a_new_folder_is_offered_the_agility_sdk_fsr_and_xess_and_dlss_on_nvidia_only() {
         use deps::Set::*;
-        assert_eq!(deps_bundle(false, false, false, false), vec![Agility, Fsr]);
-        assert_eq!(deps_bundle(false, false, false, true), vec![Agility, Fsr, Dlss]);
-        assert_eq!(deps_bundle(false, true, true, true), vec![Agility]);
-        assert_eq!(deps_bundle(true, false, true, true), vec![Fsr]);
-        assert!(deps_bundle(true, true, true, true).is_empty());
+        assert_eq!(deps_bundle(false, false, false, false, false), vec![Agility, Fsr, Xess]);
+        assert_eq!(deps_bundle(false, false, false, false, true), vec![Agility, Fsr, Dlss, Xess]);
+        assert_eq!(deps_bundle(false, true, true, true, true), vec![Agility]);
+        assert_eq!(deps_bundle(true, false, true, true, true), vec![Fsr]);
+        // Intel's XeSS with the rest, on any card, where it is not here.
+        assert_eq!(deps_bundle(true, true, false, true, false), vec![Xess]);
+        assert!(deps_bundle(true, true, true, true, true).is_empty());
         // No DLSS for a card that is not NVIDIA's, whatever is here.
-        assert!(!deps_bundle(false, false, false, false).contains(&Dlss));
+        assert!(!deps_bundle(false, false, false, false, false).contains(&Dlss));
+    }
+
+    /// The bundle fetched in its order: the Agility SDK's failure stops it (the game would not
+    /// start); FSR's, DLSS's or XeSS's is said and the rest is fetched, and it ends well (PLAY's Play
+    /// now still offered).
+    #[test]
+    fn only_the_agility_sdk_stops_the_bundle_where_it_fails() {
+        use deps::Set::{Agility, Dlss, Fsr, Xess};
+        let told = |e: anyhow::Error| format!("{e:#}");
+        let fails = |bad: deps::Set| {
+            move |set: deps::Set| if set == bad { Err(anyhow::anyhow!("{set:?} broke")) } else { Ok(vec![format!("{set:?} done")]) }
+        };
+        let all = [Agility, Fsr, Dlss, Xess];
+        // XeSS (last) or FSR failing: the rest fetched, said, and a good end.
+        let got = fetch_sets(&all, fails(Xess), told, "not fetched:").unwrap();
+        assert_eq!(got, ["Agility done", "Fsr done", "Dlss done", "not fetched: Xess broke"]);
+        let got = fetch_sets(&all, fails(Fsr), told, "not fetched:").unwrap();
+        assert_eq!(got, ["Agility done", "not fetched: Fsr broke", "Dlss done", "Xess done"]);
+        // The Agility SDK failing: stopped there.
+        let mut asked = Vec::new();
+        let err = fetch_sets(&all, |set| {
+            asked.push(set);
+            if set == Agility { Err(anyhow::anyhow!("no SDK")) } else { Ok(Vec::new()) }
+        }, told, "not fetched:").unwrap_err();
+        assert_eq!((asked, err.as_str()), (vec![Agility], "no SDK"));
+        // One file asked (a Status row's Get, SDL, Streamline...), or every one failing: an error, never
+        // "downloaded and checked" of nothing.
+        assert_eq!(fetch_sets(&[Xess], fails(Xess), told, "not fetched:"), Err("Xess broke".to_owned()));
+        let none = fetch_sets(&[Fsr, Xess], |set| Err(anyhow::anyhow!("{set:?} broke")), told, "not fetched:");
+        assert_eq!(none, Err("Fsr broke\nXess broke".to_owned()));
+        // One fetched and one failing: a good end, the failure said among the lines.
+        assert_eq!(fetch_sets(&[Fsr, Xess], fails(Xess), told, "not fetched:"), Ok(vec!["Fsr done".to_owned(), "not fetched: Xess broke".to_owned()]));
     }
 
     /// A launcher folder of its own in the temp folder: `bin\clancy.exe` (an empty file, never
@@ -4171,7 +4228,7 @@ mod tests {
         let d = app.dialogs.front().unwrap();
         assert_eq!(d.text, app.t("m_deps_first"));
         assert!(d.ask == Ask::YesNo);
-        assert!(matches!(&d.yes, Then::DepsForPlay(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr]));
+        assert!(matches!(&d.yes, Then::DepsForPlay(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr, deps::Set::Xess]));
         assert!(matches!(d.no, Then::Nothing));
         assert_eq!(app.page, HOME);
         assert!(app.status_open);
@@ -4210,7 +4267,7 @@ mod tests {
         for lang in Lang::ALL {
             let (title, rest) = first_sentence(text(lang, "m_deps_first"));
             assert!(!title.is_empty() && title.chars().count() <= 140, "{}: {title}", lang.code());
-            assert!(rest.contains("120") && rest.contains("240"), "{}: its size: {rest}", lang.code());
+            assert!(rest.contains("195") && rest.contains("315"), "{}: its size: {rest}", lang.code());
             assert!(text(lang, "m_deps_first_detail").contains("SHA-256"), "{}", lang.code());
             assert!(!text(lang, "m_deps_first").contains("SHA-256"), "{}", lang.code());
         }
