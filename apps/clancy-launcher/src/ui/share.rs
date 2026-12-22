@@ -360,7 +360,7 @@ impl App {
         if open {
             self.say(self.t("m_close_game"), Kind::Warning);
         } else {
-            self.ask_careful(self.t("m_reset_game"), "", Kind::Question, Then::ResetGame);
+            self.ask_verb(self.t("m_reset_game"), "b_reset_now", Then::ResetGame);
         }
     }
 

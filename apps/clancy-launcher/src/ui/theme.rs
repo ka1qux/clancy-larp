@@ -15,7 +15,7 @@ pub(super) mod ui_colors {
     pub const FIELD: Color32 = Color32::from_rgb(0x20, 0x1F, 0x22);
     pub const FIELD_HOVER: Color32 = Color32::from_rgb(0x2A, 0x29, 0x2D);
     pub const FIELD_DOWN: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1F);
-    pub const FIELD_LINE: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3F);
+    pub const FIELD_LINE: Color32 = Color32::from_rgb(0x63, 0x62, 0x68);
     pub const FIELD_OFF: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x20);
     pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xE1, 0xD6);
     pub const SUB: Color32 = Color32::from_rgb(0xA3, 0x9E, 0x97);
@@ -50,15 +50,12 @@ pub(super) mod ui_colors {
     pub const SHADOW_DEEP: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 160);
     /// The window under a dialog: black at 59%.
     pub const BACKDROP: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 150);
-    /// The 1 point of light on PLAY's top edge: WHITE at 28% over its red.
-    pub const PLAY_GLOW: Color32 = Color32::from_rgba_premultiplied(71, 70, 67, 71);
     pub const NAV_HOVER: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
     pub const NAV_SEL: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x20);
     pub const NAV_TEXT: Color32 = Color32::from_rgb(0xBD, 0xB6, 0xAC);
     pub const BANNER_TEXT: Color32 = Color32::from_rgb(0xD8, 0xD1, 0xC6);
-    /// Home's block: charcoal at its right going into deep red at its left.
-    pub const HERO_RED: Color32 = Color32::from_rgb(0x34, 0x10, 0x14);
-    pub const HERO_DARK: Color32 = Color32::from_rgb(0x1A, 0x18, 0x1B);
+    /// Home's block: one flat dark red (no gradient), its red bar at the left.
+    pub const HERO: Color32 = Color32::from_rgb(0x26, 0x14, 0x18);
     /// Discord's own blue (its button's glyph and edge under the pointer).
     pub const DISCORD: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
     /// The words on a medal (dark on gold, silver and bronze).
@@ -117,24 +114,35 @@ const ANIM: f32 = 0.12;
 pub(super) fn pt(points: f32) -> f32 {
     points * 96.0 / 72.0
 }
+// The words' scale, in pixels: four steps a reader tells apart, and nothing between them.
+/// A detail: a tag, a count, a key, the facts' line (12).
+const SIZE_SMALL: f32 = 12.0;
+/// A note under a title, a button's words, a value (13).
+const SIZE_NOTE: f32 = 13.0;
+/// What is read: a dialog's words, a field, a status row (14).
+const SIZE_BODY: f32 = 14.0;
+/// A row's or a card's title (16).
+const SIZE_TITLE: f32 = 16.0;
+
 pub(super) fn body() -> FontId {
-    FontId::new(pt(10.5), FontFamily::Proportional)
+    FontId::new(SIZE_BODY, FontFamily::Proportional)
 }
 pub(super) fn title_font() -> FontId {
-    FontId::new(pt(11.0), FontFamily::Name("semibold".into()))
+    FontId::new(SIZE_TITLE, FontFamily::Name("semibold".into()))
 }
 pub(super) fn desc() -> FontId {
-    FontId::new(pt(9.75), FontFamily::Proportional)
+    FontId::new(SIZE_NOTE, FontFamily::Proportional)
 }
 pub(super) fn small() -> FontId {
-    FontId::new(pt(9.0), FontFamily::Name("medium".into()))
+    FontId::new(SIZE_SMALL, FontFamily::Name("medium".into()))
 }
+/// A button's words, a label that stands out: the note's size, its weight.
 pub(super) fn strong() -> FontId {
-    FontId::new(pt(10.0), FontFamily::Name("semibold".into()))
+    FontId::new(SIZE_NOTE, FontFamily::Name("semibold".into()))
 }
 /// A slider's value beside it.
 pub(super) fn value_font() -> FontId {
-    FontId::new(pt(10.0), FontFamily::Name("medium".into()))
+    FontId::new(SIZE_NOTE, FontFamily::Name("medium".into()))
 }
 pub(super) fn cond(points: f32) -> FontId {
     FontId::new(pt(points), FontFamily::Name("cond".into()))

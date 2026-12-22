@@ -173,8 +173,8 @@ struct Task {
 /// What an answer leads to.
 enum Then {
     Nothing,
-    /// The DLLs of a new folder.
-    Deps(Vec<deps::Set>),
+    /// The DLLs PLAY lacked, from its question: once here, playing is offered (never started by itself).
+    DepsForPlay(Vec<deps::Set>),
     /// The saves of a folder beside, copied in (`Some`) or declined.
     Saves(Option<PathBuf>),
     /// The saves of a folder chosen on the Saves page (a [`play::saves_source`]) put in place
@@ -437,13 +437,19 @@ pub struct App {
     /// The suggestion for this PC waiting on Home's block (D1: offered there, not asked at the
     /// start): how many of its lines would change something.
     reco_offer: Option<usize>,
+    /// The DLLs being fetched were PLAY's: playing is offered once they are here.
+    play_after_deps: bool,
+    /// Virtual memory, looked at every few seconds (`poll`): when, the check's words, whether PLAY is
+    /// refused and how much Windows can commit (GB), and whether a page file set here waits for a restart.
+    memory: (Option<std::time::Instant>, Option<(String, bool, f64)>, bool),
+    /// What was found at the start (saves in another folder, the last crash): cards on Home, not
+    /// questions before the window is seen.
+    notices: Vec<Notice>,
     /// Home's Status group open, and to be scrolled to once (the footer's "Missing" clicked).
     status_open: bool,
     status_scroll: bool,
     /// The frame rate's "Other" chosen: its number field shown, whatever the number.
     rate_other: bool,
-    /// Windows shows animations: the supporters' list may move.
-    motion: bool,
     /// The page and the sub-tab of this visit, and the notes shown in a box on it because it is their
     /// first (kept in `notes_seen` at once, still boxed until the page is left).
     visit: ((usize, usize), Vec<&'static str>),
@@ -520,6 +526,8 @@ enum Fix {
     Get(deps::Set),
     /// The game folder picked.
     Browse,
+    /// The page file set (its drive and sizes said first).
+    PageFile,
     /// Home's Status group, open.
     Home,
 }
@@ -713,16 +721,27 @@ struct PrepView {
 
 /// The first of what PLAY needs that is missing (its status row's key), as the footer names it:
 /// the layer, the Agility SDK, the game's folder.
-fn first_missing(layer: bool, agility: bool, game: bool) -> Option<&'static str> {
+fn first_missing(layer: bool, game: bool, memory: bool, agility: bool) -> Option<&'static str> {
+    // PLAY's own order: the layer, the game's folder, virtual memory, then the files it fetches.
     if !layer {
         Some("st_layer")
-    } else if !agility {
-        Some("st_agility")
     } else if !game {
         Some("st_game")
+    } else if !memory {
+        Some("st_memory")
+    } else if !agility {
+        Some("st_agility")
     } else {
         None
     }
+}
+
+/// What was found at the start, a card on Home with its two answers.
+enum Notice {
+    /// Saves in another Clancy folder beside this one: its words and that folder.
+    Saves(String, PathBuf),
+    /// The game closed with an error last time: its words, the crash and when.
+    Crash(String, services::Crash, String),
 }
 
 /// Enter pressed (no modifier) for PLAY: not while egui has a widget in the keyboard's focus
@@ -783,7 +802,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(system::hardware(layer.as_ref()));
         });
-        let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg(), system::animations_on());
+        let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg());
         app.take_f10_changes();
         app.load_caps();
         app.load_shader_key();
@@ -811,7 +830,7 @@ impl App {
     }
 
     /// The window's state for `root`, the hardware coming from `hw_rx`.
-    fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool, motion: bool) -> App {
+    fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool) -> App {
         let mut s = Settings::load(&root.ini());
         root.with_data(s.get("data_dir"));
         play::turn_weather_on_once(&mut s, root.layer.as_ref(), &root.ini());
@@ -867,10 +886,12 @@ impl App {
             key_wait: None,
             key_note: String::new(),
             reco_offer: None,
+            play_after_deps: false,
+            memory: (None, None, false),
+            notices: Vec::new(),
             status_open: false,
             status_scroll: false,
             rate_other: false,
-            motion,
             visit: ((page, 0), Vec::new()),
             search: Search::default(),
             changed: ChangedView::default(),
@@ -1012,7 +1033,17 @@ impl App {
         let Ok(picked) = rx.try_recv() else { return };
         self.neural_pick_rx = None;
         if let Some(path) = picked {
-            self.start_task(Work::Neural(Some(path)));
+            self.neural_work(Work::Neural(Some(path)));
+        }
+    }
+
+    /// Neural rendering's files installed or removed: never with the game open (it holds `bin\nr`,
+    /// and the folder would be left half done).
+    fn neural_work(&mut self, work: Work) {
+        if self.game_running_here() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+        } else {
+            self.start_task(work);
         }
     }
 
@@ -1042,6 +1073,7 @@ impl App {
                 }
             }
             Fix::Browse => self.browse_game_dir(),
+            Fix::PageFile => self.ask_pagefile(),
             Fix::Home => {
                 self.page = HOME;
                 self.status_open = true;
@@ -1393,15 +1425,18 @@ impl App {
     fn run(&mut self, then: Then, ctx: &egui::Context) {
         match then {
             Then::Nothing => {}
-            Then::Deps(sets) => self.start_task(Work::Deps(sets)),
+            Then::DepsForPlay(sets) => {
+                self.play_after_deps = true;
+                self.start_task(Work::Deps(sets));
+            }
             Then::Saves(None) => self.s.set("saves_import", "declined"),
             Then::Saves(Some(folder)) => self.import_saves(&folder),
             Then::ImportSaves(from) => self.replace_saves(&from),
             Then::ConsoleSave(from) => self.console_save(from, true),
             Then::ModInstall(entries) => self.mod_work(Work::ModInstall(entries)),
             Then::ModRemove(ids) => self.mod_work(Work::ModRemove(ids)),
-            Then::Neural(dll) => self.start_task(Work::Neural(dll)),
-            Then::NeuralRemove => self.start_task(Work::NeuralRemove),
+            Then::Neural(dll) => self.neural_work(Work::Neural(dll)),
+            Then::NeuralRemove => self.neural_work(Work::NeuralRemove),
             Then::NeuralPick => self.pick_nvidia_file(),
             Then::NeuralOff => self.neural.2 = true,
             Then::CopyData(from, to) => self.copy_data(&from, &to),
@@ -1612,7 +1647,59 @@ impl App {
 
     fn ok(&self) -> bool {
         let layer = self.root.layer.as_ref();
-        layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok
+        layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok && !self.memory_blocks()
+    }
+
+    /// Whether PLAY is refused for too little virtual memory (its check on).
+    fn memory_blocks(&self) -> bool {
+        self.s.on("memory_check") && self.memory.1.as_ref().is_some_and(|m| m.1)
+    }
+
+    /// Virtual memory looked at again where it was not for 5 seconds (registry and disks: not each frame).
+    fn poll_memory(&mut self) {
+        if cfg!(test) || self.memory.0.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        self.memory = (Some(std::time::Instant::now()), system::memory_check(self.lang), pagefile::restart_pending(&self.root.dir));
+    }
+
+    /// This folder's game already open: closing it asked, its yes "Close the game" and never Enter (the
+    /// Enter that pressed PLAY, in this frame or a later one, must not close a game with its progress).
+    fn ask_end_running(&mut self, here: Vec<u32>) {
+        self.ask_verb(self.t("m_running_here"), "b_end_now", Then::EndGame(here));
+        if let Some(d) = self.dialogs.back_mut() {
+            d.kind = Kind::Warning;
+        }
+    }
+
+    /// The saves of another folder copied here, from Home's card: looked at again first, and where this
+    /// folder has saves by now (the game played meanwhile), asked before they are replaced (the copy
+    /// writes over them).
+    fn copy_saves_from(&mut self, folder: PathBuf) {
+        let here = self.root.layer.as_ref().map_or(0, |l| services::saves_in(&l.data).0);
+        if here > 0 {
+            // Replaced as the Saves page replaces them ([`App::replace_saves`]): these backed up first,
+            // never copied over.
+            let Some((_, data)) = self.title_data() else { return };
+            let title = data.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let Some(from) = play::saves_source(&folder, &title) else {
+                self.say(fmt(self.t("m_saves_failed"), &[&folder.display().to_string()]), Kind::Warning);
+                return;
+            };
+            self.ask_verb(fmt(self.t("m_saves_now_here"), &[&here.to_string()]), "b_replace", Then::ImportSaves(from));
+        } else {
+            self.import_saves(&folder);
+        }
+    }
+
+    /// A question whose yes undoes something (closes the game, deletes, resets): its yes says what it
+    /// does (`verb`), its other button Cancel, and Enter is not its yes.
+    fn ask_verb(&mut self, text: impl Into<String>, verb: &str, yes: Then) {
+        let labels = (self.t(verb), self.t("b_cancel"));
+        self.ask_careful(text, "", Kind::Question, yes);
+        if let Some(d) = self.dialogs.back_mut() {
+            d.labels = Some(labels);
+        }
     }
 
     /// A look for a newer version, on a thread of its own; `asked`: the player asked for it.
@@ -1716,7 +1803,7 @@ impl App {
         }
         let Some((folder, count, newest)) = services::other_saves(&self.root) else { return };
         let ask = fmt(self.t("m_saves_found"), &[&folder.display().to_string(), &count.to_string(), &paths::local_time(newest)]);
-        self.ask_or(ask, Kind::Question, Then::Saves(Some(folder)), Then::Saves(None));
+        self.notices.push(Notice::Saves(ask, folder));
     }
 
     /// Whether the saves may be touched now: not with the game open, nor while a task works (it may be
@@ -1886,7 +1973,7 @@ impl App {
         }
         let when = paths::local_time(crash.when);
         let ask = format!("{}\n\n{}", fmt(self.t("m_crash_found"), &[&when, &what]), self.t(services::crash_hint(&crash.what)));
-        self.ask(ask, Kind::Warning, Then::Report(crash, when));
+        self.notices.push(Notice::Crash(ask, crash, when));
     }
 
     fn report(&mut self, crash: &services::Crash, when: &str) {
@@ -2448,7 +2535,7 @@ impl App {
         }
         if from <= 1
             && self.s.on("memory_check")
-            && let Some((w, block)) = system::memory_check(self.lang)
+            && let Some((w, block, _)) = system::memory_check(self.lang)
         {
             // Under 32 GB the game runs out of memory for sure: not started; Windows' page file
             // settings offered (Support, Memory check turns the check off).
@@ -2476,7 +2563,7 @@ impl App {
             self.page = HOME;
             self.status_open = true;
             let sets = self.missing_sets();
-            self.ask_detail(self.t("m_deps_first"), self.t("m_deps_first_detail"), Kind::Question, Then::Deps(sets));
+            self.ask_detail(self.t("m_deps_first"), self.t("m_deps_first_detail"), Kind::Question, Then::DepsForPlay(sets));
             return;
         }
         // This folder's game only: one started from another folder runs on its own files, and
@@ -2484,7 +2571,7 @@ impl App {
         if from <= 3 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
-                self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                self.ask_end_running(here);
                 return;
             }
         }
@@ -2541,7 +2628,7 @@ impl App {
         if from >= 8 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
-                self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                self.ask_end_running(here);
                 return;
             }
         }
@@ -3112,6 +3199,7 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_pagefile();
         self.poll_neural_pick();
+        self.poll_memory();
         self.poll_bench();
         // The shader caches' sizes, measured once (again after a cleanup); with old pipeline
         // folders past 3 GB, their removal is offered once a session.
@@ -3134,7 +3222,10 @@ impl App {
             if !self.old_offered && sizes.old_mb >= 3072 && sizes.old_mb >= seen + 2048 && !self.game_running_here() {
                 self.old_offered = true;
                 let text = fmt(self.t("m_cache_old_offer"), &[&cachesize::gb(sizes.old_mb, self.comma())]);
-                self.ask_or(text, Kind::Question, Then::RemoveOld(sizes.old.clone()), Then::DeclineOld(sizes.old_mb));
+                self.ask_verb(text, "b_delete_now", Then::RemoveOld(sizes.old.clone()));
+                if let Some(d) = self.dialogs.back_mut() {
+                    d.no = Then::DeclineOld(sizes.old_mb);
+                }
             }
             self.cache_sizes = Some(sizes);
             ctx.request_repaint();
@@ -3226,7 +3317,7 @@ impl App {
                 Int8Next::Stop => self.int8_wait = false,
                 Int8Next::Running => {
                     self.int8_wait = false;
-                    self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                    self.ask_end_running(here);
                 }
                 Int8Next::Play => {
                     self.int8_wait = false;
@@ -3304,6 +3395,7 @@ impl App {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
                 }
                 (Some(Work::Deps(_)), Err(e)) => {
+                    self.play_after_deps = false;
                     self.say(e, Kind::Warning);
                 }
                 (Some(Work::MoveCache(_, to)), Ok(_)) => {
@@ -3393,6 +3485,14 @@ impl App {
                     match result {
                         Ok(_) => self.say(self.t("m_nr_removed"), Kind::Info),
                         Err(e) => self.say(fmt(self.t("m_nr_failed"), &[&e]), Kind::Warning),
+                    }
+                }
+                // Fetched from PLAY's question: ready, and playing offered (its files in the detail).
+                (Some(Work::Deps(_)), Ok(lines)) if std::mem::take(&mut self.play_after_deps) => {
+                    let labels = (self.t("b_play_now"), self.t("b_later"));
+                    self.ask_detail(self.t("m_deps_ready"), lines.join("\n"), Kind::Question, Then::Play(0));
+                    if let Some(d) = self.dialogs.back_mut() {
+                        d.labels = Some(labels);
                     }
                 }
                 (Some(Work::Deps(_)), Ok(lines)) => {
@@ -3745,7 +3845,7 @@ impl App {
             self.mods_view = None;
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
-            egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
+            egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
                 if moved {
@@ -3914,7 +4014,7 @@ mod tests {
         std::fs::File::create(game.join(paths::GAME_EXE)).unwrap().set_len(2 << 20).unwrap();
         std::fs::write(game.join("appdata0.rpf"), b"RPF").unwrap();
         // No hardware thread (it would run clancy.exe), no NVIDIA, no animations.
-        let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false, false, false);
+        let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false, false);
         app.s.set("game_dir", game.display().to_string());
         // The tests' game has no MicrosoftGame.config: its word on the weather fix is a test's own.
         app.weather_said = true;
@@ -3927,6 +4027,73 @@ mod tests {
     /// D1: no question about the DLLs when the window opens; PLAY with the Agility SDK missing
     /// asks to download it (and FSR), shows Home's status, and starts nothing; the download
     /// done is said, and the game is not started by itself.
+    /// A question whose yes undoes something says what it does, its other button is Cancel, and
+    /// Enter is not its yes (closing the game, deleting the cache, resetting).
+    /// B1: this folder's game open at PLAY: closing it is asked with "Close the game", a careful
+    /// question (Enter, the one that pressed PLAY, is not its yes).
+    #[test]
+    fn the_game_already_open_is_not_closed_by_plays_enter() {
+        let (dir, mut app) = folder("running-here");
+        app.ask_end_running(vec![42]);
+        let d = app.dialogs.back().unwrap();
+        assert!(d.careful && d.kind == Kind::Warning && d.text == app.t("m_running_here"));
+        assert!(matches!(&d.yes, Then::EndGame(p) if *p == vec![42]) && matches!(d.no, Then::Nothing));
+        assert_eq!(d.labels, Some((app.t("b_end_now"), app.t("b_cancel"))));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B3: the saves' card, answered after this folder got saves of its own: asked before they are
+    /// replaced (carefully), and replaced as the Saves page does: these backed up first, and found
+    /// again whole in the backup.
+    #[test]
+    fn saves_found_by_now_are_backed_up_before_they_are_replaced() {
+        let (dir, mut app) = folder("saves-now");
+        std::fs::write(Path::new(app.s.get("game_dir")).join("MicrosoftGame.config"), "<Config><TitleId>7952987A</TitleId></Config>").unwrap();
+        let layer = app.root.layer.clone().unwrap();
+        let saves = layer.data.join("7952987A").join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("save0.dat"), b"mine").unwrap();
+        let other = dir.join("other");
+        let theirs = other.join("data").join("7952987A").join("saves");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("save0.dat"), b"theirs").unwrap();
+        app.copy_saves_from(other.clone());
+        assert_eq!(app.dialogs.len(), 1);
+        let d = app.dialogs.pop_back().unwrap();
+        assert!(d.careful);
+        assert_eq!(d.labels, Some((app.t("b_replace"), app.t("b_cancel"))));
+        assert!(matches!(&d.yes, Then::ImportSaves(f) if *f == other.join("data").join("7952987A")), "the Saves page's way, not a copy over");
+        // Answered yes: the other folder's saves here, these in a backup, whole.
+        app.run(d.yes, &egui::Context::default());
+        assert_eq!(std::fs::read(saves.join("save0.dat")).unwrap(), b"theirs");
+        let mut kept = Vec::new();
+        let mut stack = vec![layer.home.join("backups")];
+        while let Some(at) = stack.pop() {
+            for e in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                if e.path().is_dir() {
+                    stack.push(e.path());
+                } else if e.file_name() == "save0.dat" {
+                    kept.push(std::fs::read(e.path()).unwrap());
+                }
+            }
+        }
+        assert_eq!(kept, [b"mine".to_vec()], "the saves of before, in the backup");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_question_that_undoes_says_its_verb_and_enter_is_not_its_yes() {
+        let (dir, mut app) = folder("verb");
+        app.ask_verb("x", "b_end_now", Then::Nothing);
+        let d = app.dialogs.back().unwrap();
+        assert!(d.careful && d.ask == Ask::YesNo);
+        assert_eq!(d.labels, Some((app.t("b_end_now"), app.t("b_cancel"))));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_dlls_are_asked_for_at_play_not_at_the_start() {
         let (dir, mut app) = folder("play-deps");
@@ -3941,11 +4108,24 @@ mod tests {
         let d = app.dialogs.front().unwrap();
         assert_eq!(d.text, app.t("m_deps_first"));
         assert!(d.ask == Ask::YesNo);
-        assert!(matches!(&d.yes, Then::Deps(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr]));
+        assert!(matches!(&d.yes, Then::DepsForPlay(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr]));
         assert!(matches!(d.no, Then::Nothing));
         assert_eq!(app.page, HOME);
         assert!(app.status_open);
-        // The download (as its thread would end it): said, and PLAY waits for the player.
+        // The download (as its thread would end it), from that question: ready, and playing offered
+        // (its own buttons), never started by itself.
+        app.play_after_deps = true;
+        app.dialogs.clear();
+        let (tx, rx) = channel();
+        tx.send(Ok(vec!["D3D12Core.dll".to_owned()])).unwrap();
+        app.task = Some(Task { work: Work::Deps(vec![deps::Set::Agility]), progress: Arc::new(Mutex::new(String::new())), done: rx });
+        app.poll(&ctx);
+        assert!(app.task.is_none() && !app.play_after_deps);
+        let d = app.dialogs.front().unwrap();
+        assert_eq!((d.text.as_str(), d.detail.as_str()), (app.t("m_deps_ready"), "D3D12Core.dll"));
+        assert!(matches!(d.yes, Then::Play(0)) && matches!(d.no, Then::Nothing));
+        assert_eq!(d.labels, Some((app.t("b_play_now"), app.t("b_later"))));
+        // Fetched from elsewhere (Home's button): said, and PLAY waits for the player.
         app.dialogs.clear();
         let (tx, rx) = channel();
         tx.send(Ok(vec!["D3D12Core.dll".to_owned()])).unwrap();

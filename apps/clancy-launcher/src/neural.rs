@@ -215,6 +215,10 @@ pub fn install_runtime(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> 
 
 /// Whether `path` is NVIDIA's file of a version taken: one of the two SHA-256s, and signed by NVIDIA
 /// Corporation (a valid signature). Read, never loaded.
+///
+/// `clancy_net::signer` checks the signature with no revocation check (`WTD_REVOKE_NONE`, cached
+/// URLs only): it would go to the network, and offline it would fail the check. Not needed here: the
+/// file must also be one of two pinned SHA-256s, so a revoked certificate cannot bring in another file.
 pub fn nvidia_file_ok(path: &Path) -> bool {
     plain(path)
         && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() < 1 << 30)
@@ -359,15 +363,16 @@ pub fn make_model(bin: &Path, dll: &Path) -> Result<Vec<String>> {
 /// from `dll` (the player's pick) or from the file found in the games here. [`NO_FILE`] where
 /// none was found.
 pub fn prepare(bin: &Path, dll: Option<&Path>, say: &dyn Fn(String)) -> std::result::Result<Vec<String>, String> {
+    // The file picked checked first: not NVIDIA's, nothing is downloaded for it.
+    if dll.is_some_and(|d| !nvidia_file_ok(d)) {
+        return Err(BAD_FILE.to_owned());
+    }
     let mut lines = Vec::new();
     if !state(bin).runtime {
         lines.extend(install_runtime(bin, say).map_err(|e| format!("{e:#}"))?);
     }
     if dll.is_none() && state(bin).model {
         return Ok(lines);
-    }
-    if dll.is_some_and(|d| !nvidia_file_ok(d)) {
-        return Err(BAD_FILE.to_owned());
     }
     let found;
     let dll = match dll {
@@ -434,6 +439,22 @@ mod tests {
             assert!(!safe_name(name), "{name}");
         }
         assert!(safe_name("nr/dlssnr-amd/aco/rdna3/d3d12_outer.nra"));
+    }
+
+    /// A file picked that is not NVIDIA's is refused before anything is downloaded (no runtime here,
+    /// none fetched).
+    #[test]
+    fn a_picked_file_is_checked_before_the_download() {
+        let d = std::env::temp_dir().join(format!("clancy-nr-pick-{}", std::process::id()));
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let picked = d.join(NVIDIA_FILE);
+        std::fs::write(&picked, b"MZ not nvidia's").unwrap();
+        let said = std::cell::RefCell::new(Vec::new());
+        assert_eq!(prepare(&bin, Some(&picked), &|s| said.borrow_mut().push(s)), Err(BAD_FILE.to_owned()));
+        assert!(said.borrow().is_empty(), "nothing downloaded: {:?}", said.borrow());
+        assert!(!bin.join(FOLDER).exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
