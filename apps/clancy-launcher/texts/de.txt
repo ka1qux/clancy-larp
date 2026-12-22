@@ -219,6 +219,7 @@ dens_crowd_note_more = Wie viele Menschen auf den Straßen sind, als Anteil an d
 dens_traffic = Verkehrsdichte
 dens_traffic_note = Wie viele Fahrzeuge fahren und parken: weniger entlastet den Prozessor.
 dens_traffic_note_more = Wie viele Fahrzeuge fahren und parken, als Anteil an der Zahl des Spiels: weniger entlastet den Prozessor. Gilt, während Fahrzeuge kommen und gehen, bei laufendem Spiel.
+deps_not_fetched = Nicht heruntergeladen:
 discord_tip = Clancys Discord: Hilfe, Neuigkeiten und die Community, auf Englisch und Portugiesisch (öffnet discord.gg)
 dist_grass = Grasweite
 dist_grass_note = Wie weit Gras detailliert gezeichnet wird; niedriger hilft schwachen PCs auf dem Land

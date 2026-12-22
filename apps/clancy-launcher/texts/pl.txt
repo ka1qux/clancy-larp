@@ -219,6 +219,7 @@ dens_crowd_note_more = Ilu ludzi jest na ulicach, jako część liczby samej gry
 dens_traffic = Gęstość ruchu
 dens_traffic_note = Ile pojazdów jeździ i stoi zaparkowanych: mniej mniej obciąża procesor.
 dens_traffic_note_more = Ile pojazdów jeździ i stoi zaparkowanych, jako część liczby samej gry: mniej mniej obciąża procesor. Działa, gdy pojazdy przyjeżdżają i odjeżdżają, przy włączonej grze.
+deps_not_fetched = Nie pobrano:
 discord_tip = Discord Clancy: pomoc, nowości i społeczność, po angielsku i portugalsku (otwiera discord.gg)
 dist_grass = Odległość trawy
 dist_grass_note = Jak daleko trawa jest rysowana szczegółowo; niżej pomaga słabym PC na wsi

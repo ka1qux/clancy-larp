@@ -219,6 +219,7 @@ dens_crowd_note_more = Sokaklarda kaç kişi olduğu, oyunun kendi sayısının 
 dens_traffic = Trafik yoğunluğu
 dens_traffic_note = Kaç aracın gidip park hâlinde durduğu: az olması işlemciyi daha az yorar.
 dens_traffic_note_more = Kaç aracın gidip park hâlinde durduğu, oyunun kendi sayısının bir payı olarak: az olması işlemciyi daha az yorar. Araçlar gelip gittikçe, oyun açıkken geçerli olur.
+deps_not_fetched = İndirilmedi:
 discord_tip = Clancy'nin Discord'u: yardım, haberler ve topluluk, İngilizce ve Portekizce (discord.gg açılır)
 dist_grass = Çim mesafesi
 dist_grass_note = Çimin ne kadar uzağa kadar ayrıntılı çizildiği; düşük değer kırsalda zayıf PC’lere yardım eder

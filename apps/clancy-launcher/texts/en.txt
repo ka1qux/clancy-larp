@@ -219,6 +219,7 @@ dens_crowd_note_more = How many people the streets have, as a part of the game's
 dens_traffic = Traffic density
 dens_traffic_note = How many vehicles drive and park: fewer is lighter on the processor.
 dens_traffic_note_more = How many vehicles drive and stand parked, as a part of the game's own number: fewer is lighter on the processor. Applies as vehicles come and go, with the game running.
+deps_not_fetched = Not fetched:
 discord_tip = Clancy's Discord: help, news and the community, in English and Portuguese (opens discord.gg)
 dist_grass = Grass distance
 dist_grass_note = How far grass is drawn in detail; lower helps weak PCs in the countryside

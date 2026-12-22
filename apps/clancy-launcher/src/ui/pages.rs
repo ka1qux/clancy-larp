@@ -278,7 +278,8 @@ impl App {
 }
 
 /// A row's fix in Home's block: none where the block's own button fetches it (`covered`: what
-/// "Get what is missing" downloads), else its own (XeSS, Streamline, SDL are not in that download).
+/// "Get what is missing" downloads, XeSS among it since 2.0), else its own (Streamline, SDL, and a
+/// file not missing from the bundle: the block's button is not there).
 fn row_fix(fix: Option<Fix>, covered: &[deps::Set]) -> Option<Fix> {
     fix.filter(|f| !matches!(f, Fix::Get(s) if covered.contains(s)))
 }
@@ -354,10 +355,13 @@ mod tests {
     #[test]
     fn a_rows_get_is_dropped_only_where_the_main_button_fetches_it() {
         use deps::Set::{Agility, Fsr, Streamline, Xess};
-        let covered = [Agility, Fsr];
+        // The bundle with XeSS (2.0): its row has no button of its own either.
+        let covered = [Agility, Fsr, Xess];
         assert_eq!(row_fix(Some(Fix::Get(Agility)), &covered), None);
         assert_eq!(row_fix(Some(Fix::Get(Fsr)), &covered), None);
-        assert_eq!(row_fix(Some(Fix::Get(Xess)), &covered), Some(Fix::Get(Xess)));
+        assert_eq!(row_fix(Some(Fix::Get(Xess)), &covered), None);
+        // XeSS here already, FSR missing: only FSR's is the block's.
+        assert_eq!(row_fix(Some(Fix::Get(Xess)), &[Fsr]), Some(Fix::Get(Xess)));
         assert_eq!(row_fix(Some(Fix::Get(Streamline)), &covered), Some(Fix::Get(Streamline)));
         assert_eq!(row_fix(Some(Fix::Browse), &covered), Some(Fix::Browse));
         // Nothing fetched by the block (no layer, or nothing it fetches): every row keeps its own.

@@ -219,6 +219,7 @@ dens_crowd_note_more = 街上的人数，以游戏自身数量的比例表示：
 dens_traffic = 交通密度
 dens_traffic_note = 行驶与停放的车辆数：越少处理器负担越轻。
 dens_traffic_note_more = 行驶与停放的车辆数，以游戏自身数量的比例表示：越少处理器负担越轻。游戏运行时随车辆来去而生效。
+deps_not_fetched = 未下载：
 discord_tip = Clancy 的 Discord：帮助、新闻和社区，使用英语和葡萄牙语（打开 discord.gg）
 dist_grass = 草地距离
 dist_grass_note = 草地以细节绘制的距离；调低有助于低配电脑在野外的表现
