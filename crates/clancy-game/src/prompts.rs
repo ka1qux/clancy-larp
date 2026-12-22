@@ -29,6 +29,8 @@ pub mod hook;
 mod mouse_icons;
 mod nintendo;
 mod playstation;
+mod steamdeck;
+mod xbox360;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,10 @@ pub enum Style {
     PlayStation,
     /// Nintendo labels in the title's button frames.
     Nintendo,
+    /// Classic colored Xbox 360 face buttons.
+    Xbox360,
+    /// Steam Deck L1/R1/L2/R2/L3/R3 labels with ABXY face buttons.
+    SteamDeck,
 }
 
 impl Style {
@@ -56,6 +62,8 @@ impl Style {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
             Self::Nintendo => nintendo::nintendo(movie, glyph),
+            Self::Xbox360 => xbox360::xbox360(movie, glyph),
+            Self::SteamDeck => steamdeck::steamdeck(movie, glyph),
         }
     }
 }
@@ -1058,15 +1066,19 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
         Some(Style::Nintendo) => b"platform_nswx",
+        Some(Style::Xbox360) => b"platform_x360",
+        Some(Style::SteamDeck) => b"platform_deck",
     }
 }
 
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 4] = [
+pub(crate) const LOOKS: [Option<Style>; 6] = [
     None,
     Some(Style::KeyCaps),
     Some(Style::PlayStation),
     Some(Style::Nintendo),
+    Some(Style::Xbox360),
+    Some(Style::SteamDeck),
 ];
 
 /// The package prefix of the live icon classes, which show every look and
@@ -1083,6 +1095,8 @@ pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
     b"clancy_look.L1",
     b"clancy_look.L2",
     b"clancy_look.L3",
+    b"clancy_look.L4",
+    b"clancy_look.L5",
 ];
 
 /// The base of the live icon classes.

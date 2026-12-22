@@ -64,7 +64,16 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "prompts",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("nintendo", "Nintendo"), ("keys", "look.prompts.keys")],
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("xbox", "Xbox Series"),
+            ("xbox360", "Xbox 360"),
+            ("ps5", "PlayStation 5"),
+            ("ps4", "PlayStation 4"),
+            ("nintendo", "Nintendo"),
+            ("steamdeck", "Steam Deck"),
+            ("keys", "look.prompts.keys"),
+        ],
         first: Some("CLANCY_PROMPTS"),
     },
     Start {
@@ -224,7 +233,7 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            "prompts" | "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
         ) || o.key.starts_with("panel_")
             || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
@@ -387,9 +396,13 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
             _ => None,
         },
         "prompts" => match lower.as_str() {
+            "xbox-series" | "series" | "xbox-one" | "xboxone" => find("xbox"),
+            "xbox-360" | "360" => find("xbox360"),
+            "playstation" | "ps" | "dualsense" => find("ps5"),
+            "dualshock4" | "dualshock" | "ds4" => find("ps4"),
             "switch" | "switch-pro" => find("nintendo"),
-            "ps" | "ps5" | "dualsense" => find("playstation"),
-            "mnk" | "kbm" | "keyboard" => find("keys"),
+            "steam-deck" | "steam" | "deck" => find("steamdeck"),
+            "mnk" | "kbm" | "keyboard" | "kb" => find("keys"),
             _ => None,
         },
         "display_mode" => super::display::mode_named(&lower).and_then(find),
@@ -503,6 +516,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value));
+    if o.key == "prompts" {
+        clancy_core::controller::set_live_prompts_choice(clancy_core::controller::PromptsChoice::parse(value));
+        println!("settings       menu: prompts -> {}", name(o.values[to].1));
+        return;
+    }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         clancy_gpu::overlay::panels::set(o.key, value);
@@ -1019,7 +1037,11 @@ mod tests {
         }
         assert_eq!(val("prompts", "auto"), Some("auto"));
         assert_eq!(val("prompts", "xbox"), Some("xbox"));
-        assert_eq!(val("prompts", "ps5"), Some("playstation"));
+        assert_eq!(val("prompts", "xbox-360"), Some("xbox360"));
+        assert_eq!(val("prompts", "ps5"), Some("ps5"));
+        assert_eq!(val("prompts", "playstation"), Some("ps5"));
+        assert_eq!(val("prompts", "ds4"), Some("ps4"));
+        assert_eq!(val("prompts", "steam-deck"), Some("steamdeck"));
         assert_eq!(val("prompts", "keyboard"), Some("keys"));
 
         assert_eq!(val("advisor", "1"), Some("0"));

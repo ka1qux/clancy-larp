@@ -2915,7 +2915,7 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
 /// and the map lets it go from the next message on.
 #[cfg(any(windows, test))]
 fn map_keeps_mouse(wheel_only: bool, last: Option<super::LastInput>) -> bool {
-    wheel_only || matches!(last, Some(super::LastInput::Pad | super::LastInput::PlayStationPad))
+    wheel_only || !matches!(last, None | Some(super::LastInput::KeyboardMouse))
 }
 
 #[cfg(windows)]
@@ -4464,8 +4464,8 @@ mod tests {
         assert!(!map_keeps_mouse(false, Some(LastInput::KeyboardMouse)));
         assert!(!map_keeps_mouse(false, None));
         // A pad used last: no cursor on the map.
-        assert!(map_keeps_mouse(false, Some(LastInput::Pad)));
-        assert!(map_keeps_mouse(false, Some(LastInput::PlayStationPad)));
+        assert!(map_keeps_mouse(false, Some(LastInput::XboxSeriesPad)));
+        assert!(map_keeps_mouse(false, Some(LastInput::PlayStation5Pad)));
         // `CLANCY_MAP_MOUSE=wheel` keeps it whatever was used.
         assert!(map_keeps_mouse(true, Some(LastInput::KeyboardMouse)));
     }

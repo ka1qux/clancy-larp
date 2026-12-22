@@ -130,6 +130,8 @@ fn choice_code(style: Option<Style>) -> u8 {
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
         Some(Style::Nintendo) => 3,
+        Some(Style::Xbox360) => 4,
+        Some(Style::SteamDeck) => 5,
     }
 }
 
@@ -146,6 +148,12 @@ fn log_choice(style: Option<Style>) {
         }
         Some(Style::Nintendo) => {
             tracing::info!("prompts: the title loads the icon movie with Nintendo labels");
+        }
+        Some(Style::Xbox360) => {
+            tracing::info!("prompts: the title loads the icon movie with Xbox 360 colors");
+        }
+        Some(Style::SteamDeck) => {
+            tracing::info!("prompts: the title loads the icon movie with Steam Deck labels");
         }
     }
 }
@@ -468,6 +476,14 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: Nintendo labels drawn into the icon movie"
                 ),
+                Style::Xbox360 => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Xbox 360 face buttons drawn into the icon movie"
+                ),
+                Style::SteamDeck => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Steam Deck labels drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -696,6 +712,8 @@ fn look_index(style: Option<Style>) -> usize {
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
         Some(Style::Nintendo) => 3,
+        Some(Style::Xbox360) => 4,
+        Some(Style::SteamDeck) => 5,
     }
 }
 
@@ -975,6 +993,8 @@ mod tests {
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
             Some(Style::Nintendo) => 3,
+            Some(Style::Xbox360) => 4,
+            Some(Style::SteamDeck) => 5,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -992,11 +1012,19 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
+                    styles: vec![
+                        Style::KeyCaps,
+                        Style::PlayStation,
+                        Style::Nintendo,
+                        Style::Xbox360,
+                        Style::SteamDeck,
+                    ],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
                         3 => Some(Style::Nintendo),
+                        4 => Some(Style::Xbox360),
+                        5 => Some(Style::SteamDeck),
                         _ => None,
                     }),
                 })

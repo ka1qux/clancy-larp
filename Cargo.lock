@@ -301,6 +301,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -367,6 +368,7 @@ name = "clancy-launcher"
 version = "1.11.0"
 dependencies = [
  "anyhow",
+ "clancy-core",
  "clancy-net",
  "eframe",
  "sevenz-rust2",

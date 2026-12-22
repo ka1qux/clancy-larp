@@ -56,6 +56,7 @@ mod texheap;
 mod bar;
 mod barriers;
 mod byteviews;
+pub mod controller_art;
 mod pix;
 mod made;
 mod heaps;

@@ -101,6 +101,7 @@ impl App {
                             self.s.set("fsr_version", "newest");
                         }
                         self.s.set("sharpening", "default");
+                        self.record_preset_baseline(key);
                     }
                 }
                 ui.label(RichText::new(self.t("presets")).font(desc()).color(c::SUB));
