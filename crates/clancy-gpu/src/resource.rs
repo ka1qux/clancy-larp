@@ -3640,19 +3640,27 @@ impl Drop for Placed {
 /// `CLANCY_PLACED_UNMAP_RELEASE`: the textures made for placed views of
 /// memory the pager unmaps are let go ([`PlacedUnmapped`]). Unset, on by
 /// default since 2.0 on a card under 10 GB (`crate::cardmem::small_card`)
-/// and off on a larger one; `1` or `0` says it for every card. Settled at
-/// the first ask, never changed after: the answers kept while it is off
+/// and off on a larger one; `1` or `0` says it for every card. Unset, it is
+/// off and asked again until the host is made (no texture is made before),
+/// then settled and never changed: the answers kept while it is off
 /// ([`texture_at`]'s cache of the table, which only grows then) must not
-/// meet textures let go. A card not known yet at that ask leaves it off.
+/// meet textures let go. A card whose memory is not known then leaves it
+/// off.
 fn unmap_release() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
     if FORCE_RELEASE.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
+    let name = "CLANCY_PLACED_UNMAP_RELEASE";
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let set = std::env::var_os(name).is_some();
+    if !set && crate::host::host_if_initialized().is_none() {
+        return false;
+    }
     *ON.get_or_init(|| {
-        let name = "CLANCY_PLACED_UNMAP_RELEASE";
-        let set = std::env::var_os(name).is_some();
         let small = crate::cardmem::small_card();
         let on = unmap_release_for(set.then(|| clancy_core::switch::on(name)), small);
         tracing::info!(
