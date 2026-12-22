@@ -11,6 +11,7 @@
 //! `--renderer opengl|d3d12` (only that way of drawing the window tried, see `startfail`).
 #![windows_subsystem = "windows"]
 
+mod bench;
 mod cachesize;
 mod caps;
 mod clean;

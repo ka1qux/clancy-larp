@@ -1173,7 +1173,25 @@ fn stream_budget(value: &str) -> Option<u32> {
 /// the window knows for DLSS INT8 (the card, clancy.exe's word, its files checked).
 #[cfg_attr(test, allow(dead_code))]
 pub fn start(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate) -> anyhow::Result<Vec<String>> {
-    launch(s, layer, false, false, int8).map(|(unwritten, _)| unwritten)
+    launch(s, layer, Run::Play, int8).map(|(unwritten, _)| unwritten)
+}
+
+/// What [`launch`] starts.
+enum Run<'a> {
+    Play,
+    /// A preparation of the shaders, its window minimised or not.
+    Prepare(bool),
+    /// `clancy.exe benchmark` with these arguments of its own: it starts the game as PLAY does, on a
+    /// copy of the player's data, and prints its result (stdout piped).
+    Bench(&'a [String]),
+}
+
+/// The benchmark ([`crate::bench`]): the game's files written and its environment given as for
+/// PLAY, `clancy.exe benchmark <bench> -- <PLAY's arguments>`; its stdout piped (the result), its
+/// errors to `logs\benchmark.log`.
+#[cfg_attr(test, allow(dead_code))]
+pub fn benchmark(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate, bench: &[String]) -> anyhow::Result<std::process::Child> {
+    launch(s, layer, Run::Bench(bench), int8).map(|(_, child)| child)
 }
 
 /// Starts the game only to make its shaders (`CLANCY_PRELOAD=1`): it makes every pipeline the
@@ -1184,7 +1202,7 @@ pub fn start(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate) -> anyho
 /// window once it makes pipelines ([`crate::preload::WINDOW_VAR`]); an older one is not told.
 #[cfg_attr(test, allow(dead_code))]
 pub fn prepare(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate, minimized: bool) -> anyhow::Result<std::process::Child> {
-    launch(s, layer, true, minimized, int8).map(|(_, child)| child)
+    launch(s, layer, Run::Prepare(minimized), int8).map(|(_, child)| child)
 }
 
 /// The weather fix off in this run alone, whatever `settings.ini` says.
@@ -1232,7 +1250,7 @@ pub fn native_keys_active(s: &Settings) -> bool {
 }
 
 #[cfg_attr(test, allow(dead_code))]
-fn launch(s: &Settings, layer: &Layer, preload: bool, minimized: bool, int8: &crate::dlssint8::Gate) -> anyhow::Result<(Vec<String>, std::process::Child)> {
+fn launch(s: &Settings, layer: &Layer, run: Run, int8: &crate::dlssint8::Gate) -> anyhow::Result<(Vec<String>, std::process::Child)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut unwritten = Vec::new();
@@ -1289,18 +1307,31 @@ fn launch(s: &Settings, layer: &Layer, preload: bool, minimized: bool, int8: &cr
             eprintln!("{WRITTEN} not written: {e}");
         }
     }
-    let env = run_environment(s, layer, preload.then_some(minimized), &crate::paths::stamp_now(), int8);
+    let preparing = if let Run::Prepare(minimized) = run { Some(minimized) } else { None };
+    let env = run_environment(s, layer, preparing, &crate::paths::stamp_now(), int8);
     let logs = layer.home.join("logs");
-    let name = if preload { "prepare" } else { "play" };
+    let name = match run {
+        Run::Play => "play",
+        Run::Prepare(_) => "prepare",
+        Run::Bench(_) => "benchmark",
+    };
     let mut err = std::fs::File::create(logs.join(format!("{name}.log")))?;
     // DLSS INT8 turned on and not passed: the log says why (the card not read yet, another card...).
     if let Some(why) = crate::dlssint8::skipped(s, int8) {
         use std::io::Write;
         let _ = writeln!(err, "launcher: DLSS INT8 is on but not used for this run: {why}");
     }
-    let out = std::fs::File::create(logs.join(format!("{name}-out.log")))?;
     let mut cmd = std::process::Command::new(&layer.exe);
-    cmd.args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
+    match run {
+        // The benchmark's own arguments, then PLAY's after `--` (without its `run`).
+        Run::Bench(bench) => {
+            cmd.args(bench).arg("--").args(arguments(s).into_iter().skip(1)).stdout(std::process::Stdio::piped());
+        }
+        _ => {
+            cmd.args(arguments(s)).stdout(std::fs::File::create(logs.join(format!("{name}-out.log")))?);
+        }
+    }
+    cmd.current_dir(&layer.home).stderr(err).creation_flags(CREATE_NO_WINDOW);
     // The launcher's own CLANCY_* variables are not passed on: only what it sets.
     with_environment(&mut cmd, &env);
     let child = cmd.spawn()?;
