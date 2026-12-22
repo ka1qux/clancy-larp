@@ -23,13 +23,19 @@
 //! again.
 //!
 //! Which copies may leave (`crate::shadow`'s `Recoverable::stays`): by
-//! default also those lists still hold, the copies read every frame, which
-//! cost the most over the bus ("copy, swap, retire": the lists that hold the
-//! old copy keep it until they have run, and it is let go after them). Only
-//! where both copies then hold the same bytes: shaders never recorded
-//! writing it, nothing of it waiting to be copied back, no view slot showing
-//! its buffer. `CLANCY_MEM_RECOVER=idle` lets go only copies nothing but
-//! their table holds (`crate::shadow::let_go_idle`'s condition).
+//! default (`idle`) only those nothing but their table holds, no list not yet
+//! reset, no slot, no submission comparing it (`crate::shadow::let_go_idle`'s
+//! condition). `CLANCY_MEM_RECOVER=inuse` (experimental) lets go also those
+//! lists still hold, the copies read every frame ("copy, swap, retire": the
+//! lists that hold the old copy keep it until they have run), where shaders
+//! were never recorded writing it, nothing of it waits to be copied back and
+//! no view slot shows it. Its risk: for one submission the old and the new
+//! copy are both read and written, and a write recorded on one is not seen by
+//! a read of the other in that submission (a flicker, or a device lost where
+//! the buffer holds indirect arguments or indices). Both ways are counted
+//! (`crate::shadow::Shadow::note_written`): a write recorded on a copy that
+//! had just left its table, and the first write recorded on a new copy while
+//! the one it replaced is still held by lists.
 //!
 //! `CLANCY_MEM_RECOVER=0` (or `off`) leaves every copy where it was made, as
 //! before, and has `may_place` go by an AMD driver's budget of 0 as by any
@@ -45,19 +51,19 @@ use crate::cardmem::Figures;
 pub(crate) enum Mode {
     /// `0`, `off`, `false`, `no`: none, as before.
     Off,
-    /// `idle`: those nothing but their table holds.
+    /// Unset, `idle` or anything else: those nothing but their table holds.
     Idle,
-    /// Unset or anything else: also those lists still hold, where both copies
+    /// `inuse` (experimental): also those lists still hold, where both copies
     /// hold the same bytes.
     InUse,
 }
 
 fn mode_of(value: Option<&str>) -> Mode {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
-        None => Mode::InUse,
-        Some(v) if v == "idle" => Mode::Idle,
+        None => Mode::Idle,
+        Some(v) if v == "inuse" => Mode::InUse,
         Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => Mode::Off,
-        Some(_) => Mode::InUse,
+        Some(_) => Mode::Idle,
     }
 }
 
@@ -69,11 +75,11 @@ pub(crate) fn mode() -> Mode {
             Mode::Off => tracing::info!(
                 "card memory: copies placed in the PC's memory for want of room stay there (CLANCY_MEM_RECOVER=0)"
             ),
-            Mode::Idle => tracing::info!(
-                "card memory: of the copies placed in the PC's memory for want of room only those nothing holds go \
-                 back to the card (CLANCY_MEM_RECOVER=idle)"
+            Mode::Idle => {}
+            Mode::InUse => tracing::info!(
+                "card memory: copies placed in the PC's memory for want of room go back to the card also while lists \
+                 still read them (CLANCY_MEM_RECOVER=inuse, experimental)"
             ),
-            Mode::InUse => {}
         }
         mode
     });
@@ -188,7 +194,10 @@ pub(crate) const STAY_SLOT: usize = 7;
 pub(crate) const STAY_WRITTEN: usize = 8;
 pub(crate) const STAY_PENDING: usize = 9;
 pub(crate) const LATE_WRITES: usize = 10;
-const COUNTS: usize = 11;
+/// The first write recorded on a copy made again while the one it replaced is
+/// still held by lists (`inuse`).
+pub(crate) const NEW_WRITES: usize = 11;
+const COUNTS: usize = 12;
 
 /// Counts a look at a copy away that left it where it is.
 pub(crate) fn stay_counted(why: crate::shadow::Stay) {
@@ -266,8 +275,9 @@ pub(crate) fn line() -> Option<String> {
     Some(format!(
         "card memory recovery: {} copies made in the PC's memory for want of room ({} MB); {} let go to be made \
          again on the card ({} buffers, {} windows, {} MB); {} such copies alive now ({} MB); looks that left one \
-         where it was: {} held (idle mode), {} shown by a view slot, {} written by shaders, {} with writes to copy \
-         back; {} shaders' writes recorded on a copy that had just left its table",
+         where it was: {} held, {} shown by a view slot, {} written by shaders, {} with writes to copy back; \
+         {} shaders' writes recorded on a copy that had just left its table, {} on a new copy while the old one \
+         was still held (inuse)",
         c[AWAY],
         c[AWAY_BYTES] >> 20,
         c[BACK_ALL],
@@ -280,7 +290,8 @@ pub(crate) fn line() -> Option<String> {
         c[STAY_SLOT],
         c[STAY_WRITTEN],
         c[STAY_PENDING],
-        c[LATE_WRITES]
+        c[LATE_WRITES],
+        c[NEW_WRITES]
     ))
 }
 
@@ -296,9 +307,10 @@ mod tests {
 
     #[test]
     fn the_switch_reads_off_idle_and_on() {
-        assert_eq!(mode_of(None), Mode::InUse);
-        assert_eq!(mode_of(Some("1")), Mode::InUse);
+        assert_eq!(mode_of(None), Mode::Idle);
+        assert_eq!(mode_of(Some("1")), Mode::Idle);
         assert_eq!(mode_of(Some(" IDLE ")), Mode::Idle);
+        assert_eq!(mode_of(Some(" InUse ")), Mode::InUse);
         assert_eq!(mode_of(Some("0")), Mode::Off);
         assert_eq!(mode_of(Some("off")), Mode::Off);
     }

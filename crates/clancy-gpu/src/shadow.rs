@@ -2000,12 +2000,42 @@ impl Shadow {
                     start = format_args!("{:#x}", self.start),
                     len = self.len,
                     "card memory recovery: shaders recorded writing a copy that had just left its table for the card \
-                     (CLANCY_MEM_RECOVER=idle leaves copies in use alone)"
+                     (CLANCY_MEM_RECOVER=inuse; the default, idle, leaves copies in use alone)"
                 );
+            }
+        }
+        // The other way: the copy made again is written while lists still
+        // hold the one it replaced, whose reads do not see the write.
+        if LEFT_IN_USE_ANY.load(Ordering::Relaxed) {
+            let mut left = LEFT_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+            left.retain(|(_, w)| w.strong_count() > 0);
+            LEFT_IN_USE_ANY.store(!left.is_empty(), Ordering::Relaxed);
+            let replaced = left.iter().any(|(start, w)| *start == self.start && !std::ptr::eq(w.as_ptr(), self));
+            drop(left);
+            if replaced {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                crate::memrecover::COUNT[crate::memrecover::NEW_WRITES].fetch_add(1, Ordering::Relaxed);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        start = format_args!("{:#x}", self.start),
+                        len = self.len,
+                        "card memory recovery: shaders recorded writing a copy made again on the card while lists \
+                         still hold the one it replaced (CLANCY_MEM_RECOVER=inuse; the default, idle, leaves copies in \
+                         use alone)"
+                    );
+                }
             }
         }
     }
 }
+
+/// Copies that left their table with `CLANCY_MEM_RECOVER=inuse`, by the start
+/// of their title buffer, while something still holds them (lists to run,
+/// their retirement): [`Shadow::note_written`] counts the first write recorded
+/// on the copy made again for the same buffer meanwhile.
+static LEFT_IN_USE: Mutex<Vec<(u64, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
+/// [`LEFT_IN_USE`] may hold any.
+static LEFT_IN_USE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Recoverable for Shadow {
     fn card_bytes(&self) -> u64 {
@@ -2013,13 +2043,13 @@ impl Recoverable for Shadow {
     }
 
     /// A copy away that its table holds goes, with the default
-    /// `CLANCY_MEM_RECOVER`, while lists hold it too: those keep it until
-    /// they have run ([`retire_copy`]) and read it as before, and the lists
-    /// made from then on read the copy made again on the card. So only
-    /// where both copies hold the same bytes: shaders never recorded writing
-    /// it, nothing of it waiting to be copied back, and no view slot showing
-    /// its buffer (a slot keeps the copy it was made with). With `idle`, only
-    /// where nothing but its table holds it, as [`let_go_idle`] has it.
+    /// `CLANCY_MEM_RECOVER` (`idle`), only where nothing but its table holds
+    /// it, as [`let_go_idle`] has it. With `inuse` (experimental) also while
+    /// lists hold it: those keep it until they have run ([`retire_copy`]),
+    /// and the lists made from then on read the copy made again on the card;
+    /// only where both copies hold the same bytes: shaders never recorded
+    /// writing it, nothing of it waiting to be copied back, and no view slot
+    /// showing its buffer (a slot keeps the copy it was made with).
     fn stays(this: &Arc<Self>, holders: usize) -> Option<Stay> {
         if !this.away || this.owned {
             return Some(Stay::Held);
@@ -2081,6 +2111,12 @@ pub(crate) fn recover(left: u64) -> u64 {
             let mut map = buffers_mut();
             gone = take_away(&mut map, picked, &AWAY_BUFFERS, crate::descriptor::stage::changed, stay_counted);
         }
+    }
+    if crate::memrecover::mode() == crate::memrecover::Mode::InUse && !gone.is_empty() {
+        let mut left = LEFT_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        left.retain(|(_, w)| w.strong_count() > 0);
+        left.extend(gone.iter().map(|(copy, _)| (copy.start, Arc::downgrade(copy))));
+        LEFT_IN_USE_ANY.store(true, Ordering::Relaxed);
     }
     for (copy, bytes) in gone {
         spent += bytes;
