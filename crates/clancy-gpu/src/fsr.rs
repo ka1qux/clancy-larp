@@ -249,6 +249,21 @@ pub fn fsr4_model_status() -> String {
     }
 }
 
+/// `version` of `library`'s upscaler as the panel and the menu show it: for AMD's runtime, with
+/// the FSR 4 model that runs where it is not AMD's own pick ("4.1.2 · Lite").
+pub(crate) fn shown_version(library: ffx::Library, version: String) -> String {
+    let model = if library == ffx::Library::Amd { crate::fsr4model::shown_now() } else { None };
+    with_model(version, model)
+}
+
+/// `version` with `model`'s short name after it, if any.
+fn with_model(version: String, model: Option<crate::fsr4model::Model>) -> String {
+    match model.and_then(crate::fsr4model::label_key) {
+        Some(key) => clancy_core::i18n::format("status.fsr4_runs_with", &[&version, &clancy_core::i18n::text(key)]),
+        None => version,
+    }
+}
+
 /// The upscaler version asked for when `CLANCY_FSR_VERSION` is not set (`amd`: AMD's runtime on
 /// an AMD host): FSR 3 on an RDNA 1 card; FSR 4 on RDNA 2 and RDNA 3 (RX 6000, RX 7000), where the
 /// runtime offers it but does not pick it by itself; else none (the newest the runtime offers,
@@ -620,6 +635,12 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
         aliasable_mb = mb(1),
         "{name}: the title's upscaler context made"
     );
+    if library == ffx::Library::Amd {
+        // The model named beside FSR's version (panel, F10): the one this context runs, where a
+        // model was asked for and it is not AMD's own pick.
+        let runs = model_asked.and(crate::fsr4model::runs(checks_before, context));
+        crate::fsr4model::set_shown(crate::fsr4model::shown(runs, crate::fsr4model::amd_pick(checks_before)));
+    }
     if let Some(asked) = model_asked {
         let line = crate::fsr4model::report(asked, checks_before, context);
         if crate::fsr4model::chosen().is_none() {
@@ -948,6 +969,20 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_version_shown_names_a_model_that_is_not_amd_s_own() {
+        use crate::fsr4model::Model;
+        let shown = |m| super::with_model("4.1.2".to_owned(), m);
+        assert_eq!(shown(None), "4.1.2");
+        assert_eq!(shown(Some(Model::Fp8)), "4.1.2");
+        // In English (the catalogue's default language in tests).
+        if clancy_core::i18n::language() == "en" {
+            assert_eq!(shown(Some(Model::Lite)), "4.1.2 · Lite");
+            assert_eq!(shown(Some(Model::Int8)), "4.1.2 · INT8");
+            assert_eq!(shown(Some(Model::Int8Rdna2)), "4.1.2 · INT8 RX 6000");
+        }
+    }
+
     #[test]
     fn the_fsr4_model_row_says_why_it_does_nothing() {
         assert_eq!(super::fsr4_model_unused_why(true, true, false), None);
