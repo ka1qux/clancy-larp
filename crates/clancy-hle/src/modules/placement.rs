@@ -609,6 +609,9 @@ fn priority_cap() -> bool {
     *ON.get_or_init(|| {
         let asked = parse_priority_cap(std::env::var_os("CLANCY_TITLE_PRIORITY_CAP").as_deref());
         let on = asked.unwrap_or_else(|| clancy_core::processors::small() || clancy_core::processors::hybrid());
+        // The title's top worker level, which a lock's holder is raised to
+        // with `CLANCY_LOCK_BOOST`: above normal under the cap, else highest.
+        clancy_core::lockboost::set_level(if on { ABOVE_NORMAL } else { 2 });
         if on {
             tracing::info!(
                 "thread priority: the title's threads run at above normal at most (time critical kept, for its \
