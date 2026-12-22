@@ -658,6 +658,8 @@ const RUNTIME_ONLY: [&str; 264] = [
     // Textures made for placed views let go when the pager unmaps their memory (`crate::resource`):
     // memory.
     "CLANCY_PLACED_UNMAP_RELEASE",
+    // The mods loader's order and tries (`apps/clancy/src/mods.rs`).
+    "CLANCY_MODS_LEGACY_ORDER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
