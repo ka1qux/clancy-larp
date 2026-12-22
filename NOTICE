@@ -976,6 +976,15 @@ code came from:
   (crates/clancy-gpu/src/mips.rs burst, CLANCY_TEXTURE_HELPERS; here
   through the make-ahead cell, with fewer helpers on six cores). Its other
   zoom change (mip views versioned apart from buffer memory) was not taken.
+- Darner (https://git.gtahub.st/TrustNo1/Darner), commits 92e049cd, 46b69a1e
+  and 641fcacf by trustno1-coder, GPL-3.0-or-later, in 2.0: under a shop's
+  menu opened at the wheel the keys read as in any menu, and Ctrl goes back
+  under the phone; which HUD components show the phone and the menus; the
+  log of the HUD components that change (CLANCY_LOG_HUD)
+  (crates/clancy-hle/src/mousehook.rs, src/modules/gameinput/mouse/
+  wheel_menu.rs, CLANCY_WHEEL_MENU_KEYS). Here gas and brake stay under the
+  phone, keys held as a menu opens or closes wait for their next press, and
+  its two other menu flags are only logged, never used to decide.
 - ztrx-ps5-save-import (https://github.com/LilBigJP/ztrx-ps5-save-import, by
   LilBigJP), GPL-3.0-or-later, in 2.0: read at commit b9b55931 for the
   story save's format: the ASAV header's fields, its checksums (the
@@ -1066,6 +1075,26 @@ code came from:
   CLANCY_VEHICLE_POOL_GUARD) and the empty element pool's take that answers
   nothing in place of its int3 (apps/larp/src/poolfull.rs;
   apps/clancy/src/pool_empty.rs, CLANCY_POOL_EMPTY_GUARD).
+- larp-more-better (see above, account larp-more-better), releases v0.7.0
+  (862f596) and v0.8.0 (b72e757), as v0.8.1 (82a3657) has them, in 2.0,
+  rewritten here: the six far-lamp programs that sample the lamps' light
+  profiles as the cube array they are, by hash (its #248 and #129;
+  crates/larp-shader/src/emit/by_hash/cube_arrays.rs and lower.rs;
+  crates/clancy-shader/src/emit/by_hash/cube_arrays.rs, lower.rs,
+  CLANCY_CUBE_ARRAYS), the grace before the idle DLSS super resolution is let
+  go under ray reconstruction, longer each time it is made again and kept
+  after three in a minute (crates/larp-gpu/src/dlss.rs;
+  crates/clancy-gpu/src/dlss.rs, CLANCY_DLSS_SR_BACKOFF), and a creation the
+  system refuses for want of memory tried once more after letting go of what
+  is kept (crates/larp-gpu/src/cardmem/commit.rs;
+  crates/clancy-gpu/src/oomretry.rs, CLANCY_OOM_RETRY).
+- larp-more-better (see above), commit 862f596 (v0.7.0-experimental) by
+  larp-more-better, in 2.0, rewritten here: the console's insertq replaced
+  where it first faults on a processor without SSE4a by a call to a thunk of
+  SSE2 code with unwind data, and monitorx and mwaitx by a nop and a pause on
+  one without them (crates/larp-loader/src/console_insn/insertq_thunk.rs and
+  console_insn.rs; crates/clancy-loader/src/console_patch.rs,
+  CLANCY_CONSOLE_INSN_PATCH).
 - VODKA (https://github.com/skuza-oss/vodka, by skuza), commit bc10254
   (v0.6.2) by skuzadev, after MrHumanRebel's pull request #5698 to larp
   (https://github.com/larpcity/larp), GPL-3.0-or-later, in 2.0: a mip
@@ -1150,6 +1179,45 @@ code came from:
   (#326), with its count of 5 of 9 device removals in players' logs; no code
   taken (crates/clancy-gpu/src/dlss.rs reset_held_on_amd,
   CLANCY_AMD_UPSCALER_AT_START).
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  2.0: from commits 47c8e38 and a5b88dd (v0.9.0-rc.2) by skuzadev (GitHub
+  skuzadev), the adaptive pacing of the title's flips: the controller that
+  finds the interval a scene keeps, holds each flip one interval after the
+  last, raises the interval after late flips, lowers it while they are on
+  time and lets go at a menu or after a load gap, with its tests of
+  synthetic frame chains (crates/clancy-gpu/src/frame/framepace.rs,
+  CLANCY_PACING=adaptive, on by default). The controller and its tests were
+  written by MiB119 (GitHub MiB119) in that project's pull request #2566
+  (a310a04f) and adapted there by skuzadev, with LarpedChimera (GitHub
+  LarpedChimera) as co-author; the reset after a load gap is a5b88dd's. Its
+  hookup to that project's flip wait, its stop while frames are generated,
+  its waitable timer and its F10 row were not taken; the hookup to Clancy's
+  frame clock (crates/clancy-gpu/src/frame.rs), the flips held at the title's
+  own interval while the controller does not hold, and the choice of mode are
+  Clancy's.
+- VIda-LARP, by Zelbrad, commit 6426a77, through larp
+  (https://git.larpcity.xyz/larpcity/larp, commit fb0a3f07c by gamingwithhomie,
+  GPL-3.0-or-later): even pacing, a frame's begin held to one interval after
+  the last one's (crates/clancy-gpu/src/frame.rs, CLANCY_EVEN_PACING); the
+  credit was in the code's comments until 2.0.
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), read at tag
+  v0.9.0-rc.4, GPL-3.0-or-later, in 2.0, rewritten here: from commit
+  34f5be7 by skuzadev, the title's cache write-back loop left out while its
+  graphics heap is fed, answered with what its first instruction leaves in
+  rax (apps/clancy/src/heap_events.rs, CLANCY_SKIP_TITLE_CLWB); from commit
+  72b2921 by skuzadev, a piece's system copy in the streamed memory's arena
+  read where it is, with the kernel's read when that faults
+  (crates/clancy-gpu/src/pieces.rs, CLANCY_PIECES_READ_IN_PLACE); and from
+  commit c54de2c by skuzadev, the idea of reading a close's title bytes
+  into its upload with the uploads' lock let go, the taker waiting for the
+  reads it took (crates/clancy-gpu/src/shadow.rs Copying,
+  CLANCY_UPLOAD_COPY_OFFLOCK; its skip of unchanged objects was not taken).
+- Revive (https://github.com/VictoryX-dev/Revive, by VictoryX-dev and its
+  contributors), commit af7240e (its #326, by ReVIve-Dev2), in 2.0: the
+  idea of asking for a pipeline not made yet when a list binds it, ahead of
+  its draw, only where every draw waits for its pipeline; no code taken,
+  written anew here (crates/clancy-gpu/src/pipeline/make.rs ask_ahead,
+  CLANCY_PIPELINE_ASK_AHEAD).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

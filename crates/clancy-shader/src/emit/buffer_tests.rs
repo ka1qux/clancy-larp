@@ -524,6 +524,9 @@ mod gpu {
         /// 0, with `levels` levels, whose texel x holds x at every level (so a
         /// sample tells which texel it read).
         Texture { width: u32, levels: u16 },
+        /// A cube array view of `cubes` cubes of one texel a face, whose face f of cube n
+        /// holds 6n + f (so a sample tells which face of which cube it read).
+        Cubes { cubes: u16 },
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -659,6 +662,79 @@ mod gpu {
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )]);
                         device.CreateShaderResourceView(&tex, None, at);
+                        _source.push(tex);
+                    }
+                    TestView::Cubes { cubes } => {
+                        let faces = 6 * cubes;
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 1,
+                            Height: 1,
+                            DepthOrArraySize: faces,
+                            MipLevels: 1,
+                            Format: t.format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        };
+                        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                        let mut tex: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                            .map_err(|e| e.to_string())?;
+                        let tex = tex.ok_or("a texture")?;
+                        // One texel a face, each at a placement of its own (512-byte steps).
+                        let step = u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+                        let up = buffer(device, step * u64::from(faces), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut q = std::ptr::null_mut();
+                        up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                        for face in 0..faces {
+                            q.cast::<u8>().add((step * u64::from(face)) as usize).cast::<f32>().write(f32::from(face));
+                        }
+                        up.Unmap(0, None);
+                        for face in 0..faces {
+                            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: step * u64::from(face),
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: t.format,
+                                    Width: 1,
+                                    Height: 1,
+                                    Depth: 1,
+                                    RowPitch: D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+                                },
+                            };
+                            let src = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: borrowed pointers the copy never releases.
+                                pResource: std::mem::transmute_copy(&up),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: as above.
+                                pResource: std::mem::transmute_copy(&tex),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: face.into() },
+                            };
+                            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                        }
+                        _source.push(up);
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: t.format,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                    MipLevels: 1,
+                                    NumCubes: u32::from(cubes),
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        device.CreateShaderResourceView(&tex, Some(&view), at);
                         _source.push(tex);
                     }
                     TestView::Store => {
@@ -1072,6 +1148,59 @@ mod gpu {
                 }
             });
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// In a program `by_hash::CUBE_ARRAYS` names (the test stands in for one with an override),
+    /// an `image_sample_lz` of the console's 2D array dimension at face coordinates (1.5, 1.5)
+    /// and third coordinate f + 8n, over the title's cube array view, reads face f of cube n:
+    /// every face of each of 3 cubes. Declared as a 2D array over such a view (the program not
+    /// listed) the sample is not of the view's kind: what it reads is the driver's (WARP read
+    /// face 0 of cube 2 for face 1 of cube 1), and the title's far lamps read black.
+    #[test]
+    fn listed_cube_array_samples_read_the_face_of_their_cube() {
+        use super::super::by_hash::{Lowering, set_test_lowering};
+
+        struct Restore(Option<Lowering>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_test_lowering(self.0);
+            }
+        }
+        let listed = Lowering { cube_arrays: true, ..Lowering::default() };
+        let _restore = Restore(set_test_lowering(Some(listed)));
+        let cubes = 3u16;
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Cubes { cubes },
+        };
+        // Load the image from the heap (its slot from s3: 32 is slot 1), then `image_sample_lz`
+        // (dim 2D array, dmask x) at (v1, v2, v3) through an immediate clamp sampler with point
+        // filters, level 0 only.
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        for (reg, word) in [(20, 0x92), (21, 0), (22, 1 << 26)] {
+            body.extend([s_mov_b32(reg, 0xFF), word]);
+        }
+        body.push(s_mov_b32(23, 0x80));
+        body.extend([0x3C << 26 | 0x27 << 18 | 0x100 | 5 << 3, 1 | 3 << 16 | 5 << 21]);
+        let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+
+        let mid = 1.5f32.to_bits();
+        let cases: Vec<[u32; 4]> = (0..u32::from(cubes))
+            .flat_map(|n| (0..6u32).map(move |f| [mid, mid, ((f + 8 * n) as f32).to_bits(), 32]))
+            .collect();
+        let mut wrong = Vec::new();
+        run_cases_with(&shader, &cases, Some(typed), |backend, [_, _, at, _], got| {
+            let at = f32::from_bits(at) as u32;
+            let (n, f) = (at >> 3, at & 7);
+            let want = (6 * n + f) as f32;
+            if got != want.to_bits() {
+                wrong.push(format!("{backend}: cube {n} face {f}: read {}, expected {want}", f32::from_bits(got)));
+            }
+        });
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 

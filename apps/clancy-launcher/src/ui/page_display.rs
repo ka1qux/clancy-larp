@@ -53,7 +53,7 @@ impl App {
         let rate = rate.clamp(*play::RATE_RANGE.start(), *play::RATE_RANGE.end());
         self.s.set("frame_rate", rate.to_string());
         self.toggle_card(ui, "vsync", "vsync", "vsync_note", true);
-        self.toggle_card(ui, "even_pacing", "pacing", "pacing_note", true);
+        self.toggle_card(ui, "frame_pacing", "pacing", "pacing_note", true);
         self.toggle_card(ui, "hdr", "hdr", "hdr_note", true);
         let mut tenths = (self.s.get("exposure").parse::<f64>().unwrap_or(0.0) * 10.0).round() as i32;
         let lang = self.lang;

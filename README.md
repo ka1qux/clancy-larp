@@ -124,9 +124,10 @@ file is the genuine one (its digital signature and its fingerprint):
 | DirectX 12 Agility SDK | Microsoft (nuget.org) | **Yes** |
 | AMD FSR (sharper picture) | AMD (GitHub) | Recommended |
 | NVIDIA DLSS (NVIDIA RTX cards only; skipped on other cards) | NVIDIA (GitHub) | Recommended on RTX |
+| Intel XeSS (frame generation, any card) | Intel (GitHub) | Optional |
 
 Answer **Yes**: the download runs inside the window and it tells you when it
-is done (about 120 MB, 240 MB on an NVIDIA card, only once). The *Get it* buttons in **Home > Status**
+is done (about 195 MB, 315 MB on an NVIDIA card, only once). The *Get it* buttons in **Home > Status**
 fetch a file again one at a time.
 
 ### Step 4 - NVIDIA cards only: raise the driver's shader heap
@@ -184,7 +185,7 @@ repository.
 - **Recommended settings** (Home page): the launcher reads the graphics card's
   memory, the screen, the RAM and the processor and suggests the output
   resolution, the upscaler mode and its sharpening, the frame-rate cap, the
-  texture detail, the pedestrian and traffic density and motion blur off (and,
+  texture detail, the pedestrian and traffic density (and,
   on cards of 12 GB or more, anisotropic filtering 16x and, on AMD's, the
   sharper distant textures); nothing changes unless you accept. A new
   folder asks once, at its first open. **Graphics > Profile** sets the whole
@@ -423,7 +424,12 @@ SDK DLLs: the launcher (`cargo build --release -p clancy-launcher`, then
 compiled by the build into `target\shader-replace`; `CLANCY_SHADER_REPLACE`
 names that folder when the program runs elsewhere. `tools\package.ps1 -Out
 <folder>` copies the layer, the replacement shaders and the launcher (as `Clancy Launcher.exe`)
-into a folder ready to play (what the release zip holds).
+into a folder ready to play (what the release zip holds). The published
+`clancy.exe` is a profile-guided build, trained on a session of the game:
+`tools\pgo.ps1` ([docs/pgo.md](docs/pgo.md)). Without a profile,
+`tools\pgo.ps1 -Stage Plain,Launcher` builds both programs with the paths
+remapped, and `package.ps1 -NoPgo` packs them; `package.ps1` refuses a program
+from a plain `cargo build`, which keeps the paths of the user's folders.
 
 Tests and lints:
 

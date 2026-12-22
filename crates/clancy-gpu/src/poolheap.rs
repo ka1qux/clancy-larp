@@ -1086,8 +1086,11 @@ fn lay_out(
             );
         }
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        // SAFETY: plain creation. (Refused for want of memory: once more after
+        // letting go of what is kept, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("an alias pool heap", desc.SizeInBytes, || unsafe {
+            host.device.CreateHeap(&desc, &mut heap)
+        });
         let Some(heap) = made.as_ref().ok().and(heap) else {
             tracing::warn!(
                 error = ?made.err(),

@@ -750,7 +750,7 @@
         "setting.vehicle_lod_bias.label": "Araç LOD sapması",
         "setting.vehicle_texture_limit.about": "Araçların en yüksek doku kalitesi.",
         "setting.vehicle_texture_limit.label": "Araç doku sınırı",
-        "setting.vignette.about": "Görüntünün karartılmış köşe ve kenarları, nişan alırken veya hızlı giderken de. Kapalı bunları kaldırır. Yalnızca 1.0.2.1 sürümü.",
+        "setting.vignette.about": "Görüntünün karartılmış köşe ve kenarları, nişan alırken veya hızlı giderken de. Varsayılan olarak oyundaki gibi çizilir; Kapalı bunları kaldırır. Yalnızca 1.0.2.1 sürümü.",
         "setting.vignette.label": "Vinyet",
         "setting.volumetrics_lighting_quality.about": "Hacimsel efektlerin aydınlatma kalitesi.",
         "setting.volumetrics_lighting_quality.label": "Hacimsel aydınlatma",

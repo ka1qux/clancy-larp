@@ -89,14 +89,14 @@ impl App {
             "cache_old" => {
                 if let Some(z) = &self.cache_sizes {
                     let ask = fmt(self.t("m_cache_old_ask"), &[&cachesize::gb(z.old_mb, self.comma())]);
-                    self.ask(ask, Kind::Question, Then::RemoveOld(z.old.clone()));
+                    self.ask_verb(ask, "b_delete_now", Then::RemoveOld(z.old.clone()));
                 }
             }
             "driver_cache" => {
                 if let Some(z) = &self.cache_sizes {
                     let total: u64 = z.drivers.iter().map(|(_, _, mb)| mb).sum();
                     let ask = fmt(self.t("m_driver_ask"), &[&cachesize::gb(total, self.comma())]);
-                    self.ask(ask, Kind::Question, Then::ClearDriver(z.drivers.iter().map(|(_, d, _)| d.clone()).collect()));
+                    self.ask_verb(ask, "b_clear_now", Then::ClearDriver(z.drivers.iter().map(|(_, d, _)| d.clone()).collect()));
                 }
             }
             "cache" => {
@@ -108,7 +108,7 @@ impl App {
                         // The size measured in the background (`cachesize`), not counted again here.
                         let mb = self.cache_sizes.as_ref().map_or_else(|| "?".to_owned(), |z| z.total_mb.to_string());
                         let ask = fmt(self.t("m_clear"), &[&mb]);
-                        self.ask(ask, Kind::Question, Then::ClearCache(dir));
+                        self.ask_verb(ask, "b_delete_now", Then::ClearCache(dir));
                     }
                 } else {
                     self.say(self.t("m_no_layer"), Kind::Warning);

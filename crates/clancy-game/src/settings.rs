@@ -145,7 +145,7 @@ impl Target {
             Target::DlssStabilise => Some("off"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("0.2"),
+            Target::Sharpening => Some("0.5"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
@@ -163,8 +163,7 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::WeatherFix => Some("off"),
-            Target::Vignette => Some("off"),
-            Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::VSync => Some("off"),
             Target::Fov(_) => Some("the title's own"),
             Target::Crowd | Target::Traffic => Some("100%"),
@@ -871,7 +870,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "vignette",
         page: Page::Picture,
         label: "Vignette",
-        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off (the default) removes them; on draws them as the title does. Game build 1.0.2.1 only.",
+        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Drawn as the title does by default; off removes them. Game build 1.0.2.1 only.",
         target: Target::Vignette,
         choices: SWITCH,
         when: When::Now,
@@ -1155,9 +1154,8 @@ mod picture_effect_tests {
             assert_eq!(s.env, None);
             assert_eq!(s.when, When::Now);
             assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
-            // Left at default, the effect is as the title draws it, but for the vignette,
-            // which is left out unless asked for.
-            assert_eq!(target.layer_default(), Some(if key == "vignette" { "off" } else { "on" }));
+            // Left at default, every effect is as the title draws it (the vignette too: 2.0 made it so).
+            assert_eq!(target.layer_default(), Some("on"), "{key}");
             assert!(!target.in_block());
         }
     }

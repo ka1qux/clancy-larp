@@ -59,9 +59,10 @@ arquivo):
 | DirectX 12 Agility SDK | Microsoft (nuget.org) | **Sim** |
 | AMD FSR (imagem mais nítida) | AMD (GitHub) | Recomendado |
 | NVIDIA DLSS (só placas NVIDIA RTX; nas outras é pulado) | NVIDIA (GitHub) | Recomendado em RTX |
+| Intel XeSS (geração de quadros, qualquer placa) | Intel (GitHub) | Opcional |
 
 Responda **Sim**: o download roda dentro da janela, que avisa quando terminar
-(uns 120 MB, 240 MB numa placa NVIDIA, uma vez só). Os botões **Baixar** de **Início > Status** baixam de
+(uns 195 MB, 315 MB numa placa NVIDIA, uma vez só). Os botões **Baixar** de **Início > Status** baixam de
 novo um arquivo de cada vez.
 
 ### Passo 4 - Só placas NVIDIA: aumente o espaço de shaders do driver

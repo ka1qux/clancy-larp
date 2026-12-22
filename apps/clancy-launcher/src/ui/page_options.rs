@@ -9,6 +9,9 @@ pub(super) const CONTROLS_TAB: &str = "look.tab.controls";
 /// F10's FSR Ray Regeneration row: AMD cards only, and it runs on an RX 9000.
 pub(super) const RAY_REGEN: &str = "fsr_ray_regen";
 
+/// F10's neural rendering row: AMD cards only, and it runs on an RX 7000 or RX 9000 ([`neural`]).
+pub(super) const NEURAL: &str = "neural_rendering";
+
 /// Whether an option of F10 is a row of the game options (not one the launcher's own pages choose,
 /// `managed`, nor the distances and the crowd, which Graphics draws as rows of their own).
 pub(super) fn shown_in_f10(managed: &[&str], o: &options::Opt) -> bool {
@@ -23,6 +26,7 @@ impl App {
         let mut keys = options::managed(&self.s);
         if !self.hw.as_ref().is_some_and(|h| system::amd(&h.gpu)) {
             keys.push(RAY_REGEN);
+            keys.push(NEURAL);
         }
         keys
     }
@@ -40,6 +44,44 @@ impl App {
             banner(ui, self.t("fsr_no_rr"), true);
         } else if turned_on || banner_action(ui, self.t("fsr_no_rr"), true, Some(self.t("b_get_rr"))) {
             self.start_task(Work::Deps(vec![deps::Set::FsrDenoiser]));
+        }
+    }
+
+    /// Neural rendering's files, under its row on an RX 7000 or RX 9000: nothing fetched before the row
+    /// is turned on and the question (what it is, whose, its cost) answered yes; then its runtime, and
+    /// its model from NVIDIA's file found in the games here or picked. Declined, the row goes back
+    /// off. With the row off and its files here, they may be removed.
+    fn neural_files(&mut self, ui: &mut egui::Ui, files: &options::Files, opt: &options::Opt, was: &str) {
+        let now = self.opts.values.get(opt).to_owned();
+        let on = now != opt.default;
+        if std::mem::take(&mut self.neural.2) && on {
+            if let Err(e) = options::write(files, &mut self.opts.values, opt, &opt.default) {
+                self.opts.error = Some(format!("{}: {e}", self.t("opt_not_written")));
+            }
+            return;
+        }
+        if matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Neural(_) | Work::NeuralRemove)) {
+            banner(ui, self.t("nr_working"), false);
+            return;
+        }
+        let Some(st) = self.neural_state() else { return };
+        if on && !(st.runtime && st.model) {
+            if now != was {
+                self.ask_neural();
+            } else if !st.runtime {
+                if banner_action(ui, self.t("nr_needs_runtime"), true, Some(self.t("b_nr_prepare"))) {
+                    self.ask_neural();
+                }
+            } else if banner_action(ui, self.t("nr_needs_model"), true, Some(self.t("b_nr_pick"))) {
+                self.pick_nvidia_file();
+            }
+        }
+        if !on && st.any && banner_action(ui, self.t("nr_files_here"), false, Some(self.t("b_nr_remove"))) {
+            let labels = (self.t("b_nr_remove"), self.t("b_cancel"));
+            self.ask_careful(self.t("m_nr_remove"), "", Kind::Question, Then::NeuralRemove);
+            if let Some(d) = self.dialogs.back_mut() {
+                d.labels = Some(labels);
+            }
         }
     }
 
@@ -159,6 +201,8 @@ impl App {
         // Ray Regeneration on an AMD card before the RX 9000: shown off, saying why.
         let rx9000 = self.hw.as_ref().is_some_and(|h| system::rdna4(&h.gpu));
         let rr_off = self.t("rr_rx9000_only");
+        let nr_takes = self.hw.as_ref().is_some_and(|h| neural::card_takes(&h.gpu));
+        let nr_off = self.t("nr_only_rx");
         // Controls: one tab, no buttons; a tab with nothing left to show is not offered.
         let mine: Vec<usize> = mine.into_iter().filter(|&n| cat.tabs[n].sections.iter().any(|s| s.opts.iter().any(&shows))).collect();
         if mine.is_empty() {
@@ -204,7 +248,7 @@ impl App {
             }
             // F10's sections as smaller titles under the page's own heading.
             ui.add_space(6.0);
-            ui.label(RichText::new(section.title.to_uppercase()).font(desc()).color(c::SUB));
+            ui.label(RichText::new(&section.title).font(strong()).color(c::SUB));
             ui.add_space(2.0);
             for opt in opts {
                 if opt.key == RAY_REGEN && !rx9000 {
@@ -213,6 +257,12 @@ impl App {
                     let was = self.opts.values.get(opt).to_owned();
                     self.option_row(ui, &files, opt, None, None);
                     self.ray_regen_file(ui, opt, &was);
+                } else if opt.key == NEURAL && !nr_takes {
+                    ui.add_enabled_ui(false, |ui| self.option_row(ui, &files, opt, None, Some((nr_off, ""))));
+                } else if opt.key == NEURAL {
+                    let was = self.opts.values.get(opt).to_owned();
+                    self.option_row(ui, &files, opt, None, None);
+                    self.neural_files(ui, &files, opt, &was);
                 } else {
                     self.option_row(ui, &files, opt, None, None);
                 }

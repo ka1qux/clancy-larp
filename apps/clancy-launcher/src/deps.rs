@@ -11,7 +11,8 @@
 //!   asks for it, with the frame generation of `bin\dlss\` beside it (NGX finds both in the
 //!   folder `CLANCY_DLSS_PATH` names);
 //! - `bin\xess\`: Intel XeSS frame generation and XeLL from the XeSS SDK v3.0.2 (Intel's GitHub
-//!   release; the whole package, 73 MB, of which two DLLs and Intel's license are kept), when asked;
+//!   release; the whole package, 73 MB, of which two DLLs and Intel's license are kept), with the
+//!   files a new folder is offered at once (2.0, any card);
 //!   its upscaler, `libxess.dll` (77.8 MB unpacked), from the same package, only when it is picked.
 //!
 //! A file already in place with the right SHA-256 is kept; nothing half-written is left.

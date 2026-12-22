@@ -752,7 +752,7 @@
         "setting.vehicle_lod_bias.label": "Детализация транспорта",
         "setting.vehicle_texture_limit.about": "Максимальное качество текстур транспорта.",
         "setting.vehicle_texture_limit.label": "Текстуры транспорта",
-        "setting.vignette.about": "Затемнённые углы и края изображения, в том числе при прицеливании и быстрой езде. «Выкл.» убирает их. Только версия 1.0.2.1.",
+        "setting.vignette.about": "Затемнённые углы и края изображения, в том числе при прицеливании и быстрой езде. По умолчанию рисуются как в игре; «Выкл.» убирает их. Только версия 1.0.2.1.",
         "setting.vignette.label": "Виньетирование",
         "setting.volumetrics_lighting_quality.about": "Качество освещения объёмных эффектов (туман, облака).",
         "setting.volumetrics_lighting_quality.label": "Освещение объёма",

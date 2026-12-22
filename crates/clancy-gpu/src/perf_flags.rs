@@ -416,6 +416,21 @@ pub(crate) fn bufobj_pages_ever(mapped: bool) -> bool {
     }
 }
 
+/// The title bytes of a write lock's close (a buffer object's, a taken
+/// buffer's) are read into their upload memory with the uploads' lock let
+/// go (`CLANCY_UPLOAD_COPY_OFFLOCK`, on by default, `=0` reads them inside
+/// it; `crate::shadow` `owned_upload_offlock`): the upload is cut and queued
+/// under the lock, the bytes read after, and a submission that takes it
+/// waits for the read to end. The six recording threads, the job workers
+/// and the submitting thread share that lock. Only the queued uploads of
+/// closes: a copy's first upload, a readback object's and a copy the CPU
+/// writes in card memory stay inside the lock.
+#[inline]
+pub(crate) fn upload_copy_offlock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CLANCY_UPLOAD_COPY_OFFLOCK", "a close's title bytes read into its upload with the uploads' lock let go")
+}
+
 static SUBMIT_MERGE: Opt = Opt::new();
 const SUBMIT_MERGE_SAID: (&str, &str) = (
     "CLANCY_SUBMIT_MERGE",
@@ -426,7 +441,8 @@ const SUBMIT_MERGE_SAID: (&str, &str) = (
 /// its `ExecuteCommandLists` call (and the fence is signalled behind it)
 /// only where a wait on the other host queue has named the written memory:
 /// a waiter on the same queue goes behind the whole submission anyway
-/// (`CLANCY_SUBMIT_MERGE=1`, off by default; `crate::host` `Host::submit`).
+/// (`CLANCY_SUBMIT_MERGE`, on by default since 2.0, off with `0` / `off`;
+/// `crate::host` `Host::submit`).
 #[inline]
 pub(crate) fn submit_merge() -> bool {
     SUBMIT_MERGE.now(SUBMIT_MERGE_SAID.0, SUBMIT_MERGE_SAID.1)

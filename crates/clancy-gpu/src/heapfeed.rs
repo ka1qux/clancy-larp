@@ -124,6 +124,24 @@ pub fn on() -> bool {
     HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
 }
 
+/// `CLANCY_SKIP_TITLE_CLWB` (on unless `0` or `off`; read once): while the
+/// heap is fed ([`on`]), the title's cache write-back of a range it has
+/// just announced (`apps/clancy` `heap_events`) is answered without its
+/// loop. That loop writes each cache line of the range back to memory,
+/// which on the console hands the CPU's bytes to the GPU; here the range is
+/// ordinary memory that the feed has just copied ([`written`]), the
+/// instruction changes nothing a later read sees and orders no store, and
+/// it costs a pass over frame heaps 1 to 3 and the whole pool region every
+/// frame. Off, the loop runs as the title wrote it.
+pub fn skip_title_clwb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "CLANCY_SKIP_TITLE_CLWB",
+        "the title's cache write-back loop is left out while its graphics heap is fed",
+    )
+}
+
 /// A title buffer `[start, start + len)` of the graphics heap is asked for
 /// a copy (`crate::shadow`): whether the heap is fed. Says once why not.
 pub(crate) fn feeding(start: u64, len: u64) -> bool {
