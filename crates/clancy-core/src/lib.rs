@@ -10,6 +10,7 @@
 //!   they make a small processor.
 
 pub mod config;
+pub mod cpusets;
 pub mod exitcode;
 pub mod i18n;
 pub mod lockboost;
