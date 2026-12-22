@@ -416,6 +416,30 @@ pub(crate) fn bufobj_pages_ever(mapped: bool) -> bool {
     }
 }
 
+static SUBMIT_MERGE: Opt = Opt::new();
+const SUBMIT_MERGE_SAID: (&str, &str) = (
+    "CLANCY_SUBMIT_MERGE",
+    "a submission's lists in fewer calls: no signal behind a value write that only its own queue waits for",
+);
+
+/// A list of a submission that ends at a bottom-of-pipe value write ends
+/// its `ExecuteCommandLists` call (and the fence is signalled behind it)
+/// only where a wait on the other host queue has named the written memory:
+/// a waiter on the same queue goes behind the whole submission anyway
+/// (`CLANCY_SUBMIT_MERGE=1`, off by default; `crate::host` `Host::submit`).
+#[inline]
+pub(crate) fn submit_merge() -> bool {
+    SUBMIT_MERGE.now(SUBMIT_MERGE_SAID.0, SUBMIT_MERGE_SAID.1)
+}
+
+/// [`submit_merge`], or it is on in other phases of the run: the host
+/// queues the waits come from are noted in the phases it is off in too
+/// (`crate::list` `waited_from`).
+#[inline]
+pub(crate) fn submit_merge_ever() -> bool {
+    SUBMIT_MERGE.ever(SUBMIT_MERGE_SAID.0, SUBMIT_MERGE_SAID.1)
+}
+
 /// An opt-in switch (`CLANCY_OPT_SKIP_UNTOUCHED_LISTS`, `CLANCY_RETIRE_HOLD`):
 /// on only with `1` or `on`.
 fn skip_untouched_asked(value: Option<&std::ffi::OsStr>) -> bool {

@@ -266,6 +266,15 @@ struct Reco {
 
 /// The changes `ours` (the launcher's) then `game` (the game's own) that `keep` leaves ticked:
 /// the boxes stand in that order.
+/// A first start (no suggestion seen) on an NVIDIA card with the upscaler still the default,
+/// FSR's anti-aliasing at native size: the card maker's own in its place, DLAA on an RTX, the
+/// game's own on another. FSR is never left on an NVIDIA card by the launcher itself.
+fn first_upscaler(s: &mut Settings, gpu: &str) {
+    if s.get("reco_version").is_empty() && Some(s.get("upscaler")) == crate::settings::default_of("upscaler") && gpu.to_ascii_uppercase().contains("NVIDIA") {
+        s.set("upscaler", system::card_upscaler(gpu, "native"));
+    }
+}
+
 fn picked<A, B>(ours: Vec<A>, game: Vec<B>, keep: &[bool]) -> (Vec<A>, Vec<B>) {
     let n = ours.len();
     let ours = ours.into_iter().enumerate().filter(|(i, _)| keep.get(*i).copied().unwrap_or(true)).map(|(_, x)| x).collect();
@@ -961,7 +970,7 @@ impl App {
         matches!(self.lang, Lang::ZhCn | Lang::ZhTw)
     }
 
-    fn lang_of(code: &str) -> Lang {
+    pub(crate) fn lang_of(code: &str) -> Lang {
         Lang::from_code(code).unwrap_or_else(|| {
             use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
             // SAFETY: a plain query.
@@ -2030,9 +2039,13 @@ impl App {
                         v.push((format!("dlss {m}"), self.t(&key).to_owned()));
                     }
                 }
-                for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
-                    let key = format!("v_fsr_{}", m.replace(' ', "_"));
-                    v.push((format!("fsr {m}"), self.t(&key).to_owned()));
+                // FSR is never offered on an NVIDIA card: only its RTX cards are supported, and
+                // DLSS is theirs (a choice of FSR made before runs as DLSS, `play::menu_choices`).
+                if !self.has_nvidia {
+                    for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
+                        let key = format!("v_fsr_{}", m.replace(' ', "_"));
+                        v.push((format!("fsr {m}"), self.t(&key).to_owned()));
+                    }
                 }
                 v.push(("game taa".into(), t("v_game_taa")));
                 v
@@ -2053,13 +2066,16 @@ impl App {
             }
             "fg_backend" => vec![("ngx".into(), t("v_fg_clancy")), ("streamline".into(), "NVIDIA Streamline".into())],
             "frame_generation" => {
-                let mut v = vec![
-                    ("off".to_owned(), t("v_off_f")),
-                    ("fsr 2x".to_owned(), "FSR 2×".to_owned()),
+                let mut v = vec![("off".to_owned(), t("v_off_f"))];
+                // FSR's frame generation not on an NVIDIA card either (off there, `play::menu_choices`).
+                if !self.has_nvidia {
+                    v.push(("fsr 2x".to_owned(), "FSR 2×".to_owned()));
+                }
+                v.extend([
                     ("mvfg 2x".to_owned(), "MVFG 2×".to_owned()),
                     ("mvfg 3x".to_owned(), "MVFG 3×".to_owned()),
                     ("mvfg 4x".to_owned(), "MVFG 4×".to_owned()),
-                ];
+                ]);
                 // On RTX 40 and 50 cards NVIDIA's own frame generation is the recommended one (it
                 // runs on their hardware); Intel XeSS on every other card (1.7.2).
                 let rtx = self.hw.as_ref().and_then(|h| system::rtx_series(&h.gpu)).unwrap_or(0);
@@ -2939,6 +2955,7 @@ impl App {
             {
                 dlssint8::warm(dlssint8::folder(layer));
             }
+            first_upscaler(&mut self.s, &hw.gpu);
             self.hw = Some(hw);
             self.hw_rx = None;
             self.fill_prepared_driver();
@@ -3473,6 +3490,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::startfail::frame();
         let ctx = ui.ctx().clone();
         self.first_frames(&ctx);
         self.poll(&ctx);
@@ -3815,6 +3833,28 @@ mod tests {
         title(&mut app, 1);
         assert_eq!(app.subs[GRAPHICS], PART_QUALITY);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A first start on an NVIDIA card does not keep the default FSR: DLAA on an RTX, the game's
+    /// own on a GTX; another card, a choice made, or a suggestion seen are left as they are.
+    #[test]
+    fn a_first_start_on_nvidia_leaves_no_fsr() {
+        let first = |gpu: &str, upscaler: Option<&str>, seen: bool| {
+            let mut s = Settings::default();
+            if let Some(u) = upscaler {
+                s.set("upscaler", u);
+            }
+            if seen {
+                s.set("reco_version", "7");
+            }
+            first_upscaler(&mut s, gpu);
+            s.get("upscaler").to_owned()
+        };
+        assert_eq!(first("NVIDIA GeForce RTX 3060", None, false), "dlss native");
+        assert_eq!(first("NVIDIA GeForce GTX 1660 SUPER", None, false), "game taa");
+        assert_eq!(first("AMD Radeon RX 7800 XT", None, false), "fsr native");
+        assert_eq!(first("NVIDIA GeForce RTX 3060", Some("fsr quality"), false), "fsr quality");
+        assert_eq!(first("NVIDIA GeForce RTX 3060", None, true), "fsr native");
     }
 
     /// A key editor waits for a key only while it is in sight: leaving Controls stops it, and so does

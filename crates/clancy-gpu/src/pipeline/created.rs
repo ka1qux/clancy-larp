@@ -927,7 +927,10 @@ pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
         .map_or_else(HashSet::new, |bytes| {
-            let cap = drawn_cap(std::env::var("CLANCY_DRAWN_CAP").ok().as_deref(), super::total_ram_gib(), card_memory());
+            let value = std::env::var("CLANCY_DRAWN_CAP").ok();
+            let card = card_memory();
+            let cap = drawn_cap(value.as_deref(), super::total_ram_gib(), card);
+            let cap = small_card_drawn_cap(cap, value.as_deref(), small_card_pipelines_asked(), card);
             let latest = latest_drawn(&bytes, cap);
             if latest.len() < drawn_index(&bytes).0.len() {
                 tracing::info!(
@@ -952,6 +955,54 @@ fn drawn_cap(value: Option<&str>, ram_gib: Option<u64>, card_bytes: Option<u64>)
         Some(n) => n,
         None if roomy => usize::MAX,
         None => DRAWN_CAP,
+    }
+}
+
+/// The drawn pipelines kept on a card under [`SMALL_CARD_UNDER`] with
+/// `CLANCY_SMALL_CARD_PIPELINES=1` ([`small_card_drawn_cap`]): some 4,096 of
+/// the card's 70 KB each (about 290 MB, against 420 MB at [`DRAWN_CAP`]).
+const SMALL_CARD_DRAWN_CAP: usize = 4096;
+
+/// The same under [`TINY_CARD_UNDER`] (6 GB cards and less).
+const TINY_CARD_DRAWN_CAP: usize = 2048;
+
+/// Cards under this take [`SMALL_CARD_DRAWN_CAP`] (as `crate::cardmem` tells
+/// a small card).
+const SMALL_CARD_UNDER: u64 = 10 << 30;
+
+/// Cards under this take [`TINY_CARD_DRAWN_CAP`]. An 8 GB card reports a
+/// little under 8 GiB, a 6 GB one a little under 6.
+const TINY_CARD_UNDER: u64 = 7 << 30;
+
+/// `CLANCY_SMALL_CARD_PIPELINES=1`: fewer drawn pipelines kept on a small
+/// card ([`small_card_drawn_cap`]). Off by default until measured.
+fn small_card_pipelines_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_SMALL_CARD_PIPELINES");
+        if on {
+            tracing::info!(
+                "pipelines: fewer drawn pipelines kept on a card under 10 GB (CLANCY_SMALL_CARD_PIPELINES)"
+            );
+        }
+        on
+    })
+}
+
+/// [`drawn_cap`]'s `cap`, lowered on a small card with `asked`
+/// (`CLANCY_SMALL_CARD_PIPELINES`) where `CLANCY_DRAWN_CAP` (`value`) names
+/// no number: to [`SMALL_CARD_DRAWN_CAP`] under [`SMALL_CARD_UNDER`] of
+/// `card_bytes` and [`TINY_CARD_DRAWN_CAP`] under [`TINY_CARD_UNDER`], never
+/// raised. A pipeline left out is made from its blob at its first draw (a
+/// hitch the first time), as one past the cap always was.
+fn small_card_drawn_cap(cap: usize, value: Option<&str>, asked: bool, card_bytes: Option<u64>) -> usize {
+    if !asked || value.map(str::trim).and_then(|v| v.parse::<usize>().ok()).is_some() {
+        return cap;
+    }
+    match card_bytes {
+        Some(bytes) if bytes < TINY_CARD_UNDER => cap.min(TINY_CARD_DRAWN_CAP),
+        Some(bytes) if bytes < SMALL_CARD_UNDER => cap.min(SMALL_CARD_DRAWN_CAP),
+        _ => cap,
     }
 }
 
@@ -1586,6 +1637,32 @@ mod tests {
         assert!(latest_drawn(b"", 10).is_empty());
         // A torn last key is not one of them.
         assert_eq!(latest_drawn(b"aaa\nbb", 10), HashSet::from(["aaa".to_owned()]));
+    }
+
+    #[test]
+    fn a_small_card_keeps_fewer_drawn_pipelines_only_when_asked() {
+        const GIB: u64 = 1 << 30;
+        let card8 = Some(8 * GIB - (200 << 20));
+        let card6 = Some(6 * GIB - (200 << 20));
+        let card12 = Some(12 * GIB - (200 << 20));
+        // Off: the cap as it was, on every card.
+        for card in [card6, card8, card12, None] {
+            assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, false, card), DRAWN_CAP);
+        }
+        // Asked: 4,096 on an 8 GB card, 2,048 on a 6 GB one, none lower elsewhere.
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, card8), SMALL_CARD_DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, card6), TINY_CARD_DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, Some(10 * GIB)), DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(usize::MAX, None, true, card12), usize::MAX);
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, None), DRAWN_CAP);
+        // A word that is no number still lets it lower; never raised.
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, Some("lots"), true, card8), SMALL_CARD_DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(1000, None, true, card8), 1000);
+        // A number in CLANCY_DRAWN_CAP wins.
+        assert_eq!(small_card_drawn_cap(6000, Some("6000"), true, card8), 6000);
+        assert_eq!(small_card_drawn_cap(usize::MAX, Some("0"), true, card6), usize::MAX);
+        // The kept pipelines' card memory, at the 70 KB each the cap's doc gives.
+        assert!(SMALL_CARD_DRAWN_CAP as u64 * (70 << 10) < 300 << 20);
     }
 
     #[test]

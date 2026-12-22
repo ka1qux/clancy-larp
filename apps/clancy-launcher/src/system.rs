@@ -246,6 +246,20 @@ fn power_reason(saver: bool, battery: bool, on_ac: bool, plan: &str, overlay: &s
 
 const DISPLAY_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
+/// The graphics cards the registry lists, with their driver's version, for a log.
+pub fn card_names() -> Vec<String> {
+    (0..32)
+        .filter_map(|i| {
+            let key = format!(r"{DISPLAY_CLASS}\{i:04}");
+            let name = reg_text(&key, "DriverDesc")?;
+            Some(match reg_text(&key, "DriverVersion") {
+                Some(v) => format!("{name} (driver {v})"),
+                None => name,
+            })
+        })
+        .collect()
+}
+
 /// The display adapters the registry lists: (name, provider, memory bytes).
 fn adapters() -> Vec<(String, String, u64)> {
     (0..32)
@@ -963,9 +977,21 @@ pub const PS5_PRO_KEY: &str = "ps5_pro_options";
 /// Settings as keys and values.
 pub type Choices = Vec<(&'static str, String)>;
 
+/// The upscaler in `mode` by the card's maker, for what the launcher picks by itself (a profile,
+/// the suggestion, a first start): DLSS on an NVIDIA RTX card; the game's own on another NVIDIA
+/// card (a GTX has no DLSS, and FSR is never offered on an NVIDIA card); FSR on any other.
+pub fn card_upscaler(gpu: &str, mode: &str) -> String {
+    let g = gpu.to_ascii_uppercase();
+    if !g.contains("NVIDIA") {
+        format!("fsr {mode}")
+    } else if g.contains("RTX") {
+        format!("dlss {mode}")
+    } else {
+        "game taa".to_owned()
+    }
+}
+
 pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
-    let g = hw.gpu.to_ascii_uppercase();
-    let by = if g.contains("NVIDIA") && g.contains("RTX") { "dlss" } else { "fsr" };
     let v = hw.vram_gb;
     let known = v > 0.0;
     let (upscaler, rate, texture, console, ultra_off) = match profile {
@@ -996,7 +1022,7 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
         Profile::Ps5Pro => ("quality", "60", if known && v < 9.0 { "1 level down" } else { "full" }, "series-x", false),
     };
     let mut ours = vec![
-        ("upscaler", format!("{by} {upscaler}")),
+        ("upscaler", card_upscaler(&hw.gpu, upscaler)),
         ("frame_rate", rate.to_owned()),
         ("texture_detail", texture.to_owned()),
         ("frame_generation", "off".to_owned()),
@@ -1096,10 +1122,10 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     if few && matches!(upscaler.as_str(), "fsr native" | "fsr ultra quality" | "fsr quality") {
         upscaler = "fsr balanced".to_owned();
     }
-    let g = hw.gpu.to_ascii_uppercase();
-    let upscaler_is_dlss = g.contains("NVIDIA") && g.contains("RTX");
-    if upscaler_is_dlss {
-        upscaler = upscaler.replacen("fsr ", "dlss ", 1);
+    // The table's mode by the card's maker ([`card_upscaler`]): never FSR on an NVIDIA card.
+    let upscaler_is_dlss = card_upscaler(&hw.gpu, "").starts_with("dlss");
+    if let Some(mode) = upscaler.strip_prefix("fsr ") {
+        upscaler = card_upscaler(&hw.gpu, mode);
     }
     // 30 FPS, which the game holds evenly on most cards (it draws 26 to 40 in the city on
     // them; a cap it cannot reach leaves the frames uneven); 60 only on the strongest tier with a
@@ -1417,6 +1443,28 @@ mod tests {
         assert_eq!(keys.len(), PS5_PRO.len());
     }
 
+    /// Nothing the launcher picks by itself gives FSR to an NVIDIA card: the suggestion and every
+    /// profile on a GTX 1660 and a GTX 1080 take the game's own, on an RTX 3060 DLSS.
+    #[test]
+    fn no_choice_of_the_launchers_gives_fsr_to_an_nvidia_card() {
+        for (gpu, want) in [("NVIDIA GeForce GTX 1660 SUPER", "game taa"), ("NVIDIA GeForce GTX 1080", "game taa"), ("NVIDIA GeForce RTX 3060", "dlss ")] {
+            for (vram, h) in [(6.0, 1080), (8.0, 1440), (12.0, 2160)] {
+                let pc = hw(gpu, vram, h * 16 / 9, h, 60);
+                let up = |c: &Choices| c.iter().find(|(k, _)| *k == "upscaler").map(|(_, v)| v.clone()).unwrap();
+                let reco = up(&recommendation(&pc));
+                assert!(reco.starts_with(want), "{gpu} {vram} GB {h}p: {reco}");
+                for p in [Profile::Light, Profile::Balanced, Profile::High, Profile::Ps5Pro] {
+                    let (ours, _) = profile(&pc, p);
+                    assert!(up(&ours).starts_with(want), "{gpu} {p:?}: {}", up(&ours));
+                }
+            }
+        }
+        assert_eq!(card_upscaler("AMD Radeon RX 7800 XT", "quality"), "fsr quality");
+        assert_eq!(card_upscaler("Intel(R) Arc(TM) B580 Graphics", "balanced"), "fsr balanced");
+        assert_eq!(card_upscaler("NVIDIA RTX A5000", "quality"), "dlss quality");
+        assert_eq!(card_upscaler("NVIDIA Quadro P4000", "quality"), "game taa");
+    }
+
     fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
         Hardware { gpu: gpu.into(), cpu: String::new(), threads: 0, vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, driver: None, rebar: None, bar: None, bar_none: false, unsupported: false, gtx: false, refusal: Refusal::default(), omm: None, spoofed: None, hdr: None }
     }
@@ -1604,7 +1652,8 @@ mod tests {
         assert_eq!(up("NVIDIA GeForce RTX 4090", 24.0, 3840, 2160), "dlss balanced");
         assert_eq!(up("AMD Radeon RX 6600", 8.0, 1280, 720), "fsr balanced");
         assert_eq!(up("AMD Radeon RX 6600", 12.0, 1280, 720), "fsr ultra quality");
-        assert_eq!(up("NVIDIA GeForce GTX 1660", 6.0, 1920, 1080), "fsr performance");
+        // Never FSR on an NVIDIA card: the game's own on a GTX.
+        assert_eq!(up("NVIDIA GeForce GTX 1660", 6.0, 1920, 1080), "game taa");
         // 30 FPS but on the strongest tier with a 60 Hz screen or more.
         let rate = |g: &str, v: f64, hz: u32| recommendation(&hw(g, v, 1920, 1080, hz))[2].1.clone();
         assert_eq!(rate("NVIDIA GeForce RTX 3060", 12.0, 144), "30");
