@@ -190,8 +190,10 @@ repository.
   folder asks once, at its first open. **Graphics > Profile** sets the whole
   picture at once (*Light*, *Balanced*, *High*), listing every change first.
 - **F10** in the game opens Clancy's menu (picture, controls, frame rate);
-  **F9** shows the performance panel: the frame rate, the size the game
-  renders at and the output's, the upscaler and the game's and the PC's RAM;
+  **F9** shows the performance panel: the frame rate (with frame generation,
+  the frames shown large and the game's own rate small beside it), the size
+  the game renders at and the output's, the upscaler and the game's and the
+  PC's RAM;
   the full one also the CPU's and the graphics card's load and clocks, the
   card's temperature, fan and power draw (as far as the driver reports them)
   and the video memory.
@@ -468,6 +470,7 @@ text and change nothing:
   preload_progress	1
   benchmark	2
   autoconfig	1
+  xess_mfg	1
   xess_sr	1
   ```
 
@@ -481,7 +484,10 @@ text and change nothing:
   command below (format 1); `preload_progress`: the preload run's
   progress and stop files and `preload-status`, below; `benchmark` and
   `autoconfig`: the commands of the same names below (`benchmark 2`: its
-  `--scene`); `xess_sr`: `CLANCY_UPSCALER=xess`, Intel XeSS super
+  `--scene`); `xess_mfg`:
+  `CLANCY_XESS_FG` takes `3` and `4` on any card (Intel's limit lifted in
+  memory, `CLANCY_XESS_FG_UNLOCK`), and the multiplier changes while the game
+  runs; `xess_sr`: `CLANCY_UPSCALER=xess`, Intel XeSS super
   resolution on any card, from `libxess.dll` in `CLANCY_XESS_PATH`.
 - `clancy.exe preload-status [--data <dir>] [--cache <dir>]`: what a preload
   run (`CLANCY_PRELOAD=1`) would make, from the cache's files alone, in a few

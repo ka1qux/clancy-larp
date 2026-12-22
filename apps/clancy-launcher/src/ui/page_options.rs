@@ -27,6 +27,22 @@ impl App {
         keys
     }
 
+    /// FSR Ray Regeneration's denoiser, under its row on an RX 9000 card: fetched when the row is
+    /// turned on (its 9 MB, never before), else offered while the row is on and the file is not here.
+    fn ray_regen_file(&mut self, ui: &mut egui::Ui, opt: &options::Opt, was: &str) {
+        let now = self.opts.values.get(opt).to_owned();
+        let layer = self.root.layer.as_ref();
+        if now == opt.default || !play::has_fsr(layer) || play::has_fsr_denoiser(layer) {
+            return;
+        }
+        let turned_on = now != was;
+        if self.task.is_some() {
+            banner(ui, self.t("fsr_no_rr"), true);
+        } else if turned_on || banner_action(ui, self.t("fsr_no_rr"), true, Some(self.t("b_get_rr"))) {
+            self.start_task(Work::Deps(vec![deps::Set::FsrDenoiser]));
+        }
+    }
+
     /// F10's catalogue, asked of `clancy.exe` once a language (in the launcher's language, on a
     /// thread of its own) and taken when it comes: the pages that show it ask for it as they are
     /// drawn, and the search as it opens, so that its options are found before those pages were.
@@ -193,6 +209,10 @@ impl App {
             for opt in opts {
                 if opt.key == RAY_REGEN && !rx9000 {
                     ui.add_enabled_ui(false, |ui| self.option_row(ui, &files, opt, None, Some((rr_off, ""))));
+                } else if opt.key == RAY_REGEN {
+                    let was = self.opts.values.get(opt).to_owned();
+                    self.option_row(ui, &files, opt, None, None);
+                    self.ray_regen_file(ui, opt, &was);
                 } else {
                     self.option_row(ui, &files, opt, None, None);
                 }
