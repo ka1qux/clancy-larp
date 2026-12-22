@@ -316,14 +316,15 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("CLANCY_SHADER_OPT").ok().as_deref()))
 }
 
-/// The further clean-up passes, each off unless its own switch turns it on
-/// (`CLANCY_SHADER_<NAME>=1`, [`SHADER_EXTRA_SWITCHES`]); a set of
-/// `bitcode::opt` pass bits outside [`bitcode::opt::ALL`]. They run after the
-/// passes of [`shader_opt`] and only where those run. Each is exact, as those
-/// are; they are off until an A/B shows one is worth it. Part of the
-/// translation: the shader cache keys on each switch only when it is set
-/// ([`crate::LATER_SWITCHES`]), so with all of them unset every key and every
-/// translation is as before.
+/// The further clean-up passes, each turned on by its own switch
+/// (`CLANCY_SHADER_<NAME>=1`, [`SHADER_EXTRA_SWITCHES`]); unset, only those of
+/// [`SHADER_EXTRA_ON_BY_DEFAULT`] run. A set of `bitcode::opt` pass bits
+/// outside [`bitcode::opt::ALL`]. They run after the passes of [`shader_opt`]
+/// and only where those run. Each is exact, as those are; the others are off
+/// until an A/B shows one is worth it. Part of the translation: the shader
+/// cache keys on each switch only when it is set ([`crate::LATER_SWITCHES`]);
+/// what one does unset is in the translator's sources, which the cache keys
+/// on too.
 pub fn shader_extra() -> u32 {
     #[cfg(test)]
     if let Some(passes) = TEST_SHADER_EXTRA.get() {
@@ -333,10 +334,24 @@ pub fn shader_extra() -> u32 {
     *PASSES.get_or_init(|| {
         SHADER_EXTRA_SWITCHES
             .iter()
-            .filter(|(name, _)| switch_said_on(std::env::var(name).ok().as_deref()))
+            .filter(|(name, _)| extra_on(name, std::env::var(name).ok().as_deref()))
             .fold(0, |passes, &(_, bit)| passes | bit)
             & bitcode::opt::EXTRA
     })
+}
+
+/// The further passes on with their switch unset: the loop-invariant code
+/// motion, since 2.0 (`CLANCY_SHADER_LICM=0` turns it off).
+pub const SHADER_EXTRA_ON_BY_DEFAULT: &[&str] = &["CLANCY_SHADER_LICM"];
+
+/// Whether the further pass of the switch `name` runs for its `value`: an on
+/// word turns it on ([`switch_said_on`]); unset, those of
+/// [`SHADER_EXTRA_ON_BY_DEFAULT`] are on; anything else is off.
+fn extra_on(name: &str, value: Option<&str>) -> bool {
+    match value {
+        None => SHADER_EXTRA_ON_BY_DEFAULT.contains(&name),
+        Some(_) => switch_said_on(value),
+    }
 }
 
 #[cfg(test)]
@@ -366,7 +381,7 @@ fn switch_said_on(value: Option<&str>) -> bool {
 }
 
 #[test]
-fn the_further_passes_are_each_their_own_later_switch_and_off_by_default() {
+fn the_further_passes_are_each_their_own_later_switch_and_off_by_default_but_licm() {
     let mut seen = 0;
     for &(name, bit) in SHADER_EXTRA_SWITCHES {
         assert!(crate::LATER_SWITCHES.contains(&name), "{name} not keyed when set");
@@ -379,6 +394,13 @@ fn the_further_passes_are_each_their_own_later_switch_and_off_by_default() {
     assert_eq!(seen, bitcode::opt::EXTRA);
     assert!(switch_said_on(Some(" On ")) && switch_said_on(Some("1")) && switch_said_on(Some("yes")));
     assert!(!switch_said_on(None) && !switch_said_on(Some("0")) && !switch_said_on(Some("2")));
+    for &(name, _) in SHADER_EXTRA_SWITCHES {
+        let by_default = name == "CLANCY_SHADER_LICM";
+        assert_eq!(extra_on(name, None), by_default, "{name} unset");
+        assert!(!extra_on(name, Some("0")) && !extra_on(name, Some("off")), "{name} off");
+        assert!(extra_on(name, Some("1")), "{name} on");
+    }
+    assert_eq!(SHADER_EXTRA_ON_BY_DEFAULT, ["CLANCY_SHADER_LICM"]);
 }
 
 /// `CLANCY_SHADER_LOWER_OPT`: shader lowering optimizations (on by default on NVIDIA hosts
@@ -412,16 +434,16 @@ pub(crate) fn switch_asked(asked: &'static NvidiaSwitch, name: &str) -> Option<b
 }
 
 /// `CLANCY_TABLE_CBV`: whether the programs of `by_hash::TABLE_CBV` read their view tables'
-/// slots through a constant buffer of the stage's lists. NVIDIA hosts only, and off unless asked
-/// for. Not among the switches of [`crate::LATER_SWITCHES`]: it is in the key of those programs
-/// alone ([`rules_for`]).
+/// slots through a constant buffer of the stage's lists. NVIDIA hosts only; there on by default
+/// since 2.0, off with `0`, `off`, `false` or `no`. Not among the switches of
+/// [`crate::LATER_SWITCHES`]: it is in the key of those programs alone ([`rules_for`]).
 pub fn table_cbv() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_TABLE_CBV.get() {
         return on;
     }
     static ASKED: NvidiaSwitch = std::sync::OnceLock::new();
-    lower::host_nvidia() && switch_asked(&ASKED, "CLANCY_TABLE_CBV") == Some(true)
+    lower::host_nvidia() && switch_asked(&ASKED, "CLANCY_TABLE_CBV") != Some(false)
 }
 
 #[cfg(test)]

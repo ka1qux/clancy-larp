@@ -1269,10 +1269,10 @@ mod tests {
             assert_eq!(digest(h, false), digest(h, true), "{h:016x}");
         }
         assert!(TABLE_CBV.is_sorted_by(|a, b| a < b));
-        // Off where nothing asks for it.
-        if std::env::var_os("CLANCY_TABLE_CBV").is_none() {
-            assert!(!table_cbv_of(TABLE_CBV[0]));
-        }
+        // Off where it is said off, on any host.
+        let was = super::super::TEST_TABLE_CBV.replace(Some(false));
+        assert!(!table_cbv_of(TABLE_CBV[0]));
+        super::super::TEST_TABLE_CBV.set(was);
     }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
