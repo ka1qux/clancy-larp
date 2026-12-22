@@ -95,7 +95,16 @@ impl Module {
 
     /// Whether `ptr` points into a constant table.
     fn is_const_global_ptr(&self, ptr: V) -> bool {
-        self.base_global(ptr).is_some_and(|g| self.globals[g as usize].init.is_some())
+        self.base_global(ptr).is_some_and(|g| self.globals[g as usize].is_constant_table())
+    }
+
+    /// Whether `ptr` points into a thread's own variable (`Module::private_global`): memory no
+    /// other thread reads or writes, which no fence orders.
+    fn is_private_ptr(&self, ptr: V) -> bool {
+        self.base_global(ptr).is_some_and(|g| {
+            let gl = &self.globals[g as usize];
+            gl.init.is_some() && !gl.is_constant_table()
+        })
     }
 
     /// Sets the mode of barrier `i`.
@@ -116,14 +125,14 @@ impl Module {
             Op::Load(p) => {
                 if self.is_lds_ptr(*p) {
                     e.lds_read = true;
-                } else if !self.is_const_global_ptr(*p) {
+                } else if !self.is_const_global_ptr(*p) && !self.is_private_ptr(*p) {
                     e.uav_read = true;
                 }
             }
             Op::Store(p, _) => {
                 if self.is_lds_ptr(*p) {
                     e.lds_write = true;
-                } else {
+                } else if !self.is_private_ptr(*p) {
                     e.uav_write = true;
                 }
             }

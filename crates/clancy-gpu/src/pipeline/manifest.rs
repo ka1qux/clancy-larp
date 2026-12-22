@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 288] = [
+const RUNTIME_ONLY: [&str; 295] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -114,6 +114,7 @@ const RUNTIME_ONLY: [&str; 288] = [
     // older DLSS picked on the Graphics page): NGX's own work, not the title's
     // pipelines.
     "CLANCY_DLSS_PRESET",
+    "CLANCY_DLSS_ULTRA_PERFORMANCE_L",
     // The crowd and traffic parts (`clancy_hle::population`): the title's
     // density getters, no pipeline.
     "CLANCY_CROWD_DENSITY",
@@ -428,6 +429,11 @@ const RUNTIME_ONLY: [&str; 288] = [
     // title runs (`crate::dlss::live_change`): which upscaler runs, not how
     // a pipeline is made.
     "CLANCY_UPSCALER_LIVE",
+    // Whether, on an AMD card, a change of the upscaler that takes the
+    // title's frame reset waits for the next start
+    // (`crate::dlss::reset_held_on_amd`): when the change comes, not how a
+    // pipeline is made.
+    "CLANCY_AMD_UPSCALER_AT_START",
     // Which picture frame generation shows at a reset (`crate::dlssfg`):
     // presentation, not how a pipeline is made.
     "CLANCY_FG_RESET_KEPT",
@@ -435,9 +441,10 @@ const RUNTIME_ONLY: [&str; 288] = [
     // (`crate::host`): no pipeline changes.
     "CLANCY_TEST_REMOVE_DEVICE",
     // Whether a crash writes a small dump beside the crash log
-    // (`clancy-loader` `crashdump`): after the run, not how a pipeline is
-    // made.
+    // (`clancy-loader` `crashdump`) and compares the title's code with its
+    // file (`code_flip`): after the run, not how a pipeline is made.
     "CLANCY_CRASH_MINIDUMP",
+    "CLANCY_CODE_FLIP",
     // Whether the alias pool's heaps let go of are evicted (`crate::poolheap`):
     // card memory, not how a pipeline is made.
     "CLANCY_ALIAS_EVICT",
@@ -595,6 +602,7 @@ const RUNTIME_ONLY: [&str; 288] = [
     // launcher sets it for a preparation alone, whose manifest the game then threw away) and
     // its first-person view (`clancy_hle::firstperson`).
     "CLANCY_WEATHER_FIX",
+    "CLANCY_GI_AFTER_ULTRA",
     "CLANCY_FIRST_PERSON",
     // The layer's texts, what the title's store says is owned (`clancy_hle`'s `xstore`), and a
     // test of the launcher's that `clancy.exe` does not read.
@@ -619,6 +627,12 @@ const RUNTIME_ONLY: [&str; 288] = [
     // NVIDIA's latency markers and its frame warp (`crate::reflex`, `crate::latewarp`).
     "CLANCY_REFLEX",
     "CLANCY_REFLEX_WARP",
+    // What a row of long Reflex sleeps before the game tick does (`crate::reflex`):
+    // when the update thread waits, not how a pipeline is made.
+    "CLANCY_REFLEX_SLEEP_GUARD",
+    // Whether the first bind of a pipeline is made one thread at a time
+    // (`super::first_bind`): when a bind runs, not how a pipeline is made.
+    "CLANCY_PSO_FIRST_BIND_LOCK",
     // Which upscaler and frame generator run in place of the title's, at which scale, and the
     // layer's own passes after them (`crate::dlss`, `crate::dlssd`, `crate::dlssfg`,
     // `crate::xefg`, `crate::sharpen`, `crate::planes`), whose pipelines are not the title's.
@@ -632,6 +646,7 @@ const RUNTIME_ONLY: [&str; 288] = [
     "CLANCY_NEURAL_RENDERING",
     "CLANCY_NEURAL_RENDERING_AFTER",
     "CLANCY_DLSS_RR_SHARPEN",
+    "CLANCY_DLSS_RR_WATER",
     // When the idle DLSS super resolution goes under ray reconstruction
     // (`crate::dlss`): a feature of NGX's, not a pipeline of the title's.
     "CLANCY_DLSS_SR_BACKOFF",

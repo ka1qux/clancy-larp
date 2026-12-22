@@ -103,6 +103,8 @@ mod bitcode;
 mod buffer_tests;
 #[cfg(test)]
 mod gi_reflect_tests;
+#[cfg(test)]
+mod loop_exit_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for, rules_for_versioned};
 pub mod sites;
@@ -267,8 +269,57 @@ fn windows_switch(name: &str) -> bool {
 /// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_EXIT.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("CLANCY_LOOP_EXIT"))
+}
+
+/// `CLANCY_LOOP_STUCK`: with [`loop_exit`], a lane that a loop of that kind stops at its limit
+/// marks itself in a variable of its own (an internal global, HLSL's `static`), and from then on
+/// every loop of that kind it runs leaves at its next latch. Without it a stuck inner loop goes
+/// on after its limit, the loop around it enters it again with its count back at 0, and it runs
+/// to its limit again on each pass of the outer loop: the limits multiply (up to 4,096 x 4,096
+/// iterations a lane in a compute program), long enough for Windows to reset the card. A loop
+/// whose own branch goes straight back is not covered, as before, nor a loop where the group
+/// meets or that holds a whole-wave section (they keep their own count alone, as before), nor
+/// the lane-pairs form (two console lanes a host thread would share the flag).
+/// On unless `0`, `off`, `false` or `no`; nothing changes where [`loop_exit`] is off (Wine).
+/// Part of the translation: the shader cache keys on it when set ([`crate::LATER_SWITCHES`]).
+pub fn loop_stuck() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOOP_STUCK.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !switch_said_off(std::env::var("CLANCY_LOOP_STUCK").ok().as_deref()))
+}
+
+/// Whether a switch's value turns it off: `0`, `off`, `false` or `no` (any case, surrounding
+/// whitespace ignored); unset and anything else leaves it on.
+fn switch_said_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`loop_exit`] and [`loop_stuck`], whatever the environment says.
+    pub(crate) static TEST_LOOP_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_LOOP_STUCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn loop_stuck_is_on_unless_said_off() {
+    for off in ["0", " off ", "FALSE", "no"] {
+        assert!(switch_said_off(Some(off)), "{off:?}");
+    }
+    for on in [None, Some("1"), Some("on"), Some(""), Some("maybe")] {
+        assert!(!switch_said_off(on), "{on:?}");
+    }
+    assert!(crate::LATER_SWITCHES.contains(&"CLANCY_LOOP_STUCK"));
+    assert!(!crate::SWITCHES.contains(&"CLANCY_LOOP_STUCK"));
 }
 
 /// `CLANCY_JOIN_EDGES`: empty edge blocks are left out of the module
@@ -316,14 +367,15 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("CLANCY_SHADER_OPT").ok().as_deref()))
 }
 
-/// The further clean-up passes, each off unless its own switch turns it on
-/// (`CLANCY_SHADER_<NAME>=1`, [`SHADER_EXTRA_SWITCHES`]); a set of
-/// `bitcode::opt` pass bits outside [`bitcode::opt::ALL`]. They run after the
-/// passes of [`shader_opt`] and only where those run. Each is exact, as those
-/// are; they are off until an A/B shows one is worth it. Part of the
-/// translation: the shader cache keys on each switch only when it is set
-/// ([`crate::LATER_SWITCHES`]), so with all of them unset every key and every
-/// translation is as before.
+/// The further clean-up passes, each turned on by its own switch
+/// (`CLANCY_SHADER_<NAME>=1`, [`SHADER_EXTRA_SWITCHES`]); unset, only those of
+/// [`SHADER_EXTRA_ON_BY_DEFAULT`] run. A set of `bitcode::opt` pass bits
+/// outside [`bitcode::opt::ALL`]. They run after the passes of [`shader_opt`]
+/// and only where those run. Each is exact, as those are; the others are off
+/// until an A/B shows one is worth it. Part of the translation: the shader
+/// cache keys on each switch only when it is set ([`crate::LATER_SWITCHES`]);
+/// what one does unset is in the translator's sources, which the cache keys
+/// on too.
 pub fn shader_extra() -> u32 {
     #[cfg(test)]
     if let Some(passes) = TEST_SHADER_EXTRA.get() {
@@ -333,10 +385,24 @@ pub fn shader_extra() -> u32 {
     *PASSES.get_or_init(|| {
         SHADER_EXTRA_SWITCHES
             .iter()
-            .filter(|(name, _)| switch_said_on(std::env::var(name).ok().as_deref()))
+            .filter(|(name, _)| extra_on(name, std::env::var(name).ok().as_deref()))
             .fold(0, |passes, &(_, bit)| passes | bit)
             & bitcode::opt::EXTRA
     })
+}
+
+/// The further passes on with their switch unset: the loop-invariant code
+/// motion, since 2.0 (`CLANCY_SHADER_LICM=0` turns it off).
+pub const SHADER_EXTRA_ON_BY_DEFAULT: &[&str] = &["CLANCY_SHADER_LICM"];
+
+/// Whether the further pass of the switch `name` runs for its `value`: an on
+/// word turns it on ([`switch_said_on`]); unset, those of
+/// [`SHADER_EXTRA_ON_BY_DEFAULT`] are on; anything else is off.
+fn extra_on(name: &str, value: Option<&str>) -> bool {
+    match value {
+        None => SHADER_EXTRA_ON_BY_DEFAULT.contains(&name),
+        Some(_) => switch_said_on(value),
+    }
 }
 
 #[cfg(test)]
@@ -366,7 +432,7 @@ fn switch_said_on(value: Option<&str>) -> bool {
 }
 
 #[test]
-fn the_further_passes_are_each_their_own_later_switch_and_off_by_default() {
+fn the_further_passes_are_each_their_own_later_switch_and_off_by_default_but_licm() {
     let mut seen = 0;
     for &(name, bit) in SHADER_EXTRA_SWITCHES {
         assert!(crate::LATER_SWITCHES.contains(&name), "{name} not keyed when set");
@@ -379,6 +445,13 @@ fn the_further_passes_are_each_their_own_later_switch_and_off_by_default() {
     assert_eq!(seen, bitcode::opt::EXTRA);
     assert!(switch_said_on(Some(" On ")) && switch_said_on(Some("1")) && switch_said_on(Some("yes")));
     assert!(!switch_said_on(None) && !switch_said_on(Some("0")) && !switch_said_on(Some("2")));
+    for &(name, _) in SHADER_EXTRA_SWITCHES {
+        let by_default = name == "CLANCY_SHADER_LICM";
+        assert_eq!(extra_on(name, None), by_default, "{name} unset");
+        assert!(!extra_on(name, Some("0")) && !extra_on(name, Some("off")), "{name} off");
+        assert!(extra_on(name, Some("1")), "{name} on");
+    }
+    assert_eq!(SHADER_EXTRA_ON_BY_DEFAULT, ["CLANCY_SHADER_LICM"]);
 }
 
 /// `CLANCY_SHADER_LOWER_OPT`: shader lowering optimizations (on by default on NVIDIA hosts
@@ -412,16 +485,16 @@ pub(crate) fn switch_asked(asked: &'static NvidiaSwitch, name: &str) -> Option<b
 }
 
 /// `CLANCY_TABLE_CBV`: whether the programs of `by_hash::TABLE_CBV` read their view tables'
-/// slots through a constant buffer of the stage's lists. NVIDIA hosts only, and off unless asked
-/// for. Not among the switches of [`crate::LATER_SWITCHES`]: it is in the key of those programs
-/// alone ([`rules_for`]).
+/// slots through a constant buffer of the stage's lists. NVIDIA hosts only; there on by default
+/// since 2.0, off with `0`, `off`, `false` or `no`. Not among the switches of
+/// [`crate::LATER_SWITCHES`]: it is in the key of those programs alone ([`rules_for`]).
 pub fn table_cbv() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_TABLE_CBV.get() {
         return on;
     }
     static ASKED: NvidiaSwitch = std::sync::OnceLock::new();
-    lower::host_nvidia() && switch_asked(&ASKED, "CLANCY_TABLE_CBV") == Some(true)
+    lower::host_nvidia() && switch_asked(&ASKED, "CLANCY_TABLE_CBV") != Some(false)
 }
 
 #[cfg(test)]
@@ -816,15 +889,44 @@ fn translate_listed(c: &Container, native: &NativeProgram, p: &ir::Program) -> R
 }
 
 /// Whether the lists of `native`'s view tables, each up to the last entry its layout names and
-/// begun on a row of four, fit [`TABLE_WINDOW`] together.
+/// begun on a row of four, fit [`TABLE_WINDOW`] together ([`table_reads_fit`]).
 fn lists_fit_a_constant_buffer(native: &NativeProgram) -> bool {
+    table_reads_fit(native.used.iter().filter(|u| u.root == RootType::Table).map(|u| (u.slot, u.table_offset_dwords)))
+}
+
+/// [`lists_fit_a_constant_buffer`] of the table reads `(slot, table_offset_dwords)`: each slot's
+/// list up to its last entry read (an entry is 8 dwords of the table, one word of the list), on a
+/// row of four words; a slot read nowhere takes nothing. The runtime counts the same
+/// (`clancy-gpu` `draw` `lists_as_constants`: of each list, the entries up to the last one
+/// named, none of a table nothing is named of), so lists that fit here are never a draw lost
+/// at the window's end there.
+fn table_reads_fit(reads: impl Iterator<Item = (u8, u32)>) -> bool {
     let mut reach = std::collections::BTreeMap::new();
-    for u in native.used.iter().filter(|u| u.root == RootType::Table) {
-        let entries = u.table_offset_dwords / 8 + 1;
-        reach.entry(u.slot).and_modify(|e: &mut u32| *e = (*e).max(entries)).or_insert(entries);
+    for (slot, offset_dwords) in reads {
+        let entries = offset_dwords / 8 + 1;
+        reach.entry(slot).and_modify(|e: &mut u32| *e = (*e).max(entries)).or_insert(entries);
     }
     let words: u64 = reach.values().map(|&n| u64::from(n).next_multiple_of(4)).sum();
     words * 4 <= u64::from(TABLE_WINDOW)
+}
+
+#[test]
+fn table_reads_fit_a_constant_buffer_up_to_its_last_word() {
+    let fit = |reads: &[(u8, u32)]| table_reads_fit(reads.iter().copied());
+    let entry = |k: u32| k * 8;
+    assert!(fit(&[]));
+    // One list: 16,384 words are the window's 64 KiB, one more is past it.
+    assert!(fit(&[(1, entry(16_383))]));
+    assert!(!fit(&[(1, entry(16_384))]));
+    // Two lists, each on a row of four.
+    assert!(fit(&[(1, entry(8_191)), (2, entry(8_191))]));
+    assert!(!fit(&[(1, entry(8_191)), (2, entry(8_192))]));
+    // A one-entry list takes a row of four words: the other may reach 16,380.
+    assert!(fit(&[(1, entry(0)), (2, entry(16_379))]));
+    assert!(!fit(&[(1, entry(0)), (2, entry(16_380))]));
+    // A list counts to its last entry read, whatever comes before; reads of one slot share it.
+    assert!(fit(&[(3, entry(16_383)), (3, entry(5)), (3, 7)]));
+    assert_eq!(fit(&[(3, entry(10)), (3, entry(16_383))]), fit(&[(3, entry(16_383))]));
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the

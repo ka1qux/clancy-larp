@@ -1,6 +1,6 @@
-//! A tail for the title's heap of per-instance shader constants, with
-//! `CLANCY_CONSTANT_HEAP_TAIL=1` (experimental, off by default): room for
-//! the blocks the heap has none for.
+//! A tail for the title's heap of per-instance shader constants
+//! (`CLANCY_CONSTANT_HEAP_TAIL`, on by default since 2.0, `0` off): room
+//! for the blocks the heap has none for.
 //!
 //! A far camera with a narrow field of view (a scope, binoculars, the
 //! phone's zoom) empties the 18 MiB heap, and the title's allocator
@@ -157,7 +157,7 @@ fn publish(overflow: &Overflow) {
 /// What [`install`] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decision {
-    /// `CLANCY_CONSTANT_HEAP_TAIL` unset or off.
+    /// `CLANCY_CONSTANT_HEAP_TAIL` off.
     Off,
     /// A build we have no sites for.
     Unknown,
@@ -645,11 +645,12 @@ unsafe fn hook(base: usize, t: &ConstantHeapTail) -> Result<(), String> {
 }
 
 /// Gives the title's constant heap its tail in the image at `base` whose
-/// original BLAKE3 is `blake3_hex`, with `CLANCY_CONSTANT_HEAP_TAIL=1`
-/// (off by default): every site compared first, nothing written where one
-/// differs or with the switch off. Call before the title runs.
+/// original BLAKE3 is `blake3_hex`, unless `CLANCY_CONSTANT_HEAP_TAIL` is
+/// off (on by default since 2.0): every site compared first, nothing
+/// written where one differs or with the switch off. Call before the title
+/// runs.
 pub(crate) fn install(blake3_hex: &str, base: usize) {
-    let on = clancy_core::switch::on(SWITCH);
+    let on = clancy_core::switch::on_by_default(SWITCH);
     let table: Option<(ConstantHeap, ConstantHeapTail)> = clancy_game::hooks::hooks(blake3_hex)
         .and_then(|h| h.constant_heap)
         .and_then(|c| c.tail.map(|t| (c, t)));
@@ -659,7 +660,7 @@ pub(crate) fn install(blake3_hex: &str, base: usize) {
         Some(unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) })
     };
     match decide(on, table.is_some(), || table.and_then(|(_, t)| first_differing(&sites(&t), read))) {
-        Decision::Off => tracing::debug!("constant heap: no tail ({SWITCH}=1 asks for it)"),
+        Decision::Off => tracing::info!("constant heap: no tail ({SWITCH} is off)"),
         Decision::Unknown => tracing::debug!("constant heap: no tail, no sites for this build"),
         Decision::Differs(rva) => tracing::warn!(
             "constant heap: no tail, the title's code at title+{rva:#x} is not as read ({SWITCH})"
@@ -678,7 +679,7 @@ pub(crate) fn install(blake3_hex: &str, base: usize) {
                 Ok(()) => {
                     INSTALLED.store(true, Ordering::Release);
                     tracing::info!(
-                        "constant heap: a tail of {} MiB after the last graphics arena, opened {} MiB at a time, for the blocks the heap has no room for ({SWITCH}, experimental)",
+                        "constant heap: a tail of {} MiB after the last graphics arena, opened {} MiB at a time, for the blocks the heap has no room for ({SWITCH})",
                         TAIL >> 20,
                         STEP >> 20
                     );

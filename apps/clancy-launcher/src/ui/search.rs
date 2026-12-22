@@ -240,12 +240,13 @@ const ROWS: &[Row] = &[
 
 /// The options of F10's catalogue that Graphics shows as its own rows, with a title and a note of
 /// the launcher's (as `distances` draws them): the option's key, its heading, its title and note.
-const WIDE: [(&str, &str, &str, &str); 5] = [
+const WIDE: [(&str, &str, &str, &str); 6] = [
     ("object_detail_distance", "grp_distance", "dist_render", "dist_render_note"),
     ("grass_lod", "grp_distance", "dist_grass", "dist_grass_note"),
     ("texture_distance_all", "grp_distance", "dist_textures", "dist_textures_note"),
     ("crowd_density", "grp_population", "dens_crowd", "dens_crowd_note"),
     ("traffic_density", "grp_population", "dens_traffic", "dens_traffic_note"),
+    ("gi_after_ultra", "grp_ultra", "gi_after_ultra", "gi_after_ultra_note"),
 ];
 
 /// What an entry of the index is.
@@ -671,7 +672,8 @@ impl App {
             for (key, section, title, note) in WIDE {
                 let Some(opt) = all.iter().find(|o| o.key == key) else { continue };
                 let head = self.t(section);
-                if !heads.contains(&section) {
+                // A heading of its own only where the page's index has none (the ultra quality's has).
+                if !heads.contains(&section) && !SECTIONS.iter().any(|s| s.0 == GRAPHICS && s.1 == section) {
                     heads.push(section);
                     items.push(Item::new(GRAPHICS, head, page_name(GRAPHICS).to_owned(), "", "").of_kind(Target::Heading).in_part(section));
                 }

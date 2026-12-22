@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlCaptureStackBackTrace, RtlLookupFunctionEntry,
     RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
@@ -45,23 +45,74 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         std::panic::set_hook(Box::new(move |info| {
             clancy_core::logging::flush();
             print(info);
+            let said = info.to_string();
             append_to_log(&format!(
-                "clancy: panic on thread {:?}: {info}\n{}",
+                "clancy: panic on thread {:?}: {said}\n{}{}",
                 std::thread::current().name().unwrap_or("?"),
+                panic_stack(),
                 title_output()
             ));
+            // Any other panic may be caught and the run go on: it is
+            // logged, and nothing stops for a dump.
+            if panic_ends_the_run(&said)
+                && let Some(file) = LOG.get()
+            {
+                crate::crashdump::dump_here(crate::crashdump::PANIC, ABORT_EXIT_CODE, &file.with_file_name("crash.dmp"));
+            }
         }));
     }
 }
 
-/// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// The exit code `std::process::abort` ends the process with (a fast fail).
+pub const ABORT_EXIT_CODE: u32 = 0xC000_0409;
+
+/// Whether the panic that says `said` ends the process for certain: Rust's
+/// own second panic, after one that reached a function that cannot unwind
+/// (every one of ours the title calls) or a destructor run by another.
+fn panic_ends_the_run(said: &str) -> bool {
+    said.contains("panic in a function that cannot unwind") || said.contains("panic in a destructor during cleanup")
+}
+
+/// The frames of a panic, as a crash report lists them, a line each.
+fn panic_stack() -> String {
+    let mut frames = [null_mut(); MAX_FRAMES];
+    // SAFETY: fills at most `frames.len()` return addresses.
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), null_mut()) };
+    frames[..usize::from(n)].iter().enumerate().map(|(i, &f)| format!("  #{i:<2} {}\n", locate(f as usize))).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_panic_that_cannot_unwind_ends_the_run() {
+    assert!(panic_ends_the_run("panicked at library/core/src/panicking.rs:225:5:\npanic in a function that cannot unwind"));
+    assert!(panic_ends_the_run("panicked at library/core/src/panicking.rs:233:5:\npanic in a destructor during cleanup"));
+    assert!(!panic_ends_the_run("panicked at crates/x.rs:1:2:\nindex out of bounds: the len is 1 but the index is 2"));
+    let started = std::time::Instant::now();
+    let stack = panic_stack();
+    println!("a panic's stack: {:?}", started.elapsed());
+    assert!(stack.starts_with("  #0 ") && stack.contains(".exe+0x"), "{stack}");
+}
+
+/// Appends a failure that is not an exception to the crash log, with the
+/// title's last debug output, and prints it. For one after which the process
+/// ends, [`log_fatal`].
 pub fn log_crash(text: &str) {
     clancy_core::logging::flush();
     let text = format!("{text}
 {}", title_output());
     eprint!("{text}");
     append_to_log(&text);
+}
+
+/// [`log_crash`] for a failure (the host GPU's, an abort of ours) after
+/// which the caller ends the process with `exit_code`; then the crash dump
+/// of this thread where it is (`crashdump`). It returns within the dump's
+/// time limit, or the process has ended with `exit_code`.
+pub fn log_fatal(text: &str, exit_code: u32) {
+    log_crash(text);
+    if let Some(file) = LOG.get() {
+        crate::crashdump::dump_here(crate::crashdump::FAILURE, exit_code, &file.with_file_name("crash.dmp"));
+    }
 }
 
 /// [`LOG`] as a NUL-terminated wide path, made with it: [`log_out_of_memory`] opens the file
@@ -770,17 +821,19 @@ fn access_violation_detail(
     format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
 }
 
-/// The last first-chance fault that was not a breakpoint (its report's first line), and when:
-/// the title's own crash handler ends in a breakpoint (`int3` at image+0x22106e0) after the
-/// fault it caught, and that breakpoint alone named nothing (#138, #145).
-static LAST_FAULT: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+/// The last first-chance fault that was not a breakpoint (its report's first line), when, and
+/// the faulting instruction's address: the title's own crash handler ends in a breakpoint
+/// (`int3` at image+0x22106e0) after the fault it caught, and that breakpoint alone named
+/// nothing (#138, #145).
+static LAST_FAULT: std::sync::Mutex<Option<(String, std::time::Instant, usize)>> = std::sync::Mutex::new(None);
 /// How recent [`LAST_FAULT`] must be to be named under a breakpoint.
 const FAULT_BEFORE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The line naming the fault before a breakpoint, when there was one in the last [`FAULT_BEFORE`].
-fn fault_before(last: Option<&(String, std::time::Instant)>, now: std::time::Instant) -> Option<String> {
-    let (text, when) = last?;
-    (now.saturating_duration_since(*when) <= FAULT_BEFORE).then(|| format!("  the fault before it: {text}"))
+/// The line naming the fault before a breakpoint, when there was one in the last [`FAULT_BEFORE`],
+/// and that fault's address.
+fn fault_before(last: Option<&(String, std::time::Instant, usize)>, now: std::time::Instant) -> Option<(String, usize)> {
+    let (text, when, at) = last?;
+    (now.saturating_duration_since(*when) <= FAULT_BEFORE).then(|| (format!("  the fault before it: {text}"), *at))
 }
 
 /// # Safety
@@ -836,23 +889,34 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     };
     let head = format!("clancy: {what} {:#010x} at {}{detail}", code as u32, locate(at));
     if !to_file && code != EXCEPTION_BREAKPOINT {
-        *LAST_FAULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((head.clone(), std::time::Instant::now()));
+        *LAST_FAULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((head.clone(), std::time::Instant::now(), at));
     }
     line(head);
     // A breakpoint that ends the run after another fault (the title's crash handler): that fault.
+    // The code compared below is that fault's, not the handler's.
+    let mut fault_at = at;
     if to_file
         && code == EXCEPTION_BREAKPOINT
-        && let Some(l) = fault_before(
+        && let Some((l, before)) = fault_before(
             LAST_FAULT.lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
             std::time::Instant::now(),
         )
     {
         line(l);
+        fault_at = before;
     }
     // Said right under the address, where it is read first, and before the
     // frames: a fault while unwinding must not lose it.
     if to_file && let Some(lines) = known_end_lines(at) {
         for l in lines {
+            line(l);
+        }
+    }
+    // The title's code around the fault against its file: a few bits apart,
+    // in a page nothing in the process wrote, is a memory fault
+    // (`crate::code_flip`). After the lines above: it reads a file.
+    if to_file {
+        for l in crate::code_flip::report_lines(fault_at) {
             line(l);
         }
     }
@@ -1360,10 +1424,10 @@ mod tests {
     #[test]
     fn a_breakpoint_names_the_fault_from_the_last_ten_seconds_only() {
         let now = std::time::Instant::now();
-        let fault = ("clancy: first-chance exception 0xc0000005 at image+0x4e7f1a9".to_owned(), now);
+        let fault = ("clancy: first-chance exception 0xc0000005 at image+0x4e7f1a9".to_owned(), now, 0x1234);
         assert_eq!(
-            super::fault_before(Some(&fault), now + std::time::Duration::from_secs(3)).as_deref(),
-            Some("  the fault before it: clancy: first-chance exception 0xc0000005 at image+0x4e7f1a9")
+            super::fault_before(Some(&fault), now + std::time::Duration::from_secs(3)),
+            Some(("  the fault before it: clancy: first-chance exception 0xc0000005 at image+0x4e7f1a9".to_owned(), 0x1234))
         );
         assert_eq!(super::fault_before(Some(&fault), now + std::time::Duration::from_secs(11)), None);
         assert_eq!(super::fault_before(None, now), None);

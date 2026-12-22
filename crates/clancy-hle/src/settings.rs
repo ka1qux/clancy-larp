@@ -97,11 +97,16 @@ impl Opt {
                     When::Now
                 } else if clancy_gpu::dlss::reset_live() {
                     When::Reset
+                } else if clancy_gpu::dlss::reset_held_on_amd() {
+                    When::Start(clancy_game::settings::UPSCALER_AMD_AT_START)
                 } else {
                     When::Start(clancy_game::settings::UPSCALER_OWN_AT_START)
                 }
             }
             _ if self.def.target == Target::UpscalerScale && clancy_gpu::dlss::reset_live() => When::Reset,
+            _ if self.def.target == Target::UpscalerScale && clancy_gpu::dlss::reset_held_on_amd() => {
+                When::Start(clancy_game::settings::UPSCALER_AMD_AT_START)
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && clancy_gpu::hud_layout::virtual_hud() =>
             {
@@ -606,7 +611,7 @@ fn env_with(
         // Nits, any number of the variable's range (`clancy_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
-        Target::WeatherFix | Target::RainFix | Target::UltrawideMenus => match text.trim().to_ascii_lowercase().as_str() {
+        Target::WeatherFix | Target::RainFix | Target::GiAfterUltra | Target::UltrawideMenus => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -780,6 +785,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
         Target::RainFix => crate::rain::set(value.map(|v| v >= 0.5)),
+        Target::GiAfterUltra => crate::gi_after_ultra::set(value.map(|v| v >= 0.5)),
         Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => {
             if let Some(effect) = screen_effect(target) {
                 crate::screenfx::set(effect, screen_effect_left_out(value));
@@ -864,6 +870,7 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => clancy_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
         Target::RainFix => crate::rain::status(),
+        Target::GiAfterUltra => crate::gi_after_ultra::status(),
         Target::Language
         | Target::TitleDenoisers
         | Target::FirstPerson
@@ -1679,6 +1686,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::RainFix
+            | Target::GiAfterUltra
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1751,6 +1759,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::RainFix
+            | Target::GiAfterUltra
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette

@@ -324,10 +324,10 @@ pub fn run(
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     // The vehicles' buffer pool is the range allocator's: its walks guarded
-    // (`CLANCY_VEHICLE_POOL_GUARD`, off); the title's spins and contention
-    // (`CLANCY_TITLE_SPIN`, off); the record sets' 16-bit limit
-    // (`CLANCY_RECORD_SET_GUARD`, off); the empty element pool's stop
-    // (`CLANCY_POOL_EMPTY_GUARD`, on).
+    // (`CLANCY_VEHICLE_POOL_GUARD`, on); the title's spins and contention
+    // (`CLANCY_TITLE_SPIN`, on); the record sets' 16-bit limit
+    // (`CLANCY_RECORD_SET_GUARD`, on); the empty element pool's stop
+    // (`CLANCY_POOL_EMPTY_GUARD`, on). Each `0` leaves the title's code.
     crate::vehicle_pool::install(&hash, image.base());
     crate::title_spin::install(&hash, image.base());
     crate::record_set::install(&hash, image.base());
@@ -382,6 +382,9 @@ pub fn run(
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // Global illumination after Ultra (the `gi_after_ultra` option, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { clancy_hle::gi_after_ultra::install(&hash, image.base(), image.info().size_of_image as usize) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::mapmouse::install(image.base()) };

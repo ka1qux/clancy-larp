@@ -658,6 +658,9 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed draw/mesh->OMM alpha-source metadata when `Shader` kills or blends.
     pub(crate) omm_hook: Option<OmmHookBinding>,
+    /// Whether a thread has bound the pipeline yet: its first bind is made one thread at a time
+    /// (`super::first_bind`, `CLANCY_PSO_FIRST_BIND_LOCK`).
+    pub(crate) first_bind: super::first_bind::FirstBind,
 }
 
 /// Vertex input element mapping for IA alpha-tested UV streams.
@@ -1263,6 +1266,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 omm_hook: None,
+                first_bind: Default::default(),
             });
         }
         let Some(g) = g else {
@@ -1324,6 +1328,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 omm_hook,
+                first_bind: Default::default(),
             });
         }
 
@@ -1454,6 +1459,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             omm_hook,
+            first_bind: Default::default(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

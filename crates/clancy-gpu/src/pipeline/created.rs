@@ -959,7 +959,7 @@ fn drawn_cap(value: Option<&str>, ram_gib: Option<u64>, card_bytes: Option<u64>)
 }
 
 /// The drawn pipelines kept on a card under [`SMALL_CARD_UNDER`] with
-/// `CLANCY_SMALL_CARD_PIPELINES=1` ([`small_card_drawn_cap`]): some 4,096 of
+/// `CLANCY_SMALL_CARD_PIPELINES` on ([`small_card_drawn_cap`]): some 4,096 of
 /// the card's 70 KB each (about 290 MB, against 420 MB at [`DRAWN_CAP`]).
 const SMALL_CARD_DRAWN_CAP: usize = 4096;
 
@@ -974,17 +974,14 @@ const SMALL_CARD_UNDER: u64 = 10 << 30;
 /// little under 8 GiB, a 6 GB one a little under 6.
 const TINY_CARD_UNDER: u64 = 7 << 30;
 
-/// `CLANCY_SMALL_CARD_PIPELINES=1`: fewer drawn pipelines kept on a small
-/// card ([`small_card_drawn_cap`]). Off by default until measured.
+/// `CLANCY_SMALL_CARD_PIPELINES`: fewer drawn pipelines kept on a small
+/// card ([`small_card_drawn_cap`]). On by default since 2.0 (it does nothing
+/// on a card of 10 GB or more); `0` keeps the usual cap on every card.
 fn small_card_pipelines_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = clancy_core::switch::on("CLANCY_SMALL_CARD_PIPELINES");
-        if on {
-            tracing::info!(
-                "pipelines: fewer drawn pipelines kept on a card under 10 GB (CLANCY_SMALL_CARD_PIPELINES)"
-            );
-        }
+        let on = clancy_core::switch::on_by_default("CLANCY_SMALL_CARD_PIPELINES");
+        tracing::info!(on, "pipelines: fewer drawn pipelines kept on a card under 10 GB (CLANCY_SMALL_CARD_PIPELINES)");
         on
     })
 }

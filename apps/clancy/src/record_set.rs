@@ -1,5 +1,6 @@
 //! The title's record sets kept under their 16-bit limit, build 1.0.2.1
-//! only (`CLANCY_RECORD_SET_GUARD`: `0` off, the default; `report`; `1`).
+//! only (`CLANCY_RECORD_SET_GUARD`: `0` off; `report`; `1`, the default
+//! since 2.0).
 //!
 //! A record set (0x30 bytes: `+0x08` its buffer, `+0x24` the count of
 //! records, `+0x26` the bytes used, `+0x28` the buffer's size, `+0x2A`
@@ -79,10 +80,13 @@ enum Mode {
     Act,
 }
 
+/// What `CLANCY_RECORD_SET_GUARD` asks for: unset, `1` or `on` drop (the
+/// default since 2.0); `report` tells; anything else leaves the title's
+/// code as it is.
 fn mode(value: Option<&str>) -> Option<Mode> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("report") => Some(Mode::Report),
-        Some("1" | "on") => Some(Mode::Act),
+        None | Some("1" | "on") => Some(Mode::Act),
         _ => None,
     }
 }
@@ -253,15 +257,15 @@ unsafe extern "C" fn before_put(regs: *mut Regs) {
     }
 }
 
-/// Hooks the type-0x1A putter in the image at `base`, if
-/// `CLANCY_RECORD_SET_GUARD` asks and it is build 1.0.2.1. Call before the
+/// Hooks the type-0x1A putter in the image at `base`, unless
+/// `CLANCY_RECORD_SET_GUARD` is off, if it is build 1.0.2.1. Call before the
 /// title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     let Some(mode) = mode(std::env::var(SWITCH).ok().as_deref()) else {
         return;
     };
     if blake3_hex != RETAIL_BUILD {
-        tracing::warn!("record set: none for this build ({SWITCH})");
+        tracing::info!("record set: none for this build ({SWITCH})");
         return;
     }
     for (rva, bytes, what) in CHECKS {
@@ -291,8 +295,9 @@ mod tests {
 
     #[test]
     fn modes() {
-        assert_eq!(mode(None), None);
+        assert_eq!(mode(None), Some(Mode::Act), "on by default");
         assert_eq!(mode(Some("0")), None);
+        assert_eq!(mode(Some("off")), None);
         assert_eq!(mode(Some(" Report ")), Some(Mode::Report));
         assert_eq!(mode(Some("1")), Some(Mode::Act));
         assert_eq!(mode(Some("yes")), None);

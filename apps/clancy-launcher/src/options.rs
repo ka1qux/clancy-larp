@@ -379,6 +379,11 @@ pub const DISTANCES: [&str; 3] = ["object_detail_distance", "grass_lod", "textur
 /// The layer's crowd and traffic options, shown on the Graphics page beside the distances.
 pub const POPULATION: [&str; 2] = ["crowd_density", "traffic_density"];
 
+/// The layer's global illumination after ultra (off by default): the probes of the level chosen put
+/// back, and the reflections' squares gone, after the game was played at ultra. Shown on the Graphics
+/// page under the ultra quality, not among F10's rows.
+pub const GI_AFTER_ULTRA: &str = "gi_after_ultra";
+
 pub fn managed(s: &Settings) -> Vec<&'static str> {
     let mut keys = vec![
         // settings.ini, at each Play.
@@ -569,7 +574,7 @@ pub fn write(files: &Files, values: &mut Values, opt: &Opt, value: &str) -> std:
 }
 
 /// `text` with `key = value` (its last line of the key replaced, or one added at the end).
-fn with_value(text: &str, key: &str, value: &str) -> String {
+pub(crate) fn with_value(text: &str, key: &str, value: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let line = format!("{key} = {value}");
     let at = lines.iter().rposition(|l| {

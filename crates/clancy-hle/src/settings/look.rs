@@ -151,7 +151,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "upscaler_sharpening",
                 ],
             ),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail", "gi_after_ultra", "+graphics_preset"]),
         ],
     ),
     (

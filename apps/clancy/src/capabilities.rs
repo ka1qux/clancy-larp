@@ -32,6 +32,8 @@ pub(crate) const FEATURES: &[(&str, u32)] = &[
     ("benchmark", 2),
     // `autoconfig`: the settings proposed for a frame rate from a benchmark's result (format 1).
     ("autoconfig", 1),
+    // `report-bundle`: a crash's report in a zip, and the issue's title and body (format 1).
+    ("report_bundle", 1),
     // `CLANCY_XESS_FG` up to 4 on any card with Intel's libraries of the XeSS SDK 3.0.2 (the limit off Intel's cards
     // lifted in memory, `CLANCY_XESS_FG_UNLOCK`), and off, 2x, 3x and 4x from the menu while the game runs.
     ("xess_mfg", 1),
@@ -63,7 +65,7 @@ mod tests {
     fn one_line_per_feature_a_tab_between_name_and_version() {
         assert_eq!(
             text(FEATURES),
-            "shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\ncost\t1\nsave_import\t1\npreload_progress\t1\nbenchmark\t2\nautoconfig\t1\nxess_mfg\t1\nxess_sr\t1\nvise\t1\n"
+            "shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\ncost\t1\nsave_import\t1\npreload_progress\t1\nbenchmark\t2\nautoconfig\t1\nreport_bundle\t1\nxess_mfg\t1\nxess_sr\t1\nvise\t1\n"
         );
         assert_eq!(text(&[("a", 1), ("b_c", 2)]), "a\t1\nb_c\t2\n");
         assert_eq!(text(&[]), "");

@@ -44,7 +44,7 @@ thread_local! {
 #[cold]
 #[inline(never)]
 fn abort_after_logging(text: &str) -> ! {
-    crate::log_crash(text);
+    crate::log_fatal(text, crate::ABORT_EXIT_CODE);
     std::process::abort()
 }
 

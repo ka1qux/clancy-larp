@@ -388,6 +388,9 @@ pub struct App {
     mods_view: Option<ModsView>,
     /// The page file's Administrator run (`reg.exe`), how it ended.
     pagefile_rx: Option<Receiver<pagefile::Outcome>>,
+    /// DLSS INT8 asked for (the suggestion) while its files were being checked, and since when: turned
+    /// on once they are ([`App::poll_int8_on`]).
+    int8_pending: Option<std::time::Instant>,
     /// The new version's zip size being asked for its clean update's question.
     clean_size_rx: Option<Receiver<(Release, u64)>>,
     /// Neural rendering's files here (read on a thread), that read under way, and its row to be turned
@@ -622,6 +625,31 @@ fn fetch_sets(sets: &[deps::Set], mut install: impl FnMut(deps::Set) -> anyhow::
         return Err(failed.join("\n"));
     }
     Ok(lines)
+}
+
+/// What DLSS INT8 asked for by the suggestion does while its files are checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Int8Wait {
+    Wait,
+    /// Checked: on, or its question.
+    Go,
+    /// The check ended with no answer, or [`INT8_WAIT_MOST`] went by: said, not turned on.
+    GiveUp,
+}
+
+/// The longest the suggestion's DLSS INT8 waits for its files' check.
+const INT8_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`Int8Wait`] from whether the files are checked, whether their check still runs, and how long it
+/// has been.
+fn int8_wait(checked: bool, warming: bool, waited: std::time::Duration) -> Int8Wait {
+    if checked {
+        Int8Wait::Go
+    } else if !warming || waited >= INT8_WAIT_MOST {
+        Int8Wait::GiveUp
+    } else {
+        Int8Wait::Wait
+    }
 }
 
 /// What PLAY waiting for DLSS INT8's files does at a look ([`App::poll`]).
@@ -902,6 +930,7 @@ impl App {
             rtss: (None, false),
             mods_view: None,
             pagefile_rx: None,
+            int8_pending: None,
             clean_size_rx: None,
             neural: (None, None, false),
             neural_pick_rx: None,
@@ -1478,9 +1507,13 @@ impl App {
             Then::NeuralOff => self.neural.2 = true,
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
-            Then::Reco(changes, game) => {
+            Then::Reco(mut changes, game) => {
                 // The one line of the options put back to the title's own stands for each.
                 let game = system::expand_back_to_default(game);
+                // DLSS INT8 is not turned on by a line: its package, where it is not here, comes after
+                // its own question (who made it, where from, its size), as on the Mods page.
+                let int8 = changes.iter().any(|(k, v)| *k == dlssint8::KEY && v == "on");
+                changes.retain(|(k, _)| *k != dlssint8::KEY);
                 // Ultra turned off puts the game's options back, as its switch does.
                 let was_ultra = self.s.on("quality_ultra");
                 for (k, v) in changes {
@@ -1494,6 +1527,9 @@ impl App {
                     self.say(format!("{}: {e}", self.t("opt_not_written")), Kind::Warning);
                 }
                 self.write_game_options(&game);
+                if int8 {
+                    self.int8_on();
+                }
             }
             Then::Profile(changes, game) => {
                 // The PS5 Pro profile's one line stands for all its options.
@@ -2059,6 +2095,10 @@ impl App {
         let mut lines = Vec::new();
         let mut changes = Vec::new();
         for (key, want) in system::recommendation(&hw) {
+            // DLSS INT8 only where this clancy.exe takes it.
+            if key == dlssint8::KEY && !self.has_cap(caps::DLSS_INT8) {
+                continue;
+            }
             let now = self.s.get(key).to_owned();
             if now != want {
                 let name = match key {
@@ -2076,9 +2116,10 @@ impl App {
                     "anisotropy" => self.t("aniso"),
                     "amd_texture_distance" => self.t("tex_distance"),
                     "quality_ultra" => self.t("ultra"),
+                    "dlss_int8" => self.t("int8_title"),
                     _ => self.t("texture"),
                 };
-                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "anisotropy" | "amd_texture_distance" | "quality_ultra") {
+                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "anisotropy" | "amd_texture_distance" | "quality_ultra" | "dlss_int8") {
                     let word = |v: &str| self.t(if v == "on" { "on" } else { "off" }).to_owned();
                     (word(&now), word(&want))
                 } else {
@@ -2102,9 +2143,11 @@ impl App {
                 }
                 continue;
             }
-            let switch = key == "motion_blur";
+            let switch = matches!(key, "motion_blur" | "dlss_rr");
             let default = if key.ends_with("_density") {
                 "100%"
+            } else if key == "dlss_rr" {
+                "off"
             } else if switch {
                 "default"
             } else {
@@ -2118,6 +2161,7 @@ impl App {
                     "object_detail_distance" => self.t("dist_render"),
                     "grass_lod" => self.t("dist_grass"),
                     "motion_blur" => self.t("motion_blur"),
+                    "dlss_rr" => self.t("reco_rr"),
                     _ => self.t("dist_textures"),
                 };
                 // A switch of the game's: on, off, or the game's own where the file leaves it.
@@ -2141,6 +2185,15 @@ impl App {
         }
         if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
             notes.push_str(&format!("{}\n\n", self.t("reco_ram")));
+        }
+        // DLSS INT8 offered: experimental, its gain measured by other players, its package fetched
+        // after its own question.
+        if changes.iter().any(|(k, _)| *k == dlssint8::KEY) {
+            notes.push_str(&format!("{}\n\n", self.t("reco_int8")));
+            // Its video memory with Ray Reconstruction was not measured on the smaller cards.
+            if hw.vram_gb > 0.0 && hw.vram_gb < 8.5 {
+                notes.push_str(&format!("{}\n\n", self.t("reco_int8_vram")));
+            }
         }
         // The card's memory and the PC's named as such: a bare "8 GB" beside the card was
         // read as the PC's RAM.
@@ -2670,8 +2723,12 @@ impl App {
             }
         }
         // The saves of before the weather fix, copied once; without that copy this game goes without it
-        // (the choice stays, and the next PLAY tries again).
-        let without = match play::keep_saves_before_weather(&self.s, &layer, &paths::stamp_now()) {
+        // (the choice stays, and the next PLAY tries again). Never with this folder's game open: then the
+        // runtime copies them, holding the saves (the launcher cannot); the record's lock is held only
+        // by a running game, so its wait (up to 10 s) is not met here.
+        let open = !paths::game_processes_of(&layer.exe).is_empty();
+        let kept = if open { Ok(()) } else { play::keep_saves_before_weather(&self.s, &layer, &paths::stamp_now()) };
+        let without = match kept {
             Ok(()) => None,
             Err(play::NoWeather::NotCopied(e)) => Some(fmt(self.t("m_weather_off"), &[&e])),
             // Said once a session: it is so at every PLAY.
@@ -3225,6 +3282,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_pagefile();
+        self.poll_int8_on();
         self.poll_clean_size();
         self.poll_neural_pick();
         self.poll_memory();
@@ -3596,7 +3654,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
-        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
+        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.int8_pending.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -3762,6 +3820,65 @@ impl App {
         match found {
             Some(l) => self.ask_version(&l),
             None => self.say(fmt(self.t("m_back_missing"), &[version]), Kind::Warning),
+        }
+    }
+
+    /// DLSS INT8 turned on: at once where its package is here and checked (each file's SHA-256, kept
+    /// as checked); where its files are still being checked, once they are ([`App::poll_int8_on`]);
+    /// never over files the launcher did not put there (said); else after its question (who made it,
+    /// where from, its size, the folder), which installs it and turns it on.
+    pub(super) fn int8_on(&mut self) {
+        let Some(layer) = self.root.layer.clone() else { return };
+        let dir = dlssint8::folder(&layer);
+        let st = dlssint8::state(&layer.bin);
+        if !st.foreign.is_empty() {
+            self.say(fmt(self.t("m_int8_foreign"), &[&st.foreign.join(", "), &dir.display().to_string()]), Kind::Warning);
+            return;
+        }
+        match st.installed {
+            Some(true) => {
+                self.s.set(dlssint8::KEY, "on");
+                return;
+            }
+            // Its files being checked (a thread of their own): looked at again once they are.
+            None => {
+                self.int8_pending = Some(std::time::Instant::now());
+                return;
+            }
+            Some(false) => {}
+        }
+        let mb = dlssint8::SIZE.div_ceil(1_000_000).to_string();
+        // NVIDIA Streamline comes with it where its frame generation is asked for and it is not here.
+        let streamline = if dlssint8::needs_streamline(&self.s, Some(&layer)) {
+            let gap = if self.chinese() { "" } else { " " };
+            format!("{gap}{}", self.t("m_int8_get_sl"))
+        } else {
+            String::new()
+        };
+        let ask = fmt(self.t("m_int8_get"), &[dlssint8::VERSION, dlssint8::author(), &mb, dlssint8::URL, &dir.display().to_string(), &streamline]);
+        self.ask_detail(ask, self.t("m_int8_av"), Kind::Question, Then::DlssInt8);
+    }
+
+    /// DLSS INT8 asked for while its files were being checked: on (or its question) once they are.
+    fn poll_int8_on(&mut self) {
+        let Some(since) = self.int8_pending else { return };
+        let Some(layer) = self.root.layer.clone() else {
+            self.int8_pending = None;
+            return;
+        };
+        let checked = dlssint8::installed_cached(&dlssint8::folder(&layer)).is_some();
+        match int8_wait(checked, dlssint8::warming(), since.elapsed()) {
+            Int8Wait::Wait => {}
+            Int8Wait::Go => {
+                self.int8_pending = None;
+                self.int8_on();
+            }
+            // The check ended with no answer (a file held by another program) or took too long: said,
+            // and the switch left as it was.
+            Int8Wait::GiveUp => {
+                self.int8_pending = None;
+                self.say(self.t("m_int8_unchecked"), Kind::Warning);
+            }
         }
     }
 
@@ -4340,6 +4457,43 @@ mod tests {
             assert!(matches!(led, Some(Then::Nothing)), "{tag}: Enter started a clean install");
             assert!(app.dialogs.is_empty());
         }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The suggestion with DLSS INT8 taken: the switch is not turned on by its line while the package
+    /// is not here: its own question comes (who made it, where from, its size), which installs it and
+    /// turns it on; the suggestion's other lines are applied at once.
+    /// The suggestion's DLSS INT8 waiting for its files' check: on (or its question) once checked;
+    /// given up, and said, when the check ended with no answer or a minute went by.
+    #[test]
+    fn the_suggestions_dlss_int8_waits_for_its_check_but_not_for_ever() {
+        use std::time::Duration;
+        assert_eq!(int8_wait(true, true, Duration::ZERO), Int8Wait::Go);
+        assert_eq!(int8_wait(true, false, Duration::from_secs(90)), Int8Wait::Go);
+        assert_eq!(int8_wait(false, true, Duration::from_secs(5)), Int8Wait::Wait);
+        assert_eq!(int8_wait(false, false, Duration::from_secs(1)), Int8Wait::GiveUp, "the check ended unanswered");
+        assert_eq!(int8_wait(false, true, INT8_WAIT_MOST), Int8Wait::GiveUp, "too long");
+        // Its package not here at all: checked at once (not here), so on to its question, never pending.
+        let (dir, mut app) = folder("int8-wait");
+        app.int8_pending = Some(std::time::Instant::now());
+        app.poll_int8_on();
+        assert!(app.int8_pending.is_none());
+        assert!(app.dialogs.back().is_some_and(|d| matches!(d.yes, Then::DlssInt8)));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_suggestions_dlss_int8_comes_through_its_own_question() {
+        let (dir, mut app) = folder("reco-int8");
+        app.s.set("frame_rate", "30");
+        app.run(Then::Reco(vec![(dlssint8::KEY, "on".to_owned()), ("frame_rate", "60".to_owned())], Vec::new()), &egui::Context::default());
+        assert_eq!(app.s.get("frame_rate"), "60");
+        assert!(!app.s.on(dlssint8::KEY), "on before its package is here");
+        let d = app.dialogs.back().expect("its question");
+        assert!(matches!(d.yes, Then::DlssInt8));
+        assert!(d.text.contains(dlssint8::URL), "{}", d.text);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

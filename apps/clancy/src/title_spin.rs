@@ -1,6 +1,6 @@
 //! Spinning and contention in four hot places of the title's own code,
-//! build 1.0.2.1 only (`CLANCY_TITLE_SPIN`, off by default until measured
-//! in the game). Each place is compared byte for byte with what was read in
+//! build 1.0.2.1 only (`CLANCY_TITLE_SPIN`, all four on by default since
+//! 2.0; `0` leaves the title's code as it is). Each place is compared byte for byte with what was read in
 //! the executable first and left as it is, with a line in the log, when
 //! anything differs; each goes in on its own.
 //!
@@ -185,9 +185,9 @@ impl Part {
 /// The parts `value` asks for, and the words in it that name none.
 fn asked(value: Option<&str>) -> (Vec<Part>, Vec<String>) {
     let Some(value) = value.map(str::trim) else {
-        return (Vec::new(), Vec::new());
+        return (PARTS.to_vec(), Vec::new());
     };
-    if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off") {
+    if value.is_empty() || value == "0" || ["off", "false", "no"].iter().any(|w| value.eq_ignore_ascii_case(w)) {
         return (Vec::new(), Vec::new());
     }
     if value == "1" || value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("all") {
@@ -379,9 +379,9 @@ unsafe fn place(base: usize, part: Part, phases: Option<Phases>) -> Result<(), S
     }
 }
 
-/// Places the parts `CLANCY_TITLE_SPIN` asks for (or all four when
-/// `CLANCY_AB` names it and it is unset) in the image at `base`, if it is
-/// build 1.0.2.1. Call before the title runs.
+/// Places the parts `CLANCY_TITLE_SPIN` asks for (all four when it is
+/// unset, by phases when `CLANCY_AB` names it) in the image at `base`, if it
+/// is build 1.0.2.1. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     let value = std::env::var(SWITCH).ok();
     let (mut parts, others) = asked(value.as_deref());
@@ -396,7 +396,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
     if blake3_hex != RETAIL_BUILD {
-        tracing::warn!("title spin: none for this build ({SWITCH})");
+        tracing::info!("title spin: none for this build ({SWITCH})");
         return;
     }
     for part in parts {
@@ -582,8 +582,9 @@ mod tests {
 
     #[test]
     fn the_parts_asked_are_read() {
-        assert_eq!(asked(None), (vec![], vec![]));
+        assert_eq!(asked(None), (PARTS.to_vec(), vec![]), "all four by default");
         assert_eq!(asked(Some("0")), (vec![], vec![]));
+        assert_eq!(asked(Some("No")), (vec![], vec![]));
         assert_eq!(asked(Some(" off ")), (vec![], vec![]));
         assert_eq!(asked(Some("1")).0, PARTS.to_vec());
         assert_eq!(asked(Some("all")).0, PARTS.to_vec());

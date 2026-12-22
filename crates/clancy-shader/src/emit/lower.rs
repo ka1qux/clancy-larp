@@ -90,6 +90,10 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: each thread's own variable of the lowered IR (the loop limit's stopped-lane
+    /// flag, [`Lower::stuck`]), before clean-up, as (loads, stores) that name it.
+    #[cfg(test)]
+    pub(super) private_globals: Vec<(usize, usize)>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -870,6 +874,12 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// `CLANCY_LOOP_STUCK` ([`super::loop_stuck`]): the thread's own variable (i32, 0 at the
+    /// start) that says a folded loop ([`Self::folded_latch`]) stopped the lane at its iteration
+    /// limit. From then on every folded loop leaves at its next latch, so the work after a limit
+    /// stays bounded: a stuck inner loop no longer starts over, to its limit again, on each pass
+    /// of the loop around it (limit x limit per lane, up to 4,096 x 4,096 in a compute program).
+    stuck: Option<V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -2866,7 +2876,8 @@ thread_local! {
 
 /// Whether the legacy multiply (`0 x anything = 0`, [`Lower::legacy_mul`]) asks whether either of
 /// two factors the program computes is zero with one compare, `min(|a|, |b|) == 0`, in place of
-/// `a == 0 || b == 0`: only on an AMD host and where `CLANCY_AMD_LEGACY_MUL_MIN` asks for it.
+/// `a == 0 || b == 0`: only on an AMD host, there on by default since 2.0 and off where
+/// `CLANCY_AMD_LEGACY_MUL_MIN` is `0`, `off`, `false` or `no`.
 ///
 /// The same answer for every pair of bits, whatever the host does with denormals as long as it
 /// does one thing in a program (a DXIL program has one f32 denormal mode):
@@ -2878,10 +2889,10 @@ thread_local! {
 ///   `NaN == 0` is false;
 /// - two NaNs: FMin gives a NaN, which does not equal zero; neither did they.
 ///
-/// The product itself is the same instruction either way. Still not every bit of a program's
-/// results is the same on a card, so it is not on by default: of two NaN factors the product
-/// has one's payload and sign, and an RX 7800 XT's driver ordered the factors the other way
-/// beside the one compare (`-|a| * |b|`; the result a NaN in both).
+/// The product itself is the same instruction either way. Not every bit of a program's results
+/// is the same on a card: of two NaN factors the product has one's payload and sign, and an RX
+/// 7800 XT's driver ordered the factors the other way beside the one compare (`-|a| * |b|`; the
+/// result a NaN in both). Only which NaN comes out of two NaNs changes; on by default since 2.0.
 ///
 /// Why: AMD's shader compiler keeps the two compares and the scalar `or` of their lane masks,
 /// a round trip between the vector and the scalar units for each multiply.
@@ -2891,7 +2902,7 @@ pub(super) fn legacy_mul_one_compare() -> bool {
         return on;
     }
     static ASKED: super::NvidiaSwitch = std::sync::OnceLock::new();
-    host_is_amd() && super::switch_asked(&ASKED, "CLANCY_AMD_LEGACY_MUL_MIN") == Some(true)
+    host_is_amd() && super::switch_asked(&ASKED, "CLANCY_AMD_LEGACY_MUL_MIN") != Some(false)
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
@@ -3575,6 +3586,14 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// ([`super::shader::Shader::pair_lanes`]): a host wave of 32 then is a whole console wave.
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
+/// `CLANCY_LOOP_STUCK` ([`super::loop_stuck`]) for this lowering: not in the lane-pairs form
+/// ([`with_lane_pairs`]), whose two console lanes a host thread would share the flag; that form
+/// is chosen for a program whose group meets in a loop each lane leaves on its own, which keeps
+/// its form of before.
+pub(super) fn stuck_flag_on() -> bool {
+    super::loop_stuck() && !LANE_PAIRS.get()
+}
+
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     crate::setting::with(&LANE_PAIRS, true, f)
 }
@@ -4379,6 +4398,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             wave_loops: HashSet::new(),
             latch_next: HashMap::new(),
+            stuck: None,
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -5377,6 +5397,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let private_globals = self.s.m.private_global_uses();
         super::mesh_link::apply(&mut self.s).map_err(Stop::Fail)?;
         let dxil = {
             let _zone = clancy_tracy::zone!("shader: write DXIL");
@@ -5389,6 +5411,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            private_globals,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -17616,7 +17640,40 @@ impl<'a> Lower<'a> {
                 // AMD driver.)
                 // (`CLANCY_LOOP_EXIT`: a latch of its own behind this branch is counted here,
                 // and the limit leaves through the branch's other side, the loop's exit)
-                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
+                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken)
+                    && stuck_flag_on()
+                    && !self.keeps_own_count(h, taken)
+                {
+                    // (`cond` stays in the loop; a lane stopped here, or by an earlier limit,
+                    // leaves, `halt_folded`)
+                    let (over, next) = self.count_ahead(h, pred::IUGE);
+                    let no = self.s.m.bool(false);
+                    if super::loop_report() {
+                        let stop = self.s.m.select(self.cur, cond, over, no);
+                        self.report_limit(h, stop);
+                    }
+                    let halt = self.halt_folded(over);
+                    let stopped = self.s.m.select(self.cur, cond, halt, no);
+                    self.mark_stuck(stopped);
+                    self.latch_next.insert(taken, next);
+                    self.s.m.select(self.cur, halt, no, cond)
+                } else if let Some(h) = self.folded_latch(b, not_taken, taken)
+                    && stuck_flag_on()
+                    && !self.keeps_own_count(h, not_taken)
+                {
+                    // (`cond` leaves the loop)
+                    let (over, next) = self.count_ahead(h, pred::IUGE);
+                    let no = self.s.m.bool(false);
+                    if super::loop_report() {
+                        let stopped = self.s.m.select(self.cur, cond, no, over);
+                        self.report_limit(h, stopped);
+                    }
+                    let halt = self.halt_folded(over);
+                    let stopped = self.s.m.select(self.cur, cond, no, halt);
+                    self.mark_stuck(stopped);
+                    self.latch_next.insert(not_taken, next);
+                    self.s.m.bin(self.cur, Bin::Or, cond, halt)
+                } else if let Some(h) = self.folded_latch(b, taken, not_taken) {
                     let (ok, next) = self.count_ahead(h, pred::IULT);
                     if super::loop_report() {
                         let over = self.over_limit(h, next);
@@ -17745,6 +17802,76 @@ impl<'a> Lower<'a> {
             }
         }
         (!inside.contains(&other)).then_some(h)
+    }
+
+    /// `CLANCY_LOOP_STUCK`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the
+    /// current block: at its own limit (`over`), or because the lane already met a limit in some
+    /// folded loop ([`Self::stuck`]).
+    fn halt_folded(&mut self, over: V) -> V {
+        let flag = self.stuck_flag();
+        let f = self.s.m.load(self.cur, flag);
+        let zero = self.s.m.i32(0);
+        let was = self.s.m.cmp(self.cur, pred::NE, f, zero);
+        self.s.m.bin(self.cur, Bin::Or, over, was)
+    }
+
+    /// `CLANCY_LOOP_STUCK`: whether the folded loop of the back edge `latch` -> `h` keeps its own
+    /// count alone, as before, with no stopped-lane flag ([`Self::stuck`]): a loop where the
+    /// group meets ([`Self::loop_meets`]), which a lane, or a whole wave, leaving before the
+    /// others would leave waiting at its meeting (NVIDIA's group barrier waits for every thread),
+    /// and a loop holding a whole-wave section ([`Self::wave_loops`]), which ends by the lanes'
+    /// own values, at most once a value.
+    fn keeps_own_count(&self, h: usize, latch: usize) -> bool {
+        self.wave_loops.contains(&h) || self.loop_meets(h, latch)
+    }
+
+    /// Whether the group meets inside the loop of the back edge `latch` -> `h`: a group barrier
+    /// of the program's, or one the lowering adds (the two host waves of a console wave meeting),
+    /// in any of its blocks. The blocks before the latch are lowered by now ([`Self::meets`],
+    /// with the meeting still owed at the end of the current one); the latch, lowered later, is
+    /// read from the program: a barrier in it, or, where two host waves run a console wave, any
+    /// instruction of its own.
+    fn loop_meets(&self, h: usize, latch: usize) -> bool {
+        if self.exchange_dirty {
+            return true;
+        }
+        let preds = |n: usize| self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
+        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let mut work = vec![latch];
+        while let Some(n) = work.pop() {
+            for q in preds(n) {
+                if inside.insert(q) {
+                    work.push(q);
+                }
+            }
+        }
+        if self.meets.iter().any(|m| inside.contains(m)) {
+            return true;
+        }
+        let latch_insts = &self.x.p.blocks[latch].insts;
+        latch_insts.iter().any(|i| i.name() == "s_barrier")
+            || self.halves.is_some() && latch_insts.iter().any(|i| !i.name().starts_with("s_branch"))
+    }
+
+    /// `CLANCY_LOOP_STUCK`: the lanes where `stopped` holds have been stopped by a limit
+    /// ([`Self::stuck`]).
+    fn mark_stuck(&mut self, stopped: V) {
+        let flag = self.stuck_flag();
+        let f = self.s.m.load(self.cur, flag);
+        let one = self.s.m.i32(1);
+        let v = self.s.m.select(self.cur, stopped, one, f);
+        self.s.m.store(self.cur, flag, v);
+    }
+
+    /// The variable [`Self::stuck`] lives in, made at its first use.
+    fn stuck_flag(&mut self) -> V {
+        if let Some(g) = self.stuck {
+            return g;
+        }
+        let zero = self.s.m.i32(0);
+        let g = self.s.m.private_global("loop_stuck", zero);
+        self.stuck = Some(g);
+        g
     }
 
     /// The loop report ([`super::loop_report`]): the lanes where `stop` holds (stopped by the

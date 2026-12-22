@@ -273,7 +273,58 @@ pub fn live_change() -> bool {
 /// ([`pass_states_guarded`]). The request is then raised only while the
 /// title is steady ([`render_frame_begins`]).
 pub fn reset_live() -> bool {
+    reset_could_be_live() && !amd_reset_at_start()
+}
+
+/// [`reset_live`] but for [`amd_reset_at_start`].
+fn reset_could_be_live() -> bool {
     live_mode() == Live::All && WATCH.get().is_some() && PASS_GUARDED.load(Relaxed) && live()
+}
+
+/// Whether the changes that take the title's frame reset (the mode, to or from the title's own
+/// upscaler, to or from XeSS) wait for the next start because the card is AMD's
+/// (`CLANCY_AMD_UPSCALER_AT_START`), where they would otherwise be made while the title runs
+/// ([`reset_live`]). For the settings menu, which says why.
+pub fn reset_held_on_amd() -> bool {
+    reset_could_be_live() && amd_reset_at_start()
+}
+
+/// `CLANCY_AMD_UPSCALER_AT_START` (on unless `0`, `off`, `false` or `no`): on an AMD card a change
+/// of the upscaler that takes the title's frame reset waits for the next start. In players' logs,
+/// 5 of 9 removals of the device on AMD cards came 1 to 3 s after such a change was taken at the
+/// title's frame reset while it ran. A change between FSR and DittoSR at the same render size
+/// needs no reset ([`in_place`]) and is still made at once. Other makers' cards are not held.
+fn amd_reset_at_start() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    amd_host()
+        && *ON.get_or_init(|| {
+            let on = amd_hold_asked(std::env::var_os("CLANCY_AMD_UPSCALER_AT_START").as_deref());
+            if on {
+                tracing::info!(
+                    "upscaler: on this AMD card a change of the mode, or to or from the title's own upscaler or XeSS, \
+                     waits for the next start (CLANCY_AMD_UPSCALER_AT_START)"
+                );
+            }
+            on
+        })
+}
+
+/// Whether the host's card is AMD's, by its real vendor id; `false` until the host's device is made.
+fn amd_host() -> bool {
+    static AMD: OnceLock<bool> = OnceLock::new();
+    if let Some(&amd) = AMD.get() {
+        return amd;
+    }
+    match crate::host::host_if_initialized() {
+        Some(h) => *AMD.get_or_init(|| h.is_amd()),
+        None => false,
+    }
+}
+
+/// A `CLANCY_AMD_UPSCALER_AT_START` value: off for `0`, `off`, `false` or `no`, on otherwise.
+fn amd_hold_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    clancy_core::switch::word_in("CLANCY_AMD_UPSCALER_AT_START", value, &["0", "off", "false", "no", "1", "on", "true", "yes"])
+        .is_none_or(|w| !["0", "off", "false", "no"].iter().any(|off| off.eq_ignore_ascii_case(w)))
 }
 
 /// Addresses in the title's image of what is said at each frame reset
@@ -939,6 +990,10 @@ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// by default on RTX 20/30, whose tensor cores have no FP8 math: there K runs
 /// faster than M.
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_L`: the transformer model NVIDIA made
+/// for Ultra Performance, asked there by default on RTX 40/50
+/// ([`mode_preset`]).
+const PRESET_L: u32 = 12;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second transformer model, asked
 /// by default from Ada on (FP8 tensor math starts there) and on any adapter
 /// the architecture check does not place.
@@ -1424,6 +1479,9 @@ pub(crate) struct Ngx {
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
     preset: u32,
+    /// Ultra Performance asks [`PRESET_L`] in place of `preset`
+    /// ([`ultra_performance_l`]).
+    ultra_performance_l: bool,
     negate_jitter: bool,
 }
 
@@ -1492,7 +1550,7 @@ pub(crate) fn init_ngx_for_test(
         return Err(format!("NGX init failed ({}; core {core})", result_text(rc)));
     }
     let layout = probe(allocate, destroy).ok_or("NGX parameter layout probe failed")?;
-    Ok(Ngx { capability, allocate, destroy, create, evaluate, release, layout, preset: PRESET_M, negate_jitter: false })
+    Ok(Ngx { capability, allocate, destroy, create, evaluate, release, layout, preset: PRESET_M, ultra_performance_l: false, negate_jitter: false })
 }
 
 /// A UTF-16 string, terminated.
@@ -1643,6 +1701,22 @@ fn default_preset(arch: crate::mfg::Arch) -> u32 {
         Arch::AmpereTuring => PRESET_K,
         Arch::Ada | Arch::Blackwell | Arch::Other => PRESET_M,
     }
+}
+
+/// Whether Ultra Performance asks preset L: on RTX 40/50 (FP8 tensor math,
+/// which L is made for), when `CLANCY_DLSS_PRESET` names no preset and
+/// `CLANCY_DLSS_ULTRA_PERFORMANCE_L` is not off.
+fn ultra_performance_l(arch: crate::mfg::Arch, named: bool, value: Option<&str>) -> bool {
+    use crate::mfg::Arch;
+    matches!(arch, Arch::Ada | Arch::Blackwell)
+        && !named
+        && !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The preset asked of NGX for a perf-quality value: L for Ultra
+/// Performance (3) when [`ultra_performance_l`], else `preset`.
+fn mode_preset(preset: u32, ultra_performance_l: bool, quality: i32) -> u32 {
+    if ultra_performance_l && quality == 3 { PRESET_L } else { preset }
 }
 
 /// The preset asked (`CLANCY_DLSS_PRESET`: a letter or the number), else
@@ -1814,6 +1888,8 @@ pub fn prepare() -> Result<String, String> {
         (false, crate::mfg::Arch::AmpereTuring) => "default for RTX 20/30",
         (false, _) => "default",
     };
+    let ultra_performance_l =
+        ultra_performance_l(arch, named, std::env::var("CLANCY_DLSS_ULTRA_PERFORMANCE_L").ok().as_deref());
     let negate_jitter = parse_negate_jitter(std::env::var("CLANCY_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1824,13 +1900,15 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
+        ultra_performance_l,
         negate_jitter,
     });
     let _ = crate::dlssd::prepare();
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {} ({source}), parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {} ({source}){}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
+        if ultra_performance_l { ", L in Ultra Performance (CLANCY_DLSS_ULTRA_PERFORMANCE_L)" } else { "" },
         layout.name,
         if negate_jitter { ", jitter negated (CLANCY_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -2462,6 +2540,7 @@ fn make_feature(
     }
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let preset = mode_preset(ngx.preset, ngx.ultra_performance_l, quality);
     let flags = dlss_create_flags(ctx.flags, auto_exposure);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
@@ -2481,7 +2560,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -2507,7 +2586,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -2665,6 +2744,7 @@ fn try_eval_rr(
     gb_targets: Option<crate::gbuffer::FrameTargets>,
     color: &ID3D12Resource,
     depth: &ID3D12Resource,
+    title_depth: crate::object::This,
     vectors: &ID3D12Resource,
     exposure: Option<&ID3D12Resource>,
     title_reactive: Option<&ID3D12Resource>,
@@ -2681,6 +2761,8 @@ fn try_eval_rr(
     dispatch: u64,
     auto_exposure: bool,
 ) -> Option<bool> {
+    // Asked before anything can fail: the water this upscaling leaves is not the next one's.
+    let water = crate::gbuffer::water::take(render, ctx.flags & FFX_DEPTH_INVERTED != 0, title_depth, depth);
     let Some(targets) = gb_targets else {
         ctx.rr_streak.store(0, Relaxed);
         crate::dlssd::note_fallback("no matching G-buffer MRT pass this frame");
@@ -2713,6 +2795,7 @@ fn try_eval_rr(
         camera.map(|(_, _, basis)| basis),
         reactive_color_src,
         hit_held,
+        water,
     ) else {
         ctx.rr_streak.store(0, Relaxed);
         crate::dlssd::note_fallback("G-buffer unpack pass failed");
@@ -3077,6 +3160,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 gb_targets,
                 color_res,
                 depth_res,
+                title_depth,
                 vectors_res,
                 exposure_res,
                 reactive_res,
@@ -3322,7 +3406,10 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
 
 #[cfg(test)]
 mod tests {
-    use super::{GRID, History, MAX_TILES, default_preset, feature_render_size, held_scale, parse_negate_jitter, parse_preset, size_at};
+    use super::{
+        GRID, History, MAX_TILES, default_preset, feature_render_size, held_scale, mode_preset, parse_negate_jitter,
+        parse_preset, perf_quality, size_at, ultra_performance_l,
+    };
     use crate::mfg::Arch;
 
     const NGX_SUCCESS: u32 = 1;
@@ -3509,6 +3596,27 @@ mod tests {
     }
 
     #[test]
+    fn ultra_performance_asks_l_on_rtx_40_and_50_only_by_default() {
+        for arch in [Arch::Ada, Arch::Blackwell] {
+            assert!(ultra_performance_l(arch, false, None), "{arch:?}");
+            assert!(ultra_performance_l(arch, false, Some("1")), "{arch:?}");
+            assert!(!ultra_performance_l(arch, true, None), "{arch:?}: a named preset holds in every mode");
+            for off in ["0", " off ", "FALSE", "no"] {
+                assert!(!ultra_performance_l(arch, false, Some(off)), "{arch:?} {off:?}");
+            }
+        }
+        for arch in [Arch::AmpereTuring, Arch::Other] {
+            assert!(!ultra_performance_l(arch, false, None), "{arch:?}");
+        }
+        let m = default_preset(Arch::Ada);
+        // Ultra Performance's ratio (1/3) asks L; every other mode the preset.
+        for (ratio, want) in [(1.0, m), (2.0 / 3.0, m), (0.58, m), (0.5, m), (1.0 / 3.0, 12)] {
+            assert_eq!(mode_preset(m, true, perf_quality(ratio)), want, "{ratio}");
+            assert_eq!(mode_preset(m, false, perf_quality(ratio)), m, "{ratio} with the switch off");
+        }
+    }
+
+    #[test]
     fn an_asked_preset_wins_over_the_architecture_default() {
         let k = default_preset(Arch::AmpereTuring);
         assert_eq!(parse_preset(Some("M"), k), Ok(13));
@@ -3572,8 +3680,32 @@ pub(crate) fn report(frames: f64) {
 mod live_change_tests {
     use super::{
         DITTO, DLSS, FSR, Live, NOT_TAKEN, OWN, PLAY_GAP_MS, PLAY_SETTLE_MS, TitleState, UPSCALER_SHIFT, Unsteady,
-        in_place, in_play, parse_live, unsteady,
+        amd_hold_asked, in_place, in_play, parse_live, unsteady,
     };
+
+    /// `CLANCY_AMD_UPSCALER_AT_START` is on unless an off word says otherwise.
+    #[test]
+    fn the_amd_hold_is_on_unless_said_off() {
+        let at = |v: &str| amd_hold_asked(Some(std::ffi::OsStr::new(v)));
+        assert!(amd_hold_asked(None));
+        for on in ["", "1", "on", " YES ", "true", "what"] {
+            assert!(at(on), "{on:?}");
+        }
+        for off in ["0", "off", " Off ", "false", "no"] {
+            assert!(!at(off), "{off:?}");
+        }
+    }
+
+    /// FSR and DittoSR at the same scale still change in place, so the AMD hold leaves them live;
+    /// a change of scale, or to or from the title's own or XeSS, takes the reset the hold defers.
+    #[test]
+    fn the_amd_hold_leaves_fsr_and_dittosr_live() {
+        let at = |u: u32, scale: f32| u64::from(scale.to_bits()) | u64::from(u) << UPSCALER_SHIFT;
+        assert!(in_place(at(FSR, 0.5), at(DITTO, 0.5)));
+        assert!(!in_place(at(FSR, 0.5), at(FSR, 2.0 / 3.0)), "the mode");
+        assert!(!in_place(at(FSR, 0.5), at(OWN, 0.5)), "to the title's own");
+        assert!(!in_place(at(FSR, 0.5), at(super::XESS, 0.5)), "to XeSS");
+    }
 
     #[test]
     fn every_change_is_live_by_default_the_upscalers_alone_or_none_when_asked() {

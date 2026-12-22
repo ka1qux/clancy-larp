@@ -1,20 +1,22 @@
-//! Catching up on late requests: what the scheduler does, on request, while a
-//! storage request waits longer than it should. Every part is off unless its
-//! variable is set, and none of them reads less, later or smaller: they only
-//! say who runs, and in which order.
+//! Catching up on late requests: what the scheduler does while a storage
+//! request waits longer than it should. Every part is on by default since 2.0
+//! and off with its variable at `0` (`CLANCY_DSTORAGE_HELPERS=0` for the
+//! helpers), and none of them reads less, later or smaller: they only say who
+//! runs, and in which order.
 //!
-//! - `CLANCY_DSTORAGE_CATCH_UP=1`: workers below normal priority (the default
+//! - `CLANCY_DSTORAGE_CATCH_UP`: workers below normal priority (the default
 //!   on a processor of more than 12 logical processors) run at normal while a
 //!   request is [`LATE`]. A small processor's workers are at normal already.
-//! - `CLANCY_DSTORAGE_LATE_BOOST=1`: that, and while a request is
+//! - `CLANCY_DSTORAGE_LATE_BOOST`: that, and while a request is
 //!   [`VERY_LATE`] the [`BOOSTED`] workers that hold the oldest ones run above
 //!   normal, as the title's own threads do; never higher, so the threads that
 //!   record the frame (highest) keep the processor before them. The thread
 //!   that makes upload memory ahead runs at normal meanwhile.
-//! - `CLANCY_DSTORAGE_HELPERS=<1..16>`: that many more workers, which take a
-//!   request only while more wait than the others can take soon
-//!   ([`needs_help`]) or one is late, and hold no buffer while they sleep.
-//! - `CLANCY_DSTORAGE_URGENT=1`: among the queues of a class, the one whose
+//! - `CLANCY_DSTORAGE_HELPERS=<0..16>` ([`DEFAULT_HELPERS`] unset): that many
+//!   more workers, which take a request only while more wait than the others
+//!   can take soon ([`needs_help`]) or one is late, and hold no buffer while
+//!   they sleep.
+//! - `CLANCY_DSTORAGE_URGENT`: among the queues of a class, the one whose
 //!   next status entry needs the fewest bytes more goes first, and every
 //!   [`OLDEST_EVERY`]th start takes the oldest request. The title gives every
 //!   queue of its the same class (real-time), so the classes' weights order
@@ -45,6 +47,11 @@ pub(super) const BOOSTED: usize = 2;
 const DEEP: usize = 4;
 /// Helpers at most.
 const MOST_HELPERS: usize = 16;
+/// Helpers with `CLANCY_DSTORAGE_HELPERS` unset: two, the most raised above
+/// normal ([`BOOSTED`]) and half the four workers of a PC of 16 GB, the
+/// smallest count of workers; they sleep, holding no buffer, while the
+/// workers keep up.
+pub(super) const DEFAULT_HELPERS: usize = 2;
 /// One start in this many takes the oldest request (`CLANCY_DSTORAGE_URGENT`),
 /// so that no batch waits for good behind smaller ones.
 pub(super) const OLDEST_EVERY: u64 = 4;
@@ -65,10 +72,13 @@ impl Policy {
     }
 }
 
-/// `CLANCY_DSTORAGE_HELPERS`' count: none unless a number; at most
-/// [`MOST_HELPERS`].
+/// `CLANCY_DSTORAGE_HELPERS`' count: [`DEFAULT_HELPERS`] unset or empty,
+/// none for an off word, else a number, at most [`MOST_HELPERS`].
 fn helpers_for(value: Option<&str>) -> usize {
-    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else { return 0 };
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else { return DEFAULT_HELPERS };
+    if ["off", "false", "no"].iter().any(|w| value.eq_ignore_ascii_case(w)) {
+        return 0;
+    }
     match value.parse::<usize>() {
         Ok(n) => n.min(MOST_HELPERS),
         Err(_) => {
@@ -83,9 +93,9 @@ pub(super) fn policy() -> Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
     *POLICY.get_or_init(|| {
         let policy = Policy {
-            catch_up: clancy_core::switch::on("CLANCY_DSTORAGE_CATCH_UP"),
-            boost: clancy_core::switch::on("CLANCY_DSTORAGE_LATE_BOOST"),
-            urgent: clancy_core::switch::on("CLANCY_DSTORAGE_URGENT"),
+            catch_up: clancy_core::switch::on_by_default("CLANCY_DSTORAGE_CATCH_UP"),
+            boost: clancy_core::switch::on_by_default("CLANCY_DSTORAGE_LATE_BOOST"),
+            urgent: clancy_core::switch::on_by_default("CLANCY_DSTORAGE_URGENT"),
             helpers: helpers_for(std::env::var("CLANCY_DSTORAGE_HELPERS").ok().as_deref()),
         };
         if policy != Policy::default() {
@@ -365,7 +375,10 @@ mod tests {
 
     #[test]
     fn helpers_are_a_number_within_bounds_and_needed_when_requests_pile_up_or_wait() {
-        assert_eq!([None, Some(""), Some("no"), Some("0"), Some(" 4 "), Some("99")].map(helpers_for), [0, 0, 0, 0, 4, 16]);
+        assert_eq!(
+            [None, Some(""), Some("no"), Some("Off"), Some("0"), Some(" 4 "), Some("99"), Some("x")].map(helpers_for),
+            [DEFAULT_HELPERS, DEFAULT_HELPERS, 0, 0, 0, 4, 16, 0]
+        );
         assert!(!needs_help(15, Some(MS(7)), 4));
         assert!(needs_help(16, Some(MS(0)), 4));
         assert!(needs_help(1, Some(MS(8)), 4));

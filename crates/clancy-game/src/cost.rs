@@ -169,6 +169,9 @@ pub const COSTS: &[Cost] = &[
     free("language"),
     all("weather_fix", [N, N, N, N], "none"),
     all("rain_fix", [L, N, N, N], "rain"),
+    // Not measured: what the title does with fewer probes and two tile lists after Ultra.
+    all("gi_after_ultra", [L, L, N, N], "gi_after_ultra"),
+    est("gi_after_ultra", "off", [N, N, N, N], "gi_after_ultra"),
     all("crowd_density", [L, L, M, L], "population"),
     est("crowd_density", "25%", [N, N, N, N], "population"),
     est("crowd_density", "50%", [N, N, L, N], "population"),

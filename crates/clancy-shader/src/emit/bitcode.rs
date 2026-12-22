@@ -119,6 +119,18 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// With `init`: a variable the program writes, each thread's own (HLSL's `static`), not a
+    /// constant table ([`Module::private_global`]).
+    private: bool,
+}
+
+impl Global {
+    /// Whether this is a constant table: an internal constant with an initialiser, which reads
+    /// the same wherever and whenever it is read. A thread's own variable has an initialiser
+    /// too, but is not one.
+    fn is_constant_table(&self) -> bool {
+        self.init.is_some() && !self.private
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -591,6 +603,7 @@ impl Module {
             ptr,
             space,
             init: None,
+            private: false,
         });
         V::Global(self.globals.len() as u32 - 1)
     }
@@ -606,6 +619,32 @@ impl Module {
             self.globals[n as usize].init = Some(i);
         }
         g
+    }
+
+    /// An internal variable initialised with the constant `init`, each thread's own (HLSL's
+    /// `static`): the program loads and stores it, and the driver keeps it in a register.
+    pub fn private_global(&mut self, name: &str, init: V) -> V {
+        let g = self.constant_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].private = true;
+        }
+        g
+    }
+
+    /// For tests: each thread's own variable ([`Self::private_global`]), as the count of the
+    /// loads and of the stores that name it.
+    #[cfg(test)]
+    pub(crate) fn private_global_uses(&self) -> Vec<(usize, usize)> {
+        let ops = || self.blocks.iter().flat_map(|b| b.body.iter()).map(|&i| &self.insts[i as usize].op);
+        (0..self.globals.len())
+            .filter(|&n| self.globals[n].private)
+            .map(|n| {
+                let g = V::Global(n as u32);
+                let loads = ops().filter(|op| matches!(op, Op::Load(p) if *p == g)).count();
+                let stores = ops().filter(|op| matches!(op, Op::Store(p, _) if *p == g)).count();
+                (loads, stores)
+            })
+            .collect()
     }
 
     pub fn new_block(&mut self) -> usize {
@@ -1411,7 +1450,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.private), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(
