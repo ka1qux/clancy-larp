@@ -636,7 +636,7 @@ impl App {
         if let Some((lang, Some(cat))) = &self.opts.cat
             && *lang == self.lang
         {
-            let managed = options::managed(&self.s);
+            let managed = self.f10_hidden();
             let mut any = [false; 2];
             for (n, tab) in cat.tabs.iter().enumerate() {
                 let controls = tab.id == CONTROLS_TAB;
