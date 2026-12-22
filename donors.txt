@@ -1,4 +1,4 @@
-# supporters of Clancy, by amount; updated 2026-12-21T23:21Z
+# supporters of Clancy, by amount; updated 2026-12-22T05:34Z
 27329	Gilberto Tomás	
 14700	mjkenjoyer	tá salvando nós com pc de pobre <3
 10000	Lucas Rezende	
@@ -19,6 +19,7 @@
 2625	zamuel	Parabéns pelo seu trabalho! Pra AMD, com certeza, é o melho…
 2520	Rvan	Obrigado pelo port <3
 2500	Caio Lima	
+2268	f_levantese	o cara é zika, melhor port pra vram
 2125	santxvll	n é muito, mas é oq eu posso
 2100	Andrey rx 7600	Mano não é muito mas vc ta me fazendo muito feliz, obrigado…
 2100	Brendo Arcanjo	Fala Irmão! Seu port é o único que roda bem no meu PC!! Par…
