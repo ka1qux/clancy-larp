@@ -2741,7 +2741,7 @@ pub(super) mod tests {
     #[test]
     fn an_off_on_option_at_default_is_a_switch_on_its_defaults_side() {
         let mut s = a_state();
-        for (key, on) in [("vignette", true), ("film_grain", true), ("antilag2", true), ("weather_fix", true), ("rain_fix", true), ("first_person", false), ("ultrawide_menus", true), ("vsync", false), ("hdr", false)] {
+        for (key, on) in [("vignette", true), ("film_grain", true), ("antilag2", true), ("weather_fix", clancy_game::settings::WEATHER_FIX_ON), ("rain_fix", true), ("first_person", false), ("ultrawide_menus", true), ("vsync", false), ("hdr", false)] {
             let o = go_to(&mut s, key);
             assert_eq!(s.opts[o].wanted, None, "{key}");
             let (control, value) = shown(&mut s);

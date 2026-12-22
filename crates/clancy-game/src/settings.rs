@@ -165,7 +165,8 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
-            Target::WeatherFix | Target::RainFix => Some("on"),
+            Target::WeatherFix => Some(if WEATHER_FIX_ON { "on" } else { "off" }),
+            Target::RainFix => Some("on"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::VSync => Some("off"),
             Target::Fov(_) => Some("the title's own"),
@@ -272,6 +273,11 @@ pub const FSR4_MODEL_AT_START: &str = "AMD's library is given the model once, wh
 
 /// Why the menus' width waits for the next start: the title sizes its
 /// interface, and the memory it draws it in, once, before it runs.
+/// Whether the weather fix (`weather_fix`, `clancy_hle::weather`) is on where nobody chose: the one place
+/// it is decided. Off in 2.0, until the game has shown the season it reads is the loaded save's own (the
+/// season goes into the saves for good); `true` turns it on.
+pub const WEATHER_FIX_ON: bool = false;
+
 pub const ULTRAWIDE_MENUS_AT_START: &str = "the game lays its interface out once, at start";
 
 pub const SHADOW_TEXTURE_AT_START: &str =
@@ -1112,7 +1118,7 @@ mod weather_fix_tests {
     use super::{SETTINGS, Target, When};
 
     #[test]
-    fn the_weather_and_rain_fixes_are_switches_of_the_menu_the_file_and_their_variables_on_by_default() {
+    fn the_weather_and_rain_fixes_are_switches_of_the_menu_the_file_and_their_variables() {
         for (key, target, env) in [
             ("weather_fix", Target::WeatherFix, "CLANCY_WEATHER_FIX"),
             ("rain_fix", Target::RainFix, "CLANCY_RAIN_FIX"),
@@ -1124,7 +1130,7 @@ mod weather_fix_tests {
             assert_eq!(s.when, When::Now);
             // The layer's own: nothing of it goes into the title's settings block.
             assert!(!s.target.in_block());
-            assert_eq!(s.target.layer_default(), Some("on"));
+            assert_eq!(s.target.layer_default(), Some(if target == Target::RainFix || super::WEATHER_FIX_ON { "on" } else { "off" }));
         }
     }
 }

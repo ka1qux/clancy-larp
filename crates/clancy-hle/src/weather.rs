@@ -78,9 +78,9 @@ use crate::rain;
 mod keep;
 
 /// Whether the fix is on where the settings file and `CLANCY_WEATHER_FIX`
-/// say nothing. On since 2.0: a playthrough in one weather is the title's
-/// fault, and an `off` in the file or the variable is kept to.
-pub const DEFAULT_ON: bool = true;
+/// say nothing: `clancy_game::settings::WEATHER_FIX_ON`, the one place it
+/// is decided. An `off` or an `on` in the file or the variable is kept to.
+pub const DEFAULT_ON: bool = clancy_game::settings::WEATHER_FIX_ON;
 
 /// The retail build these offsets are for (1.0.2.1, the BLAKE3 of the exe).
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -824,6 +824,22 @@ impl Story {
     }
 }
 
+/// [`Story::look`], and what it starts over. A load: all seen of the save
+/// before is of no use. A clear (with no load too): the save must settle
+/// again, for the clear is counted as it begins, and a look on another
+/// thread meanwhile could still read the flags it is taking away.
+fn look_at_story(story: &mut Story, session: &mut Session, settled: &mut Settled, loads: u64, clears: u64, now: Where) -> (bool, bool) {
+    let cleared = clears != story.seen.1;
+    let (load, trusted) = story.look(loads, clears, now);
+    if load {
+        *session = Session::new();
+    }
+    if load || cleared {
+        *settled = Settled::default();
+    }
+    (load, trusted)
+}
+
 /// What one look sees, for [`Session::decide`].
 #[derive(Clone, Copy, Debug)]
 struct Seen {
@@ -1136,14 +1152,11 @@ unsafe fn look(state: &mut State) {
     let (loads, clears) = (LOADS.load(Relaxed), CLEARS.load(Relaxed));
     let season = seasons.season(active);
     let now = Where { minutes: clock_minutes(&clock), season, flags: used, busy };
-    let (load, trusted) = state.story.look(loads, clears, now);
+    let (load, trusted) = look_at_story(&mut state.story, &mut state.session, &mut state.settled, loads, clears, now);
     if let Some(why) = state.story.why {
         tracing::warn!(%date, why, loads, clears, "weather fix: the game went back with no load or clear seen; taken for a load");
     }
     if load {
-        // All seen of the save before is of no use: started over.
-        state.session = Session::new();
-        state.settled = Settled::default();
         state.season_said = false;
     }
     let settled = state.settled.look(clock_minutes(&clock), active, (step, entries, capacity, used), busy);
@@ -1840,10 +1853,8 @@ mod tests {
         let (mut session, mut settled, mut story) = (Session::new(), Settled::default(), Story::new());
         let mut look = |minutes: i64, step: usize, active: [u32; 2], loads: u64, clears: u64| {
             let season = seasons.season(active);
-            let (load, trusted) = story.look(loads, clears, Where { minutes, season, flags: 40, busy: false });
-            if load {
-                (session, settled) = (Session::new(), Settled::default());
-            }
+            let now = Where { minutes, season, flags: 40, busy: false };
+            let (_, trusted) = look_at_story(&mut story, &mut session, &mut settled, loads, clears, now);
             let settled = settled.look(minutes, active, (step, 0x5000, 512, 40), false);
             if settled {
                 story.in_play();
@@ -1878,10 +1889,8 @@ mod tests {
             let (mut session, mut settled, mut story) = (Session::new(), Settled::default(), Story::new());
             let mut look = |minutes: i64, active: [u32; 2]| {
                 let season = seasons.season(active).filter(|_| season_read);
-                let (load, trusted) = story.look(1, 0, Where { minutes, season, flags: 300, busy: false });
-                if load {
-                    (session, settled) = (Session::new(), Settled::default());
-                }
+                let now = Where { minutes, season, flags: 300, busy: false };
+                let (_, trusted) = look_at_story(&mut story, &mut session, &mut settled, 1, 0, now);
                 let settled = settled.look(minutes, active, (0, 0x5000, 512, 300), false);
                 if settled {
                     story.in_play();
@@ -1902,6 +1911,43 @@ mod tests {
                 assert!(asked.is_empty(), "season read {season_read}: {asked:?}");
             }
         }
+    }
+
+    /// A save not trusted (loaded with no clear) settling; at the look that
+    /// would settle it, a clear is counted as it begins and the flags are
+    /// still the late chapter's. That look asks for nothing: a clear starts
+    /// the settling over, and the season asked for after it is the one of
+    /// the flags the clear left.
+    #[test]
+    fn a_clear_counted_as_it_begins_starts_the_settling_over() {
+        let seasons = seasons();
+        let (mut session, mut settled, mut story) = (Session::new(), Settled::default(), Story::new());
+        let mut look = |minutes: i64, step: usize, active: [u32; 2], loads: u64, clears: u64| {
+            let now = Where { minutes, season: seasons.season(active), flags: 40, busy: false };
+            let (_, trusted) = look_at_story(&mut story, &mut session, &mut settled, loads, clears, now);
+            let settled = settled.look(minutes, active, (step, 0x5000, 512, 40), false);
+            if settled {
+                story.in_play();
+            }
+            let want = seasons.ahead(step, active).unwrap().filter(|_| trusted);
+            let m = minutes as i32;
+            session.decide(&Seen { active, want, step, settled, ..seen(m, -1, false, 0) }).set_season.map(|(w, _)| w)
+        };
+        // The late chapter (autumn's) in play, settled.
+        for i in 0..10 {
+            assert_eq!(look(600 + i, 0, [3, 0], 1, 0), None);
+        }
+        // An early save loaded with no clear: not trusted, settling.
+        let at = 5000 + SETTLED_LOOKS as i64;
+        for i in 0..SETTLED_LOOKS as i64 {
+            assert_eq!(look(5000 + i, 0, [0, 0], 2, 0), None, "{i}");
+        }
+        // The look that would settle it: the clear counted, the flags not
+        // yet taken away.
+        assert_eq!(look(at, 0, [0, 0], 2, 1), None);
+        // The flags the clear left (the early chapter's): its own season.
+        let asked: Vec<_> = (1..20).filter_map(|i| look(at + i, 4, [0, 0], 2, 1)).collect();
+        assert!(!asked.is_empty() && asked.iter().all(|a| *a == [0, 1]), "{asked:?}");
     }
 
     #[test]
