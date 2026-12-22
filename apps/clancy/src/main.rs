@@ -739,6 +739,16 @@ pub(crate) fn purge_delay_set() -> Option<i64> {
     PURGE_DELAY_SET.get().copied().flatten()
 }
 
+/// The training run of a profile-guided build (`pgo.rs`): its counters written on a
+/// timer. Empty in every other build. A call that stays in both (never inlined), so
+/// that `main` has the same shape in the training build and in the final one and
+/// keeps its counts.
+#[inline(never)]
+fn pgo_start() {
+    #[cfg(clancy_pgo_gen)]
+    pgo::start();
+}
+
 fn main() -> Result<()> {
     let _ = PURGE_DELAY_SET.set(tune_mimalloc());
     agility::choose();
@@ -871,8 +881,7 @@ fn main() -> Result<()> {
             // The log's first lines: which clancy this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             // The training run of a profile-guided build writes its counters on a timer.
-            #[cfg(clancy_pgo_gen)]
-            pgo::start();
+            pgo_start();
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside clancy.exe as its own dependency.
