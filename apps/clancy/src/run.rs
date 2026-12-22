@@ -344,6 +344,8 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     // After the other hooks, whose checks read the title's own bytes.
     zero_loops(&image);
+    // The other console instructions the processor lacks, replaced where each first faults.
+    console_instructions(&image);
     dlss(&hash, &image)?;
     apply_denoiser_patches(&hash, image.base());
     if clancy_hle::modules::d3d12x::virtual_hud()
@@ -370,7 +372,7 @@ pub fn run(
     unsafe { clancy_hle::joinwake::install(&hash, image.base()) };
     keep_display_on();
     crate::hooks::first_person(&hash, image.base());
-    // The vignette switch (F10), before the title runs.
+    // The screen effects' switches (F10: vignette, film grain, lens flares, depth of field, heat haze), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::screenfx::install(&hash, image.base()) };
     // The gameplay camera's field of view (F10), before the title runs.
@@ -1416,6 +1418,27 @@ fn zero_loops(image: &clancy_loader::LoadedImage) {
         ),
         Err(e) => tracing::warn!("console instructions: clzero loops not patched: {e}"),
     }
+}
+
+/// The title's `insertq`, `monitorx` and `mwaitx` replaced where each first faults, on a
+/// processor without them (`clancy_loader::console_patch`, `CLANCY_CONSOLE_INSN_PATCH`): one
+/// exception an execution otherwise. And the counts of the console instructions in the log
+/// (`CLANCY_LOG_CONSOLE_FAULTS`).
+fn console_instructions(image: &clancy_loader::LoadedImage) {
+    let on = clancy_loader::console_patch::install(image.base(), image.info().size_of_image as usize);
+    let what = match (on.insertq, on.waits) {
+        (true, true) => Some("insertq, monitorx and mwaitx"),
+        (true, false) => Some("insertq"),
+        (false, true) => Some("monitorx and mwaitx"),
+        (false, false) => None,
+    };
+    if let Some(what) = what {
+        tracing::info!("console instructions: {what} replaced where each first faults (CLANCY_CONSOLE_INSN_PATCH)");
+    }
+    if let Some(why) = on.insertq_refused {
+        tracing::warn!("console instructions: insertq stays emulated: {why}");
+    }
+    clancy_loader::console_patch::start_report();
 }
 
 /// Keeps the screen and the PC awake while the game runs: Windows counts only the keyboard and

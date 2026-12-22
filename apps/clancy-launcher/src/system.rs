@@ -695,13 +695,13 @@ pub fn gpu_tier(gpu: &str) -> Tier {
 }
 
 /// The game's own options the suggestion sets for `hw` (in its `settings.ini`): the crowd and
-/// traffic by the processor, and motion blur off on every card (7). On cards under 10 GB (2.0)
+/// traffic by the processor. No effect of the game's own look is turned off ([`LOOK_EFFECTS`]: the
+/// owner's, 2.0; motion blur was, from 7). On cards under 10 GB (2.0)
 /// every option of [`above_default_keys`] at `default`, the title's own. No distance is shortened on
 /// any card (2.0): detail, grass or textures drawn nearer is seen coming in as the player moves, and
 /// the suggestion never trades that for speed.
 pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
     let mut out = population_for(hw).map_or_else(Vec::new, |part| vec![("crowd_density", part.to_owned()), ("traffic_density", part.to_owned())]);
-    out.push(("motion_blur", "off".to_owned()));
     // Why: the only pair of logs measured, the game's preset 3 with the global illumination,
     // reflections and ray-traced shadows high (and XeFG on), took 803 MB of the alias pool against
     // 624 MB at the default, at the same resolution: 179 MB more. A single pair, and it cannot be
@@ -713,7 +713,14 @@ pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
     if under_10_gb(hw) {
         out.extend(above_default_keys().iter().map(|&k| (k, "default".to_owned())));
     }
+    keep_the_look(&mut out);
     out
+}
+
+/// Drops from `game` any effect of the game's own look turned off ([`LOOK_EFFECTS`]): what the
+/// launcher sets by itself never takes one away.
+fn keep_the_look(game: &mut Vec<(&'static str, String)>) {
+    game.retain(|(k, v)| !(LOOK_EFFECTS.contains(k) && v.eq_ignore_ascii_case("off")));
 }
 
 /// The key of the suggestion's one line for the game's options put back to the title's own (as
@@ -910,6 +917,10 @@ pub fn fg_warning(hw: &Hardware, frame_generation: &str, upscaler: &str) -> Opti
     Some(spare_upscaler(hw, frame_generation, upscaler).map_or(FgWarning::Plain, FgWarning::Spare))
 }
 
+/// The effects of the game's own look, as F10's catalogue names them: no suggestion,
+/// profile or automatic set-up of the launcher turns one off (the owner's, 2.0: the original picture, as the game makes it). The player may.
+pub const LOOK_EFFECTS: &[&str] = &["motion_blur", "vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"];
+
 /// The suggestion for `hw`: resolution, upscaler, frame rate, texture detail, console,
 /// streaming budget, texture upgrades a frame and, on cards under 10 GB, frame generation (off)
 /// and HDR (off), with a 1080p output and no native upscaling (2.0).
@@ -940,7 +951,6 @@ pub enum Profile {
 /// as a community preset of the title's options gives it (credited in
 /// NOTICE). Only the options it sets; the others stay as they are.
 pub const PS5_PRO: &[(&str, &str)] = &[
-    ("motion_blur", "off"),
     ("bvh_quality", "ultra"),
     ("rt_directional_shadows", "low"),
     ("rt_lod_light_shadows", "on"),
@@ -1065,6 +1075,7 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
     if profile == Profile::Ps5Pro {
         game.push((PS5_PRO_KEY, String::new()));
     }
+    keep_the_look(&mut game);
     (ours, game)
 }
 
@@ -1179,7 +1190,9 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     if few {
         out.push(("frame_generation", "off".to_owned()));
     }
-    // The upscaler's sharpening a little stronger than its default, on every card.
+    // The upscaler's sharpening at 0.5 on every card: its default since 2.0 (0.2 before, when this
+    // was a little stronger). Kept as a number: changed to `default`, the suggestion would be offered
+    // again to everyone who took it, for no change on the screen.
     out.push(("sharpening", "0.5".to_owned()));
     out.extend(sharper_textures(hw));
     if holds_few_pipelines(hw) {
@@ -1346,9 +1359,9 @@ mod tests {
         assert_eq!(cpu_short("13th Gen Intel(R) Core(TM) i5-13600KF"), "13th Gen Intel Core i5-13600KF");
         assert_eq!(cpu_short("AMD Ryzen 5 5600 6-Core Processor             "), "AMD Ryzen 5 5600");
         assert_eq!(cpu_short("Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz"), "Intel Xeon E5-2670 v3");
-        // The crowd and the traffic, motion blur off, and on an 8 GB card the options that the PS5 Pro
-        // and ultra quality raise at `default` (2.0); no distance.
-        assert_eq!(recommendation_game(&with("AMD Ryzen 5 5600 6-Core Processor", 12)).len(), 3 + above_default_keys().len());
+        // The crowd and the traffic, and on an 8 GB card the options that the PS5 Pro and ultra quality
+        // raise at `default` (2.0); no distance, and no effect of the look (motion blur stays).
+        assert_eq!(recommendation_game(&with("AMD Ryzen 5 5600 6-Core Processor", 12)).len(), 2 + above_default_keys().len());
     }
 
     #[test]
@@ -1428,9 +1441,9 @@ mod tests {
         }
     }
 
-    /// The suggestion's sharpening at 0.5 and motion blur off, on every card.
+    /// The suggestion's sharpening at 0.5 on every card, and no effect of the game's look turned off.
     #[test]
-    fn the_suggestion_sharpens_and_turns_motion_blur_off_on_every_card() {
+    fn the_suggestion_sharpens_and_leaves_motion_blur_as_the_game_has_it_on_every_card() {
         let get = |list: &[(&str, String)], k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
         for card in [
             hw("AMD Radeon RX 7800 XT", 15.98, 2560, 1440, 144),
@@ -1440,11 +1453,33 @@ mod tests {
             hw("?", 0.0, 1920, 1080, 60),
         ] {
             assert_eq!(get(&recommendation(&card), "sharpening").as_deref(), Some("0.5"), "{}", card.gpu);
-            assert_eq!(get(&recommendation_game(&card), "motion_blur").as_deref(), Some("off"), "{}", card.gpu);
+            assert_eq!(get(&recommendation_game(&card), "motion_blur"), None, "{}", card.gpu);
             for which in [Profile::Light, Profile::Balanced, Profile::High, Profile::Ps5Pro] {
                 assert_eq!(get(&profile(&card, which).0, "sharpening"), None);
             }
         }
+    }
+
+    /// The owner's (2.0): no suggestion, no profile (nor the PS5 Pro preset it writes) turns an effect
+    /// of the game's own look off, on any card.
+    #[test]
+    fn no_suggestion_nor_profile_turns_an_effect_of_the_look_off() {
+        let off = |list: &[(&str, String)]| list.iter().filter(|(k, v)| LOOK_EFFECTS.contains(k) && v == "off").count();
+        for card in [
+            hw("AMD Radeon RX 7800 XT", 15.98, 2560, 1440, 144),
+            hw("AMD Radeon RX 7600", 7.98, 1920, 1080, 60),
+            hw("NVIDIA GeForce RTX 4070", 11.99, 2560, 1440, 165),
+            hw("NVIDIA GeForce RTX 3050", 5.99, 1920, 1080, 60),
+            hw("Intel(R) Arc(TM) B580 Graphics", 11.6, 2560, 1440, 144),
+            hw("?", 0.0, 1920, 1080, 60),
+        ] {
+            assert_eq!(off(&recommendation(&card)) + off(&recommendation_game(&card)), 0, "{}", card.gpu);
+            for which in [Profile::Light, Profile::Balanced, Profile::High, Profile::Ps5Pro] {
+                let (ours, game) = profile(&card, which);
+                assert_eq!(off(&ours) + off(&game), 0, "{} {which:?}", card.gpu);
+            }
+        }
+        assert!(PS5_PRO.iter().all(|(k, v)| !(LOOK_EFFECTS.contains(k) && *v == "off")));
     }
 
     #[test]
@@ -1947,7 +1982,7 @@ mod tests {
         assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "dlss quality", "60", "full", "series-x", "default", "20", "0.5", "on", "newest", "on"]);
         assert_eq!(pick(&r, "frame_generation"), None);
         let game = recommendation_game(&card);
-        assert_eq!(game.iter().map(|x| x.0).collect::<Vec<_>>(), ["motion_blur"]);
+        assert!(game.is_empty(), "{game:?}");
         // Windows' HDR as it is on the monitor, off or not known.
         card.hdr = Some(false);
         assert_eq!(pick(&recommendation(&card), "hdr").as_deref(), Some("off"));

@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 277] = [
+const RUNTIME_ONLY: [&str; 281] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -133,6 +133,8 @@ const RUNTIME_ONLY: [&str; 277] = [
     // the run (`clancy_loader` `entity_test`): CPU code, never a pipeline.
     "CLANCY_ENTITY_FAULT",
     "CLANCY_EVEN_PACING",
+    // How the title's frames are paced (`crate::frame`): waits on its thread, no pipeline.
+    "CLANCY_PACING",
     "CLANCY_FSR_VERSION",
     // FSR 4's model (`crate::fsr4model`): which provider AMD's upscaler library runs, no pipeline of the layer's.
     "CLANCY_FSR4_MODEL",
@@ -211,6 +213,9 @@ const RUNTIME_ONLY: [&str; 277] = [
     // How much is kept for speed while Windows' commit headroom is low
     // (`crate::lowram`): what is kept, not how a pipeline is made.
     "CLANCY_COMMIT_PRESSURE",
+    // A creation refused for want of memory tried once more after letting go
+    // of what is kept (`crate::oomretry`): what is kept, not how a pipeline is made.
+    "CLANCY_OOM_RETRY",
     // How the medium performance panel is drawn (`crate::overlay::perf`): the
     // panel only.
     "CLANCY_PERF_OVERLAY_STYLE",
@@ -624,6 +629,9 @@ const RUNTIME_ONLY: [&str; 277] = [
     "CLANCY_NEURAL_RENDERING",
     "CLANCY_NEURAL_RENDERING_AFTER",
     "CLANCY_DLSS_RR_SHARPEN",
+    // When the idle DLSS super resolution goes under ray reconstruction
+    // (`crate::dlss`): a feature of NGX's, not a pipeline of the title's.
+    "CLANCY_DLSS_SR_BACKOFF",
     "CLANCY_DLSS_STABILISE",
     "CLANCY_XESS_JITTER",
     "CLANCY_SHARPENING",
@@ -678,6 +686,9 @@ const RUNTIME_ONLY: [&str; 277] = [
     // The script host of `mods\vise` started before the title (`apps/clancy/src/script_host.rs`):
     // a mod, not a pipeline.
     "CLANCY_VISE",
+    // The console instructions replaced where they first fault (`clancy_loader::console_patch`):
+    // the title's processor code, not its pipelines.
+    "CLANCY_CONSOLE_INSN_PATCH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

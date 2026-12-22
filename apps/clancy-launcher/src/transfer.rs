@@ -51,7 +51,7 @@ pub const LAUNCHER_KEYS: &[&str] = &[
     "screen_size",
     "frame_rate",
     "vsync",
-    "even_pacing",
+    "frame_pacing",
     "hdr",
     "exposure",
     "upscaler",
@@ -85,7 +85,7 @@ pub const LAUNCHER_KEYS: &[&str] = &[
 /// the file says: those that load code. MFG Unlocker loads a DLL from `mfg\` at the start;
 /// DLSS Ray Reconstruction and Reflex Warp load their own DLLs from `bin\`. Each can be set by
 /// hand in F10 or in the game's files, but a file from someone else cannot turn it on.
-pub const NEVER_SHARED: &[&str] = &["mfg_unlocker", "dlss_rr", "reflex_warp", "fsr_ray_regen"];
+pub const NEVER_SHARED: &[&str] = &["mfg_unlocker", "dlss_rr", "reflex_warp", "fsr_ray_regen", "neural_rendering"];
 
 /// Whether a game option never goes in a file nor comes from one: [`NEVER_SHARED`], what is of this
 /// PC ([`machine_specific`]), and by its name what unlocks, plugs in, scripts, injects or is
@@ -282,7 +282,7 @@ mod tests {
         // Never: folders, languages, the monitor, the budget, what the launcher keeps for itself.
         for never in [
             "game_dir", "data_dir", "cache_dir", "ui_language", "language", "monitor", "stream_budget", "extra", "store_owned", "store_ultimate", "store_vice_city", "prev_version", "notes_seen",
-            "crash_seen", "reco_version", "shaders_seen", "rebar_seen", "driver_dismissed", "native_keys_version", "prompts_version", "priority_version", "stay_version", "weather_version", "distances_version", "store_version", "last_tab", "bench_scene", "bench_target",
+            "crash_seen", "reco_version", "shaders_seen", "rebar_seen", "driver_dismissed", "native_keys_version", "prompts_version", "priority_version", "stay_version", "weather_version", "distances_version", "effects_version", "store_version", "last_tab", "bench_scene", "bench_target",
             // What installs or downloads, and what turns on code loading: never in a file; nor what writes a file of its own.
             "native_keys", "sdl_pads", "dlss_version", "mods", "metrics",
             // The DLSS INT8 package loads DLLs: never from a file, its mode and frame generation neither.
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn what_loads_code_never_travels_and_the_rest_of_the_games_options_do() {
-        for key in ["mfg_unlocker", "MFG_UNLOCKER", "dlss_rr", "reflex_warp", "fsr_ray_regen", "cache_dir", "pipeline_cache_folder", "card_budget", "output_device", "my_plugin", "ext_script", "inject_x", "external_dll"] {
+        for key in ["mfg_unlocker", "MFG_UNLOCKER", "dlss_rr", "reflex_warp", "fsr_ray_regen", "neural_rendering", "cache_dir", "pipeline_cache_folder", "card_budget", "output_device", "my_plugin", "ext_script", "inject_x", "external_dll"] {
             assert!(never_shared(key), "{key}");
         }
         for key in ["shadow_quality", "gamma", "wheel_invert", "grass_lod", "texture_distance_all", "music_volume", "dlss_version", "frame_generation", "reflex"] {
