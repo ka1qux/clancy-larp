@@ -3442,7 +3442,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
-        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
+        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -3688,6 +3688,10 @@ impl App {
         let Some(rx) = &self.clean_size_rx else { return };
         let Ok((rel, bytes)) = rx.try_recv() else { return };
         self.clean_size_rx = None;
+        // A task begun meanwhile (an update, another install): not asked over it.
+        if self.task.is_some() {
+            return;
+        }
         let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
         self.ask_clean(rel, mb, update::Act::Update);
     }
@@ -4113,9 +4117,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Enter is never a yes to a careful question (an import, the game's options put back): its No
-    /// has the keyboard, so Enter there is a no; its Yes is a click, or Tab and then Enter; and its
-    /// changes scroll by the arrows and the Page keys, whatever the window's size.
     /// A clean install (a newer version, the same again, an older one) is never started by Enter: a
     /// careful question, its yes saying what it does, the older backups' pruning said.
     #[test]
@@ -4155,6 +4156,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Enter is never a yes to a careful question (an import, the game's options put back): its No
+    /// has the keyboard, so Enter there is a no; its Yes is a click, or Tab and then Enter; and its
+    /// changes scroll by the arrows and the Page keys, whatever the window's size.
     #[test]
     fn a_careful_question_is_not_answered_yes_by_enter_and_its_changes_scroll_by_the_keys() {
         let (dir, mut app) = folder("careful");

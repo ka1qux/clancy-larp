@@ -127,7 +127,10 @@ impl App {
                 }
                 // A new version installed clean instead of over the folder (the update above is the usual way).
                 if new.is_some() {
-                    clean = ui.add_enabled_ui(ready && self.root.packaged, |ui| quiet_link(ui, self.t("b_clean_update"))).inner.on_hover_text(self.t("upd_clean_note")).clicked();
+                    // While its size is asked of the server: said, and not clicked again.
+                    let asking = self.clean_size_rx.is_some();
+                    let words = self.t(if asking { "b_clean_checking" } else { "b_clean_update" });
+                    clean = ui.add_enabled_ui(ready && self.root.packaged && !asking, |ui| quiet_link(ui, words)).inner.on_hover_text(self.t("upd_clean_note")).clicked();
                 }
             });
         });
