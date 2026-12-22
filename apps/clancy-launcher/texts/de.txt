@@ -741,6 +741,7 @@ reco = Empfohlene Einstellungen
 reco_cpu = Prozessor {0} ({1} Threads): Fußgänger und Verkehr bei {2}
 reco_game_default = Grafikoptionen des Spiels zurück auf Standard: {0}
 reco_int8 = DLSS INT8 ist experimentell: ein Paket von Dritten (146 MB), das erst nach seiner eigenen Frage heruntergeladen wird. Mit der Ray Reconstruction des Spiels haben andere Spieler etwa 31 auf 34 FPS auf RTX 20 und 30 gemessen.
+reco_int8_vram = Auf einer Karte mit 8 GB oder weniger kann die Ray Reconstruction mit DLSS INT8 mehr Videospeicher belegen: Das wurde nicht gemessen.
 reco_note = Für {0} ({1} GB), einen Bildschirm mit {2}x{3} bei {4} Hz und {5} GB RAM
 reco_ram = Unter 16 GB RAM: Schließen Sie beim Spielen andere Programme.
 reco_rr = Ray Reconstruction (DLSS)

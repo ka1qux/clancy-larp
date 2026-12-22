@@ -741,6 +741,7 @@ reco = Zalecane ustawienia
 reco_cpu = Procesor {0} ({1} wątków): piesi i ruch na {2}
 reco_game_default = Opcje graficzne gry z powrotem na wartości domyślne: {0}
 reco_int8 = DLSS INT8 jest eksperymentalny: pakiet zewnętrzny (146 MB), pobierany dopiero po jego własnym pytaniu. Z Ray Reconstruction gry inni gracze zmierzyli około 31 do 34 FPS na kartach RTX 20 i 30.
+reco_int8_vram = Na karcie z 8 GB lub mniej Ray Reconstruction z DLSS INT8 może zajmować więcej pamięci wideo: tego nie zmierzono.
 reco_note = Dla {0} ({1} GB), ekranu {2}x{3} przy {4} Hz i {5} GB RAM
 reco_ram = Poniżej 16 GB RAM: zamykaj inne programy podczas gry.
 reco_rr = Ray Reconstruction (DLSS)

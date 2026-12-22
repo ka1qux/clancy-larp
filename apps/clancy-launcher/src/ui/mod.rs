@@ -388,6 +388,8 @@ pub struct App {
     mods_view: Option<ModsView>,
     /// The page file's Administrator run (`reg.exe`), how it ended.
     pagefile_rx: Option<Receiver<pagefile::Outcome>>,
+    /// DLSS INT8 asked for (the suggestion) while its files were being checked: turned on once they are.
+    int8_pending: bool,
     /// The new version's zip size being asked for its clean update's question.
     clean_size_rx: Option<Receiver<(Release, u64)>>,
     /// Neural rendering's files here (read on a thread), that read under way, and its row to be turned
@@ -902,6 +904,7 @@ impl App {
             rtss: (None, false),
             mods_view: None,
             pagefile_rx: None,
+            int8_pending: false,
             clean_size_rx: None,
             neural: (None, None, false),
             neural_pick_rx: None,
@@ -2161,6 +2164,10 @@ impl App {
         // after its own question.
         if changes.iter().any(|(k, _)| *k == dlssint8::KEY) {
             notes.push_str(&format!("{}\n\n", self.t("reco_int8")));
+            // Its video memory with Ray Reconstruction was not measured on the smaller cards.
+            if hw.vram_gb > 0.0 && hw.vram_gb < 8.5 {
+                notes.push_str(&format!("{}\n\n", self.t("reco_int8_vram")));
+            }
         }
         // The card's memory and the PC's named as such: a bare "8 GB" beside the card was
         // read as the PC's RAM.
@@ -3245,6 +3252,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_pagefile();
+        self.poll_int8_on();
         self.poll_clean_size();
         self.poll_neural_pick();
         self.poll_memory();
@@ -3616,7 +3624,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
-        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
+        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.int8_pending || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -3785,17 +3793,29 @@ impl App {
         }
     }
 
-    /// The question for a version of the list: the update for a newer one; for an older one or
-    /// this one again, a clean install, with what stays, the backup's folder and, going back,
-    /// the risk of an older version reading newer files.
-    /// DLSS INT8 turned on: at once where its package is here and checked, else after its question
-    /// (who made it, where from, its size, the folder), which installs it and turns it on.
+    /// DLSS INT8 turned on: at once where its package is here and checked (each file's SHA-256, kept
+    /// as checked); where its files are still being checked, once they are ([`App::poll_int8_on`]);
+    /// never over files the launcher did not put there (said); else after its question (who made it,
+    /// where from, its size, the folder), which installs it and turns it on.
     pub(super) fn int8_on(&mut self) {
         let Some(layer) = self.root.layer.clone() else { return };
         let dir = dlssint8::folder(&layer);
-        if dlssint8::installed_cached(&dir) == Some(true) {
-            self.s.set(dlssint8::KEY, "on");
+        let st = dlssint8::state(&layer.bin);
+        if !st.foreign.is_empty() {
+            self.say(fmt(self.t("m_int8_foreign"), &[&st.foreign.join(", "), &dir.display().to_string()]), Kind::Warning);
             return;
+        }
+        match st.installed {
+            Some(true) => {
+                self.s.set(dlssint8::KEY, "on");
+                return;
+            }
+            // Its files being checked (a thread of their own): looked at again once they are.
+            None => {
+                self.int8_pending = true;
+                return;
+            }
+            Some(false) => {}
         }
         let mb = dlssint8::SIZE.div_ceil(1_000_000).to_string();
         // NVIDIA Streamline comes with it where its frame generation is asked for and it is not here.
@@ -3809,6 +3829,24 @@ impl App {
         self.ask_detail(ask, self.t("m_int8_av"), Kind::Question, Then::DlssInt8);
     }
 
+    /// DLSS INT8 asked for while its files were being checked: on (or its question) once they are.
+    fn poll_int8_on(&mut self) {
+        if !self.int8_pending {
+            return;
+        }
+        let Some(layer) = self.root.layer.clone() else {
+            self.int8_pending = false;
+            return;
+        };
+        if dlssint8::installed_cached(&dlssint8::folder(&layer)).is_some() {
+            self.int8_pending = false;
+            self.int8_on();
+        }
+    }
+
+    /// The question for a version of the list: the update for a newer one; for an older one or
+    /// this one again, a clean install, with what stays, the backup's folder and, going back,
+    /// the risk of an older version reading newer files.
     pub(super) fn ask_version(&mut self, l: &update::Listed) {
         if self.task.is_some() {
             return;

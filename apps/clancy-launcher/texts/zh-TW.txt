@@ -741,6 +741,7 @@ reco = 建議設定
 reco_cpu = 處理器 {0}（{1} 執行緒）：行人與交通 {2}
 reco_game_default = 遊戲畫質選項恢復預設：{0}
 reco_int8 = DLSS INT8 是實驗性功能：第三方套件（146 MB），只有在它自己的詢問之後才會下載。搭配遊戲的 Ray Reconstruction，其他玩家在 RTX 20 和 30 上測得約從 31 提升到 34 FPS。
+reco_int8_vram = 在顯示記憶體 8 GB 或更少的顯示卡上，Ray Reconstruction 搭配 DLSS INT8 可能佔用更多顯示記憶體：這一點尚未測量。
 reco_note = 適用於 {0}（{1} GB）、{2}x{3} {4} Hz 螢幕及 {5} GB 記憶體
 reco_ram = 記憶體不足 16 GB：遊玩時請關閉其他程式。
 reco_rr = Ray Reconstruction（DLSS）
