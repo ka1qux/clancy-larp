@@ -1017,11 +1017,11 @@ impl SrBackoff {
         if self.on { SR_IDLE_GRACE[self.step.min(SR_IDLE_GRACE.len() - 1)] } else { SR_RELEASE_HYSTERESIS }
     }
 
-    /// Whether the idle SR goes after `streak` RR frames in a row, the card's use at the
-    /// layer's target or past it (`card_tight`): a kept one only then, so that it never holds
-    /// memory the card is short of.
+    /// Whether the idle SR goes after `streak` RR frames in a row. With the card's use at the
+    /// layer's target or past it (`card_tight`), after [`SR_RELEASE_HYSTERESIS`] frames as
+    /// before, kept or in a long grace: it never holds memory the textures are short of.
     fn goes(&self, streak: u32, card_tight: bool) -> bool {
-        streak >= self.grace() && (!self.kept || card_tight)
+        if card_tight { streak >= SR_RELEASE_HYSTERESIS } else { streak >= self.grace() && !self.kept }
     }
 
     /// The idle SR went.
@@ -3791,8 +3791,9 @@ mod rr_sharpen_tests {
         b.let_go();
         assert_eq!(b.made(t0 + Duration::from_secs(50)), Some(SrRemade::Kept));
         assert!(!b.goes(u32::MAX, false));
-        assert!(b.goes(1800, true));
-        assert!(!b.goes(1799, true));
+        // Kept, with the card at its target: after 60 frames, as before.
+        assert!(b.goes(SR_RELEASE_HYSTERESIS, true));
+        assert!(!b.goes(SR_RELEASE_HYSTERESIS - 1, true));
         b.let_go();
         assert_eq!(b.made(t0 + Duration::from_secs(51)), None);
 
@@ -3804,6 +3805,10 @@ mod rr_sharpen_tests {
             assert_eq!(b.made(t0 + Duration::from_secs(s)), Some(want));
         }
         assert!(b.goes(1800, false));
+        // In the grace of 1,800, with the card at its target: after 60 frames.
+        assert!(!b.goes(SR_RELEASE_HYSTERESIS, false));
+        assert!(b.goes(SR_RELEASE_HYSTERESIS, true));
+        assert!(!b.goes(SR_RELEASE_HYSTERESIS - 1, true));
 
         // Off: as before.
         let mut b = SrBackoff::new(false);
