@@ -394,9 +394,29 @@ pub fn plan_curated(members: &[Member], c: &Curated) -> Result<Plan, String> {
         .iter()
         .map(|(rel, _)| {
             let name = c.members.iter().find(|(r, _)| r == rel).map_or_else(|| format!("{}{rel}", c.root), |(_, m)| m.clone());
+            if !rel.split('/').all(windows_part) {
+                return Err(format!("the list names a file Windows reads as another: {rel}"));
+            }
             members.iter().find(|m| m.name.replace('\\', "/") == name).map(|m| (m.name.clone(), rel.clone())).ok_or_else(|| format!("{name} is not in the package"))
         })
         .collect()
+}
+
+/// A folder's or file's name that Windows writes as itself: not empty, not ending in `.` or a
+/// space (Windows drops those: `vise.` is `vise`), no stream (`:`) nor character Windows refuses,
+/// and not a device's name (`CON`, `NUL`, `COM1`, ... with any extension).
+fn windows_part(part: &str) -> bool {
+    const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
+    let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_lowercase();
+    let numbered = |p: &str| {
+        stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '\u{b9}' | '\u{b2}' | '\u{b3}')))
+    };
+    !part.is_empty()
+        && !part.ends_with(['.', ' '])
+        && !part.chars().any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        && !DEVICES.contains(&stem.as_str())
+        && !numbered("com")
+        && !numbered("lpt")
 }
 
 /// A name never copied ([`NEVER_NAMES`], `xinput*.dll`) or of a kind that runs ([`NEVER_KINDS`]).
@@ -419,6 +439,10 @@ pub fn plan(members: &[Member]) -> Result<Plan, String> {
         }
         if name.starts_with('/') || name.contains(':') || name.split('/').any(|p| p == ".." || p == ".") {
             return Err(format!("the package has a file outside its folder: {name}"));
+        }
+        // A name Windows writes as another (`vise.` is `vise`), a device (`NUL`) or a stream.
+        if !name.split('/').all(windows_part) {
+            return Err(format!("the package has a file whose name Windows reads as another: {name}"));
         }
         // A name tar would read as an option or a pattern.
         if name.split('/').any(|p| p.starts_with(['-', '@'])) || name.contains(['*', '?', '[', ']']) {
@@ -1285,6 +1309,31 @@ mod tests {
         assert!(plan(&members(&["a.asi", "vise/vise_core.dll"])).is_err());
         assert!(plan(&members(&["a.asi", "VISE/plugins/x.asi"])).is_err());
         assert!(plan(&members(&["a.asi", "visea/x.txt", "vise.txt"])).is_ok(), "only the folder itself");
+        // Windows drops a name's last dots and spaces: `vise.` and `vise ` are written as `vise`.
+        for bad in ["x/vise./plugins/b.asi", "x/vise /plugins/b.asi", "x/vise. ./b.asi"] {
+            assert!(plan(&members(&["x/a.asi", bad])).is_err(), "{bad}");
+        }
+    }
+
+    /// Windows writes some names as another file or a device: a package with one is refused, in
+    /// any folder, whichever mod it is.
+    #[test]
+    fn a_name_windows_reads_as_another_is_refused() {
+        for bad in [
+            "a.asi.", "a.asi ", "dir./a.asi", "dir /a.asi", "NUL", "nul.txt/a.asi", "CON.asi", "aux", "PRN.ini", "com1.dll", "LPT9.asi", "COM\u{b9}.asi", "Con .txt",
+            "a.asi:zone", "a.asi::$DATA", "a<b.asi", "a|b.asi", "a\"b.asi", "a\u{1}b.asi", "a//b.asi",
+        ] {
+            assert!(plan(&members(&["ok.asi", bad])).is_err(), "{bad}");
+        }
+        for good in ["console.asi", "nullable/a.asi", "com10.asi", "lpt.asi", "aux1x.ini", ".hidden/a.asi", "a b/c d.asi", "v1.2/a.asi"] {
+            assert!(windows_part(good.rsplit('/').next().unwrap()) && good.split('/').all(windows_part), "{good}");
+        }
+        assert!(plan(&members(&["mod/a.asi", "mod/console/x.ini", "mod/com10/y.ini"])).is_ok());
+        for c in curated() {
+            for (rel, _) in &c.files {
+                assert!(rel.split('/').all(windows_part), "{}: {rel}", c.id);
+            }
+        }
     }
 
     #[test]
