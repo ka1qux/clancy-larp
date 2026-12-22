@@ -471,6 +471,8 @@ text and change nothing:
   benchmark	2
   autoconfig	1
   xess_mfg	1
+  xess_sr	1
+  vise	1
   ```
 
   `shader_threads`: `CLANCY_SHADER_THREADS`, the most threads that prepare
@@ -486,7 +488,11 @@ text and change nothing:
   `--scene`); `xess_mfg`:
   `CLANCY_XESS_FG` takes `3` and `4` on any card (Intel's limit lifted in
   memory, `CLANCY_XESS_FG_UNLOCK`), and the multiplier changes while the game
-  runs.
+  runs; `xess_sr`: `CLANCY_UPSCALER=xess`, Intel XeSS super
+  resolution on any card, from `libxess.dll` in `CLANCY_XESS_PATH`; `vise`:
+  VISE installed in `mods\vise\` is started by `clancy.exe` itself, without
+  its `xinput1_4.dll` (`CLANCY_VISE`; the layout in
+  [docs/controls-and-input.md](docs/controls-and-input.md)).
 - `clancy.exe preload-status [--data <dir>] [--cache <dir>]`: what a preload
   run (`CLANCY_PRELOAD=1`) would make, from the cache's files alone, in a few
   seconds and with no device (DXGI only lists the cards and their drivers).

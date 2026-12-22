@@ -1,0 +1,301 @@
+//! The Mods page's catalogue ([`crate::modstore`]): the community's mods, each installed by one
+//! click from its GitHub release (verified ones first), those installed from here with their
+//! signers and whether they use the network, updated or removed.
+
+use super::*;
+use crate::modstore;
+
+/// The catalogue's state: read on a thread of its own once the page is seen, the words searched
+/// for, how many are shown, and what the mods installed from here were looked at.
+#[derive(Default)]
+pub(super) struct ModStoreView {
+    rx: Option<Receiver<Result<Vec<modstore::Entry>, String>>>,
+    list: Option<Result<Vec<modstore::Entry>, String>>,
+    search: String,
+    shown: usize,
+    /// Each mod installed from here: its record, its files' signers, and whether one names a network
+    /// library (read again after an install or a removal).
+    installed: Option<Vec<Looked>>,
+    /// Their signers and network libraries being read (each library read whole, Windows asked of
+    /// its signature: not on the window's thread).
+    looking: Option<Receiver<Vec<Looked>>>,
+}
+
+/// A mod installed from here, looked at: its record, its files' signers, and whether one names a
+/// network library.
+type Looked = (modstore::Record, Vec<(String, String)>, bool);
+
+/// How many mods the list shows before "Show more".
+const PAGE: usize = 20;
+
+impl App {
+    /// The catalogue read where it was not: the tracker's flagged repositories, then the mods (where
+    /// the tracker cannot be read, only the verified mods are offered).
+    fn load_mcat(&mut self) {
+        if self.mcat.list.is_some() || self.mcat.rx.is_some() {
+            return;
+        }
+        // The tests draw the page with no network.
+        if cfg!(test) {
+            self.mcat.list = Some(Ok(Vec::new()));
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let tracker = clancy_net::text(modstore::TRACKER_URL).ok();
+            let answer = clancy_net::text(modstore::CATALOG_URL).map_err(|e| format!("{e:#}")).and_then(|mods| {
+                let flagged = tracker.as_deref().map(modstore::flagged).unwrap_or_default();
+                let list = modstore::catalog(&mods, &flagged).ok_or_else(|| "the catalogue could not be read".to_owned())?;
+                Ok(if tracker.is_some() { list } else { list.into_iter().filter(|e| e.verified).collect() })
+            });
+            let _ = tx.send(answer);
+        });
+        self.mcat.rx = Some(rx);
+    }
+
+    fn poll_mcat(&mut self) {
+        if let Some(rx) = &self.mcat.rx {
+            match rx.try_recv() {
+                Ok(answer) => {
+                    self.mcat.list = Some(answer);
+                    self.mcat.rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.mcat.list = Some(Err("the catalogue's thread ended without an answer".to_owned()));
+                    self.mcat.rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    /// The mods installed from here: their records at once, their signers and network libraries read
+    /// on a thread of their own once (again after a change), shown when read.
+    fn mcat_installed(&mut self, layer: &paths::Layer) -> Vec<Looked> {
+        if let Some(rx) = &self.mcat.looking
+            && let Ok(v) = rx.try_recv()
+        {
+            self.mcat.installed = Some(v);
+            self.mcat.looking = None;
+        }
+        if let Some(v) = &self.mcat.installed {
+            return v.clone();
+        }
+        let records = modstore::installed(&layer.home);
+        if self.mcat.looking.is_none() {
+            let (tx, rx) = channel();
+            let (mods, list) = (mods::main_dir(layer), records.clone());
+            std::thread::spawn(move || {
+                let looked: Vec<Looked> = list
+                    .into_iter()
+                    .map(|r| {
+                        let (signers, network) = modstore::looked_at(&mods, &r);
+                        (r, signers, network)
+                    })
+                    .collect();
+                let _ = tx.send(looked);
+            });
+            self.mcat.looking = Some(rx);
+        }
+        records.into_iter().map(|r| (r, Vec::new(), false)).collect()
+    }
+
+    /// The catalogue's group of the Mods page.
+    pub(super) fn catalog_group(&mut self, ui: &mut egui::Ui, layer: &paths::Layer) {
+        self.load_mcat();
+        self.poll_mcat();
+        head(ui, self.t("grp_mod_catalog"), false);
+        self.foot(ui, "mcat_intro");
+        self.foot(ui, "mcat_keys_note");
+        let installed = self.mcat_installed(layer);
+        let list = match &self.mcat.list {
+            Some(Ok(list)) => list.clone(),
+            Some(Err(e)) => {
+                let e = e.clone();
+                if banner_action(ui, &fmt(self.t("mcat_failed_list"), &[&e]), true, Some(self.t("b_retry"))) {
+                    self.mcat.list = None;
+                }
+                return;
+            }
+            None => {
+                ui.label(RichText::new(self.t("mcat_loading")).color(c::SUB));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                return;
+            }
+        };
+        let busy = self.task.is_some();
+        // Installed from here: what each is, and Update or Remove.
+        for (rec, signers, network) in &installed {
+            let entry = list.iter().find(|e| e.id == rec.id);
+            let name = entry.map_or(rec.id.as_str(), |e| e.name.as_str());
+            let signed: Vec<String> = signers.iter().map(|(f, by)| if by.is_empty() { fmt(self.t("mcat_unsigned"), &[f]) } else { fmt(self.t("mcat_signed"), &[f, by]) }).collect();
+            let mut note = format!("{} · {}\n{}", rec.repo, rec.tag, signed.join(" · "));
+            if *network {
+                note = format!("{note}\n{}", self.t("mcat_network_found"));
+            }
+            for (key, other) in clashes(&rec.id, installed.iter().map(|(r, _, _)| r.id.as_str())) {
+                let other = list.iter().find(|e| e.id == other).map_or(other, |e| e.name.as_str());
+                note = format!("{note}\n{}", fmt(self.t("mcat_clash"), &[key, other]));
+            }
+            let newer = entry.filter(|e| !e.tag.is_empty() && e.tag != rec.tag && !e.verified).or(entry.filter(|e| e.verified && modstore::curated_of(&e.id).is_some_and(|c| c.tag != rec.tag)));
+            let mut act = None;
+            store_row(ui, name, &note, |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if button(ui, self.t("b_remove"), false, 0.0, 30.0).clicked() {
+                        act = Some(false);
+                    }
+                    if newer.is_some() && button(ui, self.t("b_update_mod"), false, 0.0, 30.0).clicked() {
+                        act = Some(true);
+                    }
+                });
+            });
+            match act {
+                Some(true) => {
+                    if let Some(e) = newer.cloned() {
+                        self.ask_install(&e, &list, &installed);
+                    }
+                }
+                Some(false) => self.mod_work(Work::ModRemove(rec.id.clone())),
+                None => {}
+            }
+        }
+        // The search, then the list: verified first.
+        let hint = self.t("mcat_search");
+        ui.add_sized(vec2(ui.available_width().min(420.0), 30.0), egui::TextEdit::singleline(&mut self.mcat.search).hint_text(hint).font(body()).margin(vec2(10.0, 6.0)));
+        ui.add_space(6.0);
+        let words = self.mcat.search.to_lowercase();
+        let found: Vec<&modstore::Entry> = list
+            .iter()
+            .filter(|e| !installed.iter().any(|(r, _, _)| r.id == e.id))
+            .filter(|e| words.is_empty() || format!("{} {} {}", e.name, e.description, e.category).to_lowercase().contains(&words))
+            .collect();
+        if self.mcat.shown == 0 {
+            self.mcat.shown = PAGE;
+        }
+        let mut ask: Option<modstore::Entry> = None;
+        for e in found.iter().take(self.mcat.shown) {
+            let trust = match (e.verified, modstore::TRIED.contains(&e.id.as_str())) {
+                (true, true) => "mcat_verified",
+                (true, false) => "mcat_verified_untried",
+                _ => "mcat_unverified",
+            };
+            let mut tags = vec![self.t(trust).to_owned(), e.category.clone()];
+            if !e.licence.is_empty() {
+                tags.push(e.licence.clone());
+            }
+            // A verified mod's release is the one fixed here, not the catalogue's last.
+            let tag = modstore::curated_of(&e.id).filter(|_| e.verified).map_or(e.tag.as_str(), |c| c.tag.as_str());
+            if !tag.is_empty() {
+                tags.push(tag.to_owned());
+            }
+            if e.works.1 > 0 {
+                tags.push(fmt(self.t("mcat_works"), &[&e.works.0.to_string(), &e.works.1.to_string()]));
+            }
+            if e.network_said {
+                tags.push(self.t("mcat_network_said").to_owned());
+            }
+            let description: String = e.description.chars().take(180).collect();
+            let note = format!("{}\n{description}", tags.join(" · "));
+            store_row(ui, &e.name, &note, |ui| {
+                if e.redundant {
+                    ui.label(RichText::new(self.t("mcat_redundant")).color(c::SUB));
+                } else if e.incompatible {
+                    ui.label(RichText::new(self.t("mcat_incompatible")).color(c::SUB));
+                } else if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_install"), e.verified, 0.0, 30.0)).inner.clicked() {
+                    ask = Some((*e).clone());
+                }
+            });
+        }
+        if found.len() > self.mcat.shown && button(ui, self.t("b_list_next"), false, 0.0, 30.0).clicked() {
+            self.mcat.shown += PAGE;
+        }
+        if let Some(e) = ask {
+            self.ask_install(&e, &list, &installed);
+        }
+    }
+
+    /// Install asked: what it is said (third-party code, not looked at; a verified mod's tag), and
+    /// the mods it needs, installed with it when the player says yes.
+    fn ask_install(&mut self, e: &modstore::Entry, list: &[modstore::Entry], installed: &[Looked]) {
+        let needed: Vec<modstore::Entry> = modstore::needs(e, list).into_iter().filter(|id| !installed.iter().any(|(r, _, _)| &r.id == id)).filter_map(|id| list.iter().find(|x| x.id == id).cloned()).collect();
+        let mut text = if e.verified {
+            let tag = modstore::curated_of(&e.id).map_or("", |c| c.tag.as_str());
+            fmt(self.t("mcat_ask_verified"), &[&e.name, tag])
+        } else {
+            fmt(self.t("mcat_ask_unverified"), &[&e.name, &e.repo])
+        };
+        if e.network_said {
+            text = format!("{text}\n\n{}", self.t("mcat_ask_network"));
+        }
+        let ids = installed.iter().map(|(r, _, _)| r.id.as_str()).chain(std::iter::once(e.id.as_str()));
+        for (key, other) in clashes(&e.id, ids) {
+            let other = list.iter().find(|x| x.id == other).map_or(other, |x| x.name.as_str());
+            text = format!("{text}\n\n{}", fmt(self.t("mcat_clash"), &[key, other]));
+        }
+        if !needed.is_empty() {
+            let names: Vec<&str> = needed.iter().map(|n| n.name.as_str()).collect();
+            text = format!("{text}\n\n{}", fmt(self.t("mcat_ask_needs"), &[&names.join(", ")]));
+        }
+        let mut all = needed;
+        all.push(e.clone());
+        self.ask(text, Kind::Warning, Then::ModInstall(all));
+    }
+
+    /// An install or a removal started, never with this folder's game open (its files are in use).
+    pub(super) fn mod_work(&mut self, work: Work) {
+        if self.game_running_here() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        self.start_task(work);
+    }
+
+    /// An install or a removal ended: the lists read again, and what was done said.
+    pub(super) fn mod_work_done(&mut self, work: &Work, result: Result<Vec<String>, String>) {
+        self.mcat.installed = None;
+        self.mcat.looking = None;
+        self.mods_view = None;
+        match (work, result) {
+            (Work::ModInstall(entries), Ok(keys)) => {
+                let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                let mut text = fmt(self.t("mcat_done"), &[&names.join(", ")]);
+                if !keys.is_empty() {
+                    text = format!("{text}\n\n{}", fmt(self.t("mcat_keys_written"), &[&keys.join(", ")]));
+                }
+                self.say(text, Kind::Info);
+            }
+            (Work::ModRemove(_), Ok(files)) => self.say(fmt(self.t("mcat_removed"), &[&files.len().to_string()]), Kind::Info),
+            (_, Err(e)) => self.say(fmt(self.t("mcat_failed"), &[&e]), Kind::Warning),
+            _ => {}
+        }
+    }
+}
+
+/// The keys `id` takes that another installed mod takes too: `(key, that mod)`.
+fn clashes<'a>(id: &str, installed: impl Iterator<Item = &'a str> + Clone) -> Vec<(&'static str, &'static str)> {
+    modstore::CLASHES
+        .iter()
+        .filter_map(|(a, b, key)| {
+            let other = if *a == id { b } else if *b == id { a } else { return None };
+            installed.clone().any(|i| i == *other).then_some((*key, *other))
+        })
+        .collect()
+}
+
+/// A row of the catalogue: its name and note on the left, its buttons on the right (not one of the
+/// pages' rows the search finds: the list is the network's).
+fn store_row(ui: &mut egui::Ui, title: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(c::FIELD).corner_radius(CornerRadius::same(R_MD)).inner_margin(egui::Margin::same(SP_MD as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let words = (ui.available_width() - 160.0).max(200.0);
+            ui.vertical(|ui| {
+                ui.set_width(words);
+                ui.label(RichText::new(title).strong().color(c::TEXT));
+                ui.label(RichText::new(note).font(desc()).color(c::SUB));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), control);
+        });
+    });
+    ui.add_space(4.0);
+}

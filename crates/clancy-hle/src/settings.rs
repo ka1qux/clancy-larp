@@ -542,7 +542,7 @@ fn env_with(
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" => Some(4.0),
             "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
@@ -594,6 +594,8 @@ fn env_with(
         }
         // The words `clancy_gpu`'s FSR 4 model takes, `auto` its own pick (0).
         Target::Fsr4Model => fsr4_model_value(&text),
+        // The pass's words (`off`, `notch`, `temporal`, `on`) or their numbers.
+        Target::DlssStabilise => clancy_gpu::stabilise::Mode::of_text(&text).map(|m| f64::from(m as u8)),
         Target::TitleDenoisers => match text.trim().to_ascii_lowercase().as_str() {
             "on" | "1" | "true" | "yes" => Some(0.0),
             "reflections" => Some(1.0),
@@ -604,7 +606,7 @@ fn env_with(
         // Nits, any number of the variable's range (`clancy_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
-        Target::WeatherFix => match text.trim().to_ascii_lowercase().as_str() {
+        Target::WeatherFix | Target::UltrawideMenus => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -689,6 +691,7 @@ pub(super) fn hidden(def: &Setting) -> bool {
     match def.target {
         Target::Fsr4Model => !clancy_gpu::fsr::fsr4_model_offered(),
         Target::FsrRayRegen => !clancy_gpu::rayregen::offered(),
+        Target::DlssStabilise => !clancy_gpu::stabilise::offered(),
         _ => false,
     }
 }
@@ -728,6 +731,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DlssRr => clancy_gpu::dlssd::set(value == Some(1.0)),
         Target::FsrRayRegen => clancy_gpu::rayregen::set(value == Some(1.0)),
         Target::Fsr4Model => clancy_gpu::fsr::ask_fsr4_model(value.map(|v| v as u32)),
+        Target::DlssStabilise => clancy_gpu::stabilise::ask(clancy_gpu::stabilise::Mode::of_value(value)),
         Target::TitleDenoisers => {
             TITLE_DENOISERS.store(value.map_or(0, |v| (v as u32).min(3)), Ordering::Relaxed);
         }
@@ -741,6 +745,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrPeakNits => clancy_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
         Target::HudPlacement => clancy_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => clancy_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
+        Target::UltrawideMenus => clancy_gpu::hud_layout::ask_wide_menus(value),
         Target::FrameGenerator => clancy_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => clancy_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => clancy_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
@@ -797,6 +802,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "int8-rdna2" => Some("menu.choice.fsr4_int8_rdna2"),
         "lite" => Some("menu.choice.fsr4_lite"),
         "xess" if target == Target::FrameGenerator => Some("menu.choice.xess"),
+        "notch" => Some("menu.choice.stabilise_notch"),
+        "temporal" => Some("menu.choice.stabilise_temporal"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| clancy_core::i18n::text(k).to_owned())
@@ -814,9 +821,11 @@ fn ours_status(target: Target) -> String {
         Target::DlssRr => clancy_gpu::dlssd::status(),
         Target::FsrRayRegen => clancy_gpu::rayregen::status(),
         Target::Fsr4Model => clancy_gpu::fsr::fsr4_model_status(),
+        Target::DlssStabilise => clancy_gpu::stabilise::status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
-        Target::HudPlacement | Target::HudScale => String::new(),
+        Target::HudPlacement | Target::HudScale => clancy_gpu::hud_layout::hud_rows_status(),
+        Target::UltrawideMenus => clancy_gpu::hud_layout::wide_menus_status(),
         Target::FrameGenerator => {
             let said = clancy_gpu::dlssfg::status();
             let hint = clancy_gpu::dlssfg::xess_hint();
@@ -1627,10 +1636,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DlssRr
             | Target::FsrRayRegen
             | Target::Fsr4Model
+            | Target::DlssStabilise
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::UltrawideMenus
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -1695,10 +1706,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DlssRr
             | Target::FsrRayRegen
             | Target::Fsr4Model
+            | Target::DlssStabilise
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::UltrawideMenus
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
