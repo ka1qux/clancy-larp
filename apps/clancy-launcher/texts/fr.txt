@@ -656,6 +656,7 @@ st_rebar = Resizable BAR
 st_sdl = SDL3 (autres manettes)
 st_streamline = NVIDIA Streamline
 st_xess = Génération d'images Intel XeSS, facultatif
+start_failed = Le launcher de Clancy n'a pas pu ouvrir sa fenêtre : le pilote graphique ne lui a donné ni OpenGL ni Direct3D 12.\nMettez à jour le pilote graphique depuis le site du fabricant de la carte. Sur un bureau à distance ou une machine virtuelle, ouvrez-le sur le PC lui-même.\nCe qui a été essayé est dans {0}.
 store_owned_hint = ex. : 9NBLGGH4R2V6, 9P1234567890
 store_owned_note = IDs Store supplémentaires, séparés par des virgules, considérés comme possédés hors ligne (CLANCY_OWNED). Les IDs demandés sont dans play.log
 store_owned_title = IDs Store supplémentaires

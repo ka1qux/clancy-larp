@@ -978,7 +978,7 @@ impl App {
         matches!(self.lang, Lang::ZhCn | Lang::ZhTw)
     }
 
-    fn lang_of(code: &str) -> Lang {
+    pub(crate) fn lang_of(code: &str) -> Lang {
         Lang::from_code(code).unwrap_or_else(|| {
             use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
             // SAFETY: a plain query.
@@ -3498,6 +3498,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::startfail::frame();
         let ctx = ui.ctx().clone();
         self.first_frames(&ctx);
         self.poll(&ctx);

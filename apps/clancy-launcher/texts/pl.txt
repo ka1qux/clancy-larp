@@ -656,6 +656,7 @@ st_rebar = Resizable BAR
 st_sdl = SDL3 (inne kontrolery)
 st_streamline = NVIDIA Streamline
 st_xess = Generowanie klatek Intel XeSS, opcjonalne
+start_failed = Launcher Clancy nie mógł otworzyć okna: sterownik grafiki nie udostępnił ani OpenGL, ani Direct3D 12.\nZaktualizuj sterownik grafiki ze strony producenta karty. Na pulpicie zdalnym lub w maszynie wirtualnej otwórz go na samym komputerze.\nTo, co próbowano, jest w {0}.
 store_owned_hint = np.: 9NBLGGH4R2V6, 9P1234567890
 store_owned_note = Dodatkowe identyfikatory Store oddzielone przecinkami, traktowane offline jako posiadane (CLANCY_OWNED). Sprawdzane identyfikatory są w play.log
 store_owned_title = Dodatkowe identyfikatory Store

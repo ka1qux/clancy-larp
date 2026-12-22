@@ -10,5 +10,9 @@ fn main() {
     if windows_msvc {
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
         println!("cargo:rustc-link-arg-bins={dir}\\assets\\clancy-icon.res");
+        // DXGI loaded only when the window is drawn by Direct3D 12 (`startfail`, from Windows'
+        // own folder): an OpenGL window, as every launcher before 2.0 had, loads nothing more.
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:dxgi.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
 }
