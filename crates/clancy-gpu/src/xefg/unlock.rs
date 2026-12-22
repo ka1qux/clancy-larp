@@ -24,6 +24,15 @@ pub(super) fn enabled() -> bool {
     allowed(std::env::var("CLANCY_XESS_FG_UNLOCK").ok().as_deref())
 }
 
+/// `CLANCY_XESS_FG_RING2`: off unless turned on (`1`, `on`, `true`, `yes`).
+pub(super) fn ring2() -> bool {
+    asked_on(std::env::var("CLANCY_XESS_FG_RING2").ok().as_deref())
+}
+
+fn asked_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 fn allowed(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -91,6 +100,20 @@ const SITES: [Site; 3] = [
     Site { name: "the model of 2x kept", rva: 0x1a_5de4, before: &[0x74, 0x09], after: &[0xeb, 0x06], count: None },
 ];
 
+/// With `CLANCY_XESS_FG_RING2`: the entries of the ring of generated pictures, one to two. With one, the generation of
+/// a title's frame (and the title's work the card has after it) waits until the frame before has been shown, its
+/// last picture included; with the pictures paced, that is later than the card could. With two it fills the other
+/// entry meanwhile; each entry still waits until its own pictures were shown. lea rbx, [r15+108h] / mov qword ptr
+/// [rbx+8], 1: the count the ring is made with, which every use of it reads (the per-frame `div qword ptr
+/// [r13+110h]`, the only one in the code, was checked against the file).
+const RING: Site = Site {
+    name: "the ring of generated pictures",
+    rva: 0x20_7928,
+    before: &[0x49, 0x8d, 0x9f, 0x08, 0x01, 0, 0, 0x48, 0xc7, 0x43, 0x08, 1, 0, 0, 0],
+    after: &[0x49, 0x8d, 0x9f, 0x08, 0x01, 0, 0, 0x48, 0xc7, 0x43, 0x08, 2, 0, 0, 0],
+    count: None,
+};
+
 /// What has to be as known and is not written: limits that hold [`MOST`] or more already. (In the frame generation
 /// library: mov ebx, 3. In the latency library: cmp ebx, 3 / jbe.)
 const HELD_FG: Site = Site { name: "the default ceiling", rva: 0x1a_517d, before: &[0xbb, 3, 0, 0, 0], after: &[], count: Some(1) };
@@ -102,8 +125,8 @@ const OTHERS_MOST: u8 = 5;
 /// How the limit stands after [`raise`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Raised {
-    /// Written here.
-    Ours,
+    /// Written here, with the ring of two entries or not.
+    Ours(bool),
     /// Another tool had raised it to this many generated frames, and whether it kept the model of 2x: nothing was
     /// written.
     Others(u32, bool),
@@ -122,8 +145,8 @@ fn raised_to(site: &Site, bytes: &[u8]) -> Option<u8> {
     (same && (2..=OTHERS_MOST).contains(&bytes[at])).then(|| bytes[at])
 }
 
-/// The limit lifted in `fg`, all places or none.
-fn raise(fg: &mut dyn Image, xell: &dyn Image) -> Result<Raised, String> {
+/// The limit lifted in `fg`, with the ring of two entries if `ring`: all places or none.
+fn raise(fg: &mut dyn Image, xell: &dyn Image, ring: bool) -> Result<Raised, String> {
     let unknown = |site: &Site, bytes: &[u8]| format!("{} at {:#x} is not as known: {bytes:02x?}", site.name, site.rva);
     // The limits that stay: Intel's own, or what another tool made of them.
     let mut changed = None;
@@ -150,7 +173,14 @@ fn raise(fg: &mut dyn Image, xell: &dyn Image) -> Result<Raised, String> {
     if let Some((site, bytes)) = SITES.iter().zip(&now).find(|(s, b)| b.as_slice() != s.before) {
         return Err(unknown(site, bytes));
     }
-    for (i, site) in SITES.iter().enumerate() {
+    let sites: Vec<&Site> = SITES.iter().chain(ring.then_some(&RING)).collect();
+    if ring {
+        let bytes = fg.read(RING.rva, RING.before.len())?;
+        if bytes != RING.before {
+            return Err(unknown(&RING, &bytes));
+        }
+    }
+    for (i, site) in sites.iter().enumerate() {
         let wrote = fg.write(site.rva, site.after).and_then(|()| {
             let back = fg.read(site.rva, site.after.len())?;
             if back == site.after { Ok(()) } else { Err(format!("read back as {back:02x?}")) }
@@ -158,7 +188,7 @@ fn raise(fg: &mut dyn Image, xell: &dyn Image) -> Result<Raised, String> {
         if let Err(why) = wrote {
             // This one too: it may have been written before what failed (the protection, the reading back).
             let mut left = Vec::new();
-            for done in SITES[..=i].iter().rev() {
+            for done in sites[..=i].iter().rev() {
                 let intact = |fg: &dyn Image| fg.read(done.rva, done.before.len()).is_ok_and(|b| b == done.before);
                 if !intact(fg) {
                     let _ = fg.write(done.rva, done.before);
@@ -171,7 +201,7 @@ fn raise(fg: &mut dyn Image, xell: &dyn Image) -> Result<Raised, String> {
             return Err(format!("{} could not be written ({why}); {undone}", site.name));
         }
     }
-    Ok(Raised::Ours)
+    Ok(Raised::Ours(ring))
 }
 
 /// A module loaded in the process.
@@ -283,11 +313,11 @@ impl Image for Module {
 
 /// Lifts the limit in the loaded `libxess_fg.dll` (`fg`), its latency library `xell` beside it. Before either has a
 /// context.
-pub(super) fn apply(fg: *mut c_void, xell: *mut c_void) -> Result<Raised, String> {
+pub(super) fn apply(fg: *mut c_void, xell: *mut c_void, ring: bool) -> Result<Raised, String> {
     let (mut fg, xell) = (Module(fg.cast()), Module(xell.cast()));
     fg.check(&FG)?;
     xell.check(&XELL)?;
-    raise(&mut fg, &xell)
+    raise(&mut fg, &xell, ring)
 }
 
 #[cfg(test)]
@@ -336,7 +366,7 @@ mod tests {
     }
 
     fn intel() -> (Fake, Fake) {
-        (Fake::of(&[&SITES[0], &SITES[1], &SITES[2], &HELD_FG]), Fake::of(&[&HELD_XELL]))
+        (Fake::of(&[&SITES[0], &SITES[1], &SITES[2], &HELD_FG, &RING]), Fake::of(&[&HELD_XELL]))
     }
 
     #[test]
@@ -351,14 +381,17 @@ mod tests {
         }
         assert!(allowed(None) && allowed(Some("1")) && allowed(Some("")));
         assert!(!allowed(Some("0")) && !allowed(Some(" OFF ")) && !allowed(Some("no")) && !allowed(Some("false")));
+        assert!(!asked_on(None) && !asked_on(Some("")) && !asked_on(Some("0")) && !asked_on(Some("off")));
+        assert!(asked_on(Some("1")) && asked_on(Some(" On ")) && asked_on(Some("yes")));
     }
 
     #[test]
     fn the_known_library_is_raised_at_each_place_and_nowhere_else() {
         let (mut fg, xell) = intel();
         let was = fg.clone();
-        assert_eq!(raise(&mut fg, &xell), Ok(Raised::Ours));
+        assert_eq!(raise(&mut fg, &xell, false), Ok(Raised::Ours(false)));
         assert_eq!(fg.writes, SITES.len());
+        assert_eq!(fg.read(RING.rva, RING.before.len()).unwrap(), RING.before, "the ring is left alone unless asked");
         for s in &SITES {
             assert_eq!(fg.read(s.rva, s.after.len()).unwrap(), s.after, "{}", s.name);
             assert_eq!(s.before.len(), s.after.len());
@@ -374,24 +407,50 @@ mod tests {
             let (mut fg, xell) = intel();
             fg.put(rva + len - 1, &[0x99]);
             let was = fg.clone();
-            assert!(raise(&mut fg, &xell).is_err(), "{rva:#x}");
+            assert!(raise(&mut fg, &xell, true).is_err(), "{rva:#x}");
             assert_eq!(fg, was, "{rva:#x}");
         }
         let (mut fg, mut xell) = intel();
         xell.put(HELD_XELL.rva + 2, &[1]);
         let was = fg.clone();
-        assert!(raise(&mut fg, &xell).is_err());
+        assert!(raise(&mut fg, &xell, true).is_err());
         assert_eq!(fg, was);
     }
 
     #[test]
+    fn the_ring_of_two_is_one_byte_more_written_with_the_rest_or_not_at_all() {
+        let (mut fg, xell) = intel();
+        let was = fg.clone();
+        assert_eq!(raise(&mut fg, &xell, true), Ok(Raised::Ours(true)));
+        assert_eq!(fg.writes, SITES.len() + 1);
+        assert_eq!(fg.read(RING.rva, RING.after.len()).unwrap(), RING.after);
+        let changed = fg.bytes.iter().filter(|(a, b)| was.bytes[a] != **b).count();
+        assert_eq!(changed, 5);
+        assert_eq!(RING.before.iter().zip(RING.after).filter(|(a, b)| a != b).count(), 1);
+        // Not as known: nothing at all is written, the limit neither.
+        let (mut fg, xell) = intel();
+        fg.put(RING.rva + 11, &[3]);
+        let was = fg.clone();
+        assert!(raise(&mut fg, &xell, true).is_err());
+        assert_eq!(fg, was);
+        // Its write fails: everything is put back.
+        for wrote in [false, true] {
+            let (mut fg, xell) = intel();
+            let was = fg.bytes.clone();
+            fg.fails = Some((SITES.len() + 1, wrote));
+            assert!(raise(&mut fg, &xell, true).unwrap_err().contains("everything put back"));
+            assert_eq!(fg.bytes, was);
+        }
+    }
+
+    #[test]
     fn a_failed_write_puts_every_place_back() {
-        for n in 1..=SITES.len() {
+        for n in 1..=SITES.len() + 1 {
             for wrote in [false, true] {
                 let (mut fg, xell) = intel();
                 let was = fg.bytes.clone();
                 fg.fails = Some((n, wrote));
-                let why = raise(&mut fg, &xell).unwrap_err();
+                let why = raise(&mut fg, &xell, true).unwrap_err();
                 assert!(why.contains("everything put back"), "{why}");
                 assert_eq!(fg.bytes, was, "write {n}, written before failing: {wrote}");
             }
@@ -409,18 +468,18 @@ mod tests {
                 fg.put(SITES[2].rva, SITES[2].after);
             }
             xell.put(HELD_XELL.rva + 2, &[theirs]);
-            assert_eq!(raise(&mut fg, &xell), Ok(Raised::Others(u32::from(theirs), model_kept)));
+            assert_eq!(raise(&mut fg, &xell, true), Ok(Raised::Others(u32::from(theirs), model_kept)));
             assert_eq!(fg.writes, 0);
         }
         // One of the two limits only: not a state to build on.
         let (mut fg, xell) = intel();
         fg.put(SITES[0].rva + 6, &[5]);
-        assert!(raise(&mut fg, &xell).is_err());
+        assert!(raise(&mut fg, &xell, true).is_err());
         assert_eq!(fg.writes, 0);
         // Nor is a ceiling of another's with Intel's own two limits.
         let (mut fg, xell) = intel();
         fg.put(HELD_FG.rva + 1, &[2]);
-        assert!(raise(&mut fg, &xell).is_err());
+        assert!(raise(&mut fg, &xell, true).is_err());
         assert_eq!(fg.writes, 0);
     }
 
@@ -450,7 +509,7 @@ mod tests {
         assert!(m.write(0, &[0]).is_err());
         // Nor is it the known library.
         assert!(m.check(&FG).is_err());
-        assert!(apply(module, module).is_err());
+        assert!(apply(module, module, true).is_err());
     }
 
     /// The places against the files themselves, read and never loaded: `CLANCY_TEST_XESS_DIR` names a folder with the
@@ -460,7 +519,7 @@ mod tests {
     fn the_places_are_in_intels_files() {
         let dir = std::path::PathBuf::from(std::env::var_os("CLANCY_TEST_XESS_DIR").expect("CLANCY_TEST_XESS_DIR"));
         let u32_at = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
-        for (build, sites) in [(&FG, vec![&SITES[0], &SITES[1], &SITES[2], &HELD_FG]), (&XELL, vec![&HELD_XELL])] {
+        for (build, sites) in [(&FG, vec![&SITES[0], &SITES[1], &SITES[2], &HELD_FG, &RING]), (&XELL, vec![&HELD_XELL])] {
             let path = dir.join(build.name);
             assert_eq!(crate::dlssint8::sha256_file(&path).as_deref(), Some(build.sha256));
             let d = std::fs::read(&path).unwrap();
@@ -472,6 +531,37 @@ mod tests {
             for s in sites {
                 let at = s.rva - rva + raw;
                 assert_eq!(&d[at..at + s.before.len()], s.before, "{}: {}", build.name, s.name);
+            }
+            if build.name != FG.name {
+                continue;
+            }
+            // The ring: its bytes are there once, its count is the one the per-frame index reads (once), and no base
+            // relocation falls in the byte written.
+            let text = &d[raw..raw + u32_at(&d, first + 8) as usize];
+            let count = |needle: &[u8]| text.windows(needle.len()).filter(|w| *w == needle).count();
+            assert_eq!(count(&RING.before[..15]), 1);
+            assert_eq!(count(&[0x49, 0xf7, 0xb5, 0x10, 0x01, 0, 0]), 1);
+            let sections = usize::from(u16::from_le_bytes([d[nt + 6], d[nt + 7]]));
+            let file_of = |at: usize| {
+                (0..sections).map(|i| first + 40 * i).find_map(|h| {
+                    let (va, size, raw) = (u32_at(&d, h + 12) as usize, u32_at(&d, h + 8) as usize, u32_at(&d, h + 20) as usize);
+                    (va..va + size).contains(&at).then(|| at - va + raw)
+                })
+            };
+            let (relocs, size) = (u32_at(&d, nt + 24 + 112 + 5 * 8) as usize, u32_at(&d, nt + 24 + 112 + 5 * 8 + 4) as usize);
+            let (mut at, written) = (file_of(relocs).unwrap(), RING.rva + 11);
+            let end = at + size;
+            while at + 8 <= end {
+                let (page, block) = (u32_at(&d, at) as usize, u32_at(&d, at + 4) as usize);
+                assert!(block >= 8);
+                for e in (at + 8..at + block).step_by(2) {
+                    let entry = usize::from(u16::from_le_bytes([d[e], d[e + 1]]));
+                    if entry >> 12 != 0 {
+                        let place = page + (entry & 0xfff);
+                        assert!(place + 8 <= written || place > written, "a relocation at {place:#x}");
+                    }
+                }
+                at += block;
             }
         }
     }

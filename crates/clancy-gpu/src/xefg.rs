@@ -238,7 +238,7 @@ fn load() -> Result<Api, String> {
     // Before either library has a context.
     let vendor = crate::host::host().and_then(|h| h.vendor());
     if unlock::needed(asked(), vendor.is_none_or(|v| v == INTEL), unlock::enabled()) {
-        let _ = UNLOCK.set(unlock::apply(fg, xell));
+        let _ = UNLOCK.set(unlock::apply(fg, xell, unlock::ring2()));
     }
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a terminated name.
@@ -437,8 +437,9 @@ pub(crate) fn swap_chain(
     let lifted = match UNLOCK.get() {
         Some(Ok(raised)) => {
             let most = match raised {
-                unlock::Raised::Ours => {
+                unlock::Raised::Ours(ring) => {
                     tracing::info!(
+                        ring_of_two = ring,
                         "XeSS frame generation: Intel's limit of 2x on this card lifted in memory, up to {}x (Intel's library altered in this process only, its file untouched; CLANCY_XESS_FG_UNLOCK=0 leaves it as it is)",
                         unlock::MOST + 1
                     );
@@ -920,7 +921,7 @@ pub(crate) fn tag(
         motion_scale: input.vectors_scale,
         reset_history: u32::from(input.reset || !ran),
         // Known where the pace is ours; 0: not given.
-        frame_render_time: if r.paces && r.multiplier > 2 { r.frame_ms } else { 0.0 },
+        frame_render_time: if r.paces && r.multiplier > 1 { r.frame_ms } else { 0.0 },
     };
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
@@ -993,8 +994,9 @@ pub(crate) fn before_present() {
     let Some(api) = api() else { return };
     settle(r);
     let each = if r.enabled && r.tagged { r.multiplier } else { 1 };
-    // 2x is Intel's own pace.
-    r.frame_ms = pace::presents(&mut r.rhythm, each, r.paces && each > 2);
+    // Where the limit was lifted, 2x too: there the library no longer paces its one generated frame (it came right
+    // before the title's in the game: half the steps under 1 ms at 2x, chosen from the menu in a run made for 4x).
+    r.frame_ms = pace::presents(&mut r.rhythm, each, r.paces && each > 1);
     // SAFETY: live contexts.
     unsafe {
         if !r.from_tick {
