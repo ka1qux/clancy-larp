@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 257] = [
+const RUNTIME_ONLY: [&str; 258] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -602,6 +602,7 @@ const RUNTIME_ONLY: [&str; 257] = [
     "CLANCY_VSYNC",
     "CLANCY_HUD_PLACEMENT",
     "CLANCY_HUD_SCALE",
+    "CLANCY_UW_MENUS",
     // NVIDIA's latency markers and its frame warp (`crate::reflex`, `crate::latewarp`).
     "CLANCY_REFLEX",
     "CLANCY_REFLEX_WARP",
