@@ -46,7 +46,7 @@ impl App {
             .and_then(|l| options::Files::of(l, self.s.get("game_dir")))
             .map(|f| options::read_text(&f.settings));
         let game = |key: &str, default: &str| text.as_deref().and_then(|t| options::value_in(t, key)).unwrap_or_else(|| default.to_owned());
-        let ours_ok = |ours: &[(&'static str, String)]| ours.iter().all(|(k, v)| self.s.get(k) == v.as_str());
+        let ours_ok = |ours: &[(&'static str, String)]| ours.iter().all(|(k, v)| same_choice(k, self.s.get(k), v));
         let game_ok = |list: &[(&'static str, String)]| {
             text.is_none() || list.iter().all(|(k, v)| {
                 if *k == system::PS5_PRO_KEY {

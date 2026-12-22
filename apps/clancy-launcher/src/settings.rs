@@ -37,6 +37,10 @@ pub const EFFECTS_VERSION: &str = "1";
 /// ([`crate::play::store_on_once`]).
 pub const STORE_VERSION: &str = "1";
 
+/// The frame-rate cap's default is the game's own, 30, since 2.0 (the owner's; 60 before). Settings saved
+/// before (with no `rate_version`) have a cap of 60 put back to it once ([`crate::play::rate_back_once`]).
+pub const RATE_VERSION: &str = "1";
+
 /// Every key with its default, in the order they are written.
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("ui_language", ""),
@@ -48,7 +52,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("monitor", "primary"),
     ("resolution", "default"),
     ("screen_size", "on"),
-    ("frame_rate", "60"),
+    ("frame_rate", "default"),
     ("vsync", "off"),
     ("frame_pacing", "on"),
     ("hdr", "off"),
@@ -57,7 +61,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // The benchmark's scene (`default`, the city's centre the same for every PC, or the player's
     // `save`) and the frame rate its proposal aims at.
     ("bench_scene", "default"),
-    ("bench_target", "60"),
     ("fsr_version", "newest"),
     ("dlss_version", "newest"),
     ("anisotropy", "off"),
@@ -85,6 +88,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("distances_version", DISTANCES_VERSION),
     ("effects_version", EFFECTS_VERSION),
     ("store_version", STORE_VERSION),
+    ("rate_version", RATE_VERSION),
     ("cache_dir", ""),
     ("data_dir", ""),
     ("cache_old_seen", "0"),
@@ -149,6 +153,7 @@ pub const RESET_KEEPS: &[&str] = &[
     "distances_version",
     "effects_version",
     "store_version",
+    "rate_version",
 ];
 
 /// The default of `key`; `None` for a key the launcher does not keep.
@@ -189,7 +194,7 @@ impl Settings {
         let mut priority_version = None;
         let mut stay_version = None;
         let (mut known, mut weather_version, mut distances_version, mut store_version) = (false, false, false, false);
-        let mut effects_version = false;
+        let (mut effects_version, mut rate_version) = (false, false);
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -211,6 +216,7 @@ impl Settings {
             distances_version |= key == "distances_version";
             effects_version |= key == "effects_version";
             store_version |= key == "store_version";
+            rate_version |= key == "rate_version";
             s.set(key, value.trim());
         }
         // Saved before 2.0: no version of it, for the window to turn it on once.
@@ -226,6 +232,9 @@ impl Settings {
         }
         if known && !store_version {
             s.set("store_version", "");
+        }
+        if known && !rate_version {
+            s.set("rate_version", "");
         }
         // Written before 1.7.4 (see [`PROMPTS_VERSION`]): `xbox`, the old default, becomes `auto`.
         if prompts_version != Some(PROMPTS_VERSION) {

@@ -485,7 +485,7 @@ mod tests {
         // The table's rows in the order the pages draw them, then F10's options, then the distances.
         assert_eq!(titles(&app), [t("rate"), t("vsync"), t("exposure"), t("native_keys"), "Shadow quality".to_owned(), "Music volume".to_owned(), t("dist_grass")]);
         let words: Vec<(&str, &str)> = app.changed.list.iter().map(|c| (c.now.as_str(), c.default.as_str())).collect();
-        assert_eq!(words, [("90 FPS", "60 FPS"), ("On", "Off"), ("-0.5", "0.0"), ("On", "Off"), ("Max", "High"), ("80%", "50%"), ("2", "1")]);
+        assert_eq!(words, [("90 FPS", "Default (30)"), ("On", "Off"), ("-0.5", "0.0"), ("On", "Off"), ("Max", "High"), ("80%", "50%"), ("2", "1")]);
         // Where each is: the page and the heading, or the tab of F10's options.
         let sub = |i: usize| app.changed.list[i].item.sub.clone();
         assert_eq!(sub(1), format!("{} \u{203A} {}", t("tab_graphics"), t("grp_frame")));
@@ -697,13 +697,13 @@ mod tests {
         let said = frame(&mut app, &ctx, Vec::new());
         assert!(ctx.memory(|m| m.focused()).is_some(), "the panel did not take the keyboard");
         assert!(has(&said, &fmt(app.t("chg_title"), &["2"])) && has(&said, app.t("vsync")) && has(&said, app.t("rate")));
-        assert!(has(&said, &fmt(app.t("chg_values"), &["On", "Off"])) && has(&said, &fmt(app.t("chg_values"), &["90 FPS", "60 FPS"])));
+        assert!(has(&said, &fmt(app.t("chg_values"), &["On", "Off"])) && has(&said, &fmt(app.t("chg_values"), &["90 FPS", app.t("v_rate_default")])));
         assert_eq!(said.iter().filter(|(w, _)| w == app.t("chg_back")).count(), 2);
         assert_eq!(said.iter().filter(|(w, _)| w == app.t("chg_go")).count(), 2);
         // Back to default on the first row (the frame rate, drawn before V-Sync).
         let at = nth(&said, app.t("chg_back"), 0).center();
         click(&mut app, &ctx, at);
-        assert_eq!(app.s.get("frame_rate"), "60");
+        assert_eq!(app.s.get("frame_rate"), "default");
         assert!(app.s.on("vsync") && app.changed.open);
         let said2 = frame(&mut app, &ctx, Vec::new());
         assert!(has(&said2, &fmt(app.t("chg_title"), &["1"])) && !has(&said2, app.t("rate")));

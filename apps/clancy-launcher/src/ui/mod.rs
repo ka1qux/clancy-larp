@@ -295,6 +295,12 @@ struct Reco {
     notes: String,
 }
 
+/// Whether a launcher choice is already `want`: the frame rate by the cap it comes to (`default` is
+/// the game's own, 30: a 30 chosen is the same).
+fn same_choice(key: &str, now: &str, want: &str) -> bool {
+    now == want || (key == "frame_rate" && play::frame_rate(now) == play::frame_rate(want))
+}
+
 /// An FSR mode's words for Intel's upscaler in the same mode, said to be experimental: "FSR
 /// Quality (67%)" is "XeSS Quality (67%, experimental)".
 fn xess_label(fsr: &str, experimental: &str) -> String {
@@ -821,6 +827,8 @@ enum Notice {
     Saves(String, PathBuf),
     /// The game closed with an error last time: its words, the crash and when.
     Crash(String, services::Crash, String),
+    /// The cap of 60 put back to the default, 30 ([`play::rate_back_once`]): Graphics raises it.
+    Rate,
 }
 
 /// Enter pressed (no modifier) for PLAY: not while egui has a widget in the keyboard's focus
@@ -915,6 +923,7 @@ impl App {
         play::weather_version_once(&mut s, root.layer.as_ref(), &root.ini());
         play::distances_back_once(&mut s, root.layer.as_ref(), &root.ini());
         play::effects_back_once(&mut s, root.layer.as_ref(), &root.ini());
+        let rate_back = play::rate_back_once(&mut s, root.layer.as_ref(), &root.ini());
         play::store_on_once(&mut s, &root.ini());
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
         let last = s.get("last_tab");
@@ -972,7 +981,7 @@ impl App {
             reco_wait_over: false,
             play_after_deps: false,
             memory: (None, None, false),
-            notices: Vec::new(),
+            notices: if rate_back { vec![Notice::Rate] } else { Vec::new() },
             status_open: false,
             status_scroll: false,
             rate_other: false,
@@ -2180,7 +2189,7 @@ impl App {
                 continue;
             }
             let now = self.s.get(key).to_owned();
-            if now != want {
+            if !same_choice(key, &now, &want) {
                 let name = match key {
                     "resolution" => self.t("resolution"),
                     "upscaler" => self.t("upscaler"),
@@ -2339,7 +2348,7 @@ impl App {
         let mut changes = Vec::new();
         for (key, want) in ours {
             let now = self.s.get(key).to_owned();
-            if now != want {
+            if !same_choice(key, &now, &want) {
                 let name = match key {
                     "upscaler" => self.t("upscaler"),
                     "frame_rate" => self.t("rate"),
@@ -2491,9 +2500,10 @@ impl App {
                     }))
                     .collect()
             }
-            "frame_rate" => ["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
+            "frame_rate" => std::iter::once(("default".to_owned(), t("v_rate_default")))
+                .chain(["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))))
+                .collect(),
             "bench_scene" => vec![("default".into(), t("v_scene_default")), ("save".into(), t("v_scene_save"))],
-            "bench_target" => bench::TARGETS.iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
             "upscaler" => {
                 let mut v = Vec::new();
                 if self.has_nvidia {
@@ -4231,6 +4241,18 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_cap_is_30_and_the_benchmark_aims_at_the_players_cap() {
+        assert!(same_choice("frame_rate", "default", "30") && same_choice("frame_rate", "30", "default"));
+        assert!(!same_choice("frame_rate", "60", "default") && !same_choice("console", "default", "30"));
+        let mut s = Settings::default();
+        assert_eq!(page_bench::bench_target(&s), 30);
+        s.set("frame_rate", "45");
+        assert_eq!(page_bench::bench_target(&s), 45);
+        s.set("frame_rate", "60");
+        assert_eq!(page_bench::bench_target(&s), 60);
+    }
 
     /// A frame of `ctx` with `events`, a text field drawn (put in the keyboard's focus at
     /// `focus`): whether Enter played, as `keys` reads it before the page.

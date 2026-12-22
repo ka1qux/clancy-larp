@@ -12,10 +12,12 @@ impl App {
         self.picker_card(ui, "resolution", "resolution", "resolution_note", true);
         self.toggle_card(ui, "screen_size", "screen", "screen_note", true);
         head(ui, self.t("grp_frame"), false);
-        // The cap: 30, 60, or Other, any whole number typed, dragged or stepped one by one.
+        // The cap: the default (30, the game's own since 2.0: `default` kept, the game's to say), 60, or
+        // Other, any whole number typed, dragged or stepped one by one.
         let mut rate = play::frame_rate(self.s.get("frame_rate"));
+        let before = rate;
         let other = self.rate_other || !RATE_CHOICES.contains(&rate);
-        let labels = ["30", "60", self.t("rate_other")];
+        let labels = [self.t("v_rate_default"), "60", self.t("rate_other")];
         let sel = if other { Some(2) } else { RATE_CHOICES.iter().position(|&v| v == rate) };
         let mut picked = None;
         // The cost of the menu's frame rate it writes, where it is one of the menu's steps.
@@ -42,16 +44,23 @@ impl App {
                 cost.as_ref()?.at("frame_rate", &now.to_string())
             });
         });
+        // Written only when changed: the default stays `default` (a 30 typed as Other stays 30).
         match picked {
             Some(2) => self.rate_other = true,
+            Some(0) => {
+                self.rate_other = false;
+                self.s.set("frame_rate", "default");
+            }
             Some(i) => {
                 self.rate_other = false;
-                rate = RATE_CHOICES[i];
+                self.s.set("frame_rate", RATE_CHOICES[i].to_string());
+            }
+            None if rate != before => {
+                let rate = rate.clamp(*play::RATE_RANGE.start(), *play::RATE_RANGE.end());
+                self.s.set("frame_rate", rate.to_string());
             }
             None => {}
         }
-        let rate = rate.clamp(*play::RATE_RANGE.start(), *play::RATE_RANGE.end());
-        self.s.set("frame_rate", rate.to_string());
         self.toggle_card(ui, "vsync", "vsync", "vsync_note", true);
         self.toggle_card(ui, "frame_pacing", "pacing", "pacing_note", true);
         self.toggle_card(ui, "hdr", "hdr", "hdr_note", true);
@@ -76,5 +85,6 @@ impl App {
     }
 }
 
-/// The frame rates offered as choices; any other is Other's number.
-const RATE_CHOICES: [u32; 2] = [30, 60];
+/// The frame rates offered as choices (the first is the default, kept as `default`); any other is
+/// Other's number.
+const RATE_CHOICES: [u32; 2] = [play::DEFAULT_RATE, 60];

@@ -962,12 +962,12 @@ pub const LOOK_EFFECTS: &[&str] = &["motion_blur", "vignette", "film_grain", "le
 pub enum Profile {
     /// What costs least: for a PC that struggles.
     Light,
-    /// The console's own look at 60 FPS, as the card's memory allows.
+    /// The console's own look, as the card's memory allows.
     Balanced,
     /// A sharper picture and farther detail, for a strong PC.
     High,
     /// The look of the console's PS5 Pro version: its graphics options
-    /// ([`PS5_PRO`]) at 60 FPS, the upscaler at quality.
+    /// ([`PS5_PRO`]), the upscaler at quality.
     Ps5Pro,
 }
 
@@ -986,7 +986,7 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     ("local_shadow_quality", "low"),
     ("shadow_soft_shadows", "low"),
     ("directional_screen_space_shadow_quality", "2"),
-    ("desired_fps", "60"),
+    ("desired_fps", "30"),
     ("graphics_quality_preset", "3"),
     ("lighting_quality", "high"),
     ("particle_quality", "high"),
@@ -1053,10 +1053,10 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
     let v = hw.vram_gb;
     let known = v > 0.0;
     let (upscaler, rate, texture, console, ultra_off) = match profile {
-        Profile::Light => ("performance", "30", if known && v < 7.0 { "2 levels down" } else { "1 level down" }, "series-s", true),
+        Profile::Light => ("performance", "default", if known && v < 7.0 { "2 levels down" } else { "1 level down" }, "series-s", true),
         Profile::Balanced => (
             "quality",
-            "60",
+            "default",
             if known && v < 7.0 {
                 "2 levels down"
             } else if known && v < 9.0 {
@@ -1072,12 +1072,12 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
             // takes 985 MB of the alias pool against 660 MB at Quality, on a card of 8 GB whose
             // budget is 6,340 to 7,150 MB after Windows' share.
             if !under_10_gb(hw) && hw.screen_h > 0 && hw.screen_h <= 1080 { "native" } else { "quality" },
-            "60",
+            "default",
             if known && v < 9.0 { "1 level down" } else { "full" },
             "series-x",
             false,
         ),
-        Profile::Ps5Pro => ("quality", "60", if known && v < 9.0 { "1 level down" } else { "full" }, "series-x", false),
+        Profile::Ps5Pro => ("quality", "default", if known && v < 9.0 { "1 level down" } else { "full" }, "series-x", false),
     };
     let mut ours = vec![
         ("upscaler", card_upscaler(&hw.gpu, upscaler)),
@@ -1186,10 +1186,10 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     if let Some(mode) = upscaler.strip_prefix("fsr ") {
         upscaler = card_upscaler(&hw.gpu, mode);
     }
-    // 30 FPS, which the game holds evenly on most cards (it draws 26 to 40 in the city on
-    // them; a cap it cannot reach leaves the frames uneven); 60 only on the strongest tier with a
-    // screen of 60 Hz or more.
-    let rate = if tier == Tier::High && hw.hz >= 59 { "60" } else { "30" };
+    // The game's own cap, 30 since 2.0 (the owner's): it holds it evenly on most cards (it draws 26
+    // to 40 in the city on them; a cap it cannot reach leaves the frames uneven). Raising it is the
+    // player's.
+    let rate = "default";
     let small = v > 0.0 && v < 9.0;
     let texture = if v > 0.0 && v < 7.0 {
         "2 levels down"
@@ -1546,11 +1546,12 @@ mod tests {
     }
 
     #[test]
-    fn the_ps5_pro_profile_takes_the_preset_at_60_fps() {
+    fn the_ps5_pro_profile_takes_the_preset_at_the_games_own_cap() {
         let get = |list: &[(&str, String)], k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
         let (ours, game) = profile(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 144), Profile::Ps5Pro);
         assert_eq!(get(&ours, "upscaler").unwrap(), "fsr quality");
-        assert_eq!(get(&ours, "frame_rate").unwrap(), "60");
+        // The game's own cap, 30 since 2.0 (the owner's), in every profile.
+        assert_eq!(get(&ours, "frame_rate").unwrap(), "default");
         assert_eq!(get(&ours, "console").unwrap(), "series-x");
         assert_eq!(get(&ours, "texture_detail").unwrap(), "full");
         assert_eq!(get(&ours, "quality_ultra"), None);
@@ -1748,9 +1749,9 @@ mod tests {
     #[test]
     fn the_suggestion_follows_the_card_and_the_screen() {
         let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr quality", "60", "full", "series-x", "default", "20", "0.5", "on", "on"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr quality", "default", "full", "series-x", "default", "20", "0.5", "on", "on"]);
         let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "1 level down", "series-s", "default", "default", "off", "0.5", "off", "newest", "off", "off"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "default", "1 level down", "series-s", "default", "default", "off", "0.5", "off", "newest", "off", "off"]);
         // 1.9: DLSS 3.7.20 on RTX 20 and 30 cards, HDR as Windows has it on the main monitor.
         let pick = |r: &[(&str, String)], k: &str| r.iter().find(|x| x.0 == k).map(|x| x.1.clone());
         assert_eq!(pick(&recommendation(&hw("NVIDIA GeForce RTX 3070", 8.0, 1920, 1080, 60)), "dlss_version").as_deref(), Some("3.7.20"));
@@ -1787,17 +1788,21 @@ mod tests {
         assert_eq!(up("AMD Radeon RX 6600", 12.0, 1280, 720), "fsr ultra quality");
         // Never FSR on an NVIDIA card: the game's own on a GTX.
         assert_eq!(up("NVIDIA GeForce GTX 1660", 6.0, 1920, 1080), "game taa");
-        // 30 FPS but on the strongest tier with a 60 Hz screen or more.
+        // The game's own cap (30, 2.0) on every card and screen: raising it is the player's.
         let rate = |g: &str, v: f64, hz: u32| recommendation(&hw(g, v, 1920, 1080, hz))[2].1.clone();
-        assert_eq!(rate("NVIDIA GeForce RTX 3060", 12.0, 144), "30");
-        assert_eq!(rate("NVIDIA GeForce RTX 4080", 16.0, 144), "60");
-        assert_eq!(rate("NVIDIA GeForce RTX 4080", 16.0, 50), "30");
+        assert_eq!(rate("NVIDIA GeForce RTX 3060", 12.0, 144), "default");
+        assert_eq!(rate("NVIDIA GeForce RTX 4080", 16.0, 144), "default");
+        assert_eq!(rate("NVIDIA GeForce RTX 4080", 16.0, 50), "default");
+        for p in [Profile::Light, Profile::Balanced, Profile::High, Profile::Ps5Pro] {
+            let (ours, _) = profile(&hw("NVIDIA GeForce RTX 4080", 16.0, 2560, 1440, 144), p);
+            assert_eq!(pick(&ours, "frame_rate").as_deref(), Some("default"), "{p:?}");
+        }
         // A 2560x1600 screen gets its own size, and the upscaler of a 1600-line output.
         let r = recommendation(&hw("NVIDIA GeForce RTX 4080", 16.0, 2560, 1600, 60));
         assert_eq!((r[0].1.as_str(), r[1].1.as_str()), ("monitor", "dlss balanced"));
         // 1366x768 is in no list: its own size (1.7.2), a 768-line output.
         let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr balanced", "30", "2 levels down", "series-s", "default", "default", "off", "0.5", "off", "off", "off"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr balanced", "default", "2 levels down", "series-s", "default", "default", "off", "0.5", "off", "off", "off"]);
         // 2560x1600 (16:10) with an unknown card of 12 GB: the middle tier, Series X, the card's
         // own texture detail, the title's texture upgrades, frame generation left as chosen; the
         // sharpening, and the two texture switches of an AMD card of 12 GB.
@@ -1873,7 +1878,7 @@ mod tests {
         // 9 to 10 GB: the texture detail and the console of the larger cards, the rest of the smaller.
         let r = recommendation(&hw("NVIDIA GeForce RTX 3070", 9.5, 2560, 1440, 60));
         // An RTX 30: DLSS INT8 on too (9, 2.0).
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "full", "series-x", "default", "default", "off", "0.5", "on", "off", "3.7.20", "off", "off"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "default", "full", "series-x", "default", "default", "off", "0.5", "on", "off", "3.7.20", "off", "off"]);
         // The game's graphics preset at the title's own, under 10 GB only.
         let preset = |v: f64| pick(&recommendation_game(&hw("NVIDIA GeForce RTX 4070", v, 1920, 1080, 60)), "graphics_quality_preset");
         assert_eq!(preset(8.0).as_deref(), Some("default"));
@@ -2043,7 +2048,7 @@ mod tests {
         let r = recommendation(&card);
         let keys: Vec<&str> = r.iter().map(|x| x.0).collect();
         assert_eq!(keys, ["resolution", "upscaler", "frame_rate", "texture_detail", "console", "stream_budget", "texture_upgrades", "sharpening", "anisotropy", "dlss_version", "hdr"]);
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "dlss quality", "60", "full", "series-x", "default", "20", "0.5", "on", "newest", "on"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "dlss quality", "default", "full", "series-x", "default", "20", "0.5", "on", "newest", "on"]);
         assert_eq!(pick(&r, "frame_generation"), None);
         let game = recommendation_game(&card);
         assert!(game.is_empty(), "{game:?}");

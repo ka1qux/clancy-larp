@@ -124,6 +124,7 @@ impl App {
             return self.t(if value == "on" { "on" } else { "off" }).to_owned();
         }
         match key {
+            "frame_rate" if play::chosen_rate(value).is_none() => self.t("v_rate_default").to_owned(),
             "frame_rate" => format!("{value} FPS"),
             "exposure" => {
                 let v: f64 = value.parse().unwrap_or(0.0);
@@ -138,6 +139,8 @@ impl App {
     pub(super) fn valid_choice(&self, key: &str, value: &str) -> Option<String> {
         let value = value.trim();
         match key {
+            // The default (the game's own, 30 since 2.0), or a number in the range.
+            "frame_rate" if value.eq_ignore_ascii_case("default") => Some("default".to_owned()),
             "frame_rate" => value.parse::<u32>().ok().filter(|r| play::RATE_RANGE.contains(r)).map(|r| r.to_string()),
             // A slider of tenths, from -2 to 2.
             "exposure" => {
@@ -549,6 +552,7 @@ mod tests {
         let valid = |k, v| app.valid_choice(k, v);
         assert_eq!(valid("frame_rate", "75").as_deref(), Some("75"));
         assert_eq!(valid("frame_rate", "014"), None);
+        assert_eq!(valid("frame_rate", "Default").as_deref(), Some("default"));
         assert_eq!((valid("frame_rate", "500"), valid("frame_rate", "7.5"), valid("frame_rate", "x")), (None, None, None));
         assert_eq!((valid("exposure", "-0.5").as_deref(), valid("exposure", "0.0").as_deref(), valid("exposure", "2").as_deref()), (Some("-0.5"), Some("0"), Some("2.0")));
         assert_eq!((valid("exposure", "2.1"), valid("exposure", "0.25"), valid("exposure", "NaN"), valid("exposure", "inf")), (None, None, None, None));
@@ -698,7 +702,7 @@ mod tests {
         let lines: Vec<&str> = d.detail.lines().collect();
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert_eq!(lines[0], format!("{}: {}  ->  {}", app.t("vsync"), app.t("off"), app.t("on")));
-        assert_eq!(lines[1], format!("{}: 60 FPS  ->  75 FPS", app.t("rate")));
+        assert_eq!(lines[1], format!("{}: {}  ->  75 FPS", app.t("rate"), app.t("v_rate_default")));
         assert!(lines[2].starts_with(&format!("{}: ", app.t("sens"))) && lines[2].ends_with("1.25"), "{}", lines[2]);
         assert_eq!(lines[3], "Shadow quality: High  ->  Max");
         // Nothing is applied before the answer.

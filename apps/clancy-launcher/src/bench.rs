@@ -23,8 +23,6 @@ pub const SCENE_SHA: &str = "88ECE9966961110EC37D9A5563DA4999180ED6000936CFA013E
 const SCENE_MOST: u64 = 4 << 20;
 /// `clancy.exe benchmark`'s exit when the scene was refused (`error bad_scene`).
 const BAD_SCENE: i32 = 5;
-/// The frame rates a proposal may aim at; 60 by default (the owner's, 2.0).
-pub const TARGETS: [&str; 3] = ["30", "40", "60"];
 
 /// Where the default scene is kept: `<home>\bench\scene\clancy-bench-scene-1.zip`.
 pub fn scene_path(home: &Path) -> PathBuf {
@@ -247,7 +245,8 @@ pub fn apply(sets: &[Set], s: &Settings, ran: Option<&str>, nvidia: bool) -> App
         let key = x.key.to_ascii_lowercase();
         match key.as_str() {
             "upscaler" | "upscaler_mode" => {}
-            "frame_rate" if crate::bench::TARGETS.contains(&x.new.as_str()) || ["120", "240"].contains(&x.new.as_str()) => ours.push(("frame_rate", x.new.clone())),
+            // The menu's steps, as the proposal gives them (the target is the player's cap).
+            "frame_rate" if ["30", "40", "60", "120", "240"].contains(&x.new.trim()) => ours.push(("frame_rate", x.new.trim().to_owned())),
             "frame_generation" if x.new == "off" => ours.push(("frame_generation", "off".to_owned())),
             "frame_rate" | "frame_generation" | "frame_generator" => {}
             _ if NEVER.iter().any(|w| key.contains(w)) => {}
