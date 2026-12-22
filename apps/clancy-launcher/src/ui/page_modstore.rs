@@ -16,6 +16,9 @@ pub(super) struct ModStoreView {
     /// Each mod installed from here: its record, its files' signers, and whether one names a network
     /// library (read again after an install or a removal).
     installed: Option<Vec<Looked>>,
+    /// Their signers and network libraries being read (each library read whole, Windows asked of
+    /// its signature: not on the window's thread).
+    looking: Option<Receiver<Vec<Looked>>>,
 }
 
 /// A mod installed from here, looked at: its record, its files' signers, and whether one names a
@@ -66,21 +69,35 @@ impl App {
         }
     }
 
-    /// The mods installed from here, looked at once (again after a change).
+    /// The mods installed from here: their records at once, their signers and network libraries read
+    /// on a thread of their own once (again after a change), shown when read.
     fn mcat_installed(&mut self, layer: &paths::Layer) -> Vec<Looked> {
+        if let Some(rx) = &self.mcat.looking
+            && let Ok(v) = rx.try_recv()
+        {
+            self.mcat.installed = Some(v);
+            self.mcat.looking = None;
+        }
         if let Some(v) = &self.mcat.installed {
             return v.clone();
         }
-        let mods = mods::main_dir(layer);
-        let v: Vec<_> = modstore::installed(&layer.home)
-            .into_iter()
-            .map(|r| {
-                let (signers, network) = modstore::looked_at(&mods, &r);
-                (r, signers, network)
-            })
-            .collect();
-        self.mcat.installed = Some(v.clone());
-        v
+        let records = modstore::installed(&layer.home);
+        if self.mcat.looking.is_none() {
+            let (tx, rx) = channel();
+            let (mods, list) = (mods::main_dir(layer), records.clone());
+            std::thread::spawn(move || {
+                let looked: Vec<Looked> = list
+                    .into_iter()
+                    .map(|r| {
+                        let (signers, network) = modstore::looked_at(&mods, &r);
+                        (r, signers, network)
+                    })
+                    .collect();
+                let _ = tx.send(looked);
+            });
+            self.mcat.looking = Some(rx);
+        }
+        records.into_iter().map(|r| (r, Vec::new(), false)).collect()
     }
 
     /// The catalogue's group of the Mods page.
@@ -236,6 +253,7 @@ impl App {
     /// An install or a removal ended: the lists read again, and what was done said.
     pub(super) fn mod_work_done(&mut self, work: &Work, result: Result<Vec<String>, String>) {
         self.mcat.installed = None;
+        self.mcat.looking = None;
         self.mods_view = None;
         match (work, result) {
             (Work::ModInstall(entries), Ok(keys)) => {
