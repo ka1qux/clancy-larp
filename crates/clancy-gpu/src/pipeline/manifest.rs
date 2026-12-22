@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 286] = [
+const RUNTIME_ONLY: [&str; 287] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -593,6 +593,7 @@ const RUNTIME_ONLY: [&str; 286] = [
     // launcher sets it for a preparation alone, whose manifest the game then threw away) and
     // its first-person view (`clancy_hle::firstperson`).
     "CLANCY_WEATHER_FIX",
+    "CLANCY_GI_AFTER_ULTRA",
     "CLANCY_FIRST_PERSON",
     // The layer's texts, what the title's store says is owned (`clancy_hle`'s `xstore`), and a
     // test of the launcher's that `clancy.exe` does not read.

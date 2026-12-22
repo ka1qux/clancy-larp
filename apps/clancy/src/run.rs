@@ -382,6 +382,9 @@ pub fn run(
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // Global illumination after Ultra (the `gi_after_ultra` option, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { clancy_hle::gi_after_ultra::install(&hash, image.base(), image.info().size_of_image as usize) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::mapmouse::install(image.base()) };
