@@ -57,6 +57,8 @@ impl App {
                     !system::may_exceed_default(k, &game(k, "default"))
                 } else if *k == "motion_blur" {
                     game(k, "default") == *v
+                } else if *k == "dlss_rr" {
+                    game(k, "off") == *v
                 } else {
                     game(k, if k.ends_with("_density") { "100%" } else { "1" }) == *v
                 }

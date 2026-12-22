@@ -1478,9 +1478,13 @@ impl App {
             Then::NeuralOff => self.neural.2 = true,
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
-            Then::Reco(changes, game) => {
+            Then::Reco(mut changes, game) => {
                 // The one line of the options put back to the title's own stands for each.
                 let game = system::expand_back_to_default(game);
+                // DLSS INT8 is not turned on by a line: its package, where it is not here, comes after
+                // its own question (who made it, where from, its size), as on the Mods page.
+                let int8 = changes.iter().any(|(k, v)| *k == dlssint8::KEY && v == "on");
+                changes.retain(|(k, _)| *k != dlssint8::KEY);
                 // Ultra turned off puts the game's options back, as its switch does.
                 let was_ultra = self.s.on("quality_ultra");
                 for (k, v) in changes {
@@ -1494,6 +1498,9 @@ impl App {
                     self.say(format!("{}: {e}", self.t("opt_not_written")), Kind::Warning);
                 }
                 self.write_game_options(&game);
+                if int8 {
+                    self.int8_on();
+                }
             }
             Then::Profile(changes, game) => {
                 // The PS5 Pro profile's one line stands for all its options.
@@ -2059,6 +2066,10 @@ impl App {
         let mut lines = Vec::new();
         let mut changes = Vec::new();
         for (key, want) in system::recommendation(&hw) {
+            // DLSS INT8 only where this clancy.exe takes it.
+            if key == dlssint8::KEY && !self.has_cap(caps::DLSS_INT8) {
+                continue;
+            }
             let now = self.s.get(key).to_owned();
             if now != want {
                 let name = match key {
@@ -2076,9 +2087,10 @@ impl App {
                     "anisotropy" => self.t("aniso"),
                     "amd_texture_distance" => self.t("tex_distance"),
                     "quality_ultra" => self.t("ultra"),
+                    "dlss_int8" => self.t("int8_title"),
                     _ => self.t("texture"),
                 };
-                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "anisotropy" | "amd_texture_distance" | "quality_ultra") {
+                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "anisotropy" | "amd_texture_distance" | "quality_ultra" | "dlss_int8") {
                     let word = |v: &str| self.t(if v == "on" { "on" } else { "off" }).to_owned();
                     (word(&now), word(&want))
                 } else {
@@ -2102,9 +2114,11 @@ impl App {
                 }
                 continue;
             }
-            let switch = key == "motion_blur";
+            let switch = matches!(key, "motion_blur" | "dlss_rr");
             let default = if key.ends_with("_density") {
                 "100%"
+            } else if key == "dlss_rr" {
+                "off"
             } else if switch {
                 "default"
             } else {
@@ -2118,6 +2132,7 @@ impl App {
                     "object_detail_distance" => self.t("dist_render"),
                     "grass_lod" => self.t("dist_grass"),
                     "motion_blur" => self.t("motion_blur"),
+                    "dlss_rr" => self.t("reco_rr"),
                     _ => self.t("dist_textures"),
                 };
                 // A switch of the game's: on, off, or the game's own where the file leaves it.
@@ -2141,6 +2156,11 @@ impl App {
         }
         if hw.ram_gb > 0.0 && hw.ram_gb < 15.5 {
             notes.push_str(&format!("{}\n\n", self.t("reco_ram")));
+        }
+        // DLSS INT8 offered: experimental, its gain measured by other players, its package fetched
+        // after its own question.
+        if changes.iter().any(|(k, _)| *k == dlssint8::KEY) {
+            notes.push_str(&format!("{}\n\n", self.t("reco_int8")));
         }
         // The card's memory and the PC's named as such: a bare "8 GB" beside the card was
         // read as the PC's RAM.
@@ -3768,6 +3788,27 @@ impl App {
     /// The question for a version of the list: the update for a newer one; for an older one or
     /// this one again, a clean install, with what stays, the backup's folder and, going back,
     /// the risk of an older version reading newer files.
+    /// DLSS INT8 turned on: at once where its package is here and checked, else after its question
+    /// (who made it, where from, its size, the folder), which installs it and turns it on.
+    pub(super) fn int8_on(&mut self) {
+        let Some(layer) = self.root.layer.clone() else { return };
+        let dir = dlssint8::folder(&layer);
+        if dlssint8::installed_cached(&dir) == Some(true) {
+            self.s.set(dlssint8::KEY, "on");
+            return;
+        }
+        let mb = dlssint8::SIZE.div_ceil(1_000_000).to_string();
+        // NVIDIA Streamline comes with it where its frame generation is asked for and it is not here.
+        let streamline = if dlssint8::needs_streamline(&self.s, Some(&layer)) {
+            let gap = if self.chinese() { "" } else { " " };
+            format!("{gap}{}", self.t("m_int8_get_sl"))
+        } else {
+            String::new()
+        };
+        let ask = fmt(self.t("m_int8_get"), &[dlssint8::VERSION, dlssint8::author(), &mb, dlssint8::URL, &dir.display().to_string(), &streamline]);
+        self.ask_detail(ask, self.t("m_int8_av"), Kind::Question, Then::DlssInt8);
+    }
+
     pub(super) fn ask_version(&mut self, l: &update::Listed) {
         if self.task.is_some() {
             return;
@@ -4340,6 +4381,23 @@ mod tests {
             assert!(matches!(led, Some(Then::Nothing)), "{tag}: Enter started a clean install");
             assert!(app.dialogs.is_empty());
         }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The suggestion with DLSS INT8 taken: the switch is not turned on by its line while the package
+    /// is not here: its own question comes (who made it, where from, its size), which installs it and
+    /// turns it on; the suggestion's other lines are applied at once.
+    #[test]
+    fn the_suggestions_dlss_int8_comes_through_its_own_question() {
+        let (dir, mut app) = folder("reco-int8");
+        app.s.set("frame_rate", "30");
+        app.run(Then::Reco(vec![(dlssint8::KEY, "on".to_owned()), ("frame_rate", "60".to_owned())], Vec::new()), &egui::Context::default());
+        assert_eq!(app.s.get("frame_rate"), "60");
+        assert!(!app.s.on(dlssint8::KEY), "on before its package is here");
+        let d = app.dialogs.back().expect("its question");
+        assert!(matches!(d.yes, Then::DlssInt8));
+        assert!(d.text.contains(dlssint8::URL), "{}", d.text);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

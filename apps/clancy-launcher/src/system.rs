@@ -713,6 +713,10 @@ pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
     if under_10_gb(hw) {
         out.extend(above_default_keys().iter().map(|&k| (k, "default".to_owned())));
     }
+    // RTX 20 and 30 (9, 2.0): Ray Reconstruction, with DLSS INT8 ([`int8_suggested`]).
+    if int8_suggested(hw) {
+        out.push(("dlss_rr", "on".to_owned()));
+    }
     keep_the_look(&mut out);
     out
 }
@@ -829,7 +833,27 @@ pub const RECO_VERSION_UNDER_10: &str = "8";
 /// `reco_version` once it has been offered. A card not known (no memory read) is of the class
 /// that nothing changed for.
 pub fn reco_version(hw: &Hardware) -> &'static str {
-    if under_10_gb(hw) { RECO_VERSION_UNDER_10 } else { RECO_VERSION }
+    if int8_suggested(hw) {
+        RECO_VERSION_INT8
+    } else if under_10_gb(hw) {
+        RECO_VERSION_UNDER_10
+    } else {
+        RECO_VERSION
+    }
+}
+
+/// The version of [`recommendation`] for the cards DLSS INT8 is suggested on ([`int8_suggested`]).
+/// 9 (2.0): DLSS INT8 with Ray Reconstruction on RTX 20 and 30 cards; nothing changed for the
+/// others, so they keep theirs.
+pub const RECO_VERSION_INT8: &str = "9";
+
+/// Whether the suggestion turns DLSS INT8 on, with the game's Ray Reconstruction (2.0, the owner's):
+/// an RTX 20 or 30 card, the ones its package is for, with a driver not known to be older than it
+/// wants. Never on an RTX 40 or 50, an AMD, Intel or GTX card. Still experimental: the suggestion
+/// says so, and that the gain (Ray Reconstruction from about 31 to 34 FPS on those cards) was
+/// measured by other players.
+pub fn int8_suggested(hw: &Hardware) -> bool {
+    crate::dlssint8::offer(&hw.gpu) == crate::dlssint8::Offer::Here && !crate::dlssint8::driver_too_old(hw)
 }
 
 /// Whether a launcher that kept `seen` in `reco_version` has the suggestion for `hw` already: its
@@ -1194,6 +1218,10 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     // was a little stronger). Kept as a number: changed to `default`, the suggestion would be offered
     // again to everyone who took it, for no change on the screen.
     out.push(("sharpening", "0.5".to_owned()));
+    // RTX 20 and 30 (9, 2.0): DLSS INT8, with the game's Ray Reconstruction ([`recommendation_game`]).
+    if int8_suggested(hw) {
+        out.push((crate::dlssint8::KEY, "on".to_owned()));
+    }
     out.extend(sharper_textures(hw));
     if holds_few_pipelines(hw) {
         out.push(("pipelines_all", "off".to_owned()));
@@ -1480,6 +1508,41 @@ mod tests {
             }
         }
         assert!(PS5_PRO.iter().all(|(k, v)| !(LOOK_EFFECTS.contains(k) && *v == "off")));
+    }
+
+    /// DLSS INT8 with Ray Reconstruction is suggested on RTX 20 and 30 cards only (its driver not known
+    /// to be too old), and those cards see the suggestion again (9); no other card's version moves.
+    #[test]
+    fn dlss_int8_with_ray_reconstruction_is_suggested_on_rtx_20_and_30_only() {
+        let get = |r: &[(&str, String)], k: &str| r.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+        for gpu in ["NVIDIA GeForce RTX 3070", "NVIDIA GeForce RTX 2060 SUPER", "NVIDIA GeForce RTX 3060 Laptop GPU", "NVIDIA GeForce RTX 3080 Ti"] {
+            let card = hw(gpu, 8.0, 2560, 1440, 144);
+            assert!(int8_suggested(&card), "{gpu}");
+            assert_eq!(get(&recommendation(&card), "dlss_int8").as_deref(), Some("on"), "{gpu}");
+            assert_eq!(get(&recommendation_game(&card), "dlss_rr").as_deref(), Some("on"), "{gpu}");
+            assert_eq!(reco_version(&card), "9", "{gpu}");
+            assert!(!reco_seen("8", &card) && !reco_seen("7", &card) && reco_seen("9", &card), "{gpu}");
+        }
+        for (gpu, before) in [
+            ("NVIDIA GeForce RTX 4070", "7"),
+            ("NVIDIA GeForce RTX 4060", "8"),
+            ("NVIDIA GeForce RTX 5080", "7"),
+            ("NVIDIA GeForce RTX 3050 A Laptop GPU", "8"),
+            ("NVIDIA GeForce GTX 1660 SUPER", "8"),
+            ("AMD Radeon RX 7800 XT", "7"),
+            ("Intel(R) Arc(TM) B580 Graphics", "7"),
+        ] {
+            let vram = if before == "8" { 8.0 } else { 16.0 };
+            let card = hw(gpu, vram, 2560, 1440, 144);
+            assert!(!int8_suggested(&card), "{gpu}");
+            assert_eq!(get(&recommendation(&card), "dlss_int8"), None, "{gpu}");
+            assert_eq!(get(&recommendation_game(&card), "dlss_rr"), None, "{gpu}");
+            assert_eq!(reco_version(&card), before, "{gpu}");
+        }
+        // A driver read and older than the package wants: not suggested.
+        let mut old = hw("NVIDIA GeForce RTX 3070", 8.0, 2560, 1440, 144);
+        old.driver = Some(Driver { version: "31.0.15.5222".into(), date: (2024, 3, 1), page: "https://www.nvidia.com/drivers" });
+        assert!(crate::dlssint8::driver_too_old(&old) && !int8_suggested(&old));
     }
 
     #[test]
@@ -1809,7 +1872,8 @@ mod tests {
         }
         // 9 to 10 GB: the texture detail and the console of the larger cards, the rest of the smaller.
         let r = recommendation(&hw("NVIDIA GeForce RTX 3070", 9.5, 2560, 1440, 60));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "full", "series-x", "default", "default", "off", "0.5", "off", "3.7.20", "off", "off"]);
+        // An RTX 30: DLSS INT8 on too (9, 2.0).
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "full", "series-x", "default", "default", "off", "0.5", "on", "off", "3.7.20", "off", "off"]);
         // The game's graphics preset at the title's own, under 10 GB only.
         let preset = |v: f64| pick(&recommendation_game(&hw("NVIDIA GeForce RTX 4070", v, 1920, 1080, 60)), "graphics_quality_preset");
         assert_eq!(preset(8.0).as_deref(), Some("default"));
