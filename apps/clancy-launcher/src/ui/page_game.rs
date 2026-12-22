@@ -249,7 +249,14 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(self.t(key)).font(body())).truncate());
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(set) = set {
+                        if *key == "playtime_row" {
+                            if button(ui, self.t("playtime_history"), false, 80.0, 26.0)
+                                .on_hover_text(self.t("playtime_tip"))
+                                .clicked()
+                            {
+                                self.show_playtime_history = true;
+                            }
+                        } else if let Some(set) = set {
                             let url = match set {
                                 deps::Set::Agility => paths::AGILITY_PAGE,
                                 deps::Set::Fsr => paths::FSR_PAGE,
