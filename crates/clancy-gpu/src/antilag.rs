@@ -119,9 +119,34 @@ static PACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// How Anti-Lag 2 stands, for the F9 panel: `None` while it is not asked for; else whether
 /// the driver runs it now (off while frame generation paces the queue) and the frames it paced.
 pub fn panel_status() -> Option<(bool, u64)> {
-    // Left at its default on a driver without it (another make's card): not a row of the panel.
-    let absent = matches!(API.get(), Some(Err(_))) && !CHOSEN.load(Relaxed);
-    (wanted() && !absent).then(|| (GIVEN.load(Relaxed) == MODE_ON, PACED.load(Relaxed)))
+    (wanted() && !dimmed()).then(|| (GIVEN.load(Relaxed) == MODE_ON, PACED.load(Relaxed)))
+}
+
+/// Whether the settings row is dimmed: left at its default on a driver without Anti-Lag 2
+/// (another make's card), so its "on" does nothing. The panel leaves it out for the same reason.
+/// A driver that has not been asked yet is not known to lack it.
+pub fn dimmed() -> bool {
+    absent(matches!(API.get(), Some(Err(_))), CHOSEN.load(Relaxed))
+}
+
+/// [`dimmed`] from its parts: the driver does not have it, and the player did not choose it on.
+fn absent(driver_lacks_it: bool, chosen: bool) -> bool {
+    driver_lacks_it && !chosen
+}
+
+#[cfg(test)]
+mod dimmed_tests {
+    use super::absent;
+
+    #[test]
+    fn the_row_is_dimmed_only_where_the_default_does_nothing() {
+        // No driver and the default: dimmed. The player's own "on" is not (it says why it cannot).
+        assert!(absent(true, false));
+        assert!(!absent(true, true));
+        // A driver that has it, or is not known to lack it: never.
+        assert!(!absent(false, false));
+        assert!(!absent(false, true));
+    }
 }
 const NONE: u32 = u32::MAX;
 /// Serializes the driver's calls (the SDK's are not to overlap).

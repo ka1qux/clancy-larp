@@ -126,8 +126,9 @@ fn env_hdr<'a>(values: impl Iterator<Item = Option<&'a str>>) -> Option<bool> {
 /// `CLANCY_AUTO_HDR` (`1`, `on` or `true`, any case; read once): HDR10 when
 /// Windows has the display in HDR mode, wherever neither the settings' `hdr`
 /// row nor `CLANCY_HDR` says on or off. Off by default; a display Windows
-/// has in SDR stays SDR ([`display_info`]).
-fn auto_hdr() -> bool {
+/// has in SDR stays SDR ([`display_info`]). For the settings menu: the `hdr` row left at default
+/// is on where this is.
+pub fn auto_hdr() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| auto_hdr_asked(std::env::var("CLANCY_AUTO_HDR").ok().as_deref()))
 }
