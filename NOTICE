@@ -1293,7 +1293,9 @@ code came from:
   console's layout kept as a build of its own) and the two translated
   writers' replaced instructions, whose words are taken
   (crates/clancy-shader/src/emit/by_hash/code.rs, CLANCY_SHADOW_ATLAS); the
-  tile classifier in lane pairs of the same commit was not taken; from commit
+  tile classifier in lane pairs and the wave-wide rule for every host of
+  eb9a057a81d18c42 (here on NVIDIA only, as before) of the same commit were
+  not taken; from commit
   22f97436 by luoshengjin (luoshengjin on git.gtahub.st), the reflections' two
   ray pre-passes run wave-wide on hosts of 32-lane waves
   (crates/clancy-shader/src/emit/by_hash/whole.rs, CLANCY_SSR_WAVE_WIDE);
