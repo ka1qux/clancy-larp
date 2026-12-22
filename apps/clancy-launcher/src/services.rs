@@ -256,6 +256,16 @@ fn plain(line: &str) -> String {
     out
 }
 
+/// Why Intel's upscaler did not run, from a log line `XeSS: <why>; <what upscales instead>` (its
+/// second part names another upscaler: "the title's upscaler goes to another", "the card's maker's
+/// upscaler answers ..."); not from a line of a call that failed in a run that goes on.
+fn xess_not_run(line: &str) -> Option<String> {
+    let rest = &line[line.find("XeSS: ")? + 6..];
+    let (why, then) = rest.split_once("; ")?;
+    let why = why.trim();
+    (then.contains("upscaler") && !why.starts_with("a call failed") && !why.starts_with("a context made") && !why.is_empty()).then(|| why.to_owned())
+}
+
 /// [`LogVersions`] from a `play.log`'s text.
 pub fn log_versions(log: &str) -> LogVersions {
     let mut found = LogVersions::default();
@@ -274,10 +284,8 @@ pub fn log_versions(log: &str) -> LogVersions {
             && let (Some(render), Some(output)) = (field(&line, "render"), field(&line, "output"))
         {
             found.xess = Some(XessSeen::Ran { version: field(&line, "version"), render, output });
-        } else if let Some(at) = line.find("XeSS: ")
-            && let Some(why) = line[at + 6..].split_once("; the title's upscaler goes to another").map(|(why, _)| why)
-        {
-            found.xess = Some(XessSeen::Not(why.trim().to_owned()));
+        } else if let Some(why) = xess_not_run(&line) {
+            found.xess = Some(XessSeen::Not(why));
         }
     }
     found
@@ -608,6 +616,12 @@ clancy: host GPU failure: a host command list did not close (0x8007000E)\n";
         assert_eq!(log_versions(refused).xess, Some(XessSeen::Not("Intel XeSS refused this card or driver (code -3)".into())));
         let missing = "WARN clancy_gpu::xess: XeSS: libxess.dll not found in C:\\x; the title's upscaler goes to another\n";
         assert_eq!(log_versions(missing).xess, Some(XessSeen::Not("libxess.dll not found in C:\\x".into())));
+        // The runtime's words since: the card maker's upscaler answers.
+        let now = "WARN clancy_gpu::xess: XeSS: Intel XeSS refused this card or driver (code -3); the card's maker's upscaler answers from the title's next frame reset\n";
+        assert_eq!(log_versions(now).xess, Some(XessSeen::Not("Intel XeSS refused this card or driver (code -3)".into())));
+        // A call that failed in a run that goes on is not a refusal.
+        let call = "WARN clancy_gpu::xess: XeSS: a call failed; the output keeps what it had\n";
+        assert_eq!(log_versions(call).xess, None);
         // Intel's frame generation's lines are not the upscaler's.
         let fg = "INFO clancy_gpu::xefg: XeSS frame generation: its swap chain presents version=\"1.3.1\" asked=2\n";
         assert_eq!(log_versions(fg).xess, None);

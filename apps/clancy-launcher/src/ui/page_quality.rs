@@ -97,9 +97,18 @@ impl App {
         }
         match self.xess_seen.as_ref()?.2.as_ref()? {
             crate::services::XessSeen::Ran { render, output, .. } => Some((fmt(self.t("xess_ran"), &[render, output]), false)),
-            crate::services::XessSeen::Not(why) if why.contains("refused this card or driver") => Some((self.t("xess_refused").to_owned(), true)),
-            crate::services::XessSeen::Not(why) => Some((fmt(self.t("xess_not_run"), &[why]), true)),
+            crate::services::XessSeen::Not(why) if why.contains("refused this card or driver") => Some((fmt(self.t("xess_refused"), &[&self.makers_fallback()]), true)),
+            crate::services::XessSeen::Not(why) => Some((fmt(self.t("xess_not_run"), &[why, &self.makers_fallback()]), true)),
         }
+    }
+
+    /// What upscales where Intel's does not run, as `play::menu_choices` falls back: DLSS on an
+    /// NVIDIA card where it answers, else the game's own anti-aliasing; FSR on another card where
+    /// its files are.
+    fn makers_fallback(&self) -> String {
+        let layer = self.root.layer.as_ref();
+        let by = if self.has_nvidia { play::dlss_answers(layer, true).then_some("DLSS") } else { play::has_fsr(layer).then_some("FSR") };
+        by.map_or_else(|| self.t("xess_own_aa").to_owned(), str::to_owned)
     }
 
     /// Whether the layer runs the upscaler chosen, from what is in this folder ([`upscaler_runs`]).
@@ -181,12 +190,17 @@ impl App {
         }
         note_side(ui, presets_id, presets_w);
         ui.add_space(4.0);
-        let was = self.s.get("upscaler").to_owned();
         self.picker_card(ui, "upscaler", "upscaler", "upscaler_note", true);
-        // Intel's upscaler picked: its library alone taken from XeSS's package (or checked, and
-        // taken again where its SHA-256 is not Intel's); the frame generation's files are not.
-        if self.s.get("upscaler").starts_with("xess ") && !was.starts_with("xess ") && self.task.is_none() && self.root.layer.is_some() {
-            self.start_task(Work::Deps(vec![deps::Set::XessSr]));
+        // Intel's upscaler chosen (here, or by a profile brought in) without its library: offered,
+        // its size said before anything is fetched (its library alone, from XeSS's package; the
+        // frame generation's files are not taken).
+        if self.s.get("upscaler").starts_with("xess ") && !play::has_xess_sr(self.root.layer.as_ref()) && self.root.layer.is_some() {
+            let text = fmt(self.t("xess_lib_missing"), &[&self.makers_fallback()]);
+            if self.task.is_some() {
+                banner(ui, &text, true);
+            } else if banner_action(ui, &text, true, Some(self.t("b_get_xess"))) {
+                self.start_task(Work::Deps(vec![deps::Set::XessSr]));
+            }
         }
         let uses_fsr = fsr && self.s.get("upscaler") != "game taa";
         // Clancy's upscaler at PLAY (`play::menu_choices`): DLSS where its DLL is here, else the

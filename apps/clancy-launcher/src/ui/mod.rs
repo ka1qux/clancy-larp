@@ -264,8 +264,6 @@ struct Reco {
     notes: String,
 }
 
-/// The changes `ours` (the launcher's) then `game` (the game's own) that `keep` leaves ticked:
-/// the boxes stand in that order.
 /// An FSR mode's words for Intel's upscaler in the same mode, said to be experimental: "FSR
 /// Quality (67%)" is "XeSS Quality (67%, experimental)".
 fn xess_label(fsr: &str, experimental: &str) -> String {
@@ -279,6 +277,8 @@ fn xess_label(fsr: &str, experimental: &str) -> String {
     }
 }
 
+/// The changes `ours` (the launcher's) then `game` (the game's own) that `keep` leaves ticked:
+/// the boxes stand in that order.
 fn picked<A, B>(ours: Vec<A>, game: Vec<B>, keep: &[bool]) -> (Vec<A>, Vec<B>) {
     let n = ours.len();
     let ours = ours.into_iter().enumerate().filter(|(i, _)| keep.get(*i).copied().unwrap_or(true)).map(|(_, x)| x).collect();
