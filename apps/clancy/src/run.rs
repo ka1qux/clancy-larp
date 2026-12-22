@@ -1185,6 +1185,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>, execute:
         }
     }
     let Some(settings) = settings else { return (stream, card) };
+    // Before the mods' loading picks a frame generation backend (`mods::load_all`): XeSS asked for by the file.
+    if let (Some(generator), count) = clancy_hle::settings::frame_generation_at_start(&settings) {
+        println!("settings       frame generator {generator} and frame generation {count:?} known at the start");
+    }
     let value = clancy_hle::settings::menu_reader(&settings);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("output", "CLANCY_HDR", |v| (v == "1").then_some("1")),
