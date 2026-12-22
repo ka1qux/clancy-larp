@@ -41,6 +41,38 @@ const FULL_TWENTIETHS: u64 = 17;
 /// The room found, in bytes; 0 for none (the system's budget stands).
 static ROOM: AtomicU64 = AtomicU64::new(0);
 
+/// Readings that fail in a row before the room found is dropped and the
+/// system's budget stands again: a room kept from the last good reading
+/// would hold the budget down for the rest of the run.
+const FAILS_DROP: u32 = 5;
+
+/// A collection of the counters longer than this is said (once every 30 s
+/// at most): the system's GPU counters can be slow to collect.
+const SLOW_COLLECT: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// The readings' run of failures ([`FAILS_DROP`]).
+#[derive(Default)]
+struct Fails(u32);
+
+impl Fails {
+    /// One reading, `ok` or not: whether the room found goes now.
+    fn note(&mut self, ok: bool) -> bool {
+        if ok {
+            self.0 = 0;
+            return false;
+        }
+        self.0 = self.0.saturating_add(1);
+        self.0 == FAILS_DROP
+    }
+}
+
+/// Whether a counter item's status (`CStatus`) holds a value: valid data,
+/// or new data (also a value the counter just gave).
+fn status_holds(status: u32) -> bool {
+    use windows_sys::Win32::System::Performance::{PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA};
+    status == PDH_CSTATUS_VALID_DATA || status == PDH_CSTATUS_NEW_DATA
+}
+
 /// What a look saw, for the card memory summary: ours on the card and ours counted off it, in
 /// bytes (0 before a look).
 static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -137,10 +169,35 @@ fn watch() {
     let mut room = None;
     let mut last_on = None::<u64>;
     let mut said = None::<std::time::Instant>;
+    let mut slow_said = None::<std::time::Instant>;
+    let mut fails = Fails::default();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let Some([[system, used, ..], _]) = host.video_memory_groups() else { continue };
-        let Some([on_now, taken]) = counters.read(pid, luid) else { continue };
+        let started = std::time::Instant::now();
+        let read = counters.read(pid, luid);
+        let took = started.elapsed();
+        if took > SLOW_COLLECT && slow_said.is_none_or(|at| at.elapsed().as_secs() >= 30) {
+            slow_said = Some(std::time::Instant::now());
+            tracing::info!(
+                ms = took.as_secs_f64() * 1000.0,
+                "card memory: a reading of the GPU memory counters took long (on the layer's own thread, not a \
+                 frame's; CLANCY_CARD_RESIDENT)"
+            );
+        }
+        let figures = host.video_memory_groups();
+        let ok = figures.is_some() && read.is_some_and(|[on, _]| on != 0);
+        if fails.note(ok) {
+            // The counters stopped answering: the system's budget stands again.
+            room = None;
+            last_on = None;
+            ROOM.store(0, Relaxed);
+            SEEN[0].store(0, Relaxed);
+            tracing::info!(
+                fails = FAILS_DROP,
+                "card memory: the GPU memory counters stopped answering; the system's budget stands (CLANCY_CARD_RESIDENT)"
+            );
+        }
+        let (Some([[system, used, ..], _]), Some([on_now, taken])) = (figures, read) else { continue };
         if on_now == 0 {
             continue;
         }
@@ -267,7 +324,7 @@ fn array(counter: windows_sys::Win32::System::Performance::PDH_HCOUNTER) -> Vec<
             // SAFETY: `count` items filled in the buffer; each name a terminated string in it.
             unsafe {
                 let item = &*items.add(i);
-                if item.FmtValue.CStatus != 0 || item.szName.is_null() {
+                if !status_holds(item.FmtValue.CStatus) || item.szName.is_null() {
                     return None;
                 }
                 let len = (0..).take_while(|&k| *item.szName.add(k) != 0).count();
@@ -351,6 +408,55 @@ mod tests {
         ];
         assert_eq!(pick(&cards, Some((0xD1A2, 0)), None), Some(7100 * MB));
         assert_eq!(pick(&cards, Some((0xBEEF, 0)), None), Some(300 * MB));
+    }
+
+    #[test]
+    fn new_data_is_a_value_too() {
+        assert!(status_holds(0), "valid data");
+        assert!(status_holds(1), "new data");
+        assert!(!status_holds(2) && !status_holds(0xC000_0BC6));
+    }
+
+    #[test]
+    fn readings_that_keep_failing_drop_the_room() {
+        let mut fails = Fails::default();
+        for _ in 1..FAILS_DROP {
+            assert!(!fails.note(false));
+        }
+        // A good reading starts the run again.
+        assert!(!fails.note(true));
+        for _ in 1..FAILS_DROP {
+            assert!(!fails.note(false));
+        }
+        assert!(fails.note(false), "the fifth in a row drops it");
+        // Said once a run, not at each failure after.
+        assert!(!fails.note(false));
+        assert!(!fails.note(true));
+    }
+
+    /// What a reading costs the layer's thread: the counters of this
+    /// process, collected 20 times. Said, and held under a bound far past the
+    /// 5 ms the thread says (the counters' own cost differs by PC and
+    /// driver); where the system has no such counters, nothing to measure.
+    #[test]
+    fn a_reading_of_the_counters_is_cheap() {
+        let pid = std::process::id();
+        let Some(counters) = Counters::open(pid) else {
+            eprintln!("cardheld: no GPU memory counters here; not measured");
+            return;
+        };
+        let _ = counters.read(pid, None);
+        let mut times = Vec::new();
+        for _ in 0..20 {
+            let started = std::time::Instant::now();
+            let _ = counters.read(pid, None);
+            times.push(started.elapsed());
+        }
+        times.sort();
+        let median = times[times.len() / 2];
+        let most = times[times.len() - 1];
+        eprintln!("cardheld: PdhCollectQueryData and the two arrays: median {median:?}, most {most:?}");
+        assert!(median < std::time::Duration::from_millis(250), "median {median:?}");
     }
 
     #[test]
