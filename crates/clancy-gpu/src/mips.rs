@@ -2304,6 +2304,41 @@ const SPARSE_MILLI: u64 = 500;
 const COMPACT_EVERY: u64 = 4;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
+/// The processor time a look takes at most by default, in milliseconds
+/// (`CLANCY_TEXHEAP_COMPACT_MS`): it runs on the submitting thread under the
+/// handles' lock, so on a slow processor a look of many textures held up the
+/// frame and every thread that shows a texture.
+const COMPACT_MOST_MS_DEFAULT: u64 = 1;
+
+/// `CLANCY_TEXHEAP_COMPACT_MS`, read once: the most time a look of the
+/// compaction takes before it moves nothing more; `None` for no limit (`0`).
+fn compact_most_time() -> Option<std::time::Duration> {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| compact_most_ms(std::env::var("CLANCY_TEXHEAP_COMPACT_MS").ok().as_deref()));
+    (ms != 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+/// A `CLANCY_TEXHEAP_COMPACT_MS` value: whole milliseconds (spaces around them
+/// left out, at most 100), [`COMPACT_MOST_MS_DEFAULT`] for none or anything else.
+fn compact_most_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(COMPACT_MOST_MS_DEFAULT, |ms| ms.min(100))
+}
+
+/// Whether a look of the compaction stops before its next move: it moved
+/// `moved` textures of `bytes`, had `refused` moves refused, and has run for
+/// `spent` of its `most` time (none: no limit).
+fn compact_look_done(
+    moved: usize,
+    bytes: u64,
+    refused: u32,
+    spent: std::time::Duration,
+    most: Option<std::time::Duration>,
+) -> bool {
+    moved >= COMPACT_MOST_TEXTURES
+        || bytes >= COMPACT_MOST_BYTES
+        || refused >= COMPACT_MOST_REFUSED
+        || most.is_some_and(|most| spent >= most)
+}
 
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
 /// Since the start: textures moved and their bytes, kept ones dropped from
@@ -2351,6 +2386,8 @@ fn compact(m: &mut Mips) {
     if !COMPACT_LOOKS.fetch_add(1, Relaxed).is_multiple_of(COMPACT_EVERY) {
         return;
     }
+    let start = std::time::Instant::now();
+    let most_time = compact_most_time();
     let (Some([_, pooled, all]), Some([_, taken_all])) = (crate::texheap::blocks(), crate::texheap::bytes()) else {
         return;
     };
@@ -2420,7 +2457,7 @@ fn compact(m: &mut Mips) {
     order.sort_by_key(|g| g.rank);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+        if compact_look_done(moved, bytes, refused, start.elapsed(), most_time) {
             break;
         }
         let Some(old) = g.hosted.made() else { continue };
@@ -3557,6 +3594,42 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod compact_limit_tests {
+    use std::time::Duration;
+
+    use super::{
+        COMPACT_MOST_BYTES, COMPACT_MOST_MS_DEFAULT, COMPACT_MOST_REFUSED, COMPACT_MOST_TEXTURES, compact_look_done,
+        compact_most_ms,
+    };
+
+    #[test]
+    fn a_look_stops_at_its_time_as_at_its_counts() {
+        let ms = Duration::from_millis;
+        let most = Some(ms(1));
+        assert!(!compact_look_done(0, 0, 0, Duration::ZERO, most));
+        assert!(!compact_look_done(3, 4 << 20, 1, Duration::from_micros(999), most));
+        assert!(compact_look_done(3, 4 << 20, 1, ms(1), most), "its time");
+        assert!(compact_look_done(COMPACT_MOST_TEXTURES, 0, 0, Duration::ZERO, most));
+        assert!(compact_look_done(0, COMPACT_MOST_BYTES, 0, Duration::ZERO, most));
+        assert!(compact_look_done(0, 0, COMPACT_MOST_REFUSED, Duration::ZERO, most));
+        // No limit: the counts alone, as before.
+        assert!(!compact_look_done(3, 4 << 20, 1, ms(50), None));
+    }
+
+    #[test]
+    fn the_limit_reads_whole_milliseconds() {
+        assert_eq!(compact_most_ms(None), COMPACT_MOST_MS_DEFAULT);
+        assert_eq!(COMPACT_MOST_MS_DEFAULT, 1);
+        assert_eq!(compact_most_ms(Some("0")), 0);
+        assert_eq!(compact_most_ms(Some(" 4 ")), 4);
+        assert_eq!(compact_most_ms(Some("1000")), 100);
+        for other in ["", "x", "-1", "0.5"] {
+            assert_eq!(compact_most_ms(Some(other)), COMPACT_MOST_MS_DEFAULT, "{other:?}");
+        }
     }
 }
 
