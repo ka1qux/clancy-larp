@@ -42,6 +42,8 @@ pub enum Target {
     Upscaler,
     /// NVIDIA DLSS Ray Reconstruction (`clancy_gpu::dlssd`): 0 off, 1 on.
     DlssRr,
+    /// AMD FSR Ray Regeneration before FSR upscales (`clancy_gpu::rayregen`): 0 off, 1 on.
+    FsrRayRegen,
     /// Which FSR 4 model AMD's library runs (`clancy_gpu::fsr::ask_fsr4_model`): 0 its own
     /// pick (auto), 1 INT8, 2 INT8 for RX 6000, 3 Lite.
     Fsr4Model,
@@ -131,6 +133,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::DlssRr => Some("off"),
+            Target::FsrRayRegen => Some("off"),
             Target::Fsr4Model => Some("auto"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
@@ -171,6 +174,7 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::FsrRayRegen
             | Target::Fsr4Model
             | Target::TitleDenoisers
             | Target::Sharpening
@@ -518,6 +522,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("CLANCY_DLSS_RR"),
+    },
+    Setting {
+        key: "fsr_ray_regen",
+        page: Page::Picture,
+        label: "FSR Ray Regeneration (experimental)",
+        about: "Experimental, off by default: AMD's Ray Regeneration denoiser (amd_fidelityfx_denoiser_dx12.dll, beside FSR's files) cleans the picture before FSR upscales it, guided by the game's G-buffer, depth, motion and camera. Costs card time and card memory. AMD's library runs it on RX 9000 cards only, while FSR is the upscaler; dimmed elsewhere, with the reason. AMD cards.",
+        target: Target::FsrRayRegen,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("CLANCY_FSR_RAY_REGEN"),
     },
     Setting {
         key: "title_denoisers",

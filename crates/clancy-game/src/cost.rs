@@ -236,6 +236,10 @@ pub const COSTS: &[Cost] = &[
     measured("fsr4_model", "lite", [N, N, N, N], "upscaler_model", "fsr4_pass", &[0.95, 0.89]),
     all("dlss_rr", [M, L, N, N], "ray_reconstruction"),
     est("dlss_rr", "off", [N, N, N, N], "ray_reconstruction"),
+    // AMD's own figures for its denoiser on an RX 9070 XT (one signal, indirect specular: 1920x1080 2.6 ms, about
+    // 280 MB; 2560x1440 5.3 ms, about 460 MB) are theirs, not measured in the game: estimated.
+    all("fsr_ray_regen", [H, H, N, N], "ray_regeneration"),
+    est("fsr_ray_regen", "off", [N, N, N, N], "ray_regeneration"),
     all("title_denoisers", [L, N, N, N], "denoisers"),
     est("title_denoisers", "off", [N, N, N, N], "denoisers"),
     all("upscaler_sharpening", [L, N, N, N], "sharpening"),

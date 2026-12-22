@@ -393,7 +393,7 @@ enum Command {
     /// its version, separated by a tab. For the launcher.
     Capabilities,
     /// Run the game for a short measured stretch on a copy of the data folder (the saves are
-    /// never touched), end it, and write the result (`key<TAB>value` lines: the build, the
+    /// never touched; with `--scene`, the scene's save in their place), end it, and write the result (`key<TAB>value` lines: the build, the
     /// card, the settings, the frame rates, the card's time and a code to share). With the
     /// game's environment, as the launcher starts it; after `--`, `clancy run`'s arguments.
     #[cfg(windows)]
@@ -422,8 +422,12 @@ enum Command {
         /// Keep the copy of the data folder and the run's files (their folder is printed).
         #[arg(long)]
         keep_data: bool,
+        /// The benchmark's scene (a zip or a folder holding a `saves` folder): its save is the
+        /// one the run starts from, in place of the player's, which stay out of the copy.
+        #[arg(long, value_name = "ZIP|FOLDER")]
+        scene: Option<PathBuf>,
         /// Print the fields of a share code and stop.
-        #[arg(long, value_name = "CODE", conflicts_with_all = ["seconds", "warmup", "route", "out", "timeout", "set", "keep_data"])]
+        #[arg(long, value_name = "CODE", conflicts_with_all = ["seconds", "warmup", "route", "out", "timeout", "set", "keep_data", "scene"])]
         decode: Option<String>,
         /// `clancy run`'s arguments (the title's executable first), after `--`.
         #[arg(last = true)]
@@ -807,8 +811,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Command::Benchmark { seconds, warmup, route, out, timeout, set, keep_data, decode: None, run_args } => {
-            match bench::run(bench::Options { seconds, warmup, route, out, timeout, set, keep_data, run_args }) {
+        Command::Benchmark { seconds, warmup, route, out, timeout, set, keep_data, scene, decode: None, run_args } => {
+            match bench::run(bench::Options { seconds, warmup, route, out, timeout, set, keep_data, scene, run_args }) {
                 // A refusal before the run: `error <code> <why>` and its own exit code.
                 Err(e) if e.is::<bench::Refused>() => {
                     let refused = e.downcast::<bench::Refused>().expect("checked");
@@ -1054,6 +1058,12 @@ mod tests {
         assert!(Cli::try_parse_from(["clancy", "benchmark", "--seconds", "5"]).is_err());
         assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x"]).is_ok());
         assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x", "--seconds", "30"]).is_err());
+        let parsed = Cli::try_parse_from(["clancy", "benchmark", "--scene", "C:\\l\\bench\\scene\\s.zip", "--", "g.exe"]);
+        let Ok(Cli { command: super::Command::Benchmark { scene: Some(scene), .. }, .. }) = parsed else {
+            panic!("benchmark's scene");
+        };
+        assert_eq!(scene, PathBuf::from("C:\\l\\bench\\scene\\s.zip"));
+        assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x", "--scene", "s.zip"]).is_err());
     }
 
     #[cfg(windows)]

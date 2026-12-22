@@ -628,7 +628,10 @@ pub fn status() -> String {
                 None => clancy_core::i18n::text("status.ditto_answers").to_owned(),
             }),
             FSR => said.push(match crate::fsr::version(crate::ffx::Library::Amd) {
-                Some(v) => clancy_core::i18n::format("status.fsr_version_answers", &[&v]),
+                Some(v) => clancy_core::i18n::format(
+                    "status.fsr_version_answers",
+                    &[&crate::fsr::shown_version(crate::ffx::Library::Amd, v)],
+                ),
                 None => clancy_core::i18n::text("status.fsr_answers").to_owned(),
             }),
             _ => {}
@@ -756,7 +759,7 @@ pub(crate) fn upscaler() -> u32 {
 /// FSR and DittoSR, the version running; `None` for the title's own.
 pub(crate) fn panel_name() -> Option<String> {
     let with = |name: &str, library| match crate::fsr::running_version(library) {
-        Some(v) => format!("{name} {v}"),
+        Some(v) => format!("{name} {}", crate::fsr::shown_version(library, v)),
         None => name.to_owned(),
     };
     match upscaler() {

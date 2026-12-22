@@ -466,7 +466,7 @@ text and change nothing:
   cost	1
   save_import	1
   preload_progress	1
-  benchmark	1
+  benchmark	2
   autoconfig	1
   ```
 
@@ -479,7 +479,8 @@ text and change nothing:
   the settings catalog's `cost` lines; `save_import`: the `save-import`
   command below (format 1); `preload_progress`: the preload run's
   progress and stop files and `preload-status`, below; `benchmark` and
-  `autoconfig`: the commands of the same names below.
+  `autoconfig`: the commands of the same names below (`benchmark 2`: its
+  `--scene`).
 - `clancy.exe preload-status [--data <dir>] [--cache <dir>]`: what a preload
   run (`CLANCY_PRELOAD=1`) would make, from the cache's files alone, in a few
   seconds and with no device (DXGI only lists the cards and their drivers).
@@ -648,8 +649,8 @@ clancy.exe save-import --data '<data folder>' 'D:\PS5\save.zip'
 Two commands measure the game and propose settings from what they measured:
 
 - `clancy benchmark [--seconds N] [--warmup S] [--route orbit|walk|still|<script>]
-  [--out <file>] [--timeout S] [--set key=value]... [--keep-data] -- <clancy run's
-  arguments>`: with the game's own environment (as the launcher starts it),
+  [--out <file>] [--timeout S] [--set key=value]... [--keep-data] [--scene <zip|folder>]
+  -- <clancy run's arguments>`: with the game's own environment (as the launcher starts it),
   copies the title's data folder (`temp` and `benchmarks` left out) to a
   folder of its own and starts the game on the copy, so the player's saves are never written;
   the pad plays the standard start (A every 3 s) and then the route (`orbit`:
@@ -664,14 +665,28 @@ Two commands measure the game and propose settings from what they measured:
   game is open) or `no_space` (exit code 4, no room for the copy in the
   temporary folder). The game runs in a job object, so ending the benchmark
   ends it too. `--set` changes the copy's settings for this
-  run only, over the environment's too. `clancy benchmark --decode <code>` prints a share code's fields.
+  run only, over the environment's too. The weather fix is off in every run
+  (`weather_fix = off` in the copy), so that the season and the weather are the
+  save's. `--scene` takes the save of a scene in place of the player's: a zip
+  (or a folder) holding the title's `saves` folder as the title writes it, the
+  only user and the title's own configuration, one story save and its `Player`,
+  one version each. It is read whole and checked before anything is copied
+  (names, manifests, the story save's checksums against its header blob); a
+  scene that fails is refused with `error bad_scene <reason>` (exit code 5).
+  The player's saves stay out of the copy; their own `SettingsProfileSettings`
+  (the title's menu options) goes beside the scene's save, and a scene's own is
+  passed over. `clancy benchmark --decode <code>` prints a share code's fields.
 
   The result is `key<TAB>value` lines in UTF-8: `format clancy-benchmark`,
   `version 1`, `clancy`, `commit`, `status` (`ok`, `no_world`, `exited`,
   `stalled`, `no_frames`), the system (`card`, `vendor`, `card_vram_mb`,
   `driver`, `cpu`, `threads`, `ram_mb`, `os`), the run (`route`, `seconds`,
   `warmup_s`, `world_s`, `place`: 8 hex digits of a hash of the data of the
-  newest story save, the one it started from,
+  newest story save, the one it started from, or with `--scene` `scene-` and
+  the first 12 hex digits of the scene's SHA-256 (of its zip, or of a folder's
+  files), then `scene_sha256` (the whole of it) and `scene_options` (`player`:
+  the player's own options of the title's menus went beside the scene's save;
+  `none`: the player has none, so the title's defaults),
   `console`, `resolution` (the output size the game's log gives, else the
   settings'; `resolution_from game|settings`), `by_variable`: the options a variable fixes, as
   `<key>=<variable>`, `config.<key>` for every option of the settings file),
@@ -685,7 +700,10 @@ Two commands measure the game and propose settings from what they measured:
   own frames: generated ones are not counted. The `place` does not lead back
   to a save or a person, but two codes made from the same save have the same
   one, and who has that save can tell. Two results compare when they
-  have the same `place` and their `draws_p50` are within about 10%.
+  have the same `place` and their `draws_p50` are within about 10%; with a
+  scene, also the same `scene_options` (the menus' options are the player's,
+  and options the settings file leaves at `default` may follow them: with
+  different ones, the comparison is only indicative).
 - `clancy autoconfig --from <result> [--target-fps N]
   [--prefer quality|balanced|performance] [--measured-only]
   [--upscalers dlss,fsr]`: the settings that reach `N` (default 60) frames a

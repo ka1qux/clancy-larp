@@ -26,6 +26,9 @@ pub(crate) struct Options {
     pub set: Vec<String>,
     /// Keep the copy of the data and the run's files (their folder is said).
     pub keep_data: bool,
+    /// The scene (`super::scene`, a zip or a folder) whose save the run starts from in place of
+    /// the player's; none: the player's own.
+    pub scene: Option<PathBuf>,
     /// `clancy run`'s arguments (the title's executable first); none: the
     /// game folder's (`CLANCY_GAME_DIR`).
     pub run_args: Vec<String>,
@@ -160,6 +163,20 @@ impl std::error::Error for Refused {}
 pub(crate) const GAME_RUNNING: i32 = 3;
 /// The disk of the temporary folder has no room for the copy.
 pub(crate) const NO_SPACE: i32 = 4;
+/// The scene cannot be read, or is not one (the launcher downloads it again).
+pub(crate) const BAD_SCENE: i32 = 5;
+
+/// The options every run has, over `--set` and the environment: the weather fix off, so that
+/// the season and the weather are the save's (the fix moves them to the story chapter's, which
+/// would change a scene from one run to another).
+const FORCED: [(&str, &str); 1] = [("weather_fix", "off")];
+
+/// `--set`'s pairs with [`FORCED`]'s over them.
+fn with_forced(mut set: Vec<(String, String)>) -> Vec<(String, String)> {
+    set.retain(|(k, _)| !FORCED.iter().any(|(f, _)| clancy_game::settings::renamed_key(k).unwrap_or(k) == *f));
+    set.extend(FORCED.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+    set
+}
 
 /// The name of the mutex a running game holds ([`mark_game_running`]).
 const GAME_MUTEX: &str = "Local\\clancy-game-running";
@@ -365,18 +382,21 @@ fn remove_leftovers(parent: &Path, alive: impl Fn(u32) -> bool) {
     }
 }
 
-/// The entries of the folder `from` a run copies: all but [`NOT_COPIED`].
-fn copied_entries(from: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
-    walkdir::WalkDir::new(from).min_depth(1).into_iter().filter_entry(|e| {
-        !(e.depth() == 1 && e.file_type().is_dir() && NOT_COPIED.iter().any(|n| e.file_name().eq_ignore_ascii_case(n)))
+/// The entries of the folder `from` a run copies: all but [`NOT_COPIED`], and but the saves
+/// with `saves` false (a scene's run), whatever they are (a link too: nothing of them is copied).
+fn copied_entries(from: &Path, saves: bool) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+    walkdir::WalkDir::new(from).min_depth(1).into_iter().filter_entry(move |e| {
+        let left = |n: &str| e.file_name().eq_ignore_ascii_case(n);
+        let not_copied = e.file_type().is_dir() && NOT_COPIED.iter().any(|n| left(n));
+        !(e.depth() == 1 && (not_copied || (!saves && left("saves"))))
     })
 }
 
 /// What [`copy_data`] of `from` takes, in bytes.
-fn data_size(from: &Path) -> Result<u64> {
+fn data_size(from: &Path, saves: bool) -> Result<u64> {
     let mut bytes = 0;
     if from.is_dir() {
-        for entry in copied_entries(from) {
+        for entry in copied_entries(from, saves) {
             let entry = entry?;
             // A link's own data is elsewhere: copied without it, the run would start with no save.
             if entry.path_is_symlink() {
@@ -408,14 +428,15 @@ fn room_for(bytes: u64, free: Option<u64>, place: &Path) -> Result<()> {
     }
 }
 
-/// Copies the folder `from` into `to`, [`NOT_COPIED`] left out.
-fn copy_data(from: &Path, to: &Path) -> Result<u64> {
+/// Copies the folder `from` into `to`, [`NOT_COPIED`] left out, and the saves with `saves`
+/// false.
+fn copy_data(from: &Path, to: &Path, saves: bool) -> Result<u64> {
     let mut bytes = 0;
     std::fs::create_dir_all(to)?;
     if !from.is_dir() {
         return Ok(0);
     }
-    for entry in copied_entries(from) {
+    for entry in copied_entries(from, saves) {
         let entry = entry?;
         let target = to.join(entry.path().strip_prefix(from)?);
         if entry.file_type().is_dir() {
@@ -555,7 +576,13 @@ pub(crate) fn run(o: Options) -> Result<()> {
     }
     let set = pairs(&o.set)?;
     clancy_hle::settings::check_values(&set).map_err(|e| anyhow::anyhow!("--set: {e}"))?;
+    let set = with_forced(set);
     let args = run_arguments(&o.run_args)?;
+    // The scene, read whole and checked before anything is copied or started.
+    let scene = match &o.scene {
+        Some(path) => Some(super::scene::read(path, id).map_err(|why| Refused { code: "bad_scene", exit: BAD_SCENE, why: format!("the scene: {why}") })?),
+        None => None,
+    };
 
     // Not with a game open: the card shared, the figures are not the PC's, and two games may run
     // it out of memory and stop the player's own.
@@ -566,21 +593,34 @@ pub(crate) fn run(o: Options) -> Result<()> {
     let temp = std::env::temp_dir();
     remove_leftovers(&temp, alive);
     let from = cfg.data_dir.join(&folder);
-    room_for(data_size(&from)?, clancy_hle::modules::storage::disk_free(&temp), &temp)?;
+    // With a scene, the player's saves stay where they are: the scene's save takes their place.
+    let own_saves = scene.is_none();
+    let scene_bytes = scene.as_ref().map_or(0, super::scene::Scene::bytes);
+    room_for(data_size(&from, own_saves)? + scene_bytes, clancy_hle::modules::storage::disk_free(&temp), &temp)?;
     let mut scratch = Scratch::new(&temp)?;
     scratch.keep = o.keep_data;
     let data = scratch.path.join("data");
     let title = data.join(&folder);
-    let copied = copy_data(&from, &title)?;
+    let mut copied = copy_data(&from, &title, own_saves)?;
+    // Whose options of the title's menus the scene's run has: the player's, or none (the title's
+    // own defaults).
+    let mut scene_options = "none";
+    if let Some(scene) = &scene {
+        // The player's own options of the title's menus beside the scene's save.
+        let options = super::scene::player_options(&from, id);
+        scene_options = if options.is_some() { "player" } else { "none" };
+        copied += super::scene::install(scene, &title.join("saves"), options.as_deref(), id).context("placing the scene's save in the copy")?;
+        for (entry, why) in &scene.skipped {
+            tracing::info!(entry = %entry, why = %why, "benchmark: a scene's entry passed over");
+        }
+    }
     let tomls = [Some(cfg.data_dir.join("clancy.toml")), cfg.data_dir.parent().map(|p| p.join("clancy.toml"))];
     if let Some(toml) = tomls.into_iter().flatten().find(|t| t.is_file()) {
         std::fs::copy(&toml, data.join("clancy.toml"))?;
     }
     let settings = title.join("settings.ini");
-    if !set.is_empty() {
-        clancy_hle::settings::write_values(&settings, &set).map_err(|e| anyhow::anyhow!("--set: {e}"))?;
-    }
-    let place = place_of(&title.join("saves"));
+    clancy_hle::settings::write_values(&settings, &set).map_err(|e| anyhow::anyhow!("--set: {e}"))?;
+    let place = scene.as_ref().map_or_else(|| place_of(&title.join("saves")), super::scene::Scene::place);
     let route = scratch.path.join("route.script");
     std::fs::write(&route, script)?;
     let (metrics, phases) = (scratch.path.join("metrics.csv"), scratch.path.join("phases.csv"));
@@ -592,6 +632,10 @@ pub(crate) fn run(o: Options) -> Result<()> {
     r.set("seconds", o.seconds);
     r.set("warmup_s", o.warmup);
     r.set("place", &place);
+    if let Some(scene) = &scene {
+        r.set("scene_sha256", scene.sha256_hex());
+        r.set("scene_options", scene_options);
+    }
 
     let log = out.with_extension("log");
     let log_file = std::fs::File::create(&log).with_context(|| format!("making {}", log.display()))?;
@@ -618,6 +662,8 @@ pub(crate) fn run(o: Options) -> Result<()> {
         }
         !asked
     });
+    // The forced options' variables say what the file says (theirs were taken off above).
+    cmd.env("CLANCY_WEATHER_FIX", "0");
     tracing::info!(copied_mb = copied >> 20, "benchmark: starting the game on a copy of the data");
     let started = Instant::now();
     let mut game = Game::start(&mut cmd)?;
@@ -781,11 +827,42 @@ mod tests {
         std::fs::write(from.join("saves").join("u1").join("a.sav"), b"old").unwrap();
         std::fs::write(from.join("TEMP").join("crash.dmp"), b"dump").unwrap();
         let to = d.join("to");
-        assert_eq!(copy_data(&from, &to).unwrap(), 13);
+        assert_eq!(copy_data(&from, &to, true).unwrap(), 13);
         assert!(to.join("settings.ini").is_file() && to.join("saves").join("u1").join("a.sav").is_file());
         assert!(!to.join("TEMP").exists());
-        assert_eq!(data_size(&from).unwrap(), 13);
-        assert_eq!(copy_data(&d.join("missing"), &d.join("to2")).unwrap(), 0);
+        assert_eq!(data_size(&from, true).unwrap(), 13);
+        assert_eq!(copy_data(&d.join("missing"), &d.join("to2"), true).unwrap(), 0);
+        // A scene's run: the player's saves stay out of the copy, their settings come along.
+        let scene_copy = d.join("to3");
+        assert_eq!(copy_data(&from, &scene_copy, false).unwrap(), 10);
+        assert!(scene_copy.join("settings.ini").is_file() && !scene_copy.join("saves").exists());
+        assert_eq!(data_size(&from, false).unwrap(), 10);
+        // Saves in a junction elsewhere: the player's run refuses them, a scene's leaves them out.
+        let elsewhere = d.join("elsewhere");
+        std::fs::rename(from.join("saves"), &elsewhere).unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(from.join("saves")).arg(&elsewhere).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        assert!(data_size(&from, true).is_err());
+        assert_eq!(data_size(&from, false).unwrap(), 10);
+        assert_eq!(copy_data(&from, &d.join("to4"), false).unwrap(), 10);
+        assert!(!d.join("to4").join("saves").exists());
+        std::fs::remove_dir(from.join("saves")).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_weather_fix_is_off_in_every_run_over_what_was_asked() {
+        let forced = with_forced(vec![("upscaler_mode".into(), "quality".into()), ("weather_fix".into(), "on".into())]);
+        assert_eq!(forced, [("upscaler_mode".to_owned(), "quality".to_owned()), ("weather_fix".to_owned(), "off".to_owned())]);
+        assert_eq!(with_forced(Vec::new()), [("weather_fix".to_owned(), "off".to_owned())]);
+        // Values the settings file takes.
+        clancy_hle::settings::check_values(&with_forced(Vec::new())).unwrap();
+        let d = dir("forced");
+        let settings = d.join("settings.ini");
+        std::fs::write(&settings, "[picture]\nweather_fix = on\n").unwrap();
+        clancy_hle::settings::write_values(&settings, &with_forced(Vec::new())).unwrap();
+        let kept = clancy_hle::settings::kept_values(&settings);
+        assert_eq!(kept.iter().find(|(k, _)| *k == "weather_fix").map(|(_, v)| v.as_str()), Some("off"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -826,7 +903,7 @@ mod tests {
         assert!(river != beach && river != city);
         // A copy of the saves is the same place.
         let copy = d.join("copy");
-        copy_data(&saves, &copy).unwrap();
+        copy_data(&saves, &copy, true).unwrap();
         assert_eq!(place_of(&copy), river);
         // Not the plain hash of the file, which others could look for.
         assert_ne!(river, blake3::hash(b"by the river").to_hex()[..8].to_owned());

@@ -122,7 +122,11 @@ impl App {
         } else {
             push("st_agility", Dot::Bad, self.t("agility_missing").to_owned(), paths::AGILITY_PAGE.to_owned(), Some(Fix::Get(deps::Set::Agility)));
         }
-        if play::has_fsr(l) {
+        let rx9000 = self.hw.as_ref().is_some_and(|h| system::rdna4(&h.gpu));
+        if play::has_fsr(l) && rx9000 && !play::has_fsr_denoiser(l) {
+            // An RX 9000 card with FSR from before 2.0: Ray Regeneration's file alone is fetched.
+            push("st_fsr", Dot::Warn, self.t("fsr_no_rr").to_owned(), paths::FSR_PAGE.to_owned(), Some(Fix::Get(deps::Set::Fsr)));
+        } else if play::has_fsr(l) {
             push("st_fsr", Dot::Good, found.clone(), path(l.map(|l| l.bin.join("fsr"))), None);
         } else {
             push("st_fsr", Dot::Warn, self.t("fsr_missing").to_owned(), paths::FSR_PAGE.to_owned(), Some(Fix::Get(deps::Set::Fsr)));
