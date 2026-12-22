@@ -290,6 +290,8 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     // After the recording threads (their count, and their detour of the
     // phases), before the title runs.
+    // The job ring's reads first: the order moves the lock call before one of them.
+    crate::phase_room::install(&hash, image.base());
     crate::phase_order::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
@@ -298,6 +300,15 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    // The vehicles' buffer pool is the range allocator's: its walks guarded
+    // (`CLANCY_VEHICLE_POOL_GUARD`, off); the title's spins and contention
+    // (`CLANCY_TITLE_SPIN`, off); the record sets' 16-bit limit
+    // (`CLANCY_RECORD_SET_GUARD`, off); the empty element pool's stop
+    // (`CLANCY_POOL_EMPTY_GUARD`, on).
+    crate::vehicle_pool::install(&hash, image.base());
+    crate::title_spin::install(&hash, image.base());
+    crate::record_set::install(&hash, image.base());
+    crate::pool_empty::install(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -328,6 +339,8 @@ pub fn run(
     crate::entry_type::install(&hash, image.base());
     crate::scene_queue::count(&hash, image.base());
     crate::title_stops::install(&hash, image.base());
+    crate::job_contexts::install(&hash, image.base());
+    crate::queue_put::install(&hash, image.base());
     crate::hooks::hair_tile_shadows(&hash, image.base());
     // Job workers woken at the main thread's joins (`CLANCY_JOIN_WAKE`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

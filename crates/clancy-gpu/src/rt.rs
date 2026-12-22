@@ -8576,7 +8576,8 @@ mod compaction_tests {
     fn top_level_now(at: u64, lease: &Arc<Lease>) -> (u64, bool) {
         let live = live();
         let gpu = live.table.chunks(2).find(|e| e[0] == at).unwrap()[1];
-        (gpu, live.holds.leases.iter().any(|l| Arc::ptr_eq(l, lease)))
+        // (by pages, as by default, the leases are held by the table's pages)
+        (gpu, kept_by(&live.holds).0.contains(&Arc::as_ptr(lease)))
     }
 
     fn end(at: u64) {
