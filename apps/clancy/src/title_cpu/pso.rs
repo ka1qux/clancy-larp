@@ -29,9 +29,9 @@
 //!
 //! `verify` gives the title's answer every time and counts the kept objects
 //! that differ from it; the log says how many were kept, checked and
-//! differed every [`REPORT_EVERY`] and at each teardown. It is the default
-//! ([`DEFAULT`]) until a run in the game shows kept objects checked and
-//! none that differed; `1` gives the kept objects, `0` leaves the lookup as
+//! differed every [`REPORT_EVERY`] and at each teardown. The default
+//! ([`DEFAULT`]) is on since a 10-minute run in the game checked 33,753,754
+//! kept objects and none differed (2.0); `verify` checks again, `0` leaves the lookup as
 //! it is. `CLANCY_AB` can turn it on and off by phases.
 
 use std::cell::RefCell;
@@ -46,9 +46,9 @@ pub(super) enum Mode {
 }
 
 /// The mode when `CLANCY_TITLE_PSO_CACHE` is unset (or not one of its
-/// words): checking, until a run in the game shows `checked` above 0 and
-/// `differed` 0; then `Some(Mode::On)`.
-pub(super) const DEFAULT: Option<Mode> = Some(Mode::Verify);
+/// words): on, since a 10-minute `verify` run in the game checked 33,753,754
+/// kept objects with none that differed (2.0).
+pub(super) const DEFAULT: Option<Mode> = Some(Mode::On);
 
 /// How often the checking mode writes its counts in the log.
 pub(super) const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
