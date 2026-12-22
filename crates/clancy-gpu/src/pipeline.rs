@@ -1524,6 +1524,7 @@ pub(crate) use blobs::{WindowsIdentity, creation_error, device_lost, set_windows
 pub(crate) use blobs::locate_fault_address as module_offset;
 pub(crate) use make::preload_run;
 mod created;
+pub(crate) mod first_bind;
 pub(crate) mod host;
 mod known;
 mod make;
