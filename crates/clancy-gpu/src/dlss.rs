@@ -946,8 +946,106 @@ const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_Result_Success`.
 const NGX_SUCCESS: u32 = 1;
-/// Consecutive DLSS-RR frames required before releasing an idle DLSS-SR feature.
+/// Consecutive DLSS-RR frames required before releasing an idle DLSS-SR feature, with the
+/// back-off off ([`sr_backoff_on`]).
 const SR_RELEASE_HYSTERESIS: u32 = 60;
+
+/// With the back-off ([`sr_backoff_on`]): the RR frames in a row before the idle SR feature
+/// is let go, by how many times it was made again after such a release (the last for every
+/// later one). Each making of SR in a run of ray reconstruction is a frame that waits for it,
+/// and a run that keeps falling back to SR for a frame made it again each time.
+const SR_IDLE_GRACE: [u32; 3] = [180, 600, 1800];
+/// Made again this many times within [`SR_REMADE_WINDOW`] after idle releases: the SR feature
+/// is kept from then on, while the card's use is under the layer's target.
+const SR_REMADE_TO_KEEP: usize = 3;
+const SR_REMADE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `CLANCY_DLSS_SR_BACKOFF` (read once): on unless `0`, `off`, `false` or `no`. On, the idle
+/// SR feature waits [`SR_IDLE_GRACE`] frames of ray reconstruction before it goes, longer
+/// after each time it had to be made again, and is kept once made again
+/// [`SR_REMADE_TO_KEEP`] times in a minute ([`SrBackoff`]); off, it goes after
+/// [`SR_RELEASE_HYSTERESIS`] frames, as before. The picture is the same either way.
+fn sr_backoff_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = sr_backoff_asked(std::env::var("CLANCY_DLSS_SR_BACKOFF").ok().as_deref());
+        tracing::info!(
+            on,
+            "DLSS: back-off for letting go of the idle Super Resolution under Ray Reconstruction \
+             (CLANCY_DLSS_SR_BACKOFF)"
+        );
+        on
+    })
+}
+
+fn sr_backoff_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// When the SR feature idle under ray reconstruction goes ([`SR_IDLE_GRACE`]).
+#[derive(Debug)]
+struct SrBackoff {
+    /// The back-off is on ([`sr_backoff_on`]); off, [`SR_RELEASE_HYSTERESIS`] alone.
+    on: bool,
+    /// Which grace holds: how many times SR was made again after an idle release (at most the
+    /// last).
+    step: usize,
+    /// SR was let go idle and not made since.
+    released: bool,
+    /// When SR was made again after idle releases, within the last [`SR_REMADE_WINDOW`].
+    remade: std::collections::VecDeque<std::time::Instant>,
+    /// Made again [`SR_REMADE_TO_KEEP`] times within the window: kept from then on.
+    kept: bool,
+}
+
+/// What a making of SR did to the back-off ([`SrBackoff::made`]).
+#[derive(Debug, PartialEq, Eq)]
+enum SrRemade {
+    /// The next grace, in frames.
+    Longer(u32),
+    /// Kept from now on.
+    Kept,
+}
+
+impl SrBackoff {
+    const fn new(on: bool) -> Self {
+        Self { on, step: 0, released: false, remade: std::collections::VecDeque::new(), kept: false }
+    }
+
+    /// The RR frames in a row the idle SR waits for now.
+    fn grace(&self) -> u32 {
+        if self.on { SR_IDLE_GRACE[self.step.min(SR_IDLE_GRACE.len() - 1)] } else { SR_RELEASE_HYSTERESIS }
+    }
+
+    /// Whether the idle SR goes after `streak` RR frames in a row, the card's use at the
+    /// layer's target or past it (`card_tight`): a kept one only then, so that it never holds
+    /// memory the card is short of.
+    fn goes(&self, streak: u32, card_tight: bool) -> bool {
+        streak >= self.grace() && (!self.kept || card_tight)
+    }
+
+    /// The idle SR went.
+    fn let_go(&mut self) {
+        self.released = true;
+    }
+
+    /// SR was made at `now`: after an idle release, the grace steps up, and SR is kept once
+    /// made again [`SR_REMADE_TO_KEEP`] times within [`SR_REMADE_WINDOW`]. `None` for a first
+    /// making, a making after any other release, or with the back-off off.
+    fn made(&mut self, now: std::time::Instant) -> Option<SrRemade> {
+        if !std::mem::take(&mut self.released) || !self.on || self.kept {
+            return None;
+        }
+        self.step = (self.step + 1).min(SR_IDLE_GRACE.len() - 1);
+        self.remade.retain(|&at| now.saturating_duration_since(at) <= SR_REMADE_WINDOW);
+        self.remade.push_back(now);
+        if self.remade.len() >= SR_REMADE_TO_KEEP {
+            self.kept = true;
+            return Some(SrRemade::Kept);
+        }
+        Some(SrRemade::Longer(self.grace()))
+    }
+}
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -1905,6 +2003,8 @@ struct Context {
     sr_has_feature: AtomicBool,
     /// Consecutive successful DLSS-RR evaluations (hysteresis before releasing idle SR).
     rr_streak: AtomicU32,
+    /// When the idle SR feature goes under RR (`CLANCY_DLSS_SR_BACKOFF`).
+    sr_backoff: Mutex<SrBackoff>,
     /// For XeSS: its context, made at the first dispatch ([`crate::xess`]).
     xess: crate::xess::Side,
 }
@@ -2157,6 +2257,7 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
         rr_has_state: AtomicBool::new(false),
         sr_has_feature: AtomicBool::new(false),
         rr_streak: AtomicU32::new(0),
+        sr_backoff: Mutex::new(SrBackoff::new(sr_backoff_on())),
         xess: crate::xess::Side::default(),
     };
     tracing::info!(
@@ -2709,13 +2810,19 @@ fn try_eval_rr(
         Ok(()) => {
             ctx.rr_history.evaluated(dispatch, NGX_SUCCESS, now_us);
             ctx.last_was_rr.store(true, Relaxed);
-            // VRAM hygiene with hysteresis: release any idle DLSS-SR feature only after
-            // `SR_RELEASE_HYSTERESIS` consecutive RR successes so transient G-buffer misses
+            // VRAM hygiene with hysteresis: release any idle DLSS-SR feature only after its
+            // grace of consecutive RR successes (`SrBackoff`) so transient G-buffer misses
             // never thrash SR/RR creation.
             let streak = ctx.rr_streak.fetch_add(1, Relaxed).saturating_add(1);
-            if streak >= SR_RELEASE_HYSTERESIS && ctx.sr_has_feature.swap(false, Relaxed) {
-                let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
-                drop(idle_sr);
+            if ctx.sr_has_feature.load(Relaxed) {
+                let card_tight = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+                let mut backoff = ctx.sr_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                if backoff.goes(streak, card_tight) && ctx.sr_has_feature.swap(false, Relaxed) {
+                    backoff.let_go();
+                    drop(backoff);
+                    let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    drop(idle_sr);
+                }
             }
             let reactive_src = if title_reactive.is_some() {
                 "title"
@@ -3063,6 +3170,23 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
                 ctx.sr_has_feature.store(feature.is_some(), Relaxed);
+                if feature.is_some() {
+                    let remade = ctx.sr_backoff.lock().unwrap_or_else(|e| e.into_inner()).made(std::time::Instant::now());
+                    match remade {
+                        Some(SrRemade::Kept) => tracing::info!(
+                            times = SR_REMADE_TO_KEEP,
+                            within_s = SR_REMADE_WINDOW.as_secs(),
+                            "DLSS: Super Resolution was made again after idle releases under Ray Reconstruction too \
+                             often: it is kept from now on while the card's memory allows (CLANCY_DLSS_SR_BACKOFF)"
+                        ),
+                        Some(SrRemade::Longer(grace)) => tracing::debug!(
+                            grace_frames = grace,
+                            "DLSS: Super Resolution made again after an idle release: the next waits longer \
+                             (CLANCY_DLSS_SR_BACKOFF)"
+                        ),
+                        None => {}
+                    }
+                }
                 let old = std::mem::replace(&mut *slot, feature.clone());
                 (feature, old)
             }
@@ -3642,6 +3766,59 @@ mod reactive_mask_tests {
 #[cfg(test)]
 mod rr_sharpen_tests {
     use super::{RR_RUN_FRAMES, rr_sharpened_by, sharpens};
+
+    /// The idle SR's grace under RR: 180 frames, then 600 and 1,800 after each time it was
+    /// made again; kept once made again three times within a minute, but let go then too
+    /// while the card is at its target; off, 60 frames always and never kept.
+    #[test]
+    fn idle_sr_waits_longer_each_time_it_is_made_again() {
+        use super::{SR_RELEASE_HYSTERESIS, SrBackoff, SrRemade, sr_backoff_asked};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut b = SrBackoff::new(true);
+        // A first making, with no release before it: nothing changes.
+        assert_eq!(b.made(t0), None);
+        assert_eq!(b.grace(), 180);
+        assert!(!b.goes(179, false));
+        assert!(b.goes(180, false));
+        b.let_go();
+        assert_eq!(b.made(t0 + Duration::from_secs(5)), Some(SrRemade::Longer(600)));
+        // Made again with no idle release between (a change of size): no step.
+        assert_eq!(b.made(t0 + Duration::from_secs(6)), None);
+        assert!(!b.goes(599, false));
+        b.let_go();
+        assert_eq!(b.made(t0 + Duration::from_secs(20)), Some(SrRemade::Longer(1800)));
+        b.let_go();
+        assert_eq!(b.made(t0 + Duration::from_secs(50)), Some(SrRemade::Kept));
+        assert!(!b.goes(u32::MAX, false));
+        assert!(b.goes(1800, true));
+        assert!(!b.goes(1799, true));
+        b.let_go();
+        assert_eq!(b.made(t0 + Duration::from_secs(51)), None);
+
+        // Three makings spread past the window: never kept, the grace stays at the last.
+        let mut b = SrBackoff::new(true);
+        for (k, s) in [0u64, 70, 140, 210].into_iter().enumerate() {
+            b.let_go();
+            let want = if k == 0 { SrRemade::Longer(600) } else { SrRemade::Longer(1800) };
+            assert_eq!(b.made(t0 + Duration::from_secs(s)), Some(want));
+        }
+        assert!(b.goes(1800, false));
+
+        // Off: as before.
+        let mut b = SrBackoff::new(false);
+        for k in 0..5u64 {
+            assert_eq!(b.grace(), SR_RELEASE_HYSTERESIS);
+            b.let_go();
+            assert_eq!(b.made(t0 + Duration::from_secs(k)), None);
+        }
+        assert!(b.goes(SR_RELEASE_HYSTERESIS, false));
+
+        assert!(sr_backoff_asked(None));
+        assert!(sr_backoff_asked(Some("1")));
+        assert!(!sr_backoff_asked(Some(" Off ")));
+        assert!(!sr_backoff_asked(Some("0")));
+    }
 
     #[test]
     fn ray_reconstruction_is_sharpened_unless_the_key_says_no() {
