@@ -1442,17 +1442,17 @@ impl State {
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
     /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) {
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) -> bool {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
-            return;
+            return false;
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
         if n == 0 || slot + n > 16 || !address.is_multiple_of(SLOT) {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
-            return;
+            return false;
         }
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
@@ -1467,7 +1467,7 @@ impl State {
                     breach(format_args!(
                         "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
                     ));
-                    return;
+                    return false;
                 }
             }
         }
@@ -1479,7 +1479,7 @@ impl State {
                  given back",
                 s.used
             ));
-            return;
+            return false;
         }
         s.used &= !mask;
         // The buffers whose memory lies in the slots have their pieces
@@ -1488,7 +1488,7 @@ impl State {
         crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
-            return;
+            return true;
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
@@ -1499,6 +1499,7 @@ impl State {
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
         crate::texevents::unmapped(at, PAGE);
+        true
     }
 }
 
@@ -1686,6 +1687,11 @@ fn slots_for(size: u64) -> u32 {
 /// # Safety
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
+    // The textures made for placed views of the GPU memory given back
+    // (`CLANCY_PLACED_UNMAP_RELEASE`): detached under the locks, told and
+    // handed to the running submissions after both are let go (made first,
+    // so it drops last, on every return).
+    let mut placed = crate::resource::PlacedUnmapped::new();
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
@@ -1713,11 +1719,18 @@ pub unsafe fn free_map(map: *mut u8) {
              first to one before the last, as here"
         ));
     }
+    // The GPU ranges given back, for the placed textures in them.
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
     for i in 0..virtuals + physicals {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            let slots = slots_for(size);
+            // Slots of a small page can be handed out again before the
+            // page goes back: their placed textures go now.
+            if st.unslot(&t, at, slots, "a map's small chunk") && gpu {
+                ranges.push((at as u64, u64::from(slots) * SLOT as u64));
+            }
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
@@ -1729,8 +1742,11 @@ pub unsafe fn free_map(map: *mut u8) {
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
+            ranges.push((at as u64, bytes));
         }
     }
+    // Under both locks, which keep the memory from being handed out again.
+    placed.take(&ranges);
     t.settle();
     // Refused threads start their streak again: something may fit now.
     GIVEN_BACK.fetch_add(1, Relaxed);
