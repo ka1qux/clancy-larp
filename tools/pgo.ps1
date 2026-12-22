@@ -10,11 +10,20 @@
     Build       cargo build --release -p clancy with -Cprofile-use: the release
                 target\release\clancy.exe, with a note beside it (clancy.exe.pgo)
                 that tools\package.ps1 checks.
+    Plain       the release target\release\clancy.exe without a profile, its paths
+                remapped all the same (tools\package.ps1 -NoPgo packs it).
+    Launcher    cargo build --release -p clancy-launcher, paths remapped the same way
+                (it does not touch target\release\clancy.exe).
 
   Several stages run in the order above: -Stage Instrument,Collect,Merge,Build.
   Every cargo stage uses the same flags apart from the profile ones, paths remapped
-  (the user's folders and this checkout's never reach the program): the functions
-  of the training build and of the final build then have the same names.
+  (the user's folders and this checkout's never reach the program; C and C++
+  sources built by crates get /d1trimfile for theirs): the functions of the
+  training build and of the final build then have the same names.
+
+  Cargo stages (and Collect with -GameExe) wait while the hold file exists (a
+  measurement running): -HoldFile, else the repository's git setting
+  clancy.holdFile (git config clancy.holdFile <file>, kept out of the sources).
 
   Collect, either way:
     -Runner <script>  a script with the parameters -Name -Repo -Profile -Seconds -More
@@ -30,16 +39,17 @@
     powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Collect -GameExe D:\Game\game_scarlett_master.exe -Seconds 600
     powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Merge,Build
     powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Build -ProfileData D:\symbols\1.12.0\clancy.profdata
+    powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Plain,Launcher
 #>
 param(
-    # Instrument, Collect, Merge, Build: one or several, run in that order.
+    # Instrument, Collect, Merge, Build (or Plain), Launcher: one or several, in that order.
     [Parameter(Mandatory = $true)][string[]]$Stage,
     # The merged profile: written by Merge, read by Build.
     [string]$ProfileData,
     # Parallel jobs for cargo (a build of the whole program as one unit is heavy).
     [int]$Jobs = 6,
     # A file whose presence means "no build now" (a measurement running): cargo
-    # stages wait until it is gone.
+    # stages wait until it is gone. Default: git config clancy.holdFile.
     [string]$HoldFile,
     # Collect:
     [string]$Runner,
@@ -55,10 +65,13 @@ param(
 $ErrorActionPreference = 'Stop'
 # (from -File, "a,b" comes as one string)
 $Stage = @($Stage | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
-$known = 'Instrument', 'Collect', 'Merge', 'Build'
+$known = 'Instrument', 'Collect', 'Merge', 'Build', 'Plain', 'Launcher'
 foreach ($s in $Stage) { if ($s -notin $known) { throw "-Stage takes $($known -join ', '), not '$s'" } }
 $Stage = @($known | Where-Object { $_ -in $Stage })
+if ('Build' -in $Stage -and 'Plain' -in $Stage) { throw '-Stage takes Build or Plain, not both' }
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+if (-not $HoldFile) { $HoldFile = (& git -C $repo config --get clancy.holdFile) | Select-Object -First 1 }
+if ($HoldFile) { "hold file: $HoldFile" }
 $pgoDir = Join-Path $repo 'target\pgo'
 $raw = Join-Path $pgoDir 'raw'
 if (-not $ProfileData) { $ProfileData = Join-Path $pgoDir 'clancy.profdata' }
@@ -102,6 +115,15 @@ function Get-RemapFlags {
     foreach ($from in $pairs.Keys) { '--remap-path-prefix'; "$from=$($pairs[$from])" }
 }
 
+# The same for C and C++ sources the crates build with cl.exe (__FILE__ in their asserts).
+function Get-TrimFlags {
+    $from = @($env:USERPROFILE, $repo)
+    $target = Get-Item -LiteralPath (Join-Path $repo 'target') -ErrorAction SilentlyContinue
+    if ($target -and $target.LinkType) { $from += [string]@($target.Target)[0] }
+    # (the cc crate splits these variables at spaces)
+    ($from | Where-Object { $_ -and $_ -notmatch '\s' } | ForEach-Object { "/d1trimfile:$($_.TrimEnd('\'))\" }) -join ' '
+}
+
 function Wait-Clear {
     if ($HoldFile) {
         while (Test-Path -LiteralPath $HoldFile) {
@@ -109,18 +131,23 @@ function Wait-Clear {
             Start-Sleep -Seconds 60
         }
     }
-    if (Get-Process clancy -ErrorAction SilentlyContinue) { throw 'clancy.exe is running: no build beside the game' }
+    if (Get-Process clancy -ErrorAction SilentlyContinue) { throw 'clancy.exe is running: not beside the game' }
 }
 
-# cargo with this script's flags only (any RUSTFLAGS of the shell set aside, then put back).
+# cargo with this script's flags only (any RUSTFLAGS and CFLAGS of the shell set aside, then
+# put back). CARGO_ENCODED_RUSTFLAGS also wins over a `rustflags` of .cargo/config.toml (there is
+# none today): one added there has to be added here too.
 function Invoke-Cargo([string[]]$CargoArgs, [string[]]$Flags) {
     Wait-Clear
     # cargo writes its progress to stderr: not an error of the script's.
     $ErrorActionPreference = 'Continue'
-    $saved = @{ RUSTFLAGS = $env:RUSTFLAGS; CARGO_ENCODED_RUSTFLAGS = $env:CARGO_ENCODED_RUSTFLAGS; CARGO_INCREMENTAL = $env:CARGO_INCREMENTAL }
-    if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS) { 'note: the shell''s RUSTFLAGS are not used here' }
+    $saved = @{}
+    foreach ($k in 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_INCREMENTAL', 'CFLAGS', 'CXXFLAGS') { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
+    if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS -or $env:CFLAGS -or $env:CXXFLAGS) { 'note: the shell''s RUSTFLAGS and CFLAGS are not used here' }
     Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
     $env:CARGO_ENCODED_RUSTFLAGS = (@(Get-RemapFlags) + $Flags) -join [char]0x1f
+    $env:CFLAGS = Get-TrimFlags
+    $env:CXXFLAGS = $env:CFLAGS
     $env:CARGO_INCREMENTAL = '0'
     Push-Location $repo
     $start = Get-Date
@@ -136,17 +163,33 @@ function Invoke-Cargo([string[]]$CargoArgs, [string[]]$Flags) {
     'cargo {0}: {1:N1} min' -f ($CargoArgs -join ' '), ((Get-Date) - $start).TotalMinutes
 }
 
-# The user's name must not be in a program that is given out.
+# The user's name must not be in a program that is given out, in any case, narrow or wide.
 function Test-NoUserName([string]$exe) {
     $name = $env:USERNAME
     if (-not $name -or $name.Length -lt 3) { return }
     $bytes = [IO.File]::ReadAllBytes($exe)
-    $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    $narrow = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
     $wide = [Text.Encoding]::Unicode.GetString($bytes) + [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
-    foreach ($t in $text, $wide) {
-        if ($t.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$exe holds the user name ($name): a path was not remapped" }
+    foreach ($t in $narrow, $wide) {
+        if ($t.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$exe holds the user name: a path was not remapped" }
     }
     "no user name in $exe"
+}
+
+# The note beside the release program: its hash, the profile's (or none), the commit and
+# whether the sources had changes not committed (such a build cannot be made again).
+function Write-Note([string]$file, [string]$profileSha) {
+    $commit = (& git -C $repo rev-parse --short=12 HEAD).Trim()
+    $dirty = [bool](& git -C $repo status --porcelain --untracked-files=no)
+    if ($dirty) { 'WARNING: the sources have changes not committed: this build cannot be made again (dirty=true in the note)' }
+    @(
+        "exe_sha256=$(Get-Sha256 $relExe)"
+        "profile_sha256=$profileSha"
+        "commit=$commit"
+        "dirty=$($dirty.ToString().ToLower())"
+        "built=$(Get-Date -Format s)"
+    ) | Out-File -Encoding ascii $file
+    Get-Content -LiteralPath $file
 }
 
 function Invoke-Instrument {
@@ -169,7 +212,7 @@ function Invoke-Collect {
     if ($Runner) {
         & $Runner -Name $Name -Repo $repo -Profile 'pgo-gen' -Seconds $Seconds -More $env_ @RunnerArgs
     } elseif ($GameExe) {
-        if (Get-Process clancy -ErrorAction SilentlyContinue) { throw 'clancy.exe is already running' }
+        Wait-Clear
         foreach ($k in $env_.Keys) { Set-Item "Env:$k" $env_[$k] }
         $p = Start-Process -FilePath $genExe -ArgumentList @('run', $GameExe, '--execute') -PassThru -WorkingDirectory $pgoDir
         if (-not $p.WaitForExit($Seconds * 1000)) { Stop-Process -Id $p.Id -Force }
@@ -187,8 +230,14 @@ function Invoke-Merge {
     $files = @(Get-ChildItem -LiteralPath $raw -Filter *.profraw)
     if ($files.Count -eq 0) { throw "no .profraw in $raw`: run -Stage Collect first" }
     New-Item -ItemType Directory -Force (Split-Path -Parent $ProfileData) | Out-Null
-    & $tool merge -o $ProfileData @($files.FullName)
-    if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed ($LASTEXITCODE)" }
+    # Into a new file first: the profile there is replaced only by a merge that worked. A
+    # file cut short by a run ended during a write is left out (failure mode all: only all
+    # of them bad fails), and named.
+    $new = "$ProfileData.new"
+    Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+    & $tool merge --failure-mode=all -o $new @($files.FullName) 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $new)) { throw "llvm-profdata merge failed ($LASTEXITCODE)" }
+    Move-Item -LiteralPath $new -Destination $ProfileData -Force
     & $tool show $ProfileData | Where-Object { $_ -match 'Total functions|Maximum function count' }
     $sha = Get-Sha256 $ProfileData
     "$sha  $(Split-Path -Leaf $ProfileData)" | Out-File -Encoding ascii "$ProfileData.sha256"
@@ -197,18 +246,23 @@ function Invoke-Merge {
 
 function Invoke-Build {
     if (-not (Test-Path -LiteralPath $ProfileData)) { throw "no $ProfileData`: run -Stage Merge first, or give -ProfileData" }
+    Remove-Item -LiteralPath "$relExe.pgo" -Force -ErrorAction SilentlyContinue
     Invoke-Cargo @('build', '--release', '-p', 'clancy') @("-Cprofile-use=$ProfileData")
     Test-NoUserName $relExe
-    $commit = (& git -C $repo rev-parse --short=12 HEAD).Trim()
-    $note = @(
-        "exe_sha256=$(Get-Sha256 $relExe)"
-        "profile_sha256=$(Get-Sha256 $ProfileData)"
-        "commit=$commit"
-        "built=$(Get-Date -Format s)"
-    )
-    $note | Out-File -Encoding ascii "$relExe.pgo"
     'release (profile-guided): {0} ({1:N1} MB)' -f $relExe, ((Get-Item $relExe).Length / 1MB)
-    $note
+    Write-Note "$relExe.pgo" (Get-Sha256 $ProfileData)
+}
+
+function Invoke-Plain {
+    Remove-Item -LiteralPath "$relExe.pgo" -Force -ErrorAction SilentlyContinue
+    Invoke-Cargo @('build', '--release', '-p', 'clancy') @()
+    Test-NoUserName $relExe
+    'release (no profile): {0} ({1:N1} MB)' -f $relExe, ((Get-Item $relExe).Length / 1MB)
+}
+
+function Invoke-Launcher {
+    Invoke-Cargo @('build', '--release', '-p', 'clancy-launcher') @()
+    'launcher: {0}' -f (Join-Path $repo 'target\release\clancy-launcher.exe')
 }
 
 foreach ($s in $Stage) {
@@ -218,5 +272,7 @@ foreach ($s in $Stage) {
         'Collect' { Invoke-Collect }
         'Merge' { Invoke-Merge }
         'Build' { Invoke-Build }
+        'Plain' { Invoke-Plain }
+        'Launcher' { Invoke-Launcher }
     }
 }

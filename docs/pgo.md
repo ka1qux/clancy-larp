@@ -47,30 +47,45 @@ as the release one, which they inherit.
 
 ```powershell
 # 1. The instrumented program: target\pgo-gen\clancy.exe (its own folder; the
-#    release build stays). Adds the toolchain's llvm-tools with rustup if missing.
+#    release build stays). The toolchain's llvm-tools come with rust-toolchain.toml.
 powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Instrument
 
-# 2. A session of the game with it (below), then join the counts into one profile:
-powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Collect,Merge -GameExe D:\Game\game_scarlett_master.exe -Seconds 600
+# 2. A session of the game with it (below), then join the counts into one profile
+#    (the profile is replaced only by a merge that worked; check that the session
+#    reached the world before merging):
+powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Collect -GameExe D:\Game\game_scarlett_master.exe -Seconds 600
+powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Merge
 
 # 3. The release program with the profile: target\release\clancy.exe and, beside
-#    it, clancy.exe.pgo (the program's and the profile's SHA-256, the commit).
-powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Build
-
-# 4. The launcher alone (building `-p clancy` again would replace the PGO build),
-#    then the folder to ship.
-cargo build --release -p clancy-launcher
+#    it, clancy.exe.pgo (the program's and the profile's SHA-256, the commit, and
+#    dirty=true when the sources had changes not committed). Then the launcher
+#    alone, its paths remapped too (building `-p clancy` again would replace the
+#    PGO build), and the folder to ship.
+powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Build,Launcher
 powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\Clancy
 ```
 
-`package.ps1` refuses a `clancy.exe` whose SHA-256 is not the one in
-`clancy.exe.pgo` (a later `cargo build` replaced it); `-NoPgo` packs a plain
-release build. It also refuses a program that holds the user's name.
+Without a profile: `pgo.ps1 -Stage Plain,Launcher` (the same remapped build,
+no `-Cprofile-use`), then `package.ps1 -Out <folder> -NoPgo`.
+
+`package.ps1` refuses:
+- a `clancy.exe` whose SHA-256 is not the single `exe_sha256=` line of
+  `clancy.exe.pgo` (a later `cargo build` replaced it), unless `-NoPgo`;
+- a program that holds the user's name, in any case, narrow or wide. A plain
+  `cargo build` leaves the paths of the user's folders in it (panic locations
+  of the crates under `.cargo\registry`): build through `pgo.ps1`, or by hand
+  with `RUSTFLAGS` holding `--remap-path-prefix` for the user's folder,
+  `.cargo`, `.rustup` and the checkout, and `CFLAGS`/`CXXFLAGS` holding
+  `/d1trimfile:` for the same folders. The one text allowed is the launcher's
+  PIX code (`PIX_CODE` in `apps/clancy-launcher/src/paths.rs`), which names
+  the receiver on purpose: exactly that text, in the launcher only.
 
 Options of `pgo.ps1`: `-Jobs` (cargo's parallel jobs, 6 by default),
 `-ProfileData <file>` (the profile written by Merge and read by Build;
 `target\pgo\clancy.profdata` by default), `-HoldFile <file>` (cargo stages
-wait while that file exists, for a machine that also measures),
+and Collect with `-GameExe` wait while that file exists, for a machine that
+also measures; by default the file named by `git config clancy.holdFile`, a
+setting of the local clone and of its worktrees, not of the sources),
 `-Keep` (Collect adds to the counts of earlier sessions instead of starting
 anew), `-Runner <script>` (Collect through a script of one's own that starts
 and ends the game; it is given `-Name -Repo -Profile pgo-gen -Seconds -More`,
@@ -91,6 +106,9 @@ would fill the profile with the translator instead of the game.
   that changes no count.
 - Files: `target\pgo\raw\clancy-*.profraw` (`LLVM_PROFILE_FILE`), joined into
   `target\pgo\clancy.profdata` and its `.sha256`.
+- A session ended while its counters were being written leaves its file cut
+  short: Merge leaves such a file out (llvm-profdata `--failure-mode=all`,
+  the file named in its output) and fails only when every file is bad.
 
 ## Keeping a release reproducible
 
@@ -114,7 +132,9 @@ submission, the title's jobs).
 Every cargo stage of `pgo.ps1` remaps the paths the compiler writes into the
 program (`--remap-path-prefix`): the user's folder to `user`, the cargo and
 rustup folders to `cargo` and `rustup`, the checkout to `clancy`, and a
-`target` folder that is a link to its real place to `clancy\target`. The
+`target` folder that is a link to its real place to `clancy\target`. C and
+C++ sources the crates build get `/d1trimfile:` for the same folders
+(`CFLAGS`, `CXXFLAGS`). The
 training build and the final build then name the same functions (checked:
 only `main` differed, before the call that starts the timer was made the
 same in both builds), and no path with the user's name reaches the
