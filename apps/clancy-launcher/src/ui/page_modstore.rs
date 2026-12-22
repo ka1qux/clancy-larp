@@ -10,6 +10,8 @@ use crate::modstore;
 #[derive(Default)]
 pub(super) struct ModStoreView {
     rx: Option<Receiver<Result<Vec<modstore::Entry>, String>>>,
+    /// Whether the list was read for a clancy.exe that starts VISE (read again when that changes).
+    vise: bool,
     list: Option<Result<Vec<modstore::Entry>, String>>,
     search: String,
     shown: usize,
@@ -32,9 +34,14 @@ impl App {
     /// The catalogue read where it was not: the tracker's flagged repositories, then the mods (where
     /// the tracker cannot be read, only the verified mods are offered).
     fn load_mcat(&mut self) {
+        let vise = self.has_cap(caps::VISE);
+        if self.mcat.list.is_some() && self.mcat.vise != vise && self.mcat.rx.is_none() {
+            self.mcat.list = None;
+        }
         if self.mcat.list.is_some() || self.mcat.rx.is_some() {
             return;
         }
+        self.mcat.vise = vise;
         // The tests draw the page with no network.
         if cfg!(test) {
             self.mcat.list = Some(Ok(Vec::new()));
@@ -45,7 +52,7 @@ impl App {
             let tracker = clancy_net::text(modstore::TRACKER_URL).ok();
             let answer = clancy_net::text(modstore::CATALOG_URL).map_err(|e| format!("{e:#}")).and_then(|mods| {
                 let flagged = tracker.as_deref().map(modstore::flagged).unwrap_or_default();
-                let list = modstore::catalog(&mods, &flagged).ok_or_else(|| "the catalogue could not be read".to_owned())?;
+                let list = modstore::catalog(&mods, &flagged, vise).ok_or_else(|| "the catalogue could not be read".to_owned())?;
                 Ok(if tracker.is_some() { list } else { list.into_iter().filter(|e| e.verified).collect() })
             });
             let _ = tx.send(answer);
@@ -158,7 +165,7 @@ impl App {
                         self.ask_install(&e, &list, &installed);
                     }
                 }
-                Some(false) => self.mod_work(Work::ModRemove(rec.id.clone())),
+                Some(false) => self.ask_remove(&rec.id, &list, &installed),
                 None => {}
             }
         }
@@ -187,7 +194,7 @@ impl App {
                 tags.push(e.licence.clone());
             }
             // A verified mod's release is the one fixed here, not the catalogue's last.
-            let tag = modstore::curated_of(&e.id).filter(|_| e.verified).map_or(e.tag.as_str(), |c| c.tag.as_str());
+            let tag = modstore::curated_of(&e.id).filter(|c| c.repo.eq_ignore_ascii_case(&e.repo)).map_or(e.tag.as_str(), |c| c.tag.as_str());
             if !tag.is_empty() {
                 tags.push(tag.to_owned());
             }
@@ -199,9 +206,13 @@ impl App {
             }
             let description: String = e.description.chars().take(180).collect();
             let mut note = format!("{}\n{description}", tags.join(" · "));
-            // Why it is not offered, in the row's words (its control a short word).
+            // Why it is not offered, in the row's words (its control a short word): VISE not started
+            // by this clancy.exe, or a mod on it whose files the launcher does not know.
+            let vise = self.has_cap(caps::VISE);
             if e.incompatible {
-                note = format!("{note}\n{}", self.t("mcat_incompatible"));
+                note = format!("{note}\n{}", self.t(if vise { "mcat_incompatible_unlisted" } else { "mcat_incompatible" }));
+            } else if let Some((_, key)) = modstore::NOTES.iter().find(|(id, _)| *id == e.id) {
+                note = format!("{note}\n{}", self.t(key));
             } else if e.redundant {
                 note = format!("{note}\n{}", self.t("mcat_redundant"));
             }
@@ -209,7 +220,7 @@ impl App {
                 if e.redundant {
                     ui.add(egui::Label::new(RichText::new(self.t("mcat_redundant_short")).color(c::SUB)).wrap());
                 } else if e.incompatible {
-                    ui.add(egui::Label::new(RichText::new(self.t("mcat_incompatible_short")).color(c::SUB)).wrap());
+                    ui.add(egui::Label::new(RichText::new(self.t(if vise { "mcat_unlisted_short" } else { "mcat_incompatible_short" })).color(c::SUB)).wrap());
                 } else if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_install"), e.verified, 130.0, 30.0)).inner.clicked() {
                     ask = Some((*e).clone());
                 }
@@ -239,6 +250,9 @@ impl App {
         if e.network_said {
             text = format!("{text}\n\n{}", self.t("mcat_ask_network"));
         }
+        if let Some((_, key)) = modstore::NOTES.iter().find(|(id, _)| *id == e.id) {
+            text = format!("{text}\n\n{}", self.t(key));
+        }
         let ids = installed.iter().map(|(r, _, _)| r.id.as_str()).chain(std::iter::once(e.id.as_str()));
         for (key, other) in clashes(&e.id, ids) {
             let other = list.iter().find(|x| x.id == other).map_or(other, |x| x.name.as_str());
@@ -251,6 +265,19 @@ impl App {
         let mut all = needed;
         all.push(e.clone());
         self.ask(text, Kind::Warning, Then::ModInstall(all));
+    }
+
+    /// Remove asked: a mod alone, or VISE with the mods installed on it (said first).
+    fn ask_remove(&mut self, id: &str, list: &[modstore::Entry], installed: &[Looked]) {
+        let on_it: Vec<String> = installed.iter().map(|(r, _, _)| r.id.clone()).filter(|i| i != id && modstore::curated_of(i).and_then(|c| c.needs.as_deref()) == Some(id)).collect();
+        if on_it.is_empty() {
+            self.mod_work(Work::ModRemove(vec![id.to_owned()]));
+            return;
+        }
+        let names: Vec<&str> = on_it.iter().map(|i| list.iter().find(|e| &e.id == i).map_or(i.as_str(), |e| e.name.as_str())).collect();
+        let mut ids = vec![id.to_owned()];
+        ids.extend(on_it.iter().cloned());
+        self.ask(fmt(self.t("mcat_ask_remove_with"), &[&names.join(", ")]), Kind::Warning, Then::ModRemove(ids));
     }
 
     /// An install or a removal started, never with this folder's game open (its files are in use).

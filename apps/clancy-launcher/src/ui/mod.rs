@@ -151,8 +151,8 @@ enum Work {
     ConsoleSave(PathBuf, bool),
     /// Mods of the catalogue installed together (those a mod needs first) ([`modstore`]).
     ModInstall(Vec<modstore::Entry>),
-    /// A mod of the catalogue taken out (its id).
-    ModRemove(String),
+    /// Mods of the catalogue taken out (their ids: VISE with the mods on it).
+    ModRemove(Vec<String>),
 }
 
 struct Task {
@@ -175,6 +175,8 @@ enum Then {
     ConsoleSave(PathBuf),
     /// Mods of the catalogue installed, the player having been told what they are.
     ModInstall(Vec<modstore::Entry>),
+    /// Mods of the catalogue taken out, the player having been told which (VISE and those on it).
+    ModRemove(Vec<String>),
     /// The title's data copied from the folder used before into the one chosen for it, which
     /// has none (the Saves page's data folder).
     CopyData(PathBuf, PathBuf),
@@ -1221,6 +1223,7 @@ impl App {
             Then::ImportSaves(from) => self.replace_saves(&from),
             Then::ConsoleSave(from) => self.console_save(from, true),
             Then::ModInstall(entries) => self.mod_work(Work::ModInstall(entries)),
+            Then::ModRemove(ids) => self.mod_work(Work::ModRemove(ids)),
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
             Then::Reco(changes, game) => {
@@ -2848,11 +2851,22 @@ impl App {
                     let _ = tx.send(done.map_err(told));
                 });
             }
-            Work::ModRemove(id) => {
-                let id = id.clone();
+            Work::ModRemove(ids) => {
+                let ids = ids.clone();
                 let dir = mods::main_dir(&layer);
                 std::thread::spawn(move || {
-                    let _ = tx.send(modstore::remove(&layer.home, &dir, &id).map_err(told));
+                    // Those on VISE first, then VISE: the files removed, all of them.
+                    let mut files = Vec::new();
+                    for id in ids.iter().rev() {
+                        match modstore::remove(&layer.home, &dir, id) {
+                            Ok(mut f) => files.append(&mut f),
+                            Err(e) => {
+                                let _ = tx.send(Err(told(e)));
+                                return;
+                            }
+                        }
+                    }
+                    let _ = tx.send(Ok(files));
                 });
             }
             Work::ConsoleSave(from, bring) => {
