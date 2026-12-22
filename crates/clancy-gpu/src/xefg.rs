@@ -160,9 +160,43 @@ static UNLOCK: OnceLock<Result<unlock::Raised, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
 /// The multiplier asked for (`CLANCY_XESS_FG`: 2 to 4; anything else: off).
+/// The multiplier this run is made for: `CLANCY_XESS_FG`, which wins, else the settings (the frame generator XeSS
+/// and frame generation 2x to 4x, as `settings.ini` and the menu give them), fixed when Intel's swap chain is made.
 fn asked() -> u32 {
-    static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("CLANCY_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+    static VARIABLE: OnceLock<u32> = OnceLock::new();
+    let variable = *VARIABLE.get_or_init(|| multiplier_of(std::env::var("CLANCY_XESS_FG").ok().as_deref()));
+    match (variable, STARTED.load(Relaxed)) {
+        (n @ 2.., _) => n,
+        (_, NOT_YET) => from_settings(crate::dlssfg::xess_asked(), crate::dlssfg::asked_count()),
+        (_, started) => started,
+    }
+}
+
+/// `CLANCY_XESS_FG`'s multiplier (2 to 4; 0: none).
+fn multiplier_of(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0)
+}
+
+/// The multiplier the settings ask for: XeSS as the generator, `count` frames generated to each (0: off).
+fn from_settings(xess: bool, count: u32) -> u32 {
+    if xess && count > 0 { (count + 1).min(4) } else { 0 }
+}
+
+/// What [`asked`] said when Intel's swap chain was to be made ([`NOT_YET`]: not yet).
+static STARTED: AtomicU32 = AtomicU32::new(NOT_YET);
+const NOT_YET: u32 = u32::MAX;
+
+/// The folder of Intel's libraries: `CLANCY_XESS_PATH`, else `xess` beside `clancy.exe`, where the launcher puts them.
+fn folder() -> Option<std::path::PathBuf> {
+    match std::env::var("CLANCY_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
+        Some(dir) => Some(dir.into()),
+        None => std::env::current_exe().ok()?.parent().map(|d| d.join("xess")),
+    }
+}
+
+/// Intel's two libraries are where [`load`] looks.
+pub(crate) fn files_there() -> bool {
+    folder().is_some_and(|d| d.join("libxess_fg.dll").is_file() && d.join("libxell.dll").is_file())
 }
 
 /// XeSS frame generation is asked for in this run.
@@ -201,6 +235,13 @@ pub(crate) fn menu_status() -> String {
         Some((version, shown)) => format("status.xess_on", &[&version, &shown]),
         None => text("status.xess_waiting").to_owned(),
     };
+    // Another generator picked in the menu while this one presents: it is the one of the next start.
+    if !crate::dlssfg::xess_asked()
+        && let Some(name) = crate::dlssfg::asked_generator_name()
+    {
+        said.push(' ');
+        said.push_str(&format("status.xess_until_restart", &[&name]));
+    }
     if PAST.load(Relaxed) != 0 {
         said.push(' ');
         // Started for 2x, nothing was made ready for more; else Intel's library kept its limit (the log says why).
@@ -225,7 +266,7 @@ pub(crate) fn status() -> Option<(String, u32)> {
 #[allow(clippy::missing_transmute_annotations)]
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    let dir = std::env::var("CLANCY_XESS_PATH").ok().filter(|p| !p.trim().is_empty()).ok_or("CLANCY_XESS_PATH unset")?;
+    let dir = folder().ok_or("no folder for Intel's libraries")?.display().to_string();
     let open = |name: &str| -> Result<_, String> {
         let path = format!(r"{}\{name}", dir.trim_end_matches(['\\', '/']));
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
@@ -428,6 +469,8 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
+    // Fixed now for the run: a swap chain made again (a new window) is made as the first.
+    let _ = STARTED.compare_exchange(NOT_YET, asked(), Relaxed, Relaxed);
     if !on() {
         return None;
     }
@@ -1140,6 +1183,21 @@ mod tests {
         assert!(resumes(false, 2));
         assert!(resumes(false, 9));
         assert!(resumes(true, 1));
+    }
+
+    #[test]
+    fn the_variable_wins_and_else_the_settings_say() {
+        use super::{from_settings, multiplier_of};
+        assert_eq!(multiplier_of(Some("3")), 3);
+        assert_eq!(multiplier_of(Some(" 4x ")), 4);
+        assert_eq!(multiplier_of(Some("5")), 0);
+        assert_eq!(multiplier_of(None), 0);
+        // The menu's frame generation count, 1 to 5 frames generated: 2x to 4x.
+        assert_eq!(from_settings(true, 0), 0);
+        assert_eq!(from_settings(true, 1), 2);
+        assert_eq!(from_settings(true, 2), 3);
+        assert_eq!(from_settings(true, 5), 4);
+        assert_eq!(from_settings(false, 2), 0);
     }
 
     #[test]

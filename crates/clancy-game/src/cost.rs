@@ -250,6 +250,7 @@ pub const COSTS: &[Cost] = &[
     // Its 2x pass in one night run (AMD card, past 3 sigma), and its context in a player's log.
     measured("frame_generator", "fsr", [M, M, L, L], "frame_generator", "fg_run", &[2.5, 8.4, 119.0]),
     est("frame_generator", "dlss", [M, M, L, L], "frame_generator"),
+    est("frame_generator", "xess", [M, M, L, L], "frame_generator"),
     all("fg_backend", [N, N, L, N], "frame_generator"),
     all("mfg_unlocker", [N, N, N, N], "frame_generator"),
     all("reflex", [N, N, N, N], "latency"),

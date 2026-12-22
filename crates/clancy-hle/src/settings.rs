@@ -134,6 +134,10 @@ impl Opt {
     /// Display text for the F10 overlay menu (localised, unlike [`Self::text`]).
     fn display_text(&self, pick: Pick) -> String {
         match pick {
+            // Intel's swap chain presents (started by `CLANCY_XESS_FG`): it is the generator, whatever the file says.
+            None if self.def.target == Target::FrameGenerator && clancy_gpu::dlssfg::xess_presents() => {
+                clancy_core::i18n::text("menu.choice.xess").to_owned()
+            }
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = clancy_core::i18n::text("menu.value.default");
@@ -534,6 +538,7 @@ fn env_with(
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -739,6 +744,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "int8" => Some("menu.choice.fsr4_int8"),
         "int8-rdna2" => Some("menu.choice.fsr4_int8_rdna2"),
         "lite" => Some("menu.choice.fsr4_lite"),
+        "xess" if target == Target::FrameGenerator => Some("menu.choice.xess"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| clancy_core::i18n::text(k).to_owned())
@@ -2216,6 +2222,18 @@ mod tests {
                 assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_frame_generator_takes_xess() {
+        const VAR: &str = "CLANCY_TEST_FRAME_GENERATOR_XESS";
+        for text in ["xess", "XeSS", " xess ", "5"] {
+            assert_eq!(from_env("frame_generator", VAR, text), Some(5.0), "{text:?}");
+        }
+        assert_eq!(from_env("frame_generator", VAR, "fsr"), Some(2.0));
+        assert_eq!(from_env("frame_generator", VAR, "6"), None);
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+        assert!(def.choices.iter().any(|c| c.text == "xess" && c.value == f64::from(clancy_gpu::dlssfg::XESS)));
     }
 
     #[test]

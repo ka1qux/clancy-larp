@@ -296,17 +296,50 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present.
+/// The settings menu's number for Intel XeSS frame generation (`crate::xefg`).
+pub const XESS: u32 = 5;
+
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, [`XESS`];
+/// `None`: the default, DLSS where it can generate, else FSR), from any
+/// thread at any time; taken at the title's next present. XeSS is a swap
+/// chain of its own, made at the start: asked for while another generates,
+/// that one goes on until the next start ([`xess_hint`]).
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(which.filter(|n| (1..=4).contains(n)).unwrap_or(0), Relaxed);
+    let which = which.filter(|n| (1..=XESS).contains(n));
+    XESS_ASKED.store(which == Some(XESS), Relaxed);
+    if which != Some(XESS) {
+        ASKED_GENERATOR.store(which.unwrap_or(0), Relaxed);
+    }
 }
 
-/// For the settings menu's frame generator entry: where Intel XeSS frame generation is chosen
-/// (the launcher, before the game opens: its swap chain is made at the start), while it is not on.
+/// XeSS is the generator asked for ([`ask_generator`]).
+static XESS_ASKED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn xess_asked() -> bool {
+    XESS_ASKED.load(Relaxed)
+}
+
+/// The name of another generator than XeSS asked for by name, if one was.
+pub(crate) fn asked_generator_name() -> Option<&'static str> {
+    let n = ASKED_GENERATOR.load(Relaxed);
+    Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == n).map(Generator::name)
+}
+
+/// Intel's XeSS frame generation presents in this run (the settings menu shows it as the generator).
+pub fn xess_presents() -> bool {
+    crate::xefg::presents()
+}
+
+/// For the settings menu's frame generator entry, beside [`status`]: what is
+/// asked for that waits for the next start (XeSS asked for while it is not
+/// on, or not there), or nothing.
 pub fn xess_hint() -> String {
-    if crate::xefg::presents() { String::new() } else { clancy_core::i18n::text("status.xess_choose").to_owned() }
+    use clancy_core::i18n::text;
+    match (xess_asked(), crate::xefg::presents()) {
+        (true, false) if !crate::xefg::files_there() => text("status.xess_missing").to_owned(),
+        (true, false) => text("status.xess_next_start").to_owned(),
+        _ => String::new(),
+    }
 }
 
 /// For the settings menu: how frame generation stands against what was
