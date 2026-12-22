@@ -598,7 +598,9 @@ enum Steady {
     /// On again only after two frames in a row with inputs, switched on before they are tagged (nothing is tagged
     /// while it is off); XeLL still waits.
     Resume,
-    /// As `Resume`, and XeLL is given its markers only: latency reduction stays on, `xellSleep` is never called.
+    /// As `Resume`, and XeLL is given its markers only: `xellSleep` is never called, neither before the game tick
+    /// (#912) nor at the present. Latency reduction is then on in name only and reduces nothing, and
+    /// `CLANCY_XESS_FG_XELL_TICK` no longer changes any wait (only where the markers go).
     All,
 }
 
