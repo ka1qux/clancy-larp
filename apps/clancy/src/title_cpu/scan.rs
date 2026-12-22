@@ -11,7 +11,8 @@
 //! loop reads it) and zeroed after its call.
 //!
 //! Only on a processor with AVX2 (the title's loop stays on one without).
-//! Off by default; `CLANCY_AB` can turn it on and off by phases.
+//! On by default; `CLANCY_TITLE_FAST_SCAN=0` leaves the title's loops;
+//! `CLANCY_AB` can turn it on and off by phases.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 

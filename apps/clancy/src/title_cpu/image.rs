@@ -32,7 +32,10 @@ pub fn each(base: usize, mut f: impl FnMut(usize, &Instruction)) {
 
 /// What lands strictly inside one of `spans` (start, end, and the one
 /// branch from inside it that may land there: a loop's own `jne`): a
-/// function's start or end, or a direct branch or call.
+/// function's start or end, or a direct branch or call. Only the code of
+/// the functions `.pdata` lists is read: leaf functions without an entry
+/// there are not (for build 1.0.2.1 a raw search of every branch encoding
+/// over `.text` found none; another build is refused by its hash first).
 pub fn entered(base: usize, spans: &[(usize, usize, Option<usize>)]) -> Vec<String> {
     let inside = |t: usize| spans.iter().find(|&&(s, e, _)| s < t && t < e);
     let mut found = Vec::new();

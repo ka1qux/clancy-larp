@@ -28,8 +28,11 @@
 //!   of the title's tables always go to the title's lookup.
 //!
 //! `verify` gives the title's answer every time and counts the kept objects
-//! that differ from it (the log says how many at each teardown). Off by
-//! default; `CLANCY_AB` can turn it on and off by phases.
+//! that differ from it; the log says how many were kept, checked and
+//! differed every [`REPORT_EVERY`] and at each teardown. It is the default
+//! ([`DEFAULT`]) until a run in the game shows kept objects checked and
+//! none that differed; `1` gives the kept objects, `0` leaves the lookup as
+//! it is. `CLANCY_AB` can turn it on and off by phases.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -42,13 +45,23 @@ pub(super) enum Mode {
     Verify,
 }
 
-/// What `CLANCY_TITLE_PSO_CACHE` asks: off unless an on word or `verify`.
+/// The mode when `CLANCY_TITLE_PSO_CACHE` is unset (or not one of its
+/// words): checking, until a run in the game shows `checked` above 0 and
+/// `differed` 0; then `Some(Mode::On)`.
+pub(super) const DEFAULT: Option<Mode> = Some(Mode::Verify);
+
+/// How often the checking mode writes its counts in the log.
+pub(super) const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What `CLANCY_TITLE_PSO_CACHE` asks: [`DEFAULT`] unless an off word, an
+/// on word or `verify`.
 pub(super) fn mode() -> Option<Mode> {
     let words = ["0", "off", "false", "no", "1", "on", "true", "yes", "verify"];
-    match clancy_core::switch::word(SWITCH, &words)? {
-        w if w.eq_ignore_ascii_case("verify") => Some(Mode::Verify),
-        w if ["1", "on", "true", "yes"].iter().any(|on| on.eq_ignore_ascii_case(w)) => Some(Mode::On),
-        _ => None,
+    match clancy_core::switch::word(SWITCH, &words) {
+        None => DEFAULT,
+        Some(w) if w.eq_ignore_ascii_case("verify") => Some(Mode::Verify),
+        Some(w) if ["1", "on", "true", "yes"].iter().any(|on| on.eq_ignore_ascii_case(w)) => Some(Mode::On),
+        Some(_) => None,
     }
 }
 
@@ -272,8 +285,13 @@ struct State {
     /// Whether a lookup saw the main table there since it was last seen gone.
     seen_live: AtomicBool,
     verify: AtomicBool,
+    /// Objects kept, kept ones checked against the lookup, and those that differed.
+    kept: AtomicU64,
     checked: AtomicU64,
     differed: AtomicU64,
+    /// When the checking mode next writes its counts (ms from the first
+    /// lookup; 0 before it).
+    next_report_ms: AtomicU64,
 }
 
 impl State {
@@ -282,9 +300,36 @@ impl State {
             epoch: AtomicU64::new(1),
             seen_live: AtomicBool::new(false),
             verify: AtomicBool::new(false),
+            kept: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             differed: AtomicU64::new(0),
+            next_report_ms: AtomicU64::new(0),
         }
+    }
+
+    /// In the checking mode, the counts in the log once every
+    /// [`REPORT_EVERY`] (the first lookup sets the clock going); `true` when
+    /// this call wrote them.
+    fn report_due(&self, now_ms: u64) -> bool {
+        let due = self.next_report_ms.load(Ordering::Relaxed);
+        if now_ms < due {
+            return false;
+        }
+        let next = now_ms + REPORT_EVERY.as_millis() as u64;
+        if self.next_report_ms.compare_exchange(due, next, Ordering::Relaxed, Ordering::Relaxed).is_err() || due == 0 {
+            return false;
+        }
+        tracing::info!("title cpu: kept pipeline objects: {}", self.counts());
+        true
+    }
+
+    fn counts(&self) -> String {
+        format!(
+            "kept={} checked={} differed={} ({SWITCH}=verify)",
+            self.kept.load(Ordering::Relaxed),
+            self.checked.load(Ordering::Relaxed),
+            self.differed.load(Ordering::Relaxed)
+        )
     }
 
     fn next_epoch(&self) {
@@ -304,6 +349,10 @@ static PHASE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// # Safety
 /// `desc` is what the title passes its lookup; the tables are mapped.
 unsafe fn look_up(state: &State, tables: &Tables, keeps: &mut impl Keeps, desc: usize, at_once: u8, title: impl Fn() -> usize) -> usize {
+    if state.verify.load(Ordering::Relaxed) {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        state.report_due(START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64);
+    }
     if at_once != 0 {
         return title();
     }
@@ -341,6 +390,9 @@ unsafe fn look_up(state: &State, tables: &Tables, keeps: &mut impl Keeps, desc: 
         let object = title();
         if object != 0 && tables.live() && state.epoch.load(Ordering::Acquire) == epoch && tables.key(desc) == Some(key) {
             keeps.keep(&key, epoch, object);
+            if state.verify.load(Ordering::Relaxed) {
+                state.kept.fetch_add(1, Ordering::Relaxed);
+            }
         }
         object
     }
@@ -371,8 +423,7 @@ extern "win64" fn teardown(rcx: usize, rdx: usize, r8: usize, r9: usize) -> usiz
     let r = title(rcx, rdx, r8, r9);
     STATE.next_epoch();
     if STATE.verify.load(Ordering::Relaxed) {
-        let (checked, differed) = (STATE.checked.load(Ordering::Relaxed), STATE.differed.load(Ordering::Relaxed));
-        tracing::info!("title cpu: the pipeline table torn down; {checked} kept objects checked, {differed} differed from the lookup ({SWITCH}=verify)");
+        tracing::info!("title cpu: the pipeline table torn down; kept pipeline objects: {}", STATE.counts());
     }
     r
 }
@@ -634,6 +685,30 @@ mod tests {
         // The last two of a set stay.
         let last = keys.last().unwrap();
         assert_eq!(cache.find(last, 1), Some(0x1000 + 999));
+    }
+
+    #[test]
+    fn the_counts_are_written_every_period_from_the_first_lookup() {
+        let state = State::new();
+        assert!(!state.report_due(5), "the first lookup only sets the clock going");
+        let every = REPORT_EVERY.as_millis() as u64;
+        assert!(!state.report_due(5 + every - 1));
+        assert!(state.report_due(5 + every));
+        assert!(!state.report_due(5 + every + 1));
+        assert!(state.report_due(5 + 3 * every), "late: once, then a period on");
+        assert!(!state.report_due(5 + 3 * every + every - 1));
+    }
+
+    #[test]
+    fn verify_counts_what_was_kept() {
+        let state = State::new();
+        state.verify.store(true, Ordering::Relaxed);
+        let w = World::new();
+        let mut cache = Cache::new();
+        let calls = Cell::new(0);
+        lookups(&state, &w, &mut cache, 0, 0x7000, &calls);
+        lookups(&state, &w, &mut cache, 0, 0x7000, &calls);
+        assert_eq!(state.counts(), format!("kept=1 checked=1 differed=0 ({SWITCH}=verify)"));
     }
 
     #[test]

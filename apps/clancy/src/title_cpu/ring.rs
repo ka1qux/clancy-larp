@@ -6,12 +6,16 @@
 //! place). A `div` costs tens of cycles on older processors, and the loop
 //! is the ring's busiest. Here each `div` is code of ours: `cursor + 1`
 //! below the size is itself, equal to it is 0, and anything else (a cursor
-//! past the size, a size of 0) is the title's `div`, fault and all. EDX
+//! past the size, a size of 0) is the title's `div`. A size of 0 faults
+//! there as in the title's code only because the cursor is read as 16 bits
+//! (`movzx`): `cursor + 1` is never 0, so it is never below a size of 0;
+//! with a cursor of 32 bits, 0xFFFFFFFF + 1 would wrap to 0 and give place 0
+//! where the title's `div` faults. EDX
 //! (the place) and EAX (the quotient) as the `div` leaves them; the flags,
 //! which the `div` leaves undefined, are written again by the exchange that
 //! follows before anything reads them.
 //!
-//! Off by default.
+//! On by default; `CLANCY_TITLE_JOB_RING=0` leaves the title's divisions.
 
 pub(super) const SWITCH: &str = "CLANCY_TITLE_JOB_RING";
 

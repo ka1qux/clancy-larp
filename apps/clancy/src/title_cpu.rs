@@ -1,6 +1,7 @@
-//! Four changes to the title's own processor code for processors of few or
-//! slow cores, build 1.0.2.1 only, each off by default and behind its own
-//! switch. Each place is compared byte for byte with what was read in the
+//! Four changes to the title's own processor code, first for processors of
+//! few or slow cores, build 1.0.2.1 only, each behind its own switch: three
+//! on by default on every processor (`=0` turns each off), the fourth
+//! ([`pso`]) on by default in its checking mode (see there). Each place is compared byte for byte with what was read in the
 //! executable first and left as it is, with a line in the log, when
 //! anything differs; each goes in on its own, before the title runs and
 //! after clancy's other changes to the title's code, so that none of them
@@ -19,7 +20,7 @@
 //!   without a 32-bit division.
 //!
 //! None of them changes what the title draws: the same results, the same
-//! objects, the same order. `CLANCY_AB=<seconds>,CLANCY_TITLE_PSO_CACHE` or
+//! objects, the same order. Not yet measured in game. `CLANCY_AB=<seconds>,CLANCY_TITLE_PSO_CACHE` or
 //! `CLANCY_TITLE_FAST_SCAN` turns those two on and off by phases in one run.
 
 mod cas;
@@ -52,13 +53,13 @@ fn phase_of(switch: &str) -> Option<u32> {
 /// Places what the switches ask for in the image at `base`, if it is build
 /// 1.0.2.1. Call before the title runs, after clancy's other hooks.
 pub fn install(blake3_hex: &str, base: usize) {
-    let cas = clancy_core::switch::on(cas::SWITCH);
+    let cas = clancy_core::switch::on_by_default(cas::SWITCH);
     let scan_phase = phase_of(scan::SWITCH);
-    let scan = clancy_core::switch::on(scan::SWITCH) || scan_phase.is_some();
+    let scan = clancy_core::switch::on_by_default(scan::SWITCH) || scan_phase.is_some();
     let pso_mode = pso::mode();
     let pso_phase = phase_of(pso::SWITCH);
     let pso = pso_mode.is_some() || pso_phase.is_some();
-    let ring = clancy_core::switch::on(ring::SWITCH);
+    let ring = clancy_core::switch::on_by_default(ring::SWITCH);
     if !(cas || scan || pso || ring) {
         return;
     }
@@ -89,10 +90,15 @@ pub fn install(blake3_hex: &str, base: usize) {
         let verify = pso_mode == Some(pso::Mode::Verify);
         // SAFETY: as above.
         match unsafe { pso::install(base, verify, pso_phase) } {
-            Ok(()) => tracing::info!(
-                verify,
+            Ok(()) if verify => tracing::info!(
                 by_phases = pso_phase.is_some(),
-                "title cpu: each thread keeps the pipeline objects the title's lookup gave it until the title tears its table down ({})",
+                "title cpu: each thread keeps the pipeline objects the title's lookup gave it, checked against the lookup's every time and counted every {} s; the lookup's are given ({}=verify)",
+                pso::REPORT_EVERY.as_secs(),
+                pso::SWITCH
+            ),
+            Ok(()) => tracing::info!(
+                by_phases = pso_phase.is_some(),
+                "title cpu: each thread keeps the pipeline objects the title's lookup gave it until the title tears its table down ({}=1)",
                 pso::SWITCH
             ),
             Err(e) => tracing::warn!("title cpu: the pipeline lookup left as it is: {e} ({})", pso::SWITCH),

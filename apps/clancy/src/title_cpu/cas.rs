@@ -14,7 +14,7 @@
 //! 1.0.2.1 (the tests count them in a copy of it); each is compared byte for
 //! byte with [`SITES`] and rewritten from its own instructions (decoded,
 //! each instruction checked to be the one expected), all of them or none.
-//! Off by default.
+//! On by default; `CLANCY_TITLE_CAS_ADD=0` leaves the title's loops.
 
 use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, Register};
 
