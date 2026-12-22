@@ -49,49 +49,80 @@ impl App {
         let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_LG)).inner_margin(egui::Margin::symmetric(SP_LG as i8, SP_MD as i8));
         let card = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // The version installed, large, and under it what it is and what the last look found
+            // (a new one has its own line below); Check now at the right.
             egui::Sides::new().shrink_left().spacing(SP_XL).show(
                 ui,
                 |ui| {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = SP_XS;
-                        // Lines of their own height (a row is a control's, CTL_H, at the least).
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         ui.spacing_mut().interact_size.y = 0.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = SP_SM;
-                            ui.label(RichText::new(title).font(desc()).color(c::SUB));
-                            ui.label(RichText::new(&version).font(cond(18.0)).color(c::TEXT));
-                        });
+                        ui.label(RichText::new(&version).font(cond(20.0)).color(c::TEXT));
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = SP_MD;
-                            let font = if matches!(self.check, Check::New(_)) { strong() } else { desc() };
-                            ui.add(egui::Label::new(RichText::new(&state).font(font).color(ink)).wrap());
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let mut said = vec![(title.to_owned(), c::SUB)];
+                            if !matches!(self.check, Check::New(_)) {
+                                said.push((state.clone(), ink));
+                            }
                             if let Some(ago) = &ago {
-                                ui.add(egui::Label::new(RichText::new(ago).font(desc()).color(c::SUB)).wrap());
+                                said.push((ago.clone(), c::SUB));
+                            }
+                            for (n, (words, color)) in said.iter().enumerate() {
+                                if n > 0 {
+                                    ui.label(RichText::new("  \u{b7}  ").font(desc()).color(c::DIM));
+                                }
+                                ui.add(egui::Label::new(RichText::new(words).font(desc()).color(*color)).wrap());
                             }
                         });
                     });
                 },
                 |ui| {
-                    check = ui.add_enabled_ui(can, |ui| button(ui, self.t("b_check"), false, 120.0, CTL_H)).inner.clicked();
+                    check = ui.add_enabled_ui(can, |ui| button(ui, self.t("b_check"), false, 0.0, CTL_H_SM)).inner.clicked();
                 },
             );
-            // A new version: what to do about it, under the words.
+            // A new version: its own line, as Home's strip: a dot and its words, its notes and its
+            // update at the right (the update rightmost, the one red).
             if let Some((label, _)) = &new {
                 ui.add_space(SP_MD);
-                // Wrapping: in a narrow window, or a language with long words, the second button goes under.
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = SP_SM;
-                    update = ui.add_enabled_ui(self.task.is_none(), |ui| button(ui, label, true, 120.0, CTL_H)).inner.on_hover_text(self.t("home_upd_note")).clicked();
-                    notes = button(ui, self.t("b_notes"), false, 120.0, CTL_H).clicked();
-                });
+                ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top().round() - 0.5, Stroke::new(1.0, c::CARD_LINE));
+                ui.add_space(SP_MD);
+                let words = |ui: &mut egui::Ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, CTL_H_SM), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.5, c::ACCENT);
+                        ui.add(egui::Label::new(RichText::new(&state).font(strong()).color(c::TEXT)).wrap());
+                    });
+                };
+                let pad = 2.0 * ui.spacing().button_padding.x;
+                let buttons = text_width(ui, label, strong()) + text_width(ui, self.t("b_notes"), strong()) + 2.0 * pad + SP_SM;
+                let busy = self.task.is_some();
+                if ui.available_width() - buttons - SP_MD >= 220.0 {
+                    egui::Sides::new().shrink_left().spacing(SP_MD).show(ui, words, |ui| {
+                        // Right to left: the update rightmost.
+                        update = ui.add_enabled_ui(!busy, |ui| button(ui, label, true, 0.0, CTL_H_SM)).inner.on_hover_text(self.t("home_upd_note")).clicked();
+                        notes = button(ui, self.t("b_notes"), false, 0.0, CTL_H_SM).clicked();
+                    });
+                } else {
+                    // Too narrow for the words beside the buttons: the buttons under them.
+                    words(ui);
+                    ui.add_space(SP_SM);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = SP_SM;
+                        update = ui.add_enabled_ui(!busy, |ui| button(ui, label, true, 0.0, CTL_H_SM)).inner.on_hover_text(self.t("home_upd_note")).clicked();
+                        notes = button(ui, self.t("b_notes"), false, 0.0, CTL_H_SM).clicked();
+                    });
+                }
             }
+            // The other versions and the one of before: rarely wanted, links under a line, not buttons.
+            ui.add_space(SP_MD);
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top().round() - 0.5, Stroke::new(1.0, c::CARD_LINE));
             ui.add_space(SP_SM);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = SP_SM;
+                ui.spacing_mut().item_spacing.x = SP_LG;
                 let label = self.t(if self.versions.open { "b_versions_hide" } else { "b_versions" });
-                others = Some(ui.add_enabled_ui(self.root.packaged, |ui| button(ui, label, false, 120.0, CTL_H_SM)).inner.on_hover_text(self.t("upd_versions_note")));
+                others = Some(ui.add_enabled_ui(self.root.packaged, |ui| quiet_link(ui, label)).inner.on_hover_text(self.t("upd_versions_note")));
                 if let Some(v) = &prev {
-                    back = Some(ui.add_enabled_ui(ready, |ui| button(ui, &fmt(self.t("b_back_to"), &[v]), false, 120.0, CTL_H_SM)).inner.on_hover_text(self.t("upd_back_note")));
+                    back = Some(ui.add_enabled_ui(ready, |ui| quiet_link(ui, &fmt(self.t("b_back_to"), &[v]))).inner.on_hover_text(self.t("upd_back_note")));
                 }
             });
         });
@@ -470,13 +501,14 @@ mod tests {
                 h
             };
             let card = |state| heights[&(width, state)] - around;
-            // One line for the version, one for its state, the button beside them; under them the
-            // row of "Other versions" (a small button, the space above it and the line's spacing).
-            let others = CTL_H_SM + 2.0 * SP_SM;
-            assert!(card("latest") < 100.0 + others && card("idle") < 80.0 + others && card("checking") <= card("latest"), "{width}: {} and {}", card("latest"), card("idle"));
-            // A new version has its buttons under the words: taller by a row of buttons; a look for a newer one keeps them.
+            // One line for the version, one for its state, the button beside them; under a line the
+            // links of the other versions (a small control's height, the space around the line).
+            let others = CTL_H_SM + SP_MD + SP_SM;
+            assert!(card("latest") < 120.0 + others && card("idle") < 100.0 + others && card("checking") <= card("latest"), "{width}: {} and {}", card("latest"), card("idle"));
+            // A new version has a line of its own under a rule (its words moved there from the state's
+            // line): taller, by a row and its rule at most a narrow card's two; a look for a newer one keeps it.
             let more = card("new") - card("latest");
-            assert!((30.0..80.0).contains(&more), "{width}: {} and {}", card("new"), card("latest"));
+            assert!((10.0..100.0).contains(&more), "{width}: {} and {}", card("new"), card("latest"));
             assert!(card("rechecking") > card("checking") + 30.0, "{width}: the buttons stay while it looks");
         }
         let _ = std::fs::remove_dir_all(&dir);

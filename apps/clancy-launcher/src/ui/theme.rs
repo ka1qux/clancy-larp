@@ -114,24 +114,35 @@ const ANIM: f32 = 0.12;
 pub(super) fn pt(points: f32) -> f32 {
     points * 96.0 / 72.0
 }
+// The words' scale, in pixels: four steps a reader tells apart, and nothing between them.
+/// A detail: a tag, a count, a key, the facts' line (12).
+const SIZE_SMALL: f32 = 12.0;
+/// A note under a title, a button's words, a value (13).
+const SIZE_NOTE: f32 = 13.0;
+/// What is read: a dialog's words, a field, a status row (14).
+const SIZE_BODY: f32 = 14.0;
+/// A row's or a card's title (16).
+const SIZE_TITLE: f32 = 16.0;
+
 pub(super) fn body() -> FontId {
-    FontId::new(pt(10.5), FontFamily::Proportional)
+    FontId::new(SIZE_BODY, FontFamily::Proportional)
 }
 pub(super) fn title_font() -> FontId {
-    FontId::new(pt(11.0), FontFamily::Name("semibold".into()))
+    FontId::new(SIZE_TITLE, FontFamily::Name("semibold".into()))
 }
 pub(super) fn desc() -> FontId {
-    FontId::new(pt(9.75), FontFamily::Proportional)
+    FontId::new(SIZE_NOTE, FontFamily::Proportional)
 }
 pub(super) fn small() -> FontId {
-    FontId::new(pt(9.0), FontFamily::Name("medium".into()))
+    FontId::new(SIZE_SMALL, FontFamily::Name("medium".into()))
 }
+/// A button's words, a label that stands out: the note's size, its weight.
 pub(super) fn strong() -> FontId {
-    FontId::new(pt(10.0), FontFamily::Name("semibold".into()))
+    FontId::new(SIZE_NOTE, FontFamily::Name("semibold".into()))
 }
 /// A slider's value beside it.
 pub(super) fn value_font() -> FontId {
-    FontId::new(pt(10.0), FontFamily::Name("medium".into()))
+    FontId::new(SIZE_NOTE, FontFamily::Name("medium".into()))
 }
 pub(super) fn cond(points: f32) -> FontId {
     FontId::new(pt(points), FontFamily::Name("cond".into()))
