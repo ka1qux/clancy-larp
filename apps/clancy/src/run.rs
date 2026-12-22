@@ -396,6 +396,9 @@ pub fn run(
     clancy_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The script host of `mods\vise` (`CLANCY_VISE`), after the mods and clancy's own hooks,
+    // before the title's first code: it hooks the title as it finds it.
+    crate::script_host::start(image.base(), image.info().size_of_image);
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

@@ -435,11 +435,14 @@ fn is_mod_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi"))
 }
 
-/// Loads `.dll` and `.asi` mods from `<clancy-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\clancy\mods`.
-pub fn load_mods() {
-    if std::env::var("CLANCY_NO_MODS").is_ok_and(|v| v.trim() == "1") {
-        return;
-    }
+/// Whether `CLANCY_NO_MODS` keeps every mod out (`1`).
+pub(crate) fn no_mods() -> bool {
+    std::env::var("CLANCY_NO_MODS").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The mods folders, in the order they are read: `<clancy-root>\mods`, `<exe-dir>\mods`, and
+/// `%LOCALAPPDATA%\clancy\mods`. A file name found in an earlier one wins.
+pub(crate) fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(bin_dir) = exe.parent() {
@@ -451,6 +454,16 @@ pub fn load_mods() {
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join("clancy").join("mods"));
     }
+    dirs
+}
+
+/// Loads `.dll` and `.asi` mods from the top of each folder of [`mod_dirs`]. Subfolders are
+/// not read: the script host's folder (`mods\vise`) is started by `script_host`, not here.
+pub fn load_mods() {
+    if no_mods() {
+        return;
+    }
+    let dirs = mod_dirs();
 
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut dlls: Vec<PathBuf> = Vec::new();
@@ -492,7 +505,7 @@ pub fn load_mods() {
 }
 
 /// A switch word that means on: `1`, `true`, `on` or `yes`, in any case.
-fn switch_on(value: &str) -> bool {
+pub(crate) fn switch_on(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
 }
 
