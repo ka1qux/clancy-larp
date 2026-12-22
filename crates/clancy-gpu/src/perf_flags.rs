@@ -426,7 +426,8 @@ const SUBMIT_MERGE_SAID: (&str, &str) = (
 /// its `ExecuteCommandLists` call (and the fence is signalled behind it)
 /// only where a wait on the other host queue has named the written memory:
 /// a waiter on the same queue goes behind the whole submission anyway
-/// (`CLANCY_SUBMIT_MERGE=1`, off by default; `crate::host` `Host::submit`).
+/// (`CLANCY_SUBMIT_MERGE`, on by default since 2.0, off with `0` / `off`;
+/// `crate::host` `Host::submit`).
 #[inline]
 pub(crate) fn submit_merge() -> bool {
     SUBMIT_MERGE.now(SUBMIT_MERGE_SAID.0, SUBMIT_MERGE_SAID.1)
