@@ -74,6 +74,7 @@ mod title_spin;
 mod title_stops;
 mod translate;
 mod ultrawide;
+mod uw_menus;
 mod vehicle_pool;
 mod ziplogs;
 

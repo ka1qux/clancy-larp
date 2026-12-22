@@ -841,6 +841,20 @@ code came from:
   Clancy's. The port's commit is by skuza-oss, under that GitHub account's
   address; the changes after it are Clancy's. DLSS INT8 is experimental in
   2.0, off unless the player turns it on.
+- The menus over the whole width of a screen wider than 16:9, in 2.0: VODKA
+  (https://github.com/skuza-oss/vodka, by skuza, GPL-3.0-or-later), read at
+  its 0.9.0-rc.4 (crates/larp-ultrawide, built in by skuza-oss in commit
+  0e0b3ca9), which carries VI-Ultrawide v0.1.9
+  (https://github.com/outcome/VI-Ultrawide, commit 2368fc4, by outcome;
+  "Copyright (c) 2026 PicaroDL", MIT License, its text below with the other
+  MIT licences), with its loading art option (#6 and #7, credited there to
+  exacting-hook): the interface laid out at the output's shape, the full-screen 3840x2160
+  canvases set to stretch given the viewport's shape as their design width
+  (+0x12a5002, the getter +0x7bcd50), and the loading screens' NoBorder movies
+  read as ShowAll and clipped to their 16:9 stage (+0x13cc090, +0x13cc16f).
+  Rewritten in Clancy (apps/clancy/src/uw_menus.rs, CLANCY_UW_MENUS); the
+  stage of 2160 high through the experimental virtual HUD's redirection, its
+  option, the refusals and the tests are Clancy's.
 - Stability guards, in 2.0, all GPL-3.0-or-later: VODKA
   (https://github.com/skuza-oss/vodka), pull request #3135 by HombaGay420:
   0xff, the title's own "no type", as the answer to the unchecked third type
@@ -1109,7 +1123,8 @@ Corporation", MIT; from Xbox2Windows, "Copyright (c) 2026 Xbox2Windows
 contributors", MIT; from gta6x (https://github.com/HolyRoses/gta6-explorer),
 "Copyright (c) 2026 HolyRoses", MIT; and from bcdec
 (https://github.com/iOrange/bcdec), "Copyright (c) 2022 Sergii Kudlai", MIT
-or the Unlicense, used under MIT. Each of those MIT licences reads:
+or the Unlicense, used under MIT. Each of those MIT licences, and that of
+VI-Ultrawide named above (read, not linked: its ideas rewritten), reads:
 
   Permission is hereby granted, free of charge, to any person obtaining a
   copy of this software and associated documentation files (the

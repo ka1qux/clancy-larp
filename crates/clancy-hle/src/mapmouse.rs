@@ -305,7 +305,7 @@ unsafe extern "C" fn ui_bind_float_before(regs: *mut Regs) {
 /// # Safety
 /// As [`install`].
 unsafe fn install_virtual_hud_reticle(base: usize) -> bool {
-    if !clancy_gpu::hud_layout::virtual_hud() || clancy_core::NATIVE_OUTPUT.get().is_none() {
+    if !clancy_gpu::hud_layout::stage_redirected() || clancy_core::NATIVE_OUTPUT.get().is_none() {
         return false;
     }
     if !bytes_match(base, MAP_SET_CURSOR_NORM, &MAP_SET_CURSOR_NORM_TO_X)
@@ -968,7 +968,7 @@ fn window_areas(hwnd: HWND) -> Option<([u32; 2], Area, Area)> {
     }
     let client = [w as u32, h as u32];
     let native = clancy_core::NATIVE_OUTPUT.get().map(|&output| {
-        let virtual_stage = clancy_gpu::hud_layout::virtual_hud()
+        let virtual_stage = clancy_gpu::hud_layout::stage_redirected()
             .then(|| {
                 clancy_gpu::hud_layout::active_virtual_size()
                     .or_else(|| clancy_gpu::hud_layout::selected_virtual_size(output))
