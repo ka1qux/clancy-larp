@@ -563,7 +563,7 @@
         "setting.frame_generation.label": "Generación de fotogramas",
         "setting.frame_generator.about": "Elige DLSS de NVIDIA, FSR de AMD, MVFG de CLANCY (hasta 6× en cualquier GPU) o DittoSR (con frame_gen=1 en su archivo .ini). Puedes combinar cualquier generador con cualquier escalador compatible.",
         "setting.frame_generator.label": "Generador de fotogramas",
-        "setting.frame_rate.about": "Fotogramas por segundo que busca el juego: el intervalo que pide y el paso mínimo de su reloj.",
+        "setting.frame_rate.about": "Fotogramas por segundo que busca el juego: el intervalo que pide y el paso mínimo de su reloj. El valor por defecto es 30; la generación de fotogramas muestra más imágenes por encima de estos.",
         "setting.frame_rate.label": "Límite de fotogramas",
         "setting.fsr4_model.about": "Experimental: cuál de los modelos de FSR 4 de la biblioteca de AMD escala la imagen. El valor por defecto mantiene la elección de AMD para la tarjeta y no cambia nada. Lite, INT8 para RX 6000 e INT8 requieren distinto tiempo de la tarjeta. No se probaron en una RX 6000 y sus imágenes no se compararon lado a lado. Tarjetas AMD RX 6000, RX 7000 y RX 9000, con FSR 4 en uso.",
         "setting.fsr4_model.label": "Modelo de FSR 4 (experimental)",
