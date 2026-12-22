@@ -214,6 +214,18 @@ pub struct LogVersions {
     pub fsr: Option<String>,
     pub fsr_frame_generation: Option<String>,
     pub xess_frame_generation: Option<String>,
+    /// Intel's upscaler, where the run asked for it.
+    pub xess: Option<XessSeen>,
+}
+
+/// What a run's `play.log` says of Intel's upscaler.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum XessSeen {
+    /// A context made (`XeSS: a context made`): the render and output sizes.
+    Ran { version: Option<String>, render: String, output: String },
+    /// Not run, and why (`Intel XeSS refused this card or driver (code ...)`, or its library not
+    /// loaded): the game upscaled with another.
+    Not(String),
 }
 
 /// The value of the field `name` (`name="x"` or `name=x`) in a log line; none for `?` and `none`.
@@ -248,7 +260,7 @@ fn plain(line: &str) -> String {
 pub fn log_versions(log: &str) -> LogVersions {
     let mut found = LogVersions::default();
     for line in log.lines() {
-        if !(line.contains("upscaler context made") || line.contains("frame generation")) {
+        if !(line.contains("upscaler context made") || line.contains("frame generation") || line.contains("XeSS: ")) {
             continue;
         }
         let line = plain(line);
@@ -258,6 +270,14 @@ pub fn log_versions(log: &str) -> LogVersions {
             found.fsr_frame_generation = field(&line, "version").or(found.fsr_frame_generation);
         } else if line.contains("XeSS frame generation: its swap chain presents") {
             found.xess_frame_generation = field(&line, "version").or(found.xess_frame_generation);
+        } else if line.contains("XeSS: a context made")
+            && let (Some(render), Some(output)) = (field(&line, "render"), field(&line, "output"))
+        {
+            found.xess = Some(XessSeen::Ran { version: field(&line, "version"), render, output });
+        } else if let Some(at) = line.find("XeSS: ")
+            && let Some(why) = line[at + 6..].split_once("; the title's upscaler goes to another").map(|(why, _)| why)
+        {
+            found.xess = Some(XessSeen::Not(why.trim().to_owned()));
         }
     }
     found
@@ -568,12 +588,29 @@ clancy: host GPU failure: a host command list did not close (0x8007000E)\n";
             2026-12-17T15:47:30.000Z  INFO clancy_gpu::xefg: XeSS frame generation: 60.0 presents a second, 60.0 pictures shown\n";
         assert_eq!(
             log_versions(log),
-            LogVersions { fsr: Some("4.1.2".into()), fsr_frame_generation: Some("3.1.6".into()), xess_frame_generation: Some("1.3.1".into()) }
+            LogVersions { fsr: Some("4.1.2".into()), fsr_frame_generation: Some("3.1.6".into()), xess_frame_generation: Some("1.3.1".into()), xess: None }
         );
         // A version the line does not know ("?") is none; nothing in the log, nothing.
         let unknown = "FSR: the title's upscaler context made flags=0x29 headers=\"none\" runs=\"?\"\n";
         assert_eq!(log_versions(unknown), LogVersions::default());
         assert_eq!(log_versions(""), LogVersions::default());
+    }
+
+    #[test]
+    fn what_the_play_log_says_of_intels_upscaler() {
+        let ran = "2026-12-21T22:00:00.000Z  INFO clancy_gpu::xess: XeSS: Intel's library loaded version=\"2.0.2\"\n\
+            2026-12-21T22:00:01.000Z  INFO clancy_gpu::xess: XeSS: a context made version=\"2.0.2\" quality=\"ultra performance\" render=864x480 takes=640x360 to 2560x1440 output=2560x1440 flags=0x2\n";
+        assert_eq!(
+            log_versions(ran).xess,
+            Some(XessSeen::Ran { version: Some("2.0.2".into()), render: "864x480".into(), output: "2560x1440".into() })
+        );
+        let refused = "2026-12-21T22:00:00.000Z  WARN clancy_gpu::xess: XeSS: Intel XeSS refused this card or driver (code -3); the title's upscaler goes to another\n";
+        assert_eq!(log_versions(refused).xess, Some(XessSeen::Not("Intel XeSS refused this card or driver (code -3)".into())));
+        let missing = "WARN clancy_gpu::xess: XeSS: libxess.dll not found in C:\\x; the title's upscaler goes to another\n";
+        assert_eq!(log_versions(missing).xess, Some(XessSeen::Not("libxess.dll not found in C:\\x".into())));
+        // Intel's frame generation's lines are not the upscaler's.
+        let fg = "INFO clancy_gpu::xefg: XeSS frame generation: its swap chain presents version=\"1.3.1\" asked=2\n";
+        assert_eq!(log_versions(fg).xess, None);
     }
 }
 

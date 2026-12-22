@@ -10,8 +10,8 @@
 //! - `bin\dlss-<version>\`: an older DLSS upscaler of [`DLSS_OLDER`], when the Graphics page
 //!   asks for it, with the frame generation of `bin\dlss\` beside it (NGX finds both in the
 //!   folder `CLANCY_DLSS_PATH` names);
-//! - `bin\xess\`: Intel XeSS frame generation and XeLL from the XeSS SDK v3.0.2 (Intel's GitHub
-//!   release; the whole package, 73 MB, of which two DLLs and Intel's license are kept), when asked.
+//! - `bin\xess\`: Intel XeSS frame generation, XeLL and its upscaler from the XeSS SDK v3.0.2 (Intel's GitHub
+//!   release; the whole package, 73 MB, of which three DLLs and Intel's license are kept), when asked.
 //!
 //! A file already in place with the right SHA-256 is kept; nothing half-written is left.
 
@@ -53,9 +53,12 @@ const DLSS_FILES: [(&str, &str); 3] = [
 
 const XESS_URL: &str = "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip";
 const XESS_SHA: &str = "88B8A373F30E33F3558A77A93E634F11B8132FC3047EA1A8EDEEAD32B8471990";
-const XESS_FILES: [(&str, &str); 2] = [
+/// Frame generation, XeLL and (2.0) the upscaler, `libxess.dll` 2.0.2.68 (77.8 MB unpacked, from
+/// the same package): all three signed by Intel.
+const XESS_FILES: [(&str, &str); 3] = [
     ("libxess_fg.dll", "EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27"),
     ("libxell.dll", "D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7"),
+    ("libxess.dll", "251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7"),
 ];
 
 /// SDL3 (zlib licence), its official Windows build: pads XInput does not see (Nintendo's,

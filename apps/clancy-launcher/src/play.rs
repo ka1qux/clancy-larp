@@ -75,6 +75,12 @@ pub fn has_xess(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
 }
 
+/// Intel's upscaler, `libxess.dll`, in `bin\xess` ([`crate::deps::Set::Xess`], with the frame
+/// generation's files).
+pub fn has_xess_sr(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| l.bin.join("xess").join("libxess.dll").is_file())
+}
+
 /// Intel's frame generation's multiplier for a choice of the picker (`xess 2x` to `4x`).
 fn xess_factor(choice: &str) -> Option<&'static str> {
     match choice {
@@ -178,6 +184,13 @@ pub fn stack_of(s: &Settings, layer: Option<&Layer>, nvidia: bool, log: &str) ->
             let named = (s.get("fsr_version") == "3.1").then(|| "3.1".to_owned());
             with("FSR", seen.fsr.clone().or(named), get("upscaler_mode"))
         }
+        Some("xess") => {
+            let version = match &seen.xess {
+                Some(crate::services::XessSeen::Ran { version, .. }) => version.clone(),
+                _ => None,
+            };
+            with("XeSS", version, get("upscaler_mode"))
+        }
         _ => "off (the game's own)".to_owned(),
     };
     let frame_generation = if let Some(factor) = xess_factor(s.get("frame_generation"))
@@ -223,12 +236,24 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
     // A DLSS choice with no DLSS here (the DLL not fetched, or another card now): the same mode by FSR.
     let series_s = s.get("console") == "series-s";
     let mut up = upscaler_for_console(s.get("upscaler"), series_s, series_s && native_stopped_as_series_s(layer));
+    // Intel's upscaler (experimental) with its library not here: the card's own in the same mode,
+    // DLSS where it answers, else FSR.
+    if let Some(mode) = mode_of(&up, "xess ")
+        && !has_xess_sr(layer)
+    {
+        up = if dlss_answers(layer, nvidia) { format!("dlss {mode}") } else { format!("fsr {mode}") };
+    }
     if let Some(mode) = mode_of(&up, "dlss ")
         && !dlss_answers(layer, nvidia)
     {
         up = format!("fsr {mode}");
     }
-    if let Some(mode) = mode_of(&up, "dlss ") {
+    if let Some(mode) = mode_of(&up, "xess ") {
+        file.push(("upscaler", "xess".into()));
+        file.push(("upscaler_mode", mode.into()));
+        file.push(("upscaler_sharpening", s.get("sharpening").into()));
+        frame_generation(&mut file, s.get("frame_generation"));
+    } else if let Some(mode) = mode_of(&up, "dlss ") {
         file.push(("upscaler", "dlss".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
@@ -412,7 +437,7 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
     if st("upscaler").is_some() || st("upscaler_mode").is_some() {
         match (now("upscaler").as_deref(), now("upscaler_mode")) {
             (Some("off"), _) => out.push(("upscaler", "game taa".into())),
-            (Some(by @ ("fsr" | "dlss")), Some(mode)) if (by == "fsr" || dlss) && MODES.contains(&mode.as_str()) => {
+            (Some(by @ ("fsr" | "dlss" | "xess")), Some(mode)) if (by != "dlss" || dlss) && MODES.contains(&mode.as_str()) => {
                 out.push(("upscaler", format!("{by} {mode}")));
             }
             _ => {}
@@ -923,6 +948,11 @@ fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         && has_xess(Some(layer))
     {
         set(&mut e, "CLANCY_XESS_FG", factor.into());
+    }
+    // Intel's library's folder, for its frame generation or its upscaler (`upscaler = xess` in the
+    // file, or `CLANCY_UPSCALER` below where there is no file).
+    let xess_up = mode_of(s.get("upscaler"), "xess ").is_some() && has_xess_sr(Some(layer));
+    if (xess_factor(s.get("frame_generation")).is_some() && has_xess(Some(layer))) || xess_up {
         set(&mut e, "CLANCY_XESS_PATH", bin.join("xess").display().to_string());
     }
     if let Some(size) = resolution_variable(s.get("resolution"), s.get("monitor")) {
@@ -1697,6 +1727,50 @@ mod tests {
         perm.set_readonly(false);
         std::fs::set_permissions(&p, perm).unwrap();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn intels_upscaler_is_written_once_its_library_is_here_else_the_cards_own() {
+        let d = scratch("xess-sr");
+        let mut s = Settings::default();
+        s.set("upscaler", "xess balanced");
+        let get = |v: &Values, k: &str| v.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        // Not here: DLSS in the same mode where it answers, else FSR; no folder asked of the layer.
+        let layer = layer_in(&d, true, true);
+        let (file, _) = menu_choices_on(&s, Some(&layer), true);
+        assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("dlss".into()), Some("balanced".into())));
+        let (file, _) = menu_choices_on(&s, Some(&layer), false);
+        assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("fsr".into()), Some("balanced".into())));
+        let e = environment(&s, &layer, true, "20260101-000000");
+        assert!(!e.iter().any(|(n, _)| n == "CLANCY_XESS_PATH"));
+        // Here: XeSS in the file on any card, with its sharpening and frame generation, and its folder.
+        let xess = d.join("bin").join("xess");
+        std::fs::create_dir_all(&xess).unwrap();
+        std::fs::write(xess.join("libxess.dll"), b"x").unwrap();
+        for nvidia in [true, false] {
+            let (file, _) = menu_choices_on(&s, Some(&layer), nvidia);
+            assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("xess".into()), Some("balanced".into())));
+            assert!(get(&file, "upscaler_sharpening").is_some() && get(&file, "frame_generation").is_some());
+        }
+        let e = environment(&s, &layer, true, "20260101-000000");
+        let var = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(var("CLANCY_XESS_PATH"), Some(xess.display().to_string()));
+        assert_eq!(var("CLANCY_XESS_FG"), None);
+        // No title id to write the file by: the choice goes by variable.
+        let e = environment(&s, &layer, false, "20260101-000000");
+        assert!(e.iter().any(|(n, v)| n == "CLANCY_UPSCALER" && v == "xess"), "{e:?}");
+        // The report names it, with the version the log says.
+        let log = "INFO clancy_gpu::xess: XeSS: a context made version=\"2.0.2\" quality=\"balanced\" render=1488x840 takes=1x1 to 2x2 output=2560x1440 flags=0x2\n";
+        assert_eq!(stack_of(&s, Some(&layer), false, log).upscaler, "XeSS 2.0.2 balanced");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn xess_picked_in_the_f10_menu_comes_back_to_the_launcher() {
+        let file: Values = vec![("upscaler", "fsr".into()), ("upscaler_mode", "quality".into())];
+        let before = written_text("", [(&file, true), (&Vec::new(), true), (&Vec::new(), true)]);
+        let changes = f10_changes(&before, "upscaler = xess\nupscaler_mode = performance\n", "", "", false);
+        assert!(changes.contains(&("upscaler", "xess performance".to_owned())), "{changes:?}");
     }
 
     #[test]

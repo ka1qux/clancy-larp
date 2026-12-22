@@ -845,7 +845,7 @@ pub fn spare_upscaler(hw: &Hardware, frame_generation: &str, upscaler: &str) -> 
         return None;
     }
     let (family, mode) = upscaler.split_once(' ')?;
-    if !matches!(family, "dlss" | "fsr") || !matches!(mode, "native" | "ultra quality" | "quality" | "balanced") {
+    if !matches!(family, "dlss" | "fsr" | "xess") || !matches!(mode, "native" | "ultra quality" | "quality" | "balanced") {
         return None;
     }
     Some(format!("{family} performance"))

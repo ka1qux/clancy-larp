@@ -23,6 +23,10 @@ pub const PRELOAD_PROGRESS: &str = "preload_progress";
 /// [`crate::saveimport`].
 pub const SAVE_IMPORT: &str = "save_import";
 
+/// Intel XeSS as the upscaler (`upscaler = xess`, experimental, any card), from `libxess.dll` in
+/// `CLANCY_XESS_PATH`.
+pub const XESS_SR: &str = "xess_sr";
+
 /// The features of a `clancy.exe` and the version of each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Caps {
