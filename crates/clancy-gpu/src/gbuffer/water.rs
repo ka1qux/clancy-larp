@@ -74,6 +74,19 @@ pub(crate) fn wanted() -> bool {
         })
 }
 
+/// The water ray prepass was seen in a title list of a compute queue the
+/// host runs on its compute queue: said once, and that view's water stays
+/// out of the guides.
+pub(crate) fn on_compute_list() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            "Ray Reconstruction: the water ray prepass runs in a list of the compute queue; its water stays out of \
+             the guides (said once)"
+        );
+    }
+}
+
 /// Whether a shader view's description (`crate::descriptor::View::Shader`)
 /// names a 2D texture's first level and first plane.
 pub(crate) fn first_plane_2d(words: &[u32; 10]) -> bool {

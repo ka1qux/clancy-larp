@@ -510,8 +510,10 @@ pub(crate) struct State {
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     /// The title list is of a compute queue that runs on the host's compute
-    /// queue (`crate::queues::for_kind`): set once, when the list is made,
-    /// and kept by [`State::clear`].
+    /// queue (`crate::queues::for_kind`): set by the list each time it takes
+    /// a state (made, given a spare one at a submission, reset), and cleared
+    /// with the rest by [`State::clear`], so that a spare state carries no
+    /// other list's queue.
     compute_queue: bool,
 }
 
@@ -3046,8 +3048,9 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
-            compute_queue: _,
+            compute_queue,
         } = self;
+        *compute_queue = false;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -3666,15 +3669,25 @@ impl State {
         self.compute_queue = compute;
     }
 
+    /// Whether the title list is of a compute queue the host runs on its
+    /// compute queue ([`State::set_compute_queue`]).
+    pub(crate) fn compute_queue(&self) -> bool {
+        self.compute_queue
+    }
+
     /// Right after a dispatch of `p`: when it is the title's water ray
     /// prepass, the water it read goes to Ray Reconstruction's guides
     /// (`crate::gbuffer::water`). Not from a list of the compute queue: the
     /// guides are read on the graphics queue.
     fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline) {
-        if !self.compute_queue
-            && p.stages.iter().any(|s| crate::gbuffer::water::is_prepass(&s.shader.hash))
-            && crate::gbuffer::water::wanted()
-            && let Some(bound) = self.rr_water_bound()
+        if !crate::gbuffer::water::wanted() || !p.stages.iter().any(|s| crate::gbuffer::water::is_prepass(&s.shader.hash)) {
+            return;
+        }
+        if self.compute_queue {
+            crate::gbuffer::water::on_compute_list();
+            return;
+        }
+        if let Some(bound) = self.rr_water_bound()
             && crate::gbuffer::water::keep(list, bound)
         {
             self.after_foreign(list);

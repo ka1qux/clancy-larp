@@ -440,6 +440,20 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
+/// Whether a title list of queue kind `kind` runs on the host's compute
+/// queue (`crate::draw::State::set_compute_queue`).
+fn on_compute_queue(kind: u32) -> bool {
+    crate::queues::for_kind(kind) == crate::queues::COMPUTE
+}
+
+/// A spare draw state ([`spare_state`]) for a title list of queue kind
+/// `kind`: marked with that list's queue, whichever list had it before.
+fn spare_state_for(kind: u32) -> crate::draw::State {
+    let mut state = spare_state();
+    state.set_compute_queue(on_compute_queue(kind));
+    state
+}
+
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list() -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -979,7 +993,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
+        let spare = spare_state_for(list.kind);
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
@@ -1074,7 +1088,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
+        let spare = spare_state_for(list.kind);
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
@@ -1190,7 +1204,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            state.set_compute_queue(crate::queues::for_kind(kind) == crate::queues::COMPUTE);
+            state.set_compute_queue(on_compute_queue(kind));
             std::sync::Mutex::new(state)
         },
         earlier: Vec::new(),
@@ -1303,11 +1317,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+    // SAFETY: the title passes one of our lists.
+    let kind = unsafe { (*this.cast::<List>()).kind };
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
+        state.set_compute_queue(on_compute_queue(kind));
     });
     S_OK
 }
@@ -3960,6 +3977,27 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 mod wait_tests;
 
 /// `CLANCY_SUBMIT_MERGE`: which value writes still end their call.
+#[cfg(test)]
+mod state_queue_tests {
+    use super::{SPARE_STATES, spare_state_for};
+
+    /// A state cleared and given back to the pool by a list of one queue
+    /// goes to a list of the other with the new list's queue.
+    #[test]
+    fn a_spare_state_takes_the_queue_of_the_list_it_goes_to() {
+        // Kinds as the title makes lists: 0 direct, 2 compute (CLANCY_ONE_QUEUE unset).
+        for (from, to) in [(true, 0), (false, 2), (true, 2), (false, 0)] {
+            let mut state = crate::draw::State::default();
+            state.set_compute_queue(from);
+            state.clear();
+            assert!(!state.compute_queue(), "a cleared state keeps no queue");
+            state.set_compute_queue(from);
+            SPARE_STATES.lock().unwrap().push(state);
+            assert_eq!(spare_state_for(to).compute_queue(), to == 2, "from {from} to kind {to}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod waited_from_tests {
     use super::{note_waited_from, waited_by_another};
