@@ -1125,6 +1125,27 @@ code came from:
   of a model file's NRMODEL1 index before use (release/jaxe.ps1,
   Test-NativeModel), written anew in crates/clancy-nrmodel
   (is_model_file).
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  2.0: from commits 47c8e38 and a5b88dd (v0.9.0-rc.2) by skuzadev (GitHub
+  skuzadev), the adaptive pacing of the title's flips: the controller that
+  finds the interval a scene keeps, holds each flip one interval after the
+  last, raises the interval after late flips, lowers it while they are on
+  time and lets go at a menu or after a load gap, with its tests of
+  synthetic frame chains (crates/clancy-gpu/src/frame/framepace.rs,
+  CLANCY_PACING=adaptive, on by default). The controller and its tests were
+  written by MiB119 (GitHub MiB119) in that project's pull request #2566
+  (a310a04f) and adapted there by skuzadev, with LarpedChimera (GitHub
+  LarpedChimera) as co-author; the reset after a load gap is a5b88dd's. Its
+  hookup to that project's flip wait, its stop while frames are generated,
+  its waitable timer and its F10 row were not taken; the hookup to Clancy's
+  frame clock (crates/clancy-gpu/src/frame.rs), the flips held at the title's
+  own interval while the controller does not hold, and the choice of mode are
+  Clancy's.
+- VIda-LARP, by Zelbrad, commit 6426a77, through larp
+  (https://git.larpcity.xyz/larpcity/larp, commit fb0a3f07c by gamingwithhomie,
+  GPL-3.0-or-later): even pacing, a frame's begin held to one interval after
+  the last one's (crates/clancy-gpu/src/frame.rs, CLANCY_EVEN_PACING); the
+  credit was in the code's comments until 2.0.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
