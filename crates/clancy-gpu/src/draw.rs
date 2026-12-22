@@ -3693,7 +3693,8 @@ impl State {
             View::Shader(r, Some(d)) if crate::gbuffer::water::first_plane_2d(&d) => Some(r),
             _ => None,
         };
-        Some(crate::gbuffer::water::Bound { surface: read(72)?, depth: read(24)? })
+        use crate::gbuffer::water::{Bound, DEPTH_ENTRY, SURFACE_ENTRY};
+        Some(Bound { surface: read(SURFACE_ENTRY)?, depth: read(DEPTH_ENTRY)? })
     }
 
     fn set_again(&mut self, list: &HostList) {
