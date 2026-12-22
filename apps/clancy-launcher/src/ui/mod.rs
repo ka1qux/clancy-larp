@@ -367,8 +367,8 @@ pub struct App {
     /// The mods' list and what is installed for frame generation, read when a page that shows them
     /// (Mods, Graphics' upscaling) is shown (again after a change or Refresh).
     mods_view: Option<ModsView>,
-    /// The page file's Administrator run, its exit code when it ends (`None`: not run, declined).
-    pagefile_rx: Option<Receiver<Option<u32>>>,
+    /// The page file's Administrator run (`reg.exe`), how it ended.
+    pagefile_rx: Option<Receiver<pagefile::Outcome>>,
     /// The Mods page's catalogue of the community's mods.
     mcat: page_modstore::ModStoreView,
     /// The Game options page: what it shows, and the catalogue being asked for.
@@ -1042,11 +1042,15 @@ impl App {
     fn ask_pagefile(&mut self) {
         let (ram, _) = system::memory();
         let ram_gb = ram as f64 / f64::from(1u32 << 30);
-        let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+        let system_drive = pagefile::system_drive();
         match pagefile::plan(ram_gb, &system_drive, &pagefile::fixed_drives()) {
             Some(plan) => {
                 let gb = |mb: u64| (mb / 1024).to_string();
-                let words = fmt(self.t("m_pagefile_ask"), &[&plan.drive, &gb(plan.min_mb), &gb(plan.max_mb)]);
+                let mut words = fmt(self.t("m_pagefile_ask"), &[&plan.drive, &gb(plan.min_mb), &gb(plan.max_mb)]);
+                // Elsewhere than the system drive: it keeps a small one, said.
+                if pagefile::keeps_system(&plan, &system_drive) {
+                    words = format!("{words}\n\n{}", fmt(self.t("m_pagefile_keep_system"), &[&system_drive]));
+                }
                 let labels = (self.t("b_pagefile_apply"), self.t("b_cancel"));
                 self.ask(words, Kind::Question, Then::PageFileApply(plan));
                 if let Some(d) = self.dialogs.back_mut() {
@@ -1057,16 +1061,27 @@ impl App {
         }
     }
 
-    /// The page file written by the launcher run as Administrator (Windows asks first), on a thread.
+    /// The page file written by Windows' `reg.exe` run as Administrator (Windows asks first), on a
+    /// thread: the drive's room looked at again, and the value made here from what the registry has now.
     fn apply_pagefile(&mut self, plan: &pagefile::Plan) {
         if self.pagefile_rx.is_some() {
             return;
         }
-        let Ok(exe) = std::env::current_exe() else { return };
-        let args = plan.args();
+        let (ram, _) = system::memory();
+        let ram_gb = ram as f64 / f64::from(1u32 << 30);
+        if !pagefile::still_fits(plan, ram_gb, &pagefile::fixed_drives()) {
+            self.say(fmt(self.t("m_pagefile_no_space"), &[&pagefile::room_needed(ram_gb).ceil().to_string()]), Kind::Warning);
+            return;
+        }
+        // Not read: nothing written (written from nothing, the other drives' page files would be lost).
+        let Some(existing) = system::reg_multi(pagefile::KEY, "PagingFiles") else {
+            self.say(fmt(self.t("m_pagefile_failed"), &["13"]), Kind::Warning);
+            return;
+        };
+        let entries = pagefile::new_entries(&existing, plan, &pagefile::system_drive());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(paths::run_elevated(&exe, &args));
+            let _ = tx.send(pagefile::write(&entries));
         });
         self.pagefile_rx = Some(rx);
     }
@@ -1074,12 +1089,15 @@ impl App {
     /// The Administrator run's end: set (a restart said, never made), declined, or failed (nothing changed).
     fn poll_pagefile(&mut self) {
         let Some(rx) = &self.pagefile_rx else { return };
-        let Ok(code) = rx.try_recv() else { return };
+        let Ok(outcome) = rx.try_recv() else { return };
         self.pagefile_rx = None;
-        match code {
-            Some(0) => self.say(self.t("m_pagefile_done"), Kind::Info),
-            None => self.say(self.t("m_pagefile_declined"), Kind::Warning),
-            Some(code) => self.say(fmt(self.t("m_pagefile_failed"), &[&code.to_string()]), Kind::Warning),
+        match outcome {
+            pagefile::Outcome::Set => {
+                pagefile::mark_restart(&self.root.dir);
+                self.say(self.t("m_pagefile_done"), Kind::Info);
+            }
+            pagefile::Outcome::Declined => self.say(self.t("m_pagefile_declined"), Kind::Warning),
+            pagefile::Outcome::Failed(code) => self.say(fmt(self.t("m_pagefile_failed"), &[&code.to_string()]), Kind::Warning),
         }
     }
 
@@ -2347,6 +2365,12 @@ impl App {
             } else {
                 self.ask(w, Kind::Warning, Then::Play(2));
             }
+            return;
+        }
+        // The page file set from here, Windows not restarted since: it is not in use yet (the check
+        // above reads what is set), said at each PLAY until the restart.
+        if from <= 1 && self.s.on("memory_check") && pagefile::restart_pending(&self.root.dir) {
+            self.ask(self.t("m_pagefile_restart"), Kind::Warning, Then::Play(2));
             return;
         }
         // No Agility SDK: the game cannot make its device. The one question about the DLLs
