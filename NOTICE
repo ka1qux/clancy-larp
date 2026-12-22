@@ -1022,6 +1022,28 @@ code came from:
   met_while_made; src/texevents.rs handles_sent; src/host.rs mips_send),
   behind CLANCY_MIP_CHANGES_APART. Its bound on the search of the log (the
   log here is as short) and its other streaming work were not taken.
+- Card memory on 8 GB cards, in 2.0, all GPL-3.0-or-later unless named:
+  vodka-rdna (https://github.com/VGLALALA/vodka-rdna, by VGLALALA), commit
+  02b78ae, after VODKA (https://github.com/skuza-oss/vodka, by skuza),
+  commits 136d72f and dd7dc80 by skuzadev, after tequila 49973e7 (by
+  recompdev, GPL-3.0): the textures made for placed views of memory the
+  pager unmaps detached under the pager's locks, told to the staged views as
+  one change, held past the running submissions and let go once no list or
+  staged view holds their host copy, with the answers pinned on their thread
+  and weak entries in the per-thread cache; written anew here behind
+  CLANCY_PLACED_UNMAP_RELEASE, with a hold of two seconds past the last
+  holder and the release at the host's sweep (crates/clancy-gpu/src/
+  resource.rs PlacedUnmapped, pager.rs free_map, descriptor/stage.rs
+  placed_textures_changed). Palmline (https://github.com/DismalWraps/Palmline),
+  commit 64befb6 by DismalWraps: the budget by what the card really holds of
+  the process, from the system's GPU Process Memory counters read once a
+  second, and the measurement behind it; written anew here behind
+  CLANCY_CARD_RESIDENT (crates/clancy-gpu/src/cardheld.rs). The figures of
+  4,096 and 2,048 drawn pipelines kept on 8 and 6 GB cards, from tequila's
+  presets (https://github.com/neon-agi/tequila, by neon-agi, gamesetup/
+  main.rs), and VODKA's measurement of reused copy ranges and 2 MB geometry
+  chunks on an 8 GB card: no code taken (CLANCY_SMALL_CARD_PIPELINES,
+  CLANCY_SMALL_CARD_PACK).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

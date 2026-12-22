@@ -915,6 +915,9 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::rt::let_go_stale_table();
     crate::cardmem::trim_spill();
+    // Textures made for placed views of memory the pager gave back, once
+    // nothing uses them (`CLANCY_PLACED_UNMAP_RELEASE`).
+    crate::resource::reap_placed();
     crate::heaps::let_go_quiet_spares();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
