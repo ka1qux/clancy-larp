@@ -184,7 +184,9 @@ fn asked_upscaler() -> u32 {
 fn resolve(which: u32) -> u32 {
     match which {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        XESS if crate::xess::refused() => xess_refused_to(),
+        // Asked as soon as the host's device is there, before the title first asks which upscaler answers: a
+        // refused card then starts on its maker's upscaler, with no frames held until a reset.
+        XESS if crate::xess::refused_by_now() => xess_refused_to(),
         u if ready(u) => u,
         _ => OWN,
     }

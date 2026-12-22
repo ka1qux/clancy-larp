@@ -294,6 +294,16 @@ pub(crate) fn refused() -> bool {
     PROBED.get().is_some_and(Result::is_err)
 }
 
+/// [`refused`], with the host's device asked ([`probe`]) as soon as there is one: XeSS is asked for and its library
+/// is there, so the library is loaded here (at the title's first question of which upscaler answers, or the
+/// settings menu's).
+pub(crate) fn refused_by_now() -> bool {
+    if PROBED.get().is_none() && FOUND.get().is_some_and(Result::is_ok) && crate::host::host_if_initialized().is_some() {
+        probe();
+    }
+    refused()
+}
+
 /// The version of Intel's library, where it loaded.
 pub(crate) fn version() -> Option<&'static str> {
     VERSION.get().map(String::as_str)
