@@ -423,7 +423,10 @@ SDK DLLs: the launcher (`cargo build --release -p clancy-launcher`, then
 compiled by the build into `target\shader-replace`; `CLANCY_SHADER_REPLACE`
 names that folder when the program runs elsewhere. `tools\package.ps1 -Out
 <folder>` copies the layer, the replacement shaders and the launcher (as `Clancy Launcher.exe`)
-into a folder ready to play (what the release zip holds).
+into a folder ready to play (what the release zip holds). The published
+`clancy.exe` is a profile-guided build, trained on a session of the game:
+`tools\pgo.ps1` ([docs/pgo.md](docs/pgo.md)); `package.ps1 -NoPgo` packs a
+plain one.
 
 Tests and lints:
 

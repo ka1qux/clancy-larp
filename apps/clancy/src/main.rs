@@ -51,6 +51,9 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+// Only in the instrumented build of `tools/pgo.ps1`.
+#[cfg(clancy_pgo_gen)]
+mod pgo;
 mod phase_order;
 mod phase_room;
 mod photodump;
@@ -867,6 +870,9 @@ fn main() -> Result<()> {
         } => {
             // The log's first lines: which clancy this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // The training run of a profile-guided build writes its counters on a timer.
+            #[cfg(clancy_pgo_gen)]
+            pgo::start();
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside clancy.exe as its own dependency.
