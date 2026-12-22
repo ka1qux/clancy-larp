@@ -903,6 +903,20 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
+/// The commit headroom at which a paused retention of drawn pipelines
+/// resumes (`CLANCY_MEM_RECOVER`): twice the floor that paused it.
+const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 2 * DRAWN_LOW_COMMIT_HEADROOM_BYTES;
+
+/// Whether the progress thread's 30-second commit sample, with `headroom`
+/// bytes left to commit, resumes a retention the guard paused (`low`): with
+/// `recover` (`CLANCY_MEM_RECOVER`, on by default) once the headroom is back
+/// to [`DRAWN_RESUME_COMMIT_HEADROOM_BYTES`]. A PC whose memory filled for a
+/// while (another program) paused it for the rest of the run, and every
+/// pipeline drawn after was made again at each of its draws' returns.
+fn drawn_guard_resumes(recover: bool, low: bool, headroom: u64) -> bool {
+    recover && low && headroom >= DRAWN_RESUME_COMMIT_HEADROOM_BYTES
+}
+
 /// Count only candidates subject to the commit guard. An ordinary draw on every
 /// stride boundary of the overall graphics counter used to suppress every sample.
 fn retain_built_graphics(
@@ -2829,6 +2843,19 @@ fn progress() {
                     if low_sample_releases_code(keep_drawn_pipelines_enabled(), commit.headroom()) {
                         refresh_drawn_commit_guard();
                         CODE_RELEASE_ASKED.store(true, Ordering::Relaxed);
+                    } else if drawn_guard_resumes(
+                        crate::memrecover::on(),
+                        DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                        commit.headroom(),
+                    ) {
+                        DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
+                        DRAWN_COMMIT_WARNED.store(false, Ordering::Relaxed);
+                        tracing::info!(
+                            headroom_mib = commit.headroom() >> 20,
+                            "pipelines: Windows commit headroom is back over {} GiB; drawn-pipeline and quad mask variant \
+                             retention resumes (CLANCY_MEM_RECOVER)",
+                            DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 30
+                        );
                     }
                 }
             }
@@ -6287,6 +6314,18 @@ mod tests {
         assert!(!low_sample_releases_code(true, DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         // Drawn pipelines not kept: no guard, no release by commit.
         assert!(!low_sample_releases_code(false, 0));
+    }
+
+    #[test]
+    fn a_paused_retention_resumes_once_the_headroom_is_back_to_twice_the_floor() {
+        let floor = DRAWN_LOW_COMMIT_HEADROOM_BYTES;
+        // Between the floor and twice it: still paused (no flapping at the floor).
+        assert!(!drawn_guard_resumes(true, true, floor));
+        assert!(!drawn_guard_resumes(true, true, 2 * floor - 1));
+        assert!(drawn_guard_resumes(true, true, 2 * floor));
+        // Not paused, or the recovery off: nothing to resume.
+        assert!(!drawn_guard_resumes(true, false, 64 << 30));
+        assert!(!drawn_guard_resumes(false, true, 64 << 30));
     }
 
     #[test]
