@@ -10,7 +10,9 @@
 //! two sides are by chance alone.
 //!
 //! Those that take it: `CLANCY_SLOT_VIEWS_SKIP`, `CLANCY_GLOBAL_TABLE_LOCKS`,
-//! `CLANCY_RT_LIVE_PAGES` and `CLANCY_BUFOBJ_PAGES` (`crate::perf_flags`).
+//! `CLANCY_RT_LIVE_PAGES` and `CLANCY_BUFOBJ_PAGES` (`crate::perf_flags`), and
+//! `CLANCY_TITLE_SPIN` (`apps/clancy` `title_spin`, through [`switch_bit`] and
+//! [`bits_at`]).
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -58,6 +60,23 @@ pub(crate) fn bit(switch: &str) -> Option<u32> {
 /// Whether the switch of that number is on now.
 pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
+}
+
+/// The number of `switch` among those that change in this run, for a
+/// switch outside this crate.
+pub fn switch_bit(switch: &str) -> Option<u32> {
+    bit(switch)
+}
+
+/// Whether the switch of that number ([`switch_bit`]) is on now.
+pub fn switch_on(bit: u32) -> bool {
+    on(bit)
+}
+
+/// Where the switches that are on now are kept, a bit each in a `u32`, for
+/// code put in the title's that reads them itself; it never moves.
+pub fn bits_at() -> usize {
+    BITS.as_ptr() as usize
 }
 
 /// What the run has seen of the phase under way.

@@ -863,6 +863,32 @@ code came from:
   stop of the title's own from Darner (https://git.gtahub.st/TrustNo1/Darner,
   by TrustNo1), its SKIP_TITLE_ASSERTS (apps/clancy/src/title_stops.rs,
   CLANCY_SKIP_TITLE_STOPS).
+- The title's jobs, in 2.0, all GPL-3.0-or-later. The pool of the frame
+  jobs' batch contexts: VODKA (https://github.com/skuza-oss/vodka), commit
+  d0f2baa8 by skuzadev, which adapts pull request #4882 by notgoodatstocks
+  (from Vilocity 85e8db98) and the bounded retry of #1428 by switchboy
+  (re-hosted by BigBungus1234 in #3402): the pool maker's one call of the size
+  lookup moved, and the take's int3 on an empty pool waiting for a context and
+  going on at the take's reload (apps/clancy/src/job_contexts.rs,
+  crates/clancy-loader/src/job_contexts.rs, CLANCY_JOB_CONTEXTS,
+  CLANCY_JOB_CONTEXT_WAIT); larp-more-better
+  (https://git.gtahub.st/larp-more-better/larp-more-better, commit 309fb14,
+  apps/larp/src/jobpool.rs): the pool's name, its context size and the
+  title's limits on the count; larp (https://git.larpcity.xyz/larpcity/larp,
+  main), commit bfed0eb95 (#146) by gamingwithhomie: the same wait; PengVIn
+  (https://iris.radicle.network/z2K8fticzSEZb5PF9YDFk2GHY3V3b.git, commit
+  2aba0df, crates/pengvin-game/src/x3d_fixes.rs): sixteen contexts. The wait
+  for room on the title's full ring of render-phase jobs: vodka-rdna2-21x9
+  (https://github.com/Jarvis-69/vodka-rdna2-21x9), commit 5ef57496 by Edynu:
+  the three pushes' reads of the count and the wait with the lock let go
+  (apps/clancy/src/phase_room.rs, CLANCY_PHASE_QUEUE_WAIT; the count-only
+  default, the start events set while waiting and the time limit are
+  Clancy's). The idea that the threads putting into a queue of the title
+  spin for the one ahead: Palmline (https://github.com/DismalWraps/Palmline),
+  commit 216e4b0 by DismalWraps, from vodka-shot
+  (https://github.com/zbigniewstefaniuk/vodka-shot, commits 460b2ce3 and
+  13f1031b, by zayn); the wait that yields its core in place of their lock is
+  Clancy's (apps/clancy/src/queue_put.rs, CLANCY_QUEUE_PUT_YIELD).
 - larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
   2.0: commit f4947489d by mihalij, with Mert Bak (the vehicle seat's and
   camera's change lines at info, so a release play.log shows them) and, of
@@ -967,6 +993,22 @@ code came from:
   credits it to LarpCeption v2 (https://github.com/larpalpatin/LarpCeption,
   commit a5213351 by REA, GPL-3.0), Delusion 2.0.0 by DelusionalWizard and
   larp frontier by cuddlyblanket.
+- PengVIn (https://iris.radicle.network/z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit
+  2aba0df, 0.3.1, by PengVIn, GPL-3.0-or-later), in 2.0, rewritten here behind
+  CLANCY_TITLE_SPIN (apps/clancy/src/title_spin.rs): the title's lock spin
+  that reads before it exchanges and stops at 1024 turns, the job queue's take
+  with a pause before each new try, the frame heap's placement without
+  divisions (crates/pengvin-game/src/spin_fixes.rs) and the streaming bit
+  locked only when clear (crates/pengvin-game/src/tupdate.rs). It credits
+  them to larp-more-better.
+- larp-more-better (see above), commit af6892c, in 2.0, rewritten here: the
+  guard of the record sets' 16-bit limit (crates/larp-hle/src/recguard.rs,
+  from larp-frontier; apps/clancy/src/record_set.rs, CLANCY_RECORD_SET_GUARD),
+  the vehicle buffer pool's walks made first and refused when they would not
+  end (apps/larp/src/vehfree.rs; apps/clancy/src/vehicle_pool.rs,
+  CLANCY_VEHICLE_POOL_GUARD) and the empty element pool's take that answers
+  nothing in place of its int3 (apps/larp/src/poolfull.rs;
+  apps/clancy/src/pool_empty.rs, CLANCY_POOL_EMPTY_GUARD).
 - VODKA (https://github.com/skuza-oss/vodka, by skuza), commit bc10254
   (v0.6.2) by skuzadev, after MrHumanRebel's pull request #5698 to larp
   (https://github.com/larpcity/larp), GPL-3.0-or-later, in 2.0: a mip
