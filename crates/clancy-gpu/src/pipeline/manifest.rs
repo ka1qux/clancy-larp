@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 277] = [
+const RUNTIME_ONLY: [&str; 280] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -420,6 +420,11 @@ const RUNTIME_ONLY: [&str; 277] = [
     // title runs (`crate::dlss::live_change`): which upscaler runs, not how
     // a pipeline is made.
     "CLANCY_UPSCALER_LIVE",
+    // Whether, on an AMD card, a change of the upscaler that takes the
+    // title's frame reset waits for the next start
+    // (`crate::dlss::reset_held_on_amd`): when the change comes, not how a
+    // pipeline is made.
+    "CLANCY_AMD_UPSCALER_AT_START",
     // Which picture frame generation shows at a reset (`crate::dlssfg`):
     // presentation, not how a pipeline is made.
     "CLANCY_FG_RESET_KEPT",
@@ -611,6 +616,12 @@ const RUNTIME_ONLY: [&str; 277] = [
     // NVIDIA's latency markers and its frame warp (`crate::reflex`, `crate::latewarp`).
     "CLANCY_REFLEX",
     "CLANCY_REFLEX_WARP",
+    // What a row of long Reflex sleeps before the game tick does (`crate::reflex`):
+    // when the update thread waits, not how a pipeline is made.
+    "CLANCY_REFLEX_SLEEP_GUARD",
+    // Whether the first bind of a pipeline is made one thread at a time
+    // (`super::first_bind`): when a bind runs, not how a pipeline is made.
+    "CLANCY_PSO_FIRST_BIND_LOCK",
     // Which upscaler and frame generator run in place of the title's, at which scale, and the
     // layer's own passes after them (`crate::dlss`, `crate::dlssd`, `crate::dlssfg`,
     // `crate::xefg`, `crate::sharpen`, `crate::planes`), whose pipelines are not the title's.
