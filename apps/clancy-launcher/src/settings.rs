@@ -43,6 +43,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("hdr", "off"),
     ("exposure", "0"),
     ("upscaler", "fsr native"),
+    // The benchmark's scene (`default`, the city's centre the same for every PC, or the player's
+    // `save`) and the frame rate its proposal aims at.
+    ("bench_scene", "default"),
+    ("bench_target", "60"),
     ("fsr_version", "newest"),
     ("dlss_version", "newest"),
     ("anisotropy", "off"),
