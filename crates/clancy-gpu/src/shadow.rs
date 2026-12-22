@@ -4196,6 +4196,14 @@ impl Drop for CopyingNow {
     }
 }
 
+/// [`OWNED_SENDS`], with the time stood at it counted (`CLANCY_CPU_COUNTS`).
+fn sends_lock() -> std::sync::MutexGuard<'static, Sends> {
+    let since = crate::cpucounts::clock();
+    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    crate::cpucounts::spent(crate::cpucounts::N::UploadsWaitNs, since);
+    sends
+}
+
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
         Ok(mut sends) => sends.staging.trim(finished, now),
@@ -4248,7 +4256,7 @@ fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
 ) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
-    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sends = sends_lock();
     let piece = sends.staging.cut_from(len, made)?;
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, piece))
@@ -4317,7 +4325,7 @@ fn object_pages_up(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) ->
     let (start, len) = (shadow.start as usize, shadow.len as usize);
     let mapped = shadow.writes_in();
     if mapped.is_some() && !sums.known() {
-        drop(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(sends_lock());
     }
     // A page not readable reads as zeros.
     let title = |at: usize, to: &mut [u8]| {
@@ -4375,7 +4383,7 @@ fn pages_queued(shadow: &Arc<Shadow>, pages: &crate::pagesums::Gathered) -> bool
     let len = pages.bytes.len() as u64;
     let mut made: Option<crate::staging::Made> = None;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sends = sends_lock();
         match sends.staging.cut_from(len, &mut made) {
             Ok(crate::staging::Piece { buffer: upload, offset, data, arena }) => {
                 let runs = Some(pages.runs.clone());
@@ -4413,7 +4421,7 @@ fn pages_queued(shadow: &Arc<Shadow>, pages: &crate::pagesums::Gathered) -> bool
 /// [`owned_upload`] with all of the copy's bytes.
 fn owned_upload_whole(shadow: &Arc<Shadow>, why: Upload) {
     if shadow.writes_in().is_some() {
-        owned_upload_mapped(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()), shadow, why);
+        owned_upload_mapped(sends_lock(), shadow, why);
         return;
     }
     // A close's queued upload: its bytes read with the lock let go. A
@@ -4422,7 +4430,7 @@ fn owned_upload_whole(shadow: &Arc<Shadow>, why: Upload) {
     let offlock = matches!(why, Upload::Written) && shadow.readback.is_none() && crate::perf_flags::upload_copy_offlock();
     let mut made: Option<crate::staging::Made> = None;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sends = sends_lock();
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) if offlock => {
                 owned_upload_offlock(sends, piece, shadow, why);
@@ -4611,7 +4619,7 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = sends_lock();
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
@@ -4622,7 +4630,9 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let copying = s.copying.take();
     drop(s);
     if let Some(copying) = copying {
+        let since = crate::cpucounts::clock();
         copying.wait();
+        crate::cpucounts::spent(crate::cpucounts::N::UploadsCopyWaitNs, since);
     }
     sends
 }
@@ -5327,7 +5337,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // A copy the CPU writes in card memory: the lock alone, no
             // upload memory ([`owned_upload_mapped`]).
             let mapped_first = (first && copy.writes_in().is_some())
-                .then(|| OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+                .then(sends_lock);
             let sends = if first && mapped_first.is_none() && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
