@@ -29,6 +29,10 @@ use std::time::Duration;
 /// The longest the title waits for the host to find it, hook it and load its plugins.
 pub const WAIT: Duration = Duration::from_secs(5);
 
+/// The start of BLAKE3 of the one build the host has a profile for (1.0.2.1): on another it
+/// would never find the title, and is not started.
+const HOST_BUILD: &str = "b99f876b74d4a77f";
+
 /// The host's folder inside a mods folder.
 const FOLDER: &str = "vise";
 /// The host's library in that folder.
@@ -40,9 +44,10 @@ const STATE_WAITING: i32 = 1;
 const STATE_ACTIVE: i32 = 2;
 const STATE_FAILED: i32 = 3;
 
-/// Why the host is not started this run, from `CLANCY_VISE`, `CLANCY_NO_MODS` and
-/// `CLANCY_PRELOAD` (`None`: it is started when it is there).
-fn kept_out(vise: Option<&str>, no_mods: bool, preload: Option<&str>) -> Option<&'static str> {
+/// Why the host is not started this run, from `CLANCY_VISE`, `CLANCY_NO_MODS`,
+/// `CLANCY_PRELOAD` and whether the title is the build it knows (`known`; `None`: it is started
+/// when it is there).
+fn kept_out(vise: Option<&str>, no_mods: bool, preload: Option<&str>, known: bool) -> Option<&'static str> {
     if vise.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")) {
         return Some("CLANCY_VISE=0");
     }
@@ -52,7 +57,32 @@ fn kept_out(vise: Option<&str>, no_mods: bool, preload: Option<&str>) -> Option<
     if preload.is_some_and(crate::mods::switch_on) {
         return Some("a preload run (CLANCY_PRELOAD)");
     }
+    if !known {
+        return Some("the game is not build 1.0.2.1, the only one VISE has a profile for");
+    }
     None
+}
+
+/// What the log says of the crash recovery of the title's script interpreter (`script_vm`) once
+/// the host is up: `entry` is what `clancy_loader::detour_recognised` found at the interpreter's
+/// entry, `active` whether the host is active. `(warn, line)`, or nothing to say.
+fn recovery_note(entry: Option<bool>, active: bool) -> Option<(bool, &'static str)> {
+    match entry {
+        Some(true) => Some((
+            false,
+            "script fault recovery: VISE's detour of the script interpreter is recognised, the recovery stays on",
+        )),
+        Some(false) => Some((
+            true,
+            "script fault recovery is off for faults in scripts: another module's jump is at the script interpreter's \
+             entry, so a call the game made cannot be told apart",
+        )),
+        None if active => Some((
+            false,
+            "VISE did not hook the script interpreter (see vise.log); script fault recovery as without it",
+        )),
+        None => None,
+    }
 }
 
 /// The first `<dir>\vise\vise_core.dll` that is a file (`is_file`), with its mods folder.
@@ -124,7 +154,7 @@ struct Status {
 /// Starts the host for the title mapped at `base` (`size` bytes), if it is in a mods folder and
 /// nothing keeps it out, and waits for it up to [`WAIT`]. Says what it did in the log and to the
 /// player; nothing it finds stops the game.
-pub fn start(base: usize, size: u32) {
+pub fn start(base: usize, size: u32, build: &str) {
     let no_mods = crate::mods::no_mods();
     let vise = std::env::var("CLANCY_VISE").ok();
     let preload = std::env::var("CLANCY_PRELOAD").ok();
@@ -132,13 +162,24 @@ pub fn start(base: usize, size: u32) {
     let Some((mods, core)) = find(&dirs, Path::is_file) else {
         return;
     };
-    if let Some(why) = kept_out(vise.as_deref(), no_mods, preload.as_deref()) {
+    let known = build.starts_with(HOST_BUILD);
+    if let Some(why) = kept_out(vise.as_deref(), no_mods, preload.as_deref(), known) {
         tracing::info!(path = %core.display(), "VISE not started: {why}");
+        if !known {
+            println!("mods           VISE: not started, {why}");
+        }
         return;
     }
     if let Some(who) = already_there(loaded_module(CORE), stand_in()) {
         tracing::info!(path = %core.display(), "VISE not started again: {who}");
         println!("mods           VISE: {who}, not started again");
+        // Its detour of the interpreter, if it makes one, is from that vise_core.dll.
+        if !allow_detour_of(CORE) {
+            tracing::warn!(
+                "script fault recovery is off for faults in scripts while VISE hooks the script interpreter: its \
+                 vise_core.dll is not in the game yet, so its detour cannot be told apart"
+            );
+        }
         return;
     }
     let root = core.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -168,6 +209,9 @@ fn run(root: &Path, core: &Path, base: usize, size: u32) {
     type GetStatus = unsafe extern "C" fn(*mut Status) -> i32;
 
     let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    // The time the player waits counts from here: loading it and its bootstrap (its log, its
+    // profiles) are part of it.
+    let begun = std::time::Instant::now();
     // Its own folder and System32 only, as its stand-in loads it: never a library of the
     // program's folder or of the current directory.
     // SAFETY: a NUL-terminated full path; the library is kept for the whole run (its worker and
@@ -215,6 +259,9 @@ fn run(root: &Path, core: &Path, base: usize, size: u32) {
         return;
     }
     tracing::info!(path = %root.display(), base = %format_args!("{base:#x}"), hint = set_image.is_some(), "VISE started");
+    // Its detour of the script interpreter, made once it finds the title, is told apart by
+    // this module (`clancy_loader::allow_detour_module`).
+    allow_detour_of(CORE);
     let Some(get_status) = get_status else {
         println!("mods           VISE: started from {} (its state cannot be read)", root.display());
         return;
@@ -225,7 +272,6 @@ fn run(root: &Path, core: &Path, base: usize, size: u32) {
         let ok = unsafe { get_status(&mut s) } != 0;
         ok.then_some(s)
     };
-    let begun = std::time::Instant::now();
     let mut last;
     let outcome = loop {
         last = status();
@@ -270,6 +316,41 @@ fn run(root: &Path, core: &Path, base: usize, size: u32) {
             println!("mods           VISE: not active after {ms} ms, the title starts (log: {})", log.display());
         }
     }
+    let active = outcome == Some(Settled::Active);
+    if let Some((warn, line)) = recovery_note(clancy_loader::detour_recognised(base), active) {
+        if warn {
+            tracing::warn!("{line}");
+        } else {
+            tracing::info!("{line}");
+        }
+    }
+}
+
+/// Names the module `name` in the process, its whole image, to the script interpreter's crash
+/// recovery as the one whose detour it may go through. Whether it is in the process.
+#[cfg(windows)]
+fn allow_detour_of(name: &str) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a lookup by a NUL-terminated name; nothing is loaded.
+    let module = unsafe { GetModuleHandleW(wide.as_ptr()) } as usize;
+    if module == 0 {
+        return false;
+    }
+    // The image's size from its own headers, which stay mapped while it is loaded.
+    // SAFETY: a loaded module's DOS header (e_lfanew at +0x3c) and optional header
+    // (SizeOfImage at +0x50 from the PE signature), both in its first page.
+    let size = unsafe {
+        let pe = module + (std::ptr::read_unaligned((module + 0x3c) as *const u32) as usize);
+        std::ptr::read_unaligned((pe + 0x50) as *const u32) as usize
+    };
+    clancy_loader::allow_detour_module(module, module + size);
+    true
+}
+
+#[cfg(not(windows))]
+fn allow_detour_of(_name: &str) -> bool {
+    false
 }
 
 #[cfg(not(windows))]
@@ -335,20 +416,45 @@ mod tests {
 
     #[test]
     fn it_starts_unless_a_switch_keeps_it_out() {
-        assert_eq!(kept_out(None, false, None), None);
+        assert_eq!(kept_out(None, false, None, true), None);
         for on in ["1", "on", "true", "", "anything"] {
-            assert_eq!(kept_out(Some(on), false, None), None, "{on:?}");
+            assert_eq!(kept_out(Some(on), false, None, true), None, "{on:?}");
         }
         for off in ["0", "false", "OFF", " no ", "No"] {
-            assert_eq!(kept_out(Some(off), false, None), Some("CLANCY_VISE=0"), "{off:?}");
+            assert_eq!(kept_out(Some(off), false, None, true), Some("CLANCY_VISE=0"), "{off:?}");
         }
-        assert_eq!(kept_out(None, true, None), Some("CLANCY_NO_MODS=1"));
-        assert_eq!(kept_out(Some("1"), true, None), Some("CLANCY_NO_MODS=1"), "no mods means none");
+        assert_eq!(kept_out(None, true, None, true), Some("CLANCY_NO_MODS=1"));
+        assert_eq!(kept_out(Some("1"), true, None, true), Some("CLANCY_NO_MODS=1"), "no mods means none");
         for preload in ["1", "on", "TRUE", "yes "] {
-            assert_eq!(kept_out(None, false, Some(preload)), Some("a preload run (CLANCY_PRELOAD)"), "{preload:?}");
+            assert_eq!(kept_out(None, false, Some(preload), true), Some("a preload run (CLANCY_PRELOAD)"), "{preload:?}");
         }
-        assert_eq!(kept_out(None, false, Some("0")), None);
-        assert_eq!(kept_out(None, false, Some("")), None);
+        assert_eq!(kept_out(None, false, Some("0"), true), None);
+        assert_eq!(kept_out(None, false, Some(""), true), None);
+    }
+
+    /// Another build: never found by the host, so not started (no 5 s wait for nothing).
+    #[test]
+    fn another_build_does_not_start_it() {
+        let why = kept_out(None, false, None, false);
+        assert_eq!(why, Some("the game is not build 1.0.2.1, the only one VISE has a profile for"));
+        assert_eq!(kept_out(Some("0"), false, None, false), Some("CLANCY_VISE=0"), "the switch is said first");
+        assert!("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93".starts_with(HOST_BUILD));
+        assert_eq!(
+            clancy_game::identify("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").map(|b| b.blake3),
+            Some("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+        );
+    }
+
+    #[test]
+    fn the_log_says_whether_script_fault_recovery_stays_on() {
+        let (warn, line) = recovery_note(Some(true), true).unwrap();
+        assert!(!warn && line.contains("recognised"), "{line}");
+        let (warn, line) = recovery_note(Some(false), true).unwrap();
+        assert!(warn && line.contains("recovery is off"), "{line}");
+        assert!(recovery_note(Some(false), false).is_some_and(|(w, _)| w), "said even before it is active");
+        let (warn, line) = recovery_note(None, true).unwrap();
+        assert!(!warn && line.contains("did not hook"), "{line}");
+        assert_eq!(recovery_note(None, false), None, "its hook may still come");
     }
 
     #[test]

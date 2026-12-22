@@ -186,6 +186,9 @@ pub(crate) mod script {
     pub(crate) const R15_SLOT: usize = 0x510;
     pub(crate) const RETURN_SLOT: usize = 0x518;
     pub(crate) const CALLED_FROM: usize = 0x3de2054;
+    /// The interpreter's entry (the `jmp` at +0x3de2540 lands here): where a mod's inline
+    /// detour of the interpreter is written (`script_vm::DETOUR_JUMP`).
+    pub(crate) const ENTRY: usize = 0x3de2550;
     /// The caller's seven pushes and 0x30, past the interpreter's return address.
     pub(crate) const WRAPPER_SLOT: usize = 0x588;
     pub(crate) const WRAPPER_RETURN: usize = 0x5188f;
