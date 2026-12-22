@@ -375,6 +375,8 @@ pub struct App {
     mods_view: Option<ModsView>,
     /// The page file's Administrator run (`reg.exe`), how it ended.
     pagefile_rx: Option<Receiver<pagefile::Outcome>>,
+    /// The new version's zip size being asked for its clean update's question.
+    clean_size_rx: Option<Receiver<(Release, u64)>>,
     /// The Mods page's catalogue of the community's mods.
     mcat: page_modstore::ModStoreView,
     /// The Mods page was opened this session (its first opening chose its sub-tab).
@@ -848,6 +850,7 @@ impl App {
             rtss: (None, false),
             mods_view: None,
             pagefile_rx: None,
+            clean_size_rx: None,
             mcat: page_modstore::ModStoreView::default(),
             mods_opened: false,
             opts: OptionsView::default(),
@@ -3092,6 +3095,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_pagefile();
+        self.poll_clean_size();
         self.poll_memory();
         self.poll_bench();
         // The shader caches' sizes, measured once (again after a cleanup); with old pipeline
@@ -3636,7 +3640,8 @@ impl App {
     }
 
     /// A clean install of `rel` asked (`mb` its zip): newer (a clean update), the same again, or older
-    /// (said to be riskier); the backup folder in its detail.
+    /// (said to be riskier); the backup folder in its detail, with the older backups' pruning. A careful
+    /// question: its yes says what it does, its other button Cancel, and Enter is not its yes.
     fn ask_clean(&mut self, rel: Release, mb: f64, act: update::Act) {
         let (from, to) = (self.root.version.clone(), rel.version_text());
         let backup = clean::backup_dir(&self.root.dir, &from, &paths::stamp_now());
@@ -3644,8 +3649,17 @@ impl App {
         if act == update::Act::Back {
             ask = format!("{ask}\n\n{}", self.t("m_clean_older"));
         }
-        let detail = fmt(self.t("m_clean_detail"), &[&backup.display().to_string()]);
-        self.ask_detail(ask, detail, if act == update::Act::Back { Kind::Warning } else { Kind::Question }, Then::Clean(rel, backup));
+        let detail = format!("{}\n{}", fmt(self.t("m_clean_detail"), &[&backup.display().to_string()]), fmt(self.t("m_clean_pruned"), &[&clean::KEEP_BACKUPS.to_string()]));
+        let verb = match act {
+            update::Act::Update => "b_clean_now",
+            update::Act::Reinstall => "b_ver_reinstall",
+            update::Act::Back => "b_ver_back",
+        };
+        let labels = (self.t(verb), self.t("b_cancel"));
+        self.ask_careful(ask, detail, if act == update::Act::Back { Kind::Warning } else { Kind::Question }, Then::Clean(rel, backup));
+        if let Some(d) = self.dialogs.back_mut() {
+            d.labels = Some(labels);
+        }
     }
 
     /// The new version installed clean (Settings' card): its files in place of these, which go to a
@@ -3658,7 +3672,22 @@ impl App {
             self.start_check(true);
             return;
         };
-        let bytes = clancy_net::size(&rel.zip_url()).unwrap_or(18 << 20);
+        if self.clean_size_rx.is_some() {
+            return;
+        }
+        // The zip's size asked of its server off the window's thread; the question when it answers.
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let bytes = clancy_net::size(&rel.zip_url()).unwrap_or(18 << 20);
+            let _ = tx.send((rel, bytes));
+        });
+        self.clean_size_rx = Some(rx);
+    }
+
+    fn poll_clean_size(&mut self) {
+        let Some(rx) = &self.clean_size_rx else { return };
+        let Ok((rel, bytes)) = rx.try_recv() else { return };
+        self.clean_size_rx = None;
         let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
         self.ask_clean(rel, mb, update::Act::Update);
     }
@@ -4087,6 +4116,45 @@ mod tests {
     /// Enter is never a yes to a careful question (an import, the game's options put back): its No
     /// has the keyboard, so Enter there is a no; its Yes is a click, or Tab and then Enter; and its
     /// changes scroll by the arrows and the Page keys, whatever the window's size.
+    /// A clean install (a newer version, the same again, an older one) is never started by Enter: a
+    /// careful question, its yes saying what it does, the older backups' pruning said.
+    #[test]
+    fn a_clean_install_is_not_started_by_enter() {
+        let (dir, mut app) = folder("clean-enter");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        app.root.version = "1.9.9".to_owned();
+        let enter = || {
+            let event = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            vec![event(true), event(false)]
+        };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events, ..Default::default() };
+            let mut led = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                if let Some(then) = app.show_dialog(ui.ctx()) {
+                    led = Some(then);
+                }
+            });
+            out.textures_delta.clear();
+            led
+        };
+        for (tag, act, verb) in [("v1.9.10", update::Act::Update, "b_clean_now"), ("v1.9.9", update::Act::Reinstall, "b_ver_reinstall"), ("v1.9.7", update::Act::Back, "b_ver_back")] {
+            app.ask_clean(update::release_of_tag(tag).unwrap(), 20.0, act);
+            let d = app.dialogs.back().unwrap();
+            assert!(d.careful && matches!(d.yes, Then::Clean(..)), "{tag}");
+            assert_eq!(d.labels, Some((app.t(verb), app.t("b_cancel"))), "{tag}");
+            assert!(d.detail.contains(&fmt(app.t("m_clean_pruned"), &[&clean::KEEP_BACKUPS.to_string()])), "{tag}: {}", d.detail);
+            frame(&mut app, Vec::new());
+            let led = frame(&mut app, enter());
+            assert!(matches!(led, Some(Then::Nothing)), "{tag}: Enter started a clean install");
+            assert!(app.dialogs.is_empty());
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_careful_question_is_not_answered_yes_by_enter_and_its_changes_scroll_by_the_keys() {
         let (dir, mut app) = folder("careful");
@@ -4598,7 +4666,8 @@ mod tests {
             assert_eq!(r.tag, tag);
             assert_eq!(backup.parent(), Some(dir.join("backups").as_path()));
             assert!(backup.file_name().unwrap().to_string_lossy().starts_with("before-1.9.9-"), "{}", backup.display());
-            assert_eq!(d.detail, fmt(app.t("m_clean_detail"), &[&backup.display().to_string()]));
+            assert!(d.detail.starts_with(&fmt(app.t("m_clean_detail"), &[&backup.display().to_string()])), "{}", d.detail);
+            assert!(d.careful, "{tag}: Enter is not its yes");
             assert_eq!(d.text.contains(app.t("m_clean_older")), older, "{tag}");
             assert!(d.text.contains("19 MB"), "{}", d.text);
             assert!(d.kind == if older { Kind::Warning } else { Kind::Question }, "{tag}");

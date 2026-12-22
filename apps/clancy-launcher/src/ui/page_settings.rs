@@ -554,6 +554,7 @@ mod tests {
         app.ask_version_as(&l, true);
         let d = app.dialogs.pop_back().unwrap();
         assert!(matches!(&d.yes, Then::Clean(r, _) if r.version_text() == "1.9.10"), "a clean install");
+        assert!(d.careful, "Enter is not its yes");
         assert!(d.detail.starts_with(app.t("m_clean_detail").split('{').next().unwrap()), "{}", d.detail);
         assert!(d.kind == Kind::Question);
         // The usual way stays the update over the folder.
