@@ -335,6 +335,7 @@ impl App {
         {
             eprintln!("ultra quality not put back: {e}");
         }
+        self.gi_after_ultra(ui);
     }
 
     /// The ray tracing's one choice of the launcher.
