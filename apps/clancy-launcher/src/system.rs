@@ -929,9 +929,9 @@ pub fn fg_warning(hw: &Hardware, frame_generation: &str, upscaler: &str) -> Opti
 /// by the card since 1.6.4 (`clancy_gpu` `pager`): a value pinned in the launcher stays the
 /// same on every card. On cards of 12 GB and more the budget is not what holds textures
 /// back: the title upgrades at most 5 a frame, and more fill a new scene sooner.
-/// The effects of the game's own look: no suggestion, profile or automatic set-up of the launcher
+/// The effects of the game's own look, as F10's catalogue names them: no suggestion, profile or automatic set-up of the launcher
 /// turns one off (the owner's, 2.0: the original picture, as the game makes it). The player may.
-pub const LOOK_EFFECTS: &[&str] = &["motion_blur", "vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze", "chromatic_aberration", "bloom"];
+pub const LOOK_EFFECTS: &[&str] = &["motion_blur", "vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"];
 
 /// The Graphics page's profiles: a set of choices for the whole picture at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
