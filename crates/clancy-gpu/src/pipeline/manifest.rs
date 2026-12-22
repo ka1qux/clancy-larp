@@ -613,6 +613,8 @@ const RUNTIME_ONLY: [&str; 262] = [
     "CLANCY_UPSCALER",
     "CLANCY_UPSCALER_SCALE",
     "CLANCY_DLSS_RR",
+    // AMD's denoiser before FSR (`crate::rayregen`): its prepass and its context are the layer's.
+    "CLANCY_FSR_RAY_REGEN",
     "CLANCY_SHARPENING",
     "CLANCY_EXPOSURE",
     "CLANCY_FRAME_GENERATION",

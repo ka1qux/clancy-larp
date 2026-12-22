@@ -1053,6 +1053,14 @@ code came from:
   main.rs), and VODKA's measurement of reused copy ranges and 2 MB geometry
   chunks on an 8 GB card: no code taken (CLANCY_SMALL_CARD_PIPELINES,
   CLANCY_SMALL_CARD_PACK).
+- Jaxe (https://github.com/JaxeMaster/Jaxe, by SovietBearz0r, MrEikka,
+  JaxeMaster and its contributors, GPL-3.0-or-later), read at tag
+  v2026.12.21.2 (commit 07ee75c), in 2.0: the idea of offering AMD's Ray
+  Regeneration denoiser to AMD players (its Neural Rendering page, which
+  sets up a separate suite for it). Written anew here against AMD's own
+  interface (FidelityFX SDK v2.4.0, Kits/FidelityFX/denoisers/include/
+  ffx_denoiser.h, MIT), fed from this tree's Ray Reconstruction inputs
+  (crates/clancy-gpu/src/rayregen.rs, CLANCY_FSR_RAY_REGEN); no code taken.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
