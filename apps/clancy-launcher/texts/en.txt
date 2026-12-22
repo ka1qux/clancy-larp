@@ -482,6 +482,7 @@ m_int8_kept = Left in place (not installed by the launcher, or behind a link): {
 m_int8_moved = Changed since they were installed, moved to {0}: {1}.
 m_int8_removed = DLSS INT8 was removed from {0}.
 m_int8_sl_failed = NVIDIA Streamline could not be installed, so DLSS INT8 makes no frames for now: {0}
+m_int8_unchecked = DLSS INT8's files could not be checked (one may be in use by another program): it was not turned on. Turn it on again on the Mods page, with the game closed.
 m_keys_done = Native keyboard and mouse {0} is set up in the game folder.
 m_keys_failed = Native keyboard and mouse not set up: {0}
 m_keys_removed = Native keyboard and mouse is off: the game's files are back.

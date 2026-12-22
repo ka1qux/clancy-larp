@@ -482,6 +482,7 @@ m_int8_kept = 保留原處（並非由啟動器安裝，或位於連結之後）
 m_int8_moved = 安裝後已被變更，已移至 {0}：{1}。
 m_int8_removed = DLSS INT8 已從 {0} 中移除。
 m_int8_sl_failed = 無法安裝 NVIDIA Streamline，因此 DLSS INT8 暫時不產生畫格：{0}
+m_int8_unchecked = 無法校驗 DLSS INT8 的檔案（可能有檔案正被其他程式佔用）：未開啟。請在關閉遊戲後到模組頁面重新開啟。
 m_keys_done = 原生鍵鼠 {0} 已安裝到遊戲資料夾。
 m_keys_failed = 原生鍵鼠未安裝：{0}
 m_keys_removed = 原生鍵鼠已關閉：遊戲原檔案已還原。

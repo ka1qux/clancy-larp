@@ -672,7 +672,8 @@ impl App {
             for (key, section, title, note) in WIDE {
                 let Some(opt) = all.iter().find(|o| o.key == key) else { continue };
                 let head = self.t(section);
-                if !heads.contains(&section) {
+                // A heading of its own only where the page's index has none (the ultra quality's has).
+                if !heads.contains(&section) && !SECTIONS.iter().any(|s| s.0 == GRAPHICS && s.1 == section) {
                     heads.push(section);
                     items.push(Item::new(GRAPHICS, head, page_name(GRAPHICS).to_owned(), "", "").of_kind(Target::Heading).in_part(section));
                 }

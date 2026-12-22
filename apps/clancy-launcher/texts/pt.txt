@@ -482,6 +482,7 @@ m_int8_kept = Mantidos no lugar (não instalados pelo launcher, ou atrás de um 
 m_int8_moved = Alterados depois da instalação, movidos para {0}: {1}.
 m_int8_removed = O DLSS INT8 foi removido de {0}.
 m_int8_sl_failed = Não foi possível instalar o NVIDIA Streamline, então por enquanto o DLSS INT8 não gera quadros: {0}
+m_int8_unchecked = Os arquivos do DLSS INT8 não puderam ser conferidos (algum pode estar em uso por outro programa): ele não foi ligado. Ligue de novo na página de Mods, com o jogo fechado.
 m_keys_done = Teclado e mouse nativos {0} instalados na pasta do jogo.
 m_keys_failed = Teclado e mouse nativos não instalados: {0}
 m_keys_removed = Teclado e mouse nativos desligados: os arquivos do jogo voltaram.

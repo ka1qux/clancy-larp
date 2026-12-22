@@ -482,6 +482,7 @@ m_int8_kept = Yerinde bırakıldı (başlatıcı tarafından yüklenmemiş veya 
 m_int8_moved = Yüklendikten sonra değiştirilmiş, {0} içine taşındı: {1}.
 m_int8_removed = DLSS INT8, {0} içinden kaldırıldı.
 m_int8_sl_failed = NVIDIA Streamline yüklenemedi, bu yüzden DLSS INT8 şimdilik kare oluşturmuyor: {0}
+m_int8_unchecked = DLSS INT8 dosyaları denetlenemedi (biri başka bir program tarafından kullanılıyor olabilir): açılmadı. Oyun kapalıyken Modlar sayfasından yeniden aç.
 m_keys_done = Yerel klavye ve fare {0} oyun klasörüne kuruldu.
 m_keys_failed = Yerel klavye ve fare kurulamadı: {0}
 m_keys_removed = Yerel klavye ve fare kapalı: oyunun dosyaları geri geldi.
