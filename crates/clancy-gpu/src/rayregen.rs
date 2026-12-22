@@ -648,6 +648,7 @@ impl Denoiser {
 }
 
 /// The layer's textures at one render size.
+#[derive(Clone)]
 struct Textures {
     size: [u32; 2],
     /// Linear depth, this frame's and the last one's, in turn.
@@ -670,7 +671,7 @@ fn texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ..Default::default()
+        Alignment: 0,
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
@@ -802,7 +803,7 @@ pub(crate) fn run(list: &HostList, state: &mut crate::draw::State, i: &Inputs<'_
         session.textures = Textures::make(device, i.render);
         session.history = false;
     }
-    let (Some(denoiser), Some(textures)) = (session.denoiser.clone(), session.textures.as_ref()) else {
+    let (Some(denoiser), Some(textures)) = (session.denoiser.clone(), session.textures.clone()) else {
         skip("its textures could not be made");
         return None;
     };
