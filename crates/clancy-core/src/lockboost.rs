@@ -185,7 +185,7 @@ pub fn contended(h: &Holder) {
 #[cfg(windows)]
 mod sys {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, OpenThread, SetThreadPriority, THREAD_PRIORITY_ERROR_RETURN,
+        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, OpenThread, SetThreadPriority,
         THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
     };
 
@@ -195,10 +195,13 @@ mod sys {
         (!h.is_null()).then_some(h as isize)
     }
 
+    /// `THREAD_PRIORITY_ERROR_RETURN`.
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF;
+
     pub(super) fn priority(thread: isize) -> Option<i32> {
         // SAFETY: a handle opened by its thread with the right to read it, never closed.
         let p = unsafe { GetThreadPriority(thread as _) };
-        (p != THREAD_PRIORITY_ERROR_RETURN as i32).then_some(p)
+        (p != THREAD_PRIORITY_ERROR_RETURN).then_some(p)
     }
 
     pub(super) fn set_priority(thread: isize, level: i32) -> bool {
