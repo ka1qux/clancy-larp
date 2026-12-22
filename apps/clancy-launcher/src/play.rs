@@ -129,6 +129,11 @@ fn frame_generation(file: &mut Values, choice: &str) {
         "mvfg 2x" => ("mvfg", "2x"),
         "mvfg 3x" => ("mvfg", "3x"),
         "mvfg 4x" => ("mvfg", "4x"),
+        // Intel's (2.0: the file's generator, as F10 shows it; the multiplier 2x to 4x is the
+        // file's 2x to 4x, the frames made between the title's one to three).
+        "xess 2x" => ("xess", "2x"),
+        "xess 3x" => ("xess", "3x"),
+        "xess 4x" => ("xess", "4x"),
         _ => {
             file.push(("frame_generation", "off".into()));
             return;
@@ -241,7 +246,12 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
         up = if nvidia { "game taa".to_owned() } else { format!("fsr {mode}") };
     }
     // FSR's frame generation is not offered on an NVIDIA card either: off there.
-    let fg = if nvidia && s.get("frame_generation") == "fsr 2x" { "off" } else { s.get("frame_generation") };
+    // Intel's without its libraries in `bin\xess` is off too.
+    let fg = match s.get("frame_generation") {
+        "fsr 2x" if nvidia => "off",
+        x if xess_factor(x).is_some() && !has_xess(layer) => "off",
+        x => x,
+    };
     if let Some(mode) = mode_of(&up, "dlss ") {
         file.push(("upscaler", "dlss".into()));
         file.push(("upscaler_mode", mode.into()));
@@ -437,7 +447,7 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
             (Some("off"), _) => out.push(("frame_generation", "off".into())),
             (Some(factor), Some(by)) => {
                 let choice = format!("{by} {factor}");
-                if ["dlss 2x", "dlss 3x", "dlss 4x", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x"].contains(&choice.as_str()) && (by != "dlss" || dlss) {
+                if ["dlss 2x", "dlss 3x", "dlss 4x", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x", "xess 2x", "xess 3x", "xess 4x"].contains(&choice.as_str()) && (by != "dlss" || dlss) {
                     out.push(("frame_generation", choice));
                 }
             }
@@ -931,12 +941,10 @@ fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if has_dlss(Some(layer)) {
         set(&mut e, "CLANCY_DLSS_PATH", bin.join("dlss").display().to_string());
     }
-    // Intel's frame generation is a swap chain of its own, asked for by variable; the game's
-    // own frame generation stays off with it (`frame_generation`'s `_` arm).
-    if let Some(factor) = xess_factor(s.get("frame_generation"))
-        && has_xess(Some(layer))
-    {
-        set(&mut e, "CLANCY_XESS_FG", factor.into());
+    // Intel's frame generation is asked for in the file (`frame_generator = xess`, 2.0); its
+    // libraries' folder is given all the same (clancy.exe looks in `bin\xess` by itself).
+    // `CLANCY_XESS_FG` is not passed: it would win over the file, and F10 could not change it.
+    if xess_factor(s.get("frame_generation")).is_some() && has_xess(Some(layer)) {
         set(&mut e, "CLANCY_XESS_PATH", bin.join("xess").display().to_string());
     }
     if let Some(size) = resolution_variable(s.get("resolution"), s.get("monitor")) {
@@ -1773,25 +1781,34 @@ mod tests {
     }
 
     #[test]
-    fn intel_frame_generation_is_asked_for_by_variable_once_got() {
+    fn intel_frame_generation_is_written_to_the_file_once_got() {
         let d = scratch("xess");
         let mut s = Settings::default();
+        s.set("upscaler", "fsr quality");
         s.set("frame_generation", "xess 3x");
-        // Not got: nothing asked of the layer, and the game's own frame generation is off.
-        let e = environment(&s, &layer_in(&d, true, false), true, "20260101-000000");
-        assert!(!e.iter().any(|(n, _)| n == "CLANCY_XESS_FG"));
-        let mut file = Values::new();
-        frame_generation(&mut file, s.get("frame_generation"));
-        assert_eq!(file, vec![("frame_generation", "off".to_owned())]);
-        // Got: its multiplier and its folder.
+        let get = |v: &Values, k: &str| v.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        // Not got: off in the file, nothing asked of the layer.
+        let layer = layer_in(&d, true, false);
+        let (file, _) = menu_choices_on(&s, Some(&layer), false);
+        assert_eq!((get(&file, "frame_generation"), get(&file, "frame_generator")), (Some("off".into()), None));
+        let e = environment(&s, &layer, true, "20260101-000000");
+        assert!(!e.iter().any(|(n, _)| n == "CLANCY_XESS_FG" || n == "CLANCY_XESS_PATH"));
+        // Got: the file's generator and its 3x (two frames made to each of the title's), its folder,
+        // and never the variable that would hold F10.
         let xess = d.join("bin").join("xess");
         std::fs::create_dir_all(&xess).unwrap();
         std::fs::write(xess.join("libxess_fg.dll"), b"x").unwrap();
         std::fs::write(xess.join("libxell.dll"), b"x").unwrap();
-        let e = environment(&s, &layer_in(&d, true, false), true, "20260101-000000");
-        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("CLANCY_XESS_FG"), Some("3"));
-        assert_eq!(get("CLANCY_XESS_PATH"), Some(xess.display().to_string().as_str()));
+        let (file, _) = menu_choices_on(&s, Some(&layer), false);
+        assert_eq!((get(&file, "frame_generator"), get(&file, "frame_generation")), (Some("xess".into()), Some("3x".into())));
+        let e = environment(&s, &layer, true, "20260101-000000");
+        let var = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(var("CLANCY_XESS_FG"), None);
+        assert_eq!(var("CLANCY_XESS_PATH"), Some(xess.display().to_string().as_str()));
+        // F10's XeSS comes back to the launcher.
+        let before = written_text("", [(&vec![("frame_generator", "fsr".to_owned()), ("frame_generation", "2x".to_owned())], true), (&Vec::new(), true), (&Vec::new(), true)]);
+        let back = f10_changes(&before, "frame_generator = xess\nframe_generation = 4x\n", "", "", false);
+        assert!(back.contains(&("frame_generation", "xess 4x".to_owned())), "{back:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
