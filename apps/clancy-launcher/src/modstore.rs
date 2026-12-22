@@ -1,0 +1,776 @@
+//! Mods from the community's catalogue, installed and removed by the Mods page: the list read
+//! from PortWatch's `mods.json` (a list to find mods by, with no file nor hash of its own), the
+//! repositories its tracker flags left out, each mod's file taken only from its GitHub release
+//! and checked by the SHA-256 the release publishes, and only its `.dll`, `.asi` and data folders
+//! copied into `mods\`. Nothing of a package is ever run.
+//!
+//! A mod of [`PINNED`] is "verified": its release, tag and SHA-256 fixed here, tried in the game.
+//! Every other is "not verified": third-party code the launcher does not look at, installed only
+//! when the player says so.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+use crate::json::{self, Value};
+use crate::update::Progress;
+
+pub const CATALOG_URL: &str = "https://portwatch-vi.xyz/data/mods.json";
+pub const TRACKER_URL: &str = "https://portwatch-vi.xyz/data/tracker.json";
+/// The catalogue's name of Clancy's build in a mod's `works` (an id only).
+const CLANCY_BUILD: &str = "clancy-larp";
+/// The most bytes of a mod's file.
+const ASSET_MOST: u64 = 200 << 20;
+/// The most files and bytes a package may put into `mods\`.
+const FILES_MOST: usize = 2000;
+const BYTES_MOST: u64 = 500 << 20;
+
+/// A mod verified by Clancy: its release fixed by tag and SHA-256 (the file is the release's asset
+/// of that digest), and the keys written for it beside Clancy's.
+pub struct Pinned {
+    pub id: &'static str,
+    pub repo: &'static str,
+    pub tag: &'static str,
+    pub sha256: &'static str,
+    /// Its settings file under `mods\`, and the keys set there (each only where it is missing or
+    /// still the mod's own default, so that a key the player chose stays): `(key, ours, its default)`.
+    pub keys: Option<Keys>,
+}
+
+/// A verified mod's settings file under `mods\` and its keys: `(key, ours, its default)`.
+pub type Keys = (&'static str, &'static [(&'static str, &'static str, &'static str)]);
+
+/// The verified mods (tried in the game by the runtime's session; the owner's, 22/12/2026).
+pub const PINNED: &[Pinned] = &[Pinned {
+    id: "kerosene",
+    repo: "ACDevkit/Kerosene",
+    tag: "v0.14.5-alpha",
+    sha256: "499CDBD3E5A0D3D32EBA5689A3531C4BDC996DBF641D42320F0DE3C4D23463EA",
+    // F5 to F10 are Clancy's: its menu and tools on keys of their own.
+    keys: Some((
+        "Kerosene/settings.ini",
+        &[
+            ("menu_key", "F4", "F7"),
+            ("clean_key", "F3", "F8"),
+            ("ghost_key", "F2", "F9"),
+            ("noclip_key", "F11", "F5"),
+            ("first_person_key", "F12", ""),
+            ("spooner_key", "F1", ""),
+            ("update_check", "0", "1"),
+        ],
+    )),
+}];
+
+/// Mods whose work the launcher does itself (the unlock of the Ultimate and Vice City content, its
+/// Store page's): shown, never installed.
+const REDUNDANT: [&str; 2] = ["ultimate-unlocker", "ultimate-edition-gta"];
+
+/// Files never copied from a package, at any depth: Windows' own libraries that a mod would take
+/// the place of (a proxy loads it twice, beside Clancy's own loading), and SDL3, Clancy's.
+const NEVER_NAMES: [&str; 10] = ["winmm.dll", "version.dll", "dinput8.dll", "dxgi.dll", "d3d12.dll", "d3d11.dll", "d3d9.dll", "dsound.dll", "opengl32.dll", "sdl3.dll"];
+/// Kinds of file never copied: what runs (programs, installers, scripts) and shortcuts.
+const NEVER_KINDS: [&str; 16] = ["exe", "bat", "cmd", "ps1", "psm1", "sh", "vbs", "vbe", "js", "msi", "com", "scr", "lnk", "reg", "hta", "jar"];
+
+/// The libraries whose name in a mod's file says it may use the network.
+const NETWORK_LIBS: [&str; 5] = ["ws2_32.dll", "winhttp.dll", "wininet.dll", "urlmon.dll", "websocket.dll"];
+
+/// A mod of the catalogue.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entry {
+    pub id: String,
+    pub name: String,
+    pub repo: String,
+    pub category: String,
+    pub description: String,
+    pub licence: String,
+    /// The release the catalogue saw last (a hint: the release itself is read when installing).
+    pub tag: String,
+    /// Clancy's players who said it works, of those who tried.
+    pub works: (u32, u32),
+    /// It says it uses the network (a multiplayer mod, an update check).
+    pub network_said: bool,
+    pub verified: bool,
+    pub redundant: bool,
+}
+
+/// The repositories PortWatch's tracker flags (copies, lures, clone networks), lower case.
+pub fn flagged(tracker: &str) -> HashSet<String> {
+    let Some(v) = json::parse(tracker) else { return HashSet::new() };
+    v.get("flagged").list().iter().flat_map(|g| g.get("members").list()).filter_map(Value::text).map(str::to_ascii_lowercase).collect()
+}
+
+/// The catalogue's mods that may be installed from here: on GitHub, not gone nor archived, not a
+/// launcher, not flagged; verified first, then by name.
+pub fn catalog(mods: &str, flagged: &HashSet<String>) -> Option<Vec<Entry>> {
+    let v = json::parse(mods)?;
+    let mut out: Vec<Entry> = v
+        .get("mods")
+        .list()
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id").text()?.to_owned();
+            let repo = m.get("repo").text()?.to_owned();
+            let gh = m.get("gh");
+            let category = m.get("category").text().unwrap_or("").to_owned();
+            let github = !m.get("forge").truthy();
+            let valid_repo = repo.split('/').count() == 2 && repo.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)) && !repo.contains("..");
+            if !github || !valid_repo || m.get("hidden").truthy() || gh.get("archived").truthy() || category == "launchers" || flagged.contains(&repo.to_ascii_lowercase()) {
+                return None;
+            }
+            let description = gh.get("description").text().or_else(|| gh.get("lead").text()).unwrap_or("").to_owned();
+            let works = m.get("works").list().iter().filter(|w| w.get("build").text() == Some(CLANCY_BUILD)).fold((0, 0), |(y, n), w| {
+                (y + w.get("yes").number().unwrap_or(0.0) as u32, n + w.get("n").number().unwrap_or(0.0) as u32)
+            });
+            let said = format!("{} {}", description, gh.get("lead").text().unwrap_or("")).to_ascii_lowercase();
+            let network_said = category == "multiplayer" || ["online", "multiplayer", "co-op", "network", "update check", "internet", "server"].iter().any(|w| said.contains(w));
+            Some(Entry {
+                verified: PINNED.iter().any(|p| p.id == id && p.repo.eq_ignore_ascii_case(&repo)),
+                redundant: REDUNDANT.contains(&id.as_str()),
+                name: m.get("name").text().unwrap_or(&id).to_owned(),
+                id,
+                repo,
+                category,
+                description,
+                licence: gh.get("licence").text().unwrap_or("").to_owned(),
+                tag: gh.get("release").get("tag").text().unwrap_or("").to_owned(),
+                works,
+                network_said,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.verified.cmp(&a.verified).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Some(out)
+}
+
+/// A release's file: its name, address and size, and the SHA-256 the release publishes for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+}
+
+/// A mod's release as GitHub gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub assets: Vec<Asset>,
+}
+
+/// The address of the release `GitHub` gives for `repo`: the latest, or the tag of a verified mod.
+pub fn release_url(repo: &str, tag: Option<&str>) -> String {
+    match tag {
+        Some(t) => format!("https://api.github.com/repos/{repo}/releases/tags/{t}"),
+        None => format!("https://api.github.com/repos/{repo}/releases/latest"),
+    }
+}
+
+/// [`Release`] from GitHub's JSON; only the files of `repo`'s own releases (an address elsewhere
+/// is left out).
+pub fn read_release(text: &str, repo: &str) -> Option<Release> {
+    let v = json::parse(text)?;
+    let tag = v.get("tag_name").text()?.to_owned();
+    let own = format!("https://github.com/{}/releases/download/", repo.to_ascii_lowercase());
+    let assets = v
+        .get("assets")
+        .list()
+        .iter()
+        .filter_map(|a| {
+            let url = a.get("browser_download_url").text()?.to_owned();
+            if !url.to_ascii_lowercase().starts_with(&own) {
+                return None;
+            }
+            let sha256 = a.get("digest").text().and_then(|d| d.strip_prefix("sha256:")).filter(|h| is_sha(h)).map(str::to_ascii_uppercase);
+            Some(Asset { name: a.get("name").text()?.to_owned(), url, size: a.get("size").number().unwrap_or(0.0) as u64, sha256 })
+        })
+        .collect();
+    Some(Release { tag, assets })
+}
+
+fn is_sha(h: &str) -> bool {
+    h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn lower_ext(name: &str) -> String {
+    Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// The file of a release to install: for a verified mod, the one of its SHA-256; else its first
+/// `.zip`, or a `.asi`/`.dll` alone.
+pub fn pick_asset<'a>(release: &'a Release, pinned: Option<&Pinned>) -> Option<&'a Asset> {
+    if let Some(p) = pinned {
+        return release.assets.iter().find(|a| a.sha256.as_deref() == Some(p.sha256));
+    }
+    let of = |ext: &[&str]| release.assets.iter().find(|a| ext.contains(&lower_ext(&a.name).as_str()));
+    of(&["zip"]).or_else(|| of(&["asi", "dll"])).filter(|a| !NEVER_NAMES.contains(&a.name.to_ascii_lowercase().as_str()) && !a.name.to_ascii_lowercase().starts_with("xinput"))
+}
+
+/// A release's checksum file (`SHA256SUMS*`, `*.sha256`), for a file the release gives no digest of.
+pub fn sums_asset(release: &Release) -> Option<&Asset> {
+    release.assets.iter().find(|a| {
+        let n = a.name.to_ascii_lowercase();
+        n.contains("sha256sums") || n.ends_with(".sha256") || n == "checksums.txt"
+    })
+}
+
+/// The SHA-256 a checksum file gives for `name` (`<hex>  <name>`, `<hex> *<name>`, or a file of one hash).
+pub fn sum_of(sums: &str, name: &str) -> Option<String> {
+    let mut lines = sums.lines().map(str::trim).filter(|l| !l.is_empty());
+    let found = sums.lines().map(str::trim).find_map(|l| {
+        let (hash, file) = l.split_once(char::is_whitespace)?;
+        (file.trim().trim_start_matches('*') == name && is_sha(hash)).then(|| hash.to_ascii_uppercase())
+    });
+    found.or_else(|| {
+        let first = lines.next()?;
+        (lines.next().is_none() && is_sha(first)).then(|| first.to_ascii_uppercase())
+    })
+}
+
+/// A file of a zip: its name as kept and its size unpacked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub name: String,
+    pub size: u64,
+}
+
+/// The files of the zip `bytes` (its central directory read; nothing unpacked): `None` for what is
+/// not a zip, or one the launcher does not take (encrypted, ZIP64).
+pub fn zip_members(bytes: &[u8]) -> Option<Vec<Member>> {
+    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let from = bytes.len().saturating_sub(22 + 0xFFFF);
+    let end = (from..bytes.len().saturating_sub(21)).rev().find(|&i| u32_at(i) == Some(0x0605_4b50))?;
+    let count = u16_at(end + 10)? as usize;
+    let mut at = u32_at(end + 16)? as usize;
+    if at == 0xFFFF_FFFF || count == 0xFFFF {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count.min(FILES_MOST + 1));
+    for _ in 0..count {
+        if u32_at(at)? != 0x0201_4b50 {
+            return None;
+        }
+        let flags = u16_at(at + 8)?;
+        let size = u32_at(at + 24)?;
+        let (name_len, extra, comment) = (u16_at(at + 28)? as usize, u16_at(at + 30)? as usize, u16_at(at + 32)? as usize);
+        if flags & 1 != 0 || size == 0xFFFF_FFFF {
+            return None;
+        }
+        let name = String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name_len)?).into_owned();
+        out.push(Member { name, size: u64::from(size) });
+        at += 46 + name_len + extra + comment;
+        if out.len() > FILES_MOST {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Where each file of a package goes: `(its name in the package, its path under mods\)`.
+pub type Plan = Vec<(String, String)>;
+
+/// A name never copied ([`NEVER_NAMES`], `xinput*.dll`) or of a kind that runs ([`NEVER_KINDS`]).
+fn never_copied(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    NEVER_NAMES.contains(&file.as_str()) || (file.starts_with("xinput") && file.ends_with(".dll")) || NEVER_KINDS.contains(&lower_ext(&file).as_str())
+}
+
+/// The package's files that go into `mods\`, from its index: its root is the shallowest folder
+/// with a `.asi` in it (else a `.dll` that may be copied); there only `.asi` and `.dll` files are
+/// taken, and its folders whole but for what [`never_copied`] leaves out; nothing outside the root.
+/// A name that climbs out (`..`), is absolute or has a drive is refused, as are too many files or
+/// bytes.
+pub fn plan(members: &[Member]) -> Result<Plan, String> {
+    let mut files = Vec::new();
+    for m in members {
+        let name = m.name.replace('\\', "/");
+        if name.ends_with('/') {
+            continue;
+        }
+        if name.starts_with('/') || name.contains(':') || name.split('/').any(|p| p == ".." || p == ".") {
+            return Err(format!("the package has a file outside its folder: {name}"));
+        }
+        files.push((m.name.clone(), name, m.size));
+    }
+    let depth = |n: &str| n.matches('/').count();
+    let folder = |n: &str| n.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
+    let root = ["asi", "dll"]
+        .iter()
+        .find_map(|ext| files.iter().filter(|(_, n, _)| lower_ext(n) == *ext && !never_copied(n)).map(|(_, n, _)| n.as_str()).min_by_key(|n| depth(n)).map(folder))
+        .ok_or("the package has no .asi nor .dll to install")?;
+    let mut out = Vec::new();
+    let mut bytes = 0u64;
+    for (kept, name, size) in &files {
+        let Some(rel) = name.strip_prefix(&root) else { continue };
+        let top = !rel.contains('/');
+        if never_copied(rel) || (top && !matches!(lower_ext(rel).as_str(), "asi" | "dll")) {
+            continue;
+        }
+        bytes += size;
+        out.push((kept.clone(), rel.to_owned()));
+    }
+    if out.len() > FILES_MOST || bytes > BYTES_MOST {
+        return Err(format!("the package is too large ({} files, {} MB)", out.len(), bytes >> 20));
+    }
+    Ok(out)
+}
+
+/// What the launcher keeps of an installed mod (`<home>\mods-installed\<id>.txt`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Record {
+    pub id: String,
+    pub repo: String,
+    pub tag: String,
+    pub asset: String,
+    pub sha256: String,
+    /// Each file under `mods\` (`/` between folders) and its SHA-256 as copied.
+    pub files: Vec<(String, String)>,
+}
+
+impl Record {
+    pub fn text(&self) -> String {
+        let mut t = format!("id\t{}\r\nrepo\t{}\r\ntag\t{}\r\nasset\t{}\r\nsha256\t{}\r\n", self.id, self.repo, self.tag, self.asset, self.sha256);
+        for (f, sha) in &self.files {
+            t.push_str(&format!("file\t{f}\t{sha}\r\n"));
+        }
+        t
+    }
+
+    pub fn parse(text: &str) -> Option<Record> {
+        let mut r = Record::default();
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.as_slice() {
+                ["id", v] => r.id = (*v).to_owned(),
+                ["repo", v] => r.repo = (*v).to_owned(),
+                ["tag", v] => r.tag = (*v).to_owned(),
+                ["asset", v] => r.asset = (*v).to_owned(),
+                ["sha256", v] => r.sha256 = (*v).to_owned(),
+                ["file", path, sha] if safe_rel(path) => r.files.push(((*path).to_owned(), (*sha).to_owned())),
+                _ => {}
+            }
+        }
+        (!r.id.is_empty()).then_some(r)
+    }
+}
+
+/// A path under `mods\` that stays in it.
+fn safe_rel(rel: &str) -> bool {
+    !rel.is_empty() && !rel.starts_with('/') && !rel.contains(':') && !rel.contains('\\') && !rel.split('/').any(|p| p.is_empty() || p == ".." || p == ".")
+}
+
+pub fn records_dir(home: &Path) -> PathBuf {
+    home.join("mods-installed")
+}
+
+/// The record of `id` (an id of the catalogue: letters, digits, `-`, `_` and `.` only).
+pub fn record_path(home: &Path, id: &str) -> Option<PathBuf> {
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !id.starts_with('.')).then(|| records_dir(home).join(format!("{id}.txt")))
+}
+
+/// The mods installed from here.
+pub fn installed(home: &Path) -> Vec<Record> {
+    let Ok(dir) = std::fs::read_dir(records_dir(home)) else { return Vec::new() };
+    dir.flatten().filter_map(|e| Record::parse(&std::fs::read_to_string(e.path()).ok()?)).collect()
+}
+
+/// Whether one of a mod's files says it may use the network: the name of a network library in it.
+pub fn uses_network(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+    NETWORK_LIBS.iter().any(|lib| lower.windows(lib.len()).any(|w| w == lib.as_bytes()))
+}
+
+/// What an install did, for the page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Installed {
+    pub record: Record,
+    /// Each `.dll`/`.asi` and its signer ("" where it is not signed).
+    pub signers: Vec<(String, String)>,
+    pub network: bool,
+    /// The keys written for it (a verified mod's).
+    pub keys: Vec<String>,
+}
+
+fn say(progress: &Progress, text: String) {
+    if let Ok(mut p) = progress.lock() {
+        *p = text;
+    }
+}
+
+/// The mod `entry` installed (or updated) into `mods` from its release: the file downloaded, its
+/// SHA-256 checked against the release's, the plan of [`plan`] unpacked by `tar` (nothing run),
+/// the files copied, a verified mod's keys written, its record kept.
+pub fn install(home: &Path, mods: &Path, entry: &Entry, progress: &Progress) -> Result<Installed> {
+    let pinned = PINNED.iter().find(|p| p.id == entry.id && entry.verified);
+    if entry.redundant {
+        bail!("{} does what the launcher does itself", entry.name);
+    }
+    let record = record_path(home, &entry.id).context("a mod id the launcher does not take")?;
+    say(progress, format!("{}: GitHub", entry.name));
+    let release = read_release(&clancy_net::text(&release_url(&entry.repo, pinned.map(|p| p.tag)))?, &entry.repo).context("GitHub's answer for the release could not be read")?;
+    let asset = pick_asset(&release, pinned).context("the release has no file the launcher installs (a .zip, or a .asi or .dll)")?.clone();
+    if asset.size > ASSET_MOST {
+        bail!("{} is {} MB, more than the launcher takes", asset.name, asset.size >> 20);
+    }
+    let want = match (pinned, &asset.sha256) {
+        (Some(p), _) => p.sha256.to_owned(),
+        (None, Some(sha)) => sha.clone(),
+        (None, None) => {
+            let sums = sums_asset(&release).context("the release publishes no SHA-256 of its file: not installed")?;
+            sum_of(&clancy_net::text(&sums.url)?, &asset.name).context("the release's checksums do not name its file: not installed")?
+        }
+    };
+    let work = std::env::temp_dir().join(format!("clancy-mod-{}-{}", entry.id, std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work)?;
+    let result = (|| -> Result<Installed> {
+        let file = work.join(&asset.name);
+        if !safe_rel(&asset.name) || asset.name.contains('/') {
+            bail!("a file name the launcher does not take: {}", asset.name);
+        }
+        clancy_net::download_at_most(&asset.url, &file, ASSET_MOST, |done, _| say(progress, format!("{}: {} MB", asset.name, done >> 20)))?;
+        let got = clancy_net::sha256_file(&file)?;
+        if !got.eq_ignore_ascii_case(&want) {
+            bail!("the SHA-256 of {} is {got}, not the release's {want}: not installed", asset.name);
+        }
+        // The files to copy, and where from.
+        let (plan, from): (Plan, PathBuf) = if lower_ext(&asset.name) == "zip" {
+            let members = zip_members(&std::fs::read(&file)?).context("the package is not a zip the launcher reads")?;
+            let plan = plan(&members).map_err(anyhow::Error::msg)?;
+            let out = work.join("x");
+            let names: Vec<String> = plan.iter().map(|(k, _)| k.clone()).collect();
+            clancy_net::unzip(&file, &out, &names)?;
+            (plan, out)
+        } else {
+            if never_copied(&asset.name) {
+                bail!("{} is not a file the launcher copies", asset.name);
+            }
+            (vec![(asset.name.clone(), asset.name.clone())], work.clone())
+        };
+        if !plan.iter().any(|(_, rel)| matches!(lower_ext(rel).as_str(), "asi" | "dll")) {
+            bail!("the package has no .asi nor .dll to install");
+        }
+        // A file of mods\ that is not this mod's (another mod's, the player's): stopped.
+        let before = std::fs::read_to_string(&record).ok().and_then(|t| Record::parse(&t));
+        let ours = |rel: &str| before.as_ref().is_some_and(|b| b.files.iter().any(|(f, _)| f.eq_ignore_ascii_case(rel)));
+        for (_, rel) in &plan {
+            let to = mods.join(rel);
+            if (to.exists() || to.with_file_name(format!("{}{}", file_name(&to), crate::mods::OFF)).exists()) && !ours(rel) {
+                bail!("{} is already in the mods folder and is not this mod's: not installed", rel);
+            }
+        }
+        // The .ini kept as they were before an update.
+        if let Some(b) = &before {
+            backup_inis(home, mods, b);
+        }
+        let mut files = Vec::new();
+        for (kept, rel) in &plan {
+            let src = from.join(kept.replace('/', "\\"));
+            if !src.is_file() {
+                bail!("{kept} was not unpacked");
+            }
+            let to = mods.join(rel.replace('/', "\\"));
+            // The player's .ini of an earlier install stays the player's.
+            let keep = lower_ext(rel) == "ini" && to.exists();
+            if !keep {
+                if let Some(dir) = to.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::copy(&src, &to).with_context(|| format!("copying {}", to.display()))?;
+            }
+            files.push((rel.clone(), clancy_net::sha256_file(&to).unwrap_or_default()));
+        }
+        // Files of the earlier version the new one has no more.
+        if let Some(b) = &before {
+            for (rel, _) in b.files.iter().filter(|(f, _)| !files.iter().any(|(n, _)| n.eq_ignore_ascii_case(f))) {
+                remove_file(mods, rel);
+            }
+        }
+        let keys = pinned.and_then(|p| p.keys).map(|(file, keys)| write_keys(&mods.join(file.replace('/', "\\")), keys)).unwrap_or_default();
+        let rec = Record { id: entry.id.clone(), repo: entry.repo.clone(), tag: release.tag.clone(), asset: asset.name.clone(), sha256: want.clone(), files };
+        std::fs::create_dir_all(records_dir(home))?;
+        std::fs::write(&record, rec.text())?;
+        let libs: Vec<PathBuf> = rec.files.iter().filter(|(f, _)| matches!(lower_ext(f).as_str(), "asi" | "dll")).map(|(f, _)| mods.join(f.replace('/', "\\"))).collect();
+        let signers = libs.iter().map(|p| (file_name(p), clancy_net::signer(p).unwrap_or_default())).collect();
+        let network = libs.iter().any(|p| uses_network(p));
+        Ok(Installed { record: rec, signers, network, keys })
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// `rel` under `mods` deleted (or its turned-off copy), and its folders left empty under `mods`.
+fn remove_file(mods: &Path, rel: &str) {
+    if !safe_rel(rel) {
+        return;
+    }
+    let path = mods.join(rel.replace('/', "\\"));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_file_name(format!("{}{}", file_name(&path), crate::mods::OFF)));
+    let mut dir = path.parent().map(Path::to_path_buf);
+    while let Some(d) = dir {
+        if d == mods || !d.starts_with(mods) || std::fs::remove_dir(&d).is_err() {
+            break;
+        }
+        dir = d.parent().map(Path::to_path_buf);
+    }
+}
+
+/// The `.ini` files of `record` copied to `<home>\backups\mods\<id>-<stamp>\`.
+fn backup_inis(home: &Path, mods: &Path, record: &Record) {
+    let to = home.join("backups").join("mods").join(format!("{}-{}", record.id, crate::paths::stamp_now()));
+    for (rel, _) in record.files.iter().filter(|(f, _)| lower_ext(f) == "ini") {
+        let src = mods.join(rel.replace('/', "\\"));
+        if src.is_file() {
+            let dst = to.join(rel.replace('/', "\\"));
+            if let Some(d) = dst.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+}
+
+/// The mod `id` taken out: its `.ini` kept in the backups, then exactly the files of its record
+/// deleted, and its record.
+pub fn remove(home: &Path, mods: &Path, id: &str) -> Result<Vec<String>> {
+    let path = record_path(home, id).context("a mod id the launcher does not take")?;
+    let record = Record::parse(&std::fs::read_to_string(&path)?).context("its record could not be read")?;
+    backup_inis(home, mods, &record);
+    for (rel, _) in &record.files {
+        remove_file(mods, rel);
+    }
+    std::fs::remove_file(&path)?;
+    Ok(record.files.into_iter().map(|(f, _)| f).collect())
+}
+
+/// The keys of a verified mod written in its settings file: each where it is missing or still the
+/// mod's default (a key the player chose stays). The keys written.
+fn write_keys(file: &Path, keys: &[(&str, &str, &str)]) -> Vec<String> {
+    let text = crate::options::read_text(file);
+    let mut set = Vec::new();
+    for (key, ours, default) in keys {
+        let now = crate::options::value_in(&text, key);
+        if now.as_deref().is_none_or(|v| v.trim().eq_ignore_ascii_case(default) || v.trim().is_empty()) && now.as_deref() != Some(ours) {
+            set.push((*key, (*ours).to_owned()));
+        }
+    }
+    if !set.is_empty() && crate::options::set_values(file, &set).is_ok() {
+        return set.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODS: &str = r#"{"mods": [
+        {"id": "kerosene", "name": "Kerosene", "repo": "ACDevkit/Kerosene", "category": "menus", "works": [{"build": "clancy-larp", "yes": 1, "n": 1}, {"build": "other", "yes": 9, "n": 9}], "gh": {"description": "A menu", "licence": "MIT", "archived": false, "release": {"tag": "v0.14.2-alpha"}}},
+        {"id": "a-mod", "name": "a mod", "repo": "x/a-mod", "category": "fun", "works": [], "gh": {"description": "Online co-op with friends"}},
+        {"id": "gone", "name": "Gone", "repo": "x/gone", "category": "fun", "hidden": "gone", "gh": {}},
+        {"id": "old", "name": "Old", "repo": "x/old", "category": "fun", "gh": {"archived": true}},
+        {"id": "lab", "name": "Lab", "repo": "x/lab", "category": "fun", "forge": "gitlab", "gh": {}},
+        {"id": "launcher", "name": "L", "repo": "x/launcher", "category": "launchers", "gh": {}},
+        {"id": "copy", "name": "Copy", "repo": "Bad/Copy", "category": "fun", "gh": {}},
+        {"id": "ultimate-unlocker", "name": "Unlock", "repo": "x/unlock", "category": "fixes", "gh": {}},
+        {"id": "weird", "name": "W", "repo": "x/../y", "category": "fun", "gh": {}}
+    ]}"#;
+
+    #[test]
+    fn the_catalogue_leaves_out_what_may_not_be_installed() {
+        let flagged = flagged(r#"{"flagged": [{"id": "copies", "members": ["bad/copy", "Other/One"]}, {"id": "x", "members": []}]}"#);
+        assert!(flagged.contains("bad/copy") && flagged.contains("other/one"));
+        let list = catalog(MODS, &flagged).unwrap();
+        let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["kerosene", "a-mod", "ultimate-unlocker"], "verified first, then by name");
+        let k = &list[0];
+        assert!(k.verified && !k.redundant && !k.network_said);
+        assert_eq!((k.works, k.licence.as_str(), k.tag.as_str()), ((1, 1), "MIT", "v0.14.2-alpha"));
+        assert!(list[1].network_said && !list[1].verified);
+        assert!(list[2].redundant);
+        assert_eq!(catalog("not json", &flagged), None);
+    }
+
+    #[test]
+    fn a_release_gives_only_its_own_files_with_their_digest() {
+        let text = r#"{"tag_name": "v0.14.5-alpha", "assets": [
+            {"name": "K.zip", "size": 10, "browser_download_url": "https://github.com/ACDevkit/Kerosene/releases/download/v0.14.5-alpha/K.zip", "digest": "sha256:499cdbd3e5a0d3d32eba5689a3531c4bdc996dbf641d42320f0de3c4d23463ea"},
+            {"name": "Elsewhere.zip", "size": 1, "browser_download_url": "https://example.com/Elsewhere.zip", "digest": "sha256:00"},
+            {"name": "K-SHA256SUMS.txt", "size": 1, "browser_download_url": "https://github.com/acdevkit/kerosene/releases/download/v0.14.5-alpha/K-SHA256SUMS.txt"}
+        ]}"#;
+        let r = read_release(text, "ACDevkit/Kerosene").unwrap();
+        assert_eq!(r.tag, "v0.14.5-alpha");
+        assert_eq!(r.assets.len(), 2, "a file elsewhere is left out");
+        let pinned = &PINNED[0];
+        assert_eq!(pick_asset(&r, Some(pinned)).map(|a| a.name.as_str()), Some("K.zip"), "a verified mod's file is the one of its SHA-256");
+        assert_eq!(pick_asset(&r, None).map(|a| a.name.as_str()), Some("K.zip"));
+        assert_eq!(sums_asset(&r).map(|a| a.name.as_str()), Some("K-SHA256SUMS.txt"));
+        let other = Release { tag: "1".into(), assets: vec![Asset { name: "X.zip".into(), url: String::new(), size: 1, sha256: Some("AB".repeat(32)) }] };
+        assert_eq!(pick_asset(&other, Some(pinned)), None, "no file of the fixed SHA-256: nothing");
+        let proxy = Release { tag: "1".into(), assets: vec![Asset { name: "xinput1_4.dll".into(), url: String::new(), size: 1, sha256: None }] };
+        assert_eq!(pick_asset(&proxy, None), None);
+    }
+
+    #[test]
+    fn a_checksum_file_names_its_files() {
+        let h = "ab".repeat(32);
+        assert_eq!(sum_of(&format!("{h}  K.zip\n{}  Other.zip\n", "cd".repeat(32)), "K.zip"), Some(h.to_uppercase()));
+        assert_eq!(sum_of(&format!("{h} *K.zip\n"), "K.zip"), Some(h.to_uppercase()));
+        assert_eq!(sum_of(&format!("{h}\n"), "K.zip"), Some(h.to_uppercase()), "a file of one hash");
+        assert_eq!(sum_of(&format!("{h}  Other.zip\n{h}  More.zip\n"), "K.zip"), None);
+        assert_eq!(sum_of("nope  K.zip\n", "K.zip"), None);
+    }
+
+    fn members(names: &[&str]) -> Vec<Member> {
+        names.iter().map(|n| Member { name: (*n).to_owned(), size: 10 }).collect()
+    }
+
+    #[test]
+    fn only_the_mods_files_are_taken_from_a_package() {
+        // As Kerosene's: mods\ with the mod, its loader and its folder; a proxy and SDL3 beside.
+        let p = plan(&members(&[
+            "README.md",
+            "install.bat",
+            "bin/xinput1_4.dll",
+            "sdl3/SDL3.dll",
+            "mods/",
+            "mods/ViceHook.dll",
+            "mods/Kerosene.asi",
+            "mods/readme.txt",
+            "mods/Kerosene/settings.ini",
+            "mods/Kerosene/scripts/a.lua",
+            "mods/Kerosene/tools/run.ps1",
+            "mods/Kerosene/tools/setup.exe",
+            "mods/Kerosene/dxgi.dll",
+        ]))
+        .unwrap();
+        let rel: Vec<&str> = p.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(rel, ["ViceHook.dll", "Kerosene.asi", "Kerosene/settings.ini", "Kerosene/scripts/a.lua"]);
+        assert_eq!(p[0].0, "mods/ViceHook.dll");
+        // Files at the package's top, a folder around them.
+        let p = plan(&members(&["Pack-1.0/Thing.asi", "Pack-1.0/Thing/data.json", "Pack-1.0/notes.txt"])).unwrap();
+        assert_eq!(p.iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>(), ["Thing.asi", "Thing/data.json"]);
+        // Nothing to install, or a name that climbs out.
+        assert!(plan(&members(&["install.bat", "bin/xinput1_4.dll"])).is_err());
+        assert!(plan(&members(&["../evil.asi"])).is_err());
+        assert!(plan(&members(&["C:/evil.asi"])).is_err());
+        assert!(plan(&members(&["a/./b.asi"])).is_err());
+        // Too many files.
+        let many: Vec<String> = (0..=FILES_MOST).map(|i| format!("m/x/{i}.txt")).chain(["m/a.asi".to_owned()]).collect();
+        assert!(plan(&many.iter().map(|n| Member { name: n.clone(), size: 1 }).collect::<Vec<_>>()).is_err());
+    }
+
+    /// A zip made by hand: its central directory read back.
+    #[test]
+    fn a_zips_index_is_read_without_unpacking() {
+        fn zip(names: &[&str]) -> Vec<u8> {
+            let mut body = Vec::new();
+            let mut dir = Vec::new();
+            for n in names {
+                let off = body.len() as u32;
+                body.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                body.extend_from_slice(&[0; 22]);
+                body.extend_from_slice(&(n.len() as u16).to_le_bytes());
+                body.extend_from_slice(&0u16.to_le_bytes());
+                body.extend_from_slice(n.as_bytes());
+                dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                dir.extend_from_slice(&[0; 4]);
+                dir.extend_from_slice(&0u16.to_le_bytes()); // flags
+                dir.extend_from_slice(&[0; 10]);
+                dir.extend_from_slice(&0u32.to_le_bytes()); // compressed
+                dir.extend_from_slice(&7u32.to_le_bytes()); // size
+                dir.extend_from_slice(&(n.len() as u16).to_le_bytes());
+                dir.extend_from_slice(&[0; 12]);
+                dir.extend_from_slice(&off.to_le_bytes());
+                dir.extend_from_slice(n.as_bytes());
+            }
+            let at = body.len() as u32;
+            let mut out = body;
+            out.extend_from_slice(&dir);
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&(names.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(names.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(dir.len() as u32).to_le_bytes());
+            out.extend_from_slice(&at.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+        let m = zip_members(&zip(&["mods/a.asi", "mods/b/"])).unwrap();
+        assert_eq!(m, [Member { name: "mods/a.asi".into(), size: 7 }, Member { name: "mods/b/".into(), size: 7 }]);
+        assert_eq!(zip_members(b"not a zip"), None);
+        let mut cut = zip(&["a.asi"]);
+        cut.truncate(cut.len() - 30);
+        assert_eq!(zip_members(&cut), None);
+    }
+
+    #[test]
+    fn a_record_is_kept_and_read_back_and_nothing_outside_mods_is_named() {
+        let r = Record { id: "kerosene".into(), repo: "ACDevkit/Kerosene".into(), tag: "v0.14.5-alpha".into(), asset: "K.zip".into(), sha256: "AB".into(), files: vec![("Kerosene.asi".into(), "X".into()), ("Kerosene/settings.ini".into(), "Y".into())] };
+        assert_eq!(Record::parse(&r.text()), Some(r.clone()));
+        let bad = format!("{}file\t../../evil.dll\tZ\r\nfile\tC:/x.dll\tZ\r\n", r.text());
+        assert_eq!(Record::parse(&bad), Some(r));
+        assert_eq!(record_path(Path::new(r"C:\c"), "../x"), None);
+        assert_eq!(record_path(Path::new(r"C:\c"), "kerosene"), Some(PathBuf::from(r"C:\c\mods-installed\kerosene.txt")));
+    }
+
+    #[test]
+    fn removing_deletes_exactly_its_files_and_keeps_its_ini() {
+        let dir = std::env::temp_dir().join(format!("clancy-modstore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, mods) = (dir.join("home"), dir.join("mods"));
+        std::fs::create_dir_all(mods.join("Kerosene")).unwrap();
+        for f in ["Kerosene.asi", "ViceHook.dll", "Kerosene/settings.ini", "Other.asi"] {
+            std::fs::write(mods.join(f), b"x").unwrap();
+        }
+        std::fs::rename(mods.join("ViceHook.dll"), mods.join("ViceHook.dll.off")).unwrap();
+        let r = Record { id: "kerosene".into(), files: vec![("Kerosene.asi".into(), String::new()), ("ViceHook.dll".into(), String::new()), ("Kerosene/settings.ini".into(), String::new())], ..Record::default() };
+        std::fs::create_dir_all(records_dir(&home)).unwrap();
+        std::fs::write(record_path(&home, "kerosene").unwrap(), r.text()).unwrap();
+        assert_eq!(installed(&home).len(), 1);
+        remove(&home, &mods, "kerosene").unwrap();
+        assert!(mods.join("Other.asi").is_file(), "another mod's file stays");
+        assert!(!mods.join("Kerosene.asi").exists() && !mods.join("ViceHook.dll.off").exists() && !mods.join("Kerosene").exists());
+        assert!(mods.is_dir());
+        let backups = std::fs::read_dir(home.join("backups").join("mods")).unwrap().count();
+        assert_eq!(backups, 1);
+        assert!(installed(&home).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_keys_of_a_verified_mod_are_written_but_the_players_own() {
+        let dir = std::env::temp_dir().join(format!("clancy-modkeys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.ini");
+        std::fs::write(&file, "menu_key=F7\r\nclean_key=K\r\n").unwrap();
+        let keys = PINNED[0].keys.unwrap().1;
+        let set = write_keys(&file, keys);
+        assert!(set.contains(&"menu_key=F4".to_owned()) && !set.iter().any(|k| k.starts_with("clean_key")));
+        let text = crate::options::read_text(&file);
+        assert_eq!(crate::options::value_in(&text, "menu_key").as_deref(), Some("F4"));
+        assert_eq!(crate::options::value_in(&text, "clean_key").as_deref(), Some("K"));
+        assert_eq!(crate::options::value_in(&text, "update_check").as_deref(), Some("0"));
+        assert!(write_keys(&file, keys).is_empty(), "written once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_network_librarys_name_in_a_file_says_it_may_use_it() {
+        let dir = std::env::temp_dir().join(format!("clancy-modnet-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("a.asi"), b"MZ....WINHTTP.dll....").unwrap();
+        std::fs::write(dir.join("b.asi"), b"MZ....KERNEL32.dll....").unwrap();
+        assert!(uses_network(&dir.join("a.asi")) && !uses_network(&dir.join("b.asi")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

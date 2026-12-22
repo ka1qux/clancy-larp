@@ -20,8 +20,10 @@ mod dlssint8;
 #[cfg(test)]
 mod iconres;
 mod donors;
+mod json;
 mod keymap;
 mod mods;
+mod modstore;
 mod nativekeys;
 mod optiscaler;
 mod options;
