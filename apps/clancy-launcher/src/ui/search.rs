@@ -161,7 +161,7 @@ const ROWS: &[Row] = &[
     row(GRAPHICS, "grp_window", "screen", "screen_note").sets("screen_size"),
     row(GRAPHICS, "grp_frame", "rate", "rate_note").sets("frame_rate"),
     row(GRAPHICS, "grp_frame", "vsync", "vsync_note").sets("vsync"),
-    row(GRAPHICS, "grp_frame", "pacing", "pacing_note").sets("even_pacing"),
+    row(GRAPHICS, "grp_frame", "pacing", "pacing_note").sets("frame_pacing"),
     row(GRAPHICS, "grp_frame", "hdr", "hdr_note").sets("hdr"),
     row(GRAPHICS, "grp_frame", "exposure", "exposure_note").sets("exposure"),
     row(GRAPHICS, "grp_aa", "upscaler", "upscaler_note").sets("upscaler"),
