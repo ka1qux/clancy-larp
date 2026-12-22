@@ -17,10 +17,10 @@
 //! a call of ours reads it, under the same lock, and gives the title the
 //! count it compares:
 //!
-//! - unset: [`room`] only notes the most entries seen at a push, said in
+//! - `count`: [`room`] only notes the most entries seen at a push, said in
 //!   the log at 96, 112 and 120, and says when the ring is full (the title
 //!   then leaves the entry out, as it always did);
-//! - `1`: while the ring is full the lock is let go, the start events the
+//! - unset, or `1` (on by default since 2.0): while the ring is full the lock is let go, the start events the
 //!   render phase order holds back are set (with the order on, the threads
 //!   start only at a batch's end, and could not make room before it), the
 //!   thread yields (after 64 turns it sleeps 1 ms) and takes the lock again;
@@ -81,11 +81,12 @@ enum Mode {
     Wait,
 }
 
+/// Unset (or a word not listed): wait, the default since 2.0.
 fn mode(word: Option<&str>) -> Mode {
     match word {
-        None => Mode::Count,
         Some(w) if ["0", "off", "false", "no"].iter().any(|o| o.eq_ignore_ascii_case(w)) => Mode::Off,
-        Some(_) => Mode::Wait,
+        Some(w) if w.eq_ignore_ascii_case("count") => Mode::Count,
+        _ => Mode::Wait,
     }
 }
 
@@ -159,7 +160,7 @@ extern "system" fn room(lock: usize) -> u32 {
         if said(n) {
             tracing::warn!(
                 "render phases: the game's job ring was full ({SLOTS}) at a push and the game leaves the entry out ({n} times \
-                 so far): its render thread may then wait for it until the watchdog ends the game. {SWITCH}=1 waits for room"
+                 so far): its render thread may then wait for it until the watchdog ends the game. {SWITCH} unset or 1 waits for room"
             );
         }
         return now;
@@ -268,7 +269,7 @@ unsafe fn place(base: usize, q: &clancy_game::hooks::PhaseOrder, wait: bool) -> 
 /// Places the calls in the image at `base` as [`SWITCH`] asks. Call before
 /// the title runs, and before `crate::phase_order::install`.
 pub fn install(blake3_hex: &str, base: usize) {
-    let mode = mode(clancy_core::switch::word(SWITCH, &["0", "off", "false", "no", "1", "on", "true", "yes"]));
+    let mode = mode(clancy_core::switch::word(SWITCH, &["0", "off", "false", "no", "count", "1", "on", "true", "yes"]));
     if mode == Mode::Off {
         tracing::info!("render phases: a push onto the game's full job ring leaves the entry out, as the game does ({SWITCH}=0)");
         return;
@@ -291,7 +292,7 @@ pub fn install(blake3_hex: &str, base: usize) {
             READS.len()
         ),
         _ => tracing::info!(
-            "render phases: the game's job ring is counted at its pushes ({placed} of {} places; {SWITCH}=1 waits for room)",
+            "render phases: the game's job ring is counted at its pushes ({placed} of {} places; {SWITCH}=count; unset or 1 waits for room)",
             READS.len()
         ),
     }
@@ -303,7 +304,9 @@ mod tests {
 
     #[test]
     fn the_switch_reads_as_count_wait_or_off() {
-        assert_eq!(mode(None), Mode::Count);
+        assert_eq!(mode(None), Mode::Wait, "on by default since 2.0");
+        assert_eq!(mode(Some("count")), Mode::Count);
+        assert_eq!(mode(Some("COUNT")), Mode::Count);
         assert_eq!(mode(Some("1")), Mode::Wait);
         assert_eq!(mode(Some("on")), Mode::Wait);
         assert_eq!(mode(Some("0")), Mode::Off);
