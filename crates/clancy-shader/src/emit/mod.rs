@@ -838,15 +838,44 @@ fn translate_listed(c: &Container, native: &NativeProgram, p: &ir::Program) -> R
 }
 
 /// Whether the lists of `native`'s view tables, each up to the last entry its layout names and
-/// begun on a row of four, fit [`TABLE_WINDOW`] together.
+/// begun on a row of four, fit [`TABLE_WINDOW`] together ([`table_reads_fit`]).
 fn lists_fit_a_constant_buffer(native: &NativeProgram) -> bool {
+    table_reads_fit(native.used.iter().filter(|u| u.root == RootType::Table).map(|u| (u.slot, u.table_offset_dwords)))
+}
+
+/// [`lists_fit_a_constant_buffer`] of the table reads `(slot, table_offset_dwords)`: each slot's
+/// list up to its last entry read (an entry is 8 dwords of the table, one word of the list), on a
+/// row of four words; a slot read nowhere takes nothing. The runtime counts the same
+/// (`clancy-gpu` `draw` `lists_as_constants`: of each list, the entries up to the last one
+/// named, none of a table nothing is named of), so lists that fit here are never a draw lost
+/// at the window's end there.
+fn table_reads_fit(reads: impl Iterator<Item = (u8, u32)>) -> bool {
     let mut reach = std::collections::BTreeMap::new();
-    for u in native.used.iter().filter(|u| u.root == RootType::Table) {
-        let entries = u.table_offset_dwords / 8 + 1;
-        reach.entry(u.slot).and_modify(|e: &mut u32| *e = (*e).max(entries)).or_insert(entries);
+    for (slot, offset_dwords) in reads {
+        let entries = offset_dwords / 8 + 1;
+        reach.entry(slot).and_modify(|e: &mut u32| *e = (*e).max(entries)).or_insert(entries);
     }
     let words: u64 = reach.values().map(|&n| u64::from(n).next_multiple_of(4)).sum();
     words * 4 <= u64::from(TABLE_WINDOW)
+}
+
+#[test]
+fn table_reads_fit_a_constant_buffer_up_to_its_last_word() {
+    let fit = |reads: &[(u8, u32)]| table_reads_fit(reads.iter().copied());
+    let entry = |k: u32| k * 8;
+    assert!(fit(&[]));
+    // One list: 16,384 words are the window's 64 KiB, one more is past it.
+    assert!(fit(&[(1, entry(16_383))]));
+    assert!(!fit(&[(1, entry(16_384))]));
+    // Two lists, each on a row of four.
+    assert!(fit(&[(1, entry(8_191)), (2, entry(8_191))]));
+    assert!(!fit(&[(1, entry(8_191)), (2, entry(8_192))]));
+    // A one-entry list takes a row of four words: the other may reach 16,380.
+    assert!(fit(&[(1, entry(0)), (2, entry(16_379))]));
+    assert!(!fit(&[(1, entry(0)), (2, entry(16_380))]));
+    // A list counts to its last entry read, whatever comes before; reads of one slot share it.
+    assert!(fit(&[(3, entry(16_383)), (3, entry(5)), (3, 7)]));
+    assert_eq!(fit(&[(3, entry(10)), (3, entry(16_383))]), fit(&[(3, entry(16_383))]));
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
