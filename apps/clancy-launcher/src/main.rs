@@ -41,10 +41,17 @@ mod update;
 /// A panic of the launcher written to `logs\launcher-crash.log` (what and where in the source,
 /// the version and when), before the default report: the window closing with no word otherwise
 /// left nothing a player could send. The logs zip takes it with the others.
+/// One on the window's thread while a way of drawing it is tried and nothing was drawn yet: kept
+/// for that try's line in `logs\launcher.log` ([`startfail`]), as the next way may open; the crash
+/// log is left as it was.
 fn note_panics(logs: &std::path::Path) {
     let logs = logs.to_path_buf();
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if startfail::opening() && std::thread::current().name() == Some("main") {
+            startfail::keep_panic(&info.to_string());
+            return;
+        }
         let text = format!("Clancy launcher {} crashed at {}\n{info}\n", env!("CARGO_PKG_VERSION"), paths::stamp_now());
         let _ = std::fs::create_dir_all(&logs);
         let _ = std::fs::write(logs.join("launcher-crash.log"), text);
@@ -111,11 +118,19 @@ fn main() -> eframe::Result<()> {
                 .with_icon(std::sync::Arc::new(ui::window_icon())),
             centered: true,
             renderer,
+            wgpu_options: startfail::direct3d(),
             ..Default::default()
         };
+        if renderer == eframe::Renderer::Wgpu {
+            startfail::system_d3d();
+        }
+        // Each try counts its own frames; after one that failed, the log says the next one drew.
+        startfail::begin((!failed.is_empty()).then(|| (logs.clone(), renderer)));
         let (root, lang, recovered, search) = (root.clone(), lang.clone(), recovered.clone(), search.clone());
         // A driver that panics the renderer (some give a context it cannot draw with) is one
-        // that failed too: the panic is noted by the hook, and the next renderer tried.
+        // that failed too, the panic kept by the hook, and the next renderer tried. Only before
+        // the first frame was drawn: after it, a panic or an error is the launcher's own, and goes
+        // as it went before (the crash log, the process closed), with nothing tried again.
         let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eframe::run_native(
             "Clancy",
             options,
@@ -136,10 +151,14 @@ fn main() -> eframe::Result<()> {
                 Ok(Box::new(app))
             }),
         )));
+        let drawn = startfail::drawn();
+        startfail::end();
         let error = match opened {
             Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) if drawn => return Err(e),
+            Err(panic) if drawn => std::panic::resume_unwind(panic),
             Ok(Err(e)) => e.to_string(),
-            Err(panic) => startfail::panic_text(&*panic),
+            Err(panic) => startfail::take_panic().unwrap_or_else(|| startfail::panic_text(&*panic)),
         };
         startfail::note_tried(&logs, renderer, &error);
         failed.push((renderer, error));

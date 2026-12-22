@@ -3473,6 +3473,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::startfail::frame();
         let ctx = ui.ctx().clone();
         self.first_frames(&ctx);
         self.poll(&ctx);
