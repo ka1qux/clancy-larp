@@ -75,6 +75,7 @@ mod tablewriters;
 mod tdr_cmd;
 #[cfg(test)]
 mod title_exe;
+mod title_cpu;
 mod title_spin;
 mod title_stops;
 mod translate;

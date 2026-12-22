@@ -1299,6 +1299,21 @@ code came from:
   its patch's bytes and the setup's address and slots, checked here against
   build 1.0.2.1 (crates/clancy-hle/src/gi_after_ultra.rs,
   CLANCY_GI_AFTER_ULTRA, off by default).
+- larp-more-better (see above, account larp-more-better), release v0.8.1
+  (82a3657), GPL-3.0-or-later, in 2.0, written anew here from its ideas, each
+  behind its own switch, off by default, for processors of few or slow cores
+  (apps/clancy/src/title_cpu.rs and title_cpu/): the title's 44 loops of
+  lock cmpxchg on the graphics context's count made one locked add each
+  (apps/larp/src/title_opt.rs, CAS_TO_LOCK_ADD; title_cpu/cas.rs,
+  CLANCY_TITLE_CAS_ADD), the context's slots swept 128 bytes at a time with
+  AVX2 (FAST_SCAN_4DA9EC0; title_cpu/scan.rs, CLANCY_TITLE_FAST_SCAN), each
+  thread's pipeline objects kept by the lookup's inputs until the title tears
+  its table down (PSO_CACHE; title_cpu/pso.rs, CLANCY_TITLE_PSO_CACHE), and
+  the job ring's next place found without its division
+  (crates/larp-recomp/src/jobs.rs; title_cpu/ring.rs, CLANCY_TITLE_JOB_RING).
+  bandaid (https://github.com/dasidk/bandaid, by dasidk) credits those levers
+  of title_opt.rs to LarpCeption (https://github.com/larpalpatin/LarpCeption,
+  GPL-3.0).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
