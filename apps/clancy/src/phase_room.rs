@@ -223,8 +223,50 @@ fn stub(lock_in_rdi: bool) -> Vec<u8> {
     s
 }
 
+/// Whether the code at a read is the build's. The call of the lock before
+/// it may already go to a hook of ours (the render phase order moves the one
+/// at a batch's end): any `call rel32` there is taken.
+fn is_the_builds(r: &Read, found: &[u8], set: &[u8]) -> bool {
+    let set_ok = set == if r.lock_in_rdi { [0x48, 0x89, 0xF9] } else { [0x48, 0x89, 0xD9] };
+    let call_ok = found[..5] == r.lock_call || found[0] == 0xE8;
+    set_ok && call_ok && found[5..11] == r.bytes && found[11..] == FULL_TEST
+}
+
+/// Compares the three reads, then changes them: the number changed.
+///
+/// # Safety
+/// `base` is build 1.0.2.1's image (its hash) and no title code runs yet.
+unsafe fn place(base: usize, q: &clancy_game::hooks::PhaseOrder, wait: bool) -> Result<usize, String> {
+    for r in &READS {
+        // SAFETY: code of the retail image, mapped at `base`; read only.
+        let found = unsafe { std::slice::from_raw_parts((base + r.at - 5) as *const u8, 5 + 6 + FULL_TEST.len()) };
+        // SAFETY: as above: the lock put in `rcx` for the call, in the register the stub reads.
+        let set = unsafe { std::slice::from_raw_parts((base + r.lock_set) as *const u8, 3) };
+        if !is_the_builds(r, found, set) {
+            return Err(format!("the code at title+{:#x} is {found:02x?}, not the code read", r.at));
+        }
+    }
+    // SAFETY: the title's lock and unlock of this exact image, `fn(lock)`.
+    let (lock, unlock) = unsafe { (std::mem::transmute::<usize, _>(base + q.lock), std::mem::transmute::<usize, _>(base + q.unlock)) };
+    if RING.set(Ring { count: base + q.count_at, lock, unlock }).is_err() {
+        return Err("placed once already".into());
+    }
+    WAIT.store(wait, Ordering::Relaxed);
+    let mut placed = 0;
+    for r in &READS {
+        // SAFETY: six bytes of this exact image's code, one whole instruction entered only at
+        // its first byte, compared before anything is written; no title code runs yet. A read
+        // left as it was is the title's own: each of the three stands alone.
+        match unsafe { clancy_loader::call_stub(base + r.at, &r.bytes, &stub(r.lock_in_rdi)) } {
+            Ok(()) => placed += 1,
+            Err(e) => tracing::warn!("render phases: the read at title+{:#x} not changed: {e}", r.at),
+        }
+    }
+    Ok(placed)
+}
+
 /// Places the calls in the image at `base` as [`SWITCH`] asks. Call before
-/// the title runs.
+/// the title runs, and before `crate::phase_order::install`.
 pub fn install(blake3_hex: &str, base: usize) {
     let mode = mode(clancy_core::switch::word(SWITCH, &["0", "off", "false", "no", "1", "on", "true", "yes"]));
     if mode == Mode::Off {
@@ -235,32 +277,14 @@ pub fn install(blake3_hex: &str, base: usize) {
         tracing::info!("render phases: none for this build ({SWITCH})");
         return;
     };
-    for r in &READS {
-        // SAFETY: code of the retail image (its hash), mapped at `base`; read only.
-        let found = unsafe { std::slice::from_raw_parts((base + r.at - 5) as *const u8, 5 + 6 + FULL_TEST.len()) };
-        // SAFETY: as above: the lock put in `rcx` for the call, in the register the stub reads.
-        let set = unsafe { std::slice::from_raw_parts((base + r.lock_set) as *const u8, 3) };
-        let set_ok = set == if r.lock_in_rdi { [0x48, 0x89, 0xF9] } else { [0x48, 0x89, 0xD9] };
-        if !set_ok || found[..5] != r.lock_call || found[5..11] != r.bytes || found[11..] != FULL_TEST {
-            tracing::warn!("render phases: the code at title+{:#x} is {found:02x?}, not the code read; nothing placed ({SWITCH})", r.at);
+    // SAFETY: the image of the retail build (its hash) at `base`; no title code runs yet.
+    let placed = match unsafe { place(base, &q, mode == Mode::Wait) } {
+        Ok(placed) => placed,
+        Err(e) => {
+            tracing::warn!("render phases: {e}; nothing placed ({SWITCH})");
             return;
         }
-    }
-    // SAFETY: the title's lock and unlock of this exact image (its hash), `fn(lock)`.
-    let (lock, unlock) = unsafe { (std::mem::transmute::<usize, _>(base + q.lock), std::mem::transmute::<usize, _>(base + q.unlock)) };
-    if RING.set(Ring { count: base + q.count_at, lock, unlock }).is_err() {
-        return;
-    }
-    WAIT.store(mode == Mode::Wait, Ordering::Relaxed);
-    let mut placed = 0;
-    for r in &READS {
-        // SAFETY: six bytes of this exact image's code, one whole instruction entered only at
-        // its first byte, compared before anything is written; no title code runs yet.
-        match unsafe { clancy_loader::call_stub(base + r.at, &r.bytes, &stub(r.lock_in_rdi)) } {
-            Ok(()) => placed += 1,
-            Err(e) => tracing::warn!("render phases: the read at title+{:#x} not changed: {e}", r.at),
-        }
-    }
+    };
     match mode {
         Mode::Wait => tracing::info!(
             "render phases: a push onto the game's full job ring ({SLOTS} entries) waits for room ({placed} of {} places; {SWITCH})",
@@ -381,6 +405,60 @@ mod tests {
             // The lock is set in the register named before the lock's call.
             let set = at(r.lock_set, 3);
             assert_eq!(set, if r.lock_in_rdi { [0x48, 0x89, 0xF9] } else { [0x48, 0x89, 0xD9] }, "{:#x}", r.at);
+        }
+    }
+
+    #[test]
+    fn a_lock_call_another_hook_moved_is_taken_and_other_code_is_not() {
+        let r = &READS[0];
+        let mut found = [r.lock_call.to_vec(), r.bytes.to_vec(), FULL_TEST.to_vec()].concat();
+        let set = [0x48, 0x89, 0xD9];
+        assert!(is_the_builds(r, &found, &set));
+        // The order's hook in place of the lock: another `call rel32`.
+        found[1..5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert!(is_the_builds(r, &found, &set));
+        // Anything else is refused: not a call, the read, the test, the lock's register.
+        found[0] = 0xE9;
+        assert!(!is_the_builds(r, &found, &set));
+        found[0] = 0xE8;
+        found[7] ^= 1;
+        assert!(!is_the_builds(r, &found, &set));
+        found[7] ^= 1;
+        found[12] ^= 1;
+        assert!(!is_the_builds(r, &found, &set));
+        found[12] ^= 1;
+        assert!(!is_the_builds(r, &found, &[0x48, 0x89, 0xF9]));
+    }
+
+    extern "system" fn hook(_: usize) -> usize {
+        0
+    }
+
+    /// In the order of a start: the ring's reads, then the render phase
+    /// order's six calls, all placed in the game's code; and the reads are
+    /// still taken where the order's call came first.
+    #[test]
+    #[ignore = "needs the game's executable (CLANCY_TEST_GAME_EXE)"]
+    fn the_reads_and_the_phase_order_go_in_together() {
+        let q = clancy_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.phase_order).expect("the build's entry");
+        let base = crate::title_exe::mapped();
+        // SAFETY: the copy, no code of it running.
+        assert_eq!(unsafe { place(base, &q, false) }, Ok(READS.len()));
+        for c in [&q.flush_lock, &q.flush_unlocks[0], &q.flush_unlocks[1], &q.start_wake, &q.pop_lock, &q.exec_call] {
+            // SAFETY: as above; the hook is never called.
+            unsafe { clancy_loader::call_site(base + c.rva, &c.bytes, hook as *const () as usize) }
+                .unwrap_or_else(|e| panic!("title+{:#x}: {e}", c.rva));
+        }
+        // The other way round, in a second copy: the order's call first.
+        let other = crate::title_exe::mapped();
+        // SAFETY: as above.
+        unsafe { clancy_loader::call_site(other + q.flush_lock.rva, &q.flush_lock.bytes, hook as *const () as usize) }.unwrap();
+        for r in &READS {
+            // SAFETY: bytes of the copy.
+            let found = unsafe { std::slice::from_raw_parts((other + r.at - 5) as *const u8, 5 + 6 + FULL_TEST.len()) };
+            // SAFETY: as above.
+            let set = unsafe { std::slice::from_raw_parts((other + r.lock_set) as *const u8, 3) };
+            assert!(is_the_builds(r, found, set), "{:#x}", r.at);
         }
     }
 }

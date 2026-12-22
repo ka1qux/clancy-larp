@@ -290,6 +290,8 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     // After the recording threads (their count, and their detour of the
     // phases), before the title runs.
+    // The job ring's reads first: the order moves the lock call before one of them.
+    crate::phase_room::install(&hash, image.base());
     crate::phase_order::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
@@ -329,7 +331,6 @@ pub fn run(
     crate::scene_queue::count(&hash, image.base());
     crate::title_stops::install(&hash, image.base());
     crate::job_contexts::install(&hash, image.base());
-    crate::phase_room::install(&hash, image.base());
     crate::queue_put::install(&hash, image.base());
     crate::hooks::hair_tile_shadows(&hash, image.base());
     // Job workers woken at the main thread's joins (`CLANCY_JOIN_WAKE`), before the title runs.

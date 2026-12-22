@@ -120,7 +120,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     if let Some(n) = size {
         place_size(base, n);
     } else {
-        tracing::info!("job contexts: the game's own count of batch contexts ({SIZE_SWITCH}=0)");
+        tracing::info!("job contexts: the game's own count of batch contexts ({SIZE_SWITCH})");
     }
     if !wait {
         tracing::info!("job contexts: a batch that finds no context free ends the game, as the title has it ({WAIT_SWITCH}=0)");
