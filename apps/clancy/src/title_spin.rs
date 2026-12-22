@@ -30,8 +30,9 @@
 //! - `bit`: the setting of a streaming bit (`+0x4D9EDF0`) is a locked `or`
 //!   every time, though the bit is nearly always set already, and so every
 //!   caller takes the cache line for itself. Rewritten in its own 96 bytes
-//!   to read first and lock only when the bit is clear. A set bit stays
-//!   set, a clear one is set atomically as before.
+//!   to read first and lock only when the bit is clear, with `mfence` after
+//!   either way, so that the caller keeps the full barrier the locked `or`
+//!   gave it. A set bit stays set, a clear one is set atomically as before.
 //!
 //! Measured: with `CLANCY_AB=<seconds>,CLANCY_TITLE_SPIN` the parts asked
 //! (all four when the variable is unset) turn on and off by phases in one
@@ -134,16 +135,20 @@ const BIT: [u8; 96] = [
     0x44, 0x09, 0x04, 0x81, 0xC3, 0x48, 0x8B, 0x81, 0x78, 0x76, 0x00, 0x00, 0xF0, 0x81, 0x88, 0x48, 0x49, 0x10, 0x00, 0x00, 0x40, 0x00, 0x00,
     0xC3, 0xCC, 0xCC, 0xCC,
 ];
-/// The same, the mask made by `xor r9d, r9d; bts r9d, r8d` in place of
-/// `mov r9d, 1; shlx r8d, r9d, r8d`, and the locked `or` behind `test
-/// [rcx+rax*4], r9d; jne ret`; the whole-entity path two bytes on, with its
-/// `je`.
+/// The same, the bit read first: `test [rcx+rax*4], r9d; jne fence`, the
+/// locked `or` only when it is clear, then `mfence` either way, so that a
+/// caller keeps the full barrier the locked `or` gave it while the bit's
+/// cache line is only read. The room is made by `imul rax, rdx, ...` in
+/// place of `mov eax, edx; imul rax, rax, ...` (RDX's high half is zero
+/// after `and edx`) and by `xor r9d, r9d; bts r9d, r8d` in place of `mov
+/// r9d, 1; shlx r8d, r9d, r8d` (the shift and `bts` both take the count
+/// modulo 32); the whole-entity path three bytes on, with its `je`.
 const BIT_TESTED: [u8; 96] = [
-    0x81, 0xE2, 0xFF, 0xFF, 0xFF, 0x0F, 0x81, 0xFA, 0xFF, 0xFF, 0xFF, 0x0F, 0x74, 0x3E, 0x89, 0xD0, 0x48, 0x69, 0xC0, 0xCD, 0x49, 0x49, 0x10,
-    0x49, 0x89, 0xC0, 0x48, 0xC1, 0xE8, 0x2A, 0x49, 0xC1, 0xE8, 0x25, 0x45, 0x69, 0xC8, 0xF7, 0x01, 0x00, 0x00, 0x44, 0x29, 0xCA, 0x45, 0x31,
-    0xC9, 0x45, 0x0F, 0xAB, 0xC1, 0x48, 0x8D, 0x14, 0x92, 0x48, 0xC1, 0xE2, 0x05, 0x48, 0x8B, 0x4C, 0x11, 0x58, 0x44, 0x85, 0x0C, 0x81, 0x75,
-    0x05, 0xF0, 0x44, 0x09, 0x0C, 0x81, 0xC3, 0x48, 0x8B, 0x81, 0x78, 0x76, 0x00, 0x00, 0xF0, 0x81, 0x88, 0x48, 0x49, 0x10, 0x00, 0x00, 0x40,
-    0x00, 0x00, 0xC3, 0xCC,
+    0x81, 0xE2, 0xFF, 0xFF, 0xFF, 0x0F, 0x81, 0xFA, 0xFF, 0xFF, 0xFF, 0x0F, 0x74, 0x3F, 0x48, 0x69, 0xC2, 0xCD, 0x49, 0x49, 0x10, 0x49,
+    0x89, 0xC0, 0x48, 0xC1, 0xE8, 0x2A, 0x49, 0xC1, 0xE8, 0x25, 0x45, 0x69, 0xC8, 0xF7, 0x01, 0x00, 0x00, 0x44, 0x29, 0xCA, 0x45, 0x31,
+    0xC9, 0x45, 0x0F, 0xAB, 0xC1, 0x48, 0x8D, 0x14, 0x92, 0x48, 0xC1, 0xE2, 0x05, 0x48, 0x8B, 0x4C, 0x11, 0x58, 0x44, 0x85, 0x0C, 0x81,
+    0x75, 0x05, 0xF0, 0x44, 0x09, 0x0C, 0x81, 0x0F, 0xAE, 0xF0, 0xC3, 0x48, 0x8B, 0x81, 0x78, 0x76, 0x00, 0x00, 0xF0, 0x81, 0x88, 0x48,
+    0x49, 0x10, 0x00, 0x00, 0x40, 0x00, 0x00, 0xC3,
 ];
 
 /// The four places.
@@ -523,9 +528,15 @@ mod heap {
         }
     }
 
+    /// The calls that went to the title's function (for the tests).
+    #[cfg(test)]
+    pub(super) static TO_TITLE: AtomicU64 = AtomicU64::new(0);
+
     #[cold]
     #[inline(never)]
     fn title(size: u64, reverse: u64, class: u64, align: u64, heap: u64) -> u64 {
+        #[cfg(test)]
+        TO_TITLE.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the detour stored the function as it was before the hook
         // could be reached; same signature.
         let original = unsafe { std::mem::transmute::<usize, Alloc>(ORIGINAL.load(Ordering::Acquire)) };
@@ -608,7 +619,7 @@ mod tests {
         self_contained(POP_AT, &POP, 0x41);
         self_contained(POP_AT, &POP_PAUSED, 0x49);
         self_contained(BIT_AT, &BIT, 0x5D);
-        self_contained(BIT_AT, &BIT_TESTED, 0x5F);
+        self_contained(BIT_AT, &BIT_TESTED, 0x60);
     }
 
     // ---- the code run: a block of our own, readable, writable and executable.
@@ -969,8 +980,9 @@ mod tests {
                 }
             }
         }
-        // The take and the bit setter of the copy, against the queue and the
-        // entity of the tests above.
+        // The take of the copy, against the queue of the tests above (the
+        // setter of the copy is `BIT` byte for byte, `the_bytes_are_the_builds`,
+        // and `BIT` is set against `BIT_TESTED` in a block of ours above).
         // SAFETY: as above.
         let take: extern "win64" fn(*mut Queue) -> u64 = unsafe { std::mem::transmute(base + POP_AT) };
         let mut q = queue();
@@ -996,6 +1008,7 @@ mod tests {
         let heap_no = 2usize;
         let heap_base = 0x1234_5000u64;
         let cases = [(1u64, 0x10u64), (2, 0x30), (3, 0x40), (4, 0x1000), (5, 1), (6, 0x60)];
+        let to_title = heap::TO_TITLE.load(Ordering::Relaxed);
         for (class, class_align) in cases {
             for asked in [1u64, 8, 16, 0x30, 64, 256] {
                 for reverse in [0u64, 1] {
@@ -1017,6 +1030,9 @@ mod tests {
                             let ours = heap::alloc(size, reverse, class, asked, heap_no as u64);
                             let ours_after = unsafe { *((states + heap_no * 8) as *const u64) };
                             assert_eq!((ours, ours_after), (got, after), "class {class} {class_align:#x} asked {asked:#x} rev {reverse} size {size:#x} bias {bias:#x}");
+                            // The hook placed it itself: nothing went to the title's function.
+                            assert_eq!(heap::TO_TITLE.load(Ordering::Relaxed), to_title, "class {class} asked {asked:#x} rev {reverse} size {size:#x}");
+                            assert_ne!(ours, 0);
                         }
                     }
                 }

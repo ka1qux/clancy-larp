@@ -18,7 +18,11 @@
 //!
 //! The take is also wrapped to count the empty answers that met a full or
 //! unbacked pool, told at the 1st, 2nd, 4th... time with the pool's counts.
-//! Only a run that would have ended there sees any of it.
+//! An empty answer for a key the title's lookup (`+0xBF810`, which takes no
+//! lock and holds nothing) does not know is the title's own and is not
+//! counted, even with the pool full: the lookup is asked again, only for an
+//! empty answer from a full pool. Only a run that would have ended there
+//! sees any of it.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -52,6 +56,15 @@ const COUNT_AT: usize = 0xC;
 const IN_USE_AT: usize = 0x10;
 const HEAD_AT: usize = 0x20;
 const EMPTY: u32 = 0x1_FFFE;
+/// The take's lookup of its key before the pool: `lea rdx, [rsp+24h]; xor
+/// r8d, r8d; mov ebx, r9d; xor edi, edi; mov dword [rdx], 3FFFFFh; call
+/// lookup` (`(key, &slot, 0) -> entry or 0`), then `test rax, rax`.
+const LOOKUP_CALL_AT: usize = 0xC3_25A1;
+const LOOKUP_CALL: [u8; 27] = [
+    0x48, 0x8D, 0x54, 0x24, 0x24, 0x45, 0x31, 0xC0, 0x44, 0x89, 0xCB, 0x31, 0xFF, 0xC7, 0x02, 0xFF, 0xFF, 0x3F, 0x00, 0xE8, 0x57, 0xD2,
+    0x48, 0xFF, 0x48, 0x85, 0xC0,
+];
+const LOOKUP: usize = 0xB_F810;
 /// `mov rcx, [rip+...]` at `+0xC325C2`, which loads the pool from [`POOL`].
 const POOL_LOAD_AT: usize = 0xC3_25C2;
 const POOL_LOAD: [u8; 7] = [0x48, 0x8B, 0x0D, 0x97, 0xA3, 0xDB, 0x09];
@@ -61,6 +74,7 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static EMPTY_TAKES: AtomicU64 = AtomicU64::new(0);
 
 type Take = extern "system" fn(u32, usize, *const usize, usize, u32) -> usize;
+type Lookup = extern "system" fn(usize, *mut u32, usize) -> usize;
 
 /// The pool's header as the take reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,8 +127,21 @@ extern "system" fn take(kind: u32, source: usize, key: *const usize, flag: usize
     if got != 0 || key.is_null() || unsafe { key.read() } == 0 {
         return got;
     }
+    let base = BASE.load(Ordering::Relaxed);
     // SAFETY: the retail image, at the base stored before the hook was placed.
-    if let Some(reason) = unsafe { header(BASE.load(Ordering::Relaxed)) }.and_then(why) {
+    let Some(reason) = unsafe { header(base) }.and_then(why) else {
+        return got;
+    };
+    // The title's lookup, as the take calls it: a key it does not know is the
+    // take's own empty answer, whatever the pool.
+    // SAFETY: the title's function (its call compared at install), which
+    // reads its tables and writes only `slot`; `key` was read by the take.
+    let known = unsafe {
+        let lookup: Lookup = std::mem::transmute(base + LOOKUP);
+        let mut slot = 0x3F_FFFFu32;
+        lookup(key.read(), &mut slot, 0) != 0
+    };
+    if known {
         let n = EMPTY_TAKES.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::warn!(
@@ -151,6 +178,7 @@ unsafe fn place(base: usize) -> Placed {
         (EMPTY_TEST_AT, &EMPTY_TEST[..]),
         (NO_STORAGE_TEST_AT, &NO_STORAGE_TEST[..]),
         (POOL_LOAD_AT, &POOL_LOAD[..]),
+        (LOOKUP_CALL_AT, &LOOKUP_CALL[..]),
     ] {
         // SAFETY: the mapped image, by contract.
         if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) } != bytes {
@@ -180,7 +208,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
     if blake3_hex != RETAIL_BUILD {
-        tracing::debug!("pool empty: none for this build ({SWITCH})");
+        tracing::info!("pool empty: none for this build ({SWITCH}); a take from an empty pool still stops the game");
         return;
     }
     // SAFETY: the retail image (its hash), mapped at `base`; no title code runs yet.
@@ -220,6 +248,8 @@ mod tests {
         assert_eq!(u32::from_le_bytes(EMPTY_TEST[1..5].try_into().unwrap()), EMPTY);
         let d = i32::from_le_bytes(POOL_LOAD[3..7].try_into().unwrap());
         assert_eq!((POOL_LOAD_AT + 7).wrapping_add_signed(d as isize), POOL);
+        let d = i32::from_le_bytes(LOOKUP_CALL[20..24].try_into().unwrap());
+        assert_eq!((LOOKUP_CALL_AT + 24).wrapping_add_signed(d as isize), LOOKUP);
     }
 
     #[test]
@@ -242,6 +272,7 @@ mod tests {
                 (EMPTY_TEST_AT, &EMPTY_TEST[..]),
                 (NO_STORAGE_TEST_AT, &NO_STORAGE_TEST[..]),
                 (POOL_LOAD_AT, &POOL_LOAD[..]),
+                (LOOKUP_CALL_AT, &LOOKUP_CALL[..]),
             ] {
                 assert_eq!(std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()), bytes, "{rva:#x}");
             }
