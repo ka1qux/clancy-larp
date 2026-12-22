@@ -896,7 +896,7 @@ impl App {
     fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool) -> App {
         let mut s = Settings::load(&root.ini());
         root.with_data(s.get("data_dir"));
-        play::turn_weather_on_once(&mut s, root.layer.as_ref(), &root.ini());
+        play::weather_version_once(&mut s, root.layer.as_ref(), &root.ini());
         play::distances_back_once(&mut s, root.layer.as_ref(), &root.ini());
         play::effects_back_once(&mut s, root.layer.as_ref(), &root.ini());
         play::store_on_once(&mut s, &root.ini());
@@ -5799,6 +5799,8 @@ mod tests {
         let (dir, mut app) = folder("weather-first");
         let ctx = egui::Context::default();
         let game = PathBuf::from(app.s.get("game_dir"));
+        // Off by default (2.0): turned on by the player.
+        app.s.set("weather_fix", "on");
         {
             // Without the title's id: off, said once.
             app.weather_said = false;
@@ -5812,9 +5814,11 @@ mod tests {
         }
         let id = paths::title_id(app.s.get("game_dir")).expect("the title's id");
         let layer = app.root.layer.clone().unwrap();
-        let saves = layer.data.join(id).join("saves");
+        let saves = layer.data.join(&id).join("saves");
         std::fs::create_dir_all(&saves).unwrap();
         std::fs::write(saves.join("x.bin"), b"winter").unwrap();
+        // The game's file says it on (as the Play writes the page's choice): off is its default since 2.0.
+        std::fs::write(layer.data.join(id).join("settings.ini"), "weather_fix = on\n").unwrap();
         let backups = layer.home.join("backups");
         let copies = || std::fs::read_dir(&backups).map_or(0, |d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("before-weather-fix-")).count());
         // The copy cannot be made (a file where the folder goes).

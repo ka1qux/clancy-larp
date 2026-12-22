@@ -17,8 +17,9 @@ pub const PRIORITY_VERSION: &str = "1";
 /// button), where before 1.9.2 it closed by default.
 pub const STAY_VERSION: &str = "1";
 
-/// The weather fix is on by default since 2.0; settings saved before (with no `weather_version`) are
-/// turned on once, and a choice made after that stays ([`crate::play::turn_weather_on_once`]).
+/// The weather fix is off by default in 2.0 (the owner's: it writes the season into the saves), and is
+/// never turned on by the launcher. Settings saved before (with no `weather_version`) get the version
+/// once and keep their choice ([`crate::play::weather_version_once`]).
 pub const WEATHER_VERSION: &str = "1";
 
 /// The draw distances of the Light profile and of the suggestion on small cards before 2.0 are put
@@ -79,7 +80,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("first_person", "off"),
     ("perf_panel", "off"),
     ("audio_lock", "auto"),
-    ("weather_fix", "on"),
+    ("weather_fix", "off"),
     ("weather_version", WEATHER_VERSION),
     ("distances_version", DISTANCES_VERSION),
     ("effects_version", EFFECTS_VERSION),
@@ -343,7 +344,7 @@ mod tests {
     #[test]
     fn a_file_from_before_the_weather_fixs_default_says_so() {
         let new = Settings::default();
-        assert!(new.on("weather_fix") && new.get("weather_version") == WEATHER_VERSION);
+        assert!(!new.on("weather_fix") && new.get("weather_version") == WEATHER_VERSION, "off by default (2.0)");
         let old = Settings::parse("weather_fix = off\r\n");
         assert!(!old.on("weather_fix") && old.get("weather_version").is_empty());
         // Turned off since: kept.
