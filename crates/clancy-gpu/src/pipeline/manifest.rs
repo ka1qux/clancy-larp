@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 252] = [
+const RUNTIME_ONLY: [&str; 253] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -627,6 +627,10 @@ const RUNTIME_ONLY: [&str; 252] = [
     "CLANCY_VEHICLE_POOL_GUARD",
     "CLANCY_RECORD_SET_GUARD",
     "CLANCY_POOL_EMPTY_GUARD",
+    // Whether a mip handle's change is told apart from the changes of buffer memory
+    // (`crate::descriptor::stage::mips_changed`): which staged views are made again, not the
+    // title's pipelines.
+    "CLANCY_MIP_CHANGES_APART",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
