@@ -485,6 +485,7 @@ m_pagefile_failed = Impossibile impostare il file di paging (errore {0}). Niente
 m_pagefile_keep_system = {0} mantiene un piccolo file di paging da 1 a 2 GB, che serve a Windows per salvare il dump di memoria in caso di crash.
 m_pagefile_no_space = Nessuna unità ha spazio per il file di paging: servono {0} GB liberi. Libera spazio o impostalo a mano nelle impostazioni di Windows.
 m_pagefile_restart = Il file di paging impostato dal launcher vale solo dopo il riavvio del PC. Fino ad allora il gioco può restare senza memoria. Giocare comunque?
+m_pagefile_unconfirmed = Windows ha eseguito la modifica, ma non è stato possibile confermarla. Controlla in Impostazioni di sistema avanzate > Prestazioni > Impostazioni > Avanzate > Memoria virtuale.
 m_pix_copied = Codice PIX copiato. Nell'app di una banca brasiliana scegli PIX > Copia e Cola, incollalo e scegli l'importo.
 m_prepare_ask = Preparare ora gli shader, così la prima partita non scatta? Richiede alcuni minuti, e nel frattempo si apre la finestra del gioco.
 m_prepare_failed = La preparazione è terminata con un errore (codice {0}). Vedi logs\\prepare.log o crea un archivio dei log in Supporto.

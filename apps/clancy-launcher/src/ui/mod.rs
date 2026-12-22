@@ -229,7 +229,7 @@ enum Then {
     ForceClose,
     /// The page file to set, said with its drive and sizes first ([`pagefile`]).
     PageFile,
-    /// That page file written, the launcher run as Administrator.
+    /// That page file written by Windows' `reg.exe` run as Administrator, then read back.
     PageFileApply(pagefile::Plan),
     /// Windows' Performance Options opened (its Advanced tab has the page file).
     VirtualMemory,
@@ -1111,6 +1111,7 @@ impl App {
                 self.say(self.t("m_pagefile_done"), Kind::Info);
             }
             pagefile::Outcome::Declined => self.say(self.t("m_pagefile_declined"), Kind::Warning),
+            pagefile::Outcome::Unconfirmed => self.say(self.t("m_pagefile_unconfirmed"), Kind::Warning),
             pagefile::Outcome::Failed(code) => self.say(fmt(self.t("m_pagefile_failed"), &[&code.to_string()]), Kind::Warning),
         }
     }

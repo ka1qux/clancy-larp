@@ -485,6 +485,7 @@ m_pagefile_failed = 無法設定分頁檔（錯誤 {0}）。未作任何變更�
 m_pagefile_keep_system = {0} 保留一個 1 到 2 GB 的小分頁檔，Windows 當機時需要用它儲存記憶體傾印。
 m_pagefile_no_space = 沒有磁碟機有足夠空間放置分頁檔：需要 {0} GB 可用空間。請釋放空間，或在 Windows 設定中手動設定。
 m_pagefile_restart = 啟動器設定的分頁檔要在電腦重新啟動後才生效。在此之前遊戲可能記憶體不足。仍要開始遊戲嗎？
+m_pagefile_unconfirmed = Windows 已執行變更，但無法確認。請在 進階系統設定 > 效能 > 設定 > 進階 > 虛擬記憶體 中查看。
 m_pix_copied = PIX 代碼已複製。在巴西銀行的應用程式中選擇 PIX > Copia e Cola，貼上後選擇金額。
 m_prepare_ask = 現在預先編譯著色器，以免第一次遊戲卡頓？需要幾分鐘，期間會開啟遊戲視窗。
 m_prepare_failed = 預先編譯以錯誤結束（代碼 {0}）。請查看 logs\\prepare.log，或在「支援」中產生記錄壓縮檔。

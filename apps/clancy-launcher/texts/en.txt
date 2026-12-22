@@ -485,6 +485,7 @@ m_pagefile_failed = The page file could not be set (error {0}). Nothing changed.
 m_pagefile_keep_system = {0} keeps a small page file of 1 to 2 GB, which Windows needs to save a memory dump when it crashes.
 m_pagefile_no_space = No drive has room for the page file: it needs {0} GB free. Free some space, or set it by hand in Windows' settings.
 m_pagefile_restart = The page file set by the launcher takes effect only after the PC restarts. Until then the game may run out of memory. Play anyway?
+m_pagefile_unconfirmed = Windows ran the change, but it could not be confirmed. Check it in Advanced system settings > Performance > Settings > Advanced > Virtual memory.
 m_pix_copied = PIX code copied. In a Brazilian bank app, choose PIX > Copy and paste (Copia e Cola), paste it and pick the amount.
 m_prepare_ask = Prepare the shaders now, so that the first game does not stutter? It takes a few minutes, and the game window opens meanwhile.
 m_prepare_failed = The preparation ended with an error (code {0}). See logs\\prepare.log, or make a logs zip in Support.

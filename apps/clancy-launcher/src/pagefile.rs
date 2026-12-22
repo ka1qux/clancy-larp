@@ -139,11 +139,11 @@ pub fn reg_exe() -> Option<PathBuf> {
     (n > 0 && n < buf.len()).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("reg.exe"))
 }
 
-/// What a drive's bus allows: not a removable medium, and not on USB, FireWire, an SD or MMC card, nor
-/// a virtual disk.
+/// What a drive's bus allows: not a removable medium, and not on USB, FireWire, an SD or MMC card, a
+/// virtual disk, nor a disk over the network (iSCSI, Fibre Channel, NVMe over Fabrics).
 pub fn internal_bus(removable: bool, bus: u32) -> bool {
-    // STORAGE_BUS_TYPE: 1394, USB, SD, MMC, Virtual, FileBackedVirtual.
-    const OUTSIDE: [u32; 6] = [0x4, 0x7, 0xC, 0xD, 0xE, 0xF];
+    // STORAGE_BUS_TYPE: 1394, Fibre, USB, iSCSI, SD, MMC, Virtual, FileBackedVirtual, NVMeoF.
+    const OUTSIDE: [u32; 9] = [0x4, 0x6, 0x7, 0x9, 0xC, 0xD, 0xE, 0xF, 0x14];
     !removable && !OUTSIDE.contains(&bus)
 }
 
@@ -199,8 +199,10 @@ pub enum Outcome {
     Set,
     /// Windows' Administrator question declined (or not shown): nothing changed.
     Declined,
-    /// Not written (`reg.exe`'s exit code, or 13 where what it wrote does not read back).
+    /// Not written (`reg.exe`'s exit code, 13 where its command line could not be made).
     Failed(u32),
+    /// `reg.exe` ended well but the value does not read back as written: it may be written or not.
+    Unconfirmed,
 }
 
 /// `entries` written by `reg.exe` run as Administrator (Windows asks first), then read back. Waits
@@ -212,7 +214,7 @@ pub fn write(entries: &[String]) -> Outcome {
         None => Outcome::Declined,
         Some(0) => match crate::system::reg_multi(KEY, "PagingFiles") {
             Some(now) if now.iter().map(|e| e.trim()).eq(entries.iter().map(|e| e.trim())) => Outcome::Set,
-            _ => Outcome::Failed(ERROR_INVALID_DATA),
+            _ => Outcome::Unconfirmed,
         },
         Some(code) => Outcome::Failed(code),
     }
@@ -292,11 +294,11 @@ mod tests {
     #[test]
     fn only_internal_disks_are_offered() {
         // NVMe (0x11), SATA (0xB), SAS (0xA), RAID (0x8), ATA (0x3): yes. USB, SD, MMC, 1394, virtual
-        // disks or a removable medium: no.
+        // disks, iSCSI, Fibre Channel, NVMe over Fabrics or a removable medium: no.
         for bus in [0x11, 0xB, 0xA, 0x8, 0x3] {
             assert!(internal_bus(false, bus), "{bus:#x}");
         }
-        for bus in [0x7, 0xC, 0xD, 0x4, 0xE, 0xF] {
+        for bus in [0x7, 0xC, 0xD, 0x4, 0xE, 0xF, 0x9, 0x6, 0x14] {
             assert!(!internal_bus(false, bus), "{bus:#x}");
         }
         assert!(!internal_bus(true, 0xB));

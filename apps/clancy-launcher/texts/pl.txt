@@ -485,6 +485,7 @@ m_pagefile_failed = Nie udało się ustawić pliku stronicowania (błąd {0}). N
 m_pagefile_keep_system = {0} zachowuje mały plik stronicowania, od 1 do 2 GB, którego Windows potrzebuje do zapisu zrzutu pamięci po awarii.
 m_pagefile_no_space = Żaden dysk nie ma miejsca na plik stronicowania: potrzeba {0} GB wolnego miejsca. Zwolnij miejsce albo ustaw go ręcznie w ustawieniach Windows.
 m_pagefile_restart = Plik stronicowania ustawiony przez launcher zadziała dopiero po ponownym uruchomieniu PC. Do tego czasu grze może zabraknąć pamięci. Grać mimo to?
+m_pagefile_unconfirmed = Windows wykonał zmianę, ale nie udało się jej potwierdzić. Sprawdź w Zaawansowane ustawienia systemu > Wydajność > Ustawienia > Zaawansowane > Pamięć wirtualna.
 m_pix_copied = Skopiowano kod PIX. W aplikacji brazylijskiego banku wybierz PIX > Copia e Cola, wklej go i wybierz kwotę.
 m_prepare_ask = Przygotować teraz shadery, aby pierwsza gra się nie zacinała? Trwa to kilka minut, a w tym czasie otworzy się okno gry.
 m_prepare_failed = Przygotowanie zakończyło się błędem (kod {0}). Zobacz logs\\prepare.log lub utwórz archiwum logów w Pomocy.

@@ -485,6 +485,7 @@ m_pagefile_failed = Sayfa dosyası ayarlanamadı (hata {0}). Hiçbir şey deği�
 m_pagefile_keep_system = {0} üzerinde 1 ile 2 GB arası küçük bir sayfa dosyası kalır; Windows çöktüğünde bellek dökümünü kaydetmek için buna ihtiyaç duyar.
 m_pagefile_no_space = Hiçbir sürücüde sayfa dosyası için yer yok: {0} GB boş alan gerekiyor. Yer aç veya Windows ayarlarından elle ayarla.
 m_pagefile_restart = Başlatıcının ayarladığı sayfa dosyası ancak bilgisayar yeniden başlatıldıktan sonra geçerli olur. O zamana kadar oyunun belleği yetmeyebilir. Yine de oynansın mı?
+m_pagefile_unconfirmed = Windows değişikliği uyguladı ama doğrulanamadı. Gelişmiş sistem ayarları > Performans > Ayarlar > Gelişmiş > Sanal bellek bölümünden kontrol et.
 m_pix_copied = PIX kodu kopyalandı. Bir Brezilya bankasının uygulamasında PIX > Copia e Cola seçin, yapıştırın ve tutarı seçin.
 m_prepare_ask = İlk oyun takılmasın diye gölgelendiriciler şimdi hazırlansın mı? Birkaç dakika sürer ve bu sırada oyun penceresi açılır.
 m_prepare_failed = Hazırlık bir hatayla bitti (kod {0}). logs\\prepare.log dosyasına bakın veya Destek'te bir günlük arşivi oluşturun.

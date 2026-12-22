@@ -485,6 +485,7 @@ m_pagefile_failed = 无法设置页面文件（错误 {0}）。未作任何更�
 m_pagefile_keep_system = {0} 保留一个 1 到 2 GB 的小页面文件，Windows 崩溃时需要用它保存内存转储。
 m_pagefile_no_space = 没有驱动器有足够空间放置页面文件：需要 {0} GB 可用空间。请释放空间，或在 Windows 设置中手动设置。
 m_pagefile_restart = 启动器设置的页面文件要在电脑重启后才生效。在此之前游戏可能内存不足。仍要开始游戏吗？
+m_pagefile_unconfirmed = Windows 已执行更改，但无法确认。请在 高级系统设置 > 性能 > 设置 > 高级 > 虚拟内存 中查看。
 m_pix_copied = PIX 代码已复制。在巴西银行的应用中选择 PIX > Copia e Cola，粘贴后选择金额。
 m_prepare_ask = 现在预编译着色器，以免首次游戏卡顿？需要几分钟，期间会打开游戏窗口。
 m_prepare_failed = 预编译出错结束（代码 {0}）。请查看 logs\\prepare.log，或在“支持”中生成日志压缩包。
