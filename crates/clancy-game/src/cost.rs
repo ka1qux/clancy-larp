@@ -244,6 +244,11 @@ pub const COSTS: &[Cost] = &[
     // 280 MB; 2560x1440 5.3 ms, about 460 MB) are theirs, not measured in the game: estimated.
     all("fsr_ray_regen", [H, H, N, N], "ray_regeneration"),
     est("fsr_ray_regen", "off", [N, N, N, N], "ray_regeneration"),
+    // Its authors' figures for the network alone, outside the game, on one RX 7900 XTX (1920x1080
+    // 9.3 ms and 826 MB; 2560x1440 15.2 ms and 1.2 GB) are theirs, not measured in the game:
+    // estimated.
+    all("neural_rendering", [H, H, N, N], "neural_rendering"),
+    est("neural_rendering", "off", [N, N, N, N], "neural_rendering"),
     all("title_denoisers", [L, N, N, N], "denoisers"),
     est("title_denoisers", "off", [N, N, N, N], "denoisers"),
     all("upscaler_sharpening", [L, N, N, N], "sharpening"),
@@ -262,6 +267,7 @@ pub const COSTS: &[Cost] = &[
     // Its 2x pass in one night run (AMD card, past 3 sigma), and its context in a player's log.
     measured("frame_generator", "fsr", [M, M, L, L], "frame_generator", "fg_run", &[2.5, 8.4, 119.0]),
     est("frame_generator", "dlss", [M, M, L, L], "frame_generator"),
+    est("frame_generator", "xess", [M, M, L, L], "frame_generator"),
     all("fg_backend", [N, N, L, N], "frame_generator"),
     all("mfg_unlocker", [N, N, N, N], "frame_generator"),
     all("reflex", [N, N, N, N], "latency"),

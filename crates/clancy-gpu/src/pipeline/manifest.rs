@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 276] = [
+const RUNTIME_ONLY: [&str; 278] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -619,6 +619,10 @@ const RUNTIME_ONLY: [&str; 276] = [
     "CLANCY_DLSS_RR",
     // AMD's denoiser before FSR (`crate::rayregen`): its prepass and its context are the layer's.
     "CLANCY_FSR_RAY_REGEN",
+    // The neural rendering network before or after FSR (`crate::nrnet`): a library of its own on
+    // the layer's copy of the colour or on FSR's output; no pipeline of the title's.
+    "CLANCY_NEURAL_RENDERING",
+    "CLANCY_NEURAL_RENDERING_AFTER",
     "CLANCY_DLSS_RR_SHARPEN",
     "CLANCY_DLSS_STABILISE",
     "CLANCY_XESS_JITTER",

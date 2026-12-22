@@ -535,6 +535,9 @@ fn part_of(page: usize, section: &str) -> Option<usize> {
         (CONTROLS, "grp_input" | "grp_mouse" | "grp_game_controls") => PART_GENERAL,
         (CONTROLS, "grp_keys" | "grp_clancy_keys") => PART_KEYS,
         (CONTROLS, "grp_pad") => PART_GAMEPAD,
+        (MODS, "grp_mods") => PART_INSTALLED,
+        (MODS, "grp_mod_catalog") => PART_CATALOG,
+        (MODS, "grp_native_keys" | "grp_store") => PART_EXTRAS,
         _ => return None,
     })
 }

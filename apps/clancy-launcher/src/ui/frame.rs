@@ -237,6 +237,9 @@ impl App {
             let sel = self.page == n;
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, self.t(key)));
             if resp.clicked() {
+                if n == MODS && self.page != MODS {
+                    self.first_mods_tab();
+                }
                 self.page = n;
             }
             let p = ui.painter();
