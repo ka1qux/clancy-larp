@@ -281,6 +281,50 @@ mod tests {
         assert!(!TRYING.get());
     }
 
+    /// A creation made by the first try and refused after (a map refused for want of memory):
+    /// the second try lets go of what the first made before making its own, as the upload and
+    /// shared buffers' do (`buffer = None` first), so nothing is left behind.
+    #[test]
+    fn what_a_refused_first_try_made_is_let_go_before_the_second() {
+        use std::sync::atomic::AtomicUsize;
+        static ALIVE: AtomicUsize = AtomicUsize::new(0);
+        struct Made;
+        impl Made {
+            fn new() -> Self {
+                ALIVE.fetch_add(1, Relaxed);
+                Made
+            }
+        }
+        impl Drop for Made {
+            fn drop(&mut self) {
+                ALIVE.fetch_sub(1, Relaxed);
+            }
+        }
+        // The out slot as D3D12 fills it: written over without a drop.
+        fn create(out: &mut Option<Made>) {
+            std::mem::forget(out.replace(Made::new()));
+        }
+        let mut buffer: Option<Made> = None;
+        let mut tries = 0;
+        let r = once_more_with(
+            true,
+            |e: &HRESULT| short_of_memory(*e),
+            || {},
+            || {
+                buffer = None;
+                create(&mut buffer);
+                tries += 1;
+                // The map: refused the first time.
+                if tries == 1 { Err(oom()) } else { Ok(()) }
+            },
+        );
+        assert_eq!((r, tries), (Ok(()), 2));
+        assert!(buffer.is_some());
+        assert_eq!(ALIVE.load(Relaxed), 1);
+        drop(buffer);
+        assert_eq!(ALIVE.load(Relaxed), 0);
+    }
+
     #[test]
     fn only_refusals_for_want_of_memory_count() {
         assert!(short_of_memory(HRESULT(OUT_OF_MEMORY)));

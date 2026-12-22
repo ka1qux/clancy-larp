@@ -17001,6 +17001,8 @@ impl Host {
         // SAFETY: plain creation and mapping of an upload buffer. (Refused for
         // want of memory: once more, `crate::oomretry`.)
         let made = crate::oomretry::once_more("an upload buffer", size, || unsafe {
+            // A first try made and then refused the map: let go before the second.
+            buffer = None;
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -19590,6 +19592,8 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer. (Refused
         // for want of memory: once more, `crate::oomretry`.)
         let made = crate::oomretry::once_more("a shared buffer", size, || unsafe {
+            // A first try made and then refused the map: let go before the second.
+            buffer = None;
             self.device
                 .CreateCommittedResource(
                     &heap,
