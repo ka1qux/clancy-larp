@@ -789,7 +789,7 @@
         "setting.water_tessellation_quality.label": "Wasser-Tessellation",
         "setting.weapon_texture_limit.about": "Höchste Texturqualität von Waffen.",
         "setting.weapon_texture_limit.label": "Waffen-Texturen",
-        "setting.weather_fix.about": "Behebt das festhängende Wetter des Spiels: abgelaufene Wetter-Haltezeiten, von Skripten zurückgelassene Wettersperren und die Jahreszeit des erreichten Story-Kapitels, die deine Spielstände von da an behalten. Nie während einer Mission. Das Wetter wechselt weiterhin langsam, nach dem Zeitplan des Spiels. Nur Spielversion 1.0.2.1.",
+        "setting.weather_fix.about": "Behebt das festhängende Wetter des Spiels: abgelaufene Wetter-Haltezeiten, von Skripten zurückgelassene Wettersperren und die Jahreszeit des erreichten Story-Kapitels. Nie während einer Mission. Diese Jahreszeit geht in deine Spielstände ein, und das Ausschalten bringt die alte nicht zurück. Vorher werden die Spielstände nach backups\\before-weather-fix-... kopiert; um zurückzugehen, schalte die Korrektur aus und importiere diesen Ordner im Launcher (Spielstände): Was danach gespielt wurde, geht verloren. Das Wetter wechselt weiterhin langsam, nach dem Zeitplan des Spiels. Nur Spielversion 1.0.2.1.",
         "setting.weather_fix.label": "Wetter-Korrektur",
         "setting.world_height_shadow_quality.about": "Qualität der Welt-Höhenkarten-Schatten.",
         "setting.world_height_shadow_quality.label": "Höhenkarten-Schatten",

@@ -789,7 +789,7 @@
         "setting.water_tessellation_quality.label": "Tessellation de l'eau",
         "setting.weapon_texture_limit.about": "Qualité maximale des textures des armes.",
         "setting.weapon_texture_limit.label": "Textures armes",
-        "setting.weather_fix.about": "Corrige la météo bloquée du jeu : maintiens de météo expirés, verrous de météo laissés par les scripts et saison du chapitre de l'histoire atteint, que vos sauvegardes gardent ensuite. Jamais pendant une mission. La météo change toujours lentement, selon le calendrier du jeu. Version 1.0.2.1 du jeu uniquement.",
+        "setting.weather_fix.about": "Corrige la météo bloquée du jeu : maintiens de météo expirés, verrous de météo laissés par les scripts et saison du chapitre de l'histoire atteint. Jamais pendant une mission. Cette saison est écrite dans vos sauvegardes, et désactiver la correction ne ramène pas l'ancienne. Avant, vos sauvegardes sont copiées dans backups\\before-weather-fix-... ; pour revenir en arrière, désactivez la correction et importez ce dossier dans le launcher (Sauvegardes) : ce qui a été joué depuis est perdu. La météo change toujours lentement, selon le calendrier du jeu. Version 1.0.2.1 du jeu uniquement.",
         "setting.weather_fix.label": "Correctif météo",
         "setting.world_height_shadow_quality.about": "Qualité des ombres de carte de hauteur.",
         "setting.world_height_shadow_quality.label": "Ombres relief monde",

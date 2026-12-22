@@ -785,7 +785,7 @@
         "setting.water_tessellation_quality.label": "Tesselação da água",
         "setting.weapon_texture_limit.about": "Qualidade máxima de textura de armas.",
         "setting.weapon_texture_limit.label": "Limite de textura de armas",
-        "setting.weather_fix.about": "Corrige o clima travado do jogo: retenções de clima vencidas, bloqueios de clima deixados por scripts e a estação do capítulo da história alcançado, que os seus saves passam a guardar. Nunca durante uma missão. O clima continua mudando devagar, conforme o cronograma do próprio jogo. Somente versão 1.0.2.1 do jogo.",
+        "setting.weather_fix.about": "Corrige o clima travado do jogo: retenções de clima vencidas, bloqueios de clima deixados por scripts e a estação do capítulo da história alcançado. Nunca durante uma missão. Essa estação vai para os seus saves, e desligar a correção não traz a antiga de volta. Antes, os saves são copiados para backups\\before-weather-fix-...; para voltar, desligue a correção e importe essa pasta no launcher (Saves): o que foi jogado depois se perde. O clima continua mudando devagar, conforme o cronograma do próprio jogo. Somente versão 1.0.2.1 do jogo.",
         "setting.weather_fix.label": "Correção do clima",
         "setting.world_height_shadow_quality.about": "Qualidade das sombras do mapa de altura do mundo.",
         "setting.world_height_shadow_quality.label": "Qualidade sombra do relevo",

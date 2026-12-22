@@ -786,7 +786,7 @@
         "setting.water_tessellation_quality.label": "Su mozaiklemesi",
         "setting.weapon_texture_limit.about": "Silahların en yüksek doku kalitesi.",
         "setting.weapon_texture_limit.label": "Silah doku sınırı",
-        "setting.weather_fix.about": "Oyunun takılı kalan hava durumunu düzeltir: süresi dolmuş hava beklemeleri, betiklerin geride bıraktığı hava kilitleri ve ulaşılan hikâye bölümünün mevsimi; kayıtların bu mevsimi o andan sonra saklar. Görev sırasında asla çalışmaz. Hava yine yavaş, oyunun kendi takvimine göre değişir. Yalnızca oyun sürümü 1.0.2.1.",
+        "setting.weather_fix.about": "Oyunun takılı kalan hava durumunu düzeltir: süresi dolmuş hava beklemeleri, betiklerin geride bıraktığı hava kilitleri ve ulaşılan hikâye bölümünün mevsimi. Görev sırasında asla çalışmaz. Bu mevsim kayıtlarına yazılır ve düzeltmeyi kapatmak eskisini geri getirmez. Önce kayıtların backups\\before-weather-fix-... klasörüne kopyalanır; geri dönmek için düzeltmeyi kapat ve bu klasörü başlatıcıda (Kayıtlar) içe aktar: sonrasında oynananlar kaybolur. Hava yine yavaş, oyunun kendi takvimine göre değişir. Yalnızca oyun sürümü 1.0.2.1.",
         "setting.weather_fix.label": "Hava durumu düzeltmesi",
         "setting.world_height_shadow_quality.about": "Dünya yükseklik haritası gölge kalitesi.",
         "setting.world_height_shadow_quality.label": "Yükseklik gölgeleri",

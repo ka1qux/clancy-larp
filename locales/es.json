@@ -787,7 +787,7 @@
         "setting.water_tessellation_quality.label": "Teselado del agua",
         "setting.weapon_texture_limit.about": "Calidad máxima de textura de las armas.",
         "setting.weapon_texture_limit.label": "Límite de textura de armas",
-        "setting.weather_fix.about": "Corrige el clima atascado del juego: retenciones de clima caducadas, bloqueos de clima que dejan los scripts y la estación del capítulo de la historia alcanzado, que tus partidas guardadas conservan desde entonces. Nunca durante una misión. El clima sigue cambiando despacio, según el calendario del propio juego. Solo versión 1.0.2.1 del juego.",
+        "setting.weather_fix.about": "Corrige el clima atascado del juego: retenciones de clima caducadas, bloqueos de clima que dejan los scripts y la estación del capítulo de la historia alcanzado. Nunca durante una misión. Esa estación queda en tus partidas guardadas, y desactivar la corrección no devuelve la anterior. Antes, las partidas se copian en backups\\before-weather-fix-...; para volver, desactiva la corrección e importa esa carpeta en el launcher (Partidas): lo jugado después se pierde. El clima sigue cambiando despacio, según el calendario del propio juego. Solo versión 1.0.2.1 del juego.",
         "setting.weather_fix.label": "Corrección del clima",
         "setting.world_height_shadow_quality.about": "Calidad de las sombras del mapa de alturas del mundo.",
         "setting.world_height_shadow_quality.label": "Sombras del mapa de alturas",

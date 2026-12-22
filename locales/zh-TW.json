@@ -788,7 +788,7 @@
         "setting.water_tessellation_quality.label": "水面曲面細分",
         "setting.weapon_texture_limit.about": "武器最高紋理品質。",
         "setting.weapon_texture_limit.label": "武器紋理上限",
-        "setting.weather_fix.about": "修正遊戲中卡住的天氣：已過期的天氣保持、腳本遺留的天氣鎖定，以及已到達劇情章節對應的季節；此後你的存檔會保留該季節。任務期間絕不生效。天氣仍會依遊戲本身的排程緩慢變化。僅限遊戲版本 1.0.2.1。",
+        "setting.weather_fix.about": "修正遊戲中卡住的天氣：已過期的天氣保持、腳本遺留的天氣鎖定，以及已到達劇情章節對應的季節。任務期間絕不生效。該季節會寫入你的存檔，關閉此修正也不會恢復原本的季節。首次生效前，存檔會先複製到 backups\\before-weather-fix-...；如需復原，請先關閉此修正，再於啟動器（存檔）中匯入該資料夾：之後的遊戲進度會遺失。天氣仍會依遊戲本身的排程緩慢變化。僅限遊戲版本 1.0.2.1。",
         "setting.weather_fix.label": "天氣修正",
         "setting.world_height_shadow_quality.about": "世界高度圖陰影品質。",
         "setting.world_height_shadow_quality.label": "高度圖陰影品質",

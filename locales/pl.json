@@ -785,7 +785,7 @@
         "setting.water_tessellation_quality.label": "Teselacja wody",
         "setting.weapon_texture_limit.about": "Najwyższa jakość tekstur broni.",
         "setting.weapon_texture_limit.label": "Limit tekstur broni",
-        "setting.weather_fix.about": "Naprawia zablokowaną pogodę w grze: wygasłe wstrzymania pogody, blokady pogody pozostawione przez skrypty oraz porę roku osiągniętego rozdziału fabuły, którą zapisy gry odtąd zachowują. Nigdy w trakcie misji. Pogoda nadal zmienia się powoli, według harmonogramu gry. Tylko wersja gry 1.0.2.1.",
+        "setting.weather_fix.about": "Naprawia zablokowaną pogodę w grze: wygasłe wstrzymania pogody, blokady pogody pozostawione przez skrypty oraz porę roku osiągniętego rozdziału fabuły. Nigdy w trakcie misji. Ta pora roku trafia do zapisów gry, a wyłączenie poprawki nie przywraca poprzedniej. Wcześniej zapisy są kopiowane do backups\\before-weather-fix-...; aby wrócić, wyłącz poprawkę i zaimportuj ten folder w launcherze (Zapisy): to, co rozegrano później, przepada. Pogoda nadal zmienia się powoli, według harmonogramu gry. Tylko wersja gry 1.0.2.1.",
         "setting.weather_fix.label": "Poprawka pogody",
         "setting.world_height_shadow_quality.about": "Jakość cieni z mapy wysokości świata.",
         "setting.world_height_shadow_quality.label": "Cienie mapy wysokości",

@@ -845,7 +845,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "weather_fix",
         page: Page::Picture,
         label: "Weather fix",
-        about: "Puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached, which your saves keep from then on. Never in a mission. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
+        about: "Puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Never in a mission. That season goes into your saves, and turning the fix off does not bring the old one back. Your saves are copied first to backups\\before-weather-fix-...; to go back, turn the fix off and import that folder in the launcher (Saves): what was played since is lost. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
         target: Target::WeatherFix,
         choices: SWITCH,
         when: When::Now,
