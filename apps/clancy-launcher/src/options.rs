@@ -245,8 +245,14 @@ pub fn cost_of_setting(setting: &str, value: &str, s: &Settings, fsr: bool, dlss
     let key = COST_ROWS.iter().find(|(k, _)| *k == setting)?.1;
     // The layer upscales (and so takes the frame generation and the sharpening) by DLSS where it
     // answers, else by FSR in the same mode but on an NVIDIA card, else not at all (`off` in the
-    // file), as `play::menu_choices` falls back.
-    let runs = |up: &str| if up.starts_with("dlss ") { dlss || (fsr && !nvidia) } else { up.starts_with("fsr ") && fsr };
+    // file), as `play::menu_choices` falls back; FSR on an NVIDIA card is DLSS's.
+    let runs = |up: &str| {
+        if up.starts_with("dlss ") || (nvidia && up.starts_with("fsr ")) {
+            dlss || (fsr && !nvidia)
+        } else {
+            up.starts_with("fsr ") && fsr
+        }
+    };
     let plain = |v: &str| Some(CostOf { key, value: v.to_owned(), also: None });
     match setting {
         "upscaler" => {

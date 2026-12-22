@@ -179,7 +179,10 @@ impl App {
         } else {
             Some(("why_fsr_only", None))
         };
-        self.picker_card_off(ui, "fsr_version", "fsr_version", "fsr_version_note", fsr_off);
+        // FSR's version: not on an NVIDIA card, where FSR is never used.
+        if !self.has_nvidia {
+            self.picker_card_off(ui, "fsr_version", "fsr_version", "fsr_version_note", fsr_off);
+        }
         // The DLSS upscaler's version, where DLSS is here and asked for; an older one is fetched
         // when picked.
         if dlss {
@@ -294,6 +297,11 @@ impl App {
 /// by FSR; the game's own anti-aliasing never. Without one the layer has nothing to take frame
 /// generation's inputs from, and turns it off.
 pub(super) fn upscaler_runs(chosen: &str, fsr: bool, dlss: bool, nvidia: bool) -> bool {
-    // DLSS not here falls to FSR but on an NVIDIA card, where the game's own runs (`play::menu_choices`).
-    if chosen.starts_with("dlss ") { dlss || (fsr && !nvidia) } else { chosen.starts_with("fsr ") && fsr }
+    // DLSS not here falls to FSR but on an NVIDIA card, where the game's own runs; FSR on an NVIDIA
+    // card is DLSS's (`play::menu_choices`).
+    if chosen.starts_with("dlss ") || (nvidia && chosen.starts_with("fsr ")) {
+        dlss || (fsr && !nvidia)
+    } else {
+        chosen.starts_with("fsr ") && fsr
+    }
 }

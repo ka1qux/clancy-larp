@@ -2039,9 +2039,13 @@ impl App {
                         v.push((format!("dlss {m}"), self.t(&key).to_owned()));
                     }
                 }
-                for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
-                    let key = format!("v_fsr_{}", m.replace(' ', "_"));
-                    v.push((format!("fsr {m}"), self.t(&key).to_owned()));
+                // FSR is never offered on an NVIDIA card: only its RTX cards are supported, and
+                // DLSS is theirs (a choice of FSR made before runs as DLSS, `play::menu_choices`).
+                if !self.has_nvidia {
+                    for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
+                        let key = format!("v_fsr_{}", m.replace(' ', "_"));
+                        v.push((format!("fsr {m}"), self.t(&key).to_owned()));
+                    }
                 }
                 v.push(("game taa".into(), t("v_game_taa")));
                 v
@@ -2062,13 +2066,16 @@ impl App {
             }
             "fg_backend" => vec![("ngx".into(), t("v_fg_clancy")), ("streamline".into(), "NVIDIA Streamline".into())],
             "frame_generation" => {
-                let mut v = vec![
-                    ("off".to_owned(), t("v_off_f")),
-                    ("fsr 2x".to_owned(), "FSR 2×".to_owned()),
+                let mut v = vec![("off".to_owned(), t("v_off_f"))];
+                // FSR's frame generation not on an NVIDIA card either (off there, `play::menu_choices`).
+                if !self.has_nvidia {
+                    v.push(("fsr 2x".to_owned(), "FSR 2×".to_owned()));
+                }
+                v.extend([
                     ("mvfg 2x".to_owned(), "MVFG 2×".to_owned()),
                     ("mvfg 3x".to_owned(), "MVFG 3×".to_owned()),
                     ("mvfg 4x".to_owned(), "MVFG 4×".to_owned()),
-                ];
+                ]);
                 // On RTX 40 and 50 cards NVIDIA's own frame generation is the recommended one (it
                 // runs on their hardware); Intel XeSS on every other card (1.7.2).
                 let rtx = self.hw.as_ref().and_then(|h| system::rtx_series(&h.gpu)).unwrap_or(0);
