@@ -189,6 +189,11 @@ fn reg_text(key: &str, name: &str) -> Option<String> {
     ok.then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
 }
 
+/// A REG_MULTI_SZ value's lines, or `None`.
+pub(crate) fn reg_multi(key: &str, name: &str) -> Option<Vec<String>> {
+    reg_text(key, name).map(|t| t.split('\0').filter(|l| !l.is_empty()).map(str::to_owned).collect())
+}
+
 fn reg_u64(key: &str, name: &str) -> Option<u64> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_ANY, RegGetValueW};
     let (k, n) = (wide(key), wide(name));
@@ -1208,7 +1213,7 @@ pub fn n0(value: f64, lang: Lang) -> String {
     crate::paths::thousands(value.max(0.0).round() as u64, sep)
 }
 
-fn free_and_total(drive: &str) -> Option<(f64, f64)> {
+pub(crate) fn free_and_total(drive: &str) -> Option<(f64, f64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let root = wide(&format!("{drive}\\"));
     let (mut free, mut total) = (0u64, 0u64);
