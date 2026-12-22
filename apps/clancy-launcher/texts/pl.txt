@@ -741,6 +741,7 @@ rebar_tip = Resizable BAR (Smart Access Memory w AMD) pozwala procesorowi zapisy
 rebar_unused = włączony w karcie, ale nieużywany: potrzebny Windows 11 24H2 lub nowszy (najedź, by zobaczyć dlaczego)
 rebar_unused_tip = Resizable BAR jest włączony w Twojej karcie (BIOS jest w porządku), ale Clancy nie może go użyć na tym PC: D3D12 pozwala programowi pisać bezpośrednio do pamięci karty dopiero od Windows 11 24H2, z aktualnym sterownikiem (GeForce RTX 20 nigdy tego nie dostają). Zaktualizuj Windows (Ustawienia > Windows Update) i sterownik karty. Na karcie NVIDIA możesz też włączyć NVAPI CPU-Visible VRAM (CVV) w menu F10, które używa go w każdym Windows (odczytywane przy starcie). Bez tego gra działa; każda klatka po prostu dłużej się przygotowuje.
 reco = Zalecane ustawienia
+reco_auto_note = Zastosowaliśmy zalecane ustawienia dla twojej karty graficznej. Możesz je zmienić w zakładce Grafika.
 reco_cpu = Procesor {0} ({1} wątków): piesi i ruch na {2}
 reco_game_default = Opcje graficzne gry z powrotem na wartości domyślne: {0}
 reco_int8 = DLSS INT8 jest eksperymentalny: pakiet zewnętrzny (146 MB), pobierany dopiero po jego własnym pytaniu. Z Ray Reconstruction gry inni gracze zmierzyli około 31 do 34 FPS na kartach RTX 20 i 30.

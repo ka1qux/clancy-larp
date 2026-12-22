@@ -741,6 +741,7 @@ rebar_tip = Resizable BAR (Smart Access Memory chez AMD) permet au processeur d'
 rebar_unused = activé sur la carte, mais inutilisé : Windows 11 24H2 ou plus récent est nécessaire (survolez pour voir pourquoi)
 rebar_unused_tip = Resizable BAR est activé sur votre carte (le BIOS est bon), mais Clancy ne peut pas l'utiliser sur ce PC : D3D12 ne laisse un programme écrire directement dans la mémoire de la carte qu'à partir de Windows 11 24H2, avec un pilote vidéo récent (les GeForce RTX 20 ne l'ont jamais). Mettez à jour Windows (Paramètres > Windows Update) et le pilote vidéo. Sur une carte NVIDIA, vous pouvez aussi activer NVAPI CPU-Visible VRAM (CVV) dans le menu F10, qui l'utilise sur n'importe quel Windows (lu au lancement). Sans cela le jeu tourne ; chaque image prend juste plus de temps à préparer.
 reco = Réglages recommandés
+reco_auto_note = Nous avons appliqué les réglages recommandés pour votre carte graphique. Vous pouvez les changer dans Graphismes.
 reco_cpu = Processeur {0} ({1} threads) : piétons et circulation à {2}
 reco_game_default = Options graphiques du jeu de retour à la valeur par défaut : {0}
 reco_int8 = DLSS INT8 est expérimental : un paquet tiers (146 Mo), téléchargé seulement après sa propre question. Avec le Ray Reconstruction du jeu, il est passé d'environ 31 à 34 FPS sur les RTX 20 et 30 (mesuré par d'autres joueurs).

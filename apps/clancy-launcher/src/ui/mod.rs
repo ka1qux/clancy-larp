@@ -442,6 +442,10 @@ pub struct App {
     /// The suggestion for this PC waiting on Home's block (D1: offered there, not asked at the
     /// start): how many of its lines would change something.
     reco_offer: Option<usize>,
+    /// A new folder's first PLAY held for the PC to be read (for its suggestion), since when.
+    reco_wait: Option<std::time::Instant>,
+    /// That wait gave up this session (the PC not read in time): PLAY goes on without it.
+    reco_wait_over: bool,
     /// The DLLs being fetched were PLAY's: playing is offered once they are here.
     play_after_deps: bool,
     /// Virtual memory, looked at every few seconds (`poll`): when, the check's words, whether PLAY is
@@ -626,6 +630,18 @@ fn fetch_sets(sets: &[deps::Set], mut install: impl FnMut(deps::Set) -> anyhow::
     }
     Ok(lines)
 }
+
+/// What a new folder's first PLAY does about the suggestion ([`App::reco_on_first_play`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstReco {
+    /// On with PLAY (applied, or not to be).
+    Go,
+    /// Held: the PC is still being read.
+    Wait,
+}
+
+/// The longest a new folder's first PLAY waits for the PC to be read.
+const RECO_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// What DLSS INT8 asked for by the suggestion does while its files are checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -952,6 +968,8 @@ impl App {
             key_wait: None,
             key_note: String::new(),
             reco_offer: None,
+            reco_wait: None,
+            reco_wait_over: false,
             play_after_deps: false,
             memory: (None, None, false),
             notices: Vec::new(),
@@ -1287,6 +1305,68 @@ impl App {
             pagefile::Outcome::Declined => self.say(self.t("m_pagefile_declined"), Kind::Warning),
             pagefile::Outcome::Unconfirmed => self.say(self.t("m_pagefile_unconfirmed"), Kind::Warning),
             pagefile::Outcome::Failed(code) => self.say(fmt(self.t("m_pagefile_failed"), &[&code.to_string()]), Kind::Warning),
+        }
+    }
+
+    /// The first PLAY of a new folder: where the suggestion was never offered nor taken, the PC is read,
+    /// the game's `settings.ini` holds none of the player's choices and the launcher's own picture
+    /// choices are as they came, the suggestion for this card is applied before the game opens (but DLSS
+    /// INT8, a third party's package, never fetched by itself), said in `logs\launcher.log` and on Home
+    /// until Graphics is opened. Anything of the player's: nothing changes. Once.
+    fn reco_on_first_play(&mut self) -> FirstReco {
+        if !self.s.get("reco_version").is_empty() {
+            return FirstReco::Go;
+        }
+        let Some(layer) = self.root.layer.clone() else { return FirstReco::Go };
+        // This folder's game open: nothing here (PLAY's own question about it comes next).
+        if !paths::game_processes_of(&layer.exe).is_empty() {
+            return FirstReco::Go;
+        }
+        let Some(files) = options::Files::of(&layer, self.s.get("game_dir")) else { return FirstReco::Go };
+        // A folder whose game was ever started (a reset, a lost launcher.ini aside): never by itself.
+        if !files.settings.parent().is_some_and(|data| play::never_played(&layer.home, data)) {
+            return FirstReco::Go;
+        }
+        // The PC not read yet: PLAY waits for it ([`App::poll_reco_wait`]), unless that gave up already.
+        let Some(hw) = self.hw.clone() else {
+            return if self.reco_wait_over || self.hw_rx.is_none() { FirstReco::Go } else { FirstReco::Wait };
+        };
+        // A choice of the player's: one not as it came. The upscaler the launcher itself puts on an NVIDIA
+        // card at its first start ([`first_upscaler`]) is not the player's.
+        let launchers = system::card_upscaler(&hw.gpu, "native");
+        let chosen = system::recommendation(&hw).iter().any(|(k, _)| {
+            crate::settings::default_of(k).is_some_and(|d| self.s.get(k) != d && !(*k == "upscaler" && self.s.get(k) == launchers))
+        });
+        if chosen {
+            return FirstReco::Go;
+        }
+        let Some(reco) = self.reco() else { return FirstReco::Go };
+        for (k, v) in reco.changes.into_iter().filter(|(k, _)| *k != dlssint8::KEY) {
+            self.s.set(k, v);
+        }
+        self.write_game_options(&system::expand_back_to_default(reco.game));
+        self.s.set("reco_version", system::reco_version(&hw));
+        self.s.set("reco_auto", "1");
+        self.reco_offer = None;
+        self.save_choices();
+        play::launcher_log(&layer.home, &format!("the first PLAY of a new folder: the suggestion for {} applied, the player having chosen nothing", hw.gpu));
+        FirstReco::Go
+    }
+
+    /// The first PLAY held for the PC's reading: on once it is read (the suggestion applied then); after
+    /// [`RECO_WAIT_MOST`] without it, on without the suggestion, written in `logs\launcher.log`.
+    fn poll_reco_wait(&mut self, ctx: &egui::Context) {
+        let Some(since) = self.reco_wait else { return };
+        if self.hw.is_some() {
+            self.reco_wait = None;
+            self.play(ctx, 0);
+        } else if since.elapsed() >= RECO_WAIT_MOST {
+            self.reco_wait = None;
+            self.reco_wait_over = true;
+            if let Some(layer) = &self.root.layer {
+                play::launcher_log(&layer.home, "the first PLAY of a new folder: the PC not read in 15 s, the game opened without the suggestion");
+            }
+            self.play(ctx, 0);
         }
     }
 
@@ -2609,6 +2689,18 @@ impl App {
                 }
             }
         }
+        // A new folder's first PLAY with nothing chosen: the suggestion for this card, not the game's
+        // own (a 4K native picture that a card of 16 GB runs at 16 FPS).
+        if from == 0 {
+            // Held already: the PC's reading comes first.
+            if self.reco_wait.is_some() {
+                return;
+            }
+            if self.reco_on_first_play() == FirstReco::Wait {
+                self.reco_wait = Some(std::time::Instant::now());
+                return;
+            }
+        }
         if from == 0 {
             // The packages the game opens first, misplaced, renamed or empty: said before the
             // start, which goes on from a Yes (without them it stops within a second).
@@ -3282,6 +3374,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_pagefile();
+        self.poll_reco_wait(ctx);
         self.poll_int8_on();
         self.poll_clean_size();
         self.poll_neural_pick();
@@ -3654,7 +3747,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
-        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.int8_pending.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
+        if keys_busy || self.int8_wait || self.reco_wait.is_some() || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.int8_pending.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -4494,6 +4587,143 @@ mod tests {
         let d = app.dialogs.back().expect("its question");
         assert!(matches!(d.yes, Then::DlssInt8));
         assert!(d.text.contains(dlssint8::URL), "{}", d.text);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new folder's first PLAY gets the suggestion for its card (said in the log and on Home); a game
+    /// settings file with the player's choices, or a launcher choice of the player's, is left as it is;
+    /// and it is never applied twice.
+    #[test]
+    fn a_new_folders_first_play_gets_the_suggestion_once_and_never_over_the_players() {
+        let setup = |name: &str| {
+            let (dir, mut app) = folder(name);
+            std::fs::write(PathBuf::from(app.s.get("game_dir")).join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+            app.hw = Some(card("AMD Radeon RX 7800 XT", 15.98, 2560, 1440));
+            let settings = app.root.layer.as_ref().unwrap().data.join("7952987A").join("settings.ini");
+            (dir, app, settings)
+        };
+        let want = system::recommendation(&card("AMD Radeon RX 7800 XT", 15.98, 2560, 1440));
+        let upscaler = want.iter().find(|(k, _)| *k == "upscaler").map(|(_, v)| v.clone()).unwrap();
+        // A new folder: applied, said, once.
+        let (dir, mut app, _settings) = setup("first-reco");
+        assert!(app.s.get("reco_version").is_empty());
+        app.reco_on_first_play();
+        assert_eq!(app.s.get("upscaler"), upscaler);
+        assert_eq!(app.s.get("reco_version"), system::reco_version(app.hw.as_ref().unwrap()));
+        assert_eq!(app.s.get("reco_auto"), "1");
+        let log = std::fs::read_to_string(app.root.layer.as_ref().unwrap().home.join("logs").join("launcher.log")).unwrap();
+        assert!(log.contains("the suggestion for AMD Radeon RX 7800 XT applied"), "{log}");
+        // A second time: not again, whatever was changed since.
+        app.s.set("upscaler", "fsr native");
+        app.reco_on_first_play();
+        assert_eq!(app.s.get("upscaler"), "fsr native");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        // The game's settings with the player's choices: nothing touched.
+        let (dir, mut app, settings) = setup("first-reco-settings");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "; mine\r\nvsync = on\r\n").unwrap();
+        let before = app.s.clone();
+        app.reco_on_first_play();
+        assert_eq!(app.s, before);
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "; mine\r\nvsync = on\r\n");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        // A launcher choice of the player's (the upscaler picked before the first PLAY): nothing changes.
+        let (dir, mut app, _) = setup("first-reco-chosen");
+        app.s.set("upscaler", "fsr performance");
+        app.reco_on_first_play();
+        assert!(app.s.get("reco_version").is_empty() && app.s.get("upscaler") == "fsr performance");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        // A folder whose game was started before (its start's record, a save or play.log), then the
+        // launcher reset (reco_version emptied): nothing changes.
+        for (what, make) in [("record", 0), ("save", 1), ("play.log", 2)] {
+            let (dir, mut app, settings) = setup(&format!("first-reco-played-{what}"));
+            let data = settings.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&data).unwrap();
+            match make {
+                0 => std::fs::write(data.join("launcher_written.ini"), "settings.resolution = default\r\n").unwrap(),
+                1 => {
+                    std::fs::create_dir_all(data.join("saves")).unwrap();
+                    std::fs::write(data.join("saves").join("x.bin"), b"s").unwrap();
+                }
+                _ => {
+                    let logs = app.root.layer.as_ref().unwrap().home.join("logs");
+                    std::fs::create_dir_all(&logs).unwrap();
+                    std::fs::write(logs.join("play.log"), "a game").unwrap();
+                }
+            }
+            let dir_game = PathBuf::from(app.s.get("game_dir"));
+            app.s.reset(&dir_game.display().to_string());
+            let before = app.s.clone();
+            assert_eq!(app.reco_on_first_play(), FirstReco::Go, "{what}");
+            assert_eq!(app.s, before, "{what}: nothing applied");
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // An NVIDIA card: the upscaler the launcher put at its first start is not the player's; applied,
+        // and DLSS INT8 (where this clancy.exe has it) never turned on by itself.
+        for gpu in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 3070"] {
+            let (dir, mut app, _) = setup(&format!("first-reco-nv-{}", &gpu[gpu.len() - 4..]));
+            app.has_nvidia = true;
+            app.hw = Some(card(gpu, 11.99, 2560, 1440));
+            app.caps = Some(caps::Caps::parse("dlss_int8\t1\n"));
+            first_upscaler(&mut app.s, gpu);
+            assert_ne!(Some(app.s.get("upscaler")), crate::settings::default_of("upscaler"), "the launcher's own first upscaler");
+            assert_eq!(app.reco_on_first_play(), FirstReco::Go);
+            assert_eq!(app.s.get("reco_auto"), "1", "{gpu}: applied");
+            assert!(!app.s.on(dlssint8::KEY), "{gpu}: DLSS INT8 not by itself");
+            assert!(app.dialogs.is_empty(), "{gpu}: nothing asked");
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // A settings.ini there but not readable is not empty; missing is.
+        let d = std::env::temp_dir().join(format!("clancy-first-reco-unread-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("settings.ini")).unwrap();
+        assert!(!play::game_settings_empty(&d.join("settings.ini")), "a folder in its place: not read");
+        assert!(play::game_settings_empty(&d.join("other.ini")));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(play::game_settings_empty(Path::new("C:\\no such\\settings.ini")));
+    }
+
+    /// The first PLAY before the PC is read: held ("reading your PC"), then on with the suggestion once
+    /// it is read; given up after 15 s (written in the log), on without it, and not held again.
+    #[test]
+    fn the_first_play_waits_for_the_pc_to_be_read_but_not_for_ever() {
+        let ctx = egui::Context::default();
+        let setup = |name: &str| {
+            let (dir, mut app) = folder(name);
+            std::fs::write(PathBuf::from(app.s.get("game_dir")).join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+            app.hw = None;
+            // The PC being read (its answer to come).
+            let (tx, rx) = channel();
+            app.hw_rx = Some(rx);
+            (dir, app, tx)
+        };
+        // Read meanwhile: held, then the suggestion applied and PLAY on.
+        let (dir, mut app, _tx) = setup("first-reco-wait");
+        app.play(&ctx, 0);
+        assert!(app.reco_wait.is_some() && app.s.get("reco_version").is_empty(), "held");
+        assert!(app.dialogs.is_empty(), "nothing asked while held");
+        app.play(&ctx, 0);
+        assert!(app.reco_wait.is_some(), "a second press waits too");
+        app.hw = Some(card("AMD Radeon RX 7800 XT", 15.98, 2560, 1440));
+        app.poll_reco_wait(&ctx);
+        assert!(app.reco_wait.is_none());
+        assert_eq!(app.s.get("reco_auto"), "1", "applied once read");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Never read in 15 s: on without it, said in the log, and not held again.
+        let (dir, mut app, _tx) = setup("first-reco-wait-over");
+        app.play(&ctx, 0);
+        app.reco_wait = Some(std::time::Instant::now() - RECO_WAIT_MOST);
+        app.poll_reco_wait(&ctx);
+        assert!(app.reco_wait.is_none() && app.reco_wait_over && app.s.get("reco_version").is_empty());
+        let log = std::fs::read_to_string(app.root.layer.as_ref().unwrap().home.join("logs").join("launcher.log")).unwrap();
+        assert!(log.contains("the PC not read in 15 s"), "{log}");
+        assert_eq!(app.reco_on_first_play(), FirstReco::Go);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

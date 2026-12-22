@@ -700,6 +700,25 @@ fn record_saves_kept(data: &Path, at: &str, kept: Option<&Path>) -> std::io::Res
     result
 }
 
+/// Whether the game's `settings.ini` at `path` holds nothing: not there, or with no `key = value` line
+/// (comments and sections aside). One that is there but cannot be read is not empty.
+pub fn game_settings_empty(path: &Path) -> bool {
+    match std::fs::read(path) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(bytes) => !crate::options::decode(&bytes).lines().map(str::trim).any(|l| !l.is_empty() && !l.starts_with([';', '#', '[']) && l.contains('=')),
+    }
+}
+
+/// Whether this folder's game was never started: its title's data has no record of a start (the
+/// launcher writes [`WRITTEN`] at each, PLAY, a preparation or a benchmark; neither a reset nor a lost
+/// `launcher.ini` takes it away), no save, an empty or missing `settings.ini`, and the folder no
+/// `logs\play.log`.
+pub fn never_played(home: &Path, data: &Path) -> bool {
+    // Saves are counted in the data folder's titles (this one's `saves` among them).
+    let saves = data.parent().map_or(0, |all| crate::services::saves_in(all).0);
+    !data.join(WRITTEN).exists() && saves == 0 && game_settings_empty(&data.join("settings.ini")) && !home.join("logs").join("play.log").exists()
+}
+
 /// The title's data folder, where its id is known.
 fn title_data(s: &Settings, layer: &Layer) -> Option<PathBuf> {
     crate::paths::title_id(s.get("game_dir")).map(|id| layer.data.join(id))
@@ -777,7 +796,7 @@ pub fn effects_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
 }
 
 /// A line in `logs\launcher.log`: what the launcher changed by itself.
-fn launcher_log(home: &Path, what: &str) {
+pub(crate) fn launcher_log(home: &Path, what: &str) {
     use std::io::Write;
     let logs = home.join("logs");
     let _ = std::fs::create_dir_all(&logs);
