@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 
 // Wine's Windows user can differ from the host account. Match the profile
 // directory itself, including mixed separators and escaped log paths.
-fn sanitize_text(input: &str) -> String {
+pub(crate) fn sanitize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut copied = 0;
     let sep = ['/', '\\'];
@@ -151,6 +151,13 @@ fn ends_component(rest: &str) -> bool {
 /// (`USERPROFILE`), which can be anywhere (`D:\Profiles\Alice`) and need not
 /// be named as the account is.
 fn redact_profile(input: &str, profile: &str) -> String {
+    replace_profile(input, profile, false)
+}
+
+/// [`redact_profile`], or with `whole` the whole of the profile folder's
+/// path replaced by `%USERPROFILE%` (`C:\Users\Alice\x` gives
+/// `%USERPROFILE%\x`), as a crash report has it.
+pub(crate) fn replace_profile(input: &str, profile: &str, whole: bool) -> String {
     let Some(parts) = profile_components(profile) else {
         return input.to_owned();
     };
@@ -187,8 +194,13 @@ fn redact_profile(input: &str, profile: &str) -> String {
             }
         }
         if matched && ends_component(&input[at..]) {
-            out.push_str(&input[copied..name]);
-            out.push_str("<user>");
+            if whole {
+                out.push_str(&input[copied..start]);
+                out.push_str("%USERPROFILE%");
+            } else {
+                out.push_str(&input[copied..name]);
+                out.push_str("<user>");
+            }
             copied = at;
         }
     }
@@ -197,7 +209,7 @@ fn redact_profile(input: &str, profile: &str) -> String {
 }
 
 /// The user's profile folder as Windows gives it (`USERPROFILE`), read once.
-fn own_profile() -> Option<&'static str> {
+pub(crate) fn own_profile() -> Option<&'static str> {
     static PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     PROFILE
         .get_or_init(|| std::env::var("USERPROFILE").ok().filter(|p| !p.trim().is_empty()))
@@ -316,7 +328,7 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 /// UTF-8 with the bytes that are not UTF-8 replaced, so no file is left out of
 /// the zip for its encoding. A UTF-16 file cut off after an odd byte ends
 /// in U+FFFD for it.
-fn decode_text(bytes: &[u8]) -> String {
+pub(crate) fn decode_text(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
         let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
         let mut text: String = char::decode_utf16(words)
@@ -353,7 +365,7 @@ const PROFILE_PARENTS: [&str; 4] = ["\\users\\", "/users/", "\\home\\", "/home/"
 /// after one of [`PROFILE_PARENTS`] or after the folder the user's own
 /// profile (`profile`) lies in, as 8-bit and as UTF-16 text, with `_` of the
 /// same length: the file's layout stays as it was.
-fn mask_binary(bytes: &mut [u8], profile: Option<&str>) {
+pub(crate) fn mask_binary(bytes: &mut [u8], profile: Option<&str>) {
     let mut parents: Vec<Vec<u16>> = PROFILE_PARENTS.iter().map(|p| p.encode_utf16().collect()).collect();
     if let Some(parent) = profile
         .map(|p| p.trim_end_matches(['\\', '/']))
@@ -390,7 +402,11 @@ fn mask_after(bytes: &mut [u8], parent: &[u16], width: usize) {
             at += 1;
             continue;
         }
-        let name = at + span;
+        // (The separators of an escaped path are doubled.)
+        let mut name = at + span;
+        while unit(bytes, name).is_some_and(|u| matches!(u, 0x5c | 0x2f)) {
+            name += width;
+        }
         let mut end = name;
         while (end - name) / width < LONGEST_NAME
             && let Some(u) = unit(bytes, end)
@@ -440,7 +456,7 @@ fn next_zip_path(out_dir: &Path, stamp: u64) -> PathBuf {
 /// Rejects entries whose size, or the running archive offset they push past
 /// `u32::MAX`, cannot be represented in a 32-bit zip, instead of silently
 /// truncating them in the headers. Pure: takes `(name, len)` pairs, no data.
-fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
+pub(crate) fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
     // The EOCD entry counts are 16-bit fields.
     if entries.len() > usize::from(u16::MAX) {
         anyhow::bail!(
@@ -598,7 +614,7 @@ fn write_zip_unique_with(
 /// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, the working
 /// folder's (`cwd`), then the folder of the title's `settings.ini`
 /// (`settings_dir`: `<data>\7952987A` of the data folder clancy uses).
-fn controls_file(
+pub(crate) fn controls_file(
     explicit: Option<&str>,
     root: &Path,
     bin_dir: &Path,
@@ -623,7 +639,7 @@ fn controls_file(
 /// (`configured`, `clancy_core::Config`'s: `CLANCY_DATA_DIR`, else the user's
 /// folder) as `data`, and without the variable (`env_set`) the folder beside
 /// clancy as well, which the launchers point the variable at.
-fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'static str, PathBuf)> {
+pub(crate) fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'static str, PathBuf)> {
     let beside = root.join("data");
     match configured {
         Some(dir) if env_set || dir == beside => vec![("data", dir)],

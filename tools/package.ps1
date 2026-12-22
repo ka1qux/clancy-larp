@@ -5,6 +5,7 @@
     <Out>\Clancy.cmd                    opens it (launcher\; older launchers reopen by it)
     <Out>\nvidia-shader-heap.cmd        launcher\
     <Out>\bin\clancy.exe                 target\release\clancy.exe
+    <Out>\bin\clancy-crash-dump.exe      target\release\clancy-crash-dump.exe (writes a crash's dump)
     <Out>\bin\shader-replace\            target\shader-replace (both heap sizes)
     <Out>\bin\D3D12\                     to fill: the Agility SDK (below)
     <Out>\bin\fsr\                       optional: AMD FidelityFX (below)
@@ -20,7 +21,7 @@
   program (clancy.exe.pgo) has to name this very file. A later `cargo build --release -p clancy`
   (also one with `-p clancy-launcher`) replaces it with a plain build, and this script refuses.
   -NoPgo: pack a release build without a profile (tools\pgo.ps1 -Stage Plain).
-  Neither program may hold the user's name: a plain `cargo build` leaves the paths of the
+  No program may hold the user's name: a plain `cargo build` leaves the paths of the
   user's folders in it; tools\pgo.ps1 builds with them remapped (--remap-path-prefix, and
   /d1trimfile for C and C++). The one exception is the launcher's PIX code
   (apps\clancy-launcher\src\paths.rs, PIX_CODE), which names the receiver on purpose:
@@ -40,9 +41,11 @@ param([Parameter(Mandatory = $true)][string]$Out, [string]$Approved, [switch]$No
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $exe = Join-Path $repo 'target\release\clancy.exe'
+$crashDump = Join-Path $repo 'target\release\clancy-crash-dump.exe'
 $launcher = Join-Path $repo 'target\release\clancy-launcher.exe'
 $replace = Join-Path $repo 'target\shader-replace'
 if (-not (Test-Path -LiteralPath $exe)) { throw "no ${exe}: run tools\pgo.ps1 -Stage Build (or Plain) first" }
+if (-not (Test-Path -LiteralPath $crashDump)) { throw "no ${crashDump}: run tools\pgo.ps1 -Stage Build (or Plain) first" }
 if (-not (Test-Path -LiteralPath $launcher)) { throw "no ${launcher}: run tools\pgo.ps1 -Stage Launcher first" }
 if (-not (Test-Path -LiteralPath $replace)) { throw "no ${replace}: the release build makes it" }
 
@@ -76,6 +79,7 @@ function Test-NoUserName([string]$file, [string[]]$Allowed = @()) {
     }
 }
 Test-NoUserName $exe
+Test-NoUserName $crashDump
 
 # The launcher's key (see -Approved).
 function Get-LauncherKey {
@@ -105,7 +109,7 @@ Test-NoUserName $launcher -Allowed $pix
 
 $bin = Join-Path $Out 'bin'
 New-Item -ItemType Directory -Force $bin, (Join-Path $bin 'D3D12'), (Join-Path $bin 'fsr') | Out-Null
-Copy-Item -LiteralPath $exe -Destination $bin -Force
+Copy-Item -LiteralPath $exe, $crashDump -Destination $bin -Force
 $target = Join-Path $bin 'shader-replace'
 if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
 Copy-Item -LiteralPath $replace -Destination $target -Recurse

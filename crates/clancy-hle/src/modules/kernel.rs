@@ -285,12 +285,13 @@ pub fn report_host_aborts() {
             .map(|&f| clancy_loader::locate(f as usize))
             .collect();
         let thread = std::thread::current();
-        clancy_loader::log_crash(&format!(
+        let text = format!(
             "clancy: host abort (the process exits with code 3) on thread {:?} ({}): {}",
             thread.id(),
             thread.name().unwrap_or("unnamed"),
             stack.join(" < ")
-        ));
+        );
+        clancy_loader::log_fatal(&text, 3);
     }
     const SIGABRT: i32 = 22;
     // SAFETY: the C runtime's `signal` with a handler of the right type.

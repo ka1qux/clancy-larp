@@ -1193,6 +1193,13 @@ code came from:
   its draw, only where every draw waits for its pipeline; no code taken,
   written anew here (crates/clancy-gpu/src/pipeline/make.rs ask_ahead,
   CLANCY_PIPELINE_ASK_AHEAD).
+- Palmline (https://github.com/DismalWraps/Palmline), commit 216e4b0 by
+  DismalWraps, GPL-3.0-or-later, in 2.0: the crash report's comparison of
+  the title's code around a fault with its file, a few bits apart taken for
+  a memory fault, address words compared as the loader moved them (its
+  code_flip.rs). Written again here, with the memory manager's word on
+  whether the page was written in the process, behind CLANCY_CODE_FLIP
+  (crates/clancy-loader/src/code_flip.rs).
 - VODKA (https://github.com/skuza-oss/vodka, by skuza), read at tag v0.9.0,
   GPL-3.0-or-later, in 2.0, rewritten here: from commit a7faaf5 by skuzadev
   (GitHub skuzadev), the water's surface in DLSS Ray Reconstruction's guides,
@@ -1200,9 +1207,8 @@ code came from:
   it is in front of the scene (crates/clancy-gpu/src/gbuffer/water.rs and
   the unpack pass, CLANCY_DLSS_RR_WATER), an idea it took from
   larp-more-better's water guide (see above); and from the same commit,
-  DLSS preset L for Ultra
-  Performance on RTX 40/50 cards (crates/clancy-gpu/src/dlss.rs,
-  CLANCY_DLSS_ULTRA_PERFORMANCE_L). From commit f00685b by skuzadev, whose
+  DLSS preset L for Ultra Performance on RTX 40/50 cards
+  (crates/clancy-gpu/src/dlss.rs, CLANCY_DLSS_ULTRA_PERFORMANCE_L). From commit f00685b by skuzadev, whose
   message credits HabibX34 and man4red (GitHub HabibX34, man4red) among that
   commit's fixes (its issues #5188 and #5189 for this one): the title's
   screen probes sized for the level in use and the reflections' second tile
