@@ -295,8 +295,10 @@ pub(crate) fn depth_coefficients(projection: &[[f32; 4]; 4]) -> [f32; 4] {
 }
 
 /// [`depth_coefficients`]' depth for `d` as the prepass works it out (an infinite far plane's
-/// value gives the largest depth on the side the view looks to).
-pub(crate) fn linear_depth(coef: [f32; 4], d: f32) -> f32 {
+/// value gives the largest depth on the side the view looks to). The prepass's HLSL is the one
+/// that runs; this mirrors it for the tests.
+#[cfg(test)]
+fn linear_depth(coef: [f32; 4], d: f32) -> f32 {
     const FAR: f32 = 3.0e38;
     let den = d * coef[2] - coef[3];
     let z = (coef[0] - d * coef[1]) / den;
