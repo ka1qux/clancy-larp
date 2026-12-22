@@ -77,8 +77,8 @@ function Get-Profdata {
         $host_ = ((& rustc -vV) | Where-Object { $_ -like 'host:*' }) -replace '^host:\s*', ''
         $tool = Join-Path $sysroot "lib\rustlib\$host_\bin\llvm-profdata.exe"
         if (-not (Test-Path -LiteralPath $tool)) {
-            "llvm-profdata missing: rustup component add llvm-tools"
-            & rustup component add llvm-tools
+            Write-Host 'llvm-profdata missing: rustup component add llvm-tools'
+            & rustup component add llvm-tools | Out-Host
             if ($LASTEXITCODE -ne 0) { throw 'rustup component add llvm-tools failed' }
         }
         if (-not (Test-Path -LiteralPath $tool)) { throw "no $tool after rustup component add llvm-tools" }
