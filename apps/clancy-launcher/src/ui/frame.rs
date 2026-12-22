@@ -399,7 +399,7 @@ impl App {
         let key = Rect::from_min_size(pos2(play_rect.left() - 8.0, rect.center().y - 11.0), vec2(0.0, 22.0));
         let left = rect.left() + 36.0;
         let mut skip = false;
-        let sr = if let Some(task) = &self.task {
+        if let Some(task) = &self.task {
             // A download or an install: its words and a thin bar under them, whatever the page.
             let words = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
             let room = (key.left() - 24.0 - left).max(120.0);
@@ -414,7 +414,6 @@ impl App {
             if let Some(done) = progress_fraction(&words) {
                 ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done, bar.height())), CornerRadius::same(2), c::ACCENT);
             }
-            sr
         } else if let Some(p) = &self.preparing {
             // The shaders being prepared: their count and the time left (or the time taken), the thin
             // bar where counted, and Skip where the Enter keycap stands (PLAY waits meanwhile).
@@ -440,7 +439,6 @@ impl App {
                     skip = button(ui, label, false, skip_w, CTL_H_SM).on_hover_text(self.t("prep_skip_tip")).clicked();
                 });
             });
-            sr
         } else {
             // Ready, or the first thing PLAY lacks, named (a click opens Home's status at it).
             let l = self.root.layer.as_ref();
@@ -463,7 +461,7 @@ impl App {
             };
             ui.painter().circle_filled(pos2(left - 12.0, rect.center().y), 4.5, dot);
             if ok {
-                paint_text(ui, pos2(left, rect.center().y), Align2::LEFT_CENTER, &status, strong(), c::TEXT)
+                paint_text(ui, pos2(left, rect.center().y), Align2::LEFT_CENTER, &status, strong(), c::TEXT);
             } else {
                 // A link to Home's status: an arrow after its words, underlined under the pointer.
                 let shown = format!("{status}  \u{203A}");
@@ -481,10 +479,8 @@ impl App {
                 if sresp.on_hover_text(self.t("missing_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.apply_fix(Fix::Home);
                 }
-                sr
             }
-        };
-        let _ = sr;
+        }
         if skip {
             self.skip_prepare();
         }

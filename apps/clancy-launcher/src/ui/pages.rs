@@ -17,11 +17,10 @@ impl App {
         self.page_game(ui);
     }
 
-    /// Home's top: the brand's block, charcoal going into deep red, the mark faded behind. It
-    /// answers "can I play, and what is missing?": ready with the PC's facts, or the first
-    /// things missing each with its fix, and what to download at once (D1: offered here, asked
-    /// only at PLAY). The suggestion for this PC waits here too, and a new version's line leads
-    /// to its row below.
+    /// Home's top: the brand's block, one flat dark red, the mark faded behind. It answers "can I
+    /// play, and what is missing?": ready with the PC's facts, or the first things missing each with
+    /// its fix, and what to download at once, its one main button (D1: offered here, asked only at
+    /// PLAY). The suggestion for this PC waits here too; a new version has its own strip under it.
     fn hero(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
         let top = ui.cursor().top();
@@ -103,10 +102,11 @@ impl App {
     fn hero_missing(&mut self, ui: &mut egui::Ui) -> Option<Fix> {
         let rows = hero_rows(self.status_rows());
         let busy = self.task.is_some();
-        let fetched = !self.missing_sets().is_empty() && self.root.layer.is_some();
+        // What the block's own button fetches: those rows need no button of their own.
+        let covered = if self.root.layer.is_some() { self.missing_sets() } else { Vec::new() };
         let mut clicked = None;
         for row in &rows {
-            let fix = row.fix.filter(|f| !(fetched && matches!(f, Fix::Get(_))));
+            let fix = row_fix(row.fix, &covered);
             egui::Sides::new().shrink_left().spacing(SP_MD).show(
                 ui,
                 |ui| {
@@ -268,6 +268,12 @@ impl App {
     }
 }
 
+/// A row's fix in Home's block: none where the block's own button fetches it (`covered`: what
+/// "Get what is missing" downloads), else its own (XeSS, Streamline, SDL are not in that download).
+fn row_fix(fix: Option<Fix>, covered: &[deps::Set]) -> Option<Fix> {
+    fix.filter(|f| !matches!(f, Fix::Get(s) if covered.contains(s)))
+}
+
 /// The status rows Home's block lists: its problems, what stops the game (red) before what is
 /// worth a look (yellow), the first three.
 fn hero_rows(rows: Vec<StatusRow>) -> Vec<StatusRow> {
@@ -333,6 +339,21 @@ mod tests {
         let keys: Vec<&str> = hero_rows(rows).iter().map(|r| r.key).collect();
         assert_eq!(keys, ["st_agility", "st_game", "st_fsr"]);
         assert!(hero_rows(vec![row("st_layer", Dot::Good)]).is_empty());
+    }
+
+    /// Home's block drops a row's Get where its own button fetches that file, and only there.
+    #[test]
+    fn a_rows_get_is_dropped_only_where_the_main_button_fetches_it() {
+        use deps::Set::{Agility, Fsr, Streamline, Xess};
+        let covered = [Agility, Fsr];
+        assert_eq!(row_fix(Some(Fix::Get(Agility)), &covered), None);
+        assert_eq!(row_fix(Some(Fix::Get(Fsr)), &covered), None);
+        assert_eq!(row_fix(Some(Fix::Get(Xess)), &covered), Some(Fix::Get(Xess)));
+        assert_eq!(row_fix(Some(Fix::Get(Streamline)), &covered), Some(Fix::Get(Streamline)));
+        assert_eq!(row_fix(Some(Fix::Browse), &covered), Some(Fix::Browse));
+        // Nothing fetched by the block (no layer, or nothing it fetches): every row keeps its own.
+        assert_eq!(row_fix(Some(Fix::Get(Agility)), &[]), Some(Fix::Get(Agility)));
+        assert_eq!(row_fix(None, &covered), None);
     }
 
     #[test]
