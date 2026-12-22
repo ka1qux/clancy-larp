@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 295] = [
+const RUNTIME_ONLY: [&str; 299] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -678,6 +678,13 @@ const RUNTIME_ONLY: [&str; 295] = [
     "CLANCY_VEHICLE_POOL_GUARD",
     "CLANCY_RECORD_SET_GUARD",
     "CLANCY_POOL_EMPTY_GUARD",
+    // Four changes to the title's processor code for processors of few or slow cores
+    // (`apps/clancy` `title_cpu`): processor code and the title's own pipeline objects, not a
+    // pipeline of ours.
+    "CLANCY_TITLE_CAS_ADD",
+    "CLANCY_TITLE_FAST_SCAN",
+    "CLANCY_TITLE_PSO_CACHE",
+    "CLANCY_TITLE_JOB_RING",
     // Whether a mip handle's change is told apart from the changes of buffer memory
     // (`crate::descriptor::stage::mips_changed`): which staged views are made again, not the
     // title's pipelines.
