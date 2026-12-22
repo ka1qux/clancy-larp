@@ -479,6 +479,7 @@
         "perf.fan": "ventilateur",
         "perf.frame_gen": "génération d'images",
         "perf.game_own": "celui du jeu",
+        "perf.game_rate": "jeu",
         "perf.heaps_free": "espace libre tas",
         "perf.longest": "plus longue",
         "perf.output": "sortie",

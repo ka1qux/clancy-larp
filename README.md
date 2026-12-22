@@ -190,8 +190,10 @@ repository.
   folder asks once, at its first open. **Graphics > Profile** sets the whole
   picture at once (*Light*, *Balanced*, *High*), listing every change first.
 - **F10** in the game opens Clancy's menu (picture, controls, frame rate);
-  **F9** shows the performance panel: the frame rate, the size the game
-  renders at and the output's, the upscaler and the game's and the PC's RAM;
+  **F9** shows the performance panel: the frame rate (with frame generation,
+  the frames shown large and the game's own rate small beside it), the size
+  the game renders at and the output's, the upscaler and the game's and the
+  PC's RAM;
   the full one also the CPU's and the graphics card's load and clocks, the
   card's temperature, fan and power draw (as far as the driver reports them)
   and the video memory.

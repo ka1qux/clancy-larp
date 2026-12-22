@@ -478,6 +478,7 @@
         "perf.fan": "вентилятор",
         "perf.frame_gen": "генерация кадров",
         "perf.game_own": "встроенный в игру",
+        "perf.game_rate": "игра",
         "perf.heaps_free": "свободно в кучах",
         "perf.longest": "макс. кадр",
         "perf.output": "вывод",

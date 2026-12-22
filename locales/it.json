@@ -476,6 +476,7 @@
         "perf.fan": "ventola",
         "perf.frame_gen": "gen. fotogrammi",
         "perf.game_own": "del gioco",
+        "perf.game_rate": "gioco",
         "perf.heaps_free": "heap liberi",
         "perf.longest": "più lungo",
         "perf.output": "uscita",

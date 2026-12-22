@@ -475,6 +475,7 @@
         "perf.fan": "wentylator",
         "perf.frame_gen": "generowanie klatek",
         "perf.game_own": "własny gry",
+        "perf.game_rate": "gra",
         "perf.heaps_free": "wolne miejsce w stertach",
         "perf.longest": "najdłuższa",
         "perf.output": "wyjście",

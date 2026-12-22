@@ -479,6 +479,7 @@
         "perf.fan": "Lüfter",
         "perf.frame_gen": "Frame-Erzeugung",
         "perf.game_own": "der des Spiels",
+        "perf.game_rate": "Spiel",
         "perf.heaps_free": "Heap frei",
         "perf.longest": "längster",
         "perf.output": "Ausgabe",

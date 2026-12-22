@@ -476,6 +476,7 @@
         "perf.fan": "fan",
         "perf.frame_gen": "frame gen",
         "perf.game_own": "the game's own",
+        "perf.game_rate": "game",
         "perf.heaps_free": "heaps' free space",
         "perf.longest": "longest",
         "perf.output": "output",
