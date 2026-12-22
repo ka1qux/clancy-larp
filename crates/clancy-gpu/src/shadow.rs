@@ -1881,6 +1881,10 @@ impl Shadow {
 /// [`let_go_idle`] has them). Returns the bytes let go.
 pub(crate) fn recover(left: u64) -> u64 {
     use crate::memrecover::{BACK_ALL, BACK_BUFFERS, BACK_BYTES, BACK_WINDOWS, COUNT, takes};
+    // None alive (nearly always): no lock taken, no system call made.
+    if AWAY_ALIVE[0].load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
     let mut spent = 0u64;
     let room = |spent: u64, bytes: u64| takes(left, spent, bytes) && crate::cardmem::room_to_place(spent + bytes);
     // Title buffers': looked at in turn, at most [`RECOVER_LOOKS`] a step.
