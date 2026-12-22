@@ -62,6 +62,7 @@ mod record_set;
 mod run;
 mod save_import;
 mod scene_queue;
+mod script_host;
 mod shader;
 mod shader_manifest;
 mod subrender;
@@ -74,6 +75,7 @@ mod title_spin;
 mod title_stops;
 mod translate;
 mod ultrawide;
+mod uw_menus;
 mod vehicle_pool;
 mod ziplogs;
 

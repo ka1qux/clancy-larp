@@ -7,10 +7,9 @@ pub(super) struct Snapshot {
     pub(super) fps: f64,
     pub(super) frame_ms: f64,
     pub(super) low1_fps: f64,
-    /// Frame generation: frames shown for each of the title's (0: off), and whether it is AMD's.
-    pub(super) generation: (u32, bool),
-    /// The frames a second the screen shows (generated ones included).
-    pub(super) screen_fps: f64,
+    /// The frames a second the screen shows (generated ones included) while frame generation
+    /// runs (`perf::shown_rate`); `None` without it.
+    pub(super) shown: Option<f64>,
     /// Whether enough frames count for the 1 % low (until then it shows a dash).
     pub(super) counted: bool,
     /// The last counted frames' times (ms), oldest first, at most `small::FRAMES`.

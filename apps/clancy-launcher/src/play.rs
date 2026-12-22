@@ -80,6 +80,12 @@ pub fn has_xess(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
 }
 
+/// Intel's upscaler, `libxess.dll`, in `bin\xess` ([`crate::deps::Set::XessSr`], beside the
+/// frame generation's files).
+pub fn has_xess_sr(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| l.bin.join("xess").join("libxess.dll").is_file())
+}
+
 /// Intel's frame generation's multiplier for a choice of the picker (`xess 2x` to `4x`).
 fn xess_factor(choice: &str) -> Option<&'static str> {
     match choice {
@@ -188,6 +194,13 @@ pub fn stack_of(s: &Settings, layer: Option<&Layer>, nvidia: bool, log: &str) ->
             let named = (s.get("fsr_version") == "3.1").then(|| "3.1".to_owned());
             with("FSR", seen.fsr.clone().or(named), get("upscaler_mode"))
         }
+        Some("xess") => {
+            let version = match &seen.xess {
+                Some(crate::services::XessSeen::Ran { version, .. }) => version.clone(),
+                _ => None,
+            };
+            with("XeSS", version, get("upscaler_mode"))
+        }
         _ => "off (the game's own)".to_owned(),
     };
     let frame_generation = if let Some(factor) = xess_factor(s.get("frame_generation"))
@@ -233,6 +246,18 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
     // A DLSS choice with no DLSS here (the DLL not fetched, or another card now): the same mode by FSR.
     let series_s = s.get("console") == "series-s";
     let mut up = upscaler_for_console(s.get("upscaler"), series_s, series_s && native_stopped_as_series_s(layer));
+    // Intel's upscaler (experimental) with its library not here: the card's maker's own in the
+    // same mode, never another maker's. On an NVIDIA card DLSS where it answers, else (a GTX, or
+    // DLSS not fetched) the game's own; on any other card FSR.
+    if let Some(mode) = mode_of(&up, "xess ")
+        && !has_xess_sr(layer)
+    {
+        up = match (nvidia, dlss_answers(layer, nvidia)) {
+            (true, true) => format!("dlss {mode}"),
+            (true, false) => "game taa".to_owned(),
+            (false, _) => format!("fsr {mode}"),
+        };
+    }
     // Never FSR on an NVIDIA card (only its RTX cards are supported): FSR chosen there (before 2.0,
     // or on another card) is the same mode by DLSS.
     if nvidia && let Some(mode) = mode_of(&up, "fsr ") {
@@ -246,13 +271,23 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
         up = if nvidia { "game taa".to_owned() } else { format!("fsr {mode}") };
     }
     // FSR's frame generation is not offered on an NVIDIA card either: off there.
-    // Intel's without its libraries in `bin\xess` is off too.
+    // Intel's without its libraries in `bin\xess` is off too. DLSS's where it does not answer (an
+    // older choice, the card changed): the card maker's own, FSR's on another maker's card (where
+    // FSR is here), off on an NVIDIA card.
     let fg = match s.get("frame_generation") {
         "fsr 2x" if nvidia => "off",
+        x if x.starts_with("dlss ") && !dlss_answers(layer, nvidia) => {
+            if !nvidia && has_fsr(layer) { "fsr 2x" } else { "off" }
+        }
         x if xess_factor(x).is_some() && !has_xess(layer) => "off",
         x => x,
     };
-    if let Some(mode) = mode_of(&up, "dlss ") {
+    if let Some(mode) = mode_of(&up, "xess ") {
+        file.push(("upscaler", "xess".into()));
+        file.push(("upscaler_mode", mode.into()));
+        file.push(("upscaler_sharpening", s.get("sharpening").into()));
+        frame_generation(&mut file, fg);
+    } else if let Some(mode) = mode_of(&up, "dlss ") {
         file.push(("upscaler", "dlss".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
@@ -436,7 +471,7 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
     if st("upscaler").is_some() || st("upscaler_mode").is_some() {
         match (now("upscaler").as_deref(), now("upscaler_mode")) {
             (Some("off"), _) => out.push(("upscaler", "game taa".into())),
-            (Some(by @ ("fsr" | "dlss")), Some(mode)) if (by == "fsr" || dlss) && MODES.contains(&mode.as_str()) => {
+            (Some(by @ ("fsr" | "dlss" | "xess")), Some(mode)) if (by != "dlss" || dlss) && MODES.contains(&mode.as_str()) => {
                 out.push(("upscaler", format!("{by} {mode}")));
             }
             _ => {}
@@ -601,6 +636,20 @@ fn title_data(s: &Settings, layer: &Layer) -> Option<PathBuf> {
 /// The draw distances the Light profile and the suggestion on small and weak cards wrote before 2.0,
 /// all three at once: what neither does any more (they made things come in as the player moved).
 const OLD_LIGHT: [(&str, &str); 3] = [("object_detail_distance", "0.75"), ("grass_lod", "0.5"), ("texture_distance_all", "0.75")];
+
+/// The Ultimate Edition and the Vice City Pack turned on once for settings from before they were
+/// on by default (`launcher.ini` with no `store_version`), and saved to `ini`; a choice made after
+/// that stays.
+pub fn store_on_once(s: &mut Settings, ini: &Path) {
+    use crate::settings::STORE_VERSION;
+    if s.get("store_version") == STORE_VERSION {
+        return;
+    }
+    s.set("store_ultimate", "on");
+    s.set("store_vice_city", "on");
+    s.set("store_version", STORE_VERSION);
+    let _ = s.save(ini);
+}
 
 /// Once, for settings from before 2.0 (`launcher.ini` with no `distances_version`): the title's
 /// `settings.ini` with all three distances as [`OLD_LIGHT`] has them is put back to the title's own,
@@ -944,7 +993,10 @@ fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     // Intel's frame generation is asked for in the file (`frame_generator = xess`, 2.0); its
     // libraries' folder is given all the same (clancy.exe looks in `bin\xess` by itself).
     // `CLANCY_XESS_FG` is not passed: it would win over the file, and F10 could not change it.
-    if xess_factor(s.get("frame_generation")).is_some() && has_xess(Some(layer)) {
+    // Intel's library's folder, for its frame generation or its upscaler (`upscaler = xess` in the
+    // file, or `CLANCY_UPSCALER` below where there is no file).
+    let xess_up = mode_of(s.get("upscaler"), "xess ").is_some() && has_xess_sr(Some(layer));
+    if (xess_factor(s.get("frame_generation")).is_some() && has_xess(Some(layer))) || xess_up {
         set(&mut e, "CLANCY_XESS_PATH", bin.join("xess").display().to_string());
     }
     if let Some(size) = resolution_variable(s.get("resolution"), s.get("monitor")) {
@@ -1781,6 +1833,79 @@ mod tests {
     }
 
     #[test]
+    fn intels_upscaler_is_written_once_its_library_is_here_else_the_cards_own() {
+        let d = scratch("xess-sr");
+        let mut s = Settings::default();
+        s.set("upscaler", "xess balanced");
+        let get = |v: &Values, k: &str| v.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        // Not here: the card maker's own in the same mode, never another maker's: DLSS on an
+        // NVIDIA card where it answers, else the game's own (a GTX); FSR on any other card. No
+        // folder asked of the layer.
+        let layer = layer_in(&d, true, true);
+        let (file, _) = menu_choices_on(&s, Some(&layer), true);
+        assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("dlss".into()), Some("balanced".into())));
+        let (file, _) = menu_choices_on(&s, Some(&layer), false);
+        assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("fsr".into()), Some("balanced".into())));
+        let gtx = scratch("xess-sr-gtx");
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&gtx, true, false)), true);
+        assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("off".into()), None));
+        let _ = std::fs::remove_dir_all(&gtx);
+        let e = environment(&s, &layer, true, "20260101-000000");
+        assert!(!e.iter().any(|(n, _)| n == "CLANCY_XESS_PATH"));
+        // Here: XeSS in the file on any card, with its sharpening and frame generation, and its folder.
+        let xess = d.join("bin").join("xess");
+        std::fs::create_dir_all(&xess).unwrap();
+        std::fs::write(xess.join("libxess.dll"), b"x").unwrap();
+        for nvidia in [true, false] {
+            let (file, _) = menu_choices_on(&s, Some(&layer), nvidia);
+            assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("xess".into()), Some("balanced".into())));
+            assert!(get(&file, "upscaler_sharpening").is_some() && get(&file, "frame_generation").is_some());
+        }
+        let e = environment(&s, &layer, true, "20260101-000000");
+        let var = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(var("CLANCY_XESS_PATH"), Some(xess.display().to_string()));
+        assert_eq!(var("CLANCY_XESS_FG"), None);
+        // No title id to write the file by: the choice goes by variable.
+        let e = environment(&s, &layer, false, "20260101-000000");
+        assert!(e.iter().any(|(n, v)| n == "CLANCY_UPSCALER" && v == "xess"), "{e:?}");
+        // The report names it, with the version the log says.
+        let log = "INFO clancy_gpu::xess: XeSS: a context made version=\"2.0.2\" quality=\"balanced\" render=1488x840 takes=1x1 to 2x2 output=2560x1440 flags=0x2\n";
+        assert_eq!(stack_of(&s, Some(&layer), false, log).upscaler, "XeSS 2.0.2 balanced");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_older_dlss_frame_generation_becomes_the_card_makers_own() {
+        let d = scratch("dlss-fg-amd");
+        let mut s = Settings::default();
+        s.set("upscaler", "fsr quality");
+        s.set("frame_generation", "dlss 3x");
+        let get = |v: &Values, k: &str| v.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        let fg = |file: &Values| (get(file, "frame_generator"), get(file, "frame_generation"));
+        // Another maker's card with FSR: FSR's, never DLSS's.
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, true)), false);
+        assert_eq!(fg(&file), (Some("fsr".into()), Some("2x".into())));
+        // An NVIDIA card where DLSS does not answer (not fetched): off, never FSR's.
+        let gtx = scratch("dlss-fg-gtx");
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&gtx, true, false)), true);
+        assert_eq!(fg(&file), (None, Some("off".into())));
+        // Where it answers: as chosen.
+        s.set("upscaler", "dlss quality");
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, true)), true);
+        assert_eq!(fg(&file), (Some("dlss".into()), Some("3x".into())));
+        let _ = std::fs::remove_dir_all(&gtx);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn xess_picked_in_the_f10_menu_comes_back_to_the_launcher() {
+        let file: Values = vec![("upscaler", "fsr".into()), ("upscaler_mode", "quality".into())];
+        let before = written_text("", [(&file, true), (&Vec::new(), true), (&Vec::new(), true)]);
+        let changes = f10_changes(&before, "upscaler = xess\nupscaler_mode = performance\n", "", "", false);
+        assert!(changes.contains(&("upscaler", "xess performance".to_owned())), "{changes:?}");
+    }
+
+    #[test]
     fn intel_frame_generation_is_written_to_the_file_once_got() {
         let d = scratch("xess");
         let mut s = Settings::default();
@@ -1939,6 +2064,26 @@ mod tests {
 
     /// The old Light profile's three distances, all of them, go back to the game's own once; any other
     /// mix stays, and a version said does nothing.
+    #[test]
+    fn the_store_content_is_on_by_default_and_turned_on_once_for_older_settings() {
+        let d = scratch("storeon");
+        let ini = d.join("launcher.ini");
+        // New settings: on, nothing to do.
+        let fresh = Settings::default();
+        assert!(fresh.on("store_ultimate") && fresh.on("store_vice_city") && fresh.get("store_version") == crate::settings::STORE_VERSION);
+        // Saved before 2.0, both off: turned on once, and saved.
+        let mut old = Settings::parse("store_ultimate = off\r\nstore_vice_city = off\r\n");
+        assert_eq!(old.get("store_version"), "");
+        store_on_once(&mut old, &ini);
+        assert!(old.on("store_ultimate") && old.on("store_vice_city"));
+        assert_eq!(Settings::load(&ini).get("store_version"), crate::settings::STORE_VERSION);
+        // Turned off after that: stays off.
+        let mut later = Settings::parse(&format!("store_ultimate = off\r\nstore_version = {}\r\n", crate::settings::STORE_VERSION));
+        store_on_once(&mut later, &ini);
+        assert!(!later.on("store_ultimate"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn the_old_light_distances_go_back_once() {
         let d = scratch("distances");
@@ -2204,8 +2349,10 @@ mod tests {
                 .map(|(_, v)| v)
         };
 
-        // Unchecked toggles + empty text field: CLANCY_OWNED is not set.
+        // Unchecked toggles (on by default since 2.0) + empty text field: CLANCY_OWNED is not set.
         let mut s = Settings::default();
+        s.set("store_ultimate", "off");
+        s.set("store_vice_city", "off");
         assert_eq!(owned_env(&s), None);
 
         // Ultimate Edition toggle alone.

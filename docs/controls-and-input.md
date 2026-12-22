@@ -178,5 +178,15 @@ Enhanced `clancy.exe` loads `.dll` and `.asi` mods natively at startup — no `x
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Clancy\mods\`.
 3. **Z-ROX Controller Hold (`CLANCY_TRAINER=1`):** When `CLANCY_TRAINER=1` is set, `clancy.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:CLANCY_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+5. Load order: every `.dll` first, then every `.asi`, each in file name order. An `.asi` that fails with Windows error 126 or 127 (a module it imports is not loaded yet) is tried a second time after the others, and a mod that another mod already loaded is not loaded again (the log says `already loaded by <mod>`). A mod is reported as not loaded only if it is not in the game at the end. `CLANCY_MODS_LEGACY_ORDER=1` restores the plain file name order with one try each.
+
+### VISE scripts and plugins
+
+VISE (a script and plugin host for the game) runs from **`Clancy\mods\vise\`**, without its `xinput1_4.dll`: clancy starts it itself, after the mods above and just before the game starts.
+
+1. Put VISE's `vise_core.dll`, `ViceHook.dll`, `vise-bundle.json`, `profiles\`, `plugins\` and `scripts\` in `Clancy\mods\vise\` (not in `mods\` itself, and without `xinput1_4.dll`).
+2. VISE plugins (`.asi`) go in `mods\vise\plugins\`, Luau scripts (`.luau`) in `mods\vise\scripts\`; VISE loads them, not clancy's loader.
+3. The log says `VISE: active after N ms, P plugins loaded`; VISE's own log is `mods\vise\vise.log`. `CLANCY_VISE=0` keeps VISE out for a run.
+4. A Kerosene install in `mods\` keeps its own `ViceHook.dll`: VISE then leaves that name to it, and only VISE plugins that need VISE's own `ViceHook.dll` do not load (`vise.log` names them).
 
 The launcher's **Mods** page (1.7.6 and later) lists the mods of `Clancy\mods\`, `Clancy\bin\mods\` and `%LOCALAPPDATA%\clancy\mods\`, turns each on or off (a mod turned off is renamed to `<name>.off`, which the loader skips), turns all of them off (**Load mods**, the same as `CLANCY_NO_MODS=1`), and shows a mod the last game could not load with its Windows error.
