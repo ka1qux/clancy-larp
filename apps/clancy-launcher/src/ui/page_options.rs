@@ -15,7 +15,7 @@ pub(super) const NEURAL: &str = "neural_rendering";
 /// Whether an option of F10 is a row of the game options (not one the launcher's own pages choose,
 /// `managed`, nor the distances and the crowd, which Graphics draws as rows of their own).
 pub(super) fn shown_in_f10(managed: &[&str], o: &options::Opt) -> bool {
-    !managed.contains(&o.key.as_str()) && !options::DISTANCES.contains(&o.key.as_str()) && !options::POPULATION.contains(&o.key.as_str())
+    !managed.contains(&o.key.as_str()) && !options::DISTANCES.contains(&o.key.as_str()) && !options::POPULATION.contains(&o.key.as_str()) && o.key != options::GI_AFTER_ULTRA
 }
 
 impl App {
@@ -286,6 +286,15 @@ impl App {
         }
     }
 
+
+    /// The global illumination after ultra, under the ultra quality: F10's row, with the launcher's
+    /// title and note; nothing where this clancy.exe's catalogue has no such row.
+    pub(super) fn gi_after_ultra(&mut self, ui: &mut egui::Ui) {
+        let Ok((cat, files)) = self.options_ready(ui) else { return };
+        let Some(opt) = cat.tabs.iter().flat_map(|t| &t.sections).flat_map(|s| &s.opts).find(|o| o.key == options::GI_AFTER_ULTRA) else { return };
+        let note = (self.t("gi_after_ultra_note"), self.more_of("gi_after_ultra_note"));
+        self.option_row(ui, &files, opt, Some(self.t("gi_after_ultra")), Some(note));
+    }
 
     /// Graphics' distance sliders: the game's own options, live while it runs.
     pub(super) fn distances(&mut self, ui: &mut egui::Ui) {
