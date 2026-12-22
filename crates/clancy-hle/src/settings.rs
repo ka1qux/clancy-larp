@@ -1965,6 +1965,8 @@ unsafe fn hand_over(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    // The frame-rate cap handed over, for the frame clock ([`clancy_gpu::frame::setting_rate`]).
+    let mut cap = None;
     let raise = TEXTURE_DISTANCE_WAITING.swap(false, Ordering::AcqRel);
     let mut raised = None;
     for o in &mut s.opts {
@@ -2000,6 +2002,9 @@ unsafe fn hand_over(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+            if o.def.key == "frame_rate" {
+                cap = Some(v as u32);
+            }
         }
     }
     QUEUED.store(false, Ordering::Release);
@@ -2018,6 +2023,11 @@ unsafe fn hand_over(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
+    if let Some(rate) = cap {
+        // The clock follows the cap at once: the title's own requests for its interval after a
+        // change in the world came out as 33.3 ms (the cap of 30 it had) and the game stayed at 30.
+        clancy_gpu::frame::setting_rate(rate);
+    }
     if let Some(v) = raised {
         texture_distance_said(v);
     }
@@ -2052,7 +2062,7 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use clancy_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
@@ -2330,6 +2340,115 @@ mod tests {
         scale.store(0.25f32.to_bits(), Ordering::Relaxed);
         frame();
         assert_eq!(held(), 0.25);
+    }
+
+    /// The block the fake manager's set ([`fake_set_cap`]) was given, as its frame-rate cap
+    /// (`u32::MAX`: none yet).
+    static CAP_GIVEN: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    /// The title's set as it takes a change: the cap of the block it is given is kept.
+    extern "system" fn fake_set_cap(_manager: usize, block: usize) -> u8 {
+        let cap = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("setting exists");
+        // SAFETY: the block `hand_over` made, BLOCK_SIZE bytes.
+        let given = unsafe { get(block as *const u8, cap.target) };
+        CAP_GIVEN.store(given.map_or(u32::MAX, |v| v as u32), Ordering::Relaxed);
+        1
+    }
+
+    /// The frame-rate cap chosen in F10 while the game runs (the owner's smoke test of 22/12:
+    /// the default 30, 120 chosen, the game stayed at 30): at once it is handed to the title's set
+    /// with its number, the title's apply of that block keeps it (ours goes in, not the default's
+    /// 30), the file F10 wrote holds it, and the next start reads it back and puts it in over a
+    /// title that holds 30. Each value of the option, and the way back to default.
+    #[test]
+    fn the_cap_chosen_in_f10_is_handed_over_applied_and_kept_for_the_next_start() {
+        use clancy_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set_cap as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice()).as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        let cap = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("setting exists");
+        let choice = |text: &str| cap.choices.iter().position(|c| c.text == text).expect("a choice of it");
+        // The title applies a block as it did: the block of the title holding `title`, ours in.
+        let apply = |opt: Opt, title: f64| {
+            install(vec![opt], None);
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            let after = unsafe {
+                put(block, cap.target, title);
+                applying(block);
+                get(block, cap.target)
+            };
+            state().take();
+            after
+        };
+
+        for (text, value) in [("60", 60.0), ("120", 120.0), ("240", 240.0), ("40", 40.0), ("30", 30.0)] {
+            // The game runs at the default: the cap 30 is in the manager's current block.
+            // SAFETY: our manager's current block, BLOCK_SIZE bytes from +16.
+            unsafe { put((at + 16) as *mut u8, cap.target, 30.0) };
+            let mut opt = Opt { def: cap, wanted: None, running: None, queued: None, title: Some(30.0), env: None };
+            opt.title = Some(30.0);
+            install(vec![opt], Some(m));
+            CAP_GIVEN.store(u32::MAX, Ordering::Relaxed);
+            QUEUED.store(false, Ordering::Release);
+            // F10: the row to `text`.
+            {
+                let mut guard = state();
+                menu::change(guard.as_mut().unwrap(), 0, Some(choice(text)));
+            }
+            assert!(QUEUED.load(Ordering::Acquire), "{text}: waits for the manager's condition");
+            // SAFETY: our manager, laid out as `m` says.
+            unsafe { asking(at) };
+            assert_eq!(CAP_GIVEN.load(Ordering::Relaxed), value as u32, "{text}: what the title's set was given");
+            assert!(!QUEUED.load(Ordering::Acquire), "{text}: handed over");
+            // What the title then applies: the cap chosen, over the 30 of the block.
+            let (running, written, file) = {
+                let guard = state();
+                let s = guard.as_ref().unwrap();
+                (s.opts[0].running, s.opts[0].written(), s.file.text())
+            };
+            assert_eq!((running, written), (Some(choice(text)), Some(value)), "{text}");
+            let kept = Opt { def: cap, wanted: running, running, queued: None, title: None, env: None };
+            assert_eq!(apply(kept, 30.0), Some(value), "{text}: the title's apply keeps the cap");
+            // Reopened: the file F10 wrote says it, and the start puts it in over the title's 30.
+            let reread = file::File::parse(&file);
+            let line = reread.entries().find(|e| e.key == "frame_rate").expect("F10 wrote the line");
+            assert_eq!(line.value, text, "{text}: the file");
+            let pick = parse(cap, line.value).expect("a value of the option");
+            assert_eq!(pick, Some(choice(text)));
+            let start = Opt { def: cap, wanted: pick, running: pick, queued: None, title: None, env: None };
+            assert_eq!(start.written(), Some(value), "{text}: the next start");
+            assert_eq!(apply(start, 30.0), Some(value), "{text}: the next start's apply");
+        }
+
+        // The way back: F10 to default is the layer's 30, not the title's saved value.
+        // SAFETY: our manager's current block, BLOCK_SIZE bytes from +16.
+        unsafe { put((at + 16) as *mut u8, cap.target, 120.0) };
+        let opt = Opt { def: cap, wanted: Some(choice("120")), running: Some(choice("120")), queued: None, title: Some(60.0), env: None };
+        install(vec![opt], Some(m));
+        CAP_GIVEN.store(u32::MAX, Ordering::Relaxed);
+        {
+            let mut guard = state();
+            menu::change(guard.as_mut().unwrap(), 0, None);
+        }
+        // SAFETY: our manager, laid out as `m` says.
+        unsafe { asking(at) };
+        assert_eq!(CAP_GIVEN.load(Ordering::Relaxed), 30, "default is 30, not the title's 60");
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:

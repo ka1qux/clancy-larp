@@ -231,24 +231,51 @@ static REQUESTED_US: AtomicU64 = AtomicU64::new(0);
 /// menu's or `settings.ini`'s `frame_rate`), 0 before any.
 static SETTING_RATE: AtomicU32 = AtomicU32::new(0);
 
-/// A cap other than the title's own 30 or 60 frames a second (40, 120, 240),
-/// if one is asked for: `CLANCY_FRAME_RATE` when set (it fixes the setting),
-/// else the settings' `frame_rate`.
-fn override_rate() -> Option<u32> {
+/// When the settings' cap last changed while the title ran (the F10 menu's change; not the first
+/// apply), for [`CHANGE_WINDOW`].
+static CHANGED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long after a change of the cap what the title asks for is taken as asked for the new cap.
+/// The title's requests that follow its settings' apply came out of the title as they were
+/// before the change (a cap of 30 moved to 120 in F10 was asked 33.3 ms again and the game stayed
+/// at 30: the log of a smoke test, 22/12), and a change of the cap is no time for a 30 Hz sequence.
+const CHANGE_WINDOW: Duration = Duration::from_secs(5);
+
+/// The cap the clock follows: `CLANCY_FRAME_RATE` when set (it fixes the setting), else the
+/// settings' `frame_rate` (0 before any apply).
+fn rate_in_force() -> u32 {
     std::env::var("CLANCY_FRAME_RATE")
         .ok()
         .and_then(|rate| rate.trim().parse::<u32>().ok())
-        .or_else(|| Some(SETTING_RATE.load(Ordering::Relaxed)))
-        .filter(|rate| (31..=1000).contains(rate))
+        .unwrap_or_else(|| SETTING_RATE.load(Ordering::Relaxed))
+}
+
+/// Whether the cap changed in the last [`CHANGE_WINDOW`].
+fn changed_lately() -> bool {
+    CHANGED_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < CHANGE_WINDOW)
 }
 
 /// The clock's interval for a requested one. The title still requests a
 /// 60 Hz device clock with a 40, 120 or 240 setting; requests for longer intervals,
 /// such as a 30 Hz sequence, are kept.
 fn selected_interval(interval: Duration) -> Duration {
-    override_rate()
-        .filter(|_| interval <= SIXTIETH)
-        .map_or(interval, |rate| Duration::from_secs(1) / rate)
+    selected_for(interval, rate_in_force(), changed_lately())
+}
+
+/// [`selected_interval`] for a cap of `rate` frames a second (0: none known), `changed` being
+/// that the cap changed lately ([`CHANGE_WINDOW`]):
+/// - just changed, the clock is the cap's own, 30 to 1000 (a request of the title's, longer or
+///   shorter, says what the cap was before);
+/// - else a cap other than the title's own 30 or 60 (31 to 1000) takes the place of a request of
+///   a 60 Hz clock; a longer request is kept.
+fn selected_for(interval: Duration, rate: u32, changed: bool) -> Duration {
+    if changed && (30..=1000).contains(&rate) {
+        return Duration::from_secs(1) / rate;
+    }
+    if (31..=1000).contains(&rate) && interval <= SIXTIETH {
+        return Duration::from_secs(1) / rate;
+    }
+    interval
 }
 
 /// The clock runs at `interval` from now, after the last tick handed out.
@@ -262,8 +289,13 @@ fn start_clock(interval: Duration) {
 /// clock whatever its cap, so a cap of 120 or 240 takes effect here: the
 /// clock is set again from the interval the title asked for.
 pub fn setting_rate(rate: u32) {
-    if SETTING_RATE.swap(rate, Ordering::Relaxed) == rate {
+    let before = SETTING_RATE.swap(rate, Ordering::Relaxed);
+    if before == rate {
         return;
+    }
+    if before != 0 {
+        // A change while the title runs, not its first apply.
+        *CHANGED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
     let requested = REQUESTED_US.load(Ordering::Relaxed);
     if requested == 0 {
@@ -482,6 +514,107 @@ mod tests {
         assert_eq!(mode_of(Some("adaptive"), Some("1")), Mode::Adaptive);
         assert_eq!(mode_of(Some("off"), Some("1")), Mode::Off);
         assert_eq!(mode_of(Some("even"), Some("0")), Mode::Even);
+    }
+
+    const THIRTY: Duration = Duration::from_micros(33_333);
+
+    /// The clock's interval for the title's request, at a cap, with the cap settled or just changed.
+    #[test]
+    fn a_cap_above_30_takes_the_place_of_the_titles_60_hz_request_and_keeps_a_30_hz_one() {
+        let tick = |rate: u32| Duration::from_secs(1) / rate;
+        // Settled (as before): 40, 60, 120 and 240 replace a 60 Hz request, 30 leaves it alone ...
+        for rate in [40, 60, 120, 240] {
+            assert_eq!(selected_for(SIXTIETH, rate, false), tick(rate), "{rate}");
+        }
+        assert_eq!(selected_for(SIXTIETH, 30, false), SIXTIETH);
+        // ... and a request of 30 Hz (a sequence) is kept at any cap.
+        for rate in [30, 60, 120, 240] {
+            assert_eq!(selected_for(THIRTY, rate, false), THIRTY, "{rate}");
+        }
+        // A variable's cap goes to 1000.
+        assert_eq!(selected_for(SIXTIETH, 1000, false), Duration::from_millis(1));
+        // No cap known yet: the title's own.
+        assert_eq!(selected_for(SIXTIETH, 0, true), SIXTIETH);
+        assert_eq!(selected_for(THIRTY, 0, false), THIRTY);
+    }
+
+    #[test]
+    fn a_cap_just_changed_is_the_clock_whatever_the_title_asked_before_it() {
+        // 30 moved to 60, 120 or 240 in F10: the title's 33.3 ms (what 30 asked) is no 30 Hz
+        // sequence but the cap before this one.
+        for rate in [40, 60, 120, 240] {
+            assert_eq!(selected_for(THIRTY, rate, true), Duration::from_secs(1) / rate, "30 to {rate}");
+        }
+        // 120 moved back to 30: the title's 60 Hz request is the cap before.
+        assert_eq!(selected_for(SIXTIETH, 30, true), Duration::from_secs(1) / 30);
+        assert_eq!(selected_for(SIXTIETH, 60, true), Duration::from_secs(1) / 60);
+        // A cap under 30 (a variable can say it) is the title's own.
+        assert_eq!(selected_for(THIRTY, 24, true), THIRTY);
+    }
+
+    /// The title's frame clock across a cap changed in F10 while it runs (the owner's smoke test of
+    /// 22/12: default 30 in the world, 120 chosen in F10, the game stayed at 30): the clock follows
+    /// at once, keeps the cap when the title asks for its interval again, and a start with the cap
+    /// already in the settings gives the same. One test: the clock and the rates are the process's.
+    #[test]
+    fn the_cap_changed_in_f10_takes_effect_at_once_and_stays() {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("CLANCY_FRAME_RATE").is_some() {
+            return; // the variable fixes the cap: nothing to change in F10
+        }
+        let reset = || {
+            SETTING_RATE.store(0, Ordering::Relaxed);
+            REQUESTED_US.store(0, Ordering::Relaxed);
+            *CHANGED_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *clock() = None;
+        };
+        // The title asks for its interval: what `set_interval` takes (the device and output unused).
+        let asks = |us: u32| {
+            assert_eq!(set_interval(std::ptr::null(), std::ptr::null(), us, 0, 0), S_OK);
+        };
+        let at = |fps: f32| {
+            let now = cap_fps();
+            assert!((now - fps).abs() < fps * 0.01, "the clock runs at {now}, not {fps}");
+        };
+
+        // A start at the default: the apply puts in 30, the title asks 33.3 ms.
+        reset();
+        setting_rate(30);
+        asks(33_333);
+        at(30.0);
+        // In the world, F10 to 120: the clock follows at once ...
+        setting_rate(120);
+        at(120.0);
+        // ... the title asks for its interval again, the old 33.3 ms (or a 60 Hz clock) ...
+        asks(33_333);
+        at(120.0);
+        asks(16_667);
+        at(120.0);
+        // ... and the cap goes on to 60, 240 and back to 30.
+        for (rate, fps) in [(60, 60.0), (240, 240.0), (40, 40.0), (30, 30.0)] {
+            setting_rate(rate);
+            at(fps);
+            asks(33_333);
+            at(fps);
+        }
+        // 120 to 30 where the title had asked for a 60 Hz clock.
+        reset();
+        setting_rate(120);
+        asks(16_667);
+        at(120.0);
+        setting_rate(30);
+        at(30.0);
+        asks(16_667);
+        at(30.0);
+
+        // Reopened with 120 in the settings (what F10 wrote): the title's apply puts it in first,
+        // then asks for its 60 Hz clock.
+        reset();
+        setting_rate(120);
+        asks(16_667);
+        at(120.0);
+        reset();
     }
 
     #[test]
