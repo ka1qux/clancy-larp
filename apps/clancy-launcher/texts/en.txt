@@ -73,6 +73,7 @@ bench_running = Benchmark running: {0}. The game opens and closes by itself.
 bench_scene = Scene
 bench_scene_not_yet = The default scene is not available yet. Choose "My save" under Scene.
 bench_scene_note = The default scene is the same on every PC, so results compare; your save measures where you are.
+bench_scene_player = with your graphics options
 bench_stopped = Benchmark stopped.
 bench_target = Target
 bench_target_note = The frame rate the automatic configuration aims at. Frame generation is never turned on for it.

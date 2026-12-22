@@ -73,6 +73,7 @@ bench_running = 基准测试运行中：{0}。游戏会自行打开和关闭。
 bench_scene = 场景
 bench_scene_not_yet = 默认场景尚不可用。请在“场景”中选择“我的存档”。
 bench_scene_note = 默认场景在每台电脑上都相同，因此结果可以比较；你的存档测量的是你所在的位置。
+bench_scene_player = 使用你的图形选项
 bench_stopped = 基准测试已停止。
 bench_target = 目标
 bench_target_note = 自动配置追求的帧率。为此绝不会开启帧生成。

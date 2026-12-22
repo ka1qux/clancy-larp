@@ -73,6 +73,7 @@ bench_running = Benchmark in corso: {0}. Il gioco si apre e si chiude da solo.
 bench_scene = Scena
 bench_scene_not_yet = La scena predefinita non è ancora disponibile. Scegli "Il mio salvataggio" in Scena.
 bench_scene_note = La scena predefinita è la stessa su ogni PC, quindi i risultati si confrontano; il tuo salvataggio misura dove ti trovi.
+bench_scene_player = con le tue opzioni grafiche
 bench_stopped = Benchmark fermato.
 bench_target = Obiettivo
 bench_target_note = La frequenza di fotogrammi a cui punta la configurazione automatica. La generazione di fotogrammi non viene mai attivata per raggiungerla.

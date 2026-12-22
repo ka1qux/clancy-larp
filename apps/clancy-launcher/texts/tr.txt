@@ -73,6 +73,7 @@ bench_running = Benchmark çalışıyor: {0}. Oyun kendi kendine açılıp kapan
 bench_scene = Sahne
 bench_scene_not_yet = Varsayılan sahne henüz mevcut değil. Sahne bölümünde "Kendi kaydım"ı seç.
 bench_scene_note = Varsayılan sahne her bilgisayarda aynıdır, bu yüzden sonuçlar karşılaştırılabilir; kendi kaydın bulunduğun yeri ölçer.
+bench_scene_player = senin grafik seçeneklerinle
 bench_stopped = Benchmark durduruldu.
 bench_target = Hedef
 bench_target_note = Otomatik yapılandırmanın hedeflediği kare hızı. Bunun için kare üretimi asla açılmaz.

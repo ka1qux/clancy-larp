@@ -73,6 +73,7 @@ bench_running = Benchmark läuft: {0}. Das Spiel öffnet und schließt sich selb
 bench_scene = Szene
 bench_scene_not_yet = Die Standardszene ist noch nicht verfügbar. Wähle unter Szene „Mein Spielstand“.
 bench_scene_note = Die Standardszene ist auf jedem PC gleich, so lassen sich Ergebnisse vergleichen; dein Spielstand misst dort, wo du bist.
+bench_scene_player = mit deinen Grafikoptionen
 bench_stopped = Benchmark gestoppt.
 bench_target = Ziel
 bench_target_note = Die Bildrate, die die automatische Konfiguration anstrebt. Frame-Generierung wird dafür nie eingeschaltet.

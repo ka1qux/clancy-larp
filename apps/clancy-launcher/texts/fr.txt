@@ -73,6 +73,7 @@ bench_running = Benchmark en cours : {0}. Le jeu s'ouvre et se ferme tout seul.
 bench_scene = Scène
 bench_scene_not_yet = La scène par défaut n'est pas encore disponible. Choisissez « Ma sauvegarde » dans Scène.
 bench_scene_note = La scène par défaut est la même sur tous les PC, les résultats se comparent donc ; votre sauvegarde mesure là où vous êtes.
+bench_scene_player = avec vos options graphiques
 bench_stopped = Benchmark arrêté.
 bench_target = Objectif
 bench_target_note = La fréquence d'images visée par la configuration automatique. La génération d'images n'est jamais activée pour l'atteindre.

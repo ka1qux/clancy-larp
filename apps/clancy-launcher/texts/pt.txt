@@ -73,6 +73,7 @@ bench_running = Benchmark rodando: {0}. O jogo abre e fecha sozinho.
 bench_scene = Cena
 bench_scene_not_yet = A cena padrão ainda não está disponível. Escolha "Meu save" em Cena.
 bench_scene_note = A cena padrão é a mesma em todo PC, então os resultados se comparam; o seu save mede onde você está.
+bench_scene_player = com as suas opções gráficas
 bench_stopped = Benchmark parado.
 bench_target = Meta
 bench_target_note = A taxa de quadros que a configuração automática busca. A geração de quadros nunca é ligada para isso.

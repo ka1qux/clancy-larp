@@ -159,8 +159,12 @@ impl App {
             (Some(&by), Some(&mode)) if by != "off" => format!("{} {mode}", by.to_uppercase()),
             _ => self.t("v_game_taa").to_owned(),
         };
-        let place = self.t(if scene { "v_scene_default" } else { "v_scene_save" });
-        let with = [ran.get("resolution").copied().unwrap_or("?"), &upscaler, place].join(" · ");
+        // The default scene measured with the player's own graphics options (`scene_options player`).
+        let mut place = self.t(if scene { "v_scene_default" } else { "v_scene_save" }).to_owned();
+        if result.get("scene_options") == Some("player") {
+            place = format!("{place} ({})", self.t("bench_scene_player"));
+        }
+        let with = [ran.get("resolution").copied().unwrap_or("?"), &upscaler, &place].join(" · ");
         banner(ui, &format!("{}\n{with}", fmt(self.t("bench_figures"), &[&avg, &low, &p99, &card])), false);
         if let Some(code) = result.get("share_code") {
             ui.horizontal_wrapped(|ui| {
@@ -271,7 +275,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| app.draw_page(ui));
             out.textures_delta.clear();
         };
-        let result = match bench::read_printed("format\tclancy-benchmark\nversion\t1\nstatus\tok\nfps_avg\t47.3\nfps_p1_low\t31\nframe_ms_p99\t29.8\ncard_ms_avg\t17.2\nresolution\t2560x1440\nconfig.upscaler\tfsr\nconfig.upscaler_mode\tquality\nshare_code\tCLB1-abc\n") {
+        let result = match bench::read_printed("format\tclancy-benchmark\nversion\t1\nstatus\tok\nfps_avg\t47.3\nfps_p1_low\t31\nframe_ms_p99\t29.8\ncard_ms_avg\t17.2\nresolution\t2560x1440\nconfig.upscaler\tfsr\nconfig.upscaler_mode\tquality\nscene_options\tplayer\nshare_code\tCLB1-abc\n") {
             Some(bench::Printed::Result(r, _)) => r,
             other => panic!("{other:?}"),
         };

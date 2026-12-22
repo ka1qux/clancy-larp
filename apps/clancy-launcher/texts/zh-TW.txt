@@ -73,6 +73,7 @@ bench_running = 效能測試執行中：{0}。遊戲會自行開啟和關閉。
 bench_scene = 場景
 bench_scene_not_yet = 預設場景尚未提供。請在「場景」中選擇「我的存檔」。
 bench_scene_note = 預設場景在每台電腦上都相同，因此結果可以比較；你的存檔測量的是你所在的位置。
+bench_scene_player = 使用你的圖形選項
 bench_stopped = 效能測試已停止。
 bench_target = 目標
 bench_target_note = 自動設定追求的影格率。為此絕不會開啟畫格生成。
