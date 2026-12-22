@@ -676,6 +676,7 @@
         "setting.start_reason.title_denoisers": "title denoiser patches are applied once at startup before the title runs",
         "setting.start_reason.ultrawide_menus": "the game lays its interface out once, at start",
         "setting.start_reason.upload_buffers": "host GPU upload buffers are chosen once at device startup",
+        "setting.start_reason.upscaler_amd": "on AMD cards the title's frame reset for this change was followed by the card's removal; FSR and DittoSR change among themselves at once",
         "setting.start_reason.upscaler_own": "a change to or from the title's own upscaler (off, or one this PC does not have) takes the title's frame reset, which crashed it; DLSS, FSR and DittoSR change among themselves at once",
         "setting.start_reason.upscaler_reset": "the title's frame reset for a change while it runs crashed it",
         "setting.start_reason.weather_fix": "the hook is installed once before the title starts",

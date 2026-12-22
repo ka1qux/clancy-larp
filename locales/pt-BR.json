@@ -675,6 +675,7 @@
         "setting.start_reason.title_denoisers": "os patches dos denoisers do título são aplicados uma vez na inicialização antes de o título rodar",
         "setting.start_reason.ultrawide_menus": "o jogo monta a sua interface uma vez, ao iniciar",
         "setting.start_reason.upload_buffers": "os buffers de upload da GPU do host são escolhidos uma vez na inicialização do dispositivo",
+        "setting.start_reason.upscaler_amd": "em placas AMD, o reinício de quadros do jogo para esta troca foi seguido pela perda da placa de vídeo; FSR e DittoSR trocam entre si na hora",
         "setting.start_reason.upscaler_own": "trocar para o upscaler do próprio jogo ou sair dele (desligado, ou um que este PC não tem) exige o reinício de quadros do jogo, que travou o jogo; DLSS, FSR e DittoSR trocam entre si na hora",
         "setting.start_reason.upscaler_reset": "o reinício de quadros que a troca durante o jogo exige travou o jogo",
         "setting.start_reason.weather_fix": "o hook é instalado uma vez antes de iniciar o título",

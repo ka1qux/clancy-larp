@@ -260,6 +260,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
         clancy_game::settings::UPSCALER_AT_START => "setting.start_reason.upscaler_reset",
         clancy_game::settings::UPSCALER_OWN_AT_START => "setting.start_reason.upscaler_own",
+        clancy_game::settings::UPSCALER_AMD_AT_START => "setting.start_reason.upscaler_amd",
         clancy_game::settings::SHADOW_TEXTURE_AT_START => "setting.start_reason.shadow_texture",
         clancy_game::settings::FSR4_MODEL_AT_START => "setting.start_reason.fsr4_model",
         _ => return None,
@@ -508,6 +509,16 @@ mod tests {
             let expected =
                 clancy_core::i18n::format("menu.effect.start", &[&clancy_core::i18n::text(key)]);
             assert_eq!(when_localized(When::Start(why)), expected, "{why}");
+        }
+    }
+
+    /// The reasons the menu gives for the upscaler rows by itself (`Opt::when_to`), not in the
+    /// table, have their sentence too.
+    #[test]
+    fn the_upscaler_rows_own_start_reasons_have_a_localised_sentence() {
+        for why in [clancy_game::settings::UPSCALER_OWN_AT_START, clancy_game::settings::UPSCALER_AMD_AT_START] {
+            let key = start_reason_key(why).unwrap_or_else(|| panic!("no locale key for start reason: {why}"));
+            assert!(clancy_core::i18n::lookup(key).is_some(), "{key}");
         }
     }
 }

@@ -679,6 +679,7 @@
         "setting.start_reason.title_denoisers": "les correctifs du débruiteur du titre sont appliqués une seule fois au démarrage avant son exécution",
         "setting.start_reason.ultrawide_menus": "le jeu dispose son interface une seule fois, au démarrage",
         "setting.start_reason.upload_buffers": "les tampons de transmission GPU de l'hôte sont choisis une fois à l'initialisation de l'appareil",
+        "setting.start_reason.upscaler_amd": "sur les cartes AMD, la réinitialisation d'image du jeu pour ce changement a été suivie de la perte de la carte graphique ; FSR et DittoSR changent entre eux aussitôt",
         "setting.start_reason.upscaler_own": "passer à l'upscaler propre au jeu ou le quitter (désactivé, ou un que ce PC n'a pas) exige la réinitialisation d'image du jeu, qui l'a fait planter ; DLSS, FSR et DittoSR changent entre eux aussitôt",
         "setting.start_reason.upscaler_reset": "la réinitialisation d'image qu'exige le changement en cours de partie a fait planter le jeu",
         "setting.start_reason.weather_fix": "le hook est installé une fois avant le démarrage du titre",

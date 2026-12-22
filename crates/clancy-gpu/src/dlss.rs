@@ -273,7 +273,58 @@ pub fn live_change() -> bool {
 /// ([`pass_states_guarded`]). The request is then raised only while the
 /// title is steady ([`render_frame_begins`]).
 pub fn reset_live() -> bool {
+    reset_could_be_live() && !amd_reset_at_start()
+}
+
+/// [`reset_live`] but for [`amd_reset_at_start`].
+fn reset_could_be_live() -> bool {
     live_mode() == Live::All && WATCH.get().is_some() && PASS_GUARDED.load(Relaxed) && live()
+}
+
+/// Whether the changes that take the title's frame reset (the mode, to or from the title's own
+/// upscaler, to or from XeSS) wait for the next start because the card is AMD's
+/// (`CLANCY_AMD_UPSCALER_AT_START`), where they would otherwise be made while the title runs
+/// ([`reset_live`]). For the settings menu, which says why.
+pub fn reset_held_on_amd() -> bool {
+    reset_could_be_live() && amd_reset_at_start()
+}
+
+/// `CLANCY_AMD_UPSCALER_AT_START` (on unless `0`, `off`, `false` or `no`): on an AMD card a change
+/// of the upscaler that takes the title's frame reset waits for the next start. In players' logs,
+/// 5 of 9 removals of the device on AMD cards came 1 to 3 s after such a change was taken at the
+/// title's frame reset while it ran. A change between FSR and DittoSR at the same render size
+/// needs no reset ([`in_place`]) and is still made at once. Other makers' cards are not held.
+fn amd_reset_at_start() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    amd_host()
+        && *ON.get_or_init(|| {
+            let on = amd_hold_asked(std::env::var_os("CLANCY_AMD_UPSCALER_AT_START").as_deref());
+            if on {
+                tracing::info!(
+                    "upscaler: on this AMD card a change of the mode, or to or from the title's own upscaler or XeSS, \
+                     waits for the next start (CLANCY_AMD_UPSCALER_AT_START)"
+                );
+            }
+            on
+        })
+}
+
+/// Whether the host's card is AMD's, by its real vendor id; `false` until the host's device is made.
+fn amd_host() -> bool {
+    static AMD: OnceLock<bool> = OnceLock::new();
+    if let Some(&amd) = AMD.get() {
+        return amd;
+    }
+    match crate::host::host_if_initialized() {
+        Some(h) => *AMD.get_or_init(|| h.is_amd()),
+        None => false,
+    }
+}
+
+/// A `CLANCY_AMD_UPSCALER_AT_START` value: off for `0`, `off`, `false` or `no`, on otherwise.
+fn amd_hold_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    clancy_core::switch::word_in("CLANCY_AMD_UPSCALER_AT_START", value, &["0", "off", "false", "no", "1", "on", "true", "yes"])
+        .is_none_or(|w| !["0", "off", "false", "no"].iter().any(|off| off.eq_ignore_ascii_case(w)))
 }
 
 /// Addresses in the title's image of what is said at each frame reset
@@ -3448,8 +3499,32 @@ pub(crate) fn report(frames: f64) {
 mod live_change_tests {
     use super::{
         DITTO, DLSS, FSR, Live, NOT_TAKEN, OWN, PLAY_GAP_MS, PLAY_SETTLE_MS, TitleState, UPSCALER_SHIFT, Unsteady,
-        in_place, in_play, parse_live, unsteady,
+        amd_hold_asked, in_place, in_play, parse_live, unsteady,
     };
+
+    /// `CLANCY_AMD_UPSCALER_AT_START` is on unless an off word says otherwise.
+    #[test]
+    fn the_amd_hold_is_on_unless_said_off() {
+        let at = |v: &str| amd_hold_asked(Some(std::ffi::OsStr::new(v)));
+        assert!(amd_hold_asked(None));
+        for on in ["", "1", "on", " YES ", "true", "what"] {
+            assert!(at(on), "{on:?}");
+        }
+        for off in ["0", "off", " Off ", "false", "no"] {
+            assert!(!at(off), "{off:?}");
+        }
+    }
+
+    /// FSR and DittoSR at the same scale still change in place, so the AMD hold leaves them live;
+    /// a change of scale, or to or from the title's own or XeSS, takes the reset the hold defers.
+    #[test]
+    fn the_amd_hold_leaves_fsr_and_dittosr_live() {
+        let at = |u: u32, scale: f32| u64::from(scale.to_bits()) | u64::from(u) << UPSCALER_SHIFT;
+        assert!(in_place(at(FSR, 0.5), at(DITTO, 0.5)));
+        assert!(!in_place(at(FSR, 0.5), at(FSR, 2.0 / 3.0)), "the mode");
+        assert!(!in_place(at(FSR, 0.5), at(OWN, 0.5)), "to the title's own");
+        assert!(!in_place(at(FSR, 0.5), at(super::XESS, 0.5)), "to XeSS");
+    }
 
     #[test]
     fn every_change_is_live_by_default_the_upscalers_alone_or_none_when_asked() {

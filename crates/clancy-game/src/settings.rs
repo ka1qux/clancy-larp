@@ -255,6 +255,13 @@ pub const UPSCALER_AT_START: &str = "the title's frame reset for a change while 
 /// is the title's own.
 pub const UPSCALER_OWN_AT_START: &str = "a change to or from the title's own upscaler (off, or one this PC does not have) takes the title's frame reset, which crashed it; DLSS, FSR and DittoSR change among themselves at once";
 
+/// Why, on an AMD card, a change of the upscaler that takes the title's frame reset (the mode, to
+/// or from the title's own upscaler, to or from XeSS) waits for the next start
+/// (`clancy_gpu::dlss::reset_held_on_amd`, `CLANCY_AMD_UPSCALER_AT_START`): in players' logs, 5 of
+/// 9 removals of the device on AMD cards came 1 to 3 s after such a change. FSR and DittoSR at the
+/// same mode still change at once.
+pub const UPSCALER_AMD_AT_START: &str = "on AMD cards the title's frame reset for this change was followed by the card's removal; FSR and DittoSR change among themselves at once";
+
 /// Why the see-through tinted shadows, the long shadows and the particle
 /// shadows wait for the next start. Each frame the shadow pass (+0x7b4fc0)
 /// sets a flag from the settings (+0x7b57c0) and, when set, reads a
