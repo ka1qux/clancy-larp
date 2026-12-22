@@ -145,7 +145,7 @@ impl Target {
             Target::DlssStabilise => Some("off"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("0.2"),
+            Target::Sharpening => Some("0.5"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),

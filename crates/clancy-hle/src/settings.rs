@@ -741,7 +741,7 @@ fn ours(target: Target, value: Option<f64>) {
         // Native size as Series S too (1.9): it ran at 1080p and 1440p, on 8 and 16 GB; the
         // launcher goes back to quality after a stop at boot there (+0x2219650).
         Target::UpscalerScale => clancy_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => clancy_gpu::sharpen::ask(value.unwrap_or(0.2)),
+        Target::Sharpening => clancy_gpu::sharpen::ask(value.unwrap_or(clancy_gpu::sharpen::DEFAULT)),
         Target::Exposure => clancy_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => clancy_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => clancy_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
@@ -2465,6 +2465,20 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
+    }
+
+    #[test]
+    fn the_sharpening_left_at_default_is_the_one_strength_the_menu_the_layer_and_the_file_name() {
+        let def = SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").expect("the option is there");
+        let default = clancy_gpu::sharpen::DEFAULT;
+        // The text the menu and the catalogue show for the default, and a value the file takes.
+        assert_eq!(def.target.layer_default(), Some(default.to_string().as_str()));
+        assert!(def.choices.iter().any(|c| c.value == default && c.text == default.to_string()));
+        // What the layer asks when nothing was chosen.
+        super::ours(Target::Sharpening, Some(0.0));
+        assert_eq!(clancy_gpu::sharpen::strength(), 0.0);
+        super::ours(Target::Sharpening, None);
+        assert_eq!(f64::from(clancy_gpu::sharpen::strength()), default);
     }
 
     #[test]
