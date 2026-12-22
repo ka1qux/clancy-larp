@@ -1073,7 +1073,10 @@ code came from:
   upscaler and the stop after repeated refusals. Rewritten here as
   crates/clancy-gpu/src/nrnet.rs (CLANCY_NEURAL_RENDERING), fed from FSR's
   dispatch in crates/clancy-gpu/src/fsr.rs, with the library loaded only
-  from the launcher's folder and only at a pinned SHA-256.
+  from the launcher's folder and only at a pinned SHA-256. Also its check
+  of a model file's NRMODEL1 index before use (release/jaxe.ps1,
+  Test-NativeModel), written anew in crates/clancy-nrmodel
+  (is_model_file).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
@@ -1102,7 +1105,13 @@ Corporation", MIT; from Xbox2Windows, "Copyright (c) 2026 Xbox2Windows
 contributors", MIT; from gta6x (https://github.com/HolyRoses/gta6-explorer),
 "Copyright (c) 2026 HolyRoses", MIT; and from bcdec
 (https://github.com/iOrange/bcdec), "Copyright (c) 2022 Sergii Kudlai", MIT
-or the Unlicense, used under MIT. Each of those MIT licences reads:
+or the Unlicense, used under MIT; and from DLSSNR-AMD
+(https://gitlab.com/mochizuki0323/DLSSNR-AMD), "Copyright (c) 2026
+mochizuki0323", MIT, commit 9419050: its model extractor
+(windows/package/model-tools/dlssnr_extract_model.cpp, with the layer,
+entry and checksum tables it generates), ported to Rust as
+crates/clancy-nrmodel, which makes the neural rendering models from the
+player's own nvngx_dlssnr.dll. Each of those MIT licences reads:
 
   Permission is hereby granted, free of charge, to any person obtaining a
   copy of this software and associated documentation files (the
