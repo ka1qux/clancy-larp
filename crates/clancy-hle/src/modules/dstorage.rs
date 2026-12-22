@@ -3036,7 +3036,18 @@ mod queue_tests {
         lanes.finish(&resumed, Ok(()));
     }
 
-    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
+    /// A mip handle with one transient read buffer of `len` bytes asked for
+    /// and issued: the handle, the buffer's address, and a hold on its memory.
+    ///
+    /// The caller keeps the hold to the end of its checks. The tests share
+    /// `clancy_gpu::mips` and run in parallel; once a request has landed (or
+    /// been dropped unrun) the buffer's memory is freed, and another test's
+    /// buffer of that size can be allocated at the same address. A
+    /// `destination` question about that address then names the other test's
+    /// buffer, not "title memory", whatever this test's own queue did. While
+    /// the hold lives the address cannot be given out again, so "the buffer is
+    /// gone from the mips" is asked of a range only this test's buffer ever held.
+    fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8, Destination) {
         let handle = clancy_gpu::mips::hand_out(&clancy_gpu::mips::Range {
             kind: clancy_gpu::mips::Kind::Whole,
             texinfo: 0x1000,
@@ -3051,11 +3062,9 @@ mod queue_tests {
         let ptr = clancy_gpu::mips::read_into(handle, 0, len);
         clancy_gpu::mips::issued(handle);
         assert!(clancy_gpu::mips::reads_pending(handle));
-        assert!(matches!(
-            clancy_gpu::mips::destination(ptr as usize, len as usize),
-            Destination::Buffer(_)
-        ));
-        (handle, ptr)
+        let hold = clancy_gpu::mips::destination(ptr as usize, len as usize);
+        assert!(matches!(hold, Destination::Buffer(_)));
+        (handle, ptr, hold)
     }
 
     /// The decoded zlib kept in memory, through the whole request: a plain
@@ -3076,7 +3085,7 @@ mod queue_tests {
         let data: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ 0x5c).collect();
         let size: u32 = 32 << 10;
         let mut source = compress(&data);
-        let (handle, ptr) = mip_handle_with_buffer(u64::from(size));
+        let (handle, ptr, _hold) = mip_handle_with_buffer(u64::from(size));
         let into = clancy_gpu::mips::destination(ptr as usize, size as usize);
         let request = |source: &[u8]| Request {
             options: ZLIB | MEMORY_SOURCE,
@@ -3117,7 +3126,7 @@ mod queue_tests {
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
         let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
             destination: ptr.cast(),
@@ -3148,7 +3157,7 @@ mod queue_tests {
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
         let q = queue_for_test();
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
 
         // Reserve 1 byte of staging while submitting a read whose staging size
@@ -3205,7 +3214,7 @@ mod queue_tests {
         let q = queue_for_test();
         close(q);
 
-        let (handle, ptr) = mip_handle_with_buffer(64);
+        let (handle, ptr, _hold) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
             destination: ptr.cast(),
