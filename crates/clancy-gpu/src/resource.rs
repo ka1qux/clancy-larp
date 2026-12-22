@@ -3640,6 +3640,10 @@ impl Drop for Placed {
 /// until measured; read once.
 fn unmap_release() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if FORCE_RELEASE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
     *ON.get_or_init(|| {
         let on = clancy_core::switch::on("CLANCY_PLACED_UNMAP_RELEASE");
         if on {
@@ -3677,23 +3681,18 @@ static RELEASED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// Since the start: entries that left the table, and textures let go.
 static PLACED_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// An entry that left the table with a host copy: held here until the host
-/// slots of the title's view heaps that show its copy (or twin) are made
-/// null ([`unmake_retired`]). A slot keeps the host resource by a reference
-/// of its own, which the copy's count does not see: left as it was, a slot
-/// the title never wrote again would show the old texture (no events of the
+/// Entries that left the table, held here until the host slots of the
+/// title's view heaps that show their copy (or twin) are made null
+/// ([`unmake_retired`]). A slot keeps the host resource by a reference of
+/// its own, which the copy's count does not see: left as it was, a slot the
+/// title never wrote again would show the old texture (no events of the
 /// memory's new contents reach it) and then nothing once it went, and the
 /// copy's place in the alias pool's heap could be given to another texture
-/// while the slot still names it. The entry's two seconds start after.
-struct Unmaking {
-    _entry: std::sync::Arc<Placed>,
-    /// The raw pointers of its copy's and twin's host textures, alive while
-    /// the entry is.
-    shown: Vec<usize>,
-}
-
-/// [`Unmaking`]s waiting for the host's sweep.
-static UNMAKING: std::sync::Mutex<Vec<Unmaking>> = std::sync::Mutex::new(Vec::new());
+/// while the slot still names it. Every entry is held, with a copy or not:
+/// a thread that had the entry's answer before it left can still make its
+/// copy and a slot of it, so which copies to look for is read at the sweep,
+/// not at the retirement. The entry's two seconds start after.
+static UNMAKING: std::sync::Mutex<Vec<std::sync::Arc<Placed>>> = std::sync::Mutex::new(Vec::new());
 /// Since the start: host slots made null at the retirement of textures made
 /// for placed views, for the card memory summary.
 static SLOTS_UNMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3714,21 +3713,61 @@ fn shown_by(this: This) -> Vec<usize> {
     })
 }
 
-/// From the host's sweep, before any release: makes null, by `unmake`
-/// (`crate::descriptor::unmake_showing`), the host slots that show a copy of
-/// the entries retired since the last sweep, in one walk of the heaps, then
-/// lets go of those entries (whose last holder then starts their wait).
-/// How many slots.
-fn unmake_retired(unmake: impl FnOnce(&std::collections::HashSet<usize>) -> u32) -> u32 {
+/// From the host's sweep, before any release: makes null the host slots
+/// that show a copy of the entries retired since the last sweep, in one walk
+/// of the heaps (`crate::descriptor::unmake_showing`), then lets go of those
+/// entries (whose last holder then starts their wait). How many slots.
+fn unmake_retired() -> u32 {
     let waiting = std::mem::take(&mut *UNMAKING.lock().unwrap_or_else(|e| e.into_inner()));
+    unmake_entries(waiting, shown_by, crate::descriptor::unmake_showing)
+}
+
+/// [`unmake_retired`] of `waiting`: the copies each shows read now by
+/// `shown_of`, their slots made null by `unmake`, counted, then the entries
+/// let go.
+fn unmake_entries(
+    waiting: Vec<std::sync::Arc<Placed>>,
+    shown_of: impl Fn(This) -> Vec<usize>,
+    unmake: impl FnOnce(&std::collections::HashSet<usize>) -> u32,
+) -> u32 {
     if waiting.is_empty() {
         return 0;
     }
-    let shown: std::collections::HashSet<usize> = waiting.iter().flat_map(|u| u.shown.iter().copied()).collect();
-    let n = unmake(&shown);
+    let shown: std::collections::HashSet<usize> = waiting.iter().flat_map(|e| shown_of(e.get())).collect();
+    let n = if shown.is_empty() { 0 } else { unmake(&shown) };
     SLOTS_UNMADE.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
     drop(waiting);
     n
+}
+
+/// Test hooks for the slot tests of `crate::descriptor::host`: retire the
+/// entries of `[start, start + bytes)` as the pager's unmap does (the
+/// entries and the running submissions' hold handed back), and make null
+/// the slots of entries with `unmake`.
+#[cfg(test)]
+pub(crate) fn retire_for_test(start: u64, bytes: u64) -> Vec<std::sync::Arc<Placed>> {
+    let mut batch = PlacedUnmapped { on: true, addresses: Vec::new(), taken: Vec::new() };
+    batch.take(&[(start, bytes)]);
+    let mut held = Vec::new();
+    batch.finish(|taken| held.extend(taken), |_| {});
+    held
+}
+
+#[cfg(test)]
+pub(crate) fn force_release_for_test() {
+    FORCE_RELEASE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tests that need the release on (run alone: the switch is read once).
+#[cfg(test)]
+static FORCE_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn unmake_for_test(
+    entries: Vec<std::sync::Arc<Placed>>,
+    unmake: impl FnOnce(&std::collections::HashSet<usize>) -> u32,
+) -> u32 {
+    unmake_entries(entries, shown_by, unmake)
 }
 
 /// For the card memory summary: entries that left [`PLACED_TEXTURES`] since
@@ -3787,7 +3826,7 @@ fn ready_to_release<T>(
 pub(crate) fn reap_placed() {
     // First the slots that show what was retired since: only then may those
     // entries go, and their wait starts.
-    unmake_retired(crate::descriptor::unmake_showing);
+    unmake_retired();
     if !RELEASED_WAITING.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
@@ -3803,6 +3842,15 @@ pub(crate) fn reap_placed() {
         RELEASED_WAITING.store(true, std::sync::atomic::Ordering::Release);
     }
     PLACED_GONE[1].fetch_add(go.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    // A slot made of one of them since its entry's slots were made null (a
+    // rare late use of an answer given before the retirement): made null
+    // now, before the texture goes (its own release would leave that to
+    // the slots' thread, seconds later).
+    let shown: std::collections::HashSet<usize> = go.iter().flat_map(|held| shown_by(held.get())).collect();
+    if !shown.is_empty() {
+        let n = crate::descriptor::unmake_showing(&shown);
+        SLOTS_UNMADE.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+    }
     drop(go);
 }
 
@@ -3859,8 +3907,13 @@ impl PlacedUnmapped {
     }
 
     /// After the locks: what [`PlacedUnmapped`] says, with `retire` for the
-    /// entries (the running submissions' hold).
-    fn finish(&mut self, retire: impl FnOnce(Vec<std::sync::Arc<Placed>>)) {
+    /// entries (the running submissions' hold) and `unmake_later` for the
+    /// hold until their slots are made null ([`UNMAKING`]).
+    fn finish(
+        &mut self,
+        retire: impl FnOnce(Vec<std::sync::Arc<Placed>>),
+        unmake_later: impl FnOnce(Vec<std::sync::Arc<Placed>>),
+    ) {
         if self.taken.is_empty() {
             return;
         }
@@ -3882,25 +3935,18 @@ impl PlacedUnmapped {
         crate::descriptor::stage::placed_textures_changed(&self.addresses);
         self.addresses.clear();
         // The host slots that show their copies are made null at the next
-        // sweep; each entry with a copy is held for it ([`Unmaking`]).
-        let unmaking: Vec<Unmaking> = self
-            .taken
-            .iter()
-            .filter_map(|entry| {
-                let shown = shown_by(entry.get());
-                (!shown.is_empty()).then(|| Unmaking { _entry: entry.clone(), shown })
-            })
-            .collect();
-        if !unmaking.is_empty() {
-            UNMAKING.lock().unwrap_or_else(|e| e.into_inner()).extend(unmaking);
-        }
+        // sweep; every entry is held for it ([`UNMAKING`]).
+        unmake_later(self.taken.clone());
         retire(std::mem::take(&mut self.taken));
     }
 }
 
 impl Drop for PlacedUnmapped {
     fn drop(&mut self) {
-        self.finish(|taken| crate::host::retire_as(crate::host::Retiring::PlacedTexture, 0, taken));
+        self.finish(
+            |taken| crate::host::retire_as(crate::host::Retiring::PlacedTexture, 0, taken),
+            |taken| UNMAKING.lock().unwrap_or_else(|e| e.into_inner()).extend(taken),
+        );
     }
 }
 
@@ -5362,7 +5408,17 @@ mod placed_release_tests {
     fn unmap(start: u64, bytes: u64, fence: &mut Vec<Arc<Placed>>) {
         let mut batch = PlacedUnmapped { on: true, addresses: Vec::new(), taken: Vec::new() };
         batch.take(&[(start, bytes)]);
-        batch.finish(|taken| fence.extend(taken));
+        // (No slots here: nothing held for them.)
+        batch.finish(|taken| fence.extend(taken), |_| {});
+    }
+
+    /// [`unmap`] with the entries held for their slots handed back too.
+    fn unmap_held(start: u64, bytes: u64, fence: &mut Vec<Arc<Placed>>) -> Vec<Arc<Placed>> {
+        let mut batch = PlacedUnmapped { on: true, addresses: Vec::new(), taken: Vec::new() };
+        batch.take(&[(start, bytes)]);
+        let mut held = Vec::new();
+        batch.finish(|taken| fence.extend(taken), |taken| held.extend(taken));
+        held
     }
 
     /// Takes the texture `this` out of [`RELEASED`] if it is there (and
@@ -5480,22 +5536,22 @@ mod placed_release_tests {
         let entry = texture_at_table(at, &DESC).unwrap();
         let this = entry.get();
         let mut fence = Vec::new();
-        unmap(at, 4096, &mut fence);
-        // As `finish` holds an entry with a copy (none can be made here).
-        UNMAKING.lock().unwrap().push(Unmaking { _entry: entry.clone(), shown: vec![0x1000] });
+        let held = unmap_held(at, 4096, &mut fence);
+        assert_eq!(held.len(), 1, "every retired entry is held for its slots, a copy made or not");
         drop((entry, fence));
         let queued = || RELEASED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, h)| h.get() == this);
         assert!(!queued(), "held for its slots: no wait begins");
         let before = Instant::now();
+        let counted = placed_slots_unmade();
         let mut asked = None;
-        // (Other tests' entries may be in the same walk.)
-        let n = unmake_retired(|shown| {
-            asked = Some(shown.contains(&0x1000));
+        // The copies read at the sweep (here the object as a stand-in).
+        let n = unmake_entries(held, |t| vec![t as usize], |shown| {
+            asked = Some(shown.clone());
             2
         });
-        assert_eq!(asked, Some(true), "its copy's slots asked for");
-        assert!(n >= 2);
-        assert!(placed_slots_unmade() >= 2, "counted for the summary");
+        assert_eq!(asked, Some([this as usize].into_iter().collect()), "its copy's slots asked for");
+        assert_eq!(n, 2);
+        assert!(placed_slots_unmade() >= counted + 2, "counted for the summary");
         let when = RELEASED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5519,18 +5575,18 @@ mod placed_release_tests {
         let old = texture_at_table(at, &DESC).unwrap();
         let old_this = old.get();
         let mut fence = Vec::new();
-        unmap(at, 4096, &mut fence);
-        UNMAKING.lock().unwrap().push(Unmaking { _entry: old.clone(), shown: vec![0x2000] });
+        let held = unmap_held(at, 4096, &mut fence);
         // The memory mapped again: a texture of its own there.
         let new = texture_at_table(at, &DESC).unwrap();
         assert_ne!(new.get(), old_this);
         let mut asked = std::collections::HashSet::new();
-        unmake_retired(|shown| {
+        // Each entry's copies as its object, so the new one would show if walked.
+        unmake_entries(held, |t| vec![t as usize], |shown| {
             asked = shown.clone();
             1
         });
-        assert!(asked.contains(&0x2000), "the old copy's slots");
-        assert!(!asked.contains(&(new.get() as usize)), "nothing of the new texture");
+        assert!(asked.contains(&(old_this as usize)), "the old texture's slots");
+        assert!(!asked.contains(&(new.get() as usize)), "nothing of the new texture at the address");
         assert!(new.live() && present(at) == 1, "the new one stays in the table");
         drop((old, fence));
         assert!(take_released(old_this));

@@ -4947,6 +4947,55 @@ fn placed_units(at: u64) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// `CLANCY_PLACED_UNMAP_RELEASE`, on a real slot: a texture made for a
+    /// placed view is retired, its copy made only after (an answer given
+    /// before the retirement), and a slot written of it; the sweep's walk
+    /// makes that slot null, and the slot made again from the same view
+    /// shows the new texture at the address.
+    #[test]
+    #[ignore = "requires D3D12 (the host device and a shader-visible heap); run alone: it turns the release on"]
+    fn a_retired_placed_texture_s_slot_is_made_null_and_made_again_of_the_new_one() {
+        use windows::core::Interface;
+        crate::resource::force_release_for_test();
+        let heap = crate::descriptor::test_view_heap();
+        let host = heap.host().expect("a host heap");
+        let device = &crate::host::host().expect("the host device").device;
+        let memory = Box::new([0u8; 4096]);
+        let at = memory.as_ptr() as u64;
+        // A 2D texture of 4x4, one level, RGBA8, placed at `at`.
+        let desc: [u32; 14] = [3, 0, 0, 0, 4, 0, 4, 0x10001, 28, 1, 0, 0, 0, 0];
+        let old = crate::resource::texture_at(at, &desc).expect("a texture for the view");
+        // Retired before its copy is made: the copy and the slot come after.
+        let held = crate::resource::retire_for_test(at, 4096);
+        assert!(!held.is_empty());
+        let copy = crate::resource::host_copy(old).expect("a host copy");
+        let old_raw = copy.texture.as_raw() as usize;
+        // SAFETY: a live texture and slot 0 of our heap.
+        unsafe { device.CreateShaderResourceView(&copy.texture, None, host.cpu(0)) };
+        host.keep(0, Some(copy.texture.clone()));
+        drop(copy);
+        assert_eq!(host.kept_in(0).map(|r| r.as_raw() as usize), Some(old_raw));
+        let n = crate::resource::unmake_for_test(held, |shown| {
+            assert!(shown.contains(&old_raw), "the copy made after the retirement is looked for");
+            host.unmake_released(shown)[0]
+        });
+        assert_eq!(n, 1, "one slot made null");
+        assert!(host.kept_in(0).is_none(), "the slot holds the old texture no more");
+        // Made again: the address resolves to the new texture there (as a
+        // placed view over a title object's memory does, `placed_texture`),
+        // and the slot is made of that.
+        let resolved = crate::resource::texture_at(at, &desc).expect("the address resolved again") as usize;
+        let (kept, _) = make(&View::Shader(resolved, None), host.cpu(0)).expect("the slot made again");
+        let kept = kept.expect("a host resource");
+        assert_ne!(kept.as_raw() as usize, old_raw, "not the retired texture");
+        let new = crate::resource::texture_at(at, &desc).expect("the address's texture now");
+        assert_eq!(new as usize, resolved, "the view resolved to the address's texture now");
+        assert_ne!(new, old);
+        let new_copy = crate::resource::host_copy(new).expect("its copy");
+        assert_eq!(kept.as_raw(), new_copy.texture.as_raw(), "the slot shows the new texture");
+        drop(memory);
+    }
+
     use super::*;
 
     #[test]
