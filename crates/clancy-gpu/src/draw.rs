@@ -3671,6 +3671,7 @@ impl State {
 
     /// Whether the title list is of a compute queue the host runs on its
     /// compute queue ([`State::set_compute_queue`]).
+    #[cfg(test)]
     pub(crate) fn compute_queue(&self) -> bool {
         self.compute_queue
     }
