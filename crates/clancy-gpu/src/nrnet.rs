@@ -453,9 +453,11 @@ fn load(device: &ID3D12Device, folder: &Path) -> Result<Api, Failure> {
     if !path.is_absolute() {
         return Err(Failure::Refused(format!("{} is not an absolute path", path.display())));
     }
-    refuse_links(folder, &path)?;
     // Held open, read-shared only, from the hash to the load: the file loaded is the file checked.
     let held = open_pinned(&path)?;
+    // With the file held: neither `nr\` nor the file a junction or a link, which the loader's own
+    // open by path would follow.
+    refuse_links(folder, &path)?;
     preload()?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: a NUL-ended absolute path to the checked file; what it imports (all the system's)
