@@ -79,12 +79,16 @@ const PART_MORE: usize = 3;
 const PART_GENERAL: usize = 0;
 const PART_KEYS: usize = 1;
 const PART_GAMEPAD: usize = 2;
+const PART_INSTALLED: usize = 0;
+const PART_CATALOG: usize = 1;
+const PART_EXTRAS: usize = 2;
 
 /// The names (text keys) of a page's sub-tabs, in order; none for a page without.
 fn parts_of(page: usize) -> &'static [&'static str] {
     match page {
         GRAPHICS => &["part_image", "part_upscaling", "part_quality", "part_f10"],
         CONTROLS => &["part_general", "part_keys", "part_gamepad"],
+        MODS => &["part_installed", "part_catalog", "part_extras"],
         _ => &[],
     }
 }
@@ -151,8 +155,8 @@ enum Work {
     ConsoleSave(PathBuf, bool),
     /// Mods of the catalogue installed together (those a mod needs first) ([`modstore`]).
     ModInstall(Vec<modstore::Entry>),
-    /// A mod of the catalogue taken out (its id).
-    ModRemove(String),
+    /// Mods of the catalogue taken out (their ids: VISE with the mods on it).
+    ModRemove(Vec<String>),
 }
 
 struct Task {
@@ -175,6 +179,8 @@ enum Then {
     ConsoleSave(PathBuf),
     /// Mods of the catalogue installed, the player having been told what they are.
     ModInstall(Vec<modstore::Entry>),
+    /// Mods of the catalogue taken out, the player having been told which (VISE and those on it).
+    ModRemove(Vec<String>),
     /// The title's data copied from the folder used before into the one chosen for it, which
     /// has none (the Saves page's data folder).
     CopyData(PathBuf, PathBuf),
@@ -365,6 +371,8 @@ pub struct App {
     mods_view: Option<ModsView>,
     /// The Mods page's catalogue of the community's mods.
     mcat: page_modstore::ModStoreView,
+    /// The Mods page was opened this session (its first opening chose its sub-tab).
+    mods_opened: bool,
     /// The Game options page: what it shows, and the catalogue being asked for.
     opts: OptionsView,
     /// When this folder's running game was last looked for, and its processes (PLAY becomes
@@ -755,6 +763,10 @@ impl App {
         app.take_f10_changes();
         app.load_caps();
         app.load_shader_key();
+        // Opened on Mods (its last page, or asked): its sub-tab chosen as a first opening chooses it.
+        if app.page == MODS {
+            app.first_mods_tab();
+        }
         app
     }
 
@@ -811,6 +823,7 @@ impl App {
             rtss: (None, false),
             mods_view: None,
             mcat: page_modstore::ModStoreView::default(),
+            mods_opened: false,
             opts: OptionsView::default(),
             running: (None, Vec::new()),
             tdr: (None, None),
@@ -1239,6 +1252,7 @@ impl App {
             Then::ImportSaves(from) => self.replace_saves(&from),
             Then::ConsoleSave(from) => self.console_save(from, true),
             Then::ModInstall(entries) => self.mod_work(Work::ModInstall(entries)),
+            Then::ModRemove(ids) => self.mod_work(Work::ModRemove(ids)),
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
             Then::Reco(changes, game) => {
@@ -2870,15 +2884,31 @@ impl App {
                 let entries = entries.clone();
                 let dir = mods::main_dir(&layer);
                 std::thread::spawn(move || {
-                    let done = modstore::install_all(&layer.home, &dir, &entries, &p).map(|all| all.into_iter().flat_map(|i| i.keys).collect());
+                    // The keys written, then the files of code put back (marked), for the page's words.
+                    let done = modstore::install_all(&layer.home, &dir, &entries, &p).map(|all| {
+                        let mut lines: Vec<String> = all.iter().flat_map(|i| i.keys.clone()).collect();
+                        lines.extend(all.iter().flat_map(|i| i.restored.iter().map(|r| format!("{}{r}", modstore::RESTORED))));
+                        lines
+                    });
                     let _ = tx.send(done.map_err(told));
                 });
             }
-            Work::ModRemove(id) => {
-                let id = id.clone();
+            Work::ModRemove(ids) => {
+                let ids = ids.clone();
                 let dir = mods::main_dir(&layer);
                 std::thread::spawn(move || {
-                    let _ = tx.send(modstore::remove(&layer.home, &dir, &id).map_err(told));
+                    // Those on VISE first, then VISE: the files removed, all of them.
+                    let mut files = Vec::new();
+                    for id in ids.iter().rev() {
+                        match modstore::remove(&layer.home, &dir, id) {
+                            Ok(mut f) => files.append(&mut f),
+                            Err(e) => {
+                                let _ = tx.send(Err(told(e)));
+                                return;
+                            }
+                        }
+                    }
+                    let _ = tx.send(Ok(files));
                 });
             }
             Work::ConsoleSave(from, bring) => {
