@@ -1132,6 +1132,27 @@ code came from:
   one without them (crates/larp-loader/src/console_insn/insertq_thunk.rs and
   console_insn.rs; crates/clancy-loader/src/console_patch.rs,
   CLANCY_CONSOLE_INSN_PATCH).
+- bandaid (https://github.com/dasidk/bandaid, by dasidk), GPL-3.0-or-later,
+  commit c42c70b (0.0.4), in 2.0, rewritten here for weak processors: a
+  lock's holder raised to the title's top worker level while a thread waits
+  for it, and set back as it lets go (crates/larp-tracy/src/locks.rs;
+  crates/clancy-core/src/lockboost.rs, CLANCY_LOCK_BOOST); the threads
+  nobody waits for on the slowest cores of a hybrid processor until one is
+  waited for (crates/larp-gpu/src/front.rs; crates/clancy-core/src/cpusets.rs,
+  CLANCY_SLOW_FIRST); decoded Opus kept by the packets a decoder was given
+  since its reset (crates/larp-hle/src/modules/apu.rs;
+  crates/clancy-hle/src/modules/apu/kept.rs, CLANCY_OPUS_CACHE); and the
+  idea of keeping the title's own recording threads on a small processor
+  (apps/larp/src/subrender.rs; apps/clancy/src/subrender.rs,
+  CLANCY_WEAK_RECORDERS).
+- larp-more-better (see above, account larp-more-better), v0.8.1 (82a3657),
+  in 2.0, written anew here: the title's division by four at +0x4D9F200 made
+  a shift (apps/larp/src/title_opt.rs; apps/clancy/src/title_spin.rs,
+  CLANCY_TITLE_DIV, here with the remainder and the whole quotient kept),
+  which it credits to LarpCeption (https://github.com/larpalpatin/LarpCeption,
+  GPL-3.0); and the idea of placing frame and helper threads on a core's two
+  hardware threads apart by CPU sets (crates/larp-core/src/thread_policy.rs;
+  crates/clancy-core/src/cpusets.rs, CLANCY_SMT_SPLIT).
 - VODKA (https://github.com/skuza-oss/vodka, by skuza), commit bc10254
   (v0.6.2) by skuzadev, after MrHumanRebel's pull request #5698 to larp
   (https://github.com/larpcity/larp), GPL-3.0-or-later, in 2.0: a mip
