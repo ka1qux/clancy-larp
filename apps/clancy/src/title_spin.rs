@@ -34,6 +34,13 @@
 //!   either way, so that the caller keeps the full barrier the locked `or`
 //!   gave it. A set bit stays set, a clear one is set atomically as before.
 //!
+//! - `CLANCY_TITLE_DIV`, apart from the four (its own switch, on by default
+//!   on a weak processor only, `clancy_core::processors::weak`): an upload
+//!   of the title's (`+0x4D9F200`) divides its size by four with a 64-bit
+//!   `div`, the divisor read from a constant table through a call every
+//!   time. Here the quotient is a shift and the remainder a mask, the
+//!   registers left as the `div` leaves them ([`div`]).
+//!
 //! Measured: with `CLANCY_AB=<seconds>,CLANCY_TITLE_SPIN` the parts asked
 //! (all four when the variable is unset) turn on and off by phases in one
 //! run. Then `lock`, `pop` and `bit` are placed as code of ours that reads
@@ -383,6 +390,9 @@ unsafe fn place(base: usize, part: Part, phases: Option<Phases>) -> Result<(), S
 /// unset, by phases when `CLANCY_AB` names it) in the image at `base`, if it
 /// is build 1.0.2.1. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
+    if blake3_hex == RETAIL_BUILD {
+        div::install(base);
+    }
     let value = std::env::var(SWITCH).ok();
     let (mut parts, others) = asked(value.as_deref());
     for word in others {
@@ -407,6 +417,95 @@ pub fn install(blake3_hex: &str, base: usize) {
             }
             Ok(()) => tracing::info!("title spin: {} ({SWITCH})", part.what()),
             Err(e) => tracing::warn!("title spin: {} not placed: {e}; left as it is", part.word()),
+        }
+    }
+}
+
+/// The division by four of `+0x4D9F200` ([`DIV_SWITCH`]).
+///
+/// The title reads the divisor through a leaf (`+0x4D9F3C0`, `cl` = 0x27:
+/// entry 0x26 of a constant table, 32), shifts it right by three (4) and
+/// divides the size (`R14`) by it in 64 bits: `RAX` the quotient, `RDX` the
+/// remainder, `RCX` 4. Here, in the same 50 bytes: `mov edx, r14d; and
+/// edx, 3` where the leaf's call and `mov ecx, eax` were, `mov rax, r14;
+/// shr rax, 2` where `mov rax, r14; xor edx, edx; shr ecx, 3` were, and a
+/// three-byte `nop` for the `div`. `RAX` and `RDX` hold what the `div` gave
+/// them for every size; `RCX` is written again (`movabs rcx`) before it is
+/// read, and the flags (which `div` leaves undefined) by the `cmp` after.
+/// The leaf only reads the table and writes `RAX`, `RCX`, `RDX`. The bytes
+/// around are compared first: the leaf, its argument, the stores between
+/// and the code after, and the table's entry, in the mapped image.
+mod div {
+    /// Its switch.
+    pub(super) const DIV_SWITCH: &str = "CLANCY_TITLE_DIV";
+    /// Where the 50 bytes begin.
+    pub(super) const AT: usize = 0x4D9_F2C9;
+    /// `call +0x4D9F3C0; mov ecx, eax; movabs r8, 0x100000027; mov rax,
+    /// r14; xor edx, edx; shr ecx, 3; mov [rsp+20h], r8; mov dword
+    /// [rsp+28h], 1688h; mov qword [rsp+30h], 0; div rcx`.
+    pub(super) const TITLE: [u8; 50] = [
+        0xE8, 0xF2, 0x00, 0x00, 0x00, 0x89, 0xC1, 0x49, 0xB8, 0x27, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xF0,
+        0x31, 0xD2, 0xC1, 0xE9, 0x03, 0x4C, 0x89, 0x44, 0x24, 0x20, 0xC7, 0x44, 0x24, 0x28, 0x88, 0x16, 0x00, 0x00, 0x48, 0xC7,
+        0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00, 0x48, 0xF7, 0xF1,
+    ];
+    /// `mov edx, r14d; and edx, 3; nop; movabs r8, ...; mov rax, r14; shr
+    /// rax, 2; nop; ` the three stores`; nop dword [rax]`.
+    pub(super) const OURS: [u8; 50] = [
+        0x44, 0x89, 0xF2, 0x83, 0xE2, 0x03, 0x90, 0x49, 0xB8, 0x27, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xF0,
+        0x48, 0xC1, 0xE8, 0x02, 0x90, 0x4C, 0x89, 0x44, 0x24, 0x20, 0xC7, 0x44, 0x24, 0x28, 0x88, 0x16, 0x00, 0x00, 0x48, 0xC7,
+        0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x00,
+    ];
+    /// The leaf's argument before it: `mov cl, 27h`.
+    pub(super) const ARGUMENT_AT: usize = 0x4D9_F28E;
+    pub(super) const ARGUMENT: [u8; 2] = [0xB1, 0x27];
+    /// The leaf: `test cl, cl; jle zero; dec cl; lea rdx, [table]; movzx
+    /// eax, cl; mov eax, [rdx+rax*4]; ret; zero: xor eax, eax; ret`.
+    pub(super) const LEAF_AT: usize = 0x4D9_F3C0;
+    pub(super) const LEAF: [u8; 23] = [
+        0x84, 0xC9, 0x7E, 0x10, 0xFE, 0xC9, 0x48, 0x8D, 0x15, 0xEB, 0xE1, 0x44, 0x01, 0x0F, 0xB6, 0xC1, 0x8B, 0x04, 0x82, 0xC3, 0x31,
+        0xC0, 0xC3,
+    ];
+    /// The table's entry the leaf reads (`.rdata`), and what it holds.
+    pub(super) const ENTRY_AT: usize = 0x61E_D5B8 + 0x26 * 4;
+    pub(super) const ENTRY: u32 = 32;
+    /// After the `div`: `movabs rcx, 0x100000000; mov [rsp+38h], eax; mov
+    /// rax, [rip+...]; mov [rsp+3Ch], rcx; cmp rax, rbx`.
+    pub(super) const AFTER_AT: usize = 0x4D9_F2FB;
+    pub(super) const AFTER: [u8; 29] = [
+        0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x89, 0x44, 0x24, 0x38, 0x48, 0x8B, 0x05, 0xB0, 0xE7, 0x07,
+        0x05, 0x48, 0x89, 0x4C, 0x24, 0x3C, 0x48, 0x39, 0xD8,
+    ];
+
+    /// Places it; what went wrong, if anything.
+    ///
+    /// # Safety
+    /// The image of build 1.0.2.1 is mapped at `base` and no title code runs yet.
+    pub(super) unsafe fn place(base: usize) -> Result<(), String> {
+        // SAFETY: the caller's promise, for every read below and the write.
+        unsafe {
+            for (rva, bytes) in [(ARGUMENT_AT, &ARGUMENT[..]), (LEAF_AT, &LEAF[..]), (AFTER_AT, &AFTER[..])] {
+                if !super::holds(base, rva, bytes) {
+                    return Err(format!("title+{rva:#x} is not the code read"));
+                }
+            }
+            let entry = ((base + ENTRY_AT) as *const u32).read_unaligned();
+            if entry != ENTRY {
+                return Err(format!("the divisor's entry (title+{ENTRY_AT:#x}) is {entry}, not {ENTRY}"));
+            }
+            clancy_loader::patch(base + AT, &TITLE, &OURS).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Places it on build 1.0.2.1, if [`DIV_SWITCH`] says so (on by default
+    /// on a weak processor only), with a line in the log either way.
+    pub(super) fn install(base: usize) {
+        if !clancy_core::processors::on_when_weak(DIV_SWITCH) {
+            return;
+        }
+        // SAFETY: the caller's build (its hash) is mapped at `base`; no title code runs yet.
+        match unsafe { place(base) } {
+            Ok(()) => tracing::info!("title spin: an upload's division by four is a shift (title+0x4d9f2c9, {DIV_SWITCH})"),
+            Err(e) => tracing::warn!("title spin: the division by four not placed: {e}; left as it is ({DIV_SWITCH})"),
         }
     }
 }
@@ -579,6 +678,49 @@ mod tests {
     use super::heap::{align_down, align_up, bump, gcd, multiple};
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn the_division_s_bytes_change_only_where_said() {
+        use super::div::{OURS, TITLE};
+        let changed: Vec<usize> = (0..TITLE.len()).filter(|&i| TITLE[i] != OURS[i]).collect();
+        // The leaf's call and `mov ecx, eax`; `xor edx, edx; shr ecx, 3`; the `div`.
+        assert!(changed.iter().all(|&i| i < 7 || (20..25).contains(&i) || i >= 47), "{changed:?}");
+    }
+
+    #[test]
+    fn the_division_decodes_as_said() {
+        use super::div::{AT, OURS, TITLE};
+        use iced_x86::{Mnemonic as M, Register as R};
+        let decoded = |bytes: &[u8]| -> Vec<iced_x86::Instruction> {
+            let all: Vec<_> = iced_x86::Decoder::with_ip(64, bytes, AT as u64, 0).into_iter().collect();
+            assert!(all.iter().all(|i| !i.is_invalid()));
+            all
+        };
+        let title = decoded(&TITLE);
+        let ours = decoded(&OURS);
+        let last = title.last().expect("code");
+        assert_eq!((last.mnemonic(), last.op0_register()), (M::Div, R::RCX));
+        let said: Vec<(M, R, u32)> = ours.iter().map(|i| (i.mnemonic(), i.op0_register(), i.len() as u32)).collect();
+        assert_eq!(said[0], (M::Mov, R::EDX, 3));
+        assert_eq!((said[1].0, said[1].1), (M::And, R::EDX));
+        assert_eq!(ours[1].immediate(1), 3);
+        assert_eq!(said[2].0, M::Nop);
+        assert_eq!((said[4].0, said[4].1, ours[4].op1_register()), (M::Mov, R::RAX, R::R14));
+        assert_eq!((said[5].0, said[5].1, ours[5].immediate(1)), (M::Shr, R::RAX, 2));
+        assert_eq!(said[6].0, M::Nop);
+        assert_eq!(said.last().map(|l| l.0), Some(M::Nop));
+        // The `movabs r8` and the three stores between are the title's, at the same places.
+        for (t, o) in [(&title[2], &ours[3]), (&title[6], &ours[7]), (&title[7], &ours[8]), (&title[8], &ours[9])] {
+            assert_eq!((t.ip(), t.code()), (o.ip(), o.code()));
+        }
+    }
+
+    #[test]
+    fn a_shift_and_a_mask_give_what_the_division_by_four_gives() {
+        for size in [0u64, 1, 3, 4, 0x80, 0x1688, u32::MAX as u64, 1 << 32, (1 << 34) + 7, u64::MAX] {
+            assert_eq!((size >> 2, (size as u32 & 3) as u64), (size / 4, size % 4), "{size:#x}");
+        }
+    }
 
     #[test]
     fn the_parts_asked_are_read() {
