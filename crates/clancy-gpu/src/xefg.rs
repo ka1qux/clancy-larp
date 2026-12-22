@@ -177,9 +177,25 @@ fn multiplier_of(value: Option<&str>) -> u32 {
     value.and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0)
 }
 
-/// The multiplier the settings ask for: XeSS as the generator, `count` frames generated to each (0: off).
+/// The multiplier the settings ask for: XeSS as the generator, `count` frames generated to each. With frame generation
+/// off, Intel's swap chain is made for 4x all the same, generating nothing until the menu asks: the menu turns it on
+/// while the game runs.
 fn from_settings(xess: bool, count: u32) -> u32 {
-    if xess && count > 0 { (count + 1).min(4) } else { 0 }
+    match (xess, count) {
+        (false, _) => 0,
+        (true, 0) => 4,
+        (true, n) => (n + 1).min(4),
+    }
+}
+
+/// Intel's swap chain was asked for by `CLANCY_XESS_FG`.
+pub(crate) fn by_variable() -> bool {
+    multiplier_of(std::env::var("CLANCY_XESS_FG").ok().as_deref()) > 0
+}
+
+/// Intel's swap chain was to be made in this run (asked for at the start).
+pub(crate) fn tried() -> bool {
+    !matches!(STARTED.load(Relaxed), 0 | NOT_YET)
 }
 
 /// What [`asked`] said when Intel's swap chain was to be made ([`NOT_YET`]: not yet).
@@ -235,12 +251,10 @@ pub(crate) fn menu_status() -> String {
         Some((version, shown)) => format("status.xess_on", &[&version, &shown]),
         None => text("status.xess_waiting").to_owned(),
     };
-    // Another generator picked in the menu while this one presents: it is the one of the next start.
-    if !crate::dlssfg::xess_asked()
-        && let Some(name) = crate::dlssfg::asked_generator_name()
-    {
+    // Another generator picked in the menu while this one presents (the default too): the one of the next start.
+    if !crate::dlssfg::xess_asked() && crate::dlssfg::changed_live() {
         said.push(' ');
-        said.push_str(&format("status.xess_until_restart", &[&name]));
+        said.push_str(&format("status.xess_until_restart", &[&crate::dlssfg::asked_generator_name()]));
     }
     if PAST.load(Relaxed) != 0 {
         said.push(' ');
@@ -849,7 +863,8 @@ fn follow_menu(api: &Api, r: &mut Running) -> bool {
     let menu = crate::dlssfg::asked_count();
     let want = {
         let mut m = MENU.lock().unwrap_or_else(|e| e.into_inner());
-        let (at_start, follows) = m.get_or_insert((menu, false));
+        // Asked for by the settings, the menu is followed from the start (frame generation off: nothing generated).
+        let (at_start, follows) = m.get_or_insert((menu, !by_variable()));
         live(asked(), *at_start, menu, follows)
     };
     TURNED_OFF.store(want == 0, Relaxed);
@@ -1193,7 +1208,11 @@ mod tests {
         assert_eq!(multiplier_of(Some("5")), 0);
         assert_eq!(multiplier_of(None), 0);
         // The menu's frame generation count, 1 to 5 frames generated: 2x to 4x.
-        assert_eq!(from_settings(true, 0), 0);
+        // Off at the start: made for 4x, generating nothing until the menu turns it on.
+        assert_eq!(from_settings(true, 0), 4);
+        let mut follows = true;
+        assert_eq!(super::live(4, 0, 0, &mut follows), 0);
+        assert_eq!(super::live(4, 0, 2, &mut follows), 3);
         assert_eq!(from_settings(true, 1), 2);
         assert_eq!(from_settings(true, 2), 3);
         assert_eq!(from_settings(true, 5), 4);

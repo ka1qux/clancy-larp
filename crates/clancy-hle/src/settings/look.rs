@@ -269,7 +269,12 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() => {
+            // Counted among the choices this card is offered (`super::choice_hidden`).
+            let def = s.opts[o].def;
+            let shown = |upto: usize| (0..upto).filter(|&at| !super::index_hidden(def, at)).count();
+            Some((shown(def.choices.len() + 1), shown(menu::index(s.opts[o].wanted))))
+        }
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -498,7 +503,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+                    let def = s.opts[o].def;
+                    let next = super::step(count, now, back, |at| super::index_hidden(def, at));
                     menu::change(s, o, menu::pick(next));
                 }
             },
@@ -777,8 +783,9 @@ fn view(s: &mut State) -> View {
                             pending: false,
                         },
                         None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
+                            // The choices this card is offered (`super::choice_hidden`), the default first.
+                            let picks: Vec<Option<usize>> = std::iter::once(None)
+                                .chain((0..opt.def.choices.len()).filter(|&i| !super::index_hidden(opt.def, i + 1)).map(Some))
                                 .collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let control = match opt.wanted {
@@ -787,7 +794,7 @@ fn view(s: &mut State) -> View {
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
+                            let values: Vec<String> = picks.iter().map(|&p| with_size(s, opt, p, opt.display_text(p))).collect();
                             let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
@@ -919,7 +926,7 @@ fn view(s: &mut State) -> View {
                 _ => whose.to_owned(),
             };
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            options.extend((0..opt.def.choices.len()).filter(|&i| !super::index_hidden(opt.def, i + 1)).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);

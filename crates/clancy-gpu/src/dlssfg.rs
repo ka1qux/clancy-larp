@@ -266,9 +266,21 @@ fn chosen() -> Generator {
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
+        // Never AMD's on an NVIDIA card, by default: DLSS, or none where it cannot generate (the status says why).
+        _ if !can(Generator::Dlss) && can(Generator::Fsr) && !nvidia() => Generator::Fsr,
         _ => Generator::Dlss,
     }
+}
+
+/// The card is NVIDIA's, by its real vendor id.
+fn nvidia() -> bool {
+    crate::host::host().is_some_and(|h| h.is_nvidia())
+}
+
+/// The card's maker, by its real vendor id, for the settings menu's choices: NVIDIA, AMD, or neither (also while no
+/// card is known).
+pub fn card_maker() -> (bool, bool) {
+    crate::host::host().map_or((false, false), |h| (h.is_nvidia(), h.is_amd()))
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -306,10 +318,21 @@ pub const XESS: u32 = 5;
 /// that one goes on until the next start ([`xess_hint`]).
 pub fn ask_generator(which: Option<u32>) {
     let which = which.filter(|n| (1..=XESS).contains(n));
-    XESS_ASKED.store(which == Some(XESS), Relaxed);
+    let was = (XESS_ASKED.swap(which == Some(XESS), Relaxed), ASKED_GENERATOR.load(Relaxed));
     if which != Some(XESS) {
         ASKED_GENERATOR.store(which.unwrap_or(0), Relaxed);
     }
+    // Changed while Intel's swap chain presents: the next start's generator, said by the menu.
+    if crate::xefg::presents() && was != (which == Some(XESS), ASKED_GENERATOR.load(Relaxed)) {
+        CHANGED_LIVE.store(true, Relaxed);
+    }
+}
+
+/// The generator was changed in the menu while XeSS presents.
+static CHANGED_LIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn changed_live() -> bool {
+    CHANGED_LIVE.load(Relaxed)
 }
 
 /// XeSS is the generator asked for ([`ask_generator`]).
@@ -319,10 +342,18 @@ pub(crate) fn xess_asked() -> bool {
     XESS_ASKED.load(Relaxed)
 }
 
-/// The name of another generator than XeSS asked for by name, if one was.
-pub(crate) fn asked_generator_name() -> Option<&'static str> {
+/// The name of another generator than XeSS asked for by name, or the default's words.
+pub(crate) fn asked_generator_name() -> String {
     let n = ASKED_GENERATOR.load(Relaxed);
-    Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == n).map(Generator::name)
+    Generator::ALL
+        .into_iter()
+        .find(|g| g.index() as u32 + 1 == n)
+        .map_or_else(|| clancy_core::i18n::text("menu.default.dlss_or_fsr").to_owned(), |g| g.name().to_owned())
+}
+
+/// Intel's XeSS frame generation was started by `CLANCY_XESS_FG` (the settings menu then names it as the default).
+pub fn xess_by_variable() -> bool {
+    crate::xefg::by_variable()
 }
 
 /// Intel's XeSS frame generation presents in this run (the settings menu shows it as the generator).
@@ -337,6 +368,8 @@ pub fn xess_hint() -> String {
     use clancy_core::i18n::text;
     match (xess_asked(), crate::xefg::presents()) {
         (true, false) if !crate::xefg::files_there() => text("status.xess_missing").to_owned(),
+        // Asked for at the start and not made: the log says why.
+        (true, false) if crate::xefg::tried() => text("status.xess_failed").to_owned(),
         (true, false) => text("status.xess_next_start").to_owned(),
         _ => String::new(),
     }
@@ -407,10 +440,21 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    // XeSS asked for and Intel's swap chain not presenting (asked while another generated, frame generation off at
+    // the start, its libraries missing, or it failed): no other generator starts in its place; one that runs goes on.
+    if waits_for_xess(xess_asked(), crate::xefg::presents(), running() == Some(generator)) {
+        return (generator, 0);
+    }
     match offered_by(generator) {
         Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
     }
+}
+
+/// [`wanted`]'s rule: XeSS is asked for (`xess`) and does not present (`presents`), and the generator chosen is not
+/// the one that runs (`runs`).
+fn waits_for_xess(xess: bool, presents: bool, runs: bool) -> bool {
+    xess && !presents && !runs
 }
 
 /// The frames generated to each of the title's as of its last present (0:
@@ -3903,5 +3947,19 @@ mod card_time_tests {
         assert!((basis.scale_y - v2c[1][1]).abs() < 1e-6 && basis.scale_y > 0.0);
         // Mismatched FOV is rejected.
         assert!(View::from_camera(&cam, [10000.0, 0.15], 90.0_f32.to_radians(), true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod xess_wait_tests {
+    use super::waits_for_xess;
+
+    /// XeSS asked for and not presenting: a generator that does not run is not started; the one that runs goes on.
+    #[test]
+    fn no_other_generator_starts_in_xesss_place() {
+        assert!(waits_for_xess(true, false, false));
+        assert!(!waits_for_xess(true, false, true));
+        assert!(!waits_for_xess(true, true, false));
+        assert!(!waits_for_xess(false, false, false));
     }
 }

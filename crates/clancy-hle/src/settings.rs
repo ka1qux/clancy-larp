@@ -136,7 +136,11 @@ impl Opt {
     fn display_text(&self, pick: Pick) -> String {
         match pick {
             // Intel's swap chain presents (started by `CLANCY_XESS_FG`): it is the generator, whatever the file says.
-            None if self.def.target == Target::FrameGenerator && clancy_gpu::dlssfg::xess_presents() => {
+            // Intel's swap chain presents, started by `CLANCY_XESS_FG` with the file saying nothing: it is the default.
+            None if self.def.target == Target::FrameGenerator
+                && clancy_gpu::dlssfg::xess_presents()
+                && clancy_gpu::dlssfg::xess_by_variable() =>
+            {
                 clancy_core::i18n::text("menu.choice.xess").to_owned()
             }
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
@@ -639,6 +643,38 @@ fn fsr4_model_value(text: &str) -> Option<f64> {
 
 /// Whether option `def` is left out of the menu on this PC: the FSR 4 model and FSR Ray
 /// Regeneration on any card that is not AMD's (never offered on NVIDIA's or Intel's).
+/// A choice the settings menu does not offer on this card: AMD's FSR on an NVIDIA card and NVIDIA's DLSS on an AMD
+/// card, as upscaler and as frame generator (the owner's rule; the launcher hides them too).
+pub(super) fn choice_hidden(target: Target, text: &str) -> bool {
+    let (nvidia, amd) = clancy_gpu::dlssfg::card_maker();
+    hidden_for(target, text, nvidia, amd)
+}
+
+fn hidden_for(target: Target, text: &str, nvidia: bool, amd: bool) -> bool {
+    match (target, text) {
+        (Target::Upscaler | Target::FrameGenerator, "fsr") => nvidia,
+        (Target::Upscaler | Target::FrameGenerator, "dlss") => amd,
+        _ => false,
+    }
+}
+
+/// The next index of `count` (0: the default, `i + 1`: choice `i`) after `now`, back or on, past those `hidden`.
+pub(super) fn step(count: usize, now: usize, back: bool, hidden: impl Fn(usize) -> bool) -> usize {
+    let mut at = now;
+    for _ in 0..count {
+        at = if back { (at + count - 1) % count } else { (at + 1) % count };
+        if !hidden(at) {
+            return at;
+        }
+    }
+    now
+}
+
+/// Whether index `at` of an option's values (0: the default) is a hidden choice ([`choice_hidden`]).
+pub(super) fn index_hidden(def: &Setting, at: usize) -> bool {
+    at > 0 && choice_hidden(def.target, def.choices[at - 1].text)
+}
+
 pub(super) fn hidden(def: &Setting) -> bool {
     match def.target {
         Target::Fsr4Model => !clancy_gpu::fsr::fsr4_model_offered(),
@@ -878,6 +914,30 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
         }
     }
     value
+}
+
+/// The frame generator and the frame generation count of the start, the variables' or else the settings file's at
+/// `settings`, given to the layer before anything else reads them: whether Intel's XeSS swap chain is wanted is known
+/// before a frame generation backend is picked (`clancy_gpu::slfg::prefer`). [`load`] gives them again.
+pub fn frame_generation_at_start(settings: &Path) -> (Option<f64>, Option<f64>) {
+    let text = read_text(settings).unwrap_or_default();
+    let (generator, count) = frame_generation_in(&text, &|name| std::env::var(name).ok());
+    clancy_gpu::dlssfg::ask_generator(generator.map(|v| v as u32));
+    clancy_gpu::dlssfg::ask(count.unwrap_or(0.0) as u32);
+    (generator, count)
+}
+
+fn frame_generation_in(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> (Option<f64>, Option<f64>) {
+    let file = file::File::parse(text);
+    let value = |key: &str| {
+        let def = SETTINGS.iter().find(|s| s.key == key).expect("a setting of that key");
+        if let Some((_, v)) = env_with(def, def.env.expect("a variable"), lookup) {
+            return Some(v);
+        }
+        let last = file.entries().filter(|e| e.key == key).last()?;
+        parse(def, last.value).flatten().map(|i| def.choices[i].value)
+    };
+    (value("frame_generator"), value("frame_generation"))
 }
 
 /// Every option of the settings file at `settings` with its value as kept: the choice its last
@@ -2402,6 +2462,46 @@ mod tests {
                 assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
             }
         }
+    }
+
+    #[test]
+    fn fsr_is_not_offered_on_nvidia_nor_dlss_on_amd() {
+        use super::{hidden_for, step};
+        for target in [Target::Upscaler, Target::FrameGenerator] {
+            assert!(hidden_for(target, "fsr", true, false));
+            assert!(!hidden_for(target, "dlss", true, false));
+            assert!(hidden_for(target, "dlss", false, true));
+            assert!(!hidden_for(target, "fsr", false, true));
+            for text in ["dlss", "fsr", "xess", "mvfg"] {
+                assert!(!hidden_for(target, text, false, false), "{text} on another card");
+            }
+            assert!(!hidden_for(target, "xess", true, false) && !hidden_for(target, "xess", false, true));
+            assert!(!hidden_for(target, "mvfg", true, false) && !hidden_for(target, "mvfg", false, true));
+        }
+        assert!(!hidden_for(Target::Fsr4Model, "fsr", true, false));
+        // The frame generator's values on an NVIDIA card: default, dlss, (fsr), mvfg, ditto, xess.
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+        let count = def.choices.len() + 1;
+        let fsr = 1 + def.choices.iter().position(|c| c.text == "fsr").unwrap();
+        let hidden = |at: usize| at > 0 && hidden_for(def.target, def.choices[at - 1].text, true, false);
+        assert_eq!(step(count, fsr - 1, false, hidden), fsr + 1);
+        assert_eq!(step(count, fsr + 1, true, hidden), fsr - 1);
+        let mut at = 0;
+        for _ in 0..2 * count {
+            at = step(count, at, false, hidden);
+            assert_ne!(at, fsr);
+        }
+    }
+
+    #[test]
+    fn xess_in_the_file_is_known_before_the_title_starts() {
+        let none = |_: &str| None;
+        let text = "frame_generator = xess\nframe_generation = 3x\n";
+        assert_eq!(super::frame_generation_in(text, &none), (Some(5.0), Some(2.0)));
+        assert_eq!(super::frame_generation_in("", &none), (None, None));
+        // The variable wins.
+        let var = |name: &str| (name == "CLANCY_FRAME_GENERATOR").then(|| "fsr".to_owned());
+        assert_eq!(super::frame_generation_in(text, &var).0, Some(2.0));
     }
 
     #[test]
