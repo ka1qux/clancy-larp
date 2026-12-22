@@ -1190,6 +1190,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
+            state.set_compute_queue(crate::queues::for_kind(kind) == crate::queues::COMPUTE);
             std::sync::Mutex::new(state)
         },
         earlier: Vec::new(),

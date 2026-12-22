@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 287] = [
+const RUNTIME_ONLY: [&str; 288] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -631,6 +631,7 @@ const RUNTIME_ONLY: [&str; 287] = [
     "CLANCY_NEURAL_RENDERING",
     "CLANCY_NEURAL_RENDERING_AFTER",
     "CLANCY_DLSS_RR_SHARPEN",
+    "CLANCY_DLSS_RR_WATER",
     // When the idle DLSS super resolution goes under ray reconstruction
     // (`crate::dlss`): a feature of NGX's, not a pipeline of the title's.
     "CLANCY_DLSS_SR_BACKOFF",

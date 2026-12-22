@@ -509,6 +509,10 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// The title list is of a compute queue that runs on the host's compute
+    /// queue (`crate::queues::for_kind`): set once, when the list is made,
+    /// and kept by [`State::clear`].
+    compute_queue: bool,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -3042,6 +3046,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            compute_queue: _,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3653,6 +3658,42 @@ impl State {
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
         self.set_again(list);
+    }
+
+    /// The title list is of a compute queue the host runs on its compute
+    /// queue: what a pass of ours recorded in it runs there.
+    pub(crate) fn set_compute_queue(&mut self, compute: bool) {
+        self.compute_queue = compute;
+    }
+
+    /// Right after a dispatch of `p`: when it is the title's water ray
+    /// prepass, the water it read goes to Ray Reconstruction's guides
+    /// (`crate::gbuffer::water`). Not from a list of the compute queue: the
+    /// guides are read on the graphics queue.
+    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline) {
+        if !self.compute_queue
+            && p.stages.iter().any(|s| crate::gbuffer::water::is_prepass(&s.shader.hash))
+            && crate::gbuffer::water::wanted()
+            && let Some(bound) = self.rr_water_bound()
+            && crate::gbuffer::water::keep(list, bound)
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// The water ray prepass' surface and depth, as its table binds them:
+    /// each a whole texture's first level and plane. A view of memory the
+    /// title placed is neither.
+    fn rr_water_bound(&self) -> Option<crate::gbuffer::water::Bound> {
+        let &Root::Table(table) = self.roots_ref(true).get(1)? else {
+            return None;
+        };
+        let read = |offset: u64| match crate::descriptor::view(table.wrapping_add(offset * 4))? {
+            View::Shader(r, None) => Some(r),
+            View::Shader(r, Some(d)) if crate::gbuffer::water::first_plane_2d(&d) => Some(r),
+            _ => None,
+        };
+        Some(crate::gbuffer::water::Bound { surface: read(72)?, depth: read(24)? })
     }
 
     fn set_again(&mut self, list: &HostList) {
@@ -8206,6 +8247,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             list.draw_counts.dispatched();
+            self.keep_rr_water(list, p);
         } else {
             list.draw_counts.drew();
         }

@@ -1104,7 +1104,7 @@ pub(crate) fn run(list: &HostList, state: &mut crate::draw::State, i: &Inputs<'_
         return None;
     };
 
-    let Some(unpacked) = crate::gbuffer::unpack_frame(list, state, i.render, targets, Some(basis), None, None) else {
+    let Some(unpacked) = crate::gbuffer::unpack_frame(list, state, i.render, targets, Some(basis), None, None, None) else {
         skip("the G-buffer unpack did not run");
         return None;
     };

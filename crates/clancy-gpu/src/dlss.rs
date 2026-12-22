@@ -2693,6 +2693,7 @@ fn try_eval_rr(
     gb_targets: Option<crate::gbuffer::FrameTargets>,
     color: &ID3D12Resource,
     depth: &ID3D12Resource,
+    title_depth: crate::object::This,
     vectors: &ID3D12Resource,
     exposure: Option<&ID3D12Resource>,
     title_reactive: Option<&ID3D12Resource>,
@@ -2709,6 +2710,8 @@ fn try_eval_rr(
     dispatch: u64,
     auto_exposure: bool,
 ) -> Option<bool> {
+    // Asked before anything can fail: the water this upscaling leaves is not the next one's.
+    let water = crate::gbuffer::water::take(render, ctx.flags & FFX_DEPTH_INVERTED != 0, title_depth, depth);
     let Some(targets) = gb_targets else {
         ctx.rr_streak.store(0, Relaxed);
         crate::dlssd::note_fallback("no matching G-buffer MRT pass this frame");
@@ -2741,6 +2744,7 @@ fn try_eval_rr(
         camera.map(|(_, _, basis)| basis),
         reactive_color_src,
         hit_held,
+        water,
     ) else {
         ctx.rr_streak.store(0, Relaxed);
         crate::dlssd::note_fallback("G-buffer unpack pass failed");
@@ -3105,6 +3109,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 gb_targets,
                 color_res,
                 depth_res,
+                title_depth,
                 vectors_res,
                 exposure_res,
                 reactive_res,

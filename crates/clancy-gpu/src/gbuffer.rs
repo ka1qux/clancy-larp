@@ -37,6 +37,8 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::resource::HostTexture;
 
+pub(crate) mod water;
+
 /// Minimum upscale dispatches before triggering the one-shot G-buffer dump
 /// (skips boot/menu frames so the 3D world G-buffer is active).
 pub(crate) const MIN_DISPATCHES: u64 = 120;
@@ -1596,10 +1598,15 @@ const LAYOUT_SHADER_RESOURCE: u32 = 6;
 /// Subresource 0 range for single-mip 2D textures.
 const FIRST_SUBRESOURCE: [u32; 6] = [0; 6];
 
-/// Ring slots in the shader-visible descriptor heap (10 descriptors per
-/// dispatch: 5 SRVs `t0..t4` + 5 UAVs `u0..u4`).
+/// Ring slots in the shader-visible descriptor heap (13 descriptors per
+/// dispatch: 8 SRVs `t0..t7` + 5 UAVs `u0..u4`).
 const UNPACK_SLOTS: u32 = 32;
-const UNPACK_DESCRIPTORS_PER_SLOT: u32 = 10;
+/// The shader views a slot has: the G-buffer, the colour and the hit
+/// distance (`t0..t4`), then the water's surface, its depth and the scene's
+/// depth (`t5..t7`, [`water`]).
+const UNPACK_SRVS: u32 = 8;
+const UNPACK_UAVS: u32 = 5;
+const UNPACK_DESCRIPTORS_PER_SLOT: u32 = UNPACK_SRVS + UNPACK_UAVS;
 const UNPACK_HEAP_SIZE: u32 = UNPACK_SLOTS * UNPACK_DESCRIPTORS_PER_SLOT;
 const UNPACK_GROUP_SIZE: u32 = 8;
 
@@ -1623,6 +1630,13 @@ struct UnpackConstants {
 const UNPACK_CONSTANTS_DWORDS: u32 = (size_of::<UnpackConstants>() / 4) as u32;
 const _: () = assert!(UNPACK_CONSTANTS_DWORDS == 16);
 
+/// The flags of the water ([`water::take`]): bit 3 that there is water this
+/// frame, bits 6 and 7 the turn it was kept in.
+#[inline]
+fn water_flags(turn: Option<u32>) -> u32 {
+    turn.map_or(0, |turn| 1 << 3 | (turn % water::TURNS) << 6)
+}
+
 #[inline]
 fn unpack_flags(has_camera: bool, has_reactive: bool, has_hit_distance: bool) -> u32 {
     u32::from(has_camera)
@@ -1636,6 +1650,8 @@ fn unpack_flags(has_camera: bool, has_reactive: bool, has_hit_distance: bool) ->
 /// - `t2` (`rtv2` / `te0`): double-sqrt perceptual specular F0 -> `y^2 * (2 - y^2)` -> NVIDIA `EnvBRDFApprox2`
 /// - `t3` (optional HDR `color`): HDR luma reactive mask -> `u4` (`R8_UNORM`) when title FFX reactive mask is null
 /// - `t4` (optional RT reflection hit distance): point-resampled to render-res `u3` (`R16_FLOAT`)
+/// - `t5..t7` (optional, [`water`]): the water's kept surface and depth and the scene's depth; where
+///   the water is in front, its surface replaces the G-buffer's in the guides
 const UNPACK_HLSL: &str = r#"
 cbuffer UnpackConfig : register(b0)
 {
@@ -1656,6 +1672,9 @@ Texture2D<float4> gNormalRough : register(t1);
 Texture2D<float4> gSpecular : register(t2);
 Texture2D<float4> tColor : register(t3);
 Texture2D<float4> tHitDist : register(t4);
+Texture2D<float4> tWater : register(t5);
+Texture2D<float> tWaterDepth : register(t6);
+Texture2D<float> tSceneDepth : register(t7);
 
 RWTexture2D<float4> uDiffuse : register(u0);
 RWTexture2D<float4> uSpec : register(u1);
@@ -1703,13 +1722,15 @@ float3 env_brdf_approx2(float3 f0, float alpha, float NoV)
     return saturate(f0 * max(0.0, scale) + max(0.0, bias));
 }
 
-[numthreads(8, 8, 1)]
-void main(uint3 dtid : SV_DispatchThreadID)
+float3 view_ray(uint2 p)
 {
-    if (dtid.x >= Width || dtid.y >= Height)
-    {
-        return;
-    }
+    float2 uv = (float2(p) + 0.5) / float2((float)Width, (float)Height);
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return normalize(CamRight * (ndc.x / CamScaleX) + CamUp * (ndc.y / CamScaleY) - CamBack);
+}
+
+void scene(uint3 dtid)
+{
     int3 coord = int3(dtid.xy, 0);
 
     // Optional HDR luma reactive mask runs for both sky and geometry pixels.
@@ -1760,16 +1781,64 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float NoV = 0.5;
     if ((Flags & 1u) != 0u)
     {
-        float2 uv = (float2(dtid.xy) + 0.5) / float2((float)Width, (float)Height);
-        float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        float3 ray = normalize(CamRight * (ndc.x / CamScaleX) + CamUp * (ndc.y / CamScaleY) - CamBack);
-        NoV = saturate(abs(dot(nrm, -ray)));
+        NoV = saturate(abs(dot(nrm, -view_ray(dtid.xy))));
     }
     float3 spec = env_brdf_approx2(spec_f0, rough * rough, NoV);
 
     uDiffuse[dtid.xy] = float4(diffuse, 1.0);
     uSpec[dtid.xy] = float4(spec, 1.0);
     uNormals[dtid.xy] = float4(nrm, rough);
+}
+
+// Where the water is in front of what the G-buffer holds, its own surface
+// goes to the guides: Ray Reconstruction then takes what it reflects for a
+// reflection and cleans it. Water has no colour of its own here: all of its
+// light is reflected or comes from below. The larger depth is the nearer.
+// Bits 6 and 7 of Flags are the turn this frame's water was kept in: water
+// of another turn is left as it is.
+void water(uint2 p)
+{
+    int3 coord = int3(p, 0);
+    float4 texel = tWater.Load(coord);
+    uint bits = (uint)round(saturate(texel.a) * 255.0);
+    uint rough_bits = bits & 63u;
+    float depth = tWaterDepth.Load(coord);
+    float behind = tSceneDepth.Load(coord);
+    bool there = (bits >> 6) == ((Flags >> 6) & 3u) && any(texel.rgb) && rough_bits != 0u
+        && depth > 0.0 && depth <= 1.0;
+    if (!there || !(behind >= 0.0 && depth >= behind * 0.999))
+    {
+        return;
+    }
+    float3 nrm = decode_octahedral_12_12(texel.rgb);
+    float rough = (float)rough_bits / 63.0;
+    float NoV = 0.5;
+    if ((Flags & 1u) != 0u)
+    {
+        NoV = saturate(dot(nrm, -view_ray(p)));
+    }
+    uDiffuse[p] = float4(0.0, 0.0, 0.0, 1.0);
+    uSpec[p] = float4(env_brdf_approx2(float3(0.02, 0.02, 0.02), rough * rough, NoV), 1.0);
+    uNormals[p] = float4(nrm, rough);
+    if ((Flags & 4u) != 0u)
+    {
+        // The hit distance is the ground's reflections', not the water's.
+        uHitDist[p] = 0.0;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= Width || dtid.y >= Height)
+    {
+        return;
+    }
+    scene(dtid);
+    if ((Flags & 8u) != 0u)
+    {
+        water(dtid.xy);
+    }
 }
 "#;
 
@@ -1880,17 +1949,17 @@ impl UnpackPass {
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 5,
+                NumDescriptors: UNPACK_SRVS,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
                 OffsetInDescriptorsFromTableStart: 0,
             },
             D3D12_DESCRIPTOR_RANGE {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                NumDescriptors: 5,
+                NumDescriptors: UNPACK_UAVS,
                 BaseShaderRegister: 0,
                 RegisterSpace: 0,
-                OffsetInDescriptorsFromTableStart: 5,
+                OffsetInDescriptorsFromTableStart: UNPACK_SRVS,
             },
         ];
         let params = [
@@ -2066,6 +2135,13 @@ impl UnpackPass {
     }
 }
 
+/// A texture of the guides' size for a pass of ours, readable and writable
+/// by shaders, at rest in the common layout and counted in the memory
+/// account ([`water`]).
+pub(crate) fn guide_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    UnpackPass::make_output_tex(device, size, format)
+}
+
 fn valid_camera_basis(cam: CameraBasis) -> Option<CameraBasis> {
     let finite_vec = |v: [f32; 3]| v.iter().all(|x| x.is_finite());
     (finite_vec(cam.right)
@@ -2101,6 +2177,7 @@ pub(crate) fn unpack_frame(
     camera: Option<CameraBasis>,
     reactive_color_src: Option<&ID3D12Resource>,
     hit_src: Option<crate::resource::Held>,
+    water: Option<water::Guide>,
 ) -> Option<UnpackedBuffers> {
     if render[0] == 0 || render[1] == 0 {
         warn_unpack_none_once(1 << 0, "zero render dimensions");
@@ -2354,7 +2431,8 @@ pub(crate) fn unpack_frame(
     }
 
     let cam = camera.and_then(valid_camera_basis);
-    let flags = unpack_flags(cam.is_some(), reactive_active, hit_active);
+    let flags = unpack_flags(cam.is_some(), reactive_active, hit_active) | water_flags(water.as_ref().map(|w| w.turn));
+    let (water_to, water_back) = water.as_ref().map(|w| water::read_barriers(list, w)).unwrap_or_default();
     let (right, up, back, scale_x, scale_y) = match cam {
         Some(c) => (c.right, c.up, c.back, c.scale_x, c.scale_y),
         None => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 1.0, 1.0),
@@ -2412,23 +2490,23 @@ pub(crate) fn unpack_frame(
             &unpacked.diffuse_albedo,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(5),
+            cpu(8),
         );
-        crate::shows::wrote(cpu(5), Some(&unpacked.diffuse_albedo), "gbuffer unpack UAV u0 (diffuse)");
+        crate::shows::wrote(cpu(8), Some(&unpacked.diffuse_albedo), "gbuffer unpack UAV u0 (diffuse)");
         host.device.CreateUnorderedAccessView(
             &unpacked.specular_albedo,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(6),
+            cpu(9),
         );
-        crate::shows::wrote(cpu(6), Some(&unpacked.specular_albedo), "gbuffer unpack UAV u1 (specular)");
+        crate::shows::wrote(cpu(9), Some(&unpacked.specular_albedo), "gbuffer unpack UAV u1 (specular)");
         host.device.CreateUnorderedAccessView(
             &unpacked.normals,
             None::<&ID3D12Resource>,
             Some(&uav_rgba16f),
-            cpu(7),
+            cpu(10),
         );
-        crate::shows::wrote(cpu(7), Some(&unpacked.normals), "gbuffer unpack UAV u2 (normals+roughness)");
+        crate::shows::wrote(cpu(10), Some(&unpacked.normals), "gbuffer unpack UAV u2 (normals+roughness)");
         if let Some(hit) = &unpacked.specular_hit_distance
             && hit_active
         {
@@ -2436,17 +2514,17 @@ pub(crate) fn unpack_frame(
                 hit,
                 None::<&ID3D12Resource>,
                 Some(&uav_r16f),
-                cpu(8),
+                cpu(11),
             );
-            crate::shows::wrote(cpu(8), Some(hit), "gbuffer unpack UAV u3 (specular hit distance)");
+            crate::shows::wrote(cpu(11), Some(hit), "gbuffer unpack UAV u3 (specular hit distance)");
         } else {
             host.device.CreateUnorderedAccessView(
                 None::<&ID3D12Resource>,
                 None::<&ID3D12Resource>,
                 Some(&uav_r16f),
-                cpu(8),
+                cpu(11),
             );
-            crate::shows::wrote(cpu(8), None, "gbuffer unpack UAV u3 (null)");
+            crate::shows::wrote(cpu(11), None, "gbuffer unpack UAV u3 (null)");
         }
         if let Some(reactive) = &unpacked.reactive_mask
             && reactive_active
@@ -2455,21 +2533,42 @@ pub(crate) fn unpack_frame(
                 reactive,
                 None::<&ID3D12Resource>,
                 Some(&uav_r8unorm),
-                cpu(9),
+                cpu(12),
             );
-            crate::shows::wrote(cpu(9), Some(reactive), "gbuffer unpack UAV u4 (reactive mask)");
+            crate::shows::wrote(cpu(12), Some(reactive), "gbuffer unpack UAV u4 (reactive mask)");
         } else {
             host.device.CreateUnorderedAccessView(
                 None::<&ID3D12Resource>,
                 None::<&ID3D12Resource>,
                 Some(&uav_r8unorm),
-                cpu(9),
+                cpu(12),
             );
-            crate::shows::wrote(cpu(9), None, "gbuffer unpack UAV u4 (null)");
+            crate::shows::wrote(cpu(12), None, "gbuffer unpack UAV u4 (null)");
+        }
+
+        let water_srv = |format| srv_desc(format);
+        match &water {
+            Some(w) => {
+                host.device.CreateShaderResourceView(&w.surface, Some(&water_srv(water::SURFACE)), cpu(5));
+                crate::shows::wrote(cpu(5), Some(&w.surface), "gbuffer unpack SRV t5 (water surface)");
+                host.device.CreateShaderResourceView(&w.depth, Some(&water_srv(water::DEPTH)), cpu(6));
+                crate::shows::wrote(cpu(6), Some(&w.depth), "gbuffer unpack SRV t6 (water depth)");
+                host.device.CreateShaderResourceView(&w.scene_depth, Some(&water_srv(w.scene_view)), cpu(7));
+                crate::shows::wrote(cpu(7), Some(&w.scene_depth), "gbuffer unpack SRV t7 (scene depth)");
+            }
+            None => {
+                for (at, format) in [(5, water::SURFACE), (6, water::DEPTH), (7, water::DEPTH)] {
+                    host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&water_srv(format)), cpu(at));
+                    crate::shows::wrote(cpu(at), None, "gbuffer unpack SRV t5..t7 (null: no water)");
+                }
+            }
         }
 
         if !input_to.is_empty() {
             crate::barriers::record_textures(cmd, &input_to);
+        }
+        if !water_to.is_empty() {
+            crate::barriers::record_textures(cmd, &water_to);
         }
         crate::barriers::record_textures(cmd, &out_to_uav);
 
@@ -2498,6 +2597,9 @@ pub(crate) fn unpack_frame(
         if !input_back.is_empty() {
             crate::barriers::record_textures(cmd, &input_back);
         }
+        if !water_back.is_empty() {
+            crate::barriers::record_textures(cmd, &water_back);
+        }
     }
 
     list.hold(Box::new((diffuse_copy, normal_rough_copy, specular_copy)));
@@ -2517,6 +2619,12 @@ pub(crate) fn unpack_frame(
         && reactive_active
     {
         list.keep(color_tex);
+    }
+    if let Some(w) = water {
+        list.keep(&w.surface);
+        list.keep(&w.depth);
+        list.keep(&w.scene_depth);
+        list.hold(Box::new(w.scene_copy));
     }
     state.after_foreign(list);
 
@@ -2979,6 +3087,31 @@ mod tests {
             .expect("G-buffer unpack HLSL must compile as cs_5_1");
         assert!(bytecode.len() > 64, "compiled DXBC bytecode unexpectedly small");
         assert_eq!(&bytecode[..4], b"DXBC");
+    }
+
+    #[test]
+    fn water_flags_carry_the_turn_above_the_other_flags() {
+        assert_eq!(water_flags(None), 0);
+        for turn in 0..water::TURNS {
+            let flags = water_flags(Some(turn));
+            assert_eq!((flags & 8, flags >> 6), (8, turn));
+            assert_eq!(flags & 7, 0, "camera, reactive and hit distance are their own");
+        }
+        assert!(UNPACK_HLSL.contains("(bits >> 6) == ((Flags >> 6) & 3u)"));
+        assert_eq!(water::TURNS, 4, "two bits of alpha");
+    }
+
+    #[test]
+    fn the_unpack_slot_has_room_for_every_register() {
+        for t in 0..UNPACK_SRVS {
+            assert_eq!(UNPACK_HLSL.matches(&format!("register(t{t})")).count(), 1, "t{t}");
+        }
+        assert!(!UNPACK_HLSL.contains(&format!("register(t{UNPACK_SRVS})")));
+        for u in 0..UNPACK_UAVS {
+            assert_eq!(UNPACK_HLSL.matches(&format!("register(u{u})")).count(), 1, "u{u}");
+        }
+        assert!(!UNPACK_HLSL.contains(&format!("register(u{UNPACK_UAVS})")));
+        assert_eq!(UNPACK_DESCRIPTORS_PER_SLOT, 13);
     }
 
     #[test]
