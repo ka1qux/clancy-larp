@@ -8,6 +8,7 @@ impl App {
             Some(layer) => {
                 self.native_keys_card(ui);
                 self.mods_group(ui, &layer);
+                self.catalog_group(ui, &layer);
             }
             None => banner(ui, self.t("m_no_layer"), true),
         }

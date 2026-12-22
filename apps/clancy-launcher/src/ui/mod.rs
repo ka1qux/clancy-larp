@@ -14,7 +14,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{bench, cachesize, caps, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
+use crate::{bench, cachesize, caps, modstore, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
 
 mod brand;
 mod theme;
@@ -29,6 +29,7 @@ mod page_controls;
 mod page_options;
 mod page_saves;
 mod page_mods;
+mod page_modstore;
 mod page_support;
 mod page_settings;
 mod page_supporters;
@@ -148,6 +149,10 @@ enum Work {
     /// A save of another console looked at (`false`), or brought into the game's saves (`true`)
     /// ([`saveimport`]).
     ConsoleSave(PathBuf, bool),
+    /// Mods of the catalogue installed together (those a mod needs first) ([`modstore`]).
+    ModInstall(Vec<modstore::Entry>),
+    /// A mod of the catalogue taken out (its id).
+    ModRemove(String),
 }
 
 struct Task {
@@ -168,6 +173,8 @@ enum Then {
     ImportSaves(PathBuf),
     /// A save of another console, looked at and wanted ([`App::console_save`]).
     ConsoleSave(PathBuf),
+    /// Mods of the catalogue installed, the player having been told what they are.
+    ModInstall(Vec<modstore::Entry>),
     /// The title's data copied from the folder used before into the one chosen for it, which
     /// has none (the Saves page's data folder).
     CopyData(PathBuf, PathBuf),
@@ -343,6 +350,8 @@ pub struct App {
     /// The mods' list and what is installed for frame generation, read when a page that shows them
     /// (Mods, Graphics' upscaling) is shown (again after a change or Refresh).
     mods_view: Option<ModsView>,
+    /// The Mods page's catalogue of the community's mods.
+    mcat: page_modstore::ModStoreView,
     /// The Game options page: what it shows, and the catalogue being asked for.
     opts: OptionsView,
     /// When this folder's running game was last looked for, and its processes (PLAY becomes
@@ -784,6 +793,7 @@ impl App {
             power: (None, None),
             rtss: (None, false),
             mods_view: None,
+            mcat: page_modstore::ModStoreView::default(),
             opts: OptionsView::default(),
             running: (None, Vec::new()),
             tdr: (None, None),
@@ -1210,6 +1220,7 @@ impl App {
             Then::Saves(Some(folder)) => self.import_saves(&folder),
             Then::ImportSaves(from) => self.replace_saves(&from),
             Then::ConsoleSave(from) => self.console_save(from, true),
+            Then::ModInstall(entries) => self.mod_work(Work::ModInstall(entries)),
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
             Then::Reco(changes, game) => {
@@ -2829,6 +2840,21 @@ impl App {
                     let _ = tx.send(result.map_err(told));
                 });
             }
+            Work::ModInstall(entries) => {
+                let entries = entries.clone();
+                let dir = mods::main_dir(&layer);
+                std::thread::spawn(move || {
+                    let done = modstore::install_all(&layer.home, &dir, &entries, &p).map(|all| all.into_iter().flat_map(|i| i.keys).collect());
+                    let _ = tx.send(done.map_err(told));
+                });
+            }
+            Work::ModRemove(id) => {
+                let id = id.clone();
+                let dir = mods::main_dir(&layer);
+                std::thread::spawn(move || {
+                    let _ = tx.send(modstore::remove(&layer.home, &dir, &id).map_err(told));
+                });
+            }
             Work::ConsoleSave(from, bring) => {
                 let (from, bring) = (from.clone(), *bring);
                 let env = play::helper_environment(&self.s, &layer);
@@ -3108,6 +3134,7 @@ impl App {
                         .and_then(|said| saveimport::parse(said.first().map_or("", String::as_str)));
                     self.console_save_said(from, brought, answer);
                 }
+                (Some(w @ (Work::ModInstall(_) | Work::ModRemove(_))), result) => self.mod_work_done(&w, result),
                 (Some(Work::Deps(_)), Ok(lines)) => {
                     self.say(fmt(self.t("m_deps_done"), &[&lines.join("
 ")]), Kind::Info);
