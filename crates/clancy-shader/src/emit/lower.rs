@@ -17610,7 +17610,7 @@ impl<'a> Lower<'a> {
                         let stop = self.s.m.select(self.cur, cond, over, no);
                         self.report_limit(h, stop);
                     }
-                    let halt = self.halt_folded(over);
+                    let halt = self.halt_folded(h, taken, over);
                     let stopped = self.s.m.select(self.cur, cond, halt, no);
                     self.mark_stuck(stopped);
                     self.latch_next.insert(taken, next);
@@ -17625,7 +17625,7 @@ impl<'a> Lower<'a> {
                         let stopped = self.s.m.select(self.cur, cond, no, over);
                         self.report_limit(h, stopped);
                     }
-                    let halt = self.halt_folded(over);
+                    let halt = self.halt_folded(h, not_taken, over);
                     let stopped = self.s.m.select(self.cur, cond, no, halt);
                     self.mark_stuck(stopped);
                     self.latch_next.insert(not_taken, next);
@@ -17761,15 +17761,49 @@ impl<'a> Lower<'a> {
         (!inside.contains(&other)).then_some(h)
     }
 
-    /// `CLANCY_LOOP_STUCK`: whether a folded loop ([`Self::folded_latch`]) leaves now, in the
-    /// current block: at its own limit (`over`), or because the lane already met a limit in some
-    /// folded loop ([`Self::stuck`]).
-    fn halt_folded(&mut self, over: V) -> V {
+    /// `CLANCY_LOOP_STUCK`: whether the folded loop headed by `h` with latch `latch`
+    /// ([`Self::folded_latch`]) leaves now, in the current block: at its own limit (`over`), or
+    /// because the lane already met a limit in some folded loop ([`Self::stuck`]). Not the second
+    /// in a loop where the group meets ([`Self::loop_meets`]): a lane, or a whole wave, that left
+    /// it early would leave the others waiting at its meeting (NVIDIA's group barrier waits for
+    /// every thread), so such a loop keeps its own count alone, as before.
+    fn halt_folded(&mut self, h: usize, latch: usize, over: V) -> V {
+        if self.loop_meets(h, latch) {
+            return over;
+        }
         let flag = self.stuck_flag();
         let f = self.s.m.load(self.cur, flag);
         let zero = self.s.m.i32(0);
         let was = self.s.m.cmp(self.cur, pred::NE, f, zero);
         self.s.m.bin(self.cur, Bin::Or, over, was)
+    }
+
+    /// Whether the group meets inside the loop of the back edge `latch` -> `h`: a group barrier
+    /// of the program's, or one the lowering adds (the two host waves of a console wave meeting),
+    /// in any of its blocks. The blocks before the latch are lowered by now ([`Self::meets`],
+    /// with the meeting still owed at the end of the current one); the latch, lowered later, is
+    /// read from the program: a barrier in it, or, where two host waves run a console wave, any
+    /// instruction of its own.
+    fn loop_meets(&self, h: usize, latch: usize) -> bool {
+        if self.exchange_dirty {
+            return true;
+        }
+        let preds = |n: usize| self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
+        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let mut work = vec![latch];
+        while let Some(n) = work.pop() {
+            for q in preds(n) {
+                if inside.insert(q) {
+                    work.push(q);
+                }
+            }
+        }
+        if self.meets.iter().any(|m| inside.contains(m)) {
+            return true;
+        }
+        let latch_insts = &self.x.p.blocks[latch].insts;
+        latch_insts.iter().any(|i| i.name() == "s_barrier")
+            || self.halves.is_some() && latch_insts.iter().any(|i| !i.name().starts_with("s_branch"))
     }
 
     /// `CLANCY_LOOP_STUCK`: the lanes where `stopped` holds have been stopped by a limit

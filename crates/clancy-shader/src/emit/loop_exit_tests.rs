@@ -55,10 +55,16 @@ const V_CMP_GT_U32: u32 = 0xC4;
 const S_ENDPGM: u32 = 0x01;
 const S_BRANCH: u32 = 0x02;
 const S_CBRANCH_EXECZ: u32 = 0x08;
+const S_BARRIER: u32 = 0x0A;
 
 /// The program of the module notes. User SGPRs: s0..s3 root constants, s4 the table of the
 /// output buffer; s5 the group id.
 fn nested_program() -> Vec<u32> {
+    nested(false)
+}
+
+/// [`nested_program`], with a group barrier in loop O after loop I when `meets`.
+fn nested(meets: bool) -> Vec<u32> {
     let mut w = vec![s_mov_b32(21, 5), s_mov_b32(5, k(0))];
     // s_load_dwordx4 s[8:11], s[4:5], 0
     w.extend([0x3D << 26 | 0x02 << 18 | 8 << 6 | 4 >> 1, 125 << 25]);
@@ -79,16 +85,24 @@ fn nested_program() -> Vec<u32> {
         sopp(S_BRANCH, -5),       // I's latch, to I's header
         // I's exit
         s_mov_b32(EXEC_LO, 22),
+    ]);
+    if meets {
+        w.push(sopp(S_BARRIER, 0));
+    }
+    let back = if meets { -13 } else { -12 };
+    w.extend([
         vopc(V_CMP_GT_U32, k(8), V + 6), // stays while 8 > v6
         s_and_b32(EXEC_LO, EXEC_LO, VCC_LO),
         sopp(S_CBRANCH_EXECZ, 1), // to O's exit
-        sopp(S_BRANCH, -12),      // O's latch, to O's header
+        sopp(S_BRANCH, back),     // O's latch, to O's header
         // O's exit
         s_mov_b32(EXEC_LO, 20),
         vop2(V_LSHLREV_B32, 4, k(8), V + 1), // v4 = I << 8
         vop2(V_OR_B32, 4, V + 4, V + 6),     // v4 |= O
         v_mov_b32(5, 21),                    // v5 = group
         vop2(V_LSHLREV_B32, 5, k(6), V + 5), // v5 *= 64
+    ]);
+    w.extend([
         vop2(V_ADD_NC_U32, 5, V + 5, V),     // v5 += tid
         vop2(V_LSHLREV_B32, 5, k(2), V + 5), // v5 *= 4
     ]);
@@ -156,9 +170,13 @@ fn lower_words(words: &[u32]) -> lower::Lowered {
 
 /// [`nested_program`] lowered with `CLANCY_LOOP_EXIT` and `CLANCY_LOOP_STUCK` as given.
 fn lowered(exit: bool, stuck: bool) -> lower::Lowered {
+    lowered_words(&nested_program(), exit, stuck)
+}
+
+fn lowered_words(words: &[u32], exit: bool, stuck: bool) -> lower::Lowered {
     super::TEST_LOOP_EXIT.set(Some(exit));
     super::TEST_LOOP_STUCK.set(Some(stuck));
-    let l = lower_words(&nested_program());
+    let l = lower_words(words);
     super::TEST_LOOP_EXIT.set(None);
     super::TEST_LOOP_STUCK.set(None);
     l
@@ -184,5 +202,19 @@ fn nested_folded_loops_share_one_stuck_flag_only_with_the_switch_on() {
             let mut copy = dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
         }
+    }
+}
+
+/// A loop where the group meets leaves by its own count alone: a lane, or a whole wave, stopped
+/// in an earlier loop would otherwise leave it before the others and leave them waiting at its
+/// barrier. Loop I still reads the flag (2 loads and a store); loop O, with the barrier, only
+/// marks it at its own limit (1 load and a store).
+#[test]
+fn a_loop_where_the_group_meets_does_not_read_the_flag() {
+    let l = lowered_words(&nested(true), true, true);
+    assert_eq!(l.private_globals, [(3, 2)]);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = l.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
     }
 }
