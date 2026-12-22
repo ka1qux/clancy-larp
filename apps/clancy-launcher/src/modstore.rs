@@ -348,6 +348,11 @@ pub struct Member {
 /// The files of the zip `bytes` (its central directory read; nothing unpacked): `None` for what is
 /// not a zip, or one the launcher does not take (encrypted, ZIP64).
 pub fn zip_members(bytes: &[u8]) -> Option<Vec<Member>> {
+    zip_members_at_most(bytes, FILES_MOST)
+}
+
+/// [`zip_members`] of an archive of at most `most` files (a mod's: [`FILES_MOST`]).
+pub fn zip_members_at_most(bytes: &[u8], most: usize) -> Option<Vec<Member>> {
     let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let from = bytes.len().saturating_sub(22 + 0xFFFF);
@@ -357,7 +362,7 @@ pub fn zip_members(bytes: &[u8]) -> Option<Vec<Member>> {
     if at == 0xFFFF_FFFF || count == 0xFFFF {
         return None;
     }
-    let mut out = Vec::with_capacity(count.min(FILES_MOST + 1));
+    let mut out = Vec::with_capacity(count.min(most + 1));
     for _ in 0..count {
         if u32_at(at)? != 0x0201_4b50 {
             return None;
@@ -377,7 +382,7 @@ pub fn zip_members(bytes: &[u8]) -> Option<Vec<Member>> {
         let name = String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name_len)?).into_owned();
         out.push(Member { name, size: u64::from(size) });
         at += 46 + name_len + extra + comment;
-        if out.len() > FILES_MOST {
+        if out.len() > most {
             return None;
         }
     }

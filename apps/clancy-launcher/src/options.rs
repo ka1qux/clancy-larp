@@ -214,8 +214,8 @@ pub const COST_ROWS: [(&str, &str); 8] = [
 const UPSCALER_MODES: [&str; 6] = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"];
 
 /// The frame generations written to `settings.ini` (as [`crate::play::menu_choices`] writes them):
-/// the launcher's choice, the generator and the factor. Intel's goes by variable, the file's
-/// frame generation off: not here.
+/// the launcher's choice, the generator and the factor. Intel's is written too (2.0), but the
+/// costs measured have none of it: not here, so that no cost is shown rather than another's.
 const FRAME_GENERATIONS: [(&str, &str, &str); 7] = [
     ("dlss 2x", "dlss", "2x"),
     ("dlss 3x", "dlss", "3x"),

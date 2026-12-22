@@ -44,6 +44,9 @@ pub enum Target {
     DlssRr,
     /// AMD FSR Ray Regeneration before FSR upscales (`clancy_gpu::rayregen`): 0 off, 1 on.
     FsrRayRegen,
+    /// The neural rendering network on AMD RX 7000 and RX 9000 cards (`clancy_gpu::nrnet`):
+    /// 0 off, 1 on.
+    NeuralRendering,
     /// Which FSR 4 model AMD's library runs (`clancy_gpu::fsr::ask_fsr4_model`): 0 its own
     /// pick (auto), 1 INT8, 2 INT8 for RX 6000, 3 Lite.
     Fsr4Model,
@@ -137,11 +140,12 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::DlssRr => Some("off"),
             Target::FsrRayRegen => Some("off"),
+            Target::NeuralRendering => Some("off"),
             Target::Fsr4Model => Some("auto"),
             Target::DlssStabilise => Some("off"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("0.2"),
+            Target::Sharpening => Some("0.5"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
@@ -159,8 +163,7 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::WeatherFix => Some("off"),
-            Target::Vignette => Some("off"),
-            Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::VSync => Some("off"),
             Target::Fov(_) => Some("the title's own"),
             Target::Crowd | Target::Traffic => Some("100%"),
@@ -179,6 +182,7 @@ impl Target {
             | Target::Upscaler
             | Target::DlssRr
             | Target::FsrRayRegen
+            | Target::NeuralRendering
             | Target::Fsr4Model
             | Target::DlssStabilise
             | Target::TitleDenoisers
@@ -549,6 +553,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("CLANCY_FSR_RAY_REGEN"),
     },
     Setting {
+        key: "neural_rendering",
+        page: Page::Picture,
+        label: "Neural rendering (experimental, third party)",
+        about: "Experimental, off by default: runs NVIDIA's DLSS neural rendering network on the picture before FSR upscales it, through a third-party library the launcher fetches into bin\\nr (not ours, not signed), with a model made from your own copy of NVIDIA's nvngx_dlssnr.dll. It changes the look of the picture. Heavy: about 9 ms a frame at 1920x1080 on an RX 7900 XTX by its authors' measure, and close to 1 GB of card memory. AMD RX 7000 and RX 9000 cards, while FSR is the upscaler; dimmed elsewhere, with the reason.",
+        target: Target::NeuralRendering,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("CLANCY_NEURAL_RENDERING"),
+    },
+    Setting {
         key: "title_denoisers",
         page: Page::Picture,
         label: "Title RT denoisers",
@@ -735,9 +749,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), or Intel XeSS's (any card, 2x to 4x, with Intel's libraries in bin\\xess; it is made when the game opens, so a change to or from it takes effect at the next start). Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xess", 5.0)],
         when: When::Now,
         env: Some("CLANCY_FRAME_GENERATOR"),
     },
@@ -849,7 +863,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "vignette",
         page: Page::Picture,
         label: "Vignette",
-        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off (the default) removes them; on draws them as the title does. Game build 1.0.2.1 only.",
+        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Drawn as the title does by default; off removes them. Game build 1.0.2.1 only.",
         target: Target::Vignette,
         choices: SWITCH,
         when: When::Now,
@@ -1133,9 +1147,8 @@ mod picture_effect_tests {
             assert_eq!(s.env, None);
             assert_eq!(s.when, When::Now);
             assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
-            // Left at default, the effect is as the title draws it, but for the vignette,
-            // which is left out unless asked for.
-            assert_eq!(target.layer_default(), Some(if key == "vignette" { "off" } else { "on" }));
+            // Left at default, every effect is as the title draws it (the vignette too: 2.0 made it so).
+            assert_eq!(target.layer_default(), Some("on"), "{key}");
             assert!(!target.in_block());
         }
     }

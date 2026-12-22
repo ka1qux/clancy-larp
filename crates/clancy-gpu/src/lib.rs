@@ -71,6 +71,8 @@ mod cardheld;
 mod hostmem;
 mod lowram;
 pub use lowram::{memory_pressure, on_memory_pressure};
+/// A creation refused for want of memory, tried once more after letting go of what is kept.
+mod oomretry;
 mod pagefile;
 mod drivercache;
 mod poolheap;
@@ -112,6 +114,7 @@ pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 pub mod rayregen;
+pub mod nrnet;
 mod fsr4model;
 mod fsrfg;
 mod xefg;

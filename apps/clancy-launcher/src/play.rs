@@ -135,6 +135,11 @@ fn frame_generation(file: &mut Values, choice: &str) {
         "mvfg 2x" => ("mvfg", "2x"),
         "mvfg 3x" => ("mvfg", "3x"),
         "mvfg 4x" => ("mvfg", "4x"),
+        // Intel's (2.0: the file's generator, as F10 shows it; the multiplier 2x to 4x is the
+        // file's 2x to 4x, the frames made between the title's one to three).
+        "xess 2x" => ("xess", "2x"),
+        "xess 3x" => ("xess", "3x"),
+        "xess 4x" => ("xess", "4x"),
         _ => {
             file.push(("frame_generation", "off".into()));
             return;
@@ -266,7 +271,17 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
         up = if nvidia { "game taa".to_owned() } else { format!("fsr {mode}") };
     }
     // FSR's frame generation is not offered on an NVIDIA card either: off there.
-    let fg = if nvidia && s.get("frame_generation") == "fsr 2x" { "off" } else { s.get("frame_generation") };
+    // Intel's without its libraries in `bin\xess` is off too. DLSS's where it does not answer (an
+    // older choice, the card changed): the card maker's own, FSR's on another maker's card (where
+    // FSR is here), off on an NVIDIA card.
+    let fg = match s.get("frame_generation") {
+        "fsr 2x" if nvidia => "off",
+        x if x.starts_with("dlss ") && !dlss_answers(layer, nvidia) => {
+            if !nvidia && has_fsr(layer) { "fsr 2x" } else { "off" }
+        }
+        x if xess_factor(x).is_some() && !has_xess(layer) => "off",
+        x => x,
+    };
     if let Some(mode) = mode_of(&up, "xess ") {
         file.push(("upscaler", "xess".into()));
         file.push(("upscaler_mode", mode.into()));
@@ -467,7 +482,7 @@ pub fn f10_changes(before: &str, settings: &str, menu: &str, controls: &str, dls
             (Some("off"), _) => out.push(("frame_generation", "off".into())),
             (Some(factor), Some(by)) => {
                 let choice = format!("{by} {factor}");
-                if ["dlss 2x", "dlss 3x", "dlss 4x", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x"].contains(&choice.as_str()) && (by != "dlss" || dlss) {
+                if ["dlss 2x", "dlss 3x", "dlss 4x", "fsr 2x", "mvfg 2x", "mvfg 3x", "mvfg 4x", "xess 2x", "xess 3x", "xess 4x"].contains(&choice.as_str()) && (by != "dlss" || dlss) {
                     out.push(("frame_generation", choice));
                 }
             }
@@ -659,6 +674,33 @@ pub fn distances_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) 
         launcher_log(&l.home, "the draw distances of the old Light profile (0.75, 0.5, 0.75) put back to the game's own");
     }
     s.set("distances_version", DISTANCES_VERSION);
+    let _ = s.save(ini);
+}
+
+/// Once, for settings from before 2.0 (`launcher.ini` with no `effects_version`): motion blur `off`
+/// in the title's `settings.ini` where the launcher may have written it (the suggestion of 7 or later,
+/// 1.9.6 on, once offered: the ones before never turned it off; or the PS5 Pro profile, all of whose
+/// other options are still as it set them) is put
+/// back to the game's own, and said in `logs\launcher.log`. Off with neither, it was the player's and
+/// stays. Saved to `ini` once the title's data was looked at; else tried again at the next start.
+pub fn effects_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
+    use crate::settings::EFFECTS_VERSION;
+    if s.get("effects_version") == EFFECTS_VERSION {
+        return;
+    }
+    let Some((l, data)) = layer.and_then(|l| title_data(s, l).map(|d| (l, d))) else { return };
+    let file = data.join("settings.ini");
+    let text = crate::options::read_text(&file);
+    let is = |k: &str, v: &str| crate::options::value_in(&text, k).is_some_and(|now| now.trim().eq_ignore_ascii_case(v));
+    let suggested = s.get("reco_version").trim().parse::<u32>().is_ok_and(|v| v >= 7);
+    let ps5_pro = crate::system::PS5_PRO.iter().all(|(k, v)| is(k, v));
+    if is("motion_blur", "off") && (suggested || ps5_pro) {
+        if crate::options::set_values(&file, &[("motion_blur", "default".to_owned())]).is_err() {
+            return;
+        }
+        launcher_log(&l.home, "motion blur, turned off by an older suggestion or the PS5 Pro profile, put back to the game's own");
+    }
+    s.set("effects_version", EFFECTS_VERSION);
     let _ = s.save(ini);
 }
 
@@ -975,13 +1017,9 @@ fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if has_dlss(Some(layer)) {
         set(&mut e, "CLANCY_DLSS_PATH", bin.join("dlss").display().to_string());
     }
-    // Intel's frame generation is a swap chain of its own, asked for by variable; the game's
-    // own frame generation stays off with it (`frame_generation`'s `_` arm).
-    if let Some(factor) = xess_factor(s.get("frame_generation"))
-        && has_xess(Some(layer))
-    {
-        set(&mut e, "CLANCY_XESS_FG", factor.into());
-    }
+    // Intel's frame generation is asked for in the file (`frame_generator = xess`, 2.0); its
+    // libraries' folder is given all the same (clancy.exe looks in `bin\xess` by itself).
+    // `CLANCY_XESS_FG` is not passed: it would win over the file, and F10 could not change it.
     // Intel's library's folder, for its frame generation or its upscaler (`upscaler = xess` in the
     // file, or `CLANCY_UPSCALER` below where there is no file).
     let xess_up = mode_of(s.get("upscaler"), "xess ").is_some() && has_xess_sr(Some(layer));
@@ -1101,8 +1139,10 @@ fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if native_keys_active(s) {
         set(&mut e, "CLANCY_CONTROLS", "pad".into());
     }
-    if s.on("even_pacing") {
-        set(&mut e, "CLANCY_EVEN_PACING", "1".into());
+    // Frame pacing: on, the layer's own (adaptive, its default since 2.0: nothing to say); off, the
+    // frame-rate cap's clock alone.
+    if !s.on("frame_pacing") {
+        set(&mut e, "CLANCY_PACING", "off".into());
     }
     if s.on("metrics") {
         set(&mut e, "CLANCY_METRICS", layer.home.join("logs").join(format!("metrics-{stamp}.csv")).display().to_string());
@@ -1864,6 +1904,29 @@ mod tests {
     }
 
     #[test]
+    fn an_older_dlss_frame_generation_becomes_the_card_makers_own() {
+        let d = scratch("dlss-fg-amd");
+        let mut s = Settings::default();
+        s.set("upscaler", "fsr quality");
+        s.set("frame_generation", "dlss 3x");
+        let get = |v: &Values, k: &str| v.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        let fg = |file: &Values| (get(file, "frame_generator"), get(file, "frame_generation"));
+        // Another maker's card with FSR: FSR's, never DLSS's.
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, true)), false);
+        assert_eq!(fg(&file), (Some("fsr".into()), Some("2x".into())));
+        // An NVIDIA card where DLSS does not answer (not fetched): off, never FSR's.
+        let gtx = scratch("dlss-fg-gtx");
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&gtx, true, false)), true);
+        assert_eq!(fg(&file), (None, Some("off".into())));
+        // Where it answers: as chosen.
+        s.set("upscaler", "dlss quality");
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, true)), true);
+        assert_eq!(fg(&file), (Some("dlss".into()), Some("3x".into())));
+        let _ = std::fs::remove_dir_all(&gtx);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn xess_picked_in_the_f10_menu_comes_back_to_the_launcher() {
         let file: Values = vec![("upscaler", "fsr".into()), ("upscaler_mode", "quality".into())];
         let before = written_text("", [(&file, true), (&Vec::new(), true), (&Vec::new(), true)]);
@@ -1872,25 +1935,34 @@ mod tests {
     }
 
     #[test]
-    fn intel_frame_generation_is_asked_for_by_variable_once_got() {
+    fn intel_frame_generation_is_written_to_the_file_once_got() {
         let d = scratch("xess");
         let mut s = Settings::default();
+        s.set("upscaler", "fsr quality");
         s.set("frame_generation", "xess 3x");
-        // Not got: nothing asked of the layer, and the game's own frame generation is off.
-        let e = environment(&s, &layer_in(&d, true, false), true, "20260101-000000");
-        assert!(!e.iter().any(|(n, _)| n == "CLANCY_XESS_FG"));
-        let mut file = Values::new();
-        frame_generation(&mut file, s.get("frame_generation"));
-        assert_eq!(file, vec![("frame_generation", "off".to_owned())]);
-        // Got: its multiplier and its folder.
+        let get = |v: &Values, k: &str| v.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        // Not got: off in the file, nothing asked of the layer.
+        let layer = layer_in(&d, true, false);
+        let (file, _) = menu_choices_on(&s, Some(&layer), false);
+        assert_eq!((get(&file, "frame_generation"), get(&file, "frame_generator")), (Some("off".into()), None));
+        let e = environment(&s, &layer, true, "20260101-000000");
+        assert!(!e.iter().any(|(n, _)| n == "CLANCY_XESS_FG" || n == "CLANCY_XESS_PATH"));
+        // Got: the file's generator and its 3x (two frames made to each of the title's), its folder,
+        // and never the variable that would hold F10.
         let xess = d.join("bin").join("xess");
         std::fs::create_dir_all(&xess).unwrap();
         std::fs::write(xess.join("libxess_fg.dll"), b"x").unwrap();
         std::fs::write(xess.join("libxell.dll"), b"x").unwrap();
-        let e = environment(&s, &layer_in(&d, true, false), true, "20260101-000000");
-        let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("CLANCY_XESS_FG"), Some("3"));
-        assert_eq!(get("CLANCY_XESS_PATH"), Some(xess.display().to_string().as_str()));
+        let (file, _) = menu_choices_on(&s, Some(&layer), false);
+        assert_eq!((get(&file, "frame_generator"), get(&file, "frame_generation")), (Some("xess".into()), Some("3x".into())));
+        let e = environment(&s, &layer, true, "20260101-000000");
+        let var = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(var("CLANCY_XESS_FG"), None);
+        assert_eq!(var("CLANCY_XESS_PATH"), Some(xess.display().to_string().as_str()));
+        // F10's XeSS comes back to the launcher.
+        let before = written_text("", [(&vec![("frame_generator", "fsr".to_owned()), ("frame_generation", "2x".to_owned())], true), (&Vec::new(), true), (&Vec::new(), true)]);
+        let back = f10_changes(&before, "frame_generator = xess\nframe_generation = 4x\n", "", "", false);
+        assert!(back.contains(&("frame_generation", "xess 4x".to_owned())), "{back:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2085,6 +2157,75 @@ mod tests {
         assert!(s.get("distances_version").is_empty());
         // A new install has the version: nothing done.
         assert_eq!(Settings::default().get("distances_version"), crate::settings::DISTANCES_VERSION);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Motion blur put back once where the launcher may have turned it off (the suggestion seen, or
+    /// the PS5 Pro profile still as it wrote it); a player's own off stays; the data not found, again later.
+    /// Frame pacing on (the default): the layer's own (adaptive), nothing said; off: the cap's clock
+    /// alone. Never the even pacing, which holds no frame where the game polls.
+    #[test]
+    fn frame_pacing_on_is_the_layers_own_and_off_is_the_clock_alone() {
+        let d = scratch("pacing");
+        let layer = layer_in(&d, false, false);
+        let mut s = Settings::default();
+        assert!(s.on("frame_pacing"));
+        let var = |s: &Settings, k: &str| environment(s, &layer, true, "20260101-000000").into_iter().find(|(n, _)| n == k).map(|(_, v)| v);
+        assert_eq!(var(&s, "CLANCY_PACING"), None);
+        assert_eq!(var(&s, "CLANCY_EVEN_PACING"), None);
+        s.set("frame_pacing", "off");
+        assert_eq!(var(&s, "CLANCY_PACING").as_deref(), Some("off"));
+        assert_eq!(var(&s, "CLANCY_EVEN_PACING"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn motion_blur_the_launcher_turned_off_goes_back_once() {
+        let d = scratch("effects-back");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let layer = layer_in(&d, false, false);
+        let data = layer.data.join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        let ini = d.join("launcher.ini");
+        let file = data.join("settings.ini");
+        let at = |k: &str| crate::options::value_in(&crate::options::read_text(&file), k);
+        let ps5: String = crate::system::PS5_PRO.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        for (reco, text, back) in [
+            // The suggestion seen: its off goes back.
+            ("7", "motion_blur = off\nvsync = on\n".to_owned(), true),
+            // Never seen, but the PS5 Pro profile's options all as it wrote them: back.
+            ("", format!("motion_blur = off\n{ps5}"), true),
+            // Neither: the player's own off stays.
+            ("", "motion_blur = off\nvsync = on\n".to_owned(), false),
+            // A suggestion of before 7 (1.9.6) never turned it off: the player's, it stays.
+            ("6", "motion_blur = off\nvsync = on\n".to_owned(), false),
+            // 8 (a card under 10 GB, 2.0): the launcher's.
+            ("8", "motion_blur = off\n".to_owned(), true),
+            // On, or the game's own: nothing to do.
+            ("7", "motion_blur = on\n".to_owned(), false),
+        ] {
+            std::fs::write(&file, &text).unwrap();
+            let mut s = Settings::parse(&format!("game_dir = {}\r\nreco_version = {reco}\r\n", game.display()));
+            assert!(s.get("effects_version").is_empty());
+            effects_back_once(&mut s, Some(&layer), &ini);
+            assert_eq!(s.get("effects_version"), crate::settings::EFFECTS_VERSION);
+            assert_eq!(at("motion_blur").as_deref() == Some("default"), back, "{reco} {text}");
+            if back {
+                assert!(std::fs::read_to_string(d.join("logs").join("launcher.log")).unwrap().contains("motion blur"));
+            }
+            // Once: the same file again is left alone.
+            std::fs::write(&file, "motion_blur = off\n").unwrap();
+            effects_back_once(&mut s, Some(&layer), &ini);
+            assert_eq!(at("motion_blur").as_deref(), Some("off"));
+        }
+        // The title's data not found yet: nothing kept, looked at again at the next start.
+        let mut s = Settings::parse("game_dir = D:\\nowhere\r\nreco_version = 7\r\n");
+        effects_back_once(&mut s, Some(&layer), &ini);
+        assert!(s.get("effects_version").is_empty());
+        // A new install has the version: nothing done.
+        assert_eq!(Settings::default().get("effects_version"), crate::settings::EFFECTS_VERSION);
         let _ = std::fs::remove_dir_all(&d);
     }
 

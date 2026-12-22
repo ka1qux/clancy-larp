@@ -135,6 +135,14 @@ impl Opt {
     /// Display text for the F10 overlay menu (localised, unlike [`Self::text`]).
     fn display_text(&self, pick: Pick) -> String {
         match pick {
+            // Intel's swap chain presents (started by `CLANCY_XESS_FG`): it is the generator, whatever the file says.
+            // Intel's swap chain presents, started by `CLANCY_XESS_FG` with the file saying nothing: it is the default.
+            None if self.def.target == Target::FrameGenerator
+                && clancy_gpu::dlssfg::xess_presents()
+                && clancy_gpu::dlssfg::xess_by_variable() =>
+            {
+                clancy_core::i18n::text("menu.choice.xess").to_owned()
+            }
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = clancy_core::i18n::text("menu.value.default");
@@ -535,6 +543,7 @@ fn env_with(
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -580,7 +589,7 @@ fn env_with(
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::DlssRr | Target::FsrRayRegen | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze | Target::VSync => {
+        Target::DlssRr | Target::FsrRayRegen | Target::NeuralRendering | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze | Target::VSync => {
             switch_value(&text)
         }
         // The words `clancy_gpu`'s FSR 4 model takes, `auto` its own pick (0).
@@ -634,12 +643,56 @@ fn fsr4_model_value(text: &str) -> Option<f64> {
     }
 }
 
-/// Whether option `def` is left out of the menu on this PC: the FSR 4 model and FSR Ray
-/// Regeneration on any card that is not AMD's (never offered on NVIDIA's or Intel's).
+/// A choice the settings menu does not offer on this card: AMD's FSR on an NVIDIA card and NVIDIA's DLSS on an AMD
+/// card, as upscaler and as frame generator (the owner's rule; the launcher hides them too).
+pub(super) fn choice_hidden(target: Target, text: &str) -> bool {
+    let (nvidia, amd) = clancy_gpu::dlssfg::card_maker();
+    hidden_for(target, text, nvidia, amd)
+}
+
+fn hidden_for(target: Target, text: &str, nvidia: bool, amd: bool) -> bool {
+    match (target, text) {
+        (Target::Upscaler | Target::FrameGenerator, "fsr") => nvidia,
+        (Target::Upscaler | Target::FrameGenerator, "dlss") => amd,
+        _ => false,
+    }
+}
+
+/// The next index of `count` (0: the default, `i + 1`: choice `i`) after `now`, back or on, past those `hidden`.
+pub(super) fn step(count: usize, now: usize, back: bool, hidden: impl Fn(usize) -> bool) -> usize {
+    let mut at = now;
+    for _ in 0..count {
+        at = if back { (at + count - 1) % count } else { (at + 1) % count };
+        if !hidden(at) {
+            return at;
+        }
+    }
+    now
+}
+
+/// The index among all of an option's values (0: the default) of the `visible`-th one this card is offered: the lists of
+/// the menu leave the hidden ones out ([`choice_hidden`]).
+pub(super) fn raw_index(def: &Setting, visible: usize) -> usize {
+    raw_index_with(def, visible, |at| index_hidden(def, at))
+}
+
+fn raw_index_with(def: &Setting, visible: usize, hidden: impl Fn(usize) -> bool) -> usize {
+    (0..=def.choices.len()).filter(|&at| !hidden(at)).nth(visible).unwrap_or(visible.min(def.choices.len()))
+}
+
+/// Whether index `at` of an option's values (0: the default) is a hidden choice ([`choice_hidden`]).
+pub(super) fn index_hidden(def: &Setting, at: usize) -> bool {
+    at > 0 && choice_hidden(def.target, def.choices[at - 1].text)
+}
+
+/// Whether option `def` is left out of the menu on this PC: the FSR 4 model, FSR Ray
+/// Regeneration and the neural rendering network on any card that is not AMD's (never offered on
+/// NVIDIA's or Intel's).
 pub(super) fn hidden(def: &Setting) -> bool {
     match def.target {
         Target::Fsr4Model => !clancy_gpu::fsr::fsr4_model_offered(),
         Target::FsrRayRegen => !clancy_gpu::rayregen::offered(),
+        Target::NeuralRendering => !clancy_gpu::nrnet::offered(),
         Target::DlssStabilise => !clancy_gpu::stabilise::offered(),
         _ => false,
     }
@@ -661,6 +714,31 @@ fn nits_value(text: &str, least: f64, most: f64) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(least, most))
 }
 
+/// The screen effect an option of the title's looks is the switch of.
+fn screen_effect(target: Target) -> Option<crate::screenfx::Effect> {
+    use crate::screenfx::Effect;
+    match target {
+        Target::Vignette => Some(Effect::Vignette),
+        Target::FilmGrain => Some(Effect::FilmGrain),
+        Target::LensFlares => Some(Effect::LensFlares),
+        Target::DepthOfField => Some(Effect::DepthOfField),
+        Target::HeatHaze => Some(Effect::HeatHaze),
+        _ => None,
+    }
+}
+
+/// Whether a screen effect's value leaves it out: only an explicit off. At
+/// default, as on, it is as the title draws it.
+fn screen_effect_left_out(value: Option<f64>) -> bool {
+    value == Some(0.0)
+}
+
+/// The strength the upscaler's sharpening is asked for: the value chosen,
+/// else the default.
+fn sharpening_asked(value: Option<f64>) -> f64 {
+    value.unwrap_or(clancy_gpu::sharpen::DEFAULT)
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -679,6 +757,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => clancy_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::DlssRr => clancy_gpu::dlssd::set(value == Some(1.0)),
         Target::FsrRayRegen => clancy_gpu::rayregen::set(value == Some(1.0)),
+        Target::NeuralRendering => clancy_gpu::nrnet::set(value == Some(1.0)),
         Target::Fsr4Model => clancy_gpu::fsr::ask_fsr4_model(value.map(|v| v as u32)),
         Target::DlssStabilise => clancy_gpu::stabilise::ask(clancy_gpu::stabilise::Mode::of_value(value)),
         Target::TitleDenoisers => {
@@ -687,7 +766,7 @@ fn ours(target: Target, value: Option<f64>) {
         // Native size as Series S too (1.9): it ran at 1080p and 1440p, on 8 and 16 GB; the
         // launcher goes back to quality after a stop at boot there (+0x2219650).
         Target::UpscalerScale => clancy_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => clancy_gpu::sharpen::ask(value.unwrap_or(0.2)),
+        Target::Sharpening => clancy_gpu::sharpen::ask(sharpening_asked(value)),
         Target::Exposure => clancy_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => clancy_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => clancy_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
@@ -700,12 +779,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => clancy_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
-        // Left out unless asked for: off by default.
-        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value != Some(1.0)),
-        Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
-        Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
-        Target::DepthOfField => crate::screenfx::set(crate::screenfx::Effect::DepthOfField, value == Some(0.0)),
-        Target::HeatHaze => crate::screenfx::set(crate::screenfx::Effect::HeatHaze, value == Some(0.0)),
+        Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => {
+            if let Some(effect) = screen_effect(target) {
+                crate::screenfx::set(effect, screen_effect_left_out(value));
+            }
+        }
         Target::VSync => clancy_gpu::set_vsync(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::Crowd => crate::population::set_crowd(value.map_or(1.0, |v| v as f32)),
@@ -750,6 +828,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "int8" => Some("menu.choice.fsr4_int8"),
         "int8-rdna2" => Some("menu.choice.fsr4_int8_rdna2"),
         "lite" => Some("menu.choice.fsr4_lite"),
+        "xess" if target == Target::FrameGenerator => Some("menu.choice.xess"),
         "notch" => Some("menu.choice.stabilise_notch"),
         "temporal" => Some("menu.choice.stabilise_temporal"),
         _ => None,
@@ -768,6 +847,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => clancy_gpu::dlss::status(),
         Target::DlssRr => clancy_gpu::dlssd::status(),
         Target::FsrRayRegen => clancy_gpu::rayregen::status(),
+        Target::NeuralRendering => clancy_gpu::nrnet::status(),
         Target::Fsr4Model => clancy_gpu::fsr::fsr4_model_status(),
         Target::DlssStabilise => clancy_gpu::stabilise::status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
@@ -881,6 +961,30 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
         }
     }
     value
+}
+
+/// The frame generator and the frame generation count of the start, the variables' or else the settings file's at
+/// `settings`, given to the layer before anything else reads them: whether Intel's XeSS swap chain is wanted is known
+/// before a frame generation backend is picked (`clancy_gpu::slfg::prefer`). [`load`] gives them again.
+pub fn frame_generation_at_start(settings: &Path) -> (Option<f64>, Option<f64>) {
+    let text = read_text(settings).unwrap_or_default();
+    let (generator, count) = frame_generation_in(&text, &|name| std::env::var(name).ok());
+    clancy_gpu::dlssfg::ask_generator(generator.map(|v| v as u32));
+    clancy_gpu::dlssfg::ask(count.unwrap_or(0.0) as u32);
+    (generator, count)
+}
+
+fn frame_generation_in(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> (Option<f64>, Option<f64>) {
+    let file = file::File::parse(text);
+    let value = |key: &str| {
+        let def = SETTINGS.iter().find(|s| s.key == key).expect("a setting of that key");
+        if let Some((_, v)) = env_with(def, def.env.expect("a variable"), lookup) {
+            return Some(v);
+        }
+        let last = file.entries().filter(|e| e.key == key).last()?;
+        parse(def, last.value).flatten().map(|i| def.choices[i].value)
+    };
+    (value("frame_generator"), value("frame_generation"))
 }
 
 /// Every option of the settings file at `settings` with its value as kept: the choice its last
@@ -1559,6 +1663,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::DlssRr
             | Target::FsrRayRegen
+            | Target::NeuralRendering
             | Target::Fsr4Model
             | Target::DlssStabilise
             | Target::TitleDenoisers
@@ -1629,6 +1734,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::DlssRr
             | Target::FsrRayRegen
+            | Target::NeuralRendering
             | Target::Fsr4Model
             | Target::DlssStabilise
             | Target::TitleDenoisers
@@ -2386,6 +2492,37 @@ mod tests {
     }
 
     #[test]
+    fn the_sharpening_left_at_default_is_the_one_strength_the_menu_the_layer_and_the_file_name() {
+        let def = SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").expect("the option is there");
+        let default = clancy_gpu::sharpen::DEFAULT;
+        // The text the menu and the catalogue show for the default, and a value the file takes.
+        assert_eq!(def.target.layer_default(), Some(default.to_string().as_str()));
+        assert!(def.choices.iter().any(|c| c.value == default && c.text == default.to_string()));
+        // What the layer asks when nothing was chosen, and when something was. No state of the
+        // layer is touched: the menu's tests drive the same rows.
+        assert_eq!(super::sharpening_asked(None), default);
+        assert_eq!(super::sharpening_asked(Some(0.0)), 0.0);
+        assert_eq!(super::sharpening_asked(Some(0.3)), 0.3);
+    }
+
+    #[test]
+    fn every_screen_effect_is_left_in_at_default_and_out_only_when_asked_off() {
+        use crate::screenfx::Effect;
+        // Each option is the switch of its own effect, and every effect has one.
+        let effects: Vec<_> = [Target::Vignette, Target::FilmGrain, Target::LensFlares, Target::DepthOfField, Target::HeatHaze]
+            .into_iter()
+            .map(|target| super::screen_effect(target).unwrap_or_else(|| panic!("{target:?} is no effect's switch")))
+            .collect();
+        assert_eq!(effects, Effect::ALL);
+        assert_eq!(super::screen_effect(Target::VSync), None);
+        // Left at default and on draw it as the title does; only off leaves it out. Pure: the
+        // effects' own state is not touched, as the menu's tests drive the same rows.
+        assert!(!super::screen_effect_left_out(None), "the default draws it as the title does");
+        assert!(!super::screen_effect_left_out(Some(1.0)), "on draws it");
+        assert!(super::screen_effect_left_out(Some(0.0)), "off leaves it out");
+    }
+
+    #[test]
     fn the_effect_rows_and_motion_blur_have_no_variable() {
         for key in ["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
@@ -2409,6 +2546,95 @@ mod tests {
                 assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
             }
         }
+    }
+
+    #[test]
+    fn fsr_is_not_offered_on_nvidia_nor_dlss_on_amd() {
+        use super::{hidden_for, step};
+        for target in [Target::Upscaler, Target::FrameGenerator] {
+            assert!(hidden_for(target, "fsr", true, false));
+            assert!(!hidden_for(target, "dlss", true, false));
+            assert!(hidden_for(target, "dlss", false, true));
+            assert!(!hidden_for(target, "fsr", false, true));
+            for text in ["dlss", "fsr", "xess", "mvfg"] {
+                assert!(!hidden_for(target, text, false, false), "{text} on another card");
+            }
+            assert!(!hidden_for(target, "xess", true, false) && !hidden_for(target, "xess", false, true));
+            assert!(!hidden_for(target, "mvfg", true, false) && !hidden_for(target, "mvfg", false, true));
+        }
+        assert!(!hidden_for(Target::Fsr4Model, "fsr", true, false));
+        // The frame generator's values on an NVIDIA card: default, dlss, (fsr), mvfg, ditto, xess.
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+        let count = def.choices.len() + 1;
+        let fsr = 1 + def.choices.iter().position(|c| c.text == "fsr").unwrap();
+        let hidden = |at: usize| at > 0 && hidden_for(def.target, def.choices[at - 1].text, true, false);
+        assert_eq!(step(count, fsr - 1, false, hidden), fsr + 1);
+        assert_eq!(step(count, fsr + 1, true, hidden), fsr - 1);
+        let mut at = 0;
+        for _ in 0..2 * count {
+            at = step(count, at, false, hidden);
+            assert_ne!(at, fsr);
+        }
+    }
+
+    #[test]
+    fn xess_in_the_file_is_known_before_the_title_starts() {
+        let none = |_: &str| None;
+        let text = "frame_generator = xess\nframe_generation = 3x\n";
+        assert_eq!(super::frame_generation_in(text, &none), (Some(5.0), Some(2.0)));
+        assert_eq!(super::frame_generation_in("", &none), (None, None));
+        // The variable wins.
+        let var = |name: &str| (name == "CLANCY_FRAME_GENERATOR").then(|| "fsr".to_owned());
+        assert_eq!(super::frame_generation_in(text, &var).0, Some(2.0));
+    }
+
+    /// A choice from the menu's list (the hidden ones left out) is the choice of that text, on an NVIDIA card and on an
+    /// AMD card, for every option with choices hidden.
+    #[test]
+    fn a_choice_from_the_list_is_the_one_shown() {
+        use super::{hidden_for, raw_index_with};
+        let mut seen = 0;
+        for (nvidia, amd) in [(true, false), (false, true)] {
+            for def in SETTINGS.iter() {
+                let hidden = |at: usize| at > 0 && hidden_for(def.target, def.choices[at - 1].text, nvidia, amd);
+                if !(1..=def.choices.len()).any(hidden) {
+                    continue;
+                }
+                seen += 1;
+                let shown: Vec<Option<&str>> = std::iter::once(None)
+                    .chain(def.choices.iter().enumerate().filter(|(i, _)| !hidden(i + 1)).map(|(_, c)| Some(c.text)))
+                    .collect();
+                for (j, text) in shown.iter().enumerate() {
+                    let raw = raw_index_with(def, j, hidden);
+                    assert!(!hidden(raw), "{}: {j}", def.key);
+                    assert_eq!(raw.checked_sub(1).map(|i| def.choices[i].text), *text, "{} on nvidia={nvidia}: {j}", def.key);
+                }
+                let at = |text: &str| shown.iter().position(|t| *t == Some(text)).unwrap();
+                let pick = |text: &str| def.choices[raw_index_with(def, at(text), hidden) - 1].text;
+                if nvidia && def.key == "frame_generator" {
+                    assert_eq!(pick("mvfg"), "mvfg");
+                    assert_eq!(pick("xess"), "xess");
+                }
+                if amd && def.key == "upscaler" {
+                    assert_eq!(pick("fsr"), "fsr");
+                    assert_eq!(pick("dittosr"), "dittosr");
+                }
+            }
+        }
+        // The upscaler and the frame generator, each on both cards.
+        assert_eq!(seen, 4);
+    }
+
+    #[test]
+    fn the_frame_generator_takes_xess() {
+        const VAR: &str = "CLANCY_TEST_FRAME_GENERATOR_XESS";
+        for text in ["xess", "XeSS", " xess ", "5"] {
+            assert_eq!(from_env("frame_generator", VAR, text), Some(5.0), "{text:?}");
+        }
+        assert_eq!(from_env("frame_generator", VAR, "fsr"), Some(2.0));
+        assert_eq!(from_env("frame_generator", VAR, "6"), None);
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+        assert!(def.choices.iter().any(|c| c.text == "xess" && c.value == f64::from(clancy_gpu::dlssfg::XESS)));
     }
 
     #[test]

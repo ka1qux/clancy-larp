@@ -22,6 +22,7 @@ clancy-pipeline = { path = "crates/clancy-pipeline" }
 clancy-game = { path = "crates/clancy-game" }
 clancy-tracy = { path = "crates/clancy-tracy" }
 clancy-net = { path = "crates/clancy-net" }
+clancy-nrmodel = { path = "crates/clancy-nrmodel" }
 
 # External crates
 anyhow = "1.0.104"
