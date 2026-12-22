@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 277] = [
+const RUNTIME_ONLY: [&str; 281] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -678,6 +678,16 @@ const RUNTIME_ONLY: [&str; 277] = [
     // The script host of `mods\vise` started before the title (`apps/clancy/src/script_host.rs`):
     // a mod, not a pipeline.
     "CLANCY_VISE",
+    // Whether the title's cache write-back loop runs after its range is heard (`apps/clancy`
+    // `heap_events`): no byte of any buffer follows.
+    "CLANCY_SKIP_TITLE_CLWB",
+    // How a piece's system copy is read on its way up (`crate::pieces`): the same bytes.
+    "CLANCY_PIECES_READ_IN_PLACE",
+    // Which lock a close's title bytes are read under (`crate::shadow`): the same bytes on the card.
+    "CLANCY_UPLOAD_COPY_OFFLOCK",
+    // When a pipeline is asked of the workers, at its bind or at its draw (`super::make`): the same
+    // pipeline, made from the same description.
+    "CLANCY_PIPELINE_ASK_AHEAD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
