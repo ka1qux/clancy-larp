@@ -569,7 +569,7 @@ pub fn write(files: &Files, values: &mut Values, opt: &Opt, value: &str) -> std:
 }
 
 /// `text` with `key = value` (its last line of the key replaced, or one added at the end).
-fn with_value(text: &str, key: &str, value: &str) -> String {
+pub(crate) fn with_value(text: &str, key: &str, value: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let line = format!("{key} = {value}");
     let at = lines.iter().rposition(|l| {
