@@ -1289,15 +1289,15 @@ fn side_of(def: &clancy_game::settings::Setting, number: f64) -> Option<bool> {
 /// value, read when the title first applied its settings (`Opt::title`). None where it is not
 /// known: such a field before the title applied them.
 fn default_on(opt: &super::Opt) -> Option<bool> {
-    default_side(opt, clancy_gpu::hdr::auto_hdr())
+    default_side(opt, clancy_gpu::hdr::default_on())
 }
 
-/// [`default_on`] given whether `CLANCY_AUTO_HDR` asks for HDR10, the one variable that moves
-/// a default of the layer's: with it the `hdr` row left at default is on (where Windows has the
-/// display in HDR; the display is not the row's to say).
-fn default_side(opt: &super::Opt, auto_hdr: bool) -> Option<bool> {
+/// [`default_on`] given whether the `hdr` row left at default is on (`clancy_gpu::hdr::default_on`:
+/// `CLANCY_AUTO_HDR` with the display in HDR mode, the one variable that moves a default of the
+/// layer's).
+fn default_side(opt: &super::Opt, hdr_default: bool) -> Option<bool> {
     match opt.def.target.layer_default() {
-        Some(_) if opt.def.target == clancy_game::settings::Target::HdrOutput && auto_hdr => Some(true),
+        Some(_) if opt.def.target == clancy_game::settings::Target::HdrOutput && hdr_default => Some(true),
         Some("on") => Some(true),
         Some("off") => Some(false),
         Some(_) => None,
@@ -2783,8 +2783,9 @@ pub(super) mod tests {
         assert_eq!((s.menu.look.choosing, s.opts[o].wanted), (None, None));
     }
 
-    /// With `CLANCY_AUTO_HDR` the `hdr` row left at default is on (Windows decides on the
-    /// display), and the switch says so; every other layer default is what `layer_default` tells.
+    /// Where `CLANCY_AUTO_HDR` makes the `hdr` row left at default on (`clancy_gpu::hdr::default_on`:
+    /// the variable, and a display Windows has in HDR) the switch says so; every other layer default
+    /// is what `layer_default` tells.
     #[test]
     fn the_hdr_default_is_on_with_auto_hdr() {
         let s = a_state();
