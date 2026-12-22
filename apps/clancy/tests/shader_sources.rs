@@ -399,3 +399,12 @@ fn a_change_beside_the_guard_is_told_apart() {
     assert_eq!(places.len(), 1);
     assert!(!places[0].0.iter().chain(&places[0].1).all(|l| guard_shape(l)));
 }
+
+#[test]
+fn a_source_takes_the_atlas_layout_by_its_include() {
+    assert!(shader_sources::uses_shadow_atlas("// x\n#include \"view_heap_layout.hlsli\"\n#include \"shadow_atlas.hlsli\"\n"));
+    assert!(shader_sources::uses_shadow_atlas("  #include  \"shadow_atlas.hlsli\"\r\n"));
+    assert!(!shader_sources::uses_shadow_atlas("// #include \"shadow_atlas.hlsli\"\n"));
+    assert!(!shader_sources::uses_shadow_atlas("#include \"view_heap_layout.hlsli\"\n"));
+    assert!(!shader_sources::uses_shadow_atlas("#include \"shadow_atlas.hlsli.bak\"\n"));
+}

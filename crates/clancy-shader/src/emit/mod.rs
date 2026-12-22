@@ -106,7 +106,7 @@ mod gi_reflect_tests;
 #[cfg(test)]
 mod loop_exit_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for, rules_for_versioned};
+pub use by_hash::{code_key, rules_for, rules_for_versioned, shadow_atlas_layout};
 pub mod sites;
 mod container;
 mod counted;

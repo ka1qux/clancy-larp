@@ -171,6 +171,11 @@ samplers from the console's sampler words. One the translation uses for comparis
   (`CLANCY_ARC_WAVE_ANY`), whose compiler held to 32 lanes can spill a large program's registers. That form
   has no `[WaveSize]` and computes the same values at any width the driver picks (8 to 64 lanes:
   `WaveGetLaneCount()`); the form without the define must stay the same program.
+  A program that stores or reads the ray-traced local shadows' atlas does so through
+  `shadow_atlas.hlsli` (`ATLAS_PACK`, `ATLAS_VALUE`, `ATLAS_CLASS`: the host's byte layout, which the tiled
+  lighting reads as a visibility); the build compiles it again with `CLANCY_ATLAS_CONSOLE` defined, the
+  console's layout, into `atlas-console/` (and `atlas-console/heap-2097152/`), which the layer takes with
+  `CLANCY_SHADOW_ATLAS=0`, when the atlas' two translated writers keep the console's code too.
 - **Vertex, pixel, mesh.** The signatures must be the translated program's: the same semantics, indices,
   registers, masks and component types (the input layout and the other stage are the title's and the
   translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
