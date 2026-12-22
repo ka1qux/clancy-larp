@@ -737,7 +737,6 @@
         "setting.tree_tessellation_enabled.label": "Tessellation arbres",
         "setting.ultrawide_menus.about": "Sur un écran plus large que 16:9 (21:9, 32:9), le jeu étale ses menus, la carte, le téléphone et les boutiques sur toute la largeur, texte et boutons à leur taille habituelle ; les images de chargement gardent leur format 16:9. Le HUD va aussi aux bords de l'écran, donc Position du HUD et Échelle du HUD ne s'appliquent pas. Désactivé garde l'interface dans un centre 16:9, comme avant. Rien ne change sur un écran 16:9. Version 1.0.2.1 du jeu, profil Series X.",
         "setting.ultrawide_menus.label": "Menus ultra-larges",
-        "setting.upscaler.about": "Mise à l'échelle : NVIDIA DLSS ou AMD FSR (FSR 4 si disponible, sinon FSR 3.1) au lieu de celui du jeu.",
         "setting.upscaler.about": "Mise à l'échelle : NVIDIA DLSS ou AMD FSR (FSR 4 si disponible, sinon FSR 3.1) au lieu de celui du jeu. Ou Intel XeSS (expérimental, toute carte ; sa libxess.dll dans le dossier xess à côté de clancy.exe, ou CLANCY_XESS_PATH).",
         "setting.upscaler.label": "Upscaler",
         "setting.upscaler_mode.about": "Échelle de rendu avec DLSS/FSR : qualité 0,667, équilibré 0,58, performance 0,5, ultra perf. 0,333.",

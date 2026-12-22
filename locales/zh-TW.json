@@ -736,7 +736,6 @@
         "setting.tree_tessellation_enabled.label": "樹木曲面細分",
         "setting.ultrawide_menus.about": "在比 16:9 更寬的螢幕上（21:9、32:9），遊戲會把選單、地圖、手機和商店鋪滿整個寬度，文字和按鈕維持平常大小；載入畫面維持 16:9 比例。HUD 也會移到螢幕邊緣，因此「HUD 位置」和「HUD 縮放」不再作用。關閉時介面會像以前一樣維持在中間的 16:9 區域。16:9 螢幕上不會有任何變化。僅限遊戲版本 1.0.2.1、Series X 設定檔。",
         "setting.ultrawide_menus.label": "超寬螢幕選單",
-        "setting.upscaler.about": "畫面超解析度技術：NVIDIA DLSS 或 AMD FSR（支援 FSR 4 則用 FSR 4，否則 FSR 3.1），取代遊戲內建超分（關閉）。",
         "setting.upscaler.about": "畫面超解析度技術：NVIDIA DLSS 或 AMD FSR（支援 FSR 4 則用 FSR 4，否則 FSR 3.1），取代遊戲內建超分（關閉）。或 Intel XeSS（實驗性，任何顯示卡；其 libxess.dll 放在 clancy.exe 旁的 xess 資料夾，或 CLANCY_XESS_PATH）。",
         "setting.upscaler.label": "超解析度",
         "setting.upscaler_mode.about": "開啟 DLSS/FSR 時的算圖比例：品質 0.667、平衡 0.58、效能 0.5、超級效能 0.333（依 16 像素對齊）。",

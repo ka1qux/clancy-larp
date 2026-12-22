@@ -734,7 +734,6 @@
         "setting.tree_tessellation_enabled.label": "Ağaç mozaiklemesi",
         "setting.ultrawide_menus.about": "16:9'dan geniş bir ekranda (21:9, 32:9) oyun menülerini, haritayı, telefonu ve dükkânları tüm genişliğe yayar; yazı ve düğmeler her zamanki boyutlarında kalır, yükleme resimleri 16:9 biçimini korur. HUD da ekran kenarlarına gider, bu yüzden HUD konumu ve HUD ölçeği uygulanmaz. Kapalı, arayüzü eskisi gibi ortadaki 16:9 alanda tutar. 16:9 ekranda hiçbir şey değişmez. Oyun sürümü 1.0.2.1, Series X profili.",
         "setting.ultrawide_menus.label": "Ultra geniş menüler",
-        "setting.upscaler.about": "Görüntü ölçekleyici: oyunun kendi ölçekleyicisi yerine NVIDIA DLSS veya AMD FSR (destekleniyorsa FSR 4, yoksa FSR 3.1).",
         "setting.upscaler.about": "Görüntü ölçekleyici: oyunun kendi ölçekleyicisi yerine NVIDIA DLSS veya AMD FSR (destekleniyorsa FSR 4, yoksa FSR 3.1). Veya Intel XeSS (deneysel, her kart; libxess.dll dosyası clancy.exe yanındaki xess klasöründe ya da CLANCY_XESS_PATH).",
         "setting.upscaler.label": "Ölçekleyici",
         "setting.upscaler_mode.about": "DLSS/FSR açıkken işleme ölçeği: kalite 0,667, dengeli 0,58, performans 0,5, ultra perf. 0,333.",
