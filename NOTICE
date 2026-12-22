@@ -993,6 +993,15 @@ code came from:
   credits it to LarpCeption v2 (https://github.com/larpalpatin/LarpCeption,
   commit a5213351 by REA, GPL-3.0), Delusion 2.0.0 by DelusionalWizard and
   larp frontier by cuddlyblanket.
+- DarlingLucia (https://github.com/Praisser/DarlingLucia), commit c75b97f
+  (pull request #21, merged by Praisser) by Satyam (Krighz on GitHub: the
+  pull request's author, whose profile name is Satyam; the commit also names
+  Krighz as co-author), GPL-3.0-or-later, in 2.0: the idea
+  of sending a submission's groups of lists on the graphics queue in one
+  call (its LARP_SUBMIT_MERGE). Written anew here, behind
+  CLANCY_SUBMIT_MERGE: a group still ends where the other host queue waits
+  for the value written there (crates/clancy-gpu/src/host.rs submit,
+  src/list.rs write_end_mergeable). No code taken.
 - PengVIn (https://iris.radicle.network/z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit
   2aba0df, 0.3.1, by PengVIn, GPL-3.0-or-later), in 2.0, rewritten here behind
   CLANCY_TITLE_SPIN (apps/clancy/src/title_spin.rs): the title's lock spin

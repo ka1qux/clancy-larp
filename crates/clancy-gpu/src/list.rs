@@ -756,6 +756,65 @@ fn waited(address: u64, bytes: usize) -> bool {
     (address & !7..address + bytes as u64).step_by(8).any(|word| words.contains(&word))
 }
 
+/// With `CLANCY_SUBMIT_MERGE`: per 8-byte word a wait has named, the host
+/// queues (`crate::queues`, a bit each) whose submissions stood at such a
+/// wait. Named when the title gives the waiting lists to a queue
+/// ([`waited_from`]); as with [`WAITED`], the first frame's waits name
+/// the slots for the frames after.
+static WAITED_FROM: std::sync::Mutex<Option<std::collections::HashMap<u64, u8>>> = std::sync::Mutex::new(None);
+
+/// Notes in `words` that host queue `queue` waits for the `bytes` at
+/// `address` ([`WAITED_FROM`]).
+fn note_waited_from(words: &mut std::collections::HashMap<u64, u8>, address: u64, bytes: u64, queue: usize) {
+    if address == 0 || queue >= 8 {
+        return;
+    }
+    for word in (address & !7..address + bytes.max(1)).step_by(8) {
+        *words.entry(word).or_default() |= 1 << queue;
+    }
+}
+
+/// Whether in `words` a host queue other than `queue` waits for any of the
+/// `bytes` at `address` ([`WAITED_FROM`]).
+fn waited_by_another(words: &std::collections::HashMap<u64, u8>, address: u64, bytes: u64, queue: usize) -> bool {
+    let own = if queue < 8 { 1u8 << queue } else { 0 };
+    (address & !7..address + bytes.max(1))
+        .step_by(8)
+        .any(|word| words.get(&word).is_some_and(|&queues| queues & !own != 0))
+}
+
+/// The waits in `parts` are given to host queue `queue` ([`WAITED_FROM`];
+/// only with `CLANCY_SUBMIT_MERGE` on in some phase of the run).
+pub(crate) fn waited_from(parts: &Parts, queue: usize) {
+    if !crate::perf_flags::submit_merge_ever() || parts.iter().all(|p| p.0.is_empty()) {
+        return;
+    }
+    let mut from = WAITED_FROM.lock().unwrap_or_else(|e| e.into_inner());
+    let words = from.get_or_insert_with(Default::default);
+    for wait in parts.iter().flat_map(|p| p.0.iter()) {
+        let (address, bytes) = wait.place();
+        note_waited_from(words, address as u64, bytes as u64, queue);
+    }
+}
+
+/// Whether a submission to host queue `queue` may send `list` and the
+/// lists after it in one `ExecuteCommandLists` call, with no fence signal
+/// behind the bottom-of-pipe value write `list` ends at
+/// (`CLANCY_SUBMIT_MERGE`, `crate::host::Host::submit`): no wait of the
+/// other host queue has named any memory `list` writes at its end. A
+/// waiter on `queue` itself is sent after this submission, behind all of
+/// it, and the CPU sees the write when the whole flight has landed, so
+/// the signal there gives neither of them anything earlier.
+pub(crate) fn write_end_mergeable(writes: &[(usize, Written, usize)], queue: usize) -> bool {
+    let from = WAITED_FROM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(words) = from.as_ref() else {
+        return true;
+    };
+    !writes
+        .iter()
+        .any(|&(at, _, bytes)| waited_by_another(words, at as u64, bytes as u64, queue))
+}
+
 /// A bottom-of-pipe value write into memory a value wait has named
 /// ([`WAITED`]), recorded into list `this`: on the console it is made when
 /// the work recorded before it in the queue has run, and a queue waiting
@@ -3898,6 +3957,56 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+/// `CLANCY_SUBMIT_MERGE`: which value writes still end their call.
+#[cfg(test)]
+mod waited_from_tests {
+    use super::{note_waited_from, waited_by_another};
+    use crate::queues::{COMPUTE, GRAPHICS};
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_write_no_wait_named_merges() {
+        let words = HashMap::new();
+        assert!(!waited_by_another(&words, 0x1000, 8, GRAPHICS));
+        assert!(!waited_by_another(&words, 0x1000, 4, COMPUTE));
+    }
+
+    #[test]
+    fn a_write_only_its_own_queue_waits_for_merges() {
+        let mut words = HashMap::new();
+        note_waited_from(&mut words, 0x1000, 8, GRAPHICS);
+        assert!(!waited_by_another(&words, 0x1000, 8, GRAPHICS));
+        // The same word, from the other queue's side, is waited for by graphics.
+        assert!(waited_by_another(&words, 0x1000, 8, COMPUTE));
+    }
+
+    #[test]
+    fn a_write_the_other_queue_waits_for_keeps_its_signal() {
+        let mut words = HashMap::new();
+        note_waited_from(&mut words, 0x2000, 8, COMPUTE);
+        assert!(waited_by_another(&words, 0x2000, 8, GRAPHICS));
+        // Waited from both: still the other queue's.
+        note_waited_from(&mut words, 0x2000, 8, GRAPHICS);
+        assert!(waited_by_another(&words, 0x2000, 8, GRAPHICS));
+    }
+
+    #[test]
+    fn words_are_matched_by_their_8_bytes() {
+        let mut words = HashMap::new();
+        // A 4-byte wait at the upper half names the whole word.
+        note_waited_from(&mut words, 0x3004, 4, COMPUTE);
+        assert!(waited_by_another(&words, 0x3000, 4, GRAPHICS));
+        assert!(waited_by_another(&words, 0x3004, 4, GRAPHICS));
+        // A write spanning two words, the second named.
+        assert!(waited_by_another(&words, 0x2ffc, 8, GRAPHICS));
+        // The next word is not named.
+        assert!(!waited_by_another(&words, 0x3008, 8, GRAPHICS));
+        // Address 0 is no memory.
+        note_waited_from(&mut words, 0, 8, COMPUTE);
+        assert!(!waited_by_another(&words, 0, 8, GRAPHICS));
+    }
+}
 
 /// A copy of a subresource past the texture's last must not be recorded:
 /// the layout lookup finds none, which is not the no-bracket path.
