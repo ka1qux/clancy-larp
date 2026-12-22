@@ -26,7 +26,7 @@ empty `target` folder (dependencies included), `CARGO_INCREMENTAL=0`:
 | Build | Time | `clancy.exe` | `clancy.pdb` |
 |---|---|---|---|
 | release before (`lto = "thin"`, 16 units) | 5.3 min | 34.1 MB | 84.1 MB |
-| release now (`lto = "fat"`, 1 unit) | 10.9 min | 27.4 MB | 69.3 MB |
+| release now (`lto = "fat"`, 1 unit) | 10.9 min (5.9 min with the machine otherwise idle, `pgo.ps1 -Stage Plain`) | 27.4 MB | 69.3 MB |
 | `pgo.ps1 -Stage Instrument` (profile `pgo-gen`) | 13.2 min | 43.6 MB | |
 | `pgo.ps1 -Stage Build` (`-Cprofile-use`) | 8.4 min | 21.8 MB | |
 

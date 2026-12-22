@@ -152,7 +152,8 @@ function Invoke-Cargo([string[]]$CargoArgs, [string[]]$Flags) {
     Push-Location $repo
     $start = Get-Date
     try {
-        & cargo @CargoArgs -j $Jobs --locked
+        # (its lines as text: a caller that joins the streams sees no error records)
+        & cargo @CargoArgs -j $Jobs --locked 2>&1 | ForEach-Object { "$_" }
         if ($LASTEXITCODE -ne 0) { throw "cargo $($CargoArgs -join ' ') failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location
