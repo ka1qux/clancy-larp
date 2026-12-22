@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 207] = [
+const RUNTIME_ONLY: [&str; 208] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -533,6 +533,7 @@ const RUNTIME_ONLY: [&str; 207] = [
     "CLANCY_XESS_FG_UNLOCK",
     "CLANCY_XESS_FG_PACING",
     "CLANCY_XESS_FG_XELL_TICK",
+    "CLANCY_XESS_FG_RING2",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

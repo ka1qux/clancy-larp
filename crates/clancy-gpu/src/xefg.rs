@@ -238,7 +238,7 @@ fn load() -> Result<Api, String> {
     // Before either library has a context.
     let vendor = crate::host::host().and_then(|h| h.vendor());
     if unlock::needed(asked(), vendor.is_none_or(|v| v == INTEL), unlock::enabled()) {
-        let _ = UNLOCK.set(unlock::apply(fg, xell));
+        let _ = UNLOCK.set(unlock::apply(fg, xell, unlock::ring2()));
     }
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a terminated name.
@@ -433,8 +433,9 @@ pub(crate) fn swap_chain(
     let lifted = match UNLOCK.get() {
         Some(Ok(raised)) => {
             let most = match raised {
-                unlock::Raised::Ours => {
+                unlock::Raised::Ours(ring) => {
                     tracing::info!(
+                        ring_of_two = ring,
                         "XeSS frame generation: Intel's limit of 2x on this card lifted in memory, up to {}x (Intel's library altered in this process only, its file untouched; CLANCY_XESS_FG_UNLOCK=0 leaves it as it is)",
                         unlock::MOST + 1
                     );
