@@ -10,7 +10,9 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
+mod framepace;
+
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,36 +39,168 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Even pacing: frames begin at least one interval apart, never sooner to catch up (see
-/// [`wait`]). (Zelbrad/VIda-CLANCY 6426a77.) `CLANCY_EVEN_PACING=1` always, `0` never; unset,
-/// while AMD's frame generation generates: measured there (1.7.1, RX 7800 XT, 1440p, the title
-/// at 27 fps under a cap of 60) the longest steps between shown pictures 22 % shorter and the
-/// slowest 1 % of the title's frames about 60 % faster, no cost in fps; with Intel's
-/// frame generation, which paces its own pictures, no gain.
-fn even_pacing() -> bool {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Mode {
-        Always,
-        Never,
-        WithFsr,
+/// How the title's frames are paced beyond the clock's ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// The clock alone.
+    Off,
+    /// Even pacing of the frames' begins, always.
+    Even,
+    /// Even pacing while AMD's frame generation generates, the clock alone otherwise.
+    EvenWithFsr,
+    /// The flips held one interval apart, the interval found from the scene ([`framepace`]).
+    Adaptive,
+}
+
+/// The mode of `CLANCY_PACING` (`adaptive`, `even`, `off`) when it is set to one, else of
+/// `CLANCY_EVEN_PACING` (`1` even always, `0` off, unset even with AMD's frame generation).
+fn mode_of(pacing: Option<&str>, even: Option<&str>) -> Mode {
+    match pacing {
+        Some("adaptive") => Mode::Adaptive,
+        Some("even") => Mode::Even,
+        Some("off") => Mode::Off,
+        _ => match even.map(str::trim) {
+            Some("1") => Mode::Even,
+            Some("0") => Mode::Off,
+            _ => Mode::EvenWithFsr,
+        },
     }
+}
+
+/// The pacing mode, read once and logged.
+///
+/// - Even pacing: frames begin at least one interval apart, never sooner to catch up (see
+///   [`wait`]). The default while AMD's frame generation generates. It acts only where the
+///   title's wait for a frame's begin blocks: in the runs counted (`crate::framewaits`) the
+///   title polls that event once a frame, and even pacing held nothing.
+/// - Adaptive pacing (`CLANCY_PACING=adaptive`), at the title's blocking flip wait instead
+///   ([`FlipPacer`]): each flip held to one interval after the last one ended, the interval being
+///   what the scene keeps ([`framepace`]) where the title cannot keep its own, else its own. Left
+///   out where the generator's swap chain paces the pictures ([`paced_by_generator`]). Not yet
+///   measured here: off until an A/B.
+fn mode() -> Mode {
     static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("CLANCY_EVEN_PACING").as_deref().map(str::trim) {
-        Ok("1") => {
-            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
-            Mode::Always
+    *MODE.get_or_init(|| {
+        // (The word as listed, whatever its case in the variable.)
+        let pacing = clancy_core::switch::word("CLANCY_PACING", &["adaptive", "even", "off"]);
+        let even = std::env::var("CLANCY_EVEN_PACING").ok();
+        let mode = mode_of(pacing, even.as_deref());
+        match mode {
+            Mode::Off => tracing::info!("frame pacing: the clock alone (CLANCY_PACING=off or CLANCY_EVEN_PACING=0)"),
+            Mode::Even => tracing::info!(
+                "frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)"
+            ),
+            Mode::EvenWithFsr => tracing::info!(
+                "frame pacing: even while AMD's frame generation generates (CLANCY_PACING=adaptive, even or off to choose)"
+            ),
+            Mode::Adaptive => tracing::info!(
+                "frame pacing: adaptive (flips at least one interval apart: the title's, or where it cannot keep it one \
+                 found from the scene; the clock alone with a generator that paces its own pictures)"
+            ),
         }
-        Ok("0") => Mode::Never,
-        _ => {
-            tracing::info!("frame pacing: even while AMD's frame generation generates (CLANCY_EVEN_PACING=1 always, 0 never)");
-            Mode::WithFsr
-        }
-    });
-    match mode {
-        Mode::Always => true,
-        Mode::Never => false,
-        Mode::WithFsr => crate::dlssfg::fsr_generating(),
+        mode
+    })
+}
+
+/// Even pacing of the frames' begins now. (Adaptive pacing spaces the flips instead.)
+fn even_pacing() -> bool {
+    match mode() {
+        Mode::Even => true,
+        Mode::Off | Mode::Adaptive => false,
+        Mode::EvenWithFsr => crate::dlssfg::fsr_generating(),
     }
+}
+
+/// The flip event: the title's blocking wait before each present.
+const FLIP: u32 = 2;
+
+/// Whether the presents go through a generator's own swap chain, which paces the pictures it
+/// shows by itself (Intel's, Streamline's, AMD's with `CLANCY_FSR_FG_PROXY`): adaptive pacing
+/// leaves the flips to the clock then.
+fn paced_by_generator() -> bool {
+    crate::xefg::presents() || crate::slfg::live() || crate::fsrfg::proxy()
+}
+
+/// A sleep that ends this little after its target keeps the schedule.
+const OVERSLEPT: Duration = Duration::from_millis(2);
+
+/// What holds the title's flips with [`Mode::Adaptive`], for one interval of the clock. One hold
+/// for each flip: the adaptive pacer's while it holds, else even pacing at the title's own
+/// interval, so that a slow frame is not followed by flips sooner than that to catch up (which
+/// the pacer, going by the median, does not see).
+struct FlipPacer {
+    interval: Duration,
+    pacer: framepace::Pacer,
+    /// When the last flip ended: as planned if the sleep was on time.
+    ended: Option<Instant>,
+    /// When the flip waiting now is to end.
+    target: Option<Instant>,
+}
+
+impl FlipPacer {
+    fn new(interval: Duration) -> Self {
+        FlipPacer { interval, pacer: framepace::Pacer::default(), ended: None, target: None }
+    }
+
+    /// The wait of a flip that arrives at `now` and would `wait` for the clock.
+    fn arrived(&mut self, now: Instant, wait: Duration, limit: Duration) -> Duration {
+        let title_us = self.interval.as_micros().min(u128::from(u32::MAX)) as u32;
+        let hold = self.pacer.arrived(now, title_us).or_else(|| {
+            let even = (self.ended? + self.interval).saturating_duration_since(now);
+            if even > wait {
+                self.pacer.held_at_cap();
+            }
+            Some(even)
+        });
+        let wait = held_wait(wait, hold, limit);
+        self.target = Some(now + wait);
+        wait
+    }
+
+    /// That flip's wait ended at `now`.
+    fn released(&mut self, now: Instant) {
+        self.pacer.released(now);
+        self.ended = Some(match self.target.take() {
+            Some(target) if now >= target && now - target < OVERSLEPT => target,
+            _ => now,
+        });
+    }
+}
+
+/// The flips' pacer. Taken with [`take_free`] and held over the wait, so a flip's arrival and
+/// release pair stay its own; a flip that finds it taken is not paced.
+static PACER: Mutex<Option<FlipPacer>> = Mutex::new(None);
+
+/// The slot's lock if it is free. One left by a panic is taken too, emptied, with a warning: the
+/// pacing starts over rather than ending unsaid.
+fn take_free<T>(slot: &Mutex<Option<T>>) -> Option<MutexGuard<'_, Option<T>>> {
+    match slot.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Poisoned(e)) => {
+            tracing::warn!("frame pacing: a thread panicked while it held the flips' pacer; it starts over");
+            slot.clear_poison();
+            let mut guard = e.into_inner();
+            *guard = None;
+            Some(guard)
+        }
+    }
+}
+
+/// The slot's pacer for the clock's `interval`: a new one where it was made for another (the cap
+/// changed) or there is none.
+fn pacer_for(slot: &mut Option<FlipPacer>, interval: Duration) -> &mut FlipPacer {
+    if slot.as_ref().is_some_and(|p| p.interval != interval) {
+        *slot = None;
+    }
+    slot.get_or_insert_with(|| FlipPacer::new(interval))
+}
+
+/// The wait for a successful blocking flip with the adaptive pacer's `hold` from arrival: the
+/// clock's own `wait`, made longer up to the hold, never past the caller's `limit` and never
+/// shorter (the title's own wait is left alone).
+fn held_wait(wait: Duration, hold: Option<Duration>, limit: Duration) -> Duration {
+    hold.map_or(wait, |hold| wait.max(hold.min(limit)))
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -191,18 +325,30 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         interval: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval;
-    let interval_ns = interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval_ns;
-    (
-        tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-        interval,
-    )
+    let (tick, wait) = tick_after(c.start.elapsed(), interval, c.first, last(kind).load(Ordering::Relaxed));
+    (tick, wait, interval)
 }
+
+/// [`next_tick`]'s rule: `elapsed` into a clock whose tick `first` was at its start, the last
+/// wait for the event having ended on tick `last`.
+fn tick_after(elapsed: Duration, interval: Duration, first: u64, last: u64) -> (u64, Duration) {
+    let elapsed = elapsed.as_nanos();
+    let interval_ns = interval.as_nanos().max(1);
+    let tick = (first + (elapsed / interval_ns + 1) as u64).max(last + 1);
+    let at = u128::from(tick - first) * interval_ns;
+    (tick, Duration::from_nanos(at.saturating_sub(elapsed) as u64))
+}
+
+/// A wait for `tick`, `wait` away. A blocking wait for an event that has
+/// happened since the last wait for it ended (a frame took longer than a
+/// tick) ends at once, on the tick that passed: sleeping on to the next one
+/// cost 17 ms of every 730 ms frame (one run: "2.0 frame waits sleeping
+/// 16.8 ms"). Polls (a time-out shorter than a tick) answer as before.
+fn passed_tick(tick: u64, wait: Duration, last: u64, limit: Duration) -> (u64, Duration) {
+    if limit >= wait && tick > last + 1 { (tick - 1, Duration::ZERO) } else { (tick, wait) }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -226,25 +372,29 @@ pub(crate) extern "system" fn wait(
     } else {
         crate::framewaits::Call::EventWait
     });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
     let even = origin && even_pacing() && limit >= clock_interval();
     if even {
-        // Even pacing (`CLANCY_EVEN_PACING=1`): a frame begins one interval after the last one
-        // began, or at once if it is late, but never sooner. On the grid a late frame is
-        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
-        // 33 ms cap), which frame generation shows as a judder.
+        // Even pacing: a frame begins one interval after the last one began, or at once if it is
+        // late, but never sooner. On the grid a late frame is followed by one begun at once to
+        // catch up (presents 14 ms apart after 45 ms ones at a 33 ms cap), which frame generation
+        // shows as a judder.
         let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
-    } else if limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
-        tick -= 1;
-        wait = Duration::ZERO;
+    } else {
+        (tick, wait) = passed_tick(tick, wait, last(kind).load(Ordering::Relaxed), limit);
+    }
+    // Adaptive pacing: a blocking flip wait that ends in time may end later ([`FlipPacer`]). Only
+    // the title's thread waits here: nothing of the present, of frame generation's pacer or of
+    // the overlay is recorded or moved to another thread, it is only begun later.
+    let paces = kind == FLIP
+        && limit >= interval
+        && wait <= limit
+        && mode() == Mode::Adaptive
+        && !paced_by_generator();
+    let mut paced = if paces { take_free(&PACER) } else { None };
+    if let Some(slot) = paced.as_deref_mut() {
+        wait = pacer_for(slot, interval).arrived(Instant::now(), wait, limit);
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
@@ -252,6 +402,10 @@ pub(crate) extern "system" fn wait(
         TIMEOUT
     } else {
         std::thread::sleep(wait);
+        if let Some(Some(pacer)) = paced.as_deref_mut() {
+            pacer.released(Instant::now());
+        }
+        drop(paced);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
@@ -311,4 +465,183 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pacing_word_wins_over_the_even_switch() {
+        assert_eq!(mode_of(None, None), Mode::EvenWithFsr);
+        assert_eq!(mode_of(None, Some("1")), Mode::Even);
+        assert_eq!(mode_of(None, Some(" 1 ")), Mode::Even);
+        assert_eq!(mode_of(None, Some("0")), Mode::Off);
+        assert_eq!(mode_of(None, Some("2")), Mode::EvenWithFsr);
+        assert_eq!(mode_of(Some("adaptive"), None), Mode::Adaptive);
+        // The launcher's even pacing switch does not undo a pacing chosen by name.
+        assert_eq!(mode_of(Some("adaptive"), Some("1")), Mode::Adaptive);
+        assert_eq!(mode_of(Some("off"), Some("1")), Mode::Off);
+        assert_eq!(mode_of(Some("even"), Some("0")), Mode::Even);
+    }
+
+    #[test]
+    fn a_hold_only_lengthens_the_clocks_wait_and_never_past_the_limit() {
+        let ms = Duration::from_millis;
+        assert_eq!(held_wait(ms(3), None, ms(100)), ms(3));
+        assert_eq!(held_wait(ms(3), Some(ms(9)), ms(100)), ms(9));
+        // The title's own wait is left alone.
+        assert_eq!(held_wait(ms(9), Some(ms(3)), ms(100)), ms(9));
+        assert_eq!(held_wait(ms(9), Some(Duration::ZERO), ms(100)), ms(9));
+        assert_eq!(held_wait(ms(3), Some(ms(40)), ms(20)), ms(20));
+    }
+
+    const SIXTY: Duration = Duration::from_micros(16_667);
+    const LIMIT: Duration = Duration::from_millis(100);
+
+    /// The title's flips under the clock at a cap of 60, by [`wait`]'s own rules, with or without
+    /// adaptive pacing. The title makes each frame on one thread (`make`, begun when the frame
+    /// before was taken) and submits it on another (`own`), which then waits for the flip.
+    /// Returns the times between flips, in microseconds.
+    fn flips(paced: bool, frames: usize, make: impl Fn(usize) -> u64, own: u64) -> Vec<u64> {
+        let start = Instant::now();
+        let us = Duration::from_micros;
+        let mut pacer = FlipPacer::new(SIXTY);
+        let (mut took, mut went, mut last) = (us(0), us(0), 0);
+        let mut gaps = Vec::with_capacity(frames);
+        for i in 0..frames {
+            took = went.max(took + us(make(i)));
+            let came = took + us(own);
+            let (tick, wait) = tick_after(came, SIXTY, 0, last);
+            let (tick, mut wait) = passed_tick(tick, wait, last, LIMIT);
+            if paced {
+                wait = pacer.arrived(start + came, wait, LIMIT);
+                pacer.released(start + came + wait);
+            }
+            last = tick;
+            gaps.push((came + wait - went).as_micros() as u64);
+            went = came + wait;
+        }
+        gaps
+    }
+
+    /// The `share` percentile of the changes from one time between flips to the next.
+    fn step(gaps: &[u64], share: f64) -> u64 {
+        let mut steps: Vec<u64> = gaps.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+        steps.sort_unstable();
+        steps[((steps.len() - 1) as f64 * share).round() as usize]
+    }
+
+    #[test]
+    fn a_saw_tooth_of_the_titles_frames_is_flipped_evenly_at_the_rate_it_keeps() {
+        // Limited by the processor at a cap of 60: the title's frames take 18 and 34 ms in turn.
+        let make = |i: usize| if i % 2 == 0 { 18_000 } else { 34_000 };
+        let [clock, held] = [false, true].map(|paced| flips(paced, 3_000, make, 10_000));
+        let (clock, held) = (&clock[1_000..], &held[1_000..]);
+        let mean = |g: &[u64]| g.iter().sum::<u64>() as f64 / g.len() as f64;
+        // Each flip the clock lets go of as soon as it can: the saw-tooth shows.
+        assert!(step(clock, 0.95) > 10_000, "{}", step(clock, 0.95));
+        // Held one interval apart: as many frames, far more evenly.
+        assert!(mean(held) < mean(clock) * 1.03, "{} {}", mean(held), mean(clock));
+        assert!(step(held, 0.95) * 4 < step(clock, 0.95), "{} {}", step(held, 0.95), step(clock, 0.95));
+        assert!(step(held, 0.99) < 3_000, "{}", step(held, 0.99));
+    }
+
+    #[test]
+    fn a_title_that_keeps_its_interval_is_left_to_the_clock() {
+        // 12 ms frames at a cap of 60: the clock alone paces them, the pacer never holds.
+        let [clock, held] = [false, true].map(|paced| flips(paced, 600, |_| 12_000, 4_000));
+        assert_eq!(clock, held);
+    }
+
+    #[test]
+    fn a_slow_frame_near_the_cap_is_not_followed_by_flips_too_soon() {
+        // 12 ms frames at a cap of 60, one of 45 ms in 20 (or in 100): the median keeps the cap,
+        // so the interval is never the scene's.
+        for every in [20, 100] {
+            let make = |i: usize| if i % every == every - 1 { 45_000 } else { 12_000 };
+            let [clock, held] = [false, true].map(|paced| flips(paced, 6_000, make, 4_000));
+            let soon = |g: &[u64]| g[1..].iter().filter(|&&us| us < 15_000).count();
+            assert!(soon(&clock) > 100, "{}", soon(&clock));
+            assert_eq!(soon(&held), 0);
+            // What it costs is the catching up: at most the slow frame's own delay.
+            let mean = |g: &[u64]| g.iter().sum::<u64>() / g.len() as u64;
+            assert!(mean(&held) <= mean(&clock) + 34_000 / every as u64, "{} {}", mean(&held), mean(&clock));
+        }
+    }
+
+    #[test]
+    fn a_flip_is_held_by_the_scenes_interval_or_by_the_titles_never_both() {
+        let us = Duration::from_micros;
+        let mut now = Instant::now();
+        let mut p = FlipPacer::new(SIXTY);
+        // The first flip has none before it.
+        assert_eq!(p.arrived(now, us(0), LIMIT), us(0));
+        p.released(now);
+        // Sooner than the title's interval: held to it, and a small oversleep does not add up.
+        assert_eq!(p.arrived(now + us(5_000), us(0), LIMIT), us(11_667));
+        p.released(now + us(17_000));
+        assert_eq!(p.arrived(now + us(20_000), us(0), LIMIT), us(13_334));
+        p.released(now + us(33_334));
+        now += us(33_334);
+        // A slow scene: once its interval is found the flips are held to that one.
+        for _ in 0..80 {
+            now += us(24_000);
+            now += p.arrived(now, us(0), LIMIT);
+            p.released(now);
+        }
+        let wait = p.arrived(now + us(12_000), us(0), LIMIT);
+        assert!(wait > us(10_000) && wait < us(14_000), "{wait:?}");
+    }
+
+    #[test]
+    fn a_new_cap_starts_the_pacer_over() {
+        let us = Duration::from_micros;
+        let mut now = Instant::now();
+        let mut slot = None;
+        for _ in 0..80 {
+            now += us(24_000);
+            let p = pacer_for(&mut slot, SIXTY);
+            now += p.arrived(now, us(0), LIMIT);
+            p.released(now);
+        }
+        // The same interval: the same pacer, still holding to the scene's.
+        assert!(pacer_for(&mut slot, SIXTY).arrived(now + us(17_000), us(0), LIMIT) > us(5_000));
+        // A cap of 40: nothing held over from the last, and its own interval from the next flip.
+        let forty = us(25_000);
+        let p = pacer_for(&mut slot, forty);
+        assert_eq!(p.interval, forty);
+        assert_eq!(p.arrived(now + us(17_000), us(0), LIMIT), us(0));
+        p.released(now + us(17_000));
+        assert_eq!(p.arrived(now + us(20_000), us(0), LIMIT), us(22_000));
+    }
+
+    #[test]
+    fn a_taken_pacer_is_passed_by_and_a_poisoned_one_starts_over() {
+        let slot = Mutex::new(Some(1));
+        let first = take_free(&slot);
+        assert!(first.is_some() && take_free(&slot).is_none());
+        drop(first);
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = slot.lock();
+                panic!("while it held the pacer");
+            })
+            .join()
+        });
+        assert!(panicked.is_err() && slot.is_poisoned());
+        assert_eq!(take_free(&slot).as_deref(), Some(&None));
+        assert!(!slot.is_poisoned());
+    }
+
+    #[test]
+    fn a_tick_that_passed_ends_a_blocking_wait_at_once_but_not_a_poll() {
+        let ms = Duration::from_millis;
+        // On time: the next tick. Two ticks late: the one that passed, at once.
+        let (tick, wait) = tick_after(ms(12), ms(10), 0, 1);
+        assert_eq!(passed_tick(tick, wait, 1, ms(100)), (2, ms(8)));
+        let (tick, wait) = tick_after(ms(32), ms(10), 0, 1);
+        assert_eq!(passed_tick(tick, wait, 1, ms(100)), (3, ms(0)));
+        assert_eq!(passed_tick(tick, wait, 1, ms(1)), (4, ms(8)));
+    }
 }
