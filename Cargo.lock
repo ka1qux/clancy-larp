@@ -420,6 +420,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "clancy-nrmodel"
+version = "1.11.0"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "clancy-pe"
 version = "1.11.0"
 dependencies = [

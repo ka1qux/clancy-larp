@@ -16,9 +16,9 @@ clancy ships none of these third-party files, and their licences do not let us: 
 | AMD, Intel | FSR, or MVFG | FSR 2x; MVFG up to 6x |
 | Any card, with Intel's XeSS libraries from the launcher | XeSS | 2x, 3x, 4x |
 
-XeSS is chosen in the launcher before the game opens (Quality → Frame generation); F10 then changes it between off, 2x, 3x and 4x. On cards that are not Intel's, Intel's library stops at 2x by itself. For 3x and 4x Clancy alters Intel's library in memory, in the game's process only; Intel's licence for it does not permit that, and `CLANCY_XESS_FG_UNLOCK=0` keeps it as Intel made it, at 2x. The generated frames come from Intel's 2x model there: with fast motion the outer ones can look less exact than on an Arc card. No other tool is needed, and MFG Unlocker, where it is installed, is left to do its own part. See `CLANCY_XESS_FG`, `CLANCY_XESS_FG_UNLOCK`, `CLANCY_XESS_FG_PACING` and `CLANCY_XESS_FG_XELL_TICK` in [environment-variables.md](environment-variables.md).
+XeSS is chosen in the launcher (Quality → Frame generation) or in F10 → **Frame generator** → XeSS (Intel); it is made when the game opens, so a change to or from it takes effect at the next start. F10 → **Frame generation** changes it between off, 2x, 3x and 4x while the game runs. On cards that are not Intel's, Intel's library stops at 2x by itself. For 3x and 4x Clancy alters Intel's library in memory, in the game's process only; Intel's licence for it does not permit that, and `CLANCY_XESS_FG_UNLOCK=0` keeps it as Intel made it, at 2x. The generated frames come from Intel's 2x model there: with fast motion the outer ones can look less exact than on an Arc card. No other tool is needed, and MFG Unlocker, where it is installed, is left to do its own part. See `CLANCY_XESS_FG`, `CLANCY_XESS_FG_UNLOCK`, `CLANCY_XESS_FG_PACING` and `CLANCY_XESS_FG_XELL_TICK` in [environment-variables.md](environment-variables.md).
 
-DLSS frame generation does not start on RTX 20/30 cards: NVIDIA's DLSS-G needs an RTX 40 or newer. With no generator named, clancy uses FSR there.
+DLSS frame generation does not start on RTX 20/30 cards: NVIDIA's DLSS-G needs an RTX 40 or newer. With no generator named, there is no frame generation there (clancy never uses FSR on an NVIDIA card by itself); MVFG or XeSS can be picked.
 
 ## 2. RTX 20/30: OptiScaler + MFG Unlocker (2x–6x)
 
