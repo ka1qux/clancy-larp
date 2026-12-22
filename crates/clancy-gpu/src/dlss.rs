@@ -990,6 +990,10 @@ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// by default on RTX 20/30, whose tensor cores have no FP8 math: there K runs
 /// faster than M.
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_L`: the transformer model NVIDIA made
+/// for Ultra Performance, asked there by default on RTX 40/50
+/// ([`mode_preset`]).
+const PRESET_L: u32 = 12;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second transformer model, asked
 /// by default from Ada on (FP8 tensor math starts there) and on any adapter
 /// the architecture check does not place.
@@ -1475,6 +1479,9 @@ pub(crate) struct Ngx {
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
     preset: u32,
+    /// Ultra Performance asks [`PRESET_L`] in place of `preset`
+    /// ([`ultra_performance_l`]).
+    ultra_performance_l: bool,
     negate_jitter: bool,
 }
 
@@ -1543,7 +1550,7 @@ pub(crate) fn init_ngx_for_test(
         return Err(format!("NGX init failed ({}; core {core})", result_text(rc)));
     }
     let layout = probe(allocate, destroy).ok_or("NGX parameter layout probe failed")?;
-    Ok(Ngx { capability, allocate, destroy, create, evaluate, release, layout, preset: PRESET_M, negate_jitter: false })
+    Ok(Ngx { capability, allocate, destroy, create, evaluate, release, layout, preset: PRESET_M, ultra_performance_l: false, negate_jitter: false })
 }
 
 /// A UTF-16 string, terminated.
@@ -1694,6 +1701,22 @@ fn default_preset(arch: crate::mfg::Arch) -> u32 {
         Arch::AmpereTuring => PRESET_K,
         Arch::Ada | Arch::Blackwell | Arch::Other => PRESET_M,
     }
+}
+
+/// Whether Ultra Performance asks preset L: on RTX 40/50 (FP8 tensor math,
+/// which L is made for), when `CLANCY_DLSS_PRESET` names no preset and
+/// `CLANCY_DLSS_ULTRA_PERFORMANCE_L` is not off.
+fn ultra_performance_l(arch: crate::mfg::Arch, named: bool, value: Option<&str>) -> bool {
+    use crate::mfg::Arch;
+    matches!(arch, Arch::Ada | Arch::Blackwell)
+        && !named
+        && !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The preset asked of NGX for a perf-quality value: L for Ultra
+/// Performance (3) when [`ultra_performance_l`], else `preset`.
+fn mode_preset(preset: u32, ultra_performance_l: bool, quality: i32) -> u32 {
+    if ultra_performance_l && quality == 3 { PRESET_L } else { preset }
 }
 
 /// The preset asked (`CLANCY_DLSS_PRESET`: a letter or the number), else
@@ -1865,6 +1888,8 @@ pub fn prepare() -> Result<String, String> {
         (false, crate::mfg::Arch::AmpereTuring) => "default for RTX 20/30",
         (false, _) => "default",
     };
+    let ultra_performance_l =
+        ultra_performance_l(arch, named, std::env::var("CLANCY_DLSS_ULTRA_PERFORMANCE_L").ok().as_deref());
     let negate_jitter = parse_negate_jitter(std::env::var("CLANCY_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1875,13 +1900,15 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
+        ultra_performance_l,
         negate_jitter,
     });
     let _ = crate::dlssd::prepare();
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {} ({source}), parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {} ({source}){}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
+        if ultra_performance_l { ", L in Ultra Performance (CLANCY_DLSS_ULTRA_PERFORMANCE_L)" } else { "" },
         layout.name,
         if negate_jitter { ", jitter negated (CLANCY_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -2513,6 +2540,7 @@ fn make_feature(
     }
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let preset = mode_preset(ngx.preset, ngx.ultra_performance_l, quality);
     let flags = dlss_create_flags(ctx.flags, auto_exposure);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
@@ -2532,7 +2560,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -2558,7 +2586,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -2716,6 +2744,7 @@ fn try_eval_rr(
     gb_targets: Option<crate::gbuffer::FrameTargets>,
     color: &ID3D12Resource,
     depth: &ID3D12Resource,
+    title_depth: crate::object::This,
     vectors: &ID3D12Resource,
     exposure: Option<&ID3D12Resource>,
     title_reactive: Option<&ID3D12Resource>,
@@ -2732,6 +2761,8 @@ fn try_eval_rr(
     dispatch: u64,
     auto_exposure: bool,
 ) -> Option<bool> {
+    // Asked before anything can fail: the water this upscaling leaves is not the next one's.
+    let water = crate::gbuffer::water::take(render, ctx.flags & FFX_DEPTH_INVERTED != 0, title_depth, depth);
     let Some(targets) = gb_targets else {
         ctx.rr_streak.store(0, Relaxed);
         crate::dlssd::note_fallback("no matching G-buffer MRT pass this frame");
@@ -2764,6 +2795,7 @@ fn try_eval_rr(
         camera.map(|(_, _, basis)| basis),
         reactive_color_src,
         hit_held,
+        water,
     ) else {
         ctx.rr_streak.store(0, Relaxed);
         crate::dlssd::note_fallback("G-buffer unpack pass failed");
@@ -3128,6 +3160,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 gb_targets,
                 color_res,
                 depth_res,
+                title_depth,
                 vectors_res,
                 exposure_res,
                 reactive_res,
@@ -3373,7 +3406,10 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
 
 #[cfg(test)]
 mod tests {
-    use super::{GRID, History, MAX_TILES, default_preset, feature_render_size, held_scale, parse_negate_jitter, parse_preset, size_at};
+    use super::{
+        GRID, History, MAX_TILES, default_preset, feature_render_size, held_scale, mode_preset, parse_negate_jitter,
+        parse_preset, perf_quality, size_at, ultra_performance_l,
+    };
     use crate::mfg::Arch;
 
     const NGX_SUCCESS: u32 = 1;
@@ -3557,6 +3593,27 @@ mod tests {
         assert_eq!(default_preset(Arch::Ada), 13);
         assert_eq!(default_preset(Arch::Blackwell), 13);
         assert_eq!(default_preset(Arch::Other), 13);
+    }
+
+    #[test]
+    fn ultra_performance_asks_l_on_rtx_40_and_50_only_by_default() {
+        for arch in [Arch::Ada, Arch::Blackwell] {
+            assert!(ultra_performance_l(arch, false, None), "{arch:?}");
+            assert!(ultra_performance_l(arch, false, Some("1")), "{arch:?}");
+            assert!(!ultra_performance_l(arch, true, None), "{arch:?}: a named preset holds in every mode");
+            for off in ["0", " off ", "FALSE", "no"] {
+                assert!(!ultra_performance_l(arch, false, Some(off)), "{arch:?} {off:?}");
+            }
+        }
+        for arch in [Arch::AmpereTuring, Arch::Other] {
+            assert!(!ultra_performance_l(arch, false, None), "{arch:?}");
+        }
+        let m = default_preset(Arch::Ada);
+        // Ultra Performance's ratio (1/3) asks L; every other mode the preset.
+        for (ratio, want) in [(1.0, m), (2.0 / 3.0, m), (0.58, m), (0.5, m), (1.0 / 3.0, 12)] {
+            assert_eq!(mode_preset(m, true, perf_quality(ratio)), want, "{ratio}");
+            assert_eq!(mode_preset(m, false, perf_quality(ratio)), m, "{ratio} with the switch off");
+        }
     }
 
     #[test]

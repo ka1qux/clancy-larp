@@ -94,6 +94,9 @@ pub enum Target {
     /// The title's stuck weather put right (`clancy_hle::weather`): 0 off,
     /// 1 on.
     WeatherFix,
+    /// The title's screen probes and reflection tile lists after global
+    /// illumination leaves Ultra (`clancy_hle::gi_after_ultra`): 0 off, 1 on.
+    GiAfterUltra,
     /// The title's vignette (`clancy_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     Vignette,
@@ -163,6 +166,7 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::WeatherFix => Some("off"),
+            Target::GiAfterUltra => Some("off"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::VSync => Some("off"),
             Target::Fov(_) => Some("the title's own"),
@@ -198,6 +202,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::GiAfterUltra
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -837,6 +842,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("CLANCY_WEATHER_FIX"),
     },
     Setting {
+        key: "gi_after_ultra",
+        page: Page::Picture,
+        label: "GI after Ultra (experimental)",
+        about: "Experimental, off by default: once global illumination is turned down from Ultra in a session, the game keeps filtering Ultra's 16 times as many screen probes and the reflections can break into squares, until a restart. This sizes the probes for the level in use and keeps the reflections whole. Cost: not measured; may cost fps. Game build 1.0.2.1 only; takes effect at the next start.",
+        target: Target::GiAfterUltra,
+        choices: SWITCH,
+        when: When::Start(GI_AFTER_ULTRA_AT_START),
+        env: Some("CLANCY_GI_AFTER_ULTRA"),
+    },
+    Setting {
         key: "crowd_density",
         page: Page::Picture,
         label: "Pedestrian density",
@@ -1099,6 +1114,25 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+/// Why `gi_after_ultra` waits for the next start.
+pub const GI_AFTER_ULTRA_AT_START: &str = "the patch and the hook go in once, before the title starts";
+
+#[cfg(test)]
+mod gi_after_ultra_tests {
+    use super::{SETTINGS, Target, When};
+
+    #[test]
+    fn gi_after_ultra_is_a_switch_off_by_default_read_at_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "gi_after_ultra").expect("gi_after_ultra is no option");
+        assert_eq!((s.target, s.env), (Target::GiAfterUltra, Some("CLANCY_GI_AFTER_ULTRA")));
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        assert!(matches!(s.when, When::Start(_)));
+        assert!(!s.target.in_block());
+        assert_eq!(s.target.layer_default(), Some("off"));
+        assert!(s.about.contains("not measured; may cost fps"));
+    }
+}
 
 #[cfg(test)]
 mod weather_fix_tests {

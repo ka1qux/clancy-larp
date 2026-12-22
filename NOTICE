@@ -1225,6 +1225,22 @@ code came from:
   code_flip.rs). Written again here, with the memory manager's word on
   whether the page was written in the process, behind CLANCY_CODE_FLIP
   (crates/clancy-loader/src/code_flip.rs).
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), read at tag v0.9.0,
+  GPL-3.0-or-later, in 2.0, rewritten here: from commit a7faaf5 by skuzadev
+  (GitHub skuzadev), the water's surface in DLSS Ray Reconstruction's guides,
+  copied right after the title's water ray prepass in turns and put in where
+  it is in front of the scene (crates/clancy-gpu/src/gbuffer/water.rs and
+  the unpack pass, CLANCY_DLSS_RR_WATER), an idea it took from
+  larp-more-better's water guide (see above); and from the same commit,
+  DLSS preset L for Ultra Performance on RTX 40/50 cards
+  (crates/clancy-gpu/src/dlss.rs, CLANCY_DLSS_ULTRA_PERFORMANCE_L). From commit f00685b by skuzadev, whose
+  message credits HabibX34 and man4red (GitHub HabibX34, man4red) among that
+  commit's fixes (its issues #5188 and #5189 for this one): the title's
+  screen probes sized for the level in use and the reflections' second tile
+  lists given their own buffers back after global illumination leaves Ultra,
+  its patch's bytes and the setup's address and slots, checked here against
+  build 1.0.2.1 (crates/clancy-hle/src/gi_after_ultra.rs,
+  CLANCY_GI_AFTER_ULTRA, off by default).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

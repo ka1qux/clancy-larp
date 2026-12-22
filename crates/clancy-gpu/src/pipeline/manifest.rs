@@ -114,6 +114,7 @@ const RUNTIME_ONLY: [&str; 290] = [
     // older DLSS picked on the Graphics page): NGX's own work, not the title's
     // pipelines.
     "CLANCY_DLSS_PRESET",
+    "CLANCY_DLSS_ULTRA_PERFORMANCE_L",
     // The crowd and traffic parts (`clancy_hle::population`): the title's
     // density getters, no pipeline.
     "CLANCY_CROWD_DENSITY",
@@ -599,6 +600,7 @@ const RUNTIME_ONLY: [&str; 290] = [
     // launcher sets it for a preparation alone, whose manifest the game then threw away) and
     // its first-person view (`clancy_hle::firstperson`).
     "CLANCY_WEATHER_FIX",
+    "CLANCY_GI_AFTER_ULTRA",
     "CLANCY_FIRST_PERSON",
     // The layer's texts, what the title's store says is owned (`clancy_hle`'s `xstore`), and a
     // test of the launcher's that `clancy.exe` does not read.
@@ -642,6 +644,7 @@ const RUNTIME_ONLY: [&str; 290] = [
     "CLANCY_NEURAL_RENDERING",
     "CLANCY_NEURAL_RENDERING_AFTER",
     "CLANCY_DLSS_RR_SHARPEN",
+    "CLANCY_DLSS_RR_WATER",
     // When the idle DLSS super resolution goes under ray reconstruction
     // (`crate::dlss`): a feature of NGX's, not a pipeline of the title's.
     "CLANCY_DLSS_SR_BACKOFF",
