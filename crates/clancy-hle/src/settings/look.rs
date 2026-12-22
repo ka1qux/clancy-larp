@@ -97,7 +97,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+output", "+display_mode", "resolution", "frame_rate", "vsync", "sync_interval"]),
+            ("look.section.output", &["*console", "+output", "+display_mode", "resolution", "ultrawide_menus", "frame_rate", "vsync", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits", "*hdr_calibrate"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze"]),
@@ -138,7 +138,18 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.upscaler",
-                &["upscaler", "scaling_mode", "upscaler_mode", "fsr4_model", "dlss_rr", "fsr_ray_regen", "neural_rendering", "title_denoisers", "upscaler_sharpening"],
+                &[
+                    "upscaler",
+                    "scaling_mode",
+                    "upscaler_mode",
+                    "fsr4_model",
+                    "dlss_rr",
+                    "dlss_stabilise",
+                    "fsr_ray_regen",
+                    "neural_rendering",
+                    "title_denoisers",
+                    "upscaler_sharpening",
+                ],
             ),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
@@ -269,7 +280,12 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() => {
+            // Counted among the choices this card is offered (`super::choice_hidden`).
+            let def = s.opts[o].def;
+            let shown = |upto: usize| (0..upto).filter(|&at| !super::index_hidden(def, at)).count();
+            Some((shown(def.choices.len() + 1), shown(menu::index(s.opts[o].wanted))))
+        }
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -288,6 +304,8 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
+            // `to` counts the values the list shows, the hidden ones left out.
+            let to = super::raw_index(s.opts[o].def, to);
             if menu::index(s.opts[o].wanted) != to {
                 menu::change(s, o, menu::pick(to));
             }
@@ -498,7 +516,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+                    let def = s.opts[o].def;
+                    let next = super::step(count, now, back, |at| super::index_hidden(def, at));
                     menu::change(s, o, menu::pick(next));
                 }
             },
@@ -777,8 +796,9 @@ fn view(s: &mut State) -> View {
                             pending: false,
                         },
                         None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
+                            // The choices this card is offered (`super::choice_hidden`), the default first.
+                            let picks: Vec<Option<usize>> = std::iter::once(None)
+                                .chain((0..opt.def.choices.len()).filter(|&i| !super::index_hidden(opt.def, i + 1)).map(Some))
                                 .collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let control = match opt.wanted {
@@ -787,7 +807,7 @@ fn view(s: &mut State) -> View {
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
+                            let values: Vec<String> = picks.iter().map(|&p| with_size(s, opt, p, opt.display_text(p))).collect();
                             let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
@@ -919,7 +939,7 @@ fn view(s: &mut State) -> View {
                 _ => whose.to_owned(),
             };
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            options.extend((0..opt.def.choices.len()).filter(|&i| !super::index_hidden(opt.def, i + 1)).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -948,7 +968,7 @@ fn view(s: &mut State) -> View {
                 notes.push(format!("	{}", t(key)));
             }
             // What the value under the cursor costs (the one chosen while no list is open), after the warnings.
-            let shown = s.menu.look.choosing.unwrap_or(menu::index(opt.wanted));
+            let shown = s.menu.look.choosing.map_or(menu::index(opt.wanted), |k| super::raw_index(opt.def, k));
             cost_note = super::cost::of_setting(opt.def, shown).map(super::cost::note);
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
@@ -1271,8 +1291,10 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
         "fsr4_model" => clancy_gpu::fsr::fsr4_model_unused().is_some(),
+        "dlss_stabilise" => clancy_gpu::stabilise::unused(),
         "fsr_ray_regen" => clancy_gpu::rayregen::dimmed(),
         "neural_rendering" => clancy_gpu::nrnet::dimmed(),
+        "hud_placement" | "hud_scale" => clancy_gpu::hud_layout::hud_rows_unused().is_some(),
         _ => false,
     }
 }
@@ -2584,6 +2606,19 @@ pub(super) mod tests {
         act_on(&mut s, BACK);
         act_on(&mut s, RESET);
         assert_eq!(s.opts[o].wanted, None);
+    }
+
+    /// With the menus' wide stage the title lays the HUD out with them: the HUD placement and
+    /// HUD scale rows are dimmed and say why (switch the ultrawide menus off to use them).
+    #[test]
+    fn the_hud_rows_are_dim_and_say_why_with_the_menus_wide_stage() {
+        let s = a_state();
+        clancy_gpu::hud_layout::set_wide_stage((5160, 2160));
+        for key in ["hud_placement", "hud_scale"] {
+            let opt = s.opts.iter().find(|o| o.def.key == key).expect(key);
+            assert!(unused(&s, opt), "{}", opt.def.key);
+            assert_eq!(super::super::ours_status(opt.def.target), t("status.hud_follows_menus"));
+        }
     }
 
     /// The HDR calibration's row: in a run that does not present HDR10 (a test's), Enter or a

@@ -282,7 +282,7 @@ mod tests {
         // Never: folders, languages, the monitor, the budget, what the launcher keeps for itself.
         for never in [
             "game_dir", "data_dir", "cache_dir", "ui_language", "language", "monitor", "stream_budget", "extra", "store_owned", "store_ultimate", "store_vice_city", "prev_version", "notes_seen",
-            "crash_seen", "reco_version", "shaders_seen", "rebar_seen", "driver_dismissed", "native_keys_version", "prompts_version", "priority_version", "stay_version", "weather_version", "distances_version", "last_tab", "bench_scene", "bench_target",
+            "crash_seen", "reco_version", "shaders_seen", "rebar_seen", "driver_dismissed", "native_keys_version", "prompts_version", "priority_version", "stay_version", "weather_version", "distances_version", "store_version", "last_tab", "bench_scene", "bench_target",
             // What installs or downloads, and what turns on code loading: never in a file; nor what writes a file of its own.
             "native_keys", "sdl_pads", "dlss_version", "mods", "metrics",
             // The DLSS INT8 package loads DLLs: never from a file, its mode and frame generation neither.

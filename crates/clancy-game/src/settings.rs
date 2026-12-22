@@ -50,6 +50,9 @@ pub enum Target {
     /// Which FSR 4 model AMD's library runs (`clancy_gpu::fsr::ask_fsr4_model`): 0 its own
     /// pick (auto), 1 INT8, 2 INT8 for RX 6000, 3 Lite.
     Fsr4Model,
+    /// The pass after DLSS super resolution that steadies the title's ray-traced stipple
+    /// (`clancy_gpu::stabilise`): 0 off, 1 notch, 2 temporal, 3 on.
+    DlssStabilise,
     /// Title RT denoiser patch mode (`clancy_hle::settings::title_denoisers`):
     /// 0 on (default), 1 reflections (spatial filters off), 2 reflections raw
     /// (reflection filters + reflection temporal history off, GI preserved),
@@ -70,6 +73,10 @@ pub enum Target {
     HdrPeakNits,
     HudPlacement,
     HudScale,
+    /// The menus over the whole width of a screen wider than 16:9 (`apps/clancy`
+    /// `uw_menus`, `clancy_gpu::hud_layout::ask_wide_menus`): 0 off (16:9 in the
+    /// middle), 1 on.
+    UltrawideMenus,
     /// The pictures frame generation makes to each of the title's frames
     /// (`clancy_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -135,6 +142,7 @@ impl Target {
             Target::FsrRayRegen => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::Fsr4Model => Some("auto"),
+            Target::DlssStabilise => Some("off"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
@@ -144,6 +152,7 @@ impl Target {
             Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
+            Target::UltrawideMenus => Some("on"),
             Target::Reflex => Some("on"),
             Target::ReflexWarp => Some("off"),
             Target::AntiLag2 => Some("on"),
@@ -176,10 +185,12 @@ impl Target {
             | Target::FsrRayRegen
             | Target::NeuralRendering
             | Target::Fsr4Model
+            | Target::DlssStabilise
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::UltrawideMenus
             | Target::Exposure
             | Target::HdrOutput
             | Target::HdrPaperWhite
@@ -255,6 +266,10 @@ pub const UPSCALER_OWN_AT_START: &str = "a change to or from the title's own ups
 /// Why the FSR 4 model waits for the next start: it is put in AMD's library once, when FSR is
 /// made ready (`clancy_gpu::fsr4model::install`), and the contexts made since keep theirs.
 pub const FSR4_MODEL_AT_START: &str = "AMD's library is given the model once, when FSR is made ready at start";
+
+/// Why the menus' width waits for the next start: the title sizes its
+/// interface, and the memory it draws it in, once, before it runs.
+pub const ULTRAWIDE_MENUS_AT_START: &str = "the game lays its interface out once, at start";
 
 pub const SHADOW_TEXTURE_AT_START: &str =
     "the title makes the texture these shadows read only at start; switched while it runs, it crashed";
@@ -474,9 +489,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside clancy.exe, or CLANCY_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside clancy.exe, or CLANCY_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off). Or Intel XeSS (experimental, any card; its libxess.dll in the folder xess beside clancy.exe, or CLANCY_XESS_PATH).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("xess", 4.0)],
         when: When::Start(UPSCALER_AT_START),
         env: Some("CLANCY_UPSCALER"),
     },
@@ -517,6 +532,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("CLANCY_DLSS_RR"),
+    },
+    Setting {
+        key: "dlss_stabilise",
+        page: Page::Picture,
+        label: "DLSS stabiliser (experimental)",
+        about: "Experimental: a pass after DLSS that steadies the fine stipple of the ray-traced reflections and shadows, which DLSS keeps and the title's own anti-aliasing smooths away (hair, chrome and glossy paint that shimmer). Notch: only at the native size (DLAA), takes out the pattern that alternates every pixel. Temporal: blends in the frames before where a still pixel flickers. On: both. Not with Ray Reconstruction, FSR, XeSS or DittoSR. Off by default: the picture stays as DLSS made it. NVIDIA cards.",
+        target: Target::DlssStabilise,
+        choices: &[c("off", 0.0), c("notch", 1.0), c("temporal", 2.0), c("on", 3.0)],
+        when: When::Now,
+        env: Some("CLANCY_DLSS_STABILISE"),
     },
     Setting {
         key: "fsr_ray_regen",
@@ -594,6 +619,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
         env: Some("CLANCY_HUD_SCALE"),
+    },
+    Setting {
+        key: "ultrawide_menus",
+        page: Page::Picture,
+        label: "Ultrawide menus",
+        about: "On a screen wider than 16:9 (21:9, 32:9), the game lays its menus, map, phone and shops out over the whole width, text and buttons at their usual size; loading pictures keep their 16:9 shape. The HUD goes to the screen edges too, so HUD placement and HUD scale do not apply. Off keeps the interface in a 16:9 middle, as before. Nothing changes on a 16:9 screen. Game build 1.0.2.1, Series X profile.",
+        target: Target::UltrawideMenus,
+        choices: SWITCH,
+        when: When::Start(ULTRAWIDE_MENUS_AT_START),
+        env: Some("CLANCY_UW_MENUS"),
     },
     Setting {
         key: "exposure",
@@ -715,9 +750,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), or Intel XeSS's (any card, 2x to 4x, with Intel's libraries in bin\\xess; it is made when the game opens, so a change to or from it takes effect at the next start). Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xess", 5.0)],
         when: When::Now,
         env: Some("CLANCY_FRAME_GENERATOR"),
     },
@@ -1210,5 +1245,22 @@ mod locale_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ultrawide_menus_tests {
+    use super::{SETTINGS, Target, When};
+
+    #[test]
+    fn the_ultrawide_menus_are_a_switch_read_at_start_and_on_by_default() {
+        let s = SETTINGS.iter().find(|s| s.key == "ultrawide_menus").expect("ultrawide_menus is no option");
+        assert_eq!((s.target, s.env), (Target::UltrawideMenus, Some("CLANCY_UW_MENUS")));
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        // The title sizes its interface once, before it runs.
+        assert_eq!(s.when, When::Start(super::ULTRAWIDE_MENUS_AT_START));
+        // The layer's own, on unless asked off (it only acts past 16:9).
+        assert!(!s.target.in_block());
+        assert_eq!(s.target.layer_default(), Some("on"));
     }
 }

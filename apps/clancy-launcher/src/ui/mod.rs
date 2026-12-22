@@ -14,7 +14,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{bench, cachesize, caps, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
+use crate::{bench, cachesize, caps, pagefile, modstore, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
 
 mod brand;
 mod theme;
@@ -29,6 +29,7 @@ mod page_controls;
 mod page_options;
 mod page_saves;
 mod page_mods;
+mod page_modstore;
 mod page_support;
 mod page_settings;
 mod page_supporters;
@@ -78,12 +79,16 @@ const PART_MORE: usize = 3;
 const PART_GENERAL: usize = 0;
 const PART_KEYS: usize = 1;
 const PART_GAMEPAD: usize = 2;
+const PART_INSTALLED: usize = 0;
+const PART_CATALOG: usize = 1;
+const PART_EXTRAS: usize = 2;
 
 /// The names (text keys) of a page's sub-tabs, in order; none for a page without.
 fn parts_of(page: usize) -> &'static [&'static str] {
     match page {
         GRAPHICS => &["part_image", "part_upscaling", "part_quality", "part_f10"],
         CONTROLS => &["part_general", "part_keys", "part_gamepad"],
+        MODS => &["part_installed", "part_catalog", "part_extras"],
         _ => &[],
     }
 }
@@ -148,6 +153,10 @@ enum Work {
     /// A save of another console looked at (`false`), or brought into the game's saves (`true`)
     /// ([`saveimport`]).
     ConsoleSave(PathBuf, bool),
+    /// Mods of the catalogue installed together (those a mod needs first) ([`modstore`]).
+    ModInstall(Vec<modstore::Entry>),
+    /// Mods of the catalogue taken out (their ids: VISE with the mods on it).
+    ModRemove(Vec<String>),
 }
 
 struct Task {
@@ -168,6 +177,10 @@ enum Then {
     ImportSaves(PathBuf),
     /// A save of another console, looked at and wanted ([`App::console_save`]).
     ConsoleSave(PathBuf),
+    /// Mods of the catalogue installed, the player having been told what they are.
+    ModInstall(Vec<modstore::Entry>),
+    /// Mods of the catalogue taken out, the player having been told which (VISE and those on it).
+    ModRemove(Vec<String>),
     /// The title's data copied from the folder used before into the one chosen for it, which
     /// has none (the Saves page's data folder).
     CopyData(PathBuf, PathBuf),
@@ -214,6 +227,10 @@ enum Then {
     CancelClose,
     /// The window closed in the middle of a swap (the next start puts the folder right).
     ForceClose,
+    /// The page file to set, said with its drive and sizes first ([`pagefile`]).
+    PageFile,
+    /// That page file written by Windows' `reg.exe` run as Administrator, then read back.
+    PageFileApply(pagefile::Plan),
     /// Windows' Performance Options opened (its Advanced tab has the page file).
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (Graphics).
@@ -263,6 +280,19 @@ struct Reco {
     game: Vec<(&'static str, String)>,
     pc: String,
     notes: String,
+}
+
+/// An FSR mode's words for Intel's upscaler in the same mode, said to be experimental: "FSR
+/// Quality (67%)" is "XeSS Quality (67%, experimental)".
+fn xess_label(fsr: &str, experimental: &str) -> String {
+    let named = fsr.replacen("FSR", "XeSS", 1);
+    if let Some(open) = named.strip_suffix(')') {
+        format!("{open}, {experimental})")
+    } else if let Some(open) = named.strip_suffix('）') {
+        format!("{open}，{experimental}）")
+    } else {
+        format!("{named} ({experimental})")
+    }
 }
 
 /// The changes `ours` (the launcher's) then `game` (the game's own) that `keep` leaves ticked:
@@ -343,6 +373,12 @@ pub struct App {
     /// The mods' list and what is installed for frame generation, read when a page that shows them
     /// (Mods, Graphics' upscaling) is shown (again after a change or Refresh).
     mods_view: Option<ModsView>,
+    /// The page file's Administrator run (`reg.exe`), how it ended.
+    pagefile_rx: Option<Receiver<pagefile::Outcome>>,
+    /// The Mods page's catalogue of the community's mods.
+    mcat: page_modstore::ModStoreView,
+    /// The Mods page was opened this session (its first opening chose its sub-tab).
+    mods_opened: bool,
     /// The Game options page: what it shows, and the catalogue being asked for.
     opts: OptionsView,
     /// When this folder's running game was last looked for, and its processes (PLAY becomes
@@ -355,6 +391,9 @@ pub struct App {
     /// few seconds old, as the game may have crashed since the page was first shown (#1163: the
     /// report of a crash of the day before was opened with five newer ones in the log).
     last_crash: Option<(std::time::Instant, Option<services::Crash>)>,
+    /// What the last game's `play.log` said of Intel's upscaler, and when it was read and the
+    /// log's time then: read again when the log changed, at most every ten seconds.
+    xess_seen: Option<(std::time::Instant, Option<std::time::SystemTime>, Option<services::XessSeen>)>,
     /// The Performance page's benchmark: a run under way, and the last one's outcome.
     bench: page_bench::BenchView,
     /// The supporters' running line of the side bar (empty: none to show), and the list being
@@ -730,6 +769,10 @@ impl App {
         app.take_f10_changes();
         app.load_caps();
         app.load_shader_key();
+        // Opened on Mods (its last page, or asked): its sub-tab chosen as a first opening chooses it.
+        if app.page == MODS {
+            app.first_mods_tab();
+        }
         app
     }
 
@@ -755,6 +798,7 @@ impl App {
         root.with_data(s.get("data_dir"));
         play::turn_weather_on_once(&mut s, root.layer.as_ref(), &root.ini());
         play::distances_back_once(&mut s, root.layer.as_ref(), &root.ini());
+        play::store_on_once(&mut s, &root.ini());
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
         let last = s.get("last_tab");
         let last = pages::page_of_old(last).unwrap_or(last);
@@ -784,10 +828,14 @@ impl App {
             power: (None, None),
             rtss: (None, false),
             mods_view: None,
+            pagefile_rx: None,
+            mcat: page_modstore::ModStoreView::default(),
+            mods_opened: false,
             opts: OptionsView::default(),
             running: (None, Vec::new()),
             tdr: (None, None),
             last_crash: None,
+            xess_seen: None,
             bench: page_bench::BenchView::default(),
             donors: (Vec::new(), None),
             preparing: None,
@@ -1004,6 +1052,70 @@ impl App {
         self.saved = self.s.clone();
     }
 
+    /// The page file the launcher would set, said (its drive, its sizes, the restart), or why none.
+    fn ask_pagefile(&mut self) {
+        let (ram, _) = system::memory();
+        let ram_gb = ram as f64 / f64::from(1u32 << 30);
+        let system_drive = pagefile::system_drive();
+        match pagefile::plan(ram_gb, &system_drive, &pagefile::fixed_drives()) {
+            Some(plan) => {
+                let gb = |mb: u64| (mb / 1024).to_string();
+                let mut words = fmt(self.t("m_pagefile_ask"), &[&plan.drive, &gb(plan.min_mb), &gb(plan.max_mb)]);
+                // Elsewhere than the system drive: it keeps a small one, said.
+                if pagefile::keeps_system(&plan, &system_drive) {
+                    words = format!("{words}\n\n{}", fmt(self.t("m_pagefile_keep_system"), &[&system_drive]));
+                }
+                let labels = (self.t("b_pagefile_apply"), self.t("b_cancel"));
+                self.ask(words, Kind::Question, Then::PageFileApply(plan));
+                if let Some(d) = self.dialogs.back_mut() {
+                    d.labels = Some(labels);
+                }
+            }
+            None => self.say(fmt(self.t("m_pagefile_no_space"), &[&pagefile::room_needed(ram_gb).ceil().to_string()]), Kind::Warning),
+        }
+    }
+
+    /// The page file written by Windows' `reg.exe` run as Administrator (Windows asks first), on a
+    /// thread: the drive's room looked at again, and the value made here from what the registry has now.
+    fn apply_pagefile(&mut self, plan: &pagefile::Plan) {
+        if self.pagefile_rx.is_some() {
+            return;
+        }
+        let (ram, _) = system::memory();
+        let ram_gb = ram as f64 / f64::from(1u32 << 30);
+        if !pagefile::still_fits(plan, ram_gb, &pagefile::fixed_drives()) {
+            self.say(fmt(self.t("m_pagefile_no_space"), &[&pagefile::room_needed(ram_gb).ceil().to_string()]), Kind::Warning);
+            return;
+        }
+        // Not read: nothing written (written from nothing, the other drives' page files would be lost).
+        let Some(existing) = system::reg_multi(pagefile::KEY, "PagingFiles") else {
+            self.say(fmt(self.t("m_pagefile_failed"), &["13"]), Kind::Warning);
+            return;
+        };
+        let entries = pagefile::new_entries(&existing, plan, &pagefile::system_drive());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(pagefile::write(&entries));
+        });
+        self.pagefile_rx = Some(rx);
+    }
+
+    /// The Administrator run's end: set (a restart said, never made), declined, or failed (nothing changed).
+    fn poll_pagefile(&mut self) {
+        let Some(rx) = &self.pagefile_rx else { return };
+        let Ok(outcome) = rx.try_recv() else { return };
+        self.pagefile_rx = None;
+        match outcome {
+            pagefile::Outcome::Set => {
+                pagefile::mark_restart(&self.root.dir);
+                self.say(self.t("m_pagefile_done"), Kind::Info);
+            }
+            pagefile::Outcome::Declined => self.say(self.t("m_pagefile_declined"), Kind::Warning),
+            pagefile::Outcome::Unconfirmed => self.say(self.t("m_pagefile_unconfirmed"), Kind::Warning),
+            pagefile::Outcome::Failed(code) => self.say(fmt(self.t("m_pagefile_failed"), &[&code.to_string()]), Kind::Warning),
+        }
+    }
+
     /// A note (OK) shown after the ones before it.
     fn say(&mut self, text: impl Into<String>, kind: Kind) {
         self.say_then(text, kind, Then::Nothing);
@@ -1210,6 +1322,8 @@ impl App {
             Then::Saves(Some(folder)) => self.import_saves(&folder),
             Then::ImportSaves(from) => self.replace_saves(&from),
             Then::ConsoleSave(from) => self.console_save(from, true),
+            Then::ModInstall(entries) => self.mod_work(Work::ModInstall(entries)),
+            Then::ModRemove(ids) => self.mod_work(Work::ModRemove(ids)),
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
             Then::Reco(changes, game) => {
@@ -1356,6 +1470,8 @@ impl App {
             Then::VirtualMemory => {
                 let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
             }
+            Then::PageFile => self.ask_pagefile(),
+            Then::PageFileApply(plan) => self.apply_pagefile(&plan),
             Then::OptiScaler(part) => {
                 if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
@@ -2057,6 +2173,14 @@ impl App {
                         v.push((format!("fsr {m}"), self.t(&key).to_owned()));
                     }
                 }
+                // Intel's upscaler, where this clancy.exe has it: experimental, on any card, never
+                // the default nor a recommendation (its library is fetched when picked).
+                if self.has_cap(caps::XESS_SR) {
+                    for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
+                        let key = format!("v_fsr_{}", m.replace(' ', "_"));
+                        v.push((format!("xess {m}"), xess_label(self.t(&key), self.t("v_experimental"))));
+                    }
+                }
                 v.push(("game taa".into(), t("v_game_taa")));
                 v
             }
@@ -2249,10 +2373,20 @@ impl App {
             // Under 32 GB the game runs out of memory for sure: not started; Windows' page file
             // settings offered (Support, Memory check turns the check off).
             if block {
-                self.ask(w, Kind::Error, Then::VirtualMemory);
+                // Set by the launcher (with Windows' Administrator question), or by hand in Windows.
+                self.ask_or(w, Kind::Error, Then::PageFile, Then::VirtualMemory);
+                if let Some(d) = self.dialogs.back_mut() {
+                    d.labels = Some((text(self.lang, "b_pagefile_fix"), text(self.lang, "b_pagefile_windows")));
+                }
             } else {
                 self.ask(w, Kind::Warning, Then::Play(2));
             }
+            return;
+        }
+        // The page file set from here, Windows not restarted since: it is not in use yet (the check
+        // above reads what is set), said at each PLAY until the restart.
+        if from <= 1 && self.s.on("memory_check") && pagefile::restart_pending(&self.root.dir) {
+            self.ask(self.t("m_pagefile_restart"), Kind::Warning, Then::Play(2));
             return;
         }
         // No Agility SDK: the game cannot make its device. The one question about the DLLs
@@ -2829,6 +2963,37 @@ impl App {
                     let _ = tx.send(result.map_err(told));
                 });
             }
+            Work::ModInstall(entries) => {
+                let entries = entries.clone();
+                let dir = mods::main_dir(&layer);
+                std::thread::spawn(move || {
+                    // The keys written, then the files of code put back (marked), for the page's words.
+                    let done = modstore::install_all(&layer.home, &dir, &entries, &p).map(|all| {
+                        let mut lines: Vec<String> = all.iter().flat_map(|i| i.keys.clone()).collect();
+                        lines.extend(all.iter().flat_map(|i| i.restored.iter().map(|r| format!("{}{r}", modstore::RESTORED))));
+                        lines
+                    });
+                    let _ = tx.send(done.map_err(told));
+                });
+            }
+            Work::ModRemove(ids) => {
+                let ids = ids.clone();
+                let dir = mods::main_dir(&layer);
+                std::thread::spawn(move || {
+                    // Those on VISE first, then VISE: the files removed, all of them.
+                    let mut files = Vec::new();
+                    for id in ids.iter().rev() {
+                        match modstore::remove(&layer.home, &dir, id) {
+                            Ok(mut f) => files.append(&mut f),
+                            Err(e) => {
+                                let _ = tx.send(Err(told(e)));
+                                return;
+                            }
+                        }
+                    }
+                    let _ = tx.send(Ok(files));
+                });
+            }
             Work::ConsoleSave(from, bring) => {
                 let (from, bring) = (from.clone(), *bring);
                 let env = play::helper_environment(&self.s, &layer);
@@ -2849,6 +3014,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_pagefile();
         self.poll_bench();
         // The shader caches' sizes, measured once (again after a cleanup); with old pipeline
         // folders past 3 GB, their removal is offered once a session.
@@ -3108,6 +3274,7 @@ impl App {
                         .and_then(|said| saveimport::parse(said.first().map_or("", String::as_str)));
                     self.console_save_said(from, brought, answer);
                 }
+                (Some(w @ (Work::ModInstall(_) | Work::ModRemove(_))), result) => self.mod_work_done(&w, result),
                 (Some(Work::Deps(_)), Ok(lines)) => {
                     self.say(fmt(self.t("m_deps_done"), &[&lines.join("
 ")]), Kind::Info);
@@ -3857,6 +4024,42 @@ mod tests {
         app.page = GRAPHICS;
         title(&mut app, 1);
         assert_eq!(app.subs[GRAPHICS], PART_QUALITY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where Intel's upscaler refused, the page names what the runtime ran instead by the game's card:
+    /// FSR on AMD, DLSS on an NVIDIA RTX, else the game's own (never FSR on an Intel card or NVIDIA).
+    #[test]
+    fn a_refused_xess_names_the_runtimes_fallback_by_the_card() {
+        let (dir, mut app) = folder("xess-fallback");
+        let bin = app.root.layer.as_ref().unwrap().bin.clone();
+        std::fs::create_dir_all(bin.join("fsr")).unwrap();
+        std::fs::write(bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
+        std::fs::create_dir_all(bin.join("dlss")).unwrap();
+        std::fs::write(bin.join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
+        let own = app.t("xess_own_aa").to_owned();
+        for (gpu, want) in [("AMD Radeon RX 7800 XT", "FSR"), ("NVIDIA GeForce RTX 4070", "DLSS"), ("Intel(R) Arc(TM) B580 Graphics", own.as_str()), ("NVIDIA GeForce GTX 1660", own.as_str())] {
+            app.hw = Some(card(gpu, 12.0, 2560, 1440));
+            assert_eq!(app.runtime_fallback(), want, "{gpu}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Intel's upscaler is offered only where this clancy.exe has it, as experimental, and is not
+    /// the default.
+    #[test]
+    fn xess_is_offered_where_clancy_has_it_and_never_by_default() {
+        let (dir, mut app) = folder("xess-sr");
+        assert!(!app.choices("upscaler").0.iter().any(|v| v.starts_with("xess ")));
+        app.caps = Some(caps::Caps::parse("xess_sr\t1\n"));
+        let (values, labels) = app.choices("upscaler");
+        let at = values.iter().position(|v| v == "xess quality").unwrap();
+        assert_eq!(labels[at], "XeSS Quality (67%, experimental)");
+        assert_eq!(values.iter().filter(|v| v.starts_with("xess ")).count(), 6);
+        assert!(!crate::settings::Settings::default().get("upscaler").starts_with("xess"));
+        assert_eq!(xess_label("FSR native (anti-aliasing only)", "experimental"), "XeSS native (anti-aliasing only, experimental)");
+        assert_eq!(xess_label("FSR 质量（67%）", "实验性"), "XeSS 质量（67%，实验性）");
+        assert_eq!(xess_label("FSR", "x"), "XeSS (x)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

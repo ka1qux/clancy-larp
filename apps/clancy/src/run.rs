@@ -256,13 +256,36 @@ pub fn run(
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = clancy_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
-                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+                let applied = crate::hud_virtual::install(image.base(), &hash, &original, size)?;
+                println!("hud            experimental virtual stage {}x{} ({applied} verified patches)", size.0, size.1);
                 size
+            } else if let Some(stage) = crate::uw_menus::stage(&hash, series_s, res) {
+                // The menus to the screen edges (`ultrawide_menus`): the interface laid out on a
+                // stage of the output's shape. Refused, the title keeps its 16:9 stage.
+                match crate::hud_virtual::install(image.base(), &hash, &original, stage) {
+                    Ok(applied) => {
+                        clancy_hle::modules::d3d12x::set_wide_stage(stage);
+                        println!(
+                            "menus          interface laid out at {}x{} for the screen's width ({applied} verified patches)",
+                            stage.0, stage.1
+                        );
+                        stage
+                    }
+                    Err(error) => {
+                        clancy_hle::modules::d3d12x::wide_menus_left_out();
+                        tracing::warn!("ultrawide menus: interface stage not placed ({error:#}); the menus stay 16:9");
+                        (3840, 2160)
+                    }
+                }
             } else {
                 (3840, 2160)
             };
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
+            if clancy_hle::modules::d3d12x::wide_stage().is_some() || clancy_hle::modules::d3d12x::virtual_hud() {
+                // SAFETY: as above; each hook checks the title's bytes first.
+                unsafe { crate::uw_menus::install_canvas_hooks(&hash, image.base()) };
+            }
             let _ = clancy_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
@@ -396,6 +419,9 @@ pub fn run(
     clancy_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The script host of `mods\vise` (`CLANCY_VISE`), after the mods and clancy's own hooks,
+    // before the title's first code: it hooks the title as it finds it.
+    crate::script_host::start(image.base(), image.info().size_of_image, hash.as_str());
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
@@ -637,6 +663,7 @@ fn dlss(hash: &str, image: &clancy_loader::LoadedImage) -> Result<()> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", clancy_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", clancy_hle::fsr::prepare(ditto)),
+        (dlss::XESS, "XeSS", clancy_hle::xess::prepare()),
     ] {
         match prepared {
             Ok(line) => {
@@ -1158,6 +1185,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>, execute:
         }
     }
     let Some(settings) = settings else { return (stream, card) };
+    // Before the mods' loading picks a frame generation backend (`mods::load_all`): XeSS asked for by the file.
+    if let (Some(generator), count) = clancy_hle::settings::frame_generation_at_start(&settings) {
+        println!("settings       frame generator {generator} and frame generation {count:?} known at the start");
+    }
     let value = clancy_hle::settings::menu_reader(&settings);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("output", "CLANCY_HDR", |v| (v == "1").then_some("1")),
