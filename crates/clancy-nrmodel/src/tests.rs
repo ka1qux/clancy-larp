@@ -1,0 +1,349 @@
+//! Tests on a synthetic DLL: a PE32+ with a resource tree holding a weight map of made-up
+//! records, run through the whole path (PE, resources, records, plans, packing, sums). The real
+//! `nvngx_dlssnr.dll` is not in the tree: `the_players_dll_makes_the_tested_models` takes one from
+//! `CLANCY_TEST_DLSSNR` (ignored by default).
+
+use super::*;
+
+/// A weight map of `records` (name, payload): the layout the DLL's resource holds.
+fn weight_map(records: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (name, payload) in records {
+        body.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        body.extend_from_slice(name.as_bytes());
+        let ndim = 2u64;
+        let inner = 36 + payload.len() as u64 + 4 * ndim;
+        body.extend_from_slice(&inner.to_le_bytes()); // outer size
+        body.extend_from_slice(&inner.to_le_bytes()); // inner size
+        body.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // host device
+        body.extend_from_slice(payload);
+        body.extend_from_slice(&1u32.to_le_bytes()); // type id
+        body.extend_from_slice(&0u32.to_le_bytes()); // layout id
+        body.extend_from_slice(&ndim.to_le_bytes());
+        body.extend_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0]);
+    }
+    let mut map = ((body.len() + 8) as u64).to_le_bytes().to_vec();
+    map.extend_from_slice(&body);
+    map
+}
+
+/// A PE32+ whose one section `.rsrc` holds a resource tree: a root directory with one entry named
+/// `resource`, a subdirectory with one numbered entry, and its data, `data`.
+fn synthetic_dll(resource: &str, data: &[u8]) -> Vec<u8> {
+    const RAW: usize = 0x200;
+    const VA: u32 = 0x1000;
+    // The tree, offsets relative to its start.
+    let mut tree = vec![0u8; 0x60];
+    let dir = |tree: &mut Vec<u8>, at: usize, named: u16, ids: u16| {
+        tree[at + 12..at + 14].copy_from_slice(&named.to_le_bytes());
+        tree[at + 14..at + 16].copy_from_slice(&ids.to_le_bytes());
+    };
+    // Root at 0: one named entry -> subdirectory at 0x18.
+    dir(&mut tree, 0, 1, 0);
+    let name_at = 0x40u32;
+    tree[16..20].copy_from_slice(&(0x8000_0000 | name_at).to_le_bytes());
+    tree[20..24].copy_from_slice(&(0x8000_0000u32 | 0x18).to_le_bytes());
+    // Subdirectory at 0x18: one id entry -> data entry at 0x30.
+    dir(&mut tree, 0x18, 0, 1);
+    tree[0x18 + 16..0x18 + 20].copy_from_slice(&1u32.to_le_bytes());
+    tree[0x18 + 20..0x18 + 24].copy_from_slice(&0x30u32.to_le_bytes());
+    // The name.
+    let mut name = (resource.len() as u16).to_le_bytes().to_vec();
+    for c in resource.encode_utf16() {
+        name.extend_from_slice(&c.to_le_bytes());
+    }
+    tree.truncate(name_at as usize);
+    tree.extend_from_slice(&name);
+    while tree.len() % 16 != 0 {
+        tree.push(0);
+    }
+    let data_at = tree.len();
+    tree.extend_from_slice(data);
+    // The data entry at 0x30: RVA, size, code page, reserved.
+    tree[0x30..0x34].copy_from_slice(&(VA + data_at as u32).to_le_bytes());
+    tree[0x34..0x38].copy_from_slice(&(data.len() as u32).to_le_bytes());
+
+    let mut pe = vec![0u8; RAW];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+    pe[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // sections
+    pe[0x54..0x56].copy_from_slice(&240u16.to_le_bytes()); // optional header size
+    let opt = 0x58;
+    pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    pe[opt + 128..opt + 132].copy_from_slice(&VA.to_le_bytes());
+    pe[opt + 132..opt + 136].copy_from_slice(&(tree.len() as u32).to_le_bytes());
+    let sec = opt + 240;
+    pe[sec..sec + 5].copy_from_slice(b".rsrc");
+    pe[sec + 8..sec + 12].copy_from_slice(&(tree.len() as u32).to_le_bytes());
+    pe[sec + 12..sec + 16].copy_from_slice(&VA.to_le_bytes());
+    pe[sec + 16..sec + 20].copy_from_slice(&(tree.len() as u32).to_le_bytes());
+    pe[sec + 20..sec + 24].copy_from_slice(&(RAW as u32).to_le_bytes());
+    pe.extend_from_slice(&tree);
+    pe
+}
+
+/// A payload of `n` bytes with no e4m3 NaN (0x7f, 0xff) in it, each byte telling its place.
+fn payload(n: usize, seed: usize) -> Vec<u8> {
+    (0..n).map(|i| ((i * 7 + seed) % 0x7e) as u8).collect()
+}
+
+const PRE: usize = 21696;
+const POST: usize = 21808;
+/// A fused Swin layer of 32 channels, one head: the region law's total.
+const SWIN32: usize = 4096 + 4096 + 96 + 3072 + 8192 + 16 + 1024 + 80;
+
+const TYPES: &[&str] = &["CCTinlayoutFusedPreBlockSwin1H", "CCTinlayoutFusedSwin1H", "CCTinlayoutFusedPostBlockSwin1H"];
+const LAYERS: &[Layer] = &[
+    Layer { block: 0, layer: 0, kind: 0, inputs: 3, outputs: 32 },
+    Layer { block: 1, layer: 0, kind: 1, inputs: 32, outputs: 32 },
+    Layer { block: 2, layer: 0, kind: 2, inputs: 32, outputs: 3 },
+];
+
+fn records() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("block0.layer0.layer", payload(PRE, 1)),
+        ("block1.layer0.layer", payload(SWIN32, 2)),
+        ("block2.layer0.layer", payload(POST, 3)),
+        ("other_weights", payload(100, 4)),
+    ]
+}
+
+/// The entries the test packs, with the sums of what each must hold, worked out here apart from
+/// the plans: raw entries are slices of their record.
+fn expected() -> Vec<(&'static str, Vec<u8>)> {
+    let r = records();
+    let swin = &r[1].1;
+    vec![
+        ("inventory/weights/other_weights.bin", r[3].1.clone()),
+        ("inventory/weights/block1.layer0.layer.bin", swin.clone()),
+        ("unpacked/block1.layer0.layer.residual_scale.bin", swin[8192..8288].to_vec()),
+        ("unpacked/block1.layer0.layer.attn_pos_bias.bin", swin[11360..19552].to_vec()),
+        ("unpacked/block1.layer0.layer.attn_residual_scale.bin", swin[SWIN32 - 80..].to_vec()),
+        ("unpacked-preblock/block0.layer0.layer.input_lift.bin", r[0].1[8208..9232].to_vec()),
+        ("unpacked-postblock/block2.layer0.layer.skip_gain.bin", r[2].1[8336..8400].to_vec()),
+    ]
+}
+
+fn leaked(entries: Vec<(&'static str, String)>) -> &'static [Entry] {
+    Box::leak(entries.into_iter().map(|(name, sha256)| Entry { name, sha256: Box::leak(sha256.into_boxed_str()) }).collect())
+}
+
+fn test_tables(entries: &'static [Entry]) -> Tables {
+    Tables { types: TYPES, layers: LAYERS, entries, post_block: "block2.layer0.layer" }
+}
+
+fn dll() -> Vec<u8> {
+    synthetic_dll("WEIGHTS_HT", &weight_map(&records()))
+}
+
+#[test]
+fn a_synthetic_dll_makes_its_model_file() {
+    let want = expected();
+    let entries = leaked(want.iter().map(|(n, d)| (*n, sha256_hex(d))).collect());
+    let file = build_with(&dll(), Network::SilverAardwold, &test_tables(entries)).expect("a model");
+    assert!(is_model_file(&file));
+    assert_eq!(&file[0..8], b"NRMODEL1");
+    assert_eq!(u32::from_le_bytes(file[8..12].try_into().unwrap()) as usize, want.len());
+    // Each entry where the index says, holding what it must.
+    let mut p = 16;
+    for (name, data) in &want {
+        let len = u32::from_le_bytes(file[p..p + 4].try_into().unwrap()) as usize;
+        assert_eq!(&file[p + 4..p + 4 + len], name.as_bytes());
+        p += 4 + len;
+        let off = u64::from_le_bytes(file[p..p + 8].try_into().unwrap()) as usize;
+        let size = u64::from_le_bytes(file[p + 8..p + 16].try_into().unwrap()) as usize;
+        p += 16;
+        assert_eq!(off % 256, 0, "{name} on a 256-byte boundary");
+        assert_eq!(&file[off..off + size], &data[..], "{name}");
+    }
+    // A truncated copy is not a model file.
+    assert!(!is_model_file(&file[..file.len() - 1]));
+    assert!(!is_model_file(b"NRMODEL1"));
+}
+
+#[test]
+fn one_entry_that_differs_and_nothing_is_made() {
+    let want = expected();
+    let mut sums: Vec<_> = want.iter().map(|(n, d)| (*n, sha256_hex(d))).collect();
+    sums[3].1 = "0".repeat(64);
+    let err = build_with(&dll(), Network::SilverAardwold, &test_tables(leaked(sums))).unwrap_err();
+    assert!(err.to_string().contains("1 weight files differ"), "{err}");
+    assert!(err.to_string().contains("attn_pos_bias"), "{err}");
+}
+
+#[test]
+fn an_entry_no_plan_makes_is_missing() {
+    let entries = leaked(vec![("unpacked/nothing.bin", "0".repeat(64))]);
+    let err = build_with(&dll(), Network::SilverAardwold, &test_tables(entries)).unwrap_err();
+    assert!(err.to_string().contains("missing unpacked/nothing.bin"), "{err}");
+}
+
+#[test]
+fn the_weights_are_looked_for_under_the_networks_own_resource() {
+    let entries = leaked(vec![]);
+    let err = build_with(&dll(), Network::SmallFp8, &test_tables(entries)).unwrap_err();
+    assert!(err.to_string().contains("expected exactly one WEIGHTS_CC_SMALL_FP8 resource"), "{err}");
+}
+
+#[test]
+fn a_damaged_weight_map_is_refused() {
+    let mut map = weight_map(&records());
+    map[0] ^= 1; // its size
+    let err = build_with(&synthetic_dll("WEIGHTS_HT", &map), Network::SilverAardwold, &test_tables(leaked(vec![]))).unwrap_err();
+    assert!(err.to_string().contains("weight map size mismatch"), "{err}");
+    // A name that would be a path.
+    let map = weight_map(&[("../evil", vec![1, 2, 3])]);
+    let err = build_with(&synthetic_dll("WEIGHTS_HT", &map), Network::SilverAardwold, &test_tables(leaked(vec![]))).unwrap_err();
+    assert!(err.to_string().contains("unsafe extraction name"), "{err}");
+    // Not a PE, and a zip.
+    let err = build(b"PK\x03\x04 a zip", Network::SilverAardwold).unwrap_err();
+    assert!(err.to_string().contains("This is a zip"), "{err}");
+    assert!(build(b"nothing", Network::SilverAardwold).is_err());
+}
+
+#[test]
+fn a_layer_the_descriptor_lacks_stops_it() {
+    let mut r = records();
+    r.push(("block9.layer0.layer", payload(10, 5)));
+    let dll = synthetic_dll("WEIGHTS_HT", &weight_map(&r));
+    let err = build_with(&dll, Network::SilverAardwold, &test_tables(leaked(vec![]))).unwrap_err();
+    assert!(err.to_string().contains("descriptor has no layer block9.layer0"), "{err}");
+}
+
+#[test]
+fn block_and_layer_names() {
+    assert_eq!(parse_block_layer("block12.layer3.layer"), Some((Some(12), Some(3))));
+    assert_eq!(parse_block_layer("block012.layer0.layer"), Some((Some(12), Some(0))));
+    assert_eq!(parse_block_layer("block99999999999.layer0.layer"), Some((None, Some(0))));
+    for no in ["block.layer0.layer", "block1.layer.layer", "block1.layer0.layerx", "xblock1.layer0.layer", "block1.layer0"] {
+        assert_eq!(parse_block_layer(no), None, "{no}");
+    }
+}
+
+/// Every output byte comes from one source byte, no two from the same one, all within `range`.
+fn is_bijection(p: &Producer<'_>, range: std::ops::Range<usize>) {
+    let mut out = vec![false; p.size()];
+    let mut src = vec![false; range.len()];
+    p.map(|o, s| {
+        assert!(!out[o], "output {o} written twice");
+        out[o] = true;
+        assert!(range.contains(&s), "source {s} outside {range:?}");
+        assert!(!src[s - range.start], "source {s} read twice");
+        src[s - range.start] = true;
+    });
+    assert!(out.iter().all(|&w| w), "an output byte left unwritten");
+}
+
+#[test]
+fn the_matrix_layouts_move_every_byte_once() {
+    let blob = vec![0u8; 3 * 1024 * 1024 + 128 + 4096];
+    // Slices of 16 x 32, at an offset.
+    is_bijection(&slice_deswizzle(&blob, 512, 64, 96, "t").unwrap(), 512..512 + 64 * 96);
+    // The fused Swin tiles, grouped by `inner` (here the expand of a 32-channel layer).
+    is_bijection(&swin_deswizzle(&blob, 0, 128, 32, 8, "t").unwrap(), 0..128 * 32);
+    is_bijection(&swin_deswizzle(&blob, 4096, 32, 128, 2, "t").unwrap(), 4096..4096 + 32 * 128);
+    // The ViT QKV's three matrices, each a third of the record past its header.
+    for which in 0..3 {
+        let p = Producer { which, ..Producer::new(Op::VitQkv, &blob) };
+        let mut seen = std::collections::HashSet::new();
+        p.map(|_, s| {
+            assert!((128..128 + 3 * 1024 * 1024).contains(&s));
+            assert!(seen.insert(s), "source {s} read twice");
+        });
+        assert_eq!(seen.len(), 1024 * 1024);
+    }
+    // The out projection: 1024 bytes from 1024.
+    let p = Producer { op: Op::PostOutProject, ..copy_of(&blob, 100, 1124).unwrap() };
+    is_bijection(&p, 100..1124);
+}
+
+#[test]
+fn the_slice_layout_is_the_fragment_order() {
+    // A 16 x 32 slice: k pairs within a lane, four lanes a row, the second 8 rows half a lane on.
+    let blob: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+    let out = slice_deswizzle(&blob, 0, 16, 32, "t").unwrap().produce();
+    let at = |n: usize, k: usize| out[n * 32 + k];
+    assert_eq!(at(0, 0), blob[0]);
+    assert_eq!(at(0, 1), blob[1]);
+    assert_eq!(at(0, 2), blob[16]); // the next lane
+    assert_eq!(at(0, 8), blob[2]);
+    assert_eq!(at(1, 0), blob[64]); // lane 4
+    assert_eq!(at(8, 0), blob[8]); // the second half of lane 0
+}
+
+#[test]
+fn a_matrix_past_its_record_is_refused() {
+    let blob = vec![0u8; 1000];
+    assert!(slice_deswizzle(&blob, 0, 32, 32, "t").is_err());
+    assert!(swin_deswizzle(&blob, 0, 32, 32, 2, "t").is_err());
+    assert!(swin_deswizzle(&blob, 0, 32, 32, 0, "t").is_err(), "zero inner tiles");
+    assert!(copy_of(&blob, -1, 4).is_err());
+}
+
+#[test]
+fn the_versions_go_by_their_sums() {
+    assert_eq!(DllVersion::of_sha256(DLL_310_9_16_SHA256), Some(DllVersion::V310_9_16));
+    assert_eq!(DllVersion::of_sha256(&DLL_310_8_0_SHA256.to_uppercase()), Some(DllVersion::V310_8_0));
+    assert_eq!(DllVersion::of_sha256(&"0".repeat(64)), None);
+    assert_eq!(DllVersion::V310_9_16.networks(), &[Network::SilverAardwold, Network::SmallFp8]);
+    assert_eq!(DllVersion::V310_8_0.networks(), &[Network::SilverAardwold]);
+}
+
+#[test]
+fn another_file_is_not_taken() {
+    let dir = std::env::temp_dir().join(format!("clancy-nrmodel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nvngx_dlssnr.dll");
+    std::fs::write(&path, dll()).unwrap();
+    let err = make_models(&path, &dir).unwrap_err();
+    assert!(err.to_string().contains("not nvngx_dlssnr.dll 310.9.16 or 310.8.0"), "{err}");
+    assert!(make_models(&path, &dir.join("nowhere")).is_err());
+    std::fs::write(&path, b"PK\x03\x04zip").unwrap();
+    assert!(make_models(&path, &dir).unwrap_err().to_string().contains("zip"));
+    assert!(!dir.join("CC_SILVER_AARDWOLD.bin").exists() && !dir.join("CC_SILVER_AARDWOLD.bin.tmp").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_networks_tables_hold_together() {
+    for network in [Network::SilverAardwold, Network::SmallFp8] {
+        let t = network.tables();
+        let layers = Layers::new(&t);
+        assert!(t.layers.iter().all(|l| l.kind < t.types.len()));
+        let mut names = std::collections::HashSet::new();
+        for e in t.entries {
+            assert!(names.insert(e.name), "{} twice", e.name);
+            assert_eq!(e.sha256.len(), 64);
+            assert!(e.sha256.bytes().all(|c| c.is_ascii_hexdigit()));
+        }
+        assert!(layers.at(parse_block_layer(t.post_block).unwrap()).is_ok(), "{network:?}: no last block");
+        assert!(layers.at((Some(0), Some(0))).is_ok(), "{network:?}: no first block");
+    }
+    assert_eq!(Network::SilverAardwold.tables().entries.len(), 599);
+    assert_eq!(Network::SmallFp8.tables().entries.len(), 255);
+}
+
+#[test]
+fn sha256_of_a_known_text() {
+    assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+/// With the player's own `nvngx_dlssnr.dll` (`CLANCY_TEST_DLSSNR=<path>`): the models it holds,
+/// every entry matching the tested model's sums.
+#[test]
+#[ignore = "needs nvngx_dlssnr.dll 310.9.16 or 310.8.0 in CLANCY_TEST_DLSSNR"]
+fn the_players_dll_makes_the_tested_models() {
+    let dll = std::path::PathBuf::from(std::env::var_os("CLANCY_TEST_DLSSNR").expect("CLANCY_TEST_DLSSNR"));
+    let dir = std::env::temp_dir().join(format!("clancy-nrmodel-real-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let made = make_models(&dll, &dir).expect("models");
+    for path in &made {
+        let data = std::fs::read(path).unwrap();
+        assert!(is_model_file(&data), "{}", path.display());
+        eprintln!("{}: {} bytes, SHA-256 {}", path.display(), data.len(), sha256_hex(&data));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
