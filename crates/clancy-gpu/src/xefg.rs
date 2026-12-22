@@ -646,13 +646,13 @@ fn at_tick(value: Option<&str>) -> bool {
 /// `CLANCY_XESS_FG_STEADY`: how generation starts again after a pause, and whether XeLL waits at all.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Steady {
-    /// As before: generation on again at the first frame with inputs, switched on after its inputs are tagged, and
-    /// XeLL's wait at every frame.
+    /// As before 2.0 (`0`): generation on again at the first frame with inputs, switched on after its inputs are
+    /// tagged, and XeLL's wait at every frame.
     Off,
-    /// On again only after two frames in a row with inputs, switched on before they are tagged (nothing is tagged
-    /// while it is off); XeLL still waits.
+    /// The default since 2.0 (unset, or `resume`): on again only after two frames in a row with inputs, switched on
+    /// before they are tagged (nothing is tagged while it is off); XeLL still waits.
     Resume,
-    /// As `Resume`, and XeLL is given its markers only: `xellSleep` is never called, neither before the game tick
+    /// As `Resume`, and XeLL is given its markers only (`1`, never by default): `xellSleep` is never called, neither before the game tick
     /// (#912) nor at the present. Latency reduction is then on in name only and reduces nothing, and
     /// `CLANCY_XESS_FG_XELL_TICK` no longer changes any wait (only where the markers go).
     All,
@@ -662,8 +662,8 @@ impl Steady {
     fn parse(value: Option<&str>) -> Steady {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("1" | "on" | "true" | "yes" | "all") => Steady::All,
-            Some("resume") => Steady::Resume,
-            _ => Steady::Off,
+            Some("0" | "off" | "false" | "no") => Steady::Off,
+            _ => Steady::Resume,
         }
     }
 
@@ -1176,10 +1176,12 @@ mod tests {
     }
 
     #[test]
-    fn the_steady_key_is_off_unless_asked() {
-        assert_eq!(Steady::parse(None), Steady::Off);
+    fn the_steady_key_resumes_by_default_and_never_drops_xells_wait_unless_asked() {
+        assert_eq!(Steady::parse(None), Steady::Resume, "the default since 2.0");
+        assert_eq!(Steady::parse(Some("")), Steady::Resume);
+        assert_eq!(Steady::parse(Some("resume ")), Steady::Resume);
         assert_eq!(Steady::parse(Some("0")), Steady::Off);
-        assert_eq!(Steady::parse(Some("")), Steady::Off);
+        assert_eq!(Steady::parse(Some("OFF")), Steady::Off);
         assert_eq!(Steady::parse(Some(" 1 ")), Steady::All);
         assert_eq!(Steady::parse(Some("On")), Steady::All);
         assert_eq!(Steady::parse(Some("resume")), Steady::Resume);
