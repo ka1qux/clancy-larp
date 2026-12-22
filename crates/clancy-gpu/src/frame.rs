@@ -46,56 +46,54 @@ enum Mode {
     Off,
     /// Even pacing of the frames' begins, always.
     Even,
-    /// Even pacing while AMD's frame generation generates, the clock alone otherwise.
-    EvenWithFsr,
-    /// The flips held one interval apart, the interval found from the scene ([`framepace`]).
+    /// The flips held one interval apart, the interval found from the scene ([`framepace`]). The
+    /// default since 2.0.
     Adaptive,
 }
 
-/// The mode of `CLANCY_PACING` (`adaptive`, `even`, `off`) when it is set to one, else of
-/// `CLANCY_EVEN_PACING` (`1` even always, `0` off, unset even with AMD's frame generation).
+/// The mode of `CLANCY_PACING` (`adaptive`, `even`, `off` or `0`) when it is set to one, else of
+/// `CLANCY_EVEN_PACING` (`1` even, `0` off), else adaptive (the default since 2.0).
 fn mode_of(pacing: Option<&str>, even: Option<&str>) -> Mode {
     match pacing {
         Some("adaptive") => Mode::Adaptive,
         Some("even") => Mode::Even,
-        Some("off") => Mode::Off,
+        Some("off" | "0") => Mode::Off,
         _ => match even.map(str::trim) {
             Some("1") => Mode::Even,
             Some("0") => Mode::Off,
-            _ => Mode::EvenWithFsr,
+            _ => Mode::Adaptive,
         },
     }
 }
 
 /// The pacing mode, read once and logged.
 ///
-/// - Even pacing: frames begin at least one interval apart, never sooner to catch up (see
-///   [`wait`]). The default while AMD's frame generation generates. It acts only where the
-///   title's wait for a frame's begin blocks: in the runs counted (`crate::framewaits`) the
-///   title polls that event once a frame, and even pacing held nothing.
-/// - Adaptive pacing (`CLANCY_PACING=adaptive`), at the title's blocking flip wait instead
+/// - Even pacing (`CLANCY_PACING=even` or `CLANCY_EVEN_PACING=1`): frames begin at least one
+///   interval apart, never sooner to catch up (see [`wait`]). It acts only where the title's wait
+///   for a frame's begin blocks: in the runs counted (`crate::framewaits`) the title polls that
+///   event once a frame, and even pacing held nothing. Before 2.0 it was the default while AMD's
+///   frame generation generated.
+/// - Adaptive pacing, the default since 2.0 (`CLANCY_PACING=off` or `0`, or
+///   `CLANCY_EVEN_PACING=0`, for the clock alone), at the title's blocking flip wait instead
 ///   ([`FlipPacer`]): each flip held to one interval after the last one ended, the interval being
 ///   what the scene keeps ([`framepace`]) where the title cannot keep its own, else its own. Left
-///   out where the generator's swap chain paces the pictures ([`paced_by_generator`]). Not yet
-///   measured here: off until an A/B.
+///   out where the generator's swap chain paces the pictures ([`paced_by_generator`]).
 fn mode() -> Mode {
     static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         // (The word as listed, whatever its case in the variable.)
-        let pacing = clancy_core::switch::word("CLANCY_PACING", &["adaptive", "even", "off"]);
+        let pacing = clancy_core::switch::word("CLANCY_PACING", &["adaptive", "even", "off", "0"]);
         let even = std::env::var("CLANCY_EVEN_PACING").ok();
         let mode = mode_of(pacing, even.as_deref());
         match mode {
-            Mode::Off => tracing::info!("frame pacing: the clock alone (CLANCY_PACING=off or CLANCY_EVEN_PACING=0)"),
+            Mode::Off => tracing::info!("frame pacing: the clock alone (CLANCY_PACING=off or 0, or CLANCY_EVEN_PACING=0)"),
             Mode::Even => tracing::info!(
                 "frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)"
             ),
-            Mode::EvenWithFsr => tracing::info!(
-                "frame pacing: even while AMD's frame generation generates (CLANCY_PACING=adaptive, even or off to choose)"
-            ),
             Mode::Adaptive => tracing::info!(
                 "frame pacing: adaptive (flips at least one interval apart: the title's, or where it cannot keep it one \
-                 found from the scene; the clock alone with a generator that paces its own pictures)"
+                 found from the scene; the clock alone with a generator that paces its own pictures; CLANCY_PACING=off \
+                 for the clock alone)"
             ),
         }
         mode
@@ -107,7 +105,6 @@ fn even_pacing() -> bool {
     match mode() {
         Mode::Even => true,
         Mode::Off | Mode::Adaptive => false,
-        Mode::EvenWithFsr => crate::dlssfg::fsr_generating(),
     }
 }
 
@@ -473,11 +470,13 @@ mod tests {
 
     #[test]
     fn the_pacing_word_wins_over_the_even_switch() {
-        assert_eq!(mode_of(None, None), Mode::EvenWithFsr);
+        assert_eq!(mode_of(None, None), Mode::Adaptive, "the default since 2.0");
         assert_eq!(mode_of(None, Some("1")), Mode::Even);
         assert_eq!(mode_of(None, Some(" 1 ")), Mode::Even);
         assert_eq!(mode_of(None, Some("0")), Mode::Off);
-        assert_eq!(mode_of(None, Some("2")), Mode::EvenWithFsr);
+        assert_eq!(mode_of(None, Some("2")), Mode::Adaptive);
+        assert_eq!(mode_of(Some("0"), None), Mode::Off);
+        assert_eq!(mode_of(Some("0"), Some("1")), Mode::Off);
         assert_eq!(mode_of(Some("adaptive"), None), Mode::Adaptive);
         // The launcher's even pacing switch does not undo a pacing chosen by name.
         assert_eq!(mode_of(Some("adaptive"), Some("1")), Mode::Adaptive);

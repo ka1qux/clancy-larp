@@ -1132,7 +1132,7 @@ code came from:
   last, raises the interval after late flips, lowers it while they are on
   time and lets go at a menu or after a load gap, with its tests of
   synthetic frame chains (crates/clancy-gpu/src/frame/framepace.rs,
-  CLANCY_PACING=adaptive, off by default). The controller and its tests were
+  CLANCY_PACING=adaptive, on by default). The controller and its tests were
   written by MiB119 (GitHub MiB119) in that project's pull request #2566
   (a310a04f) and adapted there by skuzadev, with LarpedChimera (GitHub
   LarpedChimera) as co-author; the reset after a load gap is a5b88dd's. Its
