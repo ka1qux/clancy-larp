@@ -917,7 +917,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // Experimental, asked for on an RX 7000 or RX 9000 card (`crate::nrnet`): the neural
             // rendering network before FSR, on a copy of the colour FSR is given (Ray
             // Regeneration's, where it ran), which FSR then upscales in its place.
-            let neural = (runtime.library == ffx::Library::Amd)
+            // Off (the default) is one atomic load and nothing else.
+            let neural = (runtime.library == ffx::Library::Amd && crate::nrnet::requested())
                 .then(|| neural_inputs(&host, &named, &stated, &d, ctx_flags))
                 .flatten();
             if let Some(inputs) = &neural
