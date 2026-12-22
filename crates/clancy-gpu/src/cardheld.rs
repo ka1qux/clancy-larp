@@ -142,11 +142,39 @@ pub(crate) fn start() {
         return;
     }
     ONCE.call_once(|| {
-        let spawned = std::thread::Builder::new().name("clancy-card-held".into()).spawn(watch);
+        let spawned = std::thread::Builder::new().name("clancy-card-held".into()).spawn(watch_guarded);
         if let Err(e) = spawned {
             tracing::warn!("card memory: the thread that reads what the card holds of ours did not start ({e})");
         }
     });
+}
+
+/// [`watch`], and should it panic, the system's budget again: a room left
+/// as it was would hold the budget down for the rest of the run.
+fn watch_guarded() {
+    run_guarded(watch, || {
+        forget_room();
+        tracing::warn!(
+            "card memory: the thread that reads the GPU memory counters stopped; the system's budget stands \
+             (CLANCY_CARD_RESIDENT)"
+        );
+    });
+}
+
+/// Runs `body`; `on_panic` should it panic. Whether it did.
+fn run_guarded(body: impl FnOnce() + std::panic::UnwindSafe, on_panic: impl FnOnce()) -> bool {
+    let panicked = std::panic::catch_unwind(body).is_err();
+    if panicked {
+        on_panic();
+    }
+    panicked
+}
+
+/// The room and the readings forgotten: the system's budget stands.
+fn forget_room() {
+    ROOM.store(0, Relaxed);
+    SEEN[0].store(0, Relaxed);
+    SEEN[1].store(0, Relaxed);
 }
 
 /// The thread: a look once a second for the run.
@@ -190,8 +218,7 @@ fn watch() {
             // The counters stopped answering: the system's budget stands again.
             room = None;
             last_on = None;
-            ROOM.store(0, Relaxed);
-            SEEN[0].store(0, Relaxed);
+            forget_room();
             tracing::info!(
                 fails = FAILS_DROP,
                 "card memory: the GPU memory counters stopped answering; the system's budget stands (CLANCY_CARD_RESIDENT)"
@@ -408,6 +435,18 @@ mod tests {
         ];
         assert_eq!(pick(&cards, Some((0xD1A2, 0)), None), Some(7100 * MB));
         assert_eq!(pick(&cards, Some((0xBEEF, 0)), None), Some(300 * MB));
+    }
+
+    #[test]
+    fn a_panic_of_the_thread_leaves_the_system_s_budget() {
+        // The room as the thread had it, then a panic: dropped.
+        let room = std::cell::Cell::new(Some(5900u64 << 20));
+        assert!(run_guarded(|| panic!("a reading went wrong"), || room.set(None)));
+        assert_eq!(room.get(), None);
+        // No panic: the room stays.
+        let room = std::cell::Cell::new(Some(5900u64 << 20));
+        assert!(!run_guarded(|| {}, || room.set(None)));
+        assert_eq!(room.get(), Some(5900 << 20));
     }
 
     #[test]

@@ -8,7 +8,11 @@
 //! reaches the player's saves; the shader and pipeline caches are the
 //! player's. The scene is the one the save loads: the result is comparable
 //! with another of the same place (its `place`, a hash of the save, and its
-//! draws a frame) on the same PC. A route of the virtual pad plays the start
+//! draws a frame) on the same PC. With a scene (`scene`, `--scene`), the copy
+//! takes the scene's save in place of the player's saves, and results of any
+//! PC with the same scene are of the same place (`place` is `scene-` and its
+//! SHA-256's start). The weather fix is off in every run, so that the season
+//! and the weather are the save's. A route of the virtual pad plays the start
 //! and then turns the camera (`orbit`), walks (`walk`) or stays (`still`).
 //! The world is on screen from the first frame of 500 draws; the warm-up
 //! follows, then the measured stretch, then the game is ended.
@@ -18,6 +22,8 @@ pub(crate) mod result;
 pub(crate) mod stats;
 #[cfg(windows)]
 mod driver;
+#[cfg(windows)]
+pub(crate) mod scene;
 
 #[cfg(windows)]
 pub(crate) use driver::{Options, Refused, mark_game_running, run};
