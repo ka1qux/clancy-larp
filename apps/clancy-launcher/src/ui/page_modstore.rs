@@ -116,7 +116,11 @@ impl App {
             if *network {
                 note = format!("{note}\n{}", self.t("mcat_network_found"));
             }
-            let newer = entry.filter(|e| !e.tag.is_empty() && e.tag != rec.tag && !e.verified).or(entry.filter(|e| e.verified && modstore::PINNED.iter().any(|p| p.id == e.id && p.tag != rec.tag)));
+            for (key, other) in clashes(&rec.id, installed.iter().map(|(r, _, _)| r.id.as_str())) {
+                let other = list.iter().find(|e| e.id == other).map_or(other, |e| e.name.as_str());
+                note = format!("{note}\n{}", fmt(self.t("mcat_clash"), &[key, other]));
+            }
+            let newer = entry.filter(|e| !e.tag.is_empty() && e.tag != rec.tag && !e.verified).or(entry.filter(|e| e.verified && modstore::curated_of(&e.id).is_some_and(|c| c.tag != rec.tag)));
             let mut act = None;
             store_row(ui, name, &note, |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
@@ -153,12 +157,17 @@ impl App {
         }
         let mut ask: Option<modstore::Entry> = None;
         for e in found.iter().take(self.mcat.shown) {
-            let mut tags = vec![self.t(if e.verified { "mcat_verified" } else { "mcat_unverified" }).to_owned(), e.category.clone()];
+            let trust = match (e.verified, modstore::TRIED.contains(&e.id.as_str())) {
+                (true, true) => "mcat_verified",
+                (true, false) => "mcat_verified_untried",
+                _ => "mcat_unverified",
+            };
+            let mut tags = vec![self.t(trust).to_owned(), e.category.clone()];
             if !e.licence.is_empty() {
                 tags.push(e.licence.clone());
             }
             // A verified mod's release is the one fixed here, not the catalogue's last.
-            let tag = modstore::PINNED.iter().find(|p| e.verified && p.id == e.id).map_or(e.tag.as_str(), |p| p.tag);
+            let tag = modstore::curated_of(&e.id).filter(|_| e.verified).map_or(e.tag.as_str(), |c| c.tag.as_str());
             if !tag.is_empty() {
                 tags.push(tag.to_owned());
             }
@@ -173,6 +182,8 @@ impl App {
             store_row(ui, &e.name, &note, |ui| {
                 if e.redundant {
                     ui.label(RichText::new(self.t("mcat_redundant")).color(c::SUB));
+                } else if e.incompatible {
+                    ui.label(RichText::new(self.t("mcat_incompatible")).color(c::SUB));
                 } else if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_install"), e.verified, 0.0, 30.0)).inner.clicked() {
                     ask = Some((*e).clone());
                 }
@@ -191,13 +202,18 @@ impl App {
     fn ask_install(&mut self, e: &modstore::Entry, list: &[modstore::Entry], installed: &[Looked]) {
         let needed: Vec<modstore::Entry> = modstore::needs(e, list).into_iter().filter(|id| !installed.iter().any(|(r, _, _)| &r.id == id)).filter_map(|id| list.iter().find(|x| x.id == id).cloned()).collect();
         let mut text = if e.verified {
-            let tag = modstore::PINNED.iter().find(|p| p.id == e.id).map_or("", |p| p.tag);
+            let tag = modstore::curated_of(&e.id).map_or("", |c| c.tag.as_str());
             fmt(self.t("mcat_ask_verified"), &[&e.name, tag])
         } else {
             fmt(self.t("mcat_ask_unverified"), &[&e.name, &e.repo])
         };
         if e.network_said {
             text = format!("{text}\n\n{}", self.t("mcat_ask_network"));
+        }
+        let ids = installed.iter().map(|(r, _, _)| r.id.as_str()).chain(std::iter::once(e.id.as_str()));
+        for (key, other) in clashes(&e.id, ids) {
+            let other = list.iter().find(|x| x.id == other).map_or(other, |x| x.name.as_str());
+            text = format!("{text}\n\n{}", fmt(self.t("mcat_clash"), &[key, other]));
         }
         if !needed.is_empty() {
             let names: Vec<&str> = needed.iter().map(|n| n.name.as_str()).collect();
@@ -235,6 +251,17 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// The keys `id` takes that another installed mod takes too: `(key, that mod)`.
+fn clashes<'a>(id: &str, installed: impl Iterator<Item = &'a str> + Clone) -> Vec<(&'static str, &'static str)> {
+    modstore::CLASHES
+        .iter()
+        .filter_map(|(a, b, key)| {
+            let other = if *a == id { b } else if *b == id { a } else { return None };
+            installed.clone().any(|i| i == *other).then_some((*key, *other))
+        })
+        .collect()
 }
 
 /// A row of the catalogue: its name and note on the left, its buttons on the right (not one of the

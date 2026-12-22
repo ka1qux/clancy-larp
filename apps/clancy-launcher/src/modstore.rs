@@ -4,7 +4,8 @@
 //! and checked by the SHA-256 the release publishes, and only its `.dll`, `.asi` and data folders
 //! copied into `mods\`. Nothing of a package is ever run.
 //!
-//! A mod of [`PINNED`] is "verified": its release, tag and SHA-256 fixed here, tried in the game.
+//! A mod of [`curated`] is "verified": its release, tag, files and their SHA-256 fixed here, looked
+//! at without running (and tried in the game, those of [`TRIED`]).
 //! Every other is "not verified": third-party code the launcher does not look at, installed only
 //! when the player says so.
 
@@ -26,41 +27,95 @@ const ASSET_MOST: u64 = 200 << 20;
 const FILES_MOST: usize = 2000;
 const BYTES_MOST: u64 = 500 << 20;
 
-/// A mod verified by Clancy: its release fixed by tag and SHA-256 (the file is the release's asset
-/// of that digest), and the keys written for it beside Clancy's.
-pub struct Pinned {
-    pub id: &'static str,
-    pub repo: &'static str,
-    pub tag: &'static str,
-    pub sha256: &'static str,
-    /// Its settings file under `mods\`, and the keys set there (each only where it is missing or
-    /// still the mod's own default, so that a key the player chose stays): `(key, ours, its default)`.
-    pub keys: Option<Keys>,
+/// A mod verified by Clancy ([`curated`]): its release fixed by tag and SHA-256 (the file is the
+/// release's asset of that digest), its folder in the package, the mod it needs, each file it puts
+/// under `mods\` with its SHA-256, and the lines of its settings written at install.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Curated {
+    pub id: String,
+    pub repo: String,
+    pub tag: String,
+    pub sha256: String,
+    /// Its folder in the package (`mods/`, or none: its top).
+    pub root: String,
+    pub needs: Option<String>,
+    /// Each file (`/` between folders) and its SHA-256.
+    pub files: Vec<(String, String)>,
+    /// Each settings file (`/` between folders) and a line of it (`key=value`, `key = value`, or
+    /// [`EMPTY`] for an empty file).
+    pub cfg: Vec<(String, String)>,
 }
 
-/// A verified mod's settings file under `mods\` and its keys: `(key, ours, its default)`.
-pub type Keys = (&'static str, &'static [(&'static str, &'static str, &'static str)]);
+/// A curated settings line that makes an empty file (a mod's switch by a file's being there).
+pub const EMPTY: &str = "<empty>";
 
-/// The verified mods (tried in the game by the runtime's session; the owner's, 22/12/2026).
-pub const PINNED: &[Pinned] = &[Pinned {
-    id: "kerosene",
-    repo: "ACDevkit/Kerosene",
-    tag: "v0.14.5-alpha",
-    sha256: "499CDBD3E5A0D3D32EBA5689A3531C4BDC996DBF641D42320F0DE3C4D23463EA",
-    // F5 to F10 are Clancy's: its menu and tools on keys of their own.
-    keys: Some((
-        "Kerosene/settings.ini",
-        &[
-            ("menu_key", "F4", "F7"),
-            ("clean_key", "F3", "F8"),
-            ("ghost_key", "F2", "F9"),
-            ("noclip_key", "F11", "F5"),
-            ("first_person_key", "F12", ""),
-            ("spooner_key", "F1", ""),
-            ("update_check", "0", "1"),
-        ],
-    )),
-}];
+/// The curated list, kept in the launcher (`assets/mods-curated.txt`).
+const CURATED: &str = include_str!("../assets/mods-curated.txt");
+
+/// [`Curated`] from the list's text: `mod|id|repo|tag|-|sha256|root|needs`, `file|id|path|sha256|bytes`,
+/// `cfg|id|file|line`. A path that leaves `mods\` is not taken.
+pub fn read_curated(text: &str) -> Vec<Curated> {
+    let mut out: Vec<Curated> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let f: Vec<&str> = line.split('|').collect();
+        match f.as_slice() {
+            ["mod", id, repo, tag, _, sha, root, needs] if is_sha(sha) => out.push(Curated {
+                id: (*id).to_owned(),
+                repo: (*repo).to_owned(),
+                tag: (*tag).to_owned(),
+                sha256: sha.to_ascii_uppercase(),
+                root: if *root == "/" { String::new() } else { (*root).to_owned() },
+                needs: (*needs != "-").then(|| (*needs).to_owned()),
+                ..Curated::default()
+            }),
+            ["file", id, path, sha, _] if is_sha(sha) => {
+                let rel = path.replace('\\', "/");
+                if let Some(c) = out.iter_mut().find(|c| c.id == *id)
+                    && safe_rel(&rel)
+                {
+                    c.files.push((rel, sha.to_ascii_uppercase()));
+                }
+            }
+            ["cfg", id, file, cfg] => {
+                let rel = file.replace('\\', "/");
+                if let Some(c) = out.iter_mut().find(|c| c.id == *id)
+                    && safe_rel(&rel)
+                {
+                    c.cfg.push((rel, (*cfg).to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The verified mods.
+pub fn curated() -> &'static [Curated] {
+    static LIST: std::sync::OnceLock<Vec<Curated>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| read_curated(CURATED))
+}
+
+pub fn curated_of(id: &str) -> Option<&'static Curated> {
+    curated().iter().find(|c| c.id == id)
+}
+
+/// Verified mods tried in the game with Clancy; the others were looked at without running.
+pub const TRIED: [&str; 1] = ["kerosene"];
+
+/// Keys two mods both take: `(a mod, another, the key)`, said where both are installed.
+pub const CLASHES: [(&str, &str, &str); 2] = [("gta-vi-achievements", "kerosene", "F11"), ("vicex", "kerosene", "F4")];
+
+/// A verified mod's own keys before the launcher's: a key still at one of these is set to the
+/// curated one (a key the player chose stays).
+const MOD_DEFAULTS: [(&str, &str, &str); 4] = [("kerosene", "menu_key", "F7"), ("kerosene", "clean_key", "F8"), ("kerosene", "ghost_key", "F9"), ("kerosene", "noclip_key", "F5")];
+
+/// Mods never offered: a threat found in their package by the antivirus (22/12/2026).
+const BLOCKED: [&str; 1] = ["menyoo-dx12"];
+
+/// The loader the mods that need it run on: it starts only through a proxy of Windows' input
+/// library, which Clancy never installs, so they are shown as not running here.
+const UNSUPPORTED_LOADER: &str = "vise";
 
 /// Mods whose work the launcher does itself (the unlock of the Ultimate and Vice City content, its
 /// Store page's): shown, never installed.
@@ -92,6 +147,8 @@ pub struct Entry {
     pub network_said: bool,
     pub verified: bool,
     pub redundant: bool,
+    /// It runs on a loader Clancy does not start ([`UNSUPPORTED_LOADER`]).
+    pub incompatible: bool,
 }
 
 /// The repositories PortWatch's tracker flags (copies, lures, clone networks), lower case.
@@ -115,7 +172,7 @@ pub fn catalog(mods: &str, flagged: &HashSet<String>) -> Option<Vec<Entry>> {
             let category = m.get("category").text().unwrap_or("").to_owned();
             let github = !m.get("forge").truthy();
             let valid_repo = repo.split('/').count() == 2 && repo.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)) && !repo.contains("..");
-            if !github || !valid_repo || m.get("hidden").truthy() || gh.get("archived").truthy() || category == "launchers" || flagged.contains(&repo.to_ascii_lowercase()) {
+            if !github || !valid_repo || m.get("hidden").truthy() || gh.get("archived").truthy() || category == "launchers" || flagged.contains(&repo.to_ascii_lowercase()) || BLOCKED.contains(&id.as_str()) {
                 return None;
             }
             let description = gh.get("description").text().or_else(|| gh.get("lead").text()).unwrap_or("").to_owned();
@@ -125,7 +182,7 @@ pub fn catalog(mods: &str, flagged: &HashSet<String>) -> Option<Vec<Entry>> {
             let said = format!("{} {}", description, gh.get("lead").text().unwrap_or("")).to_ascii_lowercase();
             let network_said = category == "multiplayer" || ["online", "multiplayer", "co-op", "network", "update check", "internet", "server"].iter().any(|w| said.contains(w));
             Some(Entry {
-                verified: PINNED.iter().any(|p| p.id == id && p.repo.eq_ignore_ascii_case(&repo)),
+                verified: curated().iter().any(|c| c.id == id && c.repo.eq_ignore_ascii_case(&repo)),
                 redundant: REDUNDANT.contains(&id.as_str()),
                 name: m.get("name").text().unwrap_or(&id).to_owned(),
                 id,
@@ -136,9 +193,15 @@ pub fn catalog(mods: &str, flagged: &HashSet<String>) -> Option<Vec<Entry>> {
                 tag: gh.get("release").get("tag").text().unwrap_or("").to_owned(),
                 works,
                 network_said,
+                incompatible: false,
             })
         })
         .collect();
+    // What runs on the loader Clancy does not start, and that loader itself.
+    let on_loader: Vec<bool> = out.iter().map(|e| e.id == UNSUPPORTED_LOADER || needs(e, &out).iter().any(|n| n == UNSUPPORTED_LOADER)).collect();
+    for (e, no) in out.iter_mut().zip(on_loader) {
+        e.incompatible = no && !e.verified;
+    }
     out.sort_by(|a, b| b.verified.cmp(&a.verified).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Some(out)
 }
@@ -199,9 +262,9 @@ fn lower_ext(name: &str) -> String {
 
 /// The file of a release to install: for a verified mod, the one of its SHA-256; else its first
 /// `.zip`, or a `.asi`/`.dll` alone.
-pub fn pick_asset<'a>(release: &'a Release, pinned: Option<&Pinned>) -> Option<&'a Asset> {
-    if let Some(p) = pinned {
-        return release.assets.iter().find(|a| a.sha256.as_deref() == Some(p.sha256));
+pub fn pick_asset<'a>(release: &'a Release, curated: Option<&Curated>) -> Option<&'a Asset> {
+    if let Some(c) = curated {
+        return release.assets.iter().find(|a| a.sha256.as_deref() == Some(c.sha256.as_str()));
     }
     let of = |ext: &[&str]| release.assets.iter().find(|a| ext.contains(&lower_ext(&a.name).as_str()));
     of(&["zip"]).or_else(|| of(&["asi", "dll"])).filter(|a| !NEVER_NAMES.contains(&a.name.to_ascii_lowercase().as_str()) && !a.name.to_ascii_lowercase().starts_with("xinput"))
@@ -270,6 +333,18 @@ pub fn zip_members(bytes: &[u8]) -> Option<Vec<Member>> {
 
 /// Where each file of a package goes: `(its name in the package, its path under mods\)`.
 pub type Plan = Vec<(String, String)>;
+
+/// A verified mod's plan: exactly its files, from its folder in the package; one missing there is
+/// refused.
+pub fn plan_curated(members: &[Member], c: &Curated) -> Result<Plan, String> {
+    c.files
+        .iter()
+        .map(|(rel, _)| {
+            let name = format!("{}{rel}", c.root);
+            members.iter().find(|m| m.name.replace('\\', "/") == name).map(|m| (m.name.clone(), rel.clone())).ok_or_else(|| format!("{name} is not in the package"))
+        })
+        .collect()
+}
 
 /// A name never copied ([`NEVER_NAMES`], `xinput*.dll`) or of a kind that runs ([`NEVER_KINDS`]).
 fn never_copied(path: &str) -> bool {
@@ -404,7 +479,7 @@ fn say(progress: &Progress, text: String) {
 /// folder of `%TEMP%`, taken away with it).
 pub struct Prepared {
     entry: Entry,
-    pinned: Option<&'static Pinned>,
+    curated: Option<&'static Curated>,
     tag: String,
     asset: String,
     sha256: String,
@@ -423,22 +498,25 @@ impl Drop for Prepared {
 /// the release's (or the one fixed for a verified mod), the plan of [`plan`] unpacked by `tar`
 /// (nothing run), and no file of `mods` in the way that is not this mod's.
 pub fn prepare(home: &Path, mods: &Path, entry: &Entry, progress: &Progress) -> Result<Prepared> {
-    let pinned = PINNED.iter().find(|p| p.id == entry.id && entry.verified);
+    let curated = curated_of(&entry.id).filter(|_| entry.verified);
     if entry.redundant {
         bail!("{} does what the launcher does itself", entry.name);
     }
+    if entry.incompatible {
+        bail!("{} runs on a loader Clancy does not start", entry.name);
+    }
     let record = record_path(home, &entry.id).context("a mod id the launcher does not take")?;
     say(progress, format!("{}: GitHub", entry.name));
-    let release = read_release(&clancy_net::text(&release_url(&entry.repo, pinned.map(|p| p.tag)))?, &entry.repo).context("GitHub's answer for the release could not be read")?;
-    let asset = pick_asset(&release, pinned).context("the release has no file the launcher installs (a .zip, or a .asi or .dll)")?.clone();
+    let release = read_release(&clancy_net::text(&release_url(&entry.repo, curated.map(|c| c.tag.as_str())))?, &entry.repo).context("GitHub's answer for the release could not be read")?;
+    let asset = pick_asset(&release, curated).context("the release has no file the launcher installs (a .zip, or a .asi or .dll)")?.clone();
     if asset.size > ASSET_MOST {
         bail!("{} is {} MB, more than the launcher takes", asset.name, asset.size >> 20);
     }
     if !safe_rel(&asset.name) || asset.name.contains('/') {
         bail!("a file name the launcher does not take: {}", asset.name);
     }
-    let want = match (pinned, &asset.sha256) {
-        (Some(p), _) => p.sha256.to_owned(),
+    let want = match (curated, &asset.sha256) {
+        (Some(c), _) => c.sha256.clone(),
         (None, Some(sha)) => sha.clone(),
         (None, None) => {
             let sums = sums_asset(&release).context("the release publishes no SHA-256 of its file: not installed")?;
@@ -448,7 +526,7 @@ pub fn prepare(home: &Path, mods: &Path, entry: &Entry, progress: &Progress) -> 
     let work = std::env::temp_dir().join(format!("clancy-mod-{}-{}", entry.id, std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
-    let mut ready = Prepared { entry: entry.clone(), pinned, tag: release.tag.clone(), asset: asset.name.clone(), sha256: want.clone(), plan: Vec::new(), from: work.clone(), work: work.clone() };
+    let mut ready = Prepared { entry: entry.clone(), curated, tag: release.tag.clone(), asset: asset.name.clone(), sha256: want.clone(), plan: Vec::new(), from: work.clone(), work: work.clone() };
     let file = work.join(&asset.name);
     clancy_net::download_at_most(&asset.url, &file, ASSET_MOST, |done, _| say(progress, format!("{}: {} MB", asset.name, done >> 20)))?;
     let got = clancy_net::sha256_file(&file)?;
@@ -457,7 +535,11 @@ pub fn prepare(home: &Path, mods: &Path, entry: &Entry, progress: &Progress) -> 
     }
     if lower_ext(&asset.name) == "zip" {
         let members = zip_members(&std::fs::read(&file)?).context("the package is not a zip the launcher reads")?;
-        ready.plan = plan(&members).map_err(anyhow::Error::msg)?;
+        ready.plan = match curated {
+            Some(c) => plan_curated(&members, c),
+            None => plan(&members),
+        }
+        .map_err(anyhow::Error::msg)?;
         let out = work.join("x");
         let names: Vec<String> = ready.plan.iter().map(|(k, _)| k.clone()).collect();
         clancy_net::unzip(&file, &out, &names)?;
@@ -471,9 +553,16 @@ pub fn prepare(home: &Path, mods: &Path, entry: &Entry, progress: &Progress) -> 
     if !ready.plan.iter().any(|(_, rel)| matches!(lower_ext(rel).as_str(), "asi" | "dll")) {
         bail!("the package has no .asi nor .dll to install");
     }
-    for (kept, _) in &ready.plan {
-        if !ready.from.join(kept.replace('/', "\\")).is_file() {
+    for (kept, rel) in &ready.plan {
+        let got = ready.from.join(kept.replace('/', "\\"));
+        if !got.is_file() {
             bail!("{kept} was not unpacked");
+        }
+        // A verified mod's files each as they were looked at.
+        if let Some((_, sha)) = curated.and_then(|c| c.files.iter().find(|(f, _)| f == rel))
+            && !clancy_net::sha256_file(&got).is_ok_and(|g| g.eq_ignore_ascii_case(sha))
+        {
+            bail!("{rel} is not the file that was verified: not installed");
         }
     }
     // A file of mods\ that is not this mod's (another mod's, the player's): stopped.
@@ -516,13 +605,12 @@ pub fn commit(home: &Path, mods: &Path, ready: &Prepared) -> Result<Installed> {
             remove_file(mods, rel);
         }
     }
-    let keys = ready.pinned.and_then(|p| p.keys).map(|(file, keys)| write_keys(&mods.join(file.replace('/', "\\")), keys)).unwrap_or_default();
-    // The settings file the launcher made for the keys is the mod's too: Remove takes it out.
-    if let Some((file, _)) = ready.pinned.and_then(|p| p.keys)
-        && !files.iter().any(|(f, _)| f.eq_ignore_ascii_case(file))
-        && mods.join(file.replace('/', "\\")).is_file()
-    {
-        files.push((file.to_owned(), clancy_net::sha256_file(&mods.join(file.replace('/', "\\"))).unwrap_or_default()));
+    let keys = ready.curated.map(|c| write_cfg(mods, c)).unwrap_or_default();
+    // The settings files the launcher made are the mod's too: Remove takes them out.
+    for (file, _) in ready.curated.map(|c| c.cfg.as_slice()).unwrap_or_default() {
+        if !files.iter().any(|(f, _)| f.eq_ignore_ascii_case(file)) && mods.join(file.replace('/', "\\")).is_file() {
+            files.push((file.clone(), clancy_net::sha256_file(&mods.join(file.replace('/', "\\"))).unwrap_or_default()));
+        }
     }
     let rec = Record { id: ready.entry.id.clone(), repo: ready.entry.repo.clone(), tag: ready.tag.clone(), asset: ready.asset.clone(), sha256: ready.sha256.clone(), files };
     std::fs::create_dir_all(records_dir(home))?;
@@ -565,6 +653,9 @@ pub fn install_all(home: &Path, mods: &Path, entries: &[Entry], progress: &Progr
 /// The mods of `catalog` that `entry` says it needs ("needs X", "requires X", "an addon for X", "a
 /// plugin of X"), by their names in its description.
 pub fn needs(entry: &Entry, catalog: &[Entry]) -> Vec<String> {
+    if let Some(c) = curated_of(&entry.id).filter(|_| entry.verified) {
+        return c.needs.iter().cloned().collect();
+    }
     let text = entry.description.to_ascii_lowercase();
     let cues = ["needs", "requires", "require", "addon", "add-on", "plugin", "for"];
     catalog
@@ -633,21 +724,52 @@ pub fn remove(home: &Path, mods: &Path, id: &str) -> Result<Vec<String>> {
     Ok(record.files.into_iter().map(|(f, _)| f).collect())
 }
 
-/// The keys of a verified mod written in its settings file: each where it is missing or still the
-/// mod's default (a key the player chose stays). The keys written.
-fn write_keys(file: &Path, keys: &[(&str, &str, &str)]) -> Vec<String> {
-    let text = crate::options::read_text(file);
-    let mut set = Vec::new();
-    for (key, ours, default) in keys {
+/// A verified mod's settings written under `mods`: an empty file made where it is missing; a line
+/// set where its key is missing or still the mod's own default ([`MOD_DEFAULTS`]), and always where
+/// it turns an update off (a mod that updates itself would leave what was verified). The lines
+/// written.
+fn write_cfg(mods: &Path, c: &Curated) -> Vec<String> {
+    let mut done = Vec::new();
+    for (file, line) in &c.cfg {
+        let path = mods.join(file.replace('/', "\\"));
+        if line == EMPTY {
+            if !path.exists() && path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&path, b"").is_ok() {
+                done.push(file.clone());
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else { continue };
+        let text = crate::options::read_text(&path);
         let now = crate::options::value_in(&text, key);
-        if now.as_deref().is_none_or(|v| v.trim().eq_ignore_ascii_case(default) || v.trim().is_empty()) && now.as_deref() != Some(ours) {
-            set.push((*key, (*ours).to_owned()));
+        let default = MOD_DEFAULTS.iter().find(|(id, k, _)| *id == c.id && *k == key).map(|(_, _, d)| *d);
+        let update = key.to_ascii_lowercase().contains("update");
+        let set = match now.as_deref().map(str::trim) {
+            None | Some("") => true,
+            Some(v) if v == value => false,
+            Some(v) => update || default.is_some_and(|d| v.eq_ignore_ascii_case(d)),
+        };
+        if set && path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&path, with_line(&text, key, line)).is_ok() {
+            done.push(format!("{key}={value}"));
         }
     }
-    if !set.is_empty() && crate::options::set_values(file, &set).is_ok() {
-        return set.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    done
+}
+
+/// `text` with `line` in place of the last line of `key` (or added at the end), as the curated list
+/// gives it (its own spacing kept).
+fn with_line(text: &str, key: &str, line: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let at = lines.iter().rposition(|l| {
+        let t = l.trim_start();
+        !t.starts_with([';', '#', '[']) && t.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+    });
+    match at {
+        Some(i) => lines[i] = line.to_owned(),
+        None => lines.push(line.to_owned()),
     }
-    Vec::new()
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    out
 }
 
 #[cfg(test)]
@@ -691,7 +813,7 @@ mod tests {
         let r = read_release(text, "ACDevkit/Kerosene").unwrap();
         assert_eq!(r.tag, "v0.14.5-alpha");
         assert_eq!(r.assets.len(), 2, "a file elsewhere is left out");
-        let pinned = &PINNED[0];
+        let pinned = curated_of("kerosene").unwrap();
         assert_eq!(pick_asset(&r, Some(pinned)).map(|a| a.name.as_str()), Some("K.zip"), "a verified mod's file is the one of its SHA-256");
         assert_eq!(pick_asset(&r, None).map(|a| a.name.as_str()), Some("K.zip"));
         assert_eq!(sums_asset(&r).map(|a| a.name.as_str()), Some("K-SHA256SUMS.txt"));
@@ -829,20 +951,51 @@ mod tests {
     }
 
     #[test]
-    fn the_keys_of_a_verified_mod_are_written_but_the_players_own() {
-        let dir = std::env::temp_dir().join(format!("clancy-modkeys-{}", std::process::id()));
+    fn the_curated_list_is_read_whole_and_safe() {
+        let list = curated();
+        let ids: Vec<&str> = list.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["kerosene", "gta-vi-spotify-radio", "gta-vi-achievements", "x3gps", "vice-patch", "vicex", "leonida-map-tracker"]);
+        assert_eq!(list.iter().map(|c| c.files.len()).sum::<usize>(), 322);
+        let k = curated_of("kerosene").unwrap();
+        assert_eq!((k.repo.as_str(), k.tag.as_str(), k.root.as_str()), ("ACDevkit/Kerosene", "v0.14.5-alpha", "mods/"));
+        assert_eq!(k.sha256, "499CDBD3E5A0D3D32EBA5689A3531C4BDC996DBF641D42320F0DE3C4D23463EA");
+        assert!(k.files.iter().any(|(f, _)| f == "Kerosene/themes/keys.json") && k.files.iter().all(|(f, _)| !f.contains("xinput") && !f.contains("SDL3")));
+        assert_eq!(curated_of("leonida-map-tracker").unwrap().needs.as_deref(), Some("kerosene"));
+        assert_eq!(curated_of("x3gps").unwrap().root, "");
+        assert!(curated_of("vice-patch").unwrap().cfg.contains(&("hexabyss-update.off".to_owned(), EMPTY.to_owned())));
+        // A path that leaves the mods folder is never taken.
+        let bad = read_curated(&format!("mod|x|a/b|t|-|{}|/|-\nfile|x|..\\evil.dll|{}|1\ncfg|x|C:\\w.ini|a=b\n", "ab".repeat(32), "cd".repeat(32)));
+        assert!(bad[0].files.is_empty() && bad[0].cfg.is_empty());
+    }
+
+    #[test]
+    fn a_verified_mods_plan_is_exactly_its_files() {
+        let c = Curated { id: "m".into(), root: "Pack-1/mods/".into(), files: vec![("M.asi".into(), String::new()), ("M/data.txt".into(), String::new())], ..Curated::default() };
+        let p = plan_curated(&members(&["Pack-1/mods/M.asi", "Pack-1/mods/M/data.txt", "Pack-1/mods/M/extra.dll", "Pack-1/bin/xinput1_4.dll"]), &c).unwrap();
+        assert_eq!(p, [("Pack-1/mods/M.asi".to_owned(), "M.asi".to_owned()), ("Pack-1/mods/M/data.txt".to_owned(), "M/data.txt".to_owned())]);
+        assert!(plan_curated(&members(&["Pack-1/mods/M.asi"]), &c).is_err(), "a file missing from the package");
+    }
+
+    #[test]
+    fn a_verified_mods_settings_are_written_but_the_players_own_and_updates_always_off() {
+        let dir = std::env::temp_dir().join(format!("clancy-modcfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("settings.ini");
-        std::fs::write(&file, "menu_key=F7\r\nclean_key=K\r\n").unwrap();
-        let keys = PINNED[0].keys.unwrap().1;
-        let set = write_keys(&file, keys);
+        std::fs::create_dir_all(dir.join("Kerosene")).unwrap();
+        std::fs::write(dir.join("Kerosene").join("settings.ini"), "menu_key=F7\r\nclean_key=K\r\nupdate_check=1\r\n").unwrap();
+        let set = write_cfg(&dir, curated_of("kerosene").unwrap());
         assert!(set.contains(&"menu_key=F4".to_owned()) && !set.iter().any(|k| k.starts_with("clean_key")));
-        let text = crate::options::read_text(&file);
+        let text = crate::options::read_text(&dir.join("Kerosene").join("settings.ini"));
         assert_eq!(crate::options::value_in(&text, "menu_key").as_deref(), Some("F4"));
-        assert_eq!(crate::options::value_in(&text, "clean_key").as_deref(), Some("K"));
-        assert_eq!(crate::options::value_in(&text, "update_check").as_deref(), Some("0"));
-        assert!(write_keys(&file, keys).is_empty(), "written once");
+        assert_eq!(crate::options::value_in(&text, "clean_key").as_deref(), Some("K"), "the player's key stays");
+        assert_eq!(crate::options::value_in(&text, "update_check").as_deref(), Some("0"), "an update is always turned off");
+        assert!(text.contains("menu_key=F4\r\n"), "the line as the list gives it");
+        assert!(write_cfg(&dir, curated_of("kerosene").unwrap()).is_empty(), "written once");
+        // An empty file made; a toml line as given.
+        write_cfg(&dir, curated_of("vice-patch").unwrap());
+        assert_eq!(std::fs::read(dir.join("hexabyss-update.off")).unwrap().len(), 0);
+        std::fs::write(dir.join("vi_radio.toml"), "volume = 3\nauto_update = on\n").unwrap();
+        write_cfg(&dir, curated_of("gta-vi-spotify-radio").unwrap());
+        assert_eq!(std::fs::read_to_string(dir.join("vi_radio.toml")).unwrap(), "volume = 3\r\nauto_update = off\r\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
