@@ -2593,10 +2593,14 @@ pub(super) mod tests {
         let mut c = Canvas::new(3, 1, false).unwrap();
         c.px().copy_from_slice(&bgra);
         assert_eq!(c.finish(), want);
-        // One byte off a word: the byte path gives the same.
-        let mut bytes = [0u8; 13];
-        bytes[1..].copy_from_slice(&bgra);
-        let off = &bytes[1..];
+        // One byte off a word: the byte path gives the same. (The array is
+        // aligned to a word, so its second byte is off one whatever the
+        // stack's layout: an array of bytes alone may begin anywhere.)
+        #[repr(align(4))]
+        struct Words([u8; 16]);
+        let mut words = Words([0; 16]);
+        words.0[1..13].copy_from_slice(&bgra);
+        let off = &words.0[1..13];
         assert_ne!(off.as_ptr() as usize % 4, 0, "the slice is meant to be off a word");
         assert_eq!(to_rgba(off), want);
     }
