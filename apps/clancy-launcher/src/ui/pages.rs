@@ -1,13 +1,13 @@
-//! The five pages the side bar shows, made of the older pages' parts: Home (the game folder,
-//! the suggestion, updates and the status), Graphics (the window and the picture), Controls,
-//! Mods (since 1.9; F10's own options are at the end of Graphics and Controls) and Support (the version and its
-//! updates, logs, saves, the cache, the GPU timeout, the launcher, and the advanced options behind a switch).
+//! Home (the game folder, the suggestion, updates and the status) and Graphics (its sub-tabs, made of
+//! the older pages' parts), what the pages share, and the pages' ids of before.
 
 use super::*;
 
 impl App {
     pub(super) fn page_home(&mut self, ui: &mut egui::Ui) {
         self.hero(ui);
+        self.update_strip(ui);
+        self.notices(ui);
         ui.add_space(6.0);
         if let Some(hw) = self.hw.as_ref().filter(|h| h.unsupported) {
             banner(ui, &fmt(self.t(hw.unsupported_key()), &[&hw.gpu, &hw.refusal_detail()]), true);
@@ -17,11 +17,10 @@ impl App {
         self.page_game(ui);
     }
 
-    /// Home's top: the brand's block, charcoal going into deep red, the mark faded behind. It
-    /// answers "can I play, and what is missing?": ready with the PC's facts, or the first
-    /// things missing each with its fix, and what to download at once (D1: offered here, asked
-    /// only at PLAY). The suggestion for this PC waits here too, and a new version's line leads
-    /// to its row below.
+    /// Home's top: the brand's block, one flat dark red, the mark faded behind. It answers "can I
+    /// play, and what is missing?": ready with the PC's facts, or the first things missing each with
+    /// its fix, and what to download at once, its one main button (D1: offered here, asked only at
+    /// PLAY). The suggestion for this PC waits here too; a new version has its own strip under it.
     fn hero(&mut self, ui: &mut egui::Ui) {
         let width = ui.available_width();
         let top = ui.cursor().top();
@@ -33,21 +32,8 @@ impl App {
             let ok = self.ok();
             let title = if ok { self.t("hero_ready") } else { self.t("hero_missing") };
             ui.label(RichText::new(title.to_uppercase()).font(cond(24.0)).color(c::TEXT));
-            match self.check.release() {
-                // A new version: a link to its row on this page (the red dot on Home says it too).
-                Some(r) => {
-                    let link = ui.add(egui::Link::new(RichText::new(fmt(self.t("upd_banner"), &[&r.version_text()])).font(desc()).color(c::ACCENT_TEXT)));
-                    if link.has_focus() {
-                        focus_ring(ui, link.rect, R_SM);
-                    }
-                    if link.clicked() {
-                        self.upd_scroll = true;
-                    }
-                }
-                None => {
-                    ui.label(RichText::new(fmt(self.t("hero_sub"), &[&self.root.version])).font(desc()).color(c::SUB));
-                }
-            }
+            // A new version is said in its own strip under the block.
+            ui.label(RichText::new(fmt(self.t("hero_sub"), &[&self.root.version])).font(desc()).color(c::SUB));
             ui.add_space(14.0);
             if !ok {
                 if let Some(f) = self.hero_missing(ui) {
@@ -71,22 +57,23 @@ impl App {
                 ui.add_space(8.0);
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let busy = self.preparing.is_some() || self.task.is_some();
-                // What this folder lacks of the DLLs, at once (the one download a new folder needs).
-                let sets = self.missing_sets();
-                if !sets.is_empty()
-                    && self.root.layer.is_some()
-                    && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("hero_get"), true, 0.0, CTL_H)).inner.on_hover_text(self.t("hero_get_tip")).clicked()
-                {
-                    self.start_task(Work::Deps(sets));
-                }
-                // The one thing to do here besides playing: Support is in the side bar.
-                let tip = if self.more_of("t_prepare_note").is_empty() { self.t("t_prepare_note") } else { self.more_of("t_prepare_note") };
-                if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("t_prepare"), false, 0.0, CTL_H)).inner.on_hover_text(tip).clicked() {
-                    self.prepare_shaders();
-                }
-            });
+            let busy = self.preparing.is_some() || self.task.is_some();
+            // What this folder lacks of the DLLs, at once (the one download a new folder needs): the
+            // block's one button. The shaders' preparation only where it is due (else on Performance).
+            let sets = self.missing_sets();
+            let get = !sets.is_empty() && self.root.layer.is_some();
+            let prepare = ok && self.prepare_waits();
+            if get || prepare {
+                ui.horizontal(|ui| {
+                    if get && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("hero_get"), true, 0.0, CTL_H)).inner.on_hover_text(self.t("hero_get_tip")).clicked() {
+                        self.start_task(Work::Deps(sets));
+                    }
+                    let tip = if self.more_of("t_prepare_note").is_empty() { self.t("t_prepare_note") } else { self.more_of("t_prepare_note") };
+                    if prepare && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("t_prepare"), !get, 0.0, CTL_H)).inner.on_hover_text(tip).clicked() {
+                        self.prepare_shaders();
+                    }
+                });
+            }
         });
         match fix {
             Some(Some(f)) => self.apply_fix(f),
@@ -95,16 +82,8 @@ impl App {
         }
         // Behind what was laid out: the block and the mark.
         let rect = Rect::from_min_max(pos2(ui.min_rect().left(), top), pos2(ui.min_rect().left() + width, inner.response.rect.bottom()));
-        let mut shapes = Vec::new();
-        let mut mesh = egui::Mesh::default();
-        let (left, right) = (c::HERO_RED, c::HERO_DARK);
-        mesh.colored_vertex(rect.left_top(), left);
-        mesh.colored_vertex(rect.right_top(), right);
-        mesh.colored_vertex(rect.right_bottom(), right);
-        mesh.colored_vertex(rect.left_bottom(), left);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        shapes.push(egui::Shape::mesh(mesh));
+        // One flat colour (no gradient), the red bar at its left.
+        let mut shapes = vec![egui::Shape::rect_filled(rect, 0.0, c::HERO)];
         let mark = Rect::from_center_size(pos2(rect.right() - 90.0, rect.center().y), vec2(150.0, 176.0));
         shapes.extend(super::brand::mark_shapes(mark).into_iter().map(|mut shape| {
             if let egui::Shape::Path(path) = &mut shape {
@@ -118,26 +97,30 @@ impl App {
     }
 
     /// The block's answer to "what is missing?": the first three of the status's problems
-    /// (what stops the game first), each with its fix; the fix clicked.
+    /// (what stops the game first), each with its fix where the block's own button is not it (the
+    /// files it fetches); their words whole, on two lines where they need it. The fix clicked.
     fn hero_missing(&mut self, ui: &mut egui::Ui) -> Option<Fix> {
         let rows = hero_rows(self.status_rows());
         let busy = self.task.is_some();
+        // What the block's own button fetches: those rows need no button of their own.
+        let covered = if self.root.layer.is_some() { self.missing_sets() } else { Vec::new() };
         let mut clicked = None;
         for row in &rows {
+            let fix = row_fix(row.fix, &covered);
             egui::Sides::new().shrink_left().spacing(SP_MD).show(
                 ui,
                 |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(10.0, CTL_H_SM), Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.5, row.dot.color());
                         ui.label(RichText::new(self.t(row.key)).font(body()).color(c::TEXT));
                         if !row.value.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&row.value).font(desc()).color(c::SUB)).truncate());
+                            ui.add(egui::Label::new(RichText::new(&row.value).font(desc()).color(c::SUB)).wrap());
                         }
                     });
                 },
                 |ui| {
-                    if let Some(f) = row.fix {
+                    if let Some(f) = fix {
                         let label = self.fix_label(f);
                         if ui.add_enabled_ui(!busy || f == Fix::Browse, |ui| button(ui, label, false, 0.0, CTL_H_SM)).inner.clicked() {
                             clicked = Some(f);
@@ -152,6 +135,10 @@ impl App {
     /// The PC's facts in one line, a "·" between them; a dot only where there is a state to
     /// show (the driver: fine, or old).
     fn facts(&mut self, ui: &mut egui::Ui) {
+        // Nothing until the PC is read: the console's name alone read as a stray line.
+        if self.hw.is_none() {
+            return;
+        }
         let mut facts: Vec<(String, Option<Color32>)> = Vec::new();
         if let Some(hw) = &self.hw {
             facts.push((hw.gpu.clone(), None));
@@ -184,89 +171,117 @@ impl App {
         ui.add_space(10.0);
     }
 
+    /// A new version, under Home's block: said in its own strip, its notes and its update at the right
+    /// (the update the strip's red button only where nothing is missing; Settings has the other versions).
+    fn update_strip(&mut self, ui: &mut egui::Ui) {
+        let Some(r) = self.check.release() else { return };
+        let mut label = fmt(self.t("b_update"), &[&r.version_text()]);
+        if r.is_test() {
+            label = format!("{label} ({})", self.t("upd_tests"));
+        }
+        let (url, said) = (r.notes_url(), fmt(self.t("home_upd"), &[&r.version_text()]));
+        let busy = self.preparing.is_some() || self.task.is_some();
+        // Red only where the block above has no main button of its own (one red at a time).
+        let first = self.ok() && !self.prepare_waits();
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_MD)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Sides::new().shrink_left().spacing(SP_MD).show(
+                ui,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, CTL_H_SM), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.5, c::ACCENT);
+                        ui.add(egui::Label::new(RichText::new(&said).font(body()).color(c::TEXT)).wrap());
+                    });
+                },
+                |ui| {
+                    // Right to left: the update rightmost.
+                    if ui.add_enabled_ui(!busy, |ui| button(ui, &label, first, 0.0, CTL_H_SM)).inner.on_hover_text(self.t("home_upd_note")).clicked() {
+                        self.on_update();
+                    }
+                    if button(ui, self.t("b_notes"), false, 0.0, CTL_H_SM).clicked() {
+                        paths::open(&url);
+                    }
+                },
+            );
+        });
+        ui.add_space(8.0);
+    }
+
+    /// What was found at the start (saves elsewhere, the last crash): a card each under the block,
+    /// its words and its two answers; answered, it goes.
+    fn notices(&mut self, ui: &mut egui::Ui) {
+        let mut answered = None;
+        for (n, notice) in self.notices.iter().enumerate() {
+            let (words, edge, yes, no) = match notice {
+                Notice::Saves(words, _) => (words, c::SUB, "b_saves_copy", "b_not_now"),
+                Notice::Crash(words, ..) => (words, c::WARN, "b_crash_report", "b_dismiss"),
+            };
+            let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_MD)).inner_margin(egui::Margin { left: 18, right: 16, top: 12, bottom: 12 });
+            let shown = frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(words).font(desc()).color(c::TEXT)).wrap());
+                ui.add_space(SP_SM);
+                ui.horizontal(|ui| {
+                    if button(ui, self.t(yes), false, 0.0, CTL_H_SM).clicked() {
+                        answered = Some((n, true));
+                    }
+                    if button(ui, self.t(no), false, 0.0, CTL_H_SM).clicked() {
+                        answered = Some((n, false));
+                    }
+                });
+            });
+            let r = shown.response.rect;
+            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), CornerRadius { nw: R_MD, sw: R_MD, ne: 0, se: 0 }, edge);
+            ui.add_space(8.0);
+        }
+        if let Some((n, yes)) = answered {
+            let then = match self.notices.remove(n) {
+                // Copied only after a look again (saves here by now are asked about first).
+                Notice::Saves(_, folder) if yes => {
+                    self.copy_saves_from(folder);
+                    Then::Nothing
+                }
+                Notice::Saves(..) => Then::Saves(None),
+                Notice::Crash(_, crash, when) if yes => Then::Report(crash, when),
+                Notice::Crash(..) => Then::Nothing,
+            };
+            let ctx = ui.ctx().clone();
+            self.run(then, &ctx);
+        }
+    }
+
     pub(super) fn page_graphics(&mut self, ui: &mut egui::Ui) {
-        // A long page: its sections one click away, under its title.
-        jump_bar(ui, self.t("jump_to"));
+        // The profile is of the whole page: over its sub-tabs, whichever is open.
         self.profile_card(ui);
-        self.page_display(ui);
-        ui.add_space(12.0);
-        self.page_quality(ui);
-        self.distances(ui);
-        self.game_options(ui, false);
+        ui.add_space(SP_MD);
+        match self.sub_tabs(ui, GRAPHICS) {
+            PART_IMAGE => self.page_display(ui),
+            PART_UPSCALING => {
+                self.upscaling(ui);
+                self.frame_tools(ui);
+            }
+            PART_QUALITY => {
+                self.quality(ui);
+                self.distances(ui);
+                self.ray_tracing(ui);
+            }
+            _ => self.game_options(ui, false),
+        }
     }
 
-    /// Mods (1.9: the game's options moved to Graphics and Controls).
-    pub(super) fn page_game_mods(&mut self, ui: &mut egui::Ui) {
-        self.page_mods(ui);
-    }
-
-    pub(super) fn page_support(&mut self, ui: &mut egui::Ui) {
-        // The version and its updates first: where a player comes to see which one this is, and
-        // to look for a newer one.
-        self.update_section(ui);
-        head(ui, self.t("grp_launcher_lang"), false);
-        self.language_row(ui);
-        ui.add_space(12.0);
-        self.page_tools(ui);
-        // Shown in full (1.9; behind a switch before, which players did not find), and before the
-        // supporters, whose whole list is long.
-        head(ui, self.t("tab_advanced"), false);
-        // A standing word, not a state: under the heading as a note (D3).
-        self.foot(ui, "adv_show_note");
-        self.page_advanced(ui);
-        ui.add_space(12.0);
-        self.donors_section(ui);
+    /// The width of a page's buttons, so that they are all as wide: the widest words of `keys` (120 at
+    /// the least).
+    pub(super) fn buttons_w(&self, ui: &egui::Ui, keys: &[&str]) -> f32 {
+        keys.iter().map(|k| text_width(ui, self.t(k), body()) + 36.0).fold(120.0, f32::max)
     }
 }
 
-impl App {
-    /// Support's top supporters: rank, name and message, then the way to support the
-    /// project.
-    fn donors_section(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("donors_top"), false);
-        let resp = ui.vertical(|ui| {
-            if self.donors.0.is_empty() {
-                ui.label(RichText::new(self.t("donors_none")).font(desc()).color(c::SUB));
-            }
-            for (n, d) in self.donors.0.iter().enumerate() {
-                // A row: the medal and the name with the message.
-                let r = egui::Frame::new().inner_margin(egui::Margin::symmetric(2, 9)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (m, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                        ui.painter().circle_filled(m.center(), 13.0, medal_colour(n));
-                        let ink = if n < 3 { c::MEDAL_INK } else { c::TEXT };
-                        paint_text(ui, m.center(), Align2::CENTER_CENTER, &(n + 1).to_string(), cond(11.0), ink);
-                        ui.add_space(8.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(RichText::new(&d.name).font(title_font()).color(c::TEXT));
-                            if !d.message.is_empty() {
-                                ui.add(egui::Label::new(RichText::new(format!("\u{201c}{}\u{201d}", d.message)).font(desc()).color(c::SUB)).truncate());
-                            }
-                        });
-                    });
-                });
-                let rect = r.response.rect;
-                ui.painter().hline(rect.x_range(), rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if button(ui, self.t("b_donate"), true, 0.0, 34.0).on_hover_text(self.t("donate_tip")).clicked() {
-                    paths::open(paths::DONATE_URL);
-                }
-                ui.add_space(8.0);
-                if button(ui, self.t("donate_kofi"), true, 0.0, 34.0).on_hover_text(self.t("donate_kofi_tip")).clicked() {
-                    paths::open(paths::KOFI_URL);
-                }
-                ui.add_space(8.0);
-                ui.label(RichText::new(self.t("donors_note")).font(desc()).color(c::SUB));
-            });
-        });
-        if std::mem::take(&mut self.scroll_to_donors) {
-            resp.response.scroll_to_me(Some(Align::Min));
-        }
-    }
+/// A row's fix in Home's block: none where the block's own button fetches it (`covered`: what
+/// "Get what is missing" downloads, XeSS among it since 2.0), else its own (Streamline, SDL, and a
+/// file not missing from the bundle: the block's button is not there).
+fn row_fix(fix: Option<Fix>, covered: &[deps::Set]) -> Option<Fix> {
+    fix.filter(|f| !matches!(f, Fix::Get(s) if covered.contains(s)))
 }
 
 /// The status rows Home's block lists: its problems, what stops the game (red) before what is
@@ -283,10 +298,12 @@ fn hero_rows(rows: Vec<StatusRow>) -> Vec<StatusRow> {
 pub(super) fn page_of_old(id: &str) -> Option<&'static str> {
     Some(match id {
         "game" => "home",
-        "display" | "quality" => "graphics",
+        // The game's options (F10) had a page; they are Graphics' last sub-tab.
+        "display" | "quality" | "options" => "graphics",
         "controls" => "controls",
-        "options" | "mods" => "game_mods",
-        "advanced" | "tools" => "support",
+        "mods" => "game_mods",
+        "advanced" => "performance",
+        "tools" => "support",
         _ => return None,
     })
 }
@@ -297,11 +314,23 @@ mod tests {
 
     #[test]
     fn every_old_page_opens_the_page_that_holds_it_now() {
-        for old in ["game", "display", "quality", "controls", "options", "advanced", "mods", "tools"] {
-            let new = page_of_old(old).expect(old);
-            assert!(PAGES.iter().any(|p| p.0 == new), "{old} -> {new}");
+        let now = [
+            ("game", HOME),
+            ("display", GRAPHICS),
+            ("quality", GRAPHICS),
+            ("controls", CONTROLS),
+            ("options", GRAPHICS),
+            ("advanced", PERFORMANCE),
+            ("mods", MODS),
+            ("tools", SUPPORT),
+        ];
+        for (old, page) in now {
+            assert_eq!(page_of_old(old), Some(PAGES[page].0), "{old}");
         }
-        assert_eq!(page_of_old("graphics"), None);
+        // The ids of the pages of now are their own (Support is still one).
+        for (id, _, _) in PAGES.iter().filter(|p| p.0 != "controls") {
+            assert_eq!(page_of_old(id), None, "{id}");
+        }
     }
 
     /// UX-1: Home's block lists what stops the game before what is worth a look, three at most,
@@ -320,6 +349,24 @@ mod tests {
         let keys: Vec<&str> = hero_rows(rows).iter().map(|r| r.key).collect();
         assert_eq!(keys, ["st_agility", "st_game", "st_fsr"]);
         assert!(hero_rows(vec![row("st_layer", Dot::Good)]).is_empty());
+    }
+
+    /// Home's block drops a row's Get where its own button fetches that file, and only there.
+    #[test]
+    fn a_rows_get_is_dropped_only_where_the_main_button_fetches_it() {
+        use deps::Set::{Agility, Fsr, Streamline, Xess};
+        // The bundle with XeSS (2.0): its row has no button of its own either.
+        let covered = [Agility, Fsr, Xess];
+        assert_eq!(row_fix(Some(Fix::Get(Agility)), &covered), None);
+        assert_eq!(row_fix(Some(Fix::Get(Fsr)), &covered), None);
+        assert_eq!(row_fix(Some(Fix::Get(Xess)), &covered), None);
+        // XeSS here already, FSR missing: only FSR's is the block's.
+        assert_eq!(row_fix(Some(Fix::Get(Xess)), &[Fsr]), Some(Fix::Get(Xess)));
+        assert_eq!(row_fix(Some(Fix::Get(Streamline)), &covered), Some(Fix::Get(Streamline)));
+        assert_eq!(row_fix(Some(Fix::Browse), &covered), Some(Fix::Browse));
+        // Nothing fetched by the block (no layer, or nothing it fetches): every row keeps its own.
+        assert_eq!(row_fix(Some(Fix::Get(Agility)), &[]), Some(Fix::Get(Agility)));
+        assert_eq!(row_fix(None, &covered), None);
     }
 
     #[test]

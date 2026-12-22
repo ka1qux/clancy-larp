@@ -2,11 +2,11 @@
 
 When the game stops with exit code **`-2147483645`** (`0x80000003`), the crash report and `play.log` name an address such as `clancy-image-b99f876b74d4a77f.dll+0x2279daa`. Each address below is one the game's own checks stop at, with what is known to cause it and what helps. Clancy's crash report prints the matching entry by itself.
 
-For anything else, open an issue at https://github.com/ka1qux/clancy-larp/issues with the logs zip (*Tools > Make zip* in the launcher).
+For anything else, open an issue at https://github.com/ka1qux/clancy-larp/issues with the logs zip (*Support > Logs for a bug report > Make zip* in the launcher).
 
 ## Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
-Whenever the game exits with **`-2147483645`**, open **`the `data\7952987A\crashes.log` file in your Clancy data folder (*Tools > Saves* in the launcher opens the data folder)`** in Notepad and look at `#0` at the end of the file:
+Whenever the game exits with **`-2147483645`**, open **`the `data\7952987A\crashes.log` file in your Clancy data folder (*Saves > Saves and settings > Open* in the launcher opens the data folder)`** in Notepad and look at `#0` at the end of the file:
 ```text
 clancy: unhandled exception 0x80000003 at clancy-image-b99f876b74d4a77f.dll+0x3e42541
 ```
@@ -73,5 +73,5 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The game stood still for 30 s and its own watchdog closed it. While loading for the first time it is pipelines being compiled; during play it is usually the graphics card that stopped answering.
-- **To see what stalled:** `CLANCY_STACKS_AT_KILL=1` (launcher: *Advanced > More variables*) prints every thread's stack at the kill. **To ride out a stall:** `CLANCY_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).
-- **Fix:** *While loading for the first time:* start again — already-compiled pipelines in the cache folder are kept, so the next start picks up right where it left off. *During play:* keep Windows' default GPU timeout (launcher: *Support*), try textures one level lower and update the graphics driver. If it happens every time, send the report.
+- **To see what stalled:** `CLANCY_STACKS_AT_KILL=1` (launcher: *Support > More variables*) prints every thread's stack at the kill. **To ride out a stall:** `CLANCY_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).
+- **Fix:** *While loading for the first time:* start again — already-compiled pipelines in the cache folder are kept, so the next start picks up right where it left off. *During play:* keep Windows' default GPU timeout (launcher: *Support > Windows' GPU timeout*), try textures one level lower and update the graphics driver. If it happens every time, send the report.

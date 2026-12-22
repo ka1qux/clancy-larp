@@ -20,7 +20,7 @@ use super::*;
 
 /// The choices that are a switch on their pages: on or off.
 const SWITCHES: &[&str] = &[
-    "skip_intro", "screen_size", "vsync", "even_pacing", "hdr", "anisotropy", "amd_texture_distance", "quality_ultra", "first_person", "invert_y", "ds_triggers", "sdl_pads", "native_keys", "mods",
+    "skip_intro", "screen_size", "vsync", "frame_pacing", "hdr", "anisotropy", "amd_texture_distance", "quality_ultra", "first_person", "invert_y", "ds_triggers", "sdl_pads", "native_keys", "mods",
     "perf_panel", "metrics", "weather_fix", "rt_omm", "pipelines_all", "priority", "mmcss", "store_ultimate", "store_vice_city", "update_tests", "save_backup", "memory_check", "close_on_play",
     "dlss_int8", "dlss_int8_fg", "prepare_auto",
 ];
@@ -360,7 +360,7 @@ impl App {
         if open {
             self.say(self.t("m_close_game"), Kind::Warning);
         } else {
-            self.ask_careful(self.t("m_reset_game"), "", Kind::Question, Then::ResetGame);
+            self.ask_verb(self.t("m_reset_game"), "b_reset_now", Then::ResetGame);
         }
     }
 

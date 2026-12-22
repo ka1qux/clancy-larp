@@ -12,7 +12,7 @@
 //! the old `DARNER_*` names).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -132,6 +132,20 @@ fn auto_hdr() -> bool {
     *ON.get_or_init(|| auto_hdr_asked(std::env::var("CLANCY_AUTO_HDR").ok().as_deref()))
 }
 
+/// Whether the `hdr` row left at default is on, for the settings menu: `CLANCY_AUTO_HDR` asks for
+/// HDR10 and Windows has the display in HDR mode, as the last read says ([`reported`], read each
+/// time the menu opens), or, before one, as the swap chain was made ([`hdr_active`]). A display
+/// Windows has in SDR stays SDR, so there the default is off, whatever the variable says.
+pub fn default_on() -> bool {
+    default_hdr(auto_hdr(), reported().map(|r| r.hdr), hdr_active())
+}
+
+/// [`default_on`] from its parts: the variable asks, what the last read says of the display (none
+/// before one), and whether the swap chain presents HDR10.
+fn default_hdr(auto: bool, display_in_hdr: Option<bool>, active: bool) -> bool {
+    auto && display_in_hdr.unwrap_or(active)
+}
+
 /// A `CLANCY_AUTO_HDR` value: on for `1`, `on` or `true` (the spaces around
 /// it left out), off for anything else or none.
 fn auto_hdr_asked(value: Option<&str>) -> bool {
@@ -213,6 +227,108 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
             adapter_index += 1;
         }
         best
+    }
+}
+
+/// What Windows says of the display HDR goes to ([`output_desc`]): whether it has the display in
+/// HDR mode, and the luminance it gives for it in nits (none where it gives no usable number).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reported {
+    pub hdr: bool,
+    pub min: Option<f32>,
+    pub max: Option<f32>,
+    pub max_full: Option<f32>,
+}
+
+/// [`Reported`] from an output's description: a number only where it is one Windows really gave
+/// (a display with no luminance in its EDID reads 0).
+fn reported_of(color_space_pq: bool, min: f32, max: f32, max_full: f32) -> Reported {
+    let given = |v: f32, least: f32| (v.is_finite() && v > least).then_some(v);
+    Reported { hdr: color_space_pq, min: given(min, 0.0), max: given(max, 100.0), max_full: given(max_full, 100.0) }
+}
+
+/// The last [`Reported`] read by the display's reader thread (none before the first read, or if
+/// DXGI could not be asked), and how many reads have ended.
+static REPORTED: std::sync::Mutex<Option<Reported>> = std::sync::Mutex::new(None);
+static REPORTED_READS: AtomicU64 = AtomicU64::new(0);
+/// The way to the reader thread: `None` asks for one read, `Some(on)` starts or stops reading
+/// every [`WATCH_EVERY`] (and reads once when it starts).
+static READER: std::sync::Mutex<Option<std::sync::mpsc::Sender<Option<bool>>>> = std::sync::Mutex::new(None);
+/// How often the display is read while watched (the HDR calibration shows).
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What Windows said of the display HDR goes to at the last read ([`read_reported`]), for the
+/// settings' HDR calibration. It never asks DXGI itself (enumerating the adapters and outputs
+/// takes 1 to 17 ms): none before a read has ended, or if DXGI could not be asked.
+pub fn reported() -> Option<Reported> {
+    *REPORTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How many reads of the display have ended: one more means [`reported`] may have changed.
+pub fn reported_reads() -> u64 {
+    REPORTED_READS.load(Ordering::Acquire)
+}
+
+/// Reads the display again on a thread of its own (the settings menu opens): [`reported`] and
+/// [`reported_reads`] change when it ends.
+pub fn read_reported() {
+    ask_reader(None);
+}
+
+/// Reads the display every second while `on` (the HDR calibration shows: Windows' HDR switch can
+/// be turned off meanwhile), on the reader's thread; once at once when it starts.
+pub fn watch_reported(on: bool) {
+    ask_reader(Some(on));
+}
+
+fn ask_reader(ask: Option<bool>) {
+    let mut to = READER.lock().unwrap_or_else(|e| e.into_inner());
+    if to.is_none() && ask == Some(false) {
+        return;
+    }
+    let sender = to.get_or_insert_with(|| {
+        let (to, from) = std::sync::mpsc::channel::<Option<bool>>();
+        let _ = std::thread::Builder::new().name("clancy-hdr-display".into()).spawn(move || reader(from));
+        to
+    });
+    if sender.send(ask).is_err() {
+        // The thread is gone (it panicked or did not start): one more at the next ask.
+        *to = None;
+    }
+}
+
+/// Whether a message to the reader asks it to read (all but a stop).
+fn reads_on(ask: Option<bool>) -> bool {
+    ask != Some(false)
+}
+
+/// The reader's thread: never joined; it waits for the next ask (or the next second while
+/// watching) and ends with the process.
+fn reader(from: std::sync::mpsc::Receiver<Option<bool>>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut watching = false;
+    loop {
+        let got = if watching { from.recv_timeout(WATCH_EVERY) } else { from.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+        let mut read = match got {
+            Ok(ask) => {
+                watching = ask.unwrap_or(watching);
+                reads_on(ask)
+            }
+            Err(RecvTimeoutError::Timeout) => true,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        while let Ok(ask) = from.try_recv() {
+            watching = ask.unwrap_or(watching);
+            read |= reads_on(ask);
+        }
+        if !read {
+            continue;
+        }
+        let r = output_desc().map(|d| {
+            reported_of(d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance)
+        });
+        *REPORTED.lock().unwrap_or_else(|e| e.into_inner()) = r;
+        REPORTED_READS.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -298,8 +414,8 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 #[cfg(test)]
 mod tests {
     use super::{
-        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, auto_hdr_asked, env_hdr,
-        env_max_nits, env_paper_white, hdr_wanted, nits_wanted,
+        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, auto_hdr_asked, default_hdr,
+        env_hdr, env_max_nits, env_paper_white, hdr_wanted, nits_wanted,
     };
     use std::sync::atomic::Ordering;
 
@@ -314,6 +430,24 @@ mod tests {
             assert!(hdr_wanted(2, None, auto));
         }
         assert!(!hdr_wanted(0, None, false), "off by default");
+    }
+
+    #[test]
+    fn the_hdr_row_at_default_is_on_only_with_auto_hdr_and_a_display_in_hdr() {
+        // Without the variable: off, on any display.
+        for display in [None, Some(false), Some(true)] {
+            for active in [false, true] {
+                assert!(!default_hdr(false, display, active), "{display:?} {active}");
+            }
+        }
+        // With it: on where Windows has the display in HDR mode, off on one in SDR (the variable
+        // asks, the display decides), whatever the swap chain was made as.
+        assert!(default_hdr(true, Some(true), false));
+        assert!(!default_hdr(true, Some(false), true));
+        assert!(!default_hdr(true, Some(false), false));
+        // Before the display is read: as the swap chain was made.
+        assert!(default_hdr(true, None, true));
+        assert!(!default_hdr(true, None, false));
     }
 
     #[test]
@@ -401,6 +535,31 @@ mod tests {
         assert_eq!(env_paper_white(Some(" 203 ")), 203.0);
         assert_eq!(env_paper_white(Some("50")), 80.0);
         assert_eq!(env_paper_white(Some("2000")), 500.0);
+    }
+
+    #[test]
+    fn what_windows_reports_is_kept_only_where_it_is_a_number() {
+        let r = super::reported_of(true, 0.05, 1015.0, 650.0);
+        assert_eq!((r.hdr, r.min, r.max, r.max_full), (true, Some(0.05), Some(1015.0), Some(650.0)));
+        // No luminance in the EDID: zeros; a peak under 100 is no HDR peak.
+        let r = super::reported_of(false, 0.0, 0.0, f32::NAN);
+        assert_eq!((r.hdr, r.min, r.max, r.max_full), (false, None, None, None));
+        assert_eq!(super::reported_of(true, -1.0, 80.0, 270.0).max, None);
+    }
+
+    /// The display is read on the reader's thread, never by the caller: a read ends after the
+    /// ask; a stop alone reads nothing.
+    #[test]
+    fn the_display_is_read_on_a_thread_of_its_own() {
+        assert!(super::reads_on(None) && super::reads_on(Some(true)) && !super::reads_on(Some(false)));
+        let before = super::reported_reads();
+        super::read_reported();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while super::reported_reads() == before {
+            assert!(std::time::Instant::now() < deadline, "no read ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        super::watch_reported(false);
     }
 
     #[test]

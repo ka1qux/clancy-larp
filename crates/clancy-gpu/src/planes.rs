@@ -320,7 +320,7 @@ impl Pass {
 /// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
 /// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
 /// already matches within 1% (all 16:9 monitors) or when `CLANCY_STRETCH=1` is set.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+pub(crate) fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
         return None;
     }
@@ -579,6 +579,12 @@ mod tests {
         assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
         assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
         assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
+        // The menus' wide stage (`hud_layout::wide_menus_stage`): a plane of the output's
+        // shape, spread over the whole output as it is, nothing carried out to the sides.
+        for output in [[2560, 1080], [3440, 1440], [3840, 1600], [5120, 2160], [3840, 1080], [5120, 1440]] {
+            let (w, h) = crate::hud_layout::wide_menus_stage((output[0], output[1])).unwrap();
+            assert_eq!(interface_u_scale(output, [u64::from(w), u64::from(h)]), 0.0, "{output:?}");
+        }
     }
 
     #[test]
@@ -593,6 +599,12 @@ mod tests {
         // Screen edges: the stage has the output's aspect.
         assert!(near(interface_area_for([5120, 1440], (5120, 1440), (7680, 2160), false), [0.0, 0.0, 1.0, 1.0]));
         assert!(near(interface_area_for([3440, 1440], (3440, 1440), (5160, 2160), false), [0.0, 0.0, 1.0, 1.0]));
+        // The menus' wide stage is the same: the interface is the whole picture, 21:9 and 32:9.
+        for output in [(3440, 1440), (2560, 1080), (5120, 1440), (3840, 1080)] {
+            let stage = crate::hud_layout::wide_menus_stage(output).unwrap();
+            let client = [output.0, output.1];
+            assert!(near(interface_area_for(client, output, stage, false), [0.0, 0.0, 1.0, 1.0]), "{output:?}");
+        }
         // 16:10: bars above and below.
         assert!(near(interface_area_for([1920, 1200], (1920, 1200), centred, false), [0.0, 0.05, 1.0, 0.9]));
         // 16:9 is the whole window.

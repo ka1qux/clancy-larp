@@ -442,6 +442,79 @@ unsafe fn call_stub_in(
     Ok(())
 }
 
+/// Puts the code `build` makes for its own address in a page of ours near
+/// `target` and writes a jump to it over the instructions `old` there
+/// (whole instructions, five bytes or more; traps over what is left of
+/// them). The code is not returned to: it leaves by jumps of its own, which
+/// `build` aims from the address it is given (a 32-bit jump from there
+/// reaches the image around `target`). `build` is called twice, first to
+/// learn the length (the bytes must not depend on the address in length).
+/// Returns where the code was put. On an error the code is as it was.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are whole instructions that no
+/// branch from outside them enters but at their first; the code `build`
+/// makes may run in their place and keeps every register and flag the
+/// title's code after its exits reads; no thread is executing those bytes
+/// (they go in before the title runs).
+pub unsafe fn jump_stub(target: usize, old: &[u8], build: impl Fn(usize) -> Vec<u8>) -> Result<usize, DetourError> {
+    // SAFETY: forwarded from `jump_stub`'s safety contract.
+    unsafe { jump_stub_in(&PAGES, target, old, build) }
+}
+
+unsafe fn jump_stub_in(
+    pages_pool: &Mutex<Vec<(usize, usize)>>,
+    target: usize,
+    old: &[u8],
+    build: impl Fn(usize) -> Vec<u8>,
+) -> Result<usize, DetourError> {
+    if old.len() < 5 {
+        return Err(DetourError::Length(old.len()));
+    }
+    let need = build(target).len().next_multiple_of(16);
+    if need == 0 || need > PAGE {
+        return Err(DetourError::Length(need));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let mut pages = pages_pool.lock().unwrap_or_else(|e| e.into_inner());
+    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + need <= PAGE;
+    let index = match pages.iter().position(serves) {
+        Some(index) => index,
+        None => {
+            let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+            pages.push((page as usize, 0));
+            pages.len() - 1
+        }
+    };
+    let (page, used) = pages[index];
+    let at = page + used;
+    let code = build(at);
+    if code.len().next_multiple_of(16) != need {
+        return Err(DetourError::Length(code.len()));
+    }
+    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    let mut new = vec![0xCCu8; old.len()];
+    new[0] = JMP_REL32;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: our page, executable whenever code in it can run.
+    unsafe {
+        let mut was = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+            return Err(DetourError::Protect(page));
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len());
+    }
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }?;
+    pages[index].1 = used + need;
+    Ok(at)
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -775,6 +848,41 @@ mod tests {
             assert_eq!(func(), 42);
 
             for (page, _) in local_pages.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
+            }
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn jump_stub_jumps_to_code_that_leaves_by_its_own_jump() {
+        // 0: 7x nop (replaced by the jump and traps); 7: mov eax, 1; ret; 13: mov eax, 2; ret.
+        let code = [0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xB8, 1, 0, 0, 0, 0xC3, 0xB8, 2, 0, 0, 0, 0xC3];
+        let local_pages: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+        // SAFETY: a private page of code, the stub placed near it, the function called, all freed.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem.cast::<u8>(), code.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(mem, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            let target = mem as usize;
+            // The stub skips the first exit: `jmp target + 13`.
+            let build = |at: usize| {
+                let mut c = vec![0xE9];
+                c.extend(((target + 13) as i64 - (at + 5) as i64).to_le_bytes()[..4].iter());
+                c
+            };
+            assert!(jump_stub_in(&local_pages, target, &[0x90; 4], build).is_err(), "fewer than five bytes");
+            assert!(jump_stub_in(&local_pages, target, &[0x91; 7], build).is_err(), "other code");
+            let at = jump_stub_in(&local_pages, target, &[0x90; 7], build).expect("placed");
+            let pages = local_pages.lock().unwrap().clone();
+            assert_eq!(pages.iter().map(|&(_, used)| used).sum::<usize>(), 16);
+            assert_eq!(pages[0].0, at);
+            assert_eq!(std::slice::from_raw_parts(target as *const u8, 7)[5..], [0xCC, 0xCC]);
+            let func: extern "system" fn() -> u32 = std::mem::transmute(mem);
+            assert_eq!(func(), 2);
+            for (page, _) in pages {
                 assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
             }
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);

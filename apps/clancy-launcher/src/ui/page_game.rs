@@ -4,31 +4,6 @@ use super::*;
 
 impl App {
     pub(super) fn page_game(&mut self, ui: &mut egui::Ui) {
-        if let Some(r) = self.check.release() {
-            let mut title = fmt(self.t("home_upd"), &[&r.version_text()]);
-            if r.is_test() {
-                title = format!("{title} ({})", self.t("upd_tests"));
-            }
-            let b = fmt(self.t("b_update"), &[&r.version_text()]);
-            let url = r.notes_url();
-            let (mut go, mut notes) = (false, false);
-            let why = self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None });
-            let top = ui.cursor().top();
-            card_help(ui, &title, Help { note: self.t("home_upd_note"), more: self.more_of("home_upd_note"), link: None }, why, |ui| {
-                go = button(ui, &b, false, 120.0, 32.0).clicked();
-                notes = button(ui, self.t("b_notes"), false, 120.0, 32.0).clicked();
-            });
-            // The block's "is out" clicked: this row brought into sight.
-            if std::mem::take(&mut self.upd_scroll) {
-                ui.scroll_to_rect(Rect::from_min_max(pos2(ui.min_rect().left(), top), ui.cursor().left_top()), Some(Align::Min));
-            }
-            if notes {
-                paths::open(&url);
-            }
-            if go {
-                self.on_update();
-            }
-        }
         // A driver of the card older than half a year: said, with the maker's page, until the
         // player dismisses it for that driver (a laptop maker's driver may be all there is).
         if let Some(d) = self.hw.as_ref().and_then(|h| h.driver.clone())
@@ -70,7 +45,7 @@ impl App {
         // The game folder: a field and Browse.
         let mut dir = self.s.get("game_dir").to_owned();
         let mut browse = false;
-        let folder = egui::Frame::new().inner_margin(egui::Margin::symmetric(2, 13)).show(ui, |ui| {
+        let folder = egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(self.t("game_folder")).font(title_font()));
             ui.label(RichText::new(self.t("browse_desc")).font(desc()).color(c::SUB));
@@ -142,6 +117,28 @@ impl App {
         if let Some(hw) = self.hw.as_ref().filter(|h| h.unsupported) {
             push("st_gpu", Dot::Bad, self.t("gpu_unsupported").to_owned(), fmt(self.t(hw.unsupported_key()), &[&hw.gpu, &hw.refusal_detail()]), None);
         }
+        // The game's folder and virtual memory before the files: PLAY looks at them in this order.
+        let dir = self.s.get("game_dir").trim().to_owned();
+        let game = match self.game_state() {
+            GameExe::Ok => (Dot::Good, self.t("game_ok").to_owned()),
+            GameExe::Empty(n) => (Dot::Bad, fmt(self.t("game_empty"), &[&paths::format_bytes(n)])),
+            GameExe::Cloud => (Dot::Bad, self.t("game_cloud").to_owned()),
+            GameExe::Missing => (Dot::Bad, if dir.is_empty() { self.t("game_none") } else { self.t("game_wrong") }.to_owned()),
+        };
+        let browse = (game.0 != Dot::Good).then_some(Fix::Browse);
+        push("st_game", game.0, game.1, dir, browse);
+        // Under 40 GB: set here (the page file), or said to wait for the restart once set.
+        if self.s.on("memory_check") {
+            match &self.memory.1 {
+                _ if self.memory.2 => push("st_memory", Dot::Warn, self.t("st_memory_restart").to_owned(), self.t("m_pagefile_restart").to_owned(), None),
+                Some((words, block, reach)) => {
+                    let value = fmt(self.t("st_memory_value"), &[&format!("{reach:.0}")]);
+                    push("st_memory", if *block { Dot::Bad } else { Dot::Warn }, value, words.clone(), Some(Fix::PageFile));
+                }
+                None if self.memory.0.is_some() => push("st_memory", Dot::Good, self.t("st_memory_ok").to_owned(), String::new(), None),
+                None => {}
+            }
+        }
         if play::has_agility(l) {
             push("st_agility", Dot::Good, found.clone(), path(l.map(|l| l.bin.join("D3D12").join("D3D12Core.dll"))), None);
         } else {
@@ -199,15 +196,6 @@ impl App {
             let text = fmt(self.t(if old { "drv_state_old" } else { "drv_state" }), &[&d.month_year(), &d.version]);
             push("st_driver", if old { Dot::Warn } else { Dot::Good }, text, d.page.to_owned(), None);
         }
-        let dir = self.s.get("game_dir").trim().to_owned();
-        let game = match self.game_state() {
-            GameExe::Ok => (Dot::Good, self.t("game_ok").to_owned()),
-            GameExe::Empty(n) => (Dot::Bad, fmt(self.t("game_empty"), &[&paths::format_bytes(n)])),
-            GameExe::Cloud => (Dot::Bad, self.t("game_cloud").to_owned()),
-            GameExe::Missing => (Dot::Bad, if dir.is_empty() { self.t("game_none") } else { self.t("game_wrong") }.to_owned()),
-        };
-        let browse = (game.0 != Dot::Good).then_some(Fix::Browse);
-        push("st_game", game.0, game.1, dir, browse);
         match (l, cache_mb) {
             (Some(layer), Some(mb)) => push(
                 "st_cache",
@@ -234,12 +222,13 @@ impl App {
                 let mut job = egui::text::LayoutJob::default();
                 job.append(&title, 0.0, egui::TextFormat { font_id: cond(10.0), color: c::SUB, extra_letter_spacing: 0.6, ..Default::default() });
                 let galley = ui.painter().layout_job(job);
-                let w = 16.0 + SP_SM + galley.size().x;
+                // Its words on the page's line (as every heading), the chevron after them.
+                let w = galley.size().x + SP_SM + 16.0;
                 let (r, resp) = ui.allocate_exact_size(vec2(w, CTL_H_SM), Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, self.status_open, &title));
                 let color = if resp.hovered() { c::TEXT } else { c::SUB };
-                chevron(ui, Rect::from_center_size(pos2(r.left() + 8.0, r.center().y), vec2(14.0, 14.0)), color, self.status_open);
-                ui.painter().galley(pos2(r.left() + 16.0 + SP_SM, r.center().y - galley.size().y / 2.0), galley, color);
+                ui.painter().galley(pos2(r.left(), r.center().y - galley.size().y / 2.0), galley, color);
+                chevron(ui, Rect::from_center_size(pos2(r.right() - 8.0, r.center().y), vec2(14.0, 14.0)), color, self.status_open);
                 if resp.has_focus() {
                     focus_ring(ui, r, R_SM);
                 }

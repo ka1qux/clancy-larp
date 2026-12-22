@@ -196,6 +196,10 @@ pub const COSTS: &[Cost] = &[
     // --- HUD and panels -----------------------------------------------------
     free("hud_placement"),
     free("hud_scale"),
+    // Past 16:9 only: the interface's two targets at the stage's width (5160 or 7680 instead of 3840
+    // pixels, 2160 high): ~25 MB more at 21:9 and ~67 MB at 32:9 (`ui_pool_bytes_for_layout`).
+    all("ultrawide_menus", [L, L, N, N], "interface_width"),
+    est("ultrawide_menus", "off", [N, N, N, N], "interface_width"),
     // About 80 us of a thread of its own each second; the card is painted only while it shows.
     free("perf_warnings"),
     free("advisor"),
@@ -232,7 +236,20 @@ pub const COSTS: &[Cost] = &[
     measured("fsr4_model", "int8-rdna2", [L, N, N, N], "upscaler_model", "fsr4_pass", &[1.59, 0.89]),
     measured("fsr4_model", "lite", [N, N, N, N], "upscaler_model", "fsr4_pass", &[0.95, 0.89]),
     all("dlss_rr", [M, L, N, N], "ray_reconstruction"),
+    // Not measured: a compute pass at the output size. Card memory by the count: two RGBA16F histories (2 x 66 MB at
+    // 3840x2160) and a copy of the output (33 or 66 MB): 166 to 199 MB at 4K, 74 to 88 MB at 1440p.
+    all("dlss_stabilise", [L, M, N, N], "stabilise"),
+    est("dlss_stabilise", "off", [N, N, N, N], "stabilise"),
     est("dlss_rr", "off", [N, N, N, N], "ray_reconstruction"),
+    // AMD's own figures for its denoiser on an RX 9070 XT (one signal, indirect specular: 1920x1080 2.6 ms, about
+    // 280 MB; 2560x1440 5.3 ms, about 460 MB) are theirs, not measured in the game: estimated.
+    all("fsr_ray_regen", [H, H, N, N], "ray_regeneration"),
+    est("fsr_ray_regen", "off", [N, N, N, N], "ray_regeneration"),
+    // Its authors' figures for the network alone, outside the game, on one RX 7900 XTX (1920x1080
+    // 9.3 ms and 826 MB; 2560x1440 15.2 ms and 1.2 GB) are theirs, not measured in the game:
+    // estimated.
+    all("neural_rendering", [H, H, N, N], "neural_rendering"),
+    est("neural_rendering", "off", [N, N, N, N], "neural_rendering"),
     all("title_denoisers", [L, N, N, N], "denoisers"),
     est("title_denoisers", "off", [N, N, N, N], "denoisers"),
     all("upscaler_sharpening", [L, N, N, N], "sharpening"),
@@ -251,6 +268,7 @@ pub const COSTS: &[Cost] = &[
     // Its 2x pass in one night run (AMD card, past 3 sigma), and its context in a player's log.
     measured("frame_generator", "fsr", [M, M, L, L], "frame_generator", "fg_run", &[2.5, 8.4, 119.0]),
     est("frame_generator", "dlss", [M, M, L, L], "frame_generator"),
+    est("frame_generator", "xess", [M, M, L, L], "frame_generator"),
     all("fg_backend", [N, N, L, N], "frame_generator"),
     all("mfg_unlocker", [N, N, N, N], "frame_generator"),
     all("reflex", [N, N, N, N], "latency"),

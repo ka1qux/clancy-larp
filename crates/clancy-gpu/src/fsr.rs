@@ -249,6 +249,21 @@ pub fn fsr4_model_status() -> String {
     }
 }
 
+/// `version` of `library`'s upscaler as the panel and the menu show it: for AMD's runtime, with
+/// the FSR 4 model that runs where it is not AMD's own pick ("4.1.2 · Lite").
+pub(crate) fn shown_version(library: ffx::Library, version: String) -> String {
+    let model = if library == ffx::Library::Amd { crate::fsr4model::shown_now() } else { None };
+    with_model(version, model)
+}
+
+/// `version` with `model`'s short name after it, if any.
+fn with_model(version: String, model: Option<crate::fsr4model::Model>) -> String {
+    match model.and_then(crate::fsr4model::label_key) {
+        Some(key) => clancy_core::i18n::format("status.fsr4_runs_with", &[&version, &clancy_core::i18n::text(key)]),
+        None => version,
+    }
+}
+
 /// The upscaler version asked for when `CLANCY_FSR_VERSION` is not set (`amd`: AMD's runtime on
 /// an AMD host): FSR 3 on an RDNA 1 card; FSR 4 on RDNA 2 and RDNA 3 (RX 6000, RX 7000), where the
 /// runtime offers it but does not pick it by itself; else none (the newest the runtime offers,
@@ -358,6 +373,13 @@ impl Drop for Runtime {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
         DESTROYED.fetch_add(1, Relaxed);
+        // FSR given up for another upscaler: Ray Regeneration's context and textures go too (a
+        // context made again for FSR itself, at a new size, keeps them).
+        if self.library == ffx::Library::Amd && crate::dlss::upscaler() != crate::dlss::FSR {
+            crate::rayregen::release();
+            // And the neural rendering network's memory and copies.
+            crate::nrnet::release();
+        }
     }
 }
 
@@ -615,6 +637,12 @@ pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Co
         aliasable_mb = mb(1),
         "{name}: the title's upscaler context made"
     );
+    if library == ffx::Library::Amd {
+        // The model named beside FSR's version (panel, F10): the one this context runs, where a
+        // model was asked for and it is not AMD's own pick.
+        let runs = model_asked.and(crate::fsr4model::runs(checks_before, context));
+        crate::fsr4model::set_shown(crate::fsr4model::shown(runs, crate::fsr4model::amd_pick(checks_before)));
+    }
     if let Some(asked) = model_asked {
         let line = crate::fsr4model::report(asked, checks_before, context);
         if crate::fsr4model::chosen().is_none() {
@@ -699,6 +727,49 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
     }
 }
 
+/// Resource `i` of a dispatch as the neural rendering network takes it (`crate::nrnet`): its host
+/// texture, the title's handle where the title tracks it (not an alias's copy, which stands in
+/// the common layout), and its legacy state as FSR is told it (`stated`).
+fn picture_at<'a>(
+    texture: &'a windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    named: &[This; 7],
+    stated: &[u32; 7],
+    i: usize,
+) -> crate::nrnet::Picture<'a> {
+    let tracked = crate::resource::alias_of(named[i]).is_none() && crate::resource::host_side(named[i]).is_some();
+    crate::nrnet::Picture {
+        texture,
+        named: if tracked { named[i] } else { std::ptr::null() },
+        state: ffx::legacy_state(stated[i]),
+    }
+}
+
+/// The network's inputs from FSR's dispatch `d` (`None` without depth or motion vectors).
+fn neural_inputs<'a>(
+    host: &[Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource>],
+    named: &[This; 7],
+    stated: &[u32; 7],
+    d: &DispatchUpscale,
+    ctx_flags: u32,
+) -> Option<crate::nrnet::Inputs<'a>> {
+    /// `FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE`.
+    const HDR: u32 = 1 << 0;
+    Some(crate::nrnet::Inputs {
+        depth: host[1]?,
+        vectors: host[2]?,
+        exposure: host[3].map(|t| picture_at(t, named, stated, 3)),
+        render: d.render,
+        upscale: d.upscale,
+        vectors_scale: d.vectors_scale,
+        pre_exposure: d.pre_exposure,
+        reset: d.reset != 0,
+        hdr: ctx_flags & HDR != 0,
+        auto_exposure: ctx_flags & AUTO_EXPOSURE != 0,
+        depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+        vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+    })
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -759,6 +830,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
+        // FSR Ray Regeneration (`crate::rayregen`): the frame's G-buffer pass, drained at every
+        // dispatch while it is followed (after the inputs, as the DLSS path does).
+        let gbuffer = (runtime.library == ffx::Library::Amd && crate::rayregen::tracking())
+            .then(|| crate::gbuffer::finish_frame(list, title.render, named[0], named[1], named[2]))
+            .flatten();
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         // An alias's texture is not: it is one the title does not track,
@@ -780,21 +856,55 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
-            for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) {
+            // Where each resource stands for the dispatch, as FSR is told.
+            let stated: [u32; 7] = std::array::from_fn(|i| {
+                if moved.iter().any(|m| m.0 == i) {
                     needs(i)
                 } else if i != OUTPUT && crate::resource::alias_of(named[i]).is_some() {
                     // Left by its copy in the common layout (above).
                     STATE_COMMON
                 } else {
                     title.resources[i].state
-                };
+                }
+            });
+            for (i, resource) in d.resources.iter_mut().enumerate() {
+                let stated = stated[i];
                 *resource = match host[i] {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
                 };
             }
-            crate::cardzones::own(list, card_name(runtime.library));
+            let mut denoised_color = None;
+            // Experimental, asked for on an RX 9000 card: AMD's Ray Regeneration denoises the
+            // colour first, and FSR upscales what it gives back (the title's colour where it did
+            // not run this frame).
+            if runtime.library == ffx::Library::Amd
+                && crate::rayregen::requested()
+                && let (Some(color), Some(depth), Some(vectors)) = (host[0], host[1], host[2])
+            {
+                let inputs = crate::rayregen::Inputs {
+                    color,
+                    depth,
+                    vectors,
+                    targets: gbuffer,
+                    render: title.render,
+                    upscale: title.upscale,
+                    vectors_scale: title.vectors_scale,
+                    vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                    vectors_jittered: ctx_flags & MV_JITTERED != 0,
+                    jitter: title.jitter,
+                    planes: title.planes,
+                    fov: title.fov,
+                    depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                    reset: title.reset != 0,
+                };
+                if let Some(denoised) = crate::rayregen::run(list, state, &inputs) {
+                    denoised_color = Some(denoised);
+                }
+            }
+            if let Some(denoised) = &denoised_color {
+                d.resources[0] = ffx::resource(denoised, STATE_COMMON);
+            }
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
@@ -804,6 +914,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 && let Some(pre_exposure) = pre_exposure_override() {
                     d.pre_exposure = pre_exposure;
                 }
+            // Experimental, asked for on an RX 7000 or RX 9000 card (`crate::nrnet`): the neural
+            // rendering network before FSR, on a copy of the colour FSR is given (Ray
+            // Regeneration's, where it ran), which FSR then upscales in its place.
+            // Off (the default) is one atomic load and nothing else.
+            let neural = (runtime.library == ffx::Library::Amd && crate::nrnet::requested())
+                .then(|| neural_inputs(&host, &named, &stated, &d, ctx_flags))
+                .flatten();
+            if let Some(inputs) = &neural
+                && crate::nrnet::wanted_at(true)
+                && let Some(color) = host[0]
+            {
+                let picture = match &denoised_color {
+                    // The layer's own texture, in the common layout.
+                    Some(denoised) => crate::nrnet::Picture { texture: denoised, named: std::ptr::null(), state: 0 },
+                    None => picture_at(color, &named, &stated, 0),
+                };
+                if let Some(made) = crate::nrnet::before(list, state, inputs, picture) {
+                    d.resources[0] = ffx::resource(&made, STATE_COMMON);
+                }
+            }
+            crate::cardzones::own(list, card_name(runtime.library));
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             let now_us = crate::host::now_us();
             let paused = runtime.gap.paused(now_us);
@@ -836,6 +967,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 // host resources.
                 unsafe { (api.dispatch)(&mut *context, &d.header) }
             }));
+            drop(context);
+            // Experimental (`crate::nrnet`, `CLANCY_NEURAL_RENDERING_AFTER=1`): the network on
+            // FSR's output, in place, once FSR has written it.
+            if result.is_some_and(|(code, _)| code == ffx::OK)
+                && let Some(inputs) = &neural
+                && crate::nrnet::wanted_at(false)
+                && let Some(output) = host[OUTPUT]
+            {
+                crate::nrnet::after(list, state, inputs, picture_at(output, &named, &stated, OUTPUT));
+            }
         } else {
             runtime.gap.missed();
             SKIPPED.fetch_add(1, Relaxed);
@@ -911,6 +1052,20 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_version_shown_names_a_model_that_is_not_amd_s_own() {
+        use crate::fsr4model::Model;
+        let shown = |m| super::with_model("4.1.2".to_owned(), m);
+        assert_eq!(shown(None), "4.1.2");
+        assert_eq!(shown(Some(Model::Fp8)), "4.1.2");
+        // In English (the catalogue's default language in tests).
+        if clancy_core::i18n::language() == "en" {
+            assert_eq!(shown(Some(Model::Lite)), "4.1.2 · Lite");
+            assert_eq!(shown(Some(Model::Int8)), "4.1.2 · INT8");
+            assert_eq!(shown(Some(Model::Int8Rdna2)), "4.1.2 · INT8 RX 6000");
+        }
+    }
+
     #[test]
     fn the_fsr4_model_row_says_why_it_does_nothing() {
         assert_eq!(super::fsr4_model_unused_why(true, true, false), None);

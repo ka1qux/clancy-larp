@@ -55,7 +55,7 @@ In **F10 → Controls**, mouse sensitivity, invert Y, wheel direction and vehicl
 `F10` → Picture → **Export settings** writes every `F10` setting to `clancy-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab; `F10` → Display → Menu in the new look) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[clancy-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving, flying with the mouse and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
 
 ### Vehicle Controls
-- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean. A quick tap of `Ctrl` (shorter than a quarter of a second) still goes back (B), so it closes the phone and the menus opened from the seat; `Backspace` goes back too.
+- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean. A quick tap of `Ctrl` (shorter than a quarter of a second) still goes back (B), so it closes the phone and the menus opened from the seat; `Backspace` goes back too. While a workshop's menu is open over the wheel the keys work it as they work any menu on foot: `W` / `S` move the selection and `Ctrl` goes back without moving it. With the phone up, `Ctrl` goes back as soon as it is pressed, and the vehicle still drives; on a motorcycle it then leans back no more until the phone is put away (`Shift` still leans forward). `CLANCY_WHEEL_MENU_KEYS=0` turns this off.
 - **Vehicle camera auto-center** (`vehicle_auto_center`, or `CLANCY_VEHICLE_AUTO_CENTER`; F8 cycles it): `auto` (the default) re-centres the camera 1.5 s after the mouse stops moving it; `0` leaves it where you left it; `1` is the game's own behaviour.
 - **`F5`** switches on-foot keys on and off. While it's on, keyboard driving and the flight keys are off, so in a vehicle your keys do what they do on foot. It isn't saved, so it is always off when the game starts.
 
@@ -72,7 +72,7 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 
 ### Native keyboard and mouse controls (launcher, 1.8.5)
 
-The launcher's **Game and mods > Mods** page has an optional **Native keyboard and mouse** switch, off by default. Turned on, the launcher downloads the truekeys release it pins (its zip and each file checked against their SHA-256, kept in `bin\truekeys`) and runs its installer on the game's folder: keys then send the game's own actions, with the right keys on screen for the state you are in (on foot, driving, flying, menus). Clancy's own keyboard and mouse to controller mapping is off for the game while it is installed (`CLANCY_CONTROLS=pad`). **With it the game does not switch to a controller**: it is for keyboard and mouse players. Turned off, its uninstall puts the game's files back.
+The launcher's **Mods** page has an optional **Native keyboard and mouse** switch, off by default. Turned on, the launcher downloads the truekeys release it pins (its zip and each file checked against their SHA-256, kept in `bin\truekeys`) and runs its installer on the game's folder: keys then send the game's own actions, with the right keys on screen for the state you are in (on foot, driving, flying, menus). Clancy's own keyboard and mouse to controller mapping is off for the game while it is installed (`CLANCY_CONTROLS=pad`). **With it the game does not switch to a controller**: it is for keyboard and mouse players. Turned off, its uninstall puts the game's files back.
 
 While it is on, **Controls > Keys** lists 26 functions with their keys: click a key cap and press the new key (Esc gives up). The two keys swap everything they do in `truekeys.ini`, in every state, and a running game takes the change within a second; **Default keys** swaps them back.
 
@@ -119,7 +119,7 @@ Enhanced `clancy.exe` includes **native HID support** over **both USB and Blueto
 
 ## 3. Other Controllers via SDL3 (Switch Pro, 8BitDo, Generic Bluetooth/USB Pads)
 
-**With the launcher (1.7 and later):** *Controls > Nintendo and other controllers* fetches SDL 3.4.22 into `Clancy\bin\sdl` (SHA-256 checked) and has the game read pads through it; turning it off goes back to XInput. That covers the steps below. The **Nintendo Switch 2 Pro Controller** works over a **USB cable** only (SDL has no Bluetooth support for it on Windows yet).
+**With the launcher (1.7 and later):** *Controls > Gamepad > Nintendo and other controllers* fetches SDL 3.4.22 into `Clancy\bin\sdl` (SHA-256 checked) and has the game read pads through it; turning it off goes back to XInput. That covers the steps below. The **Nintendo Switch 2 Pro Controller** works over a **USB cable** only (SDL has no Bluetooth support for it on Windows yet).
 
 Without extra files, `clancy.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.
 
@@ -178,5 +178,15 @@ Enhanced `clancy.exe` loads `.dll` and `.asi` mods natively at startup — no `x
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Clancy\mods\`.
 3. **Z-ROX Controller Hold (`CLANCY_TRAINER=1`):** When `CLANCY_TRAINER=1` is set, `clancy.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:CLANCY_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+5. Load order: every `.dll` first, then every `.asi`, each in file name order. An `.asi` that fails with Windows error 126 or 127 (a module it imports is not loaded yet) is tried a second time after the others, and a mod that another mod already loaded is not loaded again (the log says `already loaded by <mod>`). A mod is reported as not loaded only if it is not in the game at the end. `CLANCY_MODS_LEGACY_ORDER=1` restores the plain file name order with one try each.
+
+### VISE scripts and plugins
+
+VISE (a script and plugin host for the game) runs from **`Clancy\mods\vise\`**, without its `xinput1_4.dll`: clancy starts it itself, after the mods above and just before the game starts.
+
+1. Put VISE's `vise_core.dll`, `ViceHook.dll`, `vise-bundle.json`, `profiles\`, `plugins\` and `scripts\` in `Clancy\mods\vise\` (not in `mods\` itself, and without `xinput1_4.dll`).
+2. VISE plugins (`.asi`) go in `mods\vise\plugins\`, Luau scripts (`.luau`) in `mods\vise\scripts\`; VISE loads them, not clancy's loader.
+3. The log says `VISE: active after N ms, P plugins loaded`; VISE's own log is `mods\vise\vise.log`. `CLANCY_VISE=0` keeps VISE out for a run.
+4. A Kerosene install in `mods\` keeps its own `ViceHook.dll`: VISE then leaves that name to it, and only VISE plugins that need VISE's own `ViceHook.dll` do not load (`vise.log` names them).
 
 The launcher's **Mods** page (1.7.6 and later) lists the mods of `Clancy\mods\`, `Clancy\bin\mods\` and `%LOCALAPPDATA%\clancy\mods\`, turns each on or off (a mod turned off is renamed to `<name>.off`, which the loader skips), turns all of them off (**Load mods**, the same as `CLANCY_NO_MODS=1`), and shows a mod the last game could not load with its Windows error.

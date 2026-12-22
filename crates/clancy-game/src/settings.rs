@@ -42,9 +42,17 @@ pub enum Target {
     Upscaler,
     /// NVIDIA DLSS Ray Reconstruction (`clancy_gpu::dlssd`): 0 off, 1 on.
     DlssRr,
+    /// AMD FSR Ray Regeneration before FSR upscales (`clancy_gpu::rayregen`): 0 off, 1 on.
+    FsrRayRegen,
+    /// The neural rendering network on AMD RX 7000 and RX 9000 cards (`clancy_gpu::nrnet`):
+    /// 0 off, 1 on.
+    NeuralRendering,
     /// Which FSR 4 model AMD's library runs (`clancy_gpu::fsr::ask_fsr4_model`): 0 its own
     /// pick (auto), 1 INT8, 2 INT8 for RX 6000, 3 Lite.
     Fsr4Model,
+    /// The pass after DLSS super resolution that steadies the title's ray-traced stipple
+    /// (`clancy_gpu::stabilise`): 0 off, 1 notch, 2 temporal, 3 on.
+    DlssStabilise,
     /// Title RT denoiser patch mode (`clancy_hle::settings::title_denoisers`):
     /// 0 on (default), 1 reflections (spatial filters off), 2 reflections raw
     /// (reflection filters + reflection temporal history off, GI preserved),
@@ -65,6 +73,10 @@ pub enum Target {
     HdrPeakNits,
     HudPlacement,
     HudScale,
+    /// The menus over the whole width of a screen wider than 16:9 (`apps/clancy`
+    /// `uw_menus`, `clancy_gpu::hud_layout::ask_wide_menus`): 0 off (16:9 in the
+    /// middle), 1 on.
+    UltrawideMenus,
     /// The pictures frame generation makes to each of the title's frames
     /// (`clancy_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -130,16 +142,20 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::DlssRr => Some("off"),
+            Target::FsrRayRegen => Some("off"),
+            Target::NeuralRendering => Some("off"),
             Target::Fsr4Model => Some("auto"),
+            Target::DlssStabilise => Some("off"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("0.2"),
+            Target::Sharpening => Some("0.5"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
             Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
+            Target::UltrawideMenus => Some("on"),
             Target::Reflex => Some("on"),
             Target::ReflexWarp => Some("off"),
             Target::AntiLag2 => Some("on"),
@@ -150,8 +166,7 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::WeatherFix | Target::RainFix => Some("on"),
-            Target::Vignette => Some("off"),
-            Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::VSync => Some("off"),
             Target::Fov(_) => Some("the title's own"),
             Target::Crowd | Target::Traffic => Some("100%"),
@@ -169,11 +184,15 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::FsrRayRegen
+            | Target::NeuralRendering
             | Target::Fsr4Model
+            | Target::DlssStabilise
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::UltrawideMenus
             | Target::Exposure
             | Target::HdrOutput
             | Target::HdrPaperWhite
@@ -250,6 +269,10 @@ pub const UPSCALER_OWN_AT_START: &str = "a change to or from the title's own ups
 /// Why the FSR 4 model waits for the next start: it is put in AMD's library once, when FSR is
 /// made ready (`clancy_gpu::fsr4model::install`), and the contexts made since keep theirs.
 pub const FSR4_MODEL_AT_START: &str = "AMD's library is given the model once, when FSR is made ready at start";
+
+/// Why the menus' width waits for the next start: the title sizes its
+/// interface, and the memory it draws it in, once, before it runs.
+pub const ULTRAWIDE_MENUS_AT_START: &str = "the game lays its interface out once, at start";
 
 pub const SHADOW_TEXTURE_AT_START: &str =
     "the title makes the texture these shadows read only at start; switched while it runs, it crashed";
@@ -469,9 +492,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside clancy.exe, or CLANCY_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside clancy.exe, or CLANCY_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off). Or Intel XeSS (experimental, any card; its libxess.dll in the folder xess beside clancy.exe, or CLANCY_XESS_PATH).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("xess", 4.0)],
         when: When::Start(UPSCALER_AT_START),
         env: Some("CLANCY_UPSCALER"),
     },
@@ -512,6 +535,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("CLANCY_DLSS_RR"),
+    },
+    Setting {
+        key: "dlss_stabilise",
+        page: Page::Picture,
+        label: "DLSS stabiliser (experimental)",
+        about: "Experimental: a pass after DLSS that steadies the fine stipple of the ray-traced reflections and shadows, which DLSS keeps and the title's own anti-aliasing smooths away (hair, chrome and glossy paint that shimmer). Notch: only at the native size (DLAA), takes out the pattern that alternates every pixel. Temporal: blends in the frames before where a still pixel flickers. On: both. Not with Ray Reconstruction, FSR, XeSS or DittoSR. Off by default: the picture stays as DLSS made it. NVIDIA cards.",
+        target: Target::DlssStabilise,
+        choices: &[c("off", 0.0), c("notch", 1.0), c("temporal", 2.0), c("on", 3.0)],
+        when: When::Now,
+        env: Some("CLANCY_DLSS_STABILISE"),
+    },
+    Setting {
+        key: "fsr_ray_regen",
+        page: Page::Picture,
+        label: "FSR Ray Regeneration (experimental)",
+        about: "Experimental, off by default: AMD's Ray Regeneration denoiser (amd_fidelityfx_denoiser_dx12.dll, beside FSR's files) cleans the picture before FSR upscales it, guided by the game's G-buffer, depth, motion and camera. Costs card time and card memory. AMD's library runs it on RX 9000 cards only, while FSR is the upscaler; dimmed elsewhere, with the reason. AMD cards.",
+        target: Target::FsrRayRegen,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("CLANCY_FSR_RAY_REGEN"),
+    },
+    Setting {
+        key: "neural_rendering",
+        page: Page::Picture,
+        label: "Neural rendering (experimental, third party)",
+        about: "Experimental, off by default: runs NVIDIA's DLSS neural rendering network on the picture before FSR upscales it, through a third-party library the launcher fetches into bin\\nr (not ours, not signed), with a model made from your own copy of NVIDIA's nvngx_dlssnr.dll. It changes the look of the picture. Heavy: about 9 ms a frame at 1920x1080 on an RX 7900 XTX by its authors' measure, and close to 1 GB of card memory. AMD RX 7000 and RX 9000 cards, while FSR is the upscaler; dimmed elsewhere, with the reason.",
+        target: Target::NeuralRendering,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("CLANCY_NEURAL_RENDERING"),
     },
     Setting {
         key: "title_denoisers",
@@ -571,6 +624,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("CLANCY_HUD_SCALE"),
     },
     Setting {
+        key: "ultrawide_menus",
+        page: Page::Picture,
+        label: "Ultrawide menus",
+        about: "On a screen wider than 16:9 (21:9, 32:9), the game lays its menus, map, phone and shops out over the whole width, text and buttons at their usual size; loading pictures keep their 16:9 shape. The HUD goes to the screen edges too, so HUD placement and HUD scale do not apply. Off keeps the interface in a 16:9 middle, as before. Nothing changes on a 16:9 screen. Game build 1.0.2.1, Series X profile.",
+        target: Target::UltrawideMenus,
+        choices: SWITCH,
+        when: When::Start(ULTRAWIDE_MENUS_AT_START),
+        env: Some("CLANCY_UW_MENUS"),
+    },
+    Setting {
         key: "exposure",
         page: Page::Picture,
         label: "Exposure (EV)",
@@ -610,15 +673,28 @@ pub const SETTINGS: &[Setting] = &[
         label: "HDR paper white (nits)",
         about: "How bright the SDR parts (the HUD and the menus) are on an HDR10 output. Works immediately without restarting.",
         target: Target::HdrPaperWhite,
+        // Steps fine enough for the HDR calibration (`clancy_hle::settings::hdrcal`), which picks
+        // one of them; the values of 1.x are all kept.
         choices: &[
             c("80", 80.0),
+            c("90", 90.0),
             c("100", 100.0),
+            c("110", 110.0),
             c("120", 120.0),
+            c("130", 130.0),
+            c("140", 140.0),
             c("150", 150.0),
+            c("160", 160.0),
+            c("175", 175.0),
+            c("190", 190.0),
             c("203", 203.0),
+            c("220", 220.0),
             c("250", 250.0),
+            c("275", 275.0),
             c("300", 300.0),
+            c("350", 350.0),
             c("400", 400.0),
+            c("450", 450.0),
             c("500", 500.0),
         ],
         when: When::Now,
@@ -630,13 +706,34 @@ pub const SETTINGS: &[Setting] = &[
         label: "HDR peak brightness (nits)",
         about: "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
         target: Target::HdrPeakNits,
+        // Steps fine enough for the HDR calibration, as the paper white's; the values of 1.x kept.
         choices: &[
+            c("250", 250.0),
+            c("300", 300.0),
+            c("350", 350.0),
             c("400", 400.0),
+            c("450", 450.0),
+            c("500", 500.0),
+            c("550", 550.0),
             c("600", 600.0),
+            c("650", 650.0),
+            c("700", 700.0),
+            c("750", 750.0),
             c("800", 800.0),
+            c("850", 850.0),
+            c("900", 900.0),
+            c("950", 950.0),
             c("1000", 1000.0),
+            c("1100", 1100.0),
+            c("1200", 1200.0),
+            c("1300", 1300.0),
+            c("1400", 1400.0),
             c("1500", 1500.0),
+            c("1600", 1600.0),
+            c("1800", 1800.0),
             c("2000", 2000.0),
+            c("2500", 2500.0),
+            c("3000", 3000.0),
             c("4000", 4000.0),
         ],
         when: When::Start("the display is told to the title once, at start"),
@@ -656,9 +753,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), or Intel XeSS's (any card, 2x to 4x, with Intel's libraries in bin\\xess; it is made when the game opens, so a change to or from it takes effect at the next start). Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xess", 5.0)],
         when: When::Now,
         env: Some("CLANCY_FRAME_GENERATOR"),
     },
@@ -780,7 +877,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "vignette",
         page: Page::Picture,
         label: "Vignette",
-        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off (the default) removes them; on draws them as the title does. Game build 1.0.2.1 only.",
+        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Drawn as the title does by default; off removes them. Game build 1.0.2.1 only.",
         target: Target::Vignette,
         choices: SWITCH,
         when: When::Now,
@@ -1069,9 +1166,8 @@ mod picture_effect_tests {
             assert_eq!(s.env, None);
             assert_eq!(s.when, When::Now);
             assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
-            // Left at default, the effect is as the title draws it, but for the vignette,
-            // which is left out unless asked for.
-            assert_eq!(target.layer_default(), Some(if key == "vignette" { "off" } else { "on" }));
+            // Left at default, every effect is as the title draws it (the vignette too: 2.0 made it so).
+            assert_eq!(target.layer_default(), Some("on"), "{key}");
             assert!(!target.in_block());
         }
     }
@@ -1102,6 +1198,14 @@ mod picture_effect_tests {
         assert!(peak.choices.iter().all(|c| (200.0..=10_000.0).contains(&c.value)));
         for s in [hdr, white, peak] {
             assert!(!s.target.in_block());
+        }
+        // The calibration steps through them in order; a value a 1.x file kept is still one.
+        for (s, old) in [(white, &[80.0, 100.0, 120.0, 150.0, 203.0, 250.0, 300.0, 400.0, 500.0][..]), (peak, &[400.0, 600.0, 800.0, 1000.0, 1500.0, 2000.0, 4000.0][..])] {
+            assert!(s.choices.windows(2).all(|w| w[0].value < w[1].value), "{} in order", s.key);
+            assert!(s.choices.iter().all(|c| c.text == format!("{}", c.value)), "{}: a choice's text is its number", s.key);
+            for v in old {
+                assert!(s.choices.iter().any(|c| c.value == *v), "{} lost {v}", s.key);
+            }
         }
     }
 }
@@ -1158,5 +1262,22 @@ mod locale_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ultrawide_menus_tests {
+    use super::{SETTINGS, Target, When};
+
+    #[test]
+    fn the_ultrawide_menus_are_a_switch_read_at_start_and_on_by_default() {
+        let s = SETTINGS.iter().find(|s| s.key == "ultrawide_menus").expect("ultrawide_menus is no option");
+        assert_eq!((s.target, s.env), (Target::UltrawideMenus, Some("CLANCY_UW_MENUS")));
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        // The title sizes its interface once, before it runs.
+        assert_eq!(s.when, When::Start(super::ULTRAWIDE_MENUS_AT_START));
+        // The layer's own, on unless asked off (it only acts past 16:9).
+        assert!(!s.target.in_block());
+        assert_eq!(s.target.layer_default(), Some("on"));
     }
 }

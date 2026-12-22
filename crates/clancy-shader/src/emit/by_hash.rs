@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`CUBE_ARRAYS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -320,6 +320,15 @@ const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
 /// 0x6304 (`ds_read_b32` under restored EXEC after `ds_write_b32` under `s[0:1]`).
 const IDLE_LDS_READS_NVIDIA: &[u64] = &[0xeb9a057a81d18c42];
 
+/// Programs that read their view tables' slots through a constant buffer of the stage's lists
+/// (`lower::with_table_cbv`), on an NVIDIA host and only where `CLANCY_TABLE_CBV` asks for it.
+const TABLE_CBV: &[u64] = include!("by_hash/table_cbv.rs");
+
+/// Whether program `h` is one of [`TABLE_CBV`] on a host that takes them so.
+pub(super) fn table_cbv_of(h: u64) -> bool {
+    TABLE_CBV.contains(&h) && super::table_cbv()
+}
+
 /// Whether the program in `c` is one of [`IDLE_LDS_READS`].
 pub(super) fn idle_lds_reads(c: &Container) -> bool {
     idle_lds_reads_of(hash(c))
@@ -406,6 +415,26 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs that sample a cube array through the console's 2D array dimension: the console has
+/// one dimension for both, and names a cube array's texel by the face coordinates and the face
+/// plus 8 times the cube. Their samples there declare a cube array and take the cube from the
+/// third coordinate (`lower`, `array_kind`, `cube_direction`); declared as a 2D array over the
+/// title's cube array view they read black. Each entry says what reads one.
+const CUBE_ARRAYS: &[u64] = include!("by_hash/cube_arrays.rs");
+
+/// Whether the programs of [`CUBE_ARRAYS`] sample their cube arrays as such
+/// (`CLANCY_CUBE_ARRAYS`, read once): on unless `0`. Off, those samples read black, as before.
+/// Only those programs, and their cache keys, change with it.
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cube_arrays_asked(std::env::var("CLANCY_CUBE_ARRAYS").ok().as_deref()))
+}
+
+/// A `CLANCY_CUBE_ARRAYS` value: off only for `0` (the spaces around it left out).
+fn cube_arrays_asked(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
 /// Programs whose texture size queries keep the texture's own heap handle on an AMD host
 /// (`Lower::size_view_handle`), as on every other host. AMD's shader compiler crashes making
 /// their pipelines when the size query takes a handle of its own, which every other program
@@ -484,6 +513,8 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`CUBE_ARRAYS`], with [`cube_arrays_on`].
+    pub cube_arrays: bool,
     /// [`SHARED_TEXTURE_SIZES`].
     pub shared_texture_sizes: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
@@ -535,6 +566,7 @@ fn lowering_with(h: u64, uint: bool) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        cube_arrays: CUBE_ARRAYS.contains(&h) && cube_arrays_on(),
         shared_texture_sizes: SHARED_TEXTURE_SIZES.contains(&h),
         // The shadow programs access packed tile flags (and the cascades' view) through R32_UINT.
         uint_buffer: tile_lists.then_some((4, 480)),
@@ -597,6 +629,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             rounded_points: false,
+            cube_arrays: false,
             shared_texture_sizes: false,
             uint_buffer: None,
             uint_srv: None,
@@ -1048,7 +1081,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, shared_texture_sizes, uint_buffer, uint_srv,
+            bounded_scalar_reads, rounded_points, cube_arrays, shared_texture_sizes, uint_buffer, uint_srv,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1083,6 +1116,9 @@ fn rules_digest_with_scoped(
         }
         if shared_texture_sizes {
             f.u64(12);
+        }
+        if cube_arrays {
+            f.u64(13);
         }
         any = true;
     }
@@ -1149,6 +1185,11 @@ fn rules_digest_with_scoped(
         f.u64(fixes);
         any = true;
     }
+    // [`TABLE_CBV`]: those programs' own keys, so the switch translates no other again
+    if table_cbv_of(h) {
+        push_tag!(19);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1209,6 +1250,31 @@ impl Feed {
 mod tests {
     use super::*;
 
+    #[test]
+    fn lists_read_as_constants_are_in_their_programs_keys_alone() {
+        let digest = |h, on| {
+            let was = super::super::TEST_TABLE_CBV.replace(Some(on));
+            let mut tags = Vec::new();
+            let d = rules_digest(h, None, Rules::default(), true, Some(&mut tags));
+            super::super::TEST_TABLE_CBV.set(was);
+            (d, tags.contains(&19))
+        };
+        for &h in TABLE_CBV {
+            assert!(!digest(h, false).1 && digest(h, true).1, "{h:016x}");
+            assert_ne!(digest(h, false).0, digest(h, true).0, "{h:016x}");
+        }
+        // Another program's key is the same with the switch and without; so is that of the
+        // program a replacement runs in place of, which takes the raw lists.
+        for h in [1, 0x2561_af95_77c4_7289] {
+            assert_eq!(digest(h, false), digest(h, true), "{h:016x}");
+        }
+        assert!(TABLE_CBV.is_sorted_by(|a, b| a < b));
+        // Off where nothing asks for it.
+        if std::env::var_os("CLANCY_TABLE_CBV").is_none() {
+            assert!(!table_cbv_of(TABLE_CBV[0]));
+        }
+    }
+
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
@@ -1225,6 +1291,25 @@ mod tests {
         assert!(!lowering_of(0).rounded_points);
     }
 
+    /// The six far-lamp programs of [`CUBE_ARRAYS`] sample their cube arrays as such, and a
+    /// program the list does not name does not; `CLANCY_CUBE_ARRAYS=0` alone turns them off.
+    #[test]
+    fn cube_array_programs_reach_the_lowering() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        if std::env::var_os("CLANCY_CUBE_ARRAYS").is_none() {
+            for &h in CUBE_ARRAYS {
+                assert!(lowering_of(h).cube_arrays, "{h:016x}");
+            }
+        }
+        assert!(!lowering_of(0).cube_arrays);
+        assert!(!lowering_of(ROUNDED_POINT_SAMPLES[0]).cube_arrays);
+        assert!(cube_arrays_asked(None));
+        assert!(cube_arrays_asked(Some("1")));
+        assert!(cube_arrays_asked(Some("off")));
+        assert!(!cube_arrays_asked(Some("0")));
+        assert!(!cube_arrays_asked(Some(" 0 ")));
+    }
+
     /// The four head resolves keep the texture's handle for their size queries, and only they.
     #[test]
     fn shared_texture_sizes_are_the_head_resolves() {
@@ -1238,7 +1323,7 @@ mod tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1252,6 +1337,7 @@ mod tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("SHARED_TEXTURE_SIZES", SHARED_TEXTURE_SIZES.to_vec()),
         ];
@@ -1347,7 +1433,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 7);
+        assert_eq!(aux.len(), 8);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1650,6 +1736,7 @@ mod tests {
             .chain(ORDERED_VIEWS.iter().copied())
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
+            .chain(CUBE_ARRAYS.iter().copied())
             .chain(SHARED_TEXTURE_SIZES.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])

@@ -665,6 +665,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         let bytes = u32::from(class.pages(first)) << 12;
                         let size = t.round_size(bytes);
                         let handle = hand_out_whole(t, texinfo, class, first, size, t.name_hash(texinfo), &mut counter);
+                        layer::coarser(handle);
                         entry.set_memory(handle);
                         // 0x140122F1B (none for a set the layer has on
                         // the card)

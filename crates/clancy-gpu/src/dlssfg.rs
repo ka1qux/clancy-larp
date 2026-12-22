@@ -266,9 +266,21 @@ fn chosen() -> Generator {
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
+        // Never AMD's on an NVIDIA card, by default: DLSS, or none where it cannot generate (the status says why).
+        _ if !can(Generator::Dlss) && can(Generator::Fsr) && !nvidia() => Generator::Fsr,
         _ => Generator::Dlss,
     }
+}
+
+/// The card is NVIDIA's, by its real vendor id.
+fn nvidia() -> bool {
+    crate::host::host().is_some_and(|h| h.is_nvidia())
+}
+
+/// The card's maker, by its real vendor id, for the settings menu's choices: NVIDIA, AMD, or neither (also while no
+/// card is known).
+pub fn card_maker() -> (bool, bool) {
+    crate::host::host().map_or((false, false), |h| (h.is_nvidia(), h.is_amd()))
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -280,8 +292,8 @@ pub fn offered() -> Result<(Generator, u32), String> {
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
-            let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
-            format!("DLSS: {why}; FSR: {fsr}")
+            // The default's two: on an NVIDIA card DLSS alone (never FSR there), and FSR's reason only where it has one.
+            default_why(&why, offered_by(Generator::Fsr).err().filter(|_| !nvidia()).as_deref())
         } else {
             format!("{}: {why}", generator.name())
         }
@@ -296,32 +308,87 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present.
+/// The settings menu's number for Intel XeSS frame generation (`crate::xefg`).
+pub const XESS: u32 = 5;
+
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, [`XESS`];
+/// `None`: the default, DLSS where it can generate, else FSR), from any
+/// thread at any time; taken at the title's next present. XeSS is a swap
+/// chain of its own, made at the start: asked for while another generates,
+/// that one goes on until the next start ([`xess_hint`]).
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(which.filter(|n| (1..=4).contains(n)).unwrap_or(0), Relaxed);
+    let which = which.filter(|n| (1..=XESS).contains(n));
+    let was = (XESS_ASKED.swap(which == Some(XESS), Relaxed), ASKED_GENERATOR.load(Relaxed));
+    if which != Some(XESS) {
+        ASKED_GENERATOR.store(which.unwrap_or(0), Relaxed);
+    }
+    // Changed while Intel's swap chain presents: the next start's generator, said by the menu.
+    if crate::xefg::presents() && was != (which == Some(XESS), ASKED_GENERATOR.load(Relaxed)) {
+        CHANGED_LIVE.store(true, Relaxed);
+    }
 }
 
-/// For the settings menu's frame generator entry: where Intel XeSS frame generation is chosen
-/// (the launcher, before the game opens: its swap chain is made at the start), while it is not on.
+/// The generator was changed in the menu while XeSS presents.
+static CHANGED_LIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn changed_live() -> bool {
+    CHANGED_LIVE.load(Relaxed)
+}
+
+/// XeSS is the generator asked for ([`ask_generator`]).
+static XESS_ASKED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn xess_asked() -> bool {
+    XESS_ASKED.load(Relaxed)
+}
+
+/// The name of another generator than XeSS asked for by name, or the default's words.
+pub(crate) fn asked_generator_name() -> String {
+    let n = ASKED_GENERATOR.load(Relaxed);
+    Generator::ALL
+        .into_iter()
+        .find(|g| g.index() as u32 + 1 == n)
+        .map_or_else(|| clancy_core::i18n::text("menu.default.dlss_or_fsr").to_owned(), |g| g.name().to_owned())
+}
+
+/// Intel's XeSS frame generation was started by `CLANCY_XESS_FG` (the settings menu then names it as the default).
+pub fn xess_by_variable() -> bool {
+    crate::xefg::by_variable()
+}
+
+/// Intel's XeSS frame generation presents in this run (the settings menu shows it as the generator).
+pub fn xess_presents() -> bool {
+    crate::xefg::presents()
+}
+
+/// For the settings menu's frame generator entry, beside [`status`]: what is
+/// asked for that waits for the next start (XeSS asked for while it is not
+/// on, or not there), or nothing.
 pub fn xess_hint() -> String {
-    if crate::xefg::presents() { String::new() } else { clancy_core::i18n::text("status.xess_choose").to_owned() }
+    use clancy_core::i18n::text;
+    match (xess_asked(), crate::xefg::presents()) {
+        (true, false) if !crate::xefg::files_there() => text("status.xess_missing").to_owned(),
+        // Asked for at the start and not made: the log says why.
+        (true, false) if crate::xefg::tried() => text("status.xess_failed").to_owned(),
+        (true, false) => text("status.xess_next_start").to_owned(),
+        _ => String::new(),
+    }
 }
 
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
-    // Intel's swap chain generates in this run (`crate::xefg`, chosen at the start): the F10 entries for frame
-    // generation wait until a run without it.
+    // Intel's swap chain generates in this run (`crate::xefg`, chosen at the start) and follows the count; the other
+    // generators wait until a run without it.
     if crate::xefg::presents() {
-        return match crate::xefg::status() {
-            Some((version, shown)) => clancy_core::i18n::format("status.xess_on", &[&version, &shown]),
-            None => clancy_core::i18n::text("status.xess_waiting").to_owned(),
-        };
+        return crate::xefg::menu_status();
     }
     let asked = asked();
     if asked == 0 {
+        return String::new();
+    }
+    // Waiting for XeSS (`xess_hint` says so) with no generator running: nothing else is to start.
+    if waits_for_xess(xess_asked(), false, running().is_some()) {
         return String::new();
     }
     if let Some(said) = crate::slfg::status() {
@@ -377,10 +444,29 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    // XeSS asked for and Intel's swap chain not presenting (asked while another generated, frame generation off at
+    // the start, its libraries missing, or it failed): no other generator starts in its place; one that runs goes on.
+    if waits_for_xess(xess_asked(), crate::xefg::presents(), running() == Some(generator)) {
+        return (generator, 0);
+    }
     match offered_by(generator) {
         Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
     }
+}
+
+/// Why the default generator does not generate: DLSS's reason, and FSR's where there is one to say.
+fn default_why(dlss: &str, fsr: Option<&str>) -> String {
+    match fsr.filter(|f| !f.is_empty()) {
+        Some(fsr) => format!("DLSS: {dlss}; FSR: {fsr}"),
+        None => format!("DLSS: {dlss}"),
+    }
+}
+
+/// [`wanted`]'s rule: XeSS is asked for (`xess`) and does not present (`presents`), and the generator chosen is not
+/// the one that runs (`runs`).
+fn waits_for_xess(xess: bool, presents: bool, runs: bool) -> bool {
+    xess && !presents && !runs
 }
 
 /// The frames generated to each of the title's as of its last present (0:
@@ -393,11 +479,6 @@ static RUNNING: AtomicU32 = AtomicU32::new(0);
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
-}
-
-/// Whether AMD's frame generation generates now (for even pacing's default, `crate::frame`).
-pub(crate) fn fsr_generating() -> bool {
-    GENERATED_EACH.load(Relaxed) > 0 && RUNNING.load(Relaxed) == Generator::Fsr.index() as u32 + 1
 }
 
 /// The generator that generates now.
@@ -1076,7 +1157,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`), Intel's (`crate::xefg`),
     // and Reflex 2 Frame Warp (`crate::latewarp`) take the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::on() && !crate::latewarp::active() {
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::takes_inputs() && !crate::latewarp::active() {
         return;
     }
     let _zone = clancy_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1955,7 +2036,7 @@ impl Presenting {
         }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let ok = crate::host::presented(unsafe {
-            self.swap_chain.Present(crate::host::present_interval(), crate::host::present_flags())
+            crate::warm_release::present(|| self.swap_chain.Present(crate::host::present_interval(), crate::host::present_flags()))
         });
         if let Some(r) = reflex {
             r.swap_end();
@@ -3163,6 +3244,10 @@ struct ShownMeter {
     /// uneven pacing players see (#1479, #607), which one list of all steps hides.
     into_generated: Vec<u32>,
     into_kept: Vec<u32>,
+    /// The changes from one of those times to the next, in the order shown, and the last time:
+    /// what shows as uneven motion (the host's line has the same of the title's presents).
+    steps: Vec<u32>,
+    last_us: Option<u32>,
     skipped: u64,
     /// Microseconds from the title's present until the card had made the first generated
     /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
@@ -3179,6 +3264,8 @@ impl ShownMeter {
             last: None,
             into_generated: Vec::new(),
             into_kept: Vec::new(),
+            steps: Vec::new(),
+            last_us: None,
             skipped: 0,
             made_after: Vec::new(),
             capped: 0,
@@ -3210,6 +3297,9 @@ impl ShownMeter {
                 Shown::Generated(_) => self.into_generated.push(us),
                 Shown::Kept => self.into_kept.push(us),
             }
+            if let Some(was) = self.last_us.replace(us) {
+                self.steps.push(was.abs_diff(us));
+            }
         }
         if now.duration_since(self.since) >= Self::EVERY {
             if let Some(line) = self.summary(now.duration_since(self.since)) {
@@ -3218,6 +3308,7 @@ impl ShownMeter {
             self.since = now;
             self.into_generated.clear();
             self.into_kept.clear();
+            self.steps.clear();
             self.skipped = 0;
             self.made_after.clear();
             self.capped = 0;
@@ -3236,6 +3327,8 @@ impl ShownMeter {
         let mut all: Vec<u32> = self.into_generated.iter().chain(&self.into_kept).copied().collect();
         let (median, p95, p99, longest) =
             (percentile(&mut all, 0.5), percentile(&mut all, 0.95), percentile(&mut all, 0.99), percentile(&mut all, 1.0));
+        let (step_median, step_p95, step_p99) =
+            (percentile(&mut self.steps, 0.5), percentile(&mut self.steps, 0.95), percentile(&mut self.steps, 0.99));
         let waits = self.made_after.len() as u32 + self.capped;
         let made = if waits == 0 {
             String::new()
@@ -3250,6 +3343,7 @@ impl ShownMeter {
         Some(format!(
             "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
              between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
+             change from one to the next: median {step_median:.1} ms, 95th percentile {step_p95:.1}, 99th {step_p99:.1}; \
              median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
             self.skipped
         ))
@@ -3281,6 +3375,7 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     }
     let line = even.summary(ms(500)).unwrap();
     assert!(line.contains("median into a generated one 12.5 ms, into the title's 12.5 ms"), "{line}");
+    assert!(line.contains("change from one to the next: median 0.0 ms, 95th percentile 0.0, 99th 0.0"), "{line}");
     // The #1479 pattern: the generated picture 2 ms after the title's, then 23 ms to the next.
     let mut uneven = ShownMeter::new();
     uneven.since = t;
@@ -3293,6 +3388,7 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     }
     let line = uneven.summary(ms(500)).unwrap();
     assert!(line.contains("median into a generated one 2.0 ms, into the title's 23.0 ms"), "{line}");
+    assert!(line.contains("change from one to the next: median 21.0 ms, 95th percentile 21.0, 99th 21.0"), "{line}");
     // What this machine showed (FSR 2x, title frames 30 ms apart): the generated picture's
     // Present call right at the title's present, 1 ms after the title's picture before it, but
     // made 14 ms later. Counted when made, the steps are 15 and 15 ms, not 1 and 29.
@@ -3873,5 +3969,27 @@ mod card_time_tests {
         assert!((basis.scale_y - v2c[1][1]).abs() < 1e-6 && basis.scale_y > 0.0);
         // Mismatched FOV is rejected.
         assert!(View::from_camera(&cam, [10000.0, 0.15], 90.0_f32.to_radians(), true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod xess_wait_tests {
+    use super::{default_why, waits_for_xess};
+
+    /// The default's reason: no empty "FSR: " where FSR has nothing to say (or is not said, on an NVIDIA card).
+    #[test]
+    fn the_defaults_reason_names_only_what_has_one() {
+        assert_eq!(default_why("an RTX 40 or newer", None), "DLSS: an RTX 40 or newer");
+        assert_eq!(default_why("an RTX 40 or newer", Some("")), "DLSS: an RTX 40 or newer");
+        assert_eq!(default_why("no driver", Some("no runtime")), "DLSS: no driver; FSR: no runtime");
+    }
+
+    /// XeSS asked for and not presenting: a generator that does not run is not started; the one that runs goes on.
+    #[test]
+    fn no_other_generator_starts_in_xesss_place() {
+        assert!(waits_for_xess(true, false, false));
+        assert!(!waits_for_xess(true, false, true));
+        assert!(!waits_for_xess(true, true, false));
+        assert!(!waits_for_xess(false, false, false));
     }
 }

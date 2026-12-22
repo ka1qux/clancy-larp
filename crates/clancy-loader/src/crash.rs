@@ -610,6 +610,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { crate::entity_test::past_unknown_model(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // a batch of frame jobs that found no batch context free: it waited for one, the take goes on
+    // SAFETY: as above.
+    if unsafe { crate::job_contexts::waited_for_a_context(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.

@@ -109,7 +109,7 @@ pub(crate) fn enabled() -> bool {
 /// one-shot dumping (`CLANCY_GBUFFER_DUMP`) or live DLSS Ray Reconstruction.
 #[inline]
 pub(crate) fn should_track() -> bool {
-    enabled() || crate::dlssd::active() || crate::dlssd::requested()
+    enabled() || crate::dlssd::active() || crate::dlssd::requested() || crate::rayregen::tracking()
 }
 
 /// Title resource pointers for the 3 primary GTA VI RAGE G-buffer MRTs
@@ -263,7 +263,7 @@ pub(crate) fn note_targets(targets: &[usize], depth: usize) {
     if targets.len() < 2 {
         return;
     }
-    let rr_needed = crate::dlssd::active() || crate::dlssd::requested();
+    let rr_needed = crate::dlssd::active() || crate::dlssd::requested() || crate::rayregen::tracking();
     let dump_needed = enabled() && !DUMPED.load(Ordering::Relaxed);
     if !dump_needed && !rr_needed {
         return;

@@ -172,6 +172,23 @@ pub(crate) fn merged_ini(existing: Option<&str>, modes: Modes, fg: bool) -> Stri
     text
 }
 
+/// Whether the card `name` is one of the workstation RTX A cards (RTX A2000 to A6000 and their
+/// kin), which the package is not loaded on (as the launcher does not offer it there), though
+/// `crate::mfg` counts them with RTX 30. By the word after `RTX`: `Quadro RTX 4000` is none.
+fn workstation_rtx_a(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let words: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.windows(2).any(|pair| {
+        pair[0] == "RTX"
+            && pair[1].strip_prefix('A').is_some_and(|n| n.len() >= 3 && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// The log's line for a card of [`workstation_rtx_a`].
+fn say_workstation(name: &str) {
+    tracing::info!(card = %name, "DLSS INT8: not used on the RTX A workstation cards (GeForce RTX 20 and 30, Quadro RTX and TITAN RTX only); not loaded");
+}
+
 /// What [`load`] does.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Plan {
@@ -181,17 +198,19 @@ pub(crate) enum Plan {
     Unknown(String),
     /// The card is not NVIDIA's (`None`: no hardware adapter was found).
     NotNvidia(Option<u32>),
+    /// The card is one the package is not used on ([`workstation_rtx_a`]): its name.
+    Workstation(String),
     /// A file of the package is not in its folder.
     Missing(PathBuf),
     /// Write the settings and load the proxy.
     Load { modes: Modes, fg: bool },
 }
 
-/// [`load`]'s choice, from `CLANCY_DLSS_INT8` (`value`), the card's vendor id, the package's
+/// [`load`]'s choice, from `CLANCY_DLSS_INT8` (`value`), the card's vendor id and name, the package's
 /// folder (`dir`, with `exists` to look for a file) and whether it makes the frames (`fg`).
 pub(crate) fn plan(
     value: Option<&str>,
-    vendor: Option<u32>,
+    card: Option<(u32, &str)>,
     dir: &Path,
     exists: impl Fn(&Path) -> bool,
     fg: bool,
@@ -201,8 +220,10 @@ pub(crate) fn plan(
         Some(Err(())) => return Plan::Unknown(value.unwrap_or_default().trim().to_owned()),
         Some(Ok(Some(modes))) => modes,
     };
-    if vendor != Some(NVIDIA) {
-        return Plan::NotNvidia(vendor);
+    match card {
+        Some((NVIDIA, name)) if workstation_rtx_a(name) => return Plan::Workstation(name.to_owned()),
+        Some((NVIDIA, _)) => {}
+        other => return Plan::NotNvidia(other.map(|(vendor, _)| vendor)),
     }
     if let Some(missing) = required(dir).into_iter().find(|path| !exists(path)) {
         return Plan::Missing(missing);
@@ -288,6 +309,12 @@ pub fn settle(unlocker_asked: bool, backend_named: bool, streamline: impl FnOnce
         if !wanted {
             return Settled::Off;
         }
+        // Here already, so that MFG Unlocker is chosen as in a run without the package. By DXGI
+        // alone: no device is made yet. [`load`] looks again, at the card the host is made on.
+        if let Some(name) = crate::amdgen::first_card_name().filter(|name| workstation_rtx_a(name)) {
+            say_workstation(&name);
+            return Settled::Off;
+        }
         let fg = frame_generation_with(
             std::env::var("CLANCY_DLSS_INT8_FG").ok().as_deref(),
             unlocker_asked,
@@ -336,13 +363,17 @@ pub(crate) fn load() {
         };
         let card = crate::host::chosen_card();
         let fg = matches!(settled, Settled::FrameGeneration { .. });
-        match plan(Some(&value), card.as_ref().map(|c| c.0), &dir, Path::is_file, fg) {
+        match plan(Some(&value), card.as_ref().map(|c| (c.0, c.1.as_str())), &dir, Path::is_file, fg) {
             Plan::Off | Plan::Unknown(_) => Loaded::default(),
             Plan::NotNvidia(vendor) => {
                 tracing::info!(
                     vendor = format_args!("{:#06x}", vendor.unwrap_or(0)),
                     "DLSS INT8: only for NVIDIA cards; not loaded on this one"
                 );
+                Loaded::default()
+            }
+            Plan::Workstation(name) => {
+                say_workstation(&name);
                 Loaded::default()
             }
             Plan::Missing(missing) => {
@@ -434,7 +465,7 @@ fn module_loaded(name: &str) -> bool {
 }
 
 /// The SHA-256 of `data`, by the system's provider.
-fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
     let mut digest = [0u8; 32];
     // SAFETY: the system's SHA-256 pseudo-handle, no secret, `data` and a 32-byte output.
@@ -445,7 +476,7 @@ fn sha256(data: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// The SHA-256 of the file at `path`, as 64 lower-case hex digits, for the log.
-fn sha256_file(path: &Path) -> Option<String> {
+pub(crate) fn sha256_file(path: &Path) -> Option<String> {
     let digest = sha256(&std::fs::read(path).ok()?)?;
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -468,6 +499,8 @@ fn load_library(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RTX_3070: &str = "NVIDIA GeForce RTX 3070";
 
     #[test]
     fn modes_and_their_long_names_in_any_case() {
@@ -570,28 +603,62 @@ mod tests {
     #[test]
     fn off_unless_a_mode_is_asked_for() {
         let dir = Path::new(r"C:\c\dlss-int8");
-        assert_eq!(plan(None, Some(NVIDIA), dir, all, false), Plan::Off);
-        assert_eq!(plan(Some(""), Some(NVIDIA), dir, all, false), Plan::Off);
-        assert_eq!(plan(Some(" OFF "), Some(NVIDIA), dir, all, true), Plan::Off);
-        assert_eq!(plan(Some("turbo"), Some(NVIDIA), dir, all, false), Plan::Unknown("turbo".into()));
+        assert_eq!(plan(None, Some((NVIDIA, RTX_3070)), dir, all, false), Plan::Off);
+        assert_eq!(plan(Some(""), Some((NVIDIA, RTX_3070)), dir, all, false), Plan::Off);
+        assert_eq!(plan(Some(" OFF "), Some((NVIDIA, RTX_3070)), dir, all, true), Plan::Off);
+        assert_eq!(plan(Some("turbo"), Some((NVIDIA, RTX_3070)), dir, all, false), Plan::Unknown("turbo".into()));
     }
 
     #[test]
     fn nvidia_cards_only() {
         let dir = Path::new(r"C:\c\dlss-int8");
-        assert_eq!(plan(Some("auto-perf"), Some(0x1002), dir, all, false), Plan::NotNvidia(Some(0x1002)));
-        assert_eq!(plan(Some("auto-perf"), Some(0x8086), dir, all, false), Plan::NotNvidia(Some(0x8086)));
+        assert_eq!(plan(Some("auto-perf"), Some((0x1002, "AMD Radeon RX 7800 XT")), dir, all, false), Plan::NotNvidia(Some(0x1002)));
+        assert_eq!(plan(Some("auto-perf"), Some((0x8086, "Intel(R) Arc(TM) A770 Graphics")), dir, all, false), Plan::NotNvidia(Some(0x8086)));
         assert_eq!(plan(Some("auto-perf"), None, dir, all, false), Plan::NotNvidia(None));
-        assert_eq!(plan(Some("auto-perf"), Some(NVIDIA), dir, all, true), Plan::Load { modes: PERF, fg: true });
+        assert_eq!(plan(Some("auto-perf"), Some((NVIDIA, RTX_3070)), dir, all, true), Plan::Load { modes: PERF, fg: true });
+    }
+
+    #[test]
+    fn the_rtx_a_workstation_cards_are_left_out() {
+        let dir = Path::new(r"C:\c\dlss-int8");
+        let on = |name: &str| plan(Some("auto-precision"), Some((NVIDIA, name)), dir, |_| true, false);
+        for name in [
+            "NVIDIA RTX A2000",
+            "NVIDIA RTX A2000 12GB",
+            "NVIDIA RTX A4000",
+            "NVIDIA RTX A5000 Laptop GPU",
+            "nvidia rtx a6000",
+            "RTX-A4500",
+        ] {
+            assert_eq!(on(name), Plan::Workstation(name.to_owned()), "{name}");
+            // The class MFG Unlocker goes by is as it was.
+            if name.contains("RTX A") {
+                assert_eq!(crate::mfg::classify_adapter_description(name), crate::mfg::Arch::AmpereTuring, "{name}");
+            }
+        }
+        for name in [
+            RTX_3070,
+            "NVIDIA GeForce RTX 2080 Ti",
+            "Quadro RTX 4000",
+            "Quadro RTX 6000",
+            "Quadro RTX 5000 with Max-Q Design",
+            "NVIDIA TITAN RTX",
+            "NVIDIA RTX 4000 Ada Generation",
+            "NVIDIA GeForce RTX 4070",
+        ] {
+            assert!(matches!(on(name), Plan::Load { .. }), "{name}");
+        }
+        // Not asked for: nothing is said of the card.
+        assert_eq!(plan(None, Some((NVIDIA, "NVIDIA RTX A4000")), dir, |_| true, false), Plan::Off);
     }
 
     #[test]
     fn a_missing_file_is_named() {
         let dir = Path::new(r"C:\c\dlss-int8");
         let backend = dir.join("dlssg_sm86").join("backend").join(BACKEND);
-        assert_eq!(plan(Some("m-int8"), Some(NVIDIA), dir, |_| false, false), Plan::Missing(dir.join(DLL)));
+        assert_eq!(plan(Some("m-int8"), Some((NVIDIA, RTX_3070)), dir, |_| false, false), Plan::Missing(dir.join(DLL)));
         let only_proxy = |p: &Path| p == dir.join(DLL);
-        assert_eq!(plan(Some("m-int8"), Some(NVIDIA), dir, only_proxy, false), Plan::Missing(backend));
+        assert_eq!(plan(Some("m-int8"), Some((NVIDIA, RTX_3070)), dir, only_proxy, false), Plan::Missing(backend));
     }
 
     #[test]

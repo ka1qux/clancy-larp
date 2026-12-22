@@ -1500,6 +1500,16 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
+    /// Of a texture of [`PLACED_TEXTURES`]: its entry there, which a
+    /// lookup by address (`TARGETS_AT`) pins while it uses the texture
+    /// ([`target_pin`]); dead once the entry left the table and its last
+    /// holder let go (`CLANCY_PLACED_UNMAP_RELEASE`).
+    entry: std::sync::OnceLock<std::sync::Weak<Placed>>,
+    /// Of a texture made for a placed view: the entries of the placed
+    /// targets [`alias_of`] answered with, held while this texture lives (a
+    /// staged view keeps the alias by its address alone). A target fills
+    /// nothing, so it never holds one itself: no cycle.
+    aliases: std::sync::Mutex<Vec<std::sync::Arc<Placed>>>,
     /// Its contents come from the title's events (`crate::texevents`). Its
     /// host copy is filled whole from title memory when it is made (the
     /// last event left the memory as it is) and again at each event (an
@@ -1604,14 +1614,9 @@ fn evented_from_creation(this: This, kind: Creation) {
     }
     let address = r.data() as u64;
     let size = footprint(&r.desc).map_or(0, |f| f.size);
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
-    for p in placed {
-        let p = p as This;
+    let placed = placed_at(address);
+    for entry in &placed {
+        let p = entry.get();
         if !within(p, size) {
             continue;
         }
@@ -1720,7 +1725,36 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
-    same_shape(&resource(other).desc, &r.desc).then_some(other)
+    if !same_shape(&resource(other).desc, &r.desc) {
+        return None;
+    }
+    // A placed target is held by this texture from now on: the staged view
+    // keeps the alias by its address alone (`CLANCY_PLACED_UNMAP_RELEASE`).
+    let pin = target_pin(other).ok()?;
+    drop(targets);
+    if let Some(pin) = pin {
+        let mut aliases = r.host.aliases.lock().unwrap_or_else(|e| e.into_inner());
+        if !aliases.iter().any(|held| std::sync::Arc::ptr_eq(held, &pin)) {
+            aliases.push(pin);
+        }
+    }
+    Some(other)
+}
+
+/// For `other`, a texture found in `TARGETS_AT` under its lock (so alive):
+/// with `CLANCY_PLACED_UNMAP_RELEASE` on, a texture made for placed views is
+/// pinned by its entry ([`Placed`]) for the caller to hold while it uses it,
+/// and `Err` where that entry left the table (the pager unmapped its memory:
+/// it answers no lookup). `Ok(None)` for a title's own texture and with the
+/// switch off (entries never leave then).
+fn target_pin(other: This) -> Result<Option<std::sync::Arc<Placed>>, ()> {
+    if !unmap_release() || !made_for_views(other) {
+        return Ok(None);
+    }
+    match resource(other).host.entry.get().and_then(std::sync::Weak::upgrade) {
+        Some(entry) if entry.live() => Ok(Some(entry)),
+        _ => Err(()),
+    }
 }
 
 /// Whether `d` describes a texture of a counted level chain and layers
@@ -1774,10 +1808,13 @@ pub(crate) fn cast_at(
 ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    let written = {
+    let (written, pin) = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
         let written = *targets.get(&address)? as This;
+        // A placed target, held through the making below and past it on
+        // this thread ([`pin_answer`]); an evicted one answers nothing.
+        let pin = target_pin(written).ok()?;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
             return None;
@@ -1785,15 +1822,19 @@ pub(crate) fn cast_at(
         if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
             return Some(Err(Left::Shape));
         }
-        written
+        (written, pin)
     };
     // shortcut: as for `alias_of`'s answer, the texture is used after the
     // table's lock is let go: the title releases a texture only after the
     // lists that name it ran, and rewrites the views placed at it.
-    match hosted(written, true) {
+    let answer = match hosted(written, true) {
         Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
         _ => Some(Err(Left::NotCastable)),
+    };
+    if let Some(pin) = pin {
+        pin_answer(pin);
     }
+    answer
 }
 
 /// Whether `this` is a texture [`texture_at`] made for views placed in
@@ -2451,8 +2492,9 @@ fn shape_of(
     [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(info.PlaneCount).max(1)]
 }
 
-/// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory lines.
+/// How many textures placed in title memory have a resource of ours in
+/// the table (kept for the run, unless `CLANCY_PLACED_UNMAP_RELEASE` lets
+/// them go when the pager unmaps their memory), for the memory lines.
 pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
@@ -2477,7 +2519,9 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).map(|made| made.0)
+    let made = hosted(this, true).map(|made| made.0);
+    handed_off(this);
+    made
 }
 
 /// A title texture's host copy and twin, made now if this is its first use,
@@ -2487,7 +2531,11 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true)
+    let made = hosted(this, true);
+    // The caller holds the host copy now: the thread's pin of the answer
+    // that named `this` is over ([`pin_answer`]).
+    handed_off(this);
+    made
 }
 
 /// Whether the host wrote texture `this` by a copy or resolve
@@ -2742,7 +2790,9 @@ fn host_texture(
         };
         made.map(|()| texture)
     };
-    let mut made = make(&casts);
+    // Refused for want of memory: once more after letting go of what is kept
+    // (`crate::oomretry`).
+    let mut made = crate::oomretry::once_more("a host texture", 0, || make(&casts));
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -2858,11 +2908,20 @@ fn hand_out_resource(
     out: *mut This,
 ) -> HRESULT {
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
+    register_resource(resource, iid, out, true)
+}
+
+/// Puts `resource` in the tables and hands it out: in `TARGETS_AT` too
+/// where `publish_target` and it is a texture the host writes (a texture
+/// made for placed views is published there by [`texture_at_table`] once
+/// its entry is set, [`publish_placed_target`]).
+fn register_resource(resource: Box<Resource>, iid: *const Iid, out: *mut This, publish_target: bool) -> HRESULT {
+    let desc = resource.desc;
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
-        if !fills(&desc) {
+        if publish_target && !fills(&desc) {
             TARGETS_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2903,6 +2962,8 @@ fn new_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             refused: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
+            entry: std::sync::OnceLock::new(),
+            aliases: std::sync::Mutex::new(Vec::new()),
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
@@ -3213,16 +3274,9 @@ pub(crate) extern "system" fn create_at_address(
         layout,
         "resource at an address"
     );
-    const DEFAULT: HeapProperties = HeapProperties {
-        kind: 1,
-        cpu_pages: 0,
-        pool: 0,
-        creation_nodes: 1,
-        visible_nodes: 1,
-    };
     let made = hand_out_resource(
         desc,
-        DEFAULT,
+        ADDRESS_HEAP,
         0,
         Backing::Address(address as *mut u8),
         layout,
@@ -3272,6 +3326,16 @@ pub(crate) extern "system" fn create_at_address(
     }
     made
 }
+
+/// The heap properties of a resource at an address ([`create_at_address`],
+/// [`make_placed`]).
+const ADDRESS_HEAP: HeapProperties = HeapProperties {
+    kind: 1,
+    cpu_pages: 0,
+    pool: 0,
+    creation_nodes: 1,
+    visible_nodes: 1,
+};
 
 /// [`create_at_address`] at a handle (`crate::mips`).
 ///
@@ -3343,6 +3407,10 @@ pub(crate) struct AtAddress {
     pub(crate) desc: ResourceDesc,
     /// Its host copy if one is made (asking is not a use).
     pub(crate) host: Option<std::sync::Arc<HostTexture>>,
+    /// Of one made for placed views: its entry, held with this
+    /// (`CLANCY_PLACED_UNMAP_RELEASE` lets the texture go once its entry's
+    /// holders are done).
+    pub(crate) _pin: Option<std::sync::Arc<Placed>>,
 }
 
 /// The textures the title fills ([`fills`]) whose memory starts at
@@ -3351,22 +3419,16 @@ pub(crate) struct AtAddress {
 /// planes' write-back (`crate::texevents`): draws sample a plane through a
 /// view the title placed at its address, so through the second kind.
 pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
-    let at = |this: This, placed: bool| {
+    let at = |this: This, pin: Option<std::sync::Arc<Placed>>| {
         let r = resource(this);
         let host = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.clone());
-        AtAddress { resource: this, placed, desc: r.desc, host }
+        AtAddress { resource: this, placed: pin.is_some(), desc: r.desc, host, _pin: pin }
     };
-    // Kept for the run ([`PLACED_TEXTURES`]).
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &r)| r)
-        .collect();
-    let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
+    // Each held by its entry, which the answer holds ([`PLACED_TEXTURES`]).
+    let mut found: Vec<AtAddress> = placed_at(address).into_iter().map(|entry| at(entry.get(), Some(entry))).collect();
     // Under the table's lock: a texture leaves it before it is freed.
     let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
-    found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
+    found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, None)));
     drop(addressed);
     found.retain(|t| fills(&t.desc));
     found
@@ -3448,14 +3510,9 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
             let _ = write!(out, "; object {}", one(o as This));
         }
     }
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
-    for p in placed.into_iter().filter(|&p| Some(p as This) != viewed) {
-        let _ = write!(out, "; for placed views {}", one(p as This));
+    let placed = placed_at(address);
+    for p in placed.iter().map(|entry| entry.get()).filter(|&p| Some(p) != viewed) {
+        let _ = write!(out, "; for placed views {}", one(p));
     }
     out
 }
@@ -3535,9 +3592,411 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address),
-/// and so is its host texture once made.
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// and so is its host texture once made; with `CLANCY_PLACED_UNMAP_RELEASE`
+/// the entries of memory the pager unmaps leave the table and their
+/// textures are let go once nothing uses them ([`PlacedUnmapped`]).
+static PLACED_TEXTURES: std::sync::Mutex<PlacedTable> = std::sync::Mutex::new(PlacedTable::new());
+
+/// [`PLACED_TEXTURES`]: the entries by address and description.
+type PlacedTable = std::collections::BTreeMap<(u64, [u32; 14]), std::sync::Arc<Placed>>;
+
+/// An entry of [`PLACED_TEXTURES`]: the texture made for the placed views
+/// at an address with a description (the table's reference of it). Its
+/// holders are the table, and with `CLANCY_PLACED_UNMAP_RELEASE` the
+/// answers that pin it on their threads ([`pin_answer`]), the lookups by
+/// address ([`textures_at`]), the views placed over it ([`alias_of`]), and
+/// the submissions running when the pager unmapped its memory
+/// ([`PlacedUnmapped`]). The last of them to let go hands the texture to
+/// [`RELEASED`], which lets it go once no list, staged view or slot holds
+/// its host copy ([`reap_placed`]).
+pub(crate) struct Placed {
+    object: usize,
+    /// It left the table: it answers no lookup.
+    evicted: std::sync::atomic::AtomicBool,
+}
+
+impl Placed {
+    fn get(&self) -> This {
+        self.object as This
+    }
+
+    fn live(&self) -> bool {
+        !self.evicted.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        // Never released here: the last holder can be any thread under any
+        // lock of its own. Queued, and let go at the host's sweep.
+        if self.object != 0 {
+            let mut queue = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
+            queue.push((std::time::Instant::now(), Held(self.object as This)));
+            RELEASED_WAITING.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// `CLANCY_PLACED_UNMAP_RELEASE=1`: the textures made for placed views of
+/// memory the pager unmaps are let go ([`PlacedUnmapped`]). Off by default
+/// until measured; read once.
+fn unmap_release() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if FORCE_RELEASE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_PLACED_UNMAP_RELEASE");
+        if on {
+            tracing::info!(
+                "placed textures: those of memory the pager unmaps are let go once nothing uses them \
+                 (CLANCY_PLACED_UNMAP_RELEASE)"
+            );
+        }
+        on
+    })
+}
+
+/// The entries at `address`, held.
+fn placed_at(address: u64) -> Vec<std::sync::Arc<Placed>> {
+    PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .map(|(_, entry)| entry.clone())
+        .collect()
+}
+
+/// The least time a texture let go of waits in [`RELEASED`] after its last
+/// holder: past the submissions that ran then, a margin for any use of it
+/// by its address alone that no holder stands for.
+const RELEASE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Textures of entries that left [`PLACED_TEXTURES`] and whose last holder
+/// let go, with when: let go at the host's sweep ([`reap_placed`]) once
+/// [`RELEASE_AFTER`] has passed and nothing but the texture holds its host
+/// copy (and twin). The [`Held`] is the table's reference.
+static RELEASED: std::sync::Mutex<Vec<(std::time::Instant, Held)>> = std::sync::Mutex::new(Vec::new());
+/// [`RELEASED`] may hold some: an empty sweep takes no lock.
+static RELEASED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since the start: entries that left the table, and textures let go.
+static PLACED_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Entries that left the table, held here until the host slots of the
+/// title's view heaps that show their copy (or twin) are made null
+/// ([`unmake_retired`]). A slot keeps the host resource by a reference of
+/// its own, which the copy's count does not see: left as it was, a slot the
+/// title never wrote again would show the old texture (no events of the
+/// memory's new contents reach it) and then nothing once it went, and the
+/// copy's place in the alias pool's heap could be given to another texture
+/// while the slot still names it. Every entry is held, with a copy or not:
+/// a thread that had the entry's answer before it left can still make its
+/// copy and a slot of it, so which copies to look for is read at the sweep,
+/// not at the retirement. The entry's two seconds start after.
+static UNMAKING: std::sync::Mutex<Vec<std::sync::Arc<Placed>>> = std::sync::Mutex::new(Vec::new());
+/// Since the start: host slots made null at the retirement of textures made
+/// for placed views, for the card memory summary.
+static SLOTS_UNMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`SLOTS_UNMADE`].
+pub(crate) fn placed_slots_unmade() -> u64 {
+    SLOTS_UNMADE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The raw pointers of texture `this`'s host copy and twin, if made.
+fn shown_by(this: This) -> Vec<usize> {
+    use windows::core::Interface;
+    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().map_or_else(Vec::new, |(copy, twin)| {
+        let mut shown = vec![copy.texture.as_raw() as usize];
+        shown.extend(twin.as_ref().map(|t| t.colour.texture.as_raw() as usize));
+        shown
+    })
+}
+
+/// From the host's sweep, before any release: makes null the host slots
+/// that show a copy of the entries retired since the last sweep, in one walk
+/// of the heaps (`crate::descriptor::unmake_showing`), then lets go of those
+/// entries (whose last holder then starts their wait). How many slots.
+fn unmake_retired() -> u32 {
+    let waiting = std::mem::take(&mut *UNMAKING.lock().unwrap_or_else(|e| e.into_inner()));
+    unmake_entries(waiting, shown_by, crate::descriptor::unmake_showing)
+}
+
+/// [`unmake_retired`] of `waiting`: the copies each shows read now by
+/// `shown_of`, their slots made null by `unmake`, counted, then the entries
+/// let go.
+fn unmake_entries(
+    waiting: Vec<std::sync::Arc<Placed>>,
+    shown_of: impl Fn(This) -> Vec<usize>,
+    unmake: impl FnOnce(&std::collections::HashSet<usize>) -> u32,
+) -> u32 {
+    if waiting.is_empty() {
+        return 0;
+    }
+    let shown: std::collections::HashSet<usize> = waiting.iter().flat_map(|e| shown_of(e.get())).collect();
+    let n = if shown.is_empty() { 0 } else { unmake(&shown) };
+    SLOTS_UNMADE.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+    drop(waiting);
+    n
+}
+
+/// Test hooks for the slot tests of `crate::descriptor::host`: retire the
+/// entries of `[start, start + bytes)` as the pager's unmap does (the
+/// entries and the running submissions' hold handed back), and make null
+/// the slots of entries with `unmake`.
+#[cfg(test)]
+pub(crate) fn retire_for_test(start: u64, bytes: u64) -> Vec<std::sync::Arc<Placed>> {
+    let mut batch = PlacedUnmapped { on: true, addresses: Vec::new(), taken: Vec::new() };
+    batch.take(&[(start, bytes)]);
+    let mut held = Vec::new();
+    batch.finish(|taken| held.extend(taken), |_| {});
+    held
+}
+
+#[cfg(test)]
+pub(crate) fn force_release_for_test() {
+    FORCE_RELEASE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tests that need the release on (run alone: the switch is read once).
+#[cfg(test)]
+static FORCE_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn unmake_for_test(
+    entries: Vec<std::sync::Arc<Placed>>,
+    unmake: impl FnOnce(&std::collections::HashSet<usize>) -> u32,
+) -> u32 {
+    unmake_entries(entries, shown_by, unmake)
+}
+
+/// For the card memory summary: entries that left [`PLACED_TEXTURES`] since
+/// the start, their textures still waiting ([`RELEASED`]), and those let go.
+pub(crate) fn placed_released() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let waiting = if RELEASED_WAITING.load(std::sync::atomic::Ordering::Acquire) {
+        RELEASED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    } else {
+        0
+    };
+    [PLACED_GONE[0].load(Relaxed), waiting, PLACED_GONE[1].load(Relaxed)]
+}
+
+/// Whether a texture of [`RELEASED`] let go of `waited` ago, whose host copy
+/// and twin have `holders` references besides the texture's own, may be
+/// let go now: never while anything else holds them (a list not yet reset,
+/// a staged view, a slot) nor before [`RELEASE_AFTER`].
+fn may_release(waited: std::time::Duration, holders: usize) -> bool {
+    holders == 0 && waited >= RELEASE_AFTER
+}
+
+/// The references to texture `this`'s host copy and twin besides its own.
+fn other_holders(this: This) -> usize {
+    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().map_or(0, |(copy, twin)| {
+        std::sync::Arc::strong_count(copy).saturating_sub(1)
+            + twin.as_ref().map_or(0, |t| std::sync::Arc::strong_count(t).saturating_sub(1))
+    })
+}
+
+/// Splits `waiting` into those to keep waiting and those to let go now
+/// ([`may_release`]), at `now`, by `holders`.
+fn ready_to_release<T>(
+    waiting: Vec<(std::time::Instant, T)>,
+    now: std::time::Instant,
+    holders: impl Fn(&T) -> usize,
+) -> (Vec<(std::time::Instant, T)>, Vec<T>) {
+    let mut keep = Vec::new();
+    let mut go = Vec::new();
+    for (at, item) in waiting {
+        if may_release(now.saturating_duration_since(at), holders(&item)) {
+            go.push(item);
+        } else {
+            keep.push((at, item));
+        }
+    }
+    (keep, go)
+}
+
+/// From the host's sweep (once a second): lets go of the textures of
+/// [`RELEASED`] that may go ([`may_release`]); the rest wait for a later
+/// sweep. Their release (the title's object's end: its views forgotten,
+/// its host copy retired behind the running submissions) runs with no lock
+/// of the queue held: it may queue another.
+pub(crate) fn reap_placed() {
+    // First the slots that show what was retired since: only then may those
+    // entries go, and their wait starts.
+    unmake_retired();
+    if !RELEASED_WAITING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let waiting = {
+        let mut queue = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
+        RELEASED_WAITING.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *queue)
+    };
+    let (mut keep, go) = ready_to_release(waiting, std::time::Instant::now(), |held: &Held| other_holders(held.get()));
+    if !keep.is_empty() {
+        let mut queue = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
+        queue.append(&mut keep);
+        RELEASED_WAITING.store(true, std::sync::atomic::Ordering::Release);
+    }
+    PLACED_GONE[1].fetch_add(go.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    // A slot made of one of them since its entry's slots were made null (a
+    // rare late use of an answer given before the retirement): made null
+    // now, before the texture goes (its own release would leave that to
+    // the slots' thread, seconds later).
+    let shown: std::collections::HashSet<usize> = go.iter().flat_map(|held| shown_by(held.get())).collect();
+    if !shown.is_empty() {
+        let n = crate::descriptor::unmake_showing(&shown);
+        SLOTS_UNMADE.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+    }
+    drop(go);
+}
+
+/// The entries of [`PLACED_TEXTURES`] in memory one release of a resource
+/// map gives back (`crate::pager::free_map`), with
+/// `CLANCY_PLACED_UNMAP_RELEASE` on. Made before the pager's locks are
+/// taken; [`PlacedUnmapped::take`] detaches the entries under them, so a
+/// use of the memory handed out again makes a texture of its own (not the
+/// old one's texels); its drop, after the locks are let go, takes the
+/// targets among them out of `TARGETS_AT`, tells the staged views of those
+/// addresses, and hands the entries to the submissions running now
+/// (`crate::host::retire_as`), past which the last holder queues each
+/// texture in [`RELEASED`].
+pub(crate) struct PlacedUnmapped {
+    on: bool,
+    addresses: Vec<u64>,
+    taken: Vec<std::sync::Arc<Placed>>,
+}
+
+impl PlacedUnmapped {
+    pub(crate) fn new() -> PlacedUnmapped {
+        PlacedUnmapped { on: unmap_release(), addresses: Vec::new(), taken: Vec::new() }
+    }
+
+    /// Detaches the entries in `ranges` (start, bytes). Under the pager's
+    /// locks: takes the table's lock and nothing else, and drops nothing.
+    pub(crate) fn take(&mut self, ranges: &[(u64, u64)]) {
+        if !self.on || ranges.is_empty() {
+            return;
+        }
+        let mut table = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        for &(start, bytes) in ranges {
+            self.take_from(&mut table, start, bytes);
+        }
+    }
+
+    /// [`PlacedUnmapped::take`] of one range from `table`: entries whose
+    /// address lies in `[start, start + bytes)`, every description.
+    fn take_from(&mut self, table: &mut PlacedTable, start: u64, bytes: u64) {
+        let end = start.saturating_add(bytes);
+        if end <= start {
+            return;
+        }
+        let keys: Vec<(u64, [u32; 14])> = table.range((start, [0; 14])..(end, [0; 14])).map(|(k, _)| *k).collect();
+        for key in keys {
+            if let Some(entry) = table.remove(&key) {
+                entry.evicted.store(true, std::sync::atomic::Ordering::Release);
+                if self.addresses.last() != Some(&key.0) {
+                    self.addresses.push(key.0);
+                }
+                self.taken.push(entry);
+            }
+        }
+    }
+
+    /// After the locks: what [`PlacedUnmapped`] says, with `retire` for the
+    /// entries (the running submissions' hold) and `unmake_later` for the
+    /// hold until their slots are made null ([`UNMAKING`]).
+    fn finish(
+        &mut self,
+        retire: impl FnOnce(Vec<std::sync::Arc<Placed>>),
+        unmake_later: impl FnOnce(Vec<std::sync::Arc<Placed>>),
+    ) {
+        if self.taken.is_empty() {
+            return;
+        }
+        PLACED_GONE[0].fetch_add(self.taken.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        // The targets among them answer no lookup by address from now on
+        // (a newer one made there meanwhile stays).
+        {
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in &self.taken {
+                let this = entry.get();
+                let at = resource(this).data() as u64;
+                if targets.get(&at) == Some(&(this as usize)) {
+                    targets.remove(&at);
+                }
+            }
+        }
+        // One change for the whole release: the staged views there are made
+        // again at their next use, of a texture of their own.
+        crate::descriptor::stage::placed_textures_changed(&self.addresses);
+        self.addresses.clear();
+        // The host slots that show their copies are made null at the next
+        // sweep; every entry is held for it ([`UNMAKING`]).
+        unmake_later(self.taken.clone());
+        retire(std::mem::take(&mut self.taken));
+    }
+}
+
+impl Drop for PlacedUnmapped {
+    fn drop(&mut self) {
+        self.finish(
+            |taken| crate::host::retire_as(crate::host::Retiring::PlacedTexture, 0, taken),
+            |taken| UNMAKING.lock().unwrap_or_else(|e| e.into_inner()).extend(taken),
+        );
+    }
+}
+
+thread_local! {
+    /// The entries of the thread's last answers ([`texture_at`],
+    /// [`cast_at`]) whose caller has not taken their host copy yet
+    /// ([`handed_off`]): the answer is a bare pointer until then.
+    static PINNED: std::cell::RefCell<[Option<std::sync::Arc<Placed>>; PINS]> = const {
+        std::cell::RefCell::new([const { None }; PINS])
+    };
+}
+
+/// How many answers a thread keeps pinned ([`PINNED`]): a use resolves a
+/// few views before it takes their host copies. Past the fourth answer, a
+/// bare pointer an older one gave is kept safe by time alone: the entry's
+/// holders, then [`RELEASE_AFTER`].
+const PINS: usize = 4;
+
+/// Pins `entry` on this thread ([`PINNED`]) and gives its texture: the
+/// oldest pin goes. An entry let go of here only queues its texture
+/// ([`Placed`]).
+fn pin_answer(entry: std::sync::Arc<Placed>) -> This {
+    let this = entry.get();
+    let old = PINNED.try_with(|pins| {
+        let mut pins = pins.borrow_mut();
+        if pins.iter().flatten().any(|p| std::sync::Arc::ptr_eq(p, &entry)) {
+            return None;
+        }
+        pins.rotate_right(1);
+        pins[0].replace(entry)
+    });
+    drop(old);
+    this
+}
+
+/// The caller of an answer naming `this` holds its host copy now: the
+/// thread's pin of it is over ([`pin_answer`]).
+fn handed_off(this: This) {
+    if !unmap_release() || !made_for_views(this) {
+        return;
+    }
+    let old = PINNED.try_with(|pins| {
+        let mut pins = pins.borrow_mut();
+        let at = pins.iter().position(|p| p.as_ref().is_some_and(|p| p.get() == this))?;
+        pins[at].take()
+    });
+    drop(old);
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3652,14 +4111,15 @@ fn texture_at_cache_on() -> bool {
 const TEXTURE_AT_TLS_MAX: usize = 16_384;
 
 /// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
-/// to `PLACED_TEXTURES` entries (`PLACED_TEXTURES` is append-only for the life
-/// of the process).
-struct TextureAtCache {
-    entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
+/// to `PLACED_TEXTURES` entries: their textures (entries never leave the table
+/// then), or with `CLANCY_PLACED_UNMAP_RELEASE` weak entries, which miss once
+/// their entry left it.
+struct TextureAtCache<V> {
+    entries: crate::host::FastMap<(u64, [u32; 14]), V>,
     max: usize,
 }
 
-impl TextureAtCache {
+impl<V: Clone> TextureAtCache<V> {
     fn new(max: usize) -> Self {
         Self { entries: crate::host::FastMap::default(), max }
     }
@@ -3668,17 +4128,22 @@ impl TextureAtCache {
         &mut self,
         address: u64,
         key: [u32; 14],
-        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
-    ) -> Option<usize> {
-        if let Some(&r) = self.entries.get(&(address, key)) {
-            return Some(r);
+        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<V>,
+    ) -> Option<V> {
+        if let Some(r) = self.entries.get(&(address, key)) {
+            return Some(r.clone());
         }
         let r = lookup(address, &key)?;
+        self.put(address, key, r.clone());
+        Some(r)
+    }
+
+    /// Keeps `value` for `(address, key)`, in place of any.
+    fn put(&mut self, address: u64, key: [u32; 14], value: V) {
         if self.entries.len() >= self.max {
             self.entries.clear();
         }
-        self.entries.insert((address, key), r);
-        Some(r)
+        self.entries.insert((address, key), value);
     }
 }
 
@@ -3711,52 +4176,74 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    if unmap_release() {
+        return texture_at_released(address, key);
+    }
     if !texture_at_cache_on() {
-        return texture_at_table(address, &key);
+        return texture_at_table(address, &key).map(|entry| entry.get());
     }
     thread_local! {
-        static SEEN: std::cell::RefCell<TextureAtCache> =
+        static SEEN: std::cell::RefCell<TextureAtCache<usize>> =
             std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
     }
     SEEN.with(|s| {
         s.borrow_mut()
-            .get_or_insert_with(address, key, |a, k| texture_at_table(a, k).map(|p| p as usize))
+            .get_or_insert_with(address, key, |a, k| texture_at_table(a, k).map(|entry| entry.object))
             .map(|r| r as This)
     })
 }
 
+/// [`texture_at`] with `CLANCY_PLACED_UNMAP_RELEASE`: the answer's entry
+/// pinned on the thread until its caller takes the host copy
+/// ([`pin_answer`]); the per-thread cache keeps weak entries, which miss
+/// once their entry left the table.
+fn texture_at_released(address: u64, key: [u32; 14]) -> Option<This> {
+    thread_local! {
+        static WEAK: std::cell::RefCell<TextureAtCache<std::sync::Weak<Placed>>> =
+            std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
+    }
+    let cache = texture_at_cache_on();
+    let cached = if cache {
+        WEAK.try_with(|w| w.borrow().entries.get(&(address, key)).and_then(std::sync::Weak::upgrade)).ok().flatten()
+    } else {
+        None
+    };
+    let entry = match cached {
+        Some(entry) if entry.live() => entry,
+        stale => {
+            // No borrow of the cache across the making below.
+            drop(stale);
+            let entry = texture_at_table(address, &key)?;
+            if cache {
+                let _ = WEAK.try_with(|w| w.borrow_mut().put(address, key, std::sync::Arc::downgrade(&entry)));
+            }
+            entry
+        }
+    };
+    Some(pin_answer(entry))
+}
+
 /// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
-/// canonicalized `desc` from [`placed_desc_key`]).
-fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+/// canonicalized `desc` from [`placed_desc_key`]): the entry, made now
+/// under the table's lock if there is none.
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<std::sync::Arc<Placed>> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+    if let Some(entry) = map.get(&(address, *desc)) {
+        return Some(entry.clone());
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
         return None;
     }
-    let d1 = ResourceDesc1::from_desc(d);
-    let mut out = std::ptr::null();
-    let made = create_at_address(
-        std::ptr::null(),
-        address,
-        &d1,
-        0,
-        std::ptr::null(),
-        &RESOURCE_IIDS[0],
-        &mut out,
-    );
-    if made != S_OK {
-        return None;
-    }
-    map.insert((address, *desc), out as usize);
+    let out = make_placed(address, d)?;
+    let entry = std::sync::Arc::new(Placed { object: out as usize, evicted: std::sync::atomic::AtomicBool::new(false) });
+    let _ = resource(out).host.entry.set(std::sync::Arc::downgrade(&entry));
+    // A target is published once its entry is set: a lookup by address that
+    // finds it can pin it ([`target_pin`]).
+    publish_placed_target(out);
+    map.insert((address, *desc), entry.clone());
     crate::texture::placed_in_host_written(address, desc);
-    resource(out)
-        .host
-        .placed
-        .store(true, std::sync::atomic::Ordering::Relaxed);
     // Views placed at the memory of the title's own object there show what
     // that object's events put there: so does this texture's host copy.
     if fills(&d) {
@@ -3772,7 +4259,46 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
             crate::texevents::object_created(out, Creation::PlacedView);
         }
     }
+    Some(entry)
+}
+
+/// The resource for the views placed at `address` with the description
+/// `d`, marked placed, in no table of targets yet
+/// ([`publish_placed_target`]); one at a handle as [`create_at_address`]
+/// makes it.
+fn make_placed(address: u64, d: ResourceDesc) -> Option<This> {
+    let mut out = std::ptr::null();
+    let made = if address == 0 || crate::mips::is_handle(address) {
+        let d1 = ResourceDesc1::from_desc(d);
+        create_at_address(std::ptr::null(), address, &d1, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out)
+    } else {
+        let r = new_resource(d, ADDRESS_HEAP, 0, Backing::Address(address as *mut u8), 0, std::ptr::null(), &[]);
+        r.host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+        register_resource(r, &RESOURCE_IIDS[0], &mut out, false)
+    };
+    if made != S_OK || out.is_null() {
+        return None;
+    }
+    resource(out).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
     Some(out)
+}
+
+/// Puts `this`, a texture [`make_placed`] made, in `TARGETS_AT` where the
+/// host writes it (a target, depth or unordered access), as
+/// [`register_resource`] puts a title's (one at a handle is there already).
+fn publish_placed_target(this: This) {
+    let r = resource(this);
+    if fills(&r.desc) || !matches!(r.backing, Backing::Address(_)) {
+        return;
+    }
+    let at = r.data() as u64;
+    let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if targets.get(&at) == Some(&(this as usize)) {
+        return;
+    }
+    targets.insert(at, this as usize);
+    drop(targets);
+    object_changed(at);
 }
 
 pub(crate) extern "system" fn create_placed(
@@ -4848,5 +5374,298 @@ mod footprint_tests {
         let (layouts, rows, sizes, total) = footprints(&texture_2d(28, 1, 1, 1, 1), u32::MAX, 2, 0);
         no(&layouts, &rows, &sizes, 0);
         assert_eq!(total, u64::MAX);
+    }
+}
+
+/// `CLANCY_PLACED_UNMAP_RELEASE`: the entries of [`PLACED_TEXTURES`] the
+/// pager's unmap detaches, and when their textures may be let go.
+#[cfg(test)]
+mod placed_release_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A 2D texture of 4x4, one level, RGBA8: one placed views read.
+    const DESC: [u32; 14] = [3, 0, 0, 0, 4, 0, 4, 0x10001, 28, 1, 0, 0, 0, 0];
+
+    /// [`DESC`] as a render target: one the host writes.
+    fn target_desc() -> [u32; 14] {
+        let mut d = DESC;
+        d[12] = 1;
+        d
+    }
+
+    /// Memory for placed textures, of its own per test.
+    fn memory() -> Box<[u8; 4096]> {
+        Box::new([0u8; 4096])
+    }
+
+    /// The entries the table holds at `address`.
+    fn present(address: u64) -> usize {
+        placed_at(address).len()
+    }
+
+    /// A release of `[start, start + bytes)` as the pager's unmap does it,
+    /// with the switch on, whose running submissions are `fence`.
+    fn unmap(start: u64, bytes: u64, fence: &mut Vec<Arc<Placed>>) {
+        let mut batch = PlacedUnmapped { on: true, addresses: Vec::new(), taken: Vec::new() };
+        batch.take(&[(start, bytes)]);
+        // (No slots here: nothing held for them.)
+        batch.finish(|taken| fence.extend(taken), |_| {});
+    }
+
+    /// [`unmap`] with the entries held for their slots handed back too.
+    fn unmap_held(start: u64, bytes: u64, fence: &mut Vec<Arc<Placed>>) -> Vec<Arc<Placed>> {
+        let mut batch = PlacedUnmapped { on: true, addresses: Vec::new(), taken: Vec::new() };
+        batch.take(&[(start, bytes)]);
+        let mut held = Vec::new();
+        batch.finish(|taken| fence.extend(taken), |taken| held.extend(taken));
+        held
+    }
+
+    /// Takes the texture `this` out of [`RELEASED`] if it is there (and
+    /// lets it go): whether it was.
+    fn take_released(this: This) -> bool {
+        let found = {
+            let mut queue = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
+            let at = queue.iter().position(|(_, held)| held.get() == this);
+            at.map(|at| queue.swap_remove(at))
+        };
+        found.is_some()
+    }
+
+    #[test]
+    fn a_range_detaches_every_description_in_it_and_nothing_else() {
+        let memory = memory();
+        let base = memory.as_ptr() as u64;
+        let mut table = PlacedTable::new();
+        // Entries of no texture (0): their drop queues nothing.
+        let entry = || Arc::new(Placed { object: 0, evicted: std::sync::atomic::AtomicBool::new(false) });
+        for at in [base, base + 256, base + 512, base + 768] {
+            table.insert((at, DESC), entry());
+        }
+        let other = entry();
+        table.insert((base + 256, target_desc()), other.clone());
+        let mut batch = PlacedUnmapped { on: true, addresses: Vec::new(), taken: Vec::new() };
+        batch.take_from(&mut table, base + 256, 0);
+        assert!(batch.taken.is_empty(), "an empty range takes nothing");
+        batch.take_from(&mut table, base + 256, 512);
+        assert_eq!(batch.addresses, [base + 256, base + 512]);
+        assert_eq!(batch.taken.len(), 3);
+        assert!(!other.live(), "an entry taken answers no lookup");
+        let left: Vec<u64> = table.keys().map(|k| k.0).collect();
+        assert_eq!(left, [base, base + 768]);
+        assert!(table.values().all(|e| e.live()));
+        // Entries of no texture: nothing to tell or retire.
+        batch.taken.clear();
+    }
+
+    #[test]
+    fn with_the_switch_off_an_unmap_takes_nothing() {
+        let memory = memory();
+        let at = memory.as_ptr() as u64;
+        let entry = texture_at_table(at, &DESC).unwrap();
+        let mut batch = PlacedUnmapped { on: false, addresses: Vec::new(), taken: Vec::new() };
+        batch.take(&[(at, 4096)]);
+        assert!(batch.taken.is_empty());
+        drop(batch);
+        assert_eq!(present(at), 1);
+        assert!(entry.live());
+        assert!(Arc::ptr_eq(&texture_at_table(at, &DESC).unwrap(), &entry), "kept for the run");
+        // Out of the table for the next test's sake.
+        let mut fence = Vec::new();
+        unmap(at, 1, &mut fence);
+        let this = entry.get();
+        drop((entry, fence));
+        assert!(take_released(this));
+    }
+
+    #[test]
+    fn never_let_go_while_a_holder_or_a_running_submission_has_it() {
+        let memory = memory();
+        let at = memory.as_ptr() as u64;
+        let entry = texture_at_table(at, &DESC).unwrap();
+        let this = entry.get();
+        assert!(made_for_views(this));
+        let mut fence = Vec::new();
+        unmap(at, 4096, &mut fence);
+        assert_eq!(present(at), 0, "the memory's next use makes a texture of its own");
+        assert!(!entry.live());
+        assert_eq!(fence.len(), 1, "handed to the running submissions");
+        // A use of the memory again: another texture, not the old one's texels.
+        let again = texture_at_table(at, &DESC).unwrap();
+        assert_ne!(again.get(), this);
+        // The submissions finish while a thread still pins the answer: not queued.
+        drop(fence);
+        assert!(!RELEASED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, h)| h.get() == this));
+        assert!(textures().contains(&(this as usize)), "the texture lives");
+        // Its last holder lets go: queued, not released.
+        drop(entry);
+        let queued = RELEASED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, h)| h.get() == this)
+            .map(|(when, _)| *when);
+        let when = queued.expect("queued at its last holder's drop");
+        assert!(textures().contains(&(this as usize)), "queued only");
+        // Too soon, or with its host copy held (a list, a staged view): it waits.
+        assert!(!may_release(Instant::now().saturating_duration_since(when), 0));
+        assert!(!may_release(RELEASE_AFTER * 10, 1));
+        assert!(may_release(RELEASE_AFTER, 0));
+        assert_eq!(other_holders(this), 0, "no host copy was made here");
+        assert!(take_released(this));
+        assert!(!textures().contains(&(this as usize)), "let go once taken from the queue");
+        let mut fence = Vec::new();
+        unmap(at, 4096, &mut fence);
+        let next = again.get();
+        drop((again, fence));
+        assert!(take_released(next));
+    }
+
+    /// The tests that drain [`UNMAKING`], one at a time.
+    static UNMAKE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Hole 1: a copy's place (in the alias pool's heap, say) could go to
+    /// another texture while a host slot still named it. A retired entry
+    /// with a copy is held until its slots are made null, and only then
+    /// does its last holder start the wait.
+    #[test]
+    fn a_retired_texture_waits_for_its_slots_to_be_made_null() {
+        let _serial = UNMAKE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let memory = memory();
+        let at = memory.as_ptr() as u64;
+        let entry = texture_at_table(at, &DESC).unwrap();
+        let this = entry.get();
+        let mut fence = Vec::new();
+        let held = unmap_held(at, 4096, &mut fence);
+        assert_eq!(held.len(), 1, "every retired entry is held for its slots, a copy made or not");
+        drop((entry, fence));
+        let queued = || RELEASED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, h)| h.get() == this);
+        assert!(!queued(), "held for its slots: no wait begins");
+        let before = Instant::now();
+        let counted = placed_slots_unmade();
+        let mut asked = None;
+        // The copies read at the sweep (here the object as a stand-in).
+        let n = unmake_entries(held, |t| vec![t as usize], |shown| {
+            asked = Some(shown.clone());
+            2
+        });
+        assert_eq!(asked, Some([this as usize].into_iter().collect()), "its copy's slots asked for");
+        assert_eq!(n, 2);
+        assert!(placed_slots_unmade() >= counted + 2, "counted for the summary");
+        let when = RELEASED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, h)| h.get() == this)
+            .map(|(w, _)| *w)
+            .expect("queued once its slots were made null");
+        assert!(when >= before, "the wait starts after the slots");
+        assert!(take_released(this));
+    }
+
+    /// Hole 2: the memory mapped again with the title not writing its slot
+    /// again. The slot showing the old texture is made null (and made
+    /// again at its next use, of the new texture there); the new texture
+    /// at the same address is not touched.
+    #[test]
+    fn a_remap_makes_null_the_old_texture_s_slots_and_not_the_new_one_s() {
+        let _serial = UNMAKE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let memory = memory();
+        let at = memory.as_ptr() as u64;
+        let old = texture_at_table(at, &DESC).unwrap();
+        let old_this = old.get();
+        let mut fence = Vec::new();
+        let held = unmap_held(at, 4096, &mut fence);
+        // The memory mapped again: a texture of its own there.
+        let new = texture_at_table(at, &DESC).unwrap();
+        assert_ne!(new.get(), old_this);
+        let mut asked = std::collections::HashSet::new();
+        // Each entry's copies as its object, so the new one would show if walked.
+        unmake_entries(held, |t| vec![t as usize], |shown| {
+            asked = shown.clone();
+            1
+        });
+        assert!(asked.contains(&(old_this as usize)), "the old texture's slots");
+        assert!(!asked.contains(&(new.get() as usize)), "nothing of the new texture at the address");
+        assert!(new.live() && present(at) == 1, "the new one stays in the table");
+        drop((old, fence));
+        assert!(take_released(old_this));
+        let mut fence = Vec::new();
+        unmap(at, 4096, &mut fence);
+        let next = new.get();
+        drop((new, fence));
+        assert!(take_released(next));
+    }
+
+    #[test]
+    fn the_queue_splits_by_holders_and_age() {
+        let now = Instant::now();
+        let old = now - RELEASE_AFTER - Duration::from_millis(1);
+        let waiting = vec![(old, 0usize), (old, 1), (now, 2), (old, 3)];
+        // Item 1 and 3 have their host copy held elsewhere.
+        let (keep, go) = ready_to_release(waiting, now, |&i| usize::from(i % 2 == 1));
+        assert_eq!(go, [0]);
+        let kept: Vec<usize> = keep.iter().map(|&(_, i)| i).collect();
+        assert_eq!(kept, [1, 2, 3]);
+        // Their times kept, so they age on.
+        assert_eq!(keep[0].0, old);
+        assert_eq!(keep[1].0, now);
+    }
+
+    #[test]
+    fn a_placed_target_is_published_with_its_entry_and_leaves_at_the_unmap() {
+        let memory = memory();
+        let at = memory.as_ptr() as u64;
+        let entry = texture_at_table(at, &target_desc()).unwrap();
+        let this = entry.get();
+        assert_eq!(TARGETS_AT.lock().unwrap().get(&at).copied(), Some(this as usize));
+        assert!(Arc::ptr_eq(&resource(this).host.entry.get().unwrap().upgrade().unwrap(), &entry));
+        assert!(matches!(object_at(at), Some(ObjectAt::HostWritten)));
+        let mut fence = Vec::new();
+        unmap(at, 1, &mut fence);
+        assert_eq!(TARGETS_AT.lock().unwrap().get(&at), None, "an unmapped target answers no lookup");
+        assert!(object_at(at).is_none());
+        drop((entry, fence));
+        assert!(take_released(this));
+    }
+
+    #[test]
+    fn a_thread_keeps_its_last_answers_pinned_until_handed_off() {
+        let memory = memory();
+        let base = memory.as_ptr() as u64;
+        std::thread::spawn(move || {
+            let entries: Vec<Arc<Placed>> =
+                (0..PINS as u64 + 1).map(|i| texture_at_table(base + i * 256, &DESC).unwrap()).collect();
+            let weak: Vec<_> = entries.iter().map(Arc::downgrade).collect();
+            let this: Vec<This> = entries.iter().map(|e| e.get()).collect();
+            for e in &entries {
+                assert_eq!(pin_answer(e.clone()), e.get());
+            }
+            // The same answer again is one pin.
+            pin_answer(entries[PINS].clone());
+            let mut fence = Vec::new();
+            unmap(base, 4096, &mut fence);
+            drop((entries, fence));
+            // The oldest pin went with the newest; the others hold.
+            assert!(weak[0].upgrade().is_none());
+            assert!(weak[1..].iter().all(|w| w.upgrade().is_some()));
+            // A handed-off answer is held no more.
+            let old = PINNED.with(|pins| {
+                let mut pins = pins.borrow_mut();
+                let at = pins.iter().position(|p| p.as_ref().is_some_and(|p| p.get() == this[2]))?;
+                pins[at].take()
+            });
+            drop(old);
+            assert!(weak[2].upgrade().is_none());
+            PINNED.with(|pins| pins.borrow_mut().iter_mut().for_each(|p| drop(p.take())));
+            for t in this {
+                assert!(take_released(t));
+            }
+        })
+        .join()
+        .unwrap();
+        drop(memory);
     }
 }

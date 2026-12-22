@@ -54,11 +54,13 @@ macro_rules! eprint {
 }
 
 mod console_insn;
+pub mod console_patch;
 mod crash;
 mod crashdump;
 mod detour;
 mod entity_test;
 mod hooks;
+mod job_contexts;
 pub mod prepare;
 pub mod ps5_rumble;
 mod after;
@@ -81,11 +83,13 @@ pub use crash::{
     locate, log_crash, log_crashes_to, log_out_of_memory, note_title_output, read_failed, report_crashes, report_unhandled,
 };
 pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
+pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, jump_stub, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
+pub use job_contexts::wait_for_job_contexts;
+pub use script_vm::{allow_detour_module, detour_recognised};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;

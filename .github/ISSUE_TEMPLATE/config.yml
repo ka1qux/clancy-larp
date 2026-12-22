@@ -1,4 +1,4 @@
-# Crash reports from the launcher (Tools > Report) open a blank issue already filled in.
+# Crash reports from the launcher (Support > Last crash > Report) open a blank issue already filled in.
 blank_issues_enabled: true
 contact_links:
   - name: "Discord da Clancy: dúvidas e ajuda / Clancy's Discord: questions and help"

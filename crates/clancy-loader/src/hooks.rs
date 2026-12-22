@@ -120,7 +120,7 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     KnownEnd {
         rvas: &[0x2215c35, WATCHDOG_TRAP],
         cause: "the game stood still for 30 s and its own watchdog closed it: while loading for the first time it is pipelines being compiled; during play it is usually the graphics card that stopped answering",
-        what_helps: "while loading for the first time, start again: the pipelines compiled so far are kept. During play: keep Windows' default GPU timeout (the launcher's Support page), try textures one level lower and update the graphics driver. If it happens every time, send the report. CLANCY_STACKS_AT_KILL=1 shows what stood still; CLANCY_TITLE_WATCHDOG=0 tells the watchdog to quit",
+        what_helps: "while loading for the first time, start again: the pipelines compiled so far are kept. During play: keep Windows' default GPU timeout (the launcher's Support > Windows' GPU timeout), try textures one level lower and update the graphics driver. If it happens every time, send the report. CLANCY_STACKS_AT_KILL=1 shows what stood still; CLANCY_TITLE_WATCHDOG=0 tells the watchdog to quit",
     },
 ];
 
@@ -186,6 +186,9 @@ pub(crate) mod script {
     pub(crate) const R15_SLOT: usize = 0x510;
     pub(crate) const RETURN_SLOT: usize = 0x518;
     pub(crate) const CALLED_FROM: usize = 0x3de2054;
+    /// The interpreter's entry (the `jmp` at +0x3de2540 lands here): where a mod's inline
+    /// detour of the interpreter is written (`script_vm::DETOUR_JUMP`).
+    pub(crate) const ENTRY: usize = 0x3de2550;
     /// The caller's seven pushes and 0x30, past the interpreter's return address.
     pub(crate) const WRAPPER_SLOT: usize = 0x588;
     pub(crate) const WRAPPER_RETURN: usize = 0x5188f;

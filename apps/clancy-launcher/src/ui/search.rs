@@ -20,13 +20,6 @@ pub(super) mod changed;
 /// The most results shown.
 const MAX_HITS: usize = 8;
 
-/// The pages, as `PAGES` has them.
-const HOME: usize = 0;
-const GRAPHICS: usize = 1;
-const CONTROLS: usize = 2;
-const MODS: usize = 3;
-const SUPPORT: usize = 4;
-
 /// What a row needs of this PC or of the choices to be drawn on its page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Need {
@@ -61,6 +54,12 @@ enum Need {
     DlssInt8,
     /// DLSS INT8's mode and frame generation: offered (RTX 20 and 30) and turned on.
     DlssInt8On,
+    /// The benchmark: clancy.exe has it.
+    Bench,
+    /// The benchmark's default scene: clancy.exe takes `--scene`.
+    BenchScene,
+    /// The automatic configuration after the benchmark: clancy.exe has it.
+    Autoconfig,
 }
 
 /// A row of a page: where it is (the page and the heading above it, a text key, none before the
@@ -104,32 +103,33 @@ const SECTIONS: &[(usize, &str, Need)] = &[
     (GRAPHICS, "grp_window", Need::Always),
     (GRAPHICS, "grp_frame", Need::Always),
     (GRAPHICS, "grp_aa", Need::Always),
+    (GRAPHICS, "grp_fg_tools", Need::Always),
     (GRAPHICS, "grp_memory", Need::Always),
     (GRAPHICS, "grp_ultra", Need::Always),
+    (GRAPHICS, "grp_rt", Need::Always),
+    (PERFORMANCE, "grp_bench", Need::Bench),
+    (PERFORMANCE, "grp_cache", Need::Always),
+    (PERFORMANCE, "grp_pipelines", Need::Always),
+    (PERFORMANCE, "grp_cpu", Need::Always),
+    (PERFORMANCE, "grp_debug", Need::Always),
     (CONTROLS, "grp_input", Need::Always),
+    (CONTROLS, "grp_mouse", Need::Always),
     (CONTROLS, "grp_keys", Need::Native),
     (CONTROLS, "grp_clancy_keys", Need::Caps),
-    (CONTROLS, "grp_mouse", Need::Always),
     (CONTROLS, "grp_pad", Need::Always),
-    (MODS, "grp_fg_tools", Need::Always),
+    (SAVES, "grp_saves", Need::Always),
+    (SAVES, "grp_weather", Need::Always),
     (MODS, "grp_native_keys", Need::Always),
     (MODS, "grp_mods", Need::Always),
-    (SUPPORT, "t_update", Need::Always),
-    (SUPPORT, "grp_launcher_lang", Need::Always),
+    (MODS, "grp_mod_catalog", Need::Always),
+    (MODS, "grp_store", Need::Always),
     (SUPPORT, "grp_files", Need::Always),
-    (SUPPORT, "grp_cache", Need::Always),
-    (SUPPORT, "grp_settings", Need::Always),
-    (SUPPORT, "grp_launcher", Need::Always),
-    (SUPPORT, "tab_advanced", Need::Always),
-    (SUPPORT, "grp_debug", Need::Always),
     (SUPPORT, "grp_audio", Need::Always),
-    (SUPPORT, "grp_weather", Need::Always),
-    (SUPPORT, "grp_rt", Need::Always),
-    (SUPPORT, "grp_pipelines", Need::Always),
-    (SUPPORT, "grp_cpu", Need::Always),
-    (SUPPORT, "grp_store", Need::Always),
     (SUPPORT, "grp_extra", Need::Always),
-    (SUPPORT, "donors_top", Need::Always),
+    (SETTINGS, "t_update", Need::Always),
+    (SETTINGS, "grp_settings", Need::Always),
+    (SETTINGS, "grp_launcher", Need::Always),
+    (SUPPORTERS, "donors_top", Need::Always),
 ];
 
 /// The rows of the pages, in the order they are drawn. The notes with `{0}` are searched without
@@ -161,7 +161,7 @@ const ROWS: &[Row] = &[
     row(GRAPHICS, "grp_window", "screen", "screen_note").sets("screen_size"),
     row(GRAPHICS, "grp_frame", "rate", "rate_note").sets("frame_rate"),
     row(GRAPHICS, "grp_frame", "vsync", "vsync_note").sets("vsync"),
-    row(GRAPHICS, "grp_frame", "pacing", "pacing_note").sets("even_pacing"),
+    row(GRAPHICS, "grp_frame", "pacing", "pacing_note").sets("frame_pacing"),
     row(GRAPHICS, "grp_frame", "hdr", "hdr_note").sets("hdr"),
     row(GRAPHICS, "grp_frame", "exposure", "exposure_note").sets("exposure"),
     row(GRAPHICS, "grp_aa", "upscaler", "upscaler_note").sets("upscaler"),
@@ -186,51 +186,55 @@ const ROWS: &[Row] = &[
     row(CONTROLS, "grp_pad", "triggers", "triggers_note").sets("ds_triggers"),
     row(CONTROLS, "grp_pad", "sdl", "sdl_note").sets("sdl_pads"),
     // Mods.
-    row(MODS, "grp_fg_tools", "os_title", "os_note"),
-    row(MODS, "grp_fg_tools", "mfg_title", "mfg_note"),
-    row_if(MODS, "grp_fg_tools", "int8_title", "int8_note", Need::DlssInt8).sets("dlss_int8"),
-    row_if(MODS, "grp_fg_tools", "int8_mode", "int8_mode_note", Need::DlssInt8On).sets("dlss_int8_mode"),
-    row_if(MODS, "grp_fg_tools", "int8_fg", "int8_fg_note", Need::DlssInt8On).sets("dlss_int8_fg"),
+    row(GRAPHICS, "grp_fg_tools", "os_title", "os_note"),
+    row(GRAPHICS, "grp_fg_tools", "mfg_title", "mfg_note"),
+    row_if(GRAPHICS, "grp_fg_tools", "int8_title", "int8_note", Need::DlssInt8).sets("dlss_int8"),
+    row_if(GRAPHICS, "grp_fg_tools", "int8_mode", "int8_mode_note", Need::DlssInt8On).sets("dlss_int8_mode"),
+    row_if(GRAPHICS, "grp_fg_tools", "int8_fg", "int8_fg_note", Need::DlssInt8On).sets("dlss_int8_fg"),
     row(MODS, "grp_native_keys", "native_keys", "native_keys_note").sets("native_keys"),
     row(MODS, "grp_mods", "mods_load", "mods_load_note").sets("mods"),
     row(MODS, "grp_mods", "mods_folders", "mods_folders_note"),
     // Support, with the advanced options: the version and its updates first.
-    row(SUPPORT, "t_update", "upd_installed", ""),
-    row(SUPPORT, "t_update", "upd_versions", "upd_versions_note"),
-    row_if(SUPPORT, "t_update", "upd_back", "upd_back_note", Need::Prev),
-    row(SUPPORT, "t_update", "upd_tests", "upd_tests_note").sets("update_tests"),
-    row(SUPPORT, "grp_launcher_lang", "lang_title", "lang_tip"),
-    row(SUPPORT, "grp_files", "save_backup", "save_backup_note").sets("save_backup"),
-    row(SUPPORT, "grp_files", "data_folder", "data_folder_note"),
+    row(SETTINGS, "t_update", "upd_installed", ""),
+    row(SETTINGS, "t_update", "upd_versions", "upd_versions_note"),
+    row_if(SETTINGS, "t_update", "upd_back", "upd_back_note", Need::Prev),
+    row(SETTINGS, "t_update", "upd_tests", "upd_tests_note").sets("update_tests"),
+    row(SETTINGS, "grp_launcher", "lang_title", "lang_tip"),
+    row(SAVES, "grp_saves", "save_backup", "save_backup_note").sets("save_backup"),
+    row(SAVES, "grp_saves", "data_folder", "data_folder_note"),
     row(SUPPORT, "grp_files", "mem_check", "mem_check_note").sets("memory_check"),
     row(SUPPORT, "grp_files", "t_logs", "t_logs_note"),
     row(SUPPORT, "grp_files", "t_zip", "t_zip_note"),
-    row(SUPPORT, "grp_files", "t_saves", "t_saves_note"),
-    row_if(SUPPORT, "grp_files", "csave", "csave_note", Need::SaveImport),
-    row(SUPPORT, "grp_cache", "t_cache", "t_cache_note"),
-    row(SUPPORT, "grp_cache", "t_prepare", "t_prepare_note"),
-    row(SUPPORT, "grp_cache", "prepare_auto", "prepare_auto_note").sets("prepare_auto"),
-    row(SUPPORT, "grp_cache", "cache_folder", "cache_folder_note"),
-    row(SUPPORT, "grp_cache", "t_tdr", "t_tdr_note"),
-    row(SUPPORT, "grp_settings", "t_share", "t_share_note"),
-    row(SUPPORT, "grp_launcher", "close_on_play", "").sets("close_on_play"),
-    row(SUPPORT, "grp_launcher", "t_reset", "t_reset_note"),
-    row(SUPPORT, "grp_launcher", "t_reset_game", "t_reset_game_note"),
-    row(SUPPORT, "grp_launcher", "t_page", "t_page_note"),
-    row(SUPPORT, "grp_launcher", "t_donate", "t_donate_note"),
-    row(SUPPORT, "grp_debug", "perf", "perf_note").sets("perf_panel"),
-    row(SUPPORT, "grp_debug", "metrics", "metrics_note").sets("metrics"),
+    row(SAVES, "grp_saves", "t_saves", "t_saves_note"),
+    row_if(SAVES, "grp_saves", "csave", "csave_note", Need::SaveImport),
+    row_if(PERFORMANCE, "grp_bench", "bench_scene", "bench_scene_note", Need::BenchScene).sets("bench_scene"),
+    row_if(PERFORMANCE, "grp_bench", "bench_target", "bench_target_note", Need::Autoconfig).sets("bench_target"),
+    row_if(PERFORMANCE, "grp_bench", "t_bench", "t_bench_note", Need::Bench),
+    row(PERFORMANCE, "grp_cache", "t_cache", "t_cache_note"),
+    row(PERFORMANCE, "grp_cache", "t_prepare", "t_prepare_note"),
+    row(PERFORMANCE, "grp_cache", "prepare_auto", "prepare_auto_note").sets("prepare_auto"),
+    row(PERFORMANCE, "grp_cache", "cache_folder", "cache_folder_note"),
+    row(SUPPORT, "grp_files", "t_tdr", "t_tdr_note"),
+    row(SETTINGS, "grp_settings", "t_share", "t_share_note"),
+    row(SETTINGS, "grp_launcher", "close_on_play", "").sets("close_on_play"),
+    row(SETTINGS, "grp_launcher", "t_reset", "t_reset_note"),
+    row(SETTINGS, "grp_launcher", "t_reset_game", "t_reset_game_note"),
+    row(SETTINGS, "grp_launcher", "t_page", "t_page_note"),
+    row(SETTINGS, "grp_launcher", "tab_supporters", "sub_supporters"),
+    row(SUPPORTERS, "", "t_donate", "t_donate_note"),
+    row(PERFORMANCE, "grp_debug", "perf", "perf_note").sets("perf_panel"),
+    row(PERFORMANCE, "grp_debug", "metrics", "metrics_note").sets("metrics"),
     row(SUPPORT, "grp_audio", "audio_lock", "audio_lock_note").sets("audio_lock"),
-    row(SUPPORT, "grp_weather", "weather", "weather_note").sets("weather_fix"),
-    row(SUPPORT, "grp_rt", "rt_omm", "rt_omm_note").sets("rt_omm"),
-    row(SUPPORT, "grp_pipelines", "all_pipes", "all_pipes_note").sets("pipelines_all"),
-    row(SUPPORT, "grp_pipelines", "wait", "wait_note").sets("pipeline_wait"),
-    row_if(SUPPORT, "grp_pipelines", "shader_threads", "shader_threads_note", Need::ShaderThreads).sets("shader_threads"),
-    row(SUPPORT, "grp_cpu", "prio", "prio_note").sets("priority"),
-    row(SUPPORT, "grp_cpu", "mmcss", "mmcss_note").sets("mmcss"),
-    row(SUPPORT, "grp_store", "store_ultimate", "store_ultimate_note").sets("store_ultimate"),
-    row(SUPPORT, "grp_store", "store_vice_city", "store_vice_city_note").sets("store_vice_city"),
-    row(SUPPORT, "grp_store", "store_owned_title", "store_owned_note"),
+    row(SAVES, "grp_weather", "weather", "weather_note").sets("weather_fix"),
+    row(GRAPHICS, "grp_rt", "rt_omm", "rt_omm_note").sets("rt_omm"),
+    row(PERFORMANCE, "grp_pipelines", "all_pipes", "all_pipes_note").sets("pipelines_all"),
+    row(PERFORMANCE, "grp_pipelines", "wait", "wait_note").sets("pipeline_wait"),
+    row_if(PERFORMANCE, "grp_pipelines", "shader_threads", "shader_threads_note", Need::ShaderThreads).sets("shader_threads"),
+    row(PERFORMANCE, "grp_cpu", "prio", "prio_note").sets("priority"),
+    row(PERFORMANCE, "grp_cpu", "mmcss", "mmcss_note").sets("mmcss"),
+    row(MODS, "grp_store", "store_ultimate", "store_ultimate_note").sets("store_ultimate"),
+    row(MODS, "grp_store", "store_vice_city", "store_vice_city_note").sets("store_vice_city"),
+    row(MODS, "grp_store", "store_owned_title", "store_owned_note"),
     row(SUPPORT, "grp_extra", "extra_title", "extra"),
 ];
 
@@ -288,6 +292,8 @@ pub(super) struct Item {
     kind: Target,
     open: Open,
     source: Source,
+    /// The sub-tab of its page it is on ([`part_of`]).
+    part: Option<usize>,
     /// The title, the place, the note and the rest of the note, folded ([`hay`]), and the labels of
     /// the row's choices (a list or pills), folded the same way and run together (empty for a row
     /// with none).
@@ -309,6 +315,7 @@ impl Item {
             kind: Target::Row,
             open: Open::Nothing,
             source: Source::None,
+            part: None,
             t_n: hay(title),
             n_n: hay(note),
             m_n: hay(more),
@@ -326,6 +333,12 @@ impl Item {
 
     fn under(mut self, section: &str) -> Item {
         self.section = section.to_owned();
+        self
+    }
+
+    /// On the sub-tab of its page that holds the heading `key` ([`part_of`]).
+    fn in_part(mut self, key: &str) -> Item {
+        self.part = part_of(self.page, key);
         self
     }
 
@@ -510,6 +523,24 @@ fn announce(ui: &mut egui::Ui, words: String, space: f32) {
     });
 }
 
+/// The sub-tab of `page` that holds the heading `section` (a text key); none for a page without, or
+/// for what every sub-tab shows (Graphics' profile).
+fn part_of(page: usize, section: &str) -> Option<usize> {
+    Some(match (page, section) {
+        (GRAPHICS, "grp_window" | "grp_frame") => PART_IMAGE,
+        (GRAPHICS, "grp_aa" | "grp_fg_tools") => PART_UPSCALING,
+        (GRAPHICS, "grp_memory" | "grp_ultra" | "grp_distance" | "grp_population" | "grp_rt") => PART_QUALITY,
+        (GRAPHICS, "grp_game_options") => PART_MORE,
+        (CONTROLS, "grp_input" | "grp_mouse" | "grp_game_controls") => PART_GENERAL,
+        (CONTROLS, "grp_keys" | "grp_clancy_keys") => PART_KEYS,
+        (CONTROLS, "grp_pad") => PART_GAMEPAD,
+        (MODS, "grp_mods") => PART_INSTALLED,
+        (MODS, "grp_mod_catalog") => PART_CATALOG,
+        (MODS, "grp_native_keys" | "grp_store") => PART_EXTRAS,
+        _ => return None,
+    })
+}
+
 /// The heading's own `Open` (Home's Status is a group that has to be opened).
 fn open_of(section: &str) -> Open {
     if section == "grp_status" { Open::Status } else { Open::Nothing }
@@ -544,6 +575,10 @@ impl App {
             // As the Mods page draws DLSS INT8.
             Need::DlssInt8 => self.int8_offer() != dlssint8::Offer::Hidden,
             Need::DlssInt8On => self.int8_offer() == dlssint8::Offer::Here && self.s.on(dlssint8::KEY),
+            // As the Performance page draws the benchmark.
+            Need::Bench => self.has_cap(caps::BENCHMARK),
+            Need::BenchScene => self.has_cap_at(caps::BENCHMARK, 2),
+            Need::Autoconfig => self.has_cap(caps::BENCHMARK) && self.has_cap(caps::AUTOCONFIG),
         }
     }
 
@@ -571,7 +606,7 @@ impl App {
         }
         for &(page, key, need) in SECTIONS {
             if needs(need) {
-                items.push(Item::new(page, self.t(key), page_name(page).to_owned(), "", "").of_kind(Target::Heading).opening(open_of(key)));
+                items.push(Item::new(page, self.t(key), page_name(page).to_owned(), "", "").of_kind(Target::Heading).opening(open_of(key)).in_part(key));
             }
         }
         for r in ROWS {
@@ -582,12 +617,12 @@ impl App {
             let note = if r.note.is_empty() { String::new() } else { plain(self.t(r.note)) };
             let more = plain(self.more_of(r.note));
             let source = if r.setting.is_empty() { Source::None } else { Source::Setting(r.setting) };
-            items.push(Item::new(r.page, self.t(r.title), path(r.page, section), &note, &more).under(section).opening(open_of(r.section)).of(source).choosing(&self.picks_of(r.setting)));
+            items.push(Item::new(r.page, self.t(r.title), path(r.page, section), &note, &more).under(section).opening(open_of(r.section)).of(source).choosing(&self.picks_of(r.setting)).in_part(r.section));
         }
         if needs(Need::Native) {
             let section = self.t("grp_keys");
             for f in &keymap::FUNCTIONS {
-                items.push(Item::new(CONTROLS, self.t(&format!("kb_{}", f.id)), path(CONTROLS, section), "", "").under(section));
+                items.push(Item::new(CONTROLS, self.t(&format!("kb_{}", f.id)), path(CONTROLS, section), "", "").under(section).in_part("grp_keys"));
             }
         }
         // Clancy's keys: each action of the catalogue, by its name and help in the launcher's language.
@@ -597,18 +632,19 @@ impl App {
             let section = self.t("grp_clancy_keys");
             for b in &cat.bindings {
                 let (note, rest) = first_sentence(&b.help);
-                items.push(Item::new(CONTROLS, &b.name, path(CONTROLS, section), note, rest).under(section));
+                items.push(Item::new(CONTROLS, &b.name, path(CONTROLS, section), note, rest).under(section).in_part("grp_clancy_keys"));
             }
         }
         // F10's options, by its tabs; those the launcher's own pages choose are left out, as on its pages.
         if let Some((lang, Some(cat))) = &self.opts.cat
             && *lang == self.lang
         {
-            let managed = options::managed(&self.s);
+            let managed = self.f10_hidden();
             let mut any = [false; 2];
             for (n, tab) in cat.tabs.iter().enumerate() {
                 let controls = tab.id == CONTROLS_TAB;
-                let (page, head) = if controls { (CONTROLS, self.t("grp_game_controls")) } else { (GRAPHICS, self.t("grp_game_options")) };
+                let (page, key) = if controls { (CONTROLS, "grp_game_controls") } else { (GRAPHICS, "grp_game_options") };
+                let head = self.t(key);
                 let sub = if controls { path(page, head) } else { format!("{} \u{203A} {}", path(page, head), tab.name) };
                 for opt in tab.sections.iter().flat_map(|s| &s.opts).filter(|o| shown_in_f10(&managed, o)) {
                     any[usize::from(controls)] = true;
@@ -618,14 +654,15 @@ impl App {
                             .under(head)
                             .opening(if controls { Open::Nothing } else { Open::Tab(n) })
                             .of(Source::Game(opt.store, opt.key.clone()))
-                            .choosing(&game_picks(opt)),
+                            .choosing(&game_picks(opt))
+                            .in_part(key),
                     );
                 }
             }
             for (controls, on) in [(false, any[0]), (true, any[1])] {
                 if on {
-                    let (page, head) = if controls { (CONTROLS, self.t("grp_game_controls")) } else { (GRAPHICS, self.t("grp_game_options")) };
-                    items.push(Item::new(page, head, page_name(page).to_owned(), "", "").of_kind(Target::Heading));
+                    let (page, key) = if controls { (CONTROLS, "grp_game_controls") } else { (GRAPHICS, "grp_game_options") };
+                    items.push(Item::new(page, self.t(key), page_name(page).to_owned(), "", "").of_kind(Target::Heading).in_part(key));
                 }
             }
             // Graphics' distances and crowd, which are F10 options drawn as rows of their own.
@@ -636,13 +673,14 @@ impl App {
                 let head = self.t(section);
                 if !heads.contains(&section) {
                     heads.push(section);
-                    items.push(Item::new(GRAPHICS, head, page_name(GRAPHICS).to_owned(), "", "").of_kind(Target::Heading));
+                    items.push(Item::new(GRAPHICS, head, page_name(GRAPHICS).to_owned(), "", "").of_kind(Target::Heading).in_part(section));
                 }
                 items.push(
                     Item::new(GRAPHICS, self.t(title), path(GRAPHICS, head), &plain(self.t(note)), &plain(self.more_of(note)))
                         .under(head)
                         .of(Source::Game(opt.store, opt.key.clone()))
-                        .choosing(&game_picks(opt)),
+                        .choosing(&game_picks(opt))
+                        .in_part(section),
                 );
             }
         }
@@ -704,6 +742,9 @@ impl App {
     /// where the page scrolls to and lights ([`seek`]).
     fn go(&mut self, ctx: &egui::Context, item: &Item) {
         self.page = item.page;
+        if let Some(part) = item.part {
+            self.subs[item.page] = part;
+        }
         match item.open {
             Open::Nothing => {}
             Open::Status => self.status_open = true,
@@ -1037,7 +1078,7 @@ mod tests {
         // By its note too ("refresh" is in V-Sync's note), and a word of the note's tip.
         assert!(rank(&items, "refresh", 8).iter().any(|&i| items[i].title == app.t("vsync")));
         let advanced = rank(&items, app.t("prio"), 8);
-        assert_eq!(items[advanced[0]].page, SUPPORT);
+        assert_eq!(items[advanced[0]].page, PERFORMANCE);
         // The pages and the headings are entries too.
         assert!(items.iter().any(|i| i.kind == Target::Page && i.page == MODS));
         assert!(items.iter().any(|i| i.kind == Target::Heading && i.title == app.t("grp_status")));
@@ -1241,15 +1282,22 @@ mod tests {
         // An older clancy.exe: Clancy's keys' heading (with its word to update), no row.
         app.caps = Some(crate::caps::Caps::default());
         assert!(app.search_items().iter().any(|i| i.kind == Target::Heading && i.title == app.t("grp_clancy_keys")));
-        assert!(!has(&app, CONTROLS, app.t("ck_profile")) && !has(&app, SUPPORT, app.t("shader_threads")));
+        assert!(!has(&app, CONTROLS, app.t("ck_profile")) && !has(&app, PERFORMANCE, app.t("shader_threads")));
         pages_match_the_index(&mut app, &ctx);
         // This one: the layout, every action, the cores.
         app.caps = Some(crate::caps::Caps::parse("shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\n"));
         super::super::page_controls::tests::with_keys(&mut app);
-        assert!(has(&app, CONTROLS, app.t("ck_profile")) && has(&app, CONTROLS, "Crouch") && has(&app, SUPPORT, app.t("shader_threads")));
+        assert!(has(&app, CONTROLS, app.t("ck_profile")) && has(&app, CONTROLS, "Crouch") && has(&app, PERFORMANCE, app.t("shader_threads")));
         let crouch = row_of(&app.search_items(), "Crouch").clone();
         assert_eq!(crouch.section, app.t("grp_clancy_keys"));
         assert!(rank(&app.search_items(), "take cover", 8).iter().any(|&i| app.search_items()[i].title == "Crouch"));
+        pages_match_the_index(&mut app, &ctx);
+        // The benchmark: its run alone with version 1, its scene with 2, its target with autoconfig.
+        app.caps = Some(crate::caps::Caps::parse("benchmark\t1\n"));
+        assert!(has(&app, PERFORMANCE, app.t("t_bench")) && !has(&app, PERFORMANCE, app.t("bench_scene")) && !has(&app, PERFORMANCE, app.t("bench_target")));
+        pages_match_the_index(&mut app, &ctx);
+        app.caps = Some(crate::caps::Caps::parse("benchmark\t2\nautoconfig\t1\n"));
+        assert!(has(&app, PERFORMANCE, app.t("bench_scene")) && has(&app, PERFORMANCE, app.t("bench_target")));
         pages_match_the_index(&mut app, &ctx);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1259,36 +1307,43 @@ mod tests {
     fn pages_match_the_index(app: &mut App, ctx: &egui::Context) {
         let all = app.items_with(&|_| true);
         let here = app.search_items();
-        type Draw = fn(&mut App, &mut egui::Ui);
-        let pages: [(usize, Draw); 5] =
-            [(HOME, App::page_home), (GRAPHICS, App::page_graphics), (CONTROLS, App::page_controls), (MODS, App::page_game_mods), (SUPPORT, App::page_support)];
-        for (page, draw) in pages {
-            ctx.data_mut(|d| d.remove_temp::<Vec<(bool, String)>>(drawn_id()));
-            let input = egui::RawInput { screen_rect: Some(size()), ..Default::default() };
-            let mut out = ctx.run_ui(input, |ui| draw(&mut *app, ui));
-            out.textures_delta.clear();
-            let drawn = ctx.data(|d| d.get_temp::<Vec<(bool, String)>>(drawn_id())).unwrap_or_default();
-            // Each row with the last heading drawn before it.
-            let mut section = String::new();
-            let mut rows: Vec<(String, String)> = Vec::new();
-            for (heading, title) in drawn {
-                if heading {
-                    section = title;
-                } else {
-                    rows.push((section.clone(), title));
+        let before = app.subs;
+        for page in 0..PAGES.len() {
+            // Each sub-tab drawn, the rows of each with it.
+            let mut rows: Vec<(String, String, Option<usize>)> = Vec::new();
+            let parts = parts_of(page).len();
+            for part in 0..parts.max(1) {
+                app.subs[page] = part;
+                app.page = page;
+                ctx.data_mut(|d| d.remove_temp::<Vec<(bool, String)>>(drawn_id()));
+                let input = egui::RawInput { screen_rect: Some(size()), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| app.draw_page(ui));
+                out.textures_delta.clear();
+                let drawn = ctx.data(|d| d.get_temp::<Vec<(bool, String)>>(drawn_id())).unwrap_or_default();
+                // Each row with the last heading drawn before it.
+                let mut section = String::new();
+                for (heading, title) in drawn {
+                    if heading {
+                        section = title;
+                    } else {
+                        rows.push((section.clone(), title, (parts > 0).then_some(part)));
+                    }
                 }
             }
             assert!(!rows.is_empty(), "page {page} drew no row that the search knows");
-            for (section, title) in &rows {
+            // A row every sub-tab draws (Graphics' profile) is on none in particular.
+            let on = |item: &Item, part: Option<usize>| item.part.is_none() || item.part == part;
+            for (section, title, part) in &rows {
                 assert!(
-                    all.iter().any(|i| i.kind == Target::Row && i.page == page && i.title == *title && i.section == *section),
-                    "page {page}: \"{title}\" under {section:?} is drawn and not in the index"
+                    all.iter().any(|i| i.kind == Target::Row && i.page == page && i.title == *title && i.section == *section && on(i, *part)),
+                    "page {page}, sub-tab {part:?}: \"{title}\" under {section:?} is drawn and not in the index there"
                 );
             }
             for item in here.iter().filter(|i| i.kind == Target::Row && i.page == page) {
-                assert!(rows.iter().any(|(s, t)| *t == item.title && *s == item.section), "page {page}: \"{}\" is in the index and not drawn", item.title);
+                assert!(rows.iter().any(|(s, t, p)| *t == item.title && *s == item.section && on(item, *p)), "page {page}: \"{}\" is in the index and not drawn", item.title);
             }
         }
+        app.subs = before;
     }
 
     /// DLSS INT8 is in the index where the Mods page draws it: its switch on an NVIDIA RTX 20 or 30
@@ -1298,7 +1353,7 @@ mod tests {
     fn dlss_int8_is_in_the_index_as_the_mods_page_draws_it() {
         let (dir, mut app, ctx) = window("pages-int8");
         app.status_open = true;
-        let has = |app: &App, key: &str| app.search_items().iter().any(|i| i.kind == Target::Row && i.page == MODS && i.title == app.t(key));
+        let has = |app: &App, key: &str| app.search_items().iter().any(|i| i.kind == Target::Row && i.page == GRAPHICS && i.title == app.t(key));
         let all = crate::caps::Caps::parse("dlss_int8\t1\n");
         for (gpu, caps, row, more) in [
             ("NVIDIA GeForce RTX 3060", true, true, true),
@@ -1333,7 +1388,7 @@ mod tests {
     fn the_back_row_is_in_the_index_only_with_a_version_of_before() {
         let (dir, mut app, _ctx) = window("back-row");
         app.root.version = "1.9.9".to_owned();
-        let has = |app: &App, key: &str| app.search_items().iter().any(|i| i.kind == Target::Row && i.page == SUPPORT && i.title == app.t(key));
+        let has = |app: &App, key: &str| app.search_items().iter().any(|i| i.kind == Target::Row && i.page == SETTINGS && i.title == app.t(key));
         assert!(has(&app, "upd_versions") && !has(&app, "upd_back"));
         app.s.set("prev_version", "1.9.8");
         assert!(has(&app, "upd_back"));
@@ -1366,7 +1421,7 @@ mod tests {
         app.status_open = true;
         let items = app.search_items();
         let row = row_of(&items, app.t("prepare_auto"));
-        assert_eq!((row.page, row.section.as_str()), (SUPPORT, app.t("grp_cache")));
+        assert_eq!((row.page, row.section.as_str()), (PERFORMANCE, app.t("grp_cache")));
         assert_eq!(row.source, Source::Setting("prepare_auto"));
         assert!(finds(&app, "prepare shaders update", app.t("prepare_auto")));
         // Drawn by Support whether on or off.
@@ -1488,7 +1543,7 @@ mod tests {
 
     /// A row that is a list or pills is found by the words of its choices, as its page shows them:
     /// `borderless` and `fullscreen` reach Window mode, `dlss` the Upscaler on an NVIDIA card and not
-    /// on another (its page has no DLSS there), in the window's language.
+    /// on another (its page has no DLSS there), `fsr` the other way round, in the window's language.
     #[test]
     fn a_row_is_found_by_the_words_of_its_choices() {
         let (dir, mut app, _ctx) = window("choices");
@@ -1499,12 +1554,13 @@ mod tests {
         let items = app.search_items();
         let hdr = &items[rank(&items, "hdr", MAX_HITS)[0]];
         assert_eq!((hdr.kind, hdr.title.as_str()), (Target::Row, app.t("hdr")));
-        // NVIDIA: DLSS is among the Upscaler's choices and the frame generation's; FSR too, as the page has it.
+        // NVIDIA: DLSS is among the Upscaler's choices and the frame generation's; FSR is not, as the
+        // page has it not there (2.0).
         app.has_nvidia = true;
         assert!(finds(&app, "dlss", app.t("upscaler")));
         assert!(finds(&app, "dlss quality", app.t("upscaler")));
         assert!(finds(&app, "dlss", app.t("framegen")));
-        assert!(finds(&app, "fsr", app.t("upscaler")));
+        assert!(!finds(&app, "fsr balanced", app.t("upscaler")));
         // Another card: no DLSS in the page, so none in the search; FSR is.
         app.has_nvidia = false;
         assert!(!finds(&app, "dlss", app.t("upscaler")));

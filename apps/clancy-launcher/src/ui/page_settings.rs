@@ -1,46 +1,20 @@
-//! The Tools page.
+//! The Settings page (the side bar's gear): the updates, the launcher's language, its choices as a
+//! file, and this launcher.
 
 use super::*;
 
 impl App {
-    /// Windows' GPU timeout: how long a card may take before Windows resets it (the run then
-    /// ends with a device removal), read from the registry; raised to 10 s, or back to Windows'
-    /// own, by `clancy.exe tdr` run as Administrator.
-    pub(super) fn tdr_card(&mut self, ui: &mut egui::Ui, bw: f32) {
-        let now = *self.tdr.0.get_or_insert_with(paths::tdr_delay);
-        let note = fmt(self.t("t_tdr_note"), &[&now.unwrap_or(2).to_string()]);
-        let busy = self.tdr.1.is_some();
-        let mut run: Option<&'static str> = None;
-        card_help(ui, self.t("t_tdr"), Help { note: &note, more: self.more_of("t_tdr_note"), link: None }, None, |ui| {
-            ui.add_enabled_ui(!busy && now.is_none_or(|s| s < 10), |ui| {
-                if button(ui, self.t("b_tdr_raise"), false, bw, 32.0).clicked() {
-                    run = Some("tdr --delay 10");
-                }
-            });
-            if now.is_some() {
-                ui.add_enabled_ui(!busy, |ui| {
-                    if button(ui, self.t("b_tdr_reset"), false, bw, 32.0).clicked() {
-                        run = Some("tdr --reset");
-                    }
-                });
-            }
-        });
-        if let (Some(args), Some(layer)) = (run, &self.root.layer) {
-            let exe = layer.exe.clone();
-            let (tx, rx) = channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(paths::run_elevated(&exe, args));
-            });
-            self.tdr.1 = Some(rx);
-        } else if run.is_some() {
-            self.say(self.t("m_no_layer"), Kind::Warning);
-        }
+    pub(super) fn page_settings(&mut self, ui: &mut egui::Ui) {
+        // The version and its updates first: where a player comes to see which one this is, and
+        // to look for a newer one.
+        self.update_section(ui);
+        self.launcher_groups(ui);
     }
 
-    /// Support's top: the version installed, what the last look for a newer one found and when,
+    /// Settings' top: the version installed, what the last look for a newer one found and when,
     /// and the button to look now (with a new one found, its notes and its update), then the test
     /// channel's switch. It shows the state and the action; Home keeps its own card for a new
-    /// version, and the red dot of the side bar leads there.
+    /// version, and the red dots of the side bar lead to both.
     pub(super) fn update_section(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("t_update"), true);
         let title = self.t("upd_installed");
@@ -72,52 +46,91 @@ impl App {
         let prev = self.prev_version();
         let ready = self.root.packaged && self.task.is_none() && self.running.1.is_empty();
         let (mut others, mut back): (Option<egui::Response>, Option<egui::Response>) = (None, None);
+        let mut clean = false;
         let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_LG)).inner_margin(egui::Margin::symmetric(SP_LG as i8, SP_MD as i8));
         let card = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // The version installed, large, and under it what it is and what the last look found
+            // (a new one has its own line below); Check now at the right.
             egui::Sides::new().shrink_left().spacing(SP_XL).show(
                 ui,
                 |ui| {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = SP_XS;
-                        // Lines of their own height (a row is a control's, CTL_H, at the least).
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         ui.spacing_mut().interact_size.y = 0.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = SP_SM;
-                            ui.label(RichText::new(title).font(desc()).color(c::SUB));
-                            ui.label(RichText::new(&version).font(cond(18.0)).color(c::TEXT));
-                        });
+                        ui.label(RichText::new(&version).font(cond(20.0)).color(c::TEXT));
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = SP_MD;
-                            let font = if matches!(self.check, Check::New(_)) { strong() } else { desc() };
-                            ui.add(egui::Label::new(RichText::new(&state).font(font).color(ink)).wrap());
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let mut said = vec![(title.to_owned(), c::SUB)];
+                            if !matches!(self.check, Check::New(_)) {
+                                said.push((state.clone(), ink));
+                            }
                             if let Some(ago) = &ago {
-                                ui.add(egui::Label::new(RichText::new(ago).font(desc()).color(c::SUB)).wrap());
+                                said.push((ago.clone(), c::SUB));
+                            }
+                            for (n, (words, color)) in said.iter().enumerate() {
+                                if n > 0 {
+                                    ui.label(RichText::new("  \u{b7}  ").font(desc()).color(c::DIM));
+                                }
+                                ui.add(egui::Label::new(RichText::new(words).font(desc()).color(*color)).wrap());
                             }
                         });
                     });
                 },
                 |ui| {
-                    check = ui.add_enabled_ui(can, |ui| button(ui, self.t("b_check"), false, 120.0, CTL_H)).inner.clicked();
+                    check = ui.add_enabled_ui(can, |ui| button(ui, self.t("b_check"), false, 0.0, CTL_H_SM)).inner.clicked();
                 },
             );
-            // A new version: what to do about it, under the words.
+            // A new version: its own line, as Home's strip: a dot and its words, its notes and its
+            // update at the right (the update rightmost, the one red).
             if let Some((label, _)) = &new {
                 ui.add_space(SP_MD);
-                // Wrapping: in a narrow window, or a language with long words, the second button goes under.
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = SP_SM;
-                    update = ui.add_enabled_ui(self.task.is_none(), |ui| button(ui, label, true, 120.0, CTL_H)).inner.on_hover_text(self.t("home_upd_note")).clicked();
-                    notes = button(ui, self.t("b_notes"), false, 120.0, CTL_H).clicked();
-                });
+                ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top().round() - 0.5, Stroke::new(1.0, c::CARD_LINE));
+                ui.add_space(SP_MD);
+                let words = |ui: &mut egui::Ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, CTL_H_SM), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.5, c::ACCENT);
+                        ui.add(egui::Label::new(RichText::new(&state).font(strong()).color(c::TEXT)).wrap());
+                    });
+                };
+                let pad = 2.0 * ui.spacing().button_padding.x;
+                let buttons = text_width(ui, label, strong()) + text_width(ui, self.t("b_notes"), strong()) + 2.0 * pad + SP_SM;
+                let busy = self.task.is_some();
+                if ui.available_width() - buttons - SP_MD >= 220.0 {
+                    egui::Sides::new().shrink_left().spacing(SP_MD).show(ui, words, |ui| {
+                        // Right to left: the update rightmost.
+                        update = ui.add_enabled_ui(!busy, |ui| button(ui, label, true, 0.0, CTL_H_SM)).inner.on_hover_text(self.t("home_upd_note")).clicked();
+                        notes = button(ui, self.t("b_notes"), false, 0.0, CTL_H_SM).clicked();
+                    });
+                } else {
+                    // Too narrow for the words beside the buttons: the buttons under them.
+                    words(ui);
+                    ui.add_space(SP_SM);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = SP_SM;
+                        update = ui.add_enabled_ui(!busy, |ui| button(ui, label, true, 0.0, CTL_H_SM)).inner.on_hover_text(self.t("home_upd_note")).clicked();
+                        notes = button(ui, self.t("b_notes"), false, 0.0, CTL_H_SM).clicked();
+                    });
+                }
             }
+            // The other versions and the one of before: rarely wanted, links under a line, not buttons.
+            ui.add_space(SP_MD);
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top().round() - 0.5, Stroke::new(1.0, c::CARD_LINE));
             ui.add_space(SP_SM);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = SP_SM;
+                ui.spacing_mut().item_spacing.x = SP_LG;
                 let label = self.t(if self.versions.open { "b_versions_hide" } else { "b_versions" });
-                others = Some(ui.add_enabled_ui(self.root.packaged, |ui| button(ui, label, false, 120.0, CTL_H_SM)).inner.on_hover_text(self.t("upd_versions_note")));
+                others = Some(ui.add_enabled_ui(self.root.packaged, |ui| quiet_link(ui, label)).inner.on_hover_text(self.t("upd_versions_note")));
                 if let Some(v) = &prev {
-                    back = Some(ui.add_enabled_ui(ready, |ui| button(ui, &fmt(self.t("b_back_to"), &[v]), false, 120.0, CTL_H_SM)).inner.on_hover_text(self.t("upd_back_note")));
+                    back = Some(ui.add_enabled_ui(ready, |ui| quiet_link(ui, &fmt(self.t("b_back_to"), &[v]))).inner.on_hover_text(self.t("upd_back_note")));
+                }
+                // A new version installed clean instead of over the folder (the update above is the usual way).
+                if new.is_some() {
+                    // While its size is asked of the server: said, and not clicked again.
+                    let asking = self.clean_size_rx.is_some();
+                    let words = self.t(if asking { "b_clean_checking" } else { "b_clean_update" });
+                    clean = ui.add_enabled_ui(ready && self.root.packaged && !asking, |ui| quiet_link(ui, words)).inner.on_hover_text(self.t("upd_clean_note")).clicked();
                 }
             });
         });
@@ -150,12 +163,15 @@ impl App {
         if update {
             self.on_update();
         }
+        if clean {
+            self.on_clean_update();
+        }
         if notes && let Some((_, url)) = &new {
             paths::open(url);
         }
     }
 
-    /// Support's "Other versions", under the version card: the published versions, newest first,
+    /// Settings' "Other versions", under the version card: the published versions, newest first,
     /// each with its day, "test" for a test build and the one installed marked, and what it offers
     /// (the update, going back to it, installing it again). Test builds show with the test channel
     /// on. The list is read when it opens and kept ten minutes (GitHub's API allows few reads).
@@ -232,7 +248,18 @@ impl App {
                                     let r = ui.add_enabled_ui(ready, |ui| button(ui, self.t(key), primary, 110.0, CTL_H_SM)).inner;
                                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, &spoken));
                                     if r.clicked() {
-                                        pick = Some(l.clone());
+                                        pick = Some((l.clone(), false));
+                                    }
+                                    // A newer one may be installed clean too (left of its update, plain).
+                                    if *act == update::Act::Update {
+                                        #[cfg(test)]
+                                        ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<(String, &'static str)>>(versions_drawn_id()).push((version.clone(), "b_ver_clean")));
+                                        let spoken = fmt(self.t("b_ver_clean_v"), &[&l.release.version_text()]);
+                                        let c = ui.add_enabled_ui(ready, |ui| button(ui, self.t("b_ver_clean"), false, 0.0, CTL_H_SM)).inner.on_hover_text(self.t("upd_clean_note"));
+                                        c.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, &spoken));
+                                        if c.clicked() {
+                                            pick = Some((l.clone(), true));
+                                        }
                                     }
                                 },
                             );
@@ -245,121 +272,15 @@ impl App {
             self.versions.error = None;
             self.load_versions();
         }
-        if let Some(l) = pick {
-            self.ask_version(&l);
+        if let Some((l, clean)) = pick {
+            self.ask_version_as(&l, clean);
         }
     }
 
-    pub(super) fn page_tools(&mut self, ui: &mut egui::Ui) {
-        let keys = ["b_open", "b_zip", "b_clear", "b_clear_old", "b_report", "b_reset", "b_import", "b_set_export", "b_set_import", "b_tdr_raise", "b_tdr_reset", "b_donate", "donate_kofi", "b_pix_copy"];
-        let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(120.0, f32::max);
-        let layer = self.root.layer.clone();
-        // The game's last crash, with what to try for its kind and the report.
-        if self.last_crash.as_ref().is_none_or(|(read, _)| read.elapsed() >= std::time::Duration::from_secs(3)) {
-            self.last_crash = Some((std::time::Instant::now(), services::last_crash(layer.as_ref())));
-        }
-        let crash = self.last_crash.as_ref().and_then(|(_, crash)| crash.clone());
-        if let Some(crash) = crash {
-            head(ui, self.t("grp_crash"), false);
-            let when = paths::local_time(crash.when);
-            let mut what = crash.what.clone();
-            if what.chars().count() > 160 {
-                what = what.chars().take(160).collect::<String>() + "...";
-            }
-            let note = format!("{when}: {what}\n\n{}", self.t(services::crash_hint(&crash.what)));
-            let mut report = false;
-            card(ui, self.t("t_last_crash"), &note, true, |ui| {
-                report = button(ui, self.t("b_report"), false, bw, 32.0).clicked();
-            });
-            if report {
-                // What the log holds at the click, not what the page showed a moment ago.
-                let crash = services::last_crash(layer.as_ref()).unwrap_or(crash);
-                let when = paths::local_time(crash.when);
-                self.report(&crash, &when);
-            }
-        }
-        head(ui, self.t("grp_files"), false);
-        self.toggle_card(ui, "save_backup", "save_backup", "save_backup_note", true);
-        self.data_folder_card(ui, bw);
-        self.toggle_card(ui, "memory_check", "mem_check", "mem_check_note", true);
+    /// The choices as a file, and this launcher: its window, its defaults, its page.
+    fn launcher_groups(&mut self, ui: &mut egui::Ui) {
+        let bw = self.buttons_w(ui, &["b_set_import", "b_set_export", "b_reset", "b_open"]);
         let mut act = "";
-        card(ui, self.t("t_logs"), self.t("t_logs_note"), true, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "logs";
-            }
-        });
-        card(ui, self.t("t_zip"), self.t("t_zip_note"), true, |ui| {
-            if button(ui, self.t("b_zip"), false, bw, 32.0).clicked() {
-                act = "zip";
-            }
-        });
-        card_help(ui, self.t("t_saves"), self.help_of("t_saves_note", None), None, |ui| {
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "saves";
-            }
-            if button(ui, self.t("b_import"), false, bw, 32.0).clicked() {
-                act = "import";
-            }
-        });
-        // A save of a PlayStation 5 or an Xbox, where clancy.exe takes one.
-        if self.has_cap(caps::SAVE_IMPORT) {
-            let why = self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None });
-            card_help(ui, self.t("csave"), self.help_of("csave_note", None), why, |ui| {
-                if button(ui, self.t("csave_file"), false, bw, 32.0).clicked() {
-                    act = "console_file";
-                }
-                if button(ui, self.t("csave_folder"), false, bw, 32.0).clicked() {
-                    act = "console_folder";
-                }
-            });
-        }
-        // The shader caches: Clancy's (this version's and the old ones'), the driver's, and the
-        // preparation of the shaders.
-        head(ui, self.t("grp_cache"), false);
-        let comma = self.comma();
-        let sizes = self.cache_sizes.clone();
-        let note = match &sizes {
-            None => self.t("cache_measuring").to_owned(),
-            Some(z) => fmt(self.t("t_cache_sizes"), &[&cachesize::gb(z.total_mb, comma), &cachesize::gb(z.total_mb.saturating_sub(z.old_mb), comma), &cachesize::gb(z.old_mb, comma)]),
-        };
-        card(ui, self.t("t_cache"), &format!("{note}. {}", self.t("t_cache_note")), true, |ui| {
-            if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
-                act = "cache";
-            }
-            let old = sizes.as_ref().is_some_and(|z| !z.old.is_empty());
-            if ui.add_enabled_ui(old, |ui| button(ui, self.t("b_clear_old"), false, bw, 32.0)).inner.clicked() {
-                act = "cache_old";
-            }
-        });
-        if let Some(z) = &sizes
-            && !z.drivers.is_empty()
-        {
-            // Those under 100 MB are not named (they are emptied with the others).
-            let big: Vec<_> = z.drivers.iter().filter(|(_, _, mb)| *mb >= 100).collect();
-            let shown = if big.is_empty() { z.drivers.iter().collect() } else { big };
-            let list = shown.iter().map(|(name, _, mb)| format!("{name} {} GB", cachesize::gb(*mb, comma))).collect::<Vec<_>>().join(" · ");
-            let note = format!("{list}. {}", self.t("t_driver_cache_note"));
-            card_help(ui, self.t("t_driver_cache"), Help { note: &note, more: self.more_of("t_driver_cache_note"), link: None }, None, |ui| {
-                if button(ui, self.t("b_clear"), false, bw, 32.0).clicked() {
-                    act = "driver_cache";
-                }
-            });
-        }
-        // Off while it runs (its time as the reason) or while a download works.
-        let preparing = self.preparing.as_ref().map(|p| self.prepare_words(p).0);
-        let why = match &preparing {
-            Some(text) => Some(Why { text, fix: None }),
-            None => self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None }),
-        };
-        card_help(ui, self.t("t_prepare"), self.help_of("t_prepare_note", None), why, |ui| {
-            if button(ui, self.t("b_prepare"), false, bw, 32.0).clicked() {
-                act = "prepare";
-            }
-        });
-        // PLAY preparing them first after an update or another driver (it asks the first time).
-        self.toggle_card(ui, "prepare_auto", "prepare_auto", "prepare_auto_note", true);
-        self.cache_folder_card(ui, bw);
-        self.tdr_card(ui, bw);
         // The choices as a `.ini` to share: written out, or read in (what changes is asked first).
         head(ui, self.t("grp_settings"), false);
         card_help(ui, self.t("t_share"), self.help_of("t_share_note", None), None, |ui| {
@@ -375,7 +296,9 @@ impl App {
                 act = "set_export";
             }
         });
+        // This launcher, one group: its language first.
         head(ui, self.t("grp_launcher"), false);
+        self.language_row(ui);
         self.toggle_card(ui, "close_on_play", "close_on_play", "", true);
         card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
             if button(ui, self.t("b_reset"), false, bw, 32.0).clicked() {
@@ -395,105 +318,22 @@ impl App {
                 act = "page";
             }
         });
-        card_help(ui, self.t("t_donate"), self.help_of("t_donate_note", None), None, |ui| {
-            // The controls run from the right edge: PIX's page, the PIX code, then Ko-fi's.
-            if button(ui, self.t("b_donate"), false, bw, 32.0).on_hover_text(self.t("donate_tip")).clicked() {
-                act = "donate";
-            }
-            if button(ui, self.t("b_pix_copy"), false, bw, 32.0).clicked() {
-                act = "pix";
-            }
-            if button(ui, self.t("donate_kofi"), false, bw, 32.0).on_hover_text(self.t("donate_kofi_tip")).clicked() {
-                act = "kofi";
+        // The supporters' page, which the side bar's card opens only when there are names to show and
+        // room for it.
+        card(ui, self.t("tab_supporters"), self.t("sub_supporters"), true, |ui| {
+            let open = button(ui, self.t("b_open"), false, bw, 32.0);
+            open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.t("tab_supporters")));
+            if open.clicked() {
+                act = "supporters";
             }
         });
-        // The update's progress is in the footer, whatever the page (the updates are Support's top).
-        if matches!(act, "logs" | "saves" | "import" | "zip" | "cache") && layer.is_none() {
-            self.say(self.t("m_no_layer"), Kind::Warning);
-            return;
-        }
         match act {
-            "logs" | "saves" => {
-                if let Some(l) = layer {
-                    let d = l.home.join(if act == "logs" { "logs" } else { "data" });
-                    let _ = std::fs::create_dir_all(&d);
-                    paths::open(&d.display().to_string());
-                }
-            }
-            "zip" => {
-                if let Some(l) = layer
-                    && services::log_zip(&l).is_none()
-                {
-                    self.say(self.t("m_no_zip"), Kind::Warning);
-                }
-            }
-            "cache_old" => {
-                if let Some(z) = &self.cache_sizes {
-                    let ask = fmt(self.t("m_cache_old_ask"), &[&cachesize::gb(z.old_mb, self.comma())]);
-                    self.ask(ask, Kind::Question, Then::RemoveOld(z.old.clone()));
-                }
-            }
-            "driver_cache" => {
-                if let Some(z) = &self.cache_sizes {
-                    let total: u64 = z.drivers.iter().map(|(_, _, mb)| mb).sum();
-                    let ask = fmt(self.t("m_driver_ask"), &[&cachesize::gb(total, self.comma())]);
-                    self.ask(ask, Kind::Question, Then::ClearDriver(z.drivers.iter().map(|(_, d, _)| d.clone()).collect()));
-                }
-            }
-            "cache" => {
-                if let Some(l) = layer {
-                    if self.game_running_here() {
-                        self.say(self.t("m_close_game"), Kind::Warning);
-                    } else {
-                        let dir = paths::cache_dir(&l.home, self.s.get("cache_dir"));
-                        // The size measured in the background (`cachesize`), not counted again here.
-                        let mb = self.cache_sizes.as_ref().map_or_else(|| "?".to_owned(), |z| z.total_mb.to_string());
-                        let ask = fmt(self.t("m_clear"), &[&mb]);
-                        self.ask(ask, Kind::Question, Then::ClearCache(dir));
-                    }
-                }
-            }
-            "import" => {
-                // A backup is the likeliest pick: the dialog opens on the backups folder.
-                if self.game_running_here() {
-                    self.say(self.t("m_close_game"), Kind::Warning);
-                } else if let Some((layer, _)) = self.title_data()
-                    && !self.picking()
-                {
-                    let backups = layer.home.join("backups");
-                    let start = if backups.is_dir() { backups } else { self.root.dir.clone() };
-                    let (tx, rx) = channel();
-                    let (title, start) = (self.t("import_pick").to_owned(), start.display().to_string());
-                    std::thread::spawn(move || {
-                        let _ = tx.send(paths::pick_folder(&title, &start, false));
-                    });
-                    self.folder_rx = Some((rx, "import"));
-                }
-            }
-            "console_file" | "console_folder" => {
-                if self.game_running_here() {
-                    self.say(self.t("m_close_game"), Kind::Warning);
-                } else if self.title_data().is_some() && !self.picking() {
-                    let (tx, rx) = channel();
-                    let (title, folder) = (self.t("csave_pick").to_owned(), act == "console_folder");
-                    std::thread::spawn(move || {
-                        let _ = tx.send(if folder { paths::pick_folder(&title, "", false) } else { paths::pick_any_file(&title) });
-                    });
-                    self.folder_rx = Some((rx, "console_save"));
-                }
-            }
-            "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
+            "reset" => self.ask_verb(self.t("m_reset"), "b_reset_now", Then::Reset),
             "reset_game" => self.ask_reset_game(),
+            "supporters" => self.page = SUPPORTERS,
             "set_export" => self.pick_settings_file(true),
             "set_import" => self.pick_settings_file(false),
             "page" => paths::open(paths::REPO_URL),
-            "donate" => paths::open(paths::DONATE_URL),
-            "kofi" => paths::open(paths::KOFI_URL),
-            "prepare" => self.prepare_shaders(),
-            "pix" => {
-                ui.ctx().copy_text(paths::PIX_CODE.to_owned());
-                self.say(self.t("m_pix_copied"), Kind::Info);
-            }
             _ => {}
         }
     }
@@ -595,7 +435,7 @@ mod tests {
         }
     }
 
-    /// L4: the card at the top of Support is drawn in each state, at the narrowest and the widest
+    /// L4: the card at the top of Settings is drawn in each state, at the narrowest and the widest
     /// the page runs: the version in it, the state in words, when it was (only after an answer),
     /// the button to look now, a new version's two buttons only where there is one (and while a
     /// look for a newer is under way); the rows noted for the search are the same in all.
@@ -683,15 +523,66 @@ mod tests {
                 h
             };
             let card = |state| heights[&(width, state)] - around;
-            // One line for the version, one for its state, the button beside them; under them the
-            // row of "Other versions" (a small button, the space above it and the line's spacing).
-            let others = CTL_H_SM + 2.0 * SP_SM;
-            assert!(card("latest") < 100.0 + others && card("idle") < 80.0 + others && card("checking") <= card("latest"), "{width}: {} and {}", card("latest"), card("idle"));
-            // A new version has its buttons under the words: taller by a row of buttons; a look for a newer one keeps them.
+            // One line for the version, one for its state, the button beside them; under a line the
+            // links of the other versions (a small control's height, the space around the line).
+            let others = CTL_H_SM + SP_MD + SP_SM;
+            assert!(card("latest") < 120.0 + others && card("idle") < 100.0 + others && card("checking") <= card("latest"), "{width}: {} and {}", card("latest"), card("idle"));
+            // A new version has a line of its own under a rule (its words moved there from the state's
+            // line): taller, by a row and its rule at most a narrow card's two; a look for a newer one keeps it.
             let more = card("new") - card("latest");
-            assert!((30.0..80.0).contains(&more), "{width}: {} and {}", card("new"), card("latest"));
+            assert!((10.0..100.0).contains(&more), "{width}: {} and {}", card("new"), card("latest"));
             assert!(card("rechecking") > card("checking") + 30.0, "{width}: the buttons stay while it looks");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new version: its clean update offered beside the usual one (a link on the card, a button
+    /// in the list), and asked as a clean install (its backup folder said), never as the update.
+    #[test]
+    fn a_new_version_may_be_installed_clean() {
+        let (dir, mut app) = folder("clean-update");
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        app.root.version = "1.9.9".to_owned();
+        app.root.packaged = true;
+        let new = update::release_of_tag("v1.9.10").unwrap();
+        app.check = Check::Latest;
+        let drawn = draw(&mut app, &ctx, CONTENT_W);
+        assert!(!drawn.has(app.t("b_clean_update")), "no new version, no clean update");
+        app.check = Check::New(new.clone());
+        let drawn = draw(&mut app, &ctx, CONTENT_W);
+        assert!(drawn.has(app.t("b_clean_update")), "{:?}", drawn.said);
+        let l = update::Listed { release: new.clone(), date: String::new(), size: Some(20 << 20) };
+        app.ask_version_as(&l, true);
+        let d = app.dialogs.pop_back().unwrap();
+        assert!(matches!(&d.yes, Then::Clean(r, _) if r.version_text() == "1.9.10"), "a clean install");
+        assert!(d.careful, "Enter is not its yes");
+        assert!(d.detail.starts_with(app.t("m_clean_detail").split('{').next().unwrap()), "{}", d.detail);
+        assert!(d.kind == Kind::Question);
+        // The usual way stays the update over the folder.
+        app.ask_version_as(&l, false);
+        assert!(matches!(app.dialogs.pop_back().unwrap().yes, Then::Update(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The card's links: the other versions always (a packaged launcher), the one of before where
+    /// there was one.
+    #[test]
+    fn the_update_card_has_its_links() {
+        let (dir, mut app) = folder("update-links");
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        app.root.version = "1.9.9".to_owned();
+        app.root.packaged = true;
+        app.check = Check::Latest;
+        let drawn = draw(&mut app, &ctx, CONTENT_W);
+        assert!(drawn.has(app.t("b_versions")), "{:?}", drawn.said);
+        assert!(!drawn.said.iter().any(|w| w.contains("1.9.7")), "no version of before yet");
+        app.s.set("prev_version", "1.9.7");
+        let drawn = draw(&mut app, &ctx, CONTENT_W);
+        assert!(drawn.has(app.t("b_versions")) && drawn.has(&fmt(app.t("b_back_to"), &["1.9.7"])), "{:?}", drawn.said);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -734,7 +625,7 @@ mod tests {
     /// L4: the old entry lower on the page is gone: the page has one place to look for a new
     /// version and one switch for the test builds.
     #[test]
-    fn support_has_one_update_entry_and_it_is_the_first_thing_on_the_page() {
+    fn settings_has_one_update_entry_and_it_is_the_first_thing_on_the_page() {
         let (dir, mut app) = folder("update-once");
         let ctx = egui::Context::default();
         fonts(&ctx, false);
@@ -743,7 +634,7 @@ mod tests {
         ctx.data_mut(|d| d.remove_temp::<Vec<(bool, String)>>(drawn_id()));
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0))), ..Default::default() };
         let mut out = ctx.run_ui(input, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| app.page_support(ui));
+            egui::ScrollArea::vertical().show(ui, |ui| app.page_settings(ui));
         });
         let said: Vec<String> = words(&out).0.into_iter().map(|(w, _)| w).collect();
         out.textures_delta.clear();
@@ -756,7 +647,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Support's list of versions, drawn from a list read: each version once with its day, the
+    /// Settings' list of versions, drawn from a list read: each version once with its day, the
     /// action that fits it (update, back to it, reinstall), test builds only with the channel on
     /// but the one installed; the card's "Other versions" and "Back to" are noted for the search.
     #[test]
@@ -779,7 +670,8 @@ mod tests {
             (ctx.data(|d| d.get_temp::<Vec<(String, &'static str)>>(versions_drawn_id())).unwrap_or_default(), drawn)
         };
         let (got, drawn) = rows(&mut app);
-        assert_eq!(got, [("v1.9.10".to_owned(), "b_ver_update"), ("v1.9.8".to_owned(), "b_ver_reinstall"), ("v1.9.7".to_owned(), "b_ver_back")]);
+        // A newer one: its update, and its clean install beside it.
+        assert_eq!(got, [("v1.9.10".to_owned(), "b_ver_update"), ("v1.9.10".to_owned(), "b_ver_clean"), ("v1.9.8".to_owned(), "b_ver_reinstall"), ("v1.9.7".to_owned(), "b_ver_back")]);
         for w in ["2026-12-15", "2026-11-20", app.t("upd_tag_installed"), app.t("b_ver_update"), app.t("b_ver_back"), app.t("b_ver_reinstall"), app.t("upd_versions"), app.t("b_versions_hide")] {
             assert!(drawn.has(w), "{w}: {:?}", drawn.said);
         }
@@ -790,7 +682,7 @@ mod tests {
         // The test channel on: the test build too, as an update.
         app.s.set("update_tests", "on");
         let (got, drawn) = rows(&mut app);
-        assert_eq!(got.iter().map(|(v, a)| (v.as_str(), *a)).collect::<Vec<_>>(), [("v1.9.10", "b_ver_update"), ("v1.9.9-test.1", "b_ver_update"), ("v1.9.8", "b_ver_reinstall"), ("v1.9.7", "b_ver_back")]);
+        assert_eq!(got.iter().map(|(v, a)| (v.as_str(), *a)).collect::<Vec<_>>(), [("v1.9.10", "b_ver_update"), ("v1.9.10", "b_ver_clean"), ("v1.9.9-test.1", "b_ver_update"), ("v1.9.9-test.1", "b_ver_clean"), ("v1.9.8", "b_ver_reinstall"), ("v1.9.7", "b_ver_back")]);
         assert!(drawn.has(app.t("upd_tag_test")));
         // A version of before: the card's "Back to" with it, noted for the search, as the index has it.
         app.s.set("prev_version", "1.9.7");
@@ -805,7 +697,8 @@ mod tests {
         app.versions.open = true;
         app.versions.error = Some("rate limited".to_owned());
         let (got, drawn) = rows(&mut app);
-        assert_eq!(got.len(), 4);
+        // Four rows (the two newer ones with their clean install as well).
+        assert_eq!(got.len(), 6);
         assert!(drawn.has(&fmt(app.t("upd_list_failed"), &["rate limited"])) && drawn.has(app.t("b_retry")));
         // A failed read: its words and the button to try again, no rows.
         app.versions.open = true;

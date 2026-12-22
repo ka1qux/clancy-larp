@@ -13,8 +13,18 @@
   Nothing from the game and no third-party binary is copied: the two folders
   to fill get a note of where their files come from.
 
-  Usage:  cargo build --release -p clancy -p clancy-launcher
+  Usage:  powershell -ExecutionPolicy Bypass -File tools\pgo.ps1 -Stage Build,Launcher   (docs/pgo.md)
           powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Out C:\Games\Clancy
+
+  clancy.exe is the profile-guided build of tools\pgo.ps1: the note it leaves beside the
+  program (clancy.exe.pgo) has to name this very file. A later `cargo build --release -p clancy`
+  (also one with `-p clancy-launcher`) replaces it with a plain build, and this script refuses.
+  -NoPgo: pack a release build without a profile (tools\pgo.ps1 -Stage Plain).
+  Neither program may hold the user's name: a plain `cargo build` leaves the paths of the
+  user's folders in it; tools\pgo.ps1 builds with them remapped (--remap-path-prefix, and
+  /d1trimfile for C and C++). The one exception is the launcher's PIX code
+  (apps\clancy-launcher\src\paths.rs, PIX_CODE), which names the receiver on purpose:
+  exactly that text is allowed in the launcher, nothing else.
 
   -Approved <folder>: a folder of launchers already shipped and found clean by antivirus
   programs, each named <key>.exe. The key is of the launcher's sources (apps\clancy-launcher,
@@ -25,16 +35,47 @@
   it is found clean. A build of the same sources is not the same file (the crates' version is
   in its symbols), hence the folder.
 #>
-param([Parameter(Mandatory = $true)][string]$Out, [string]$Approved)
+param([Parameter(Mandatory = $true)][string]$Out, [string]$Approved, [switch]$NoPgo)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $exe = Join-Path $repo 'target\release\clancy.exe'
 $launcher = Join-Path $repo 'target\release\clancy-launcher.exe'
 $replace = Join-Path $repo 'target\shader-replace'
-if (-not (Test-Path -LiteralPath $exe)) { throw "no ${exe}: run 'cargo build --release -p clancy' first" }
-if (-not (Test-Path -LiteralPath $launcher)) { throw "no ${launcher}: run 'cargo build --release -p clancy-launcher' first" }
+if (-not (Test-Path -LiteralPath $exe)) { throw "no ${exe}: run tools\pgo.ps1 -Stage Build (or Plain) first" }
+if (-not (Test-Path -LiteralPath $launcher)) { throw "no ${launcher}: run tools\pgo.ps1 -Stage Launcher first" }
 if (-not (Test-Path -LiteralPath $replace)) { throw "no ${replace}: the release build makes it" }
+
+# The profile-guided build (see -NoPgo).
+if (-not $NoPgo) {
+    $note = "$exe.pgo"
+    if (-not (Test-Path -LiteralPath $note)) { throw "no ${note}: build clancy.exe with tools\pgo.ps1 -Stage Build (docs/pgo.md), or pass -NoPgo" }
+    $want = @(@(Get-Content -LiteralPath $note | Where-Object { $_ -like 'exe_sha256=*' }) -replace '^exe_sha256=', '')
+    $have = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+    if ($want.Count -ne 1) { throw "$note has no single exe_sha256 line: run tools\pgo.ps1 -Stage Build again" }
+    if ($want[0] -ne $have) { throw "$exe is not the one tools\pgo.ps1 built (a later cargo build replaced it): run tools\pgo.ps1 -Stage Build again, or pass -NoPgo" }
+    "clancy.exe: profile-guided ($((Get-Content -LiteralPath $note | Where-Object { $_ -like 'profile_sha256=*' })))"
+    if (Get-Content -LiteralPath $note | Where-Object { $_ -eq 'dirty=true' }) { 'WARNING: built from sources with changes not committed (dirty=true): it cannot be made again' }
+} else {
+    'clancy.exe: a plain release build (-NoPgo)'
+}
+
+# The user's name in a program means a path the build did not remap. Any case, narrow or
+# wide; only the exact texts of -Allowed (ordinal, case kept) are taken out first.
+function Test-NoUserName([string]$file, [string[]]$Allowed = @()) {
+    $name = $env:USERNAME
+    if (-not $name -or $name.Length -lt 3) { return }
+    $bytes = [IO.File]::ReadAllBytes($file)
+    $narrow = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    $wide = [Text.Encoding]::Unicode.GetString($bytes) + [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
+    foreach ($t in $narrow, $wide) {
+        foreach ($a in $Allowed) { if ($a) { $t = $t.Replace($a, '') } }
+        if ($t.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "$file holds the user name: build it with the paths remapped (tools\pgo.ps1 -Stage Build, Plain or Launcher; by hand, RUSTFLAGS with --remap-path-prefix for the user's folder, .cargo, .rustup and the checkout, and CFLAGS/CXXFLAGS with /d1trimfile)"
+        }
+    }
+}
+Test-NoUserName $exe
 
 # The launcher's key (see -Approved).
 function Get-LauncherKey {
@@ -56,6 +97,11 @@ if ($Approved) {
         "launcher: a new build; once it is found clean, copy it to $pinned"
     }
 }
+
+# The launcher's PIX code names the receiver on purpose: that exact text, and only it.
+$pix = [regex]::Match([IO.File]::ReadAllText((Join-Path $repo 'apps\clancy-launcher\src\paths.rs')), 'PIX_CODE: &str = "([^"]+)"').Groups[1].Value
+if (-not $pix) { throw 'PIX_CODE not found in apps\clancy-launcher\src\paths.rs' }
+Test-NoUserName $launcher -Allowed $pix
 
 $bin = Join-Path $Out 'bin'
 New-Item -ItemType Directory -Force $bin, (Join-Path $bin 'D3D12'), (Join-Path $bin 'fsr') | Out-Null
@@ -107,8 +153,8 @@ Clancy runs the Xbox Series game on Windows, using YOUR copy of the game
    the game closes after a while with "Device Lost" (0x887A0005).
    AMD and Intel cards skip this step.
 
-3. In the Clancy Launcher window, on the "Game" page, press "Browse..." and pick the folder of your copy of
-   the game. In the "Status" panel every dot should turn green.
+3. In the Clancy Launcher window, on the "Home" page, press "Browse..." and pick the folder of your copy of
+   the game. Open "Status", on the same page: every dot should turn green.
 
 4. Press  PLAY
 

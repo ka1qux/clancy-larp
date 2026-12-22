@@ -70,6 +70,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// A list bound it before any draw or dispatch with it asked
+    /// ([`ask_ahead`]): kept once made, as an asked one is.
+    ahead: AtomicBool,
     /// Created by the title during its world's load (after the menu's hold,
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
@@ -154,6 +157,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            ahead: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -182,6 +186,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            ahead: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -404,7 +409,7 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            crate::warm_release::release(made);
         }
         {
             let (lock, done) = &DONE;
@@ -430,7 +435,7 @@ impl Pending {
             return false;
         }
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+        if self.asked.load(Ordering::Relaxed) != u64::MAX || self.ahead.load(Ordering::Relaxed) {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
@@ -439,7 +444,7 @@ impl Pending {
     }
 
     pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
-        !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
+        !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX && !self.ahead.load(Ordering::Relaxed)
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
@@ -1365,6 +1370,76 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// A list binds `p` (the title's `SetPipelineState`, `super::bound`), ahead
+/// of its draws or dispatches: if it is not made, it is asked for now, at
+/// the front of the queue, so that the workers make it while the title
+/// records on, and the pipelines one list binds before its draws, or lists
+/// recorded later (`CLANCY_DEFER_LISTS`), are made side by side rather than
+/// one after another at their draws. Never waits and never makes a
+/// pipeline on the calling thread; the draw still waits for its own
+/// ([`ready`]): nothing is left out or drawn with another pipeline.
+///
+/// Kept once made ([`Pending::ahead`]), as one a draw asked for. The ask of
+/// a draw (the frame, the drawn and dispatched lists of the next start) is
+/// left to the draw. A quad mask variant is never bound.
+///
+/// Only where every draw waits for its pipeline however long
+/// ([`waits_for_all`], the title's watchdog fed): elsewhere a draw waits for
+/// one a worker makes only within its frame's budget, where one no worker
+/// took was made whole on the draw's thread ([`wait`]), and an ask ahead
+/// would turn that into a dropped draw. Read from the heartbeat itself, so
+/// the answer of [`waits_for_all`] is not fixed before it is known.
+/// `CLANCY_PIPELINE_ASK_AHEAD=0` leaves the ask to the draw.
+pub(crate) fn ask_ahead(p: &Arc<Pending>) {
+    if HEARTBEAT.load(Ordering::Relaxed) == 0 || p.made.get().is_some() || !ask_ahead_on() {
+        return;
+    }
+    ask_ahead_fed(p, workers);
+}
+
+/// [`ask_ahead`] where draws wait for every pipeline: `workers` says
+/// whether there are workers to make it (else nothing is asked nor marked:
+/// the draw makes it, as before).
+fn ask_ahead_fed(p: &Arc<Pending>, workers: impl FnOnce() -> bool) {
+    if p.base.is_some()
+        || (p.ahead.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) >= REQUESTED)
+        || !workers()
+    {
+        return;
+    }
+    // Marked under the queue's lock, where a worker making it only for its
+    // blob decides whether to let it go ([`Pending::release_if_unasked`]):
+    // being made now, it is kept; let go already, it is asked for again.
+    let state = {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        p.ahead.store(true, Ordering::Relaxed);
+        p.queue_state.load(Ordering::Relaxed)
+    };
+    if asks_ahead_at(state) {
+        ASKED_AHEAD.fetch_add(1, Ordering::Relaxed);
+        start(p, REQUESTED);
+    }
+}
+
+/// Whether [`ask_ahead`] asks for a pipeline standing at `state`: only one
+/// neither asked for nor being made.
+fn asks_ahead_at(state: u8) -> bool {
+    state < REQUESTED
+}
+
+/// Pipelines a bind asked for ahead of their draws ([`ask_ahead`]).
+static ASKED_AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// `CLANCY_PIPELINE_ASK_AHEAD` (on unless `0` or `off`; read once).
+fn ask_ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "CLANCY_PIPELINE_ASK_AHEAD",
+        "a pipeline not made yet is asked for when a list binds it, ahead of its draw",
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BudgetedWait {
     SkipQuadVariant,
@@ -1730,6 +1805,7 @@ fn end_episode() {
             waits = e.waits,
             longest_s = format_args!("{:.1}", e.longest.as_secs_f64()),
             still_being_made = waiting(),
+            asked_at_bind_total = ASKED_AHEAD.load(Ordering::Relaxed),
             "pipelines: title threads waited for pipelines being made"
         );
     } else {
@@ -3758,11 +3834,13 @@ fn set_own_priority<T: Copy + PartialEq>(
 
 /// Raises a worker that just took `p` ([`Queue::pop`]) itself (`raise`), if
 /// a draw asked for `p` before ([`ready`] marks the ask before it queues it,
-/// under the queue's lock): whether it did ([`raise_marked`]). A thread that
+/// under the queue's lock) or a list bound it ([`ask_ahead`], marked the
+/// same way): whether it did ([`raise_marked`]). A thread that
 /// waits for `p` and looks at its maker later ([`boost_maker`]) finds it
 /// marked and leaves it.
 fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOnce() -> bool) -> bool {
-    p.asked.load(Ordering::Relaxed) != u64::MAX && raise_marked(lock, mark, || true, raise)
+    (p.asked.load(Ordering::Relaxed) != u64::MAX || p.ahead.load(Ordering::Relaxed))
+        && raise_marked(lock, mark, || true, raise)
 }
 
 /// Raises the worker making `p` (`raise`, given its index), through its
@@ -7164,5 +7242,64 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+/// A bind's ask ahead of the draw ([`ask_ahead`]).
+#[cfg(test)]
+mod ask_ahead_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pipeline_neither_asked_for_nor_being_made_is_asked_ahead() {
+        assert!(asks_ahead_at(NOT_QUEUED));
+        assert!(asks_ahead_at(QUEUED));
+        assert!(!asks_ahead_at(REQUESTED));
+        assert!(!asks_ahead_at(MAKING));
+    }
+
+    /// Bound while a worker makes it only for its blob: marked, so that it
+    /// is kept once made, as one a draw asked for (neither made for its
+    /// blob alone nor let go after), and not queued again.
+    #[test]
+    fn a_pipeline_bound_ahead_is_kept_once_made() {
+        let p = Arc::new(Pending::with_key(Vec::new(), None, "ask-ahead-kept-test".to_owned()));
+        assert!(p.needs_blob_only(false));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        ask_ahead_fed(&p, || true);
+        assert!(p.ahead.load(Ordering::Relaxed));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(!p.needs_blob_only(false));
+        assert!(!p.release_if_unasked(false));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        // The draw's own ask is left to the draw.
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+
+        // With no workers nothing is marked nor queued: the draw makes it,
+        // as before.
+        let none = Arc::new(Pending::with_key(Vec::new(), None, "ask-ahead-no-workers-test".to_owned()));
+        ask_ahead_fed(&none, || false);
+        assert!(!none.ahead.load(Ordering::Relaxed));
+        assert_eq!(none.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        let q = Pending::with_key(Vec::new(), None, "ask-ahead-unbound-test".to_owned());
+        assert!(q.release_if_unasked(false));
+        assert!(q.warmed.load(Ordering::Relaxed));
+    }
+
+    /// Already asked for, or being made: nothing is asked again. A quad
+    /// mask variant is never asked ahead.
+    #[test]
+    fn nothing_is_asked_again_nor_for_a_quad_variant() {
+        let p = Arc::new(Pending::with_key(Vec::new(), None, "ask-ahead-again-test".to_owned()));
+        p.ahead.store(true, Ordering::Relaxed);
+        for state in [REQUESTED, MAKING] {
+            p.queue_state.store(state, Ordering::Relaxed);
+            ask_ahead_fed(&p, || panic!("asked again at {state}"));
+        }
+        let base = Arc::new(Pending::with_key(Vec::new(), None, "ask-ahead-base-test".to_owned()));
+        let quad = Arc::new(Pending::quad_of(&base));
+        ask_ahead_fed(&quad, || panic!("a quad mask variant asked ahead"));
+        assert!(!quad.ahead.load(Ordering::Relaxed));
     }
 }

@@ -915,6 +915,9 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::rt::let_go_stale_table();
     crate::cardmem::trim_spill();
+    // Textures made for placed views of memory the pager gave back, once
+    // nothing uses them (`CLANCY_PLACED_UNMAP_RELEASE`).
+    crate::resource::reap_placed();
     crate::heaps::let_go_quiet_spares();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -4031,6 +4034,9 @@ fn create() -> windows::core::Result<Host> {
                 );
             }
         }
+        // (what is translated from here on depends on the outcome)
+        // (`f16check::run` returns at once unless CLANCY_NATIVE_F16 is asked on an AMD card)
+        crate::f16check::run(&device);
         if let Some(programs) = clancy_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs,
@@ -7604,6 +7610,48 @@ fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
 }
 
 static LINE: Mutex<Line> = Mutex::new(Line::new());
+
+/// Submissions sent ahead ([`Host::execute_late`]) one at a time, from
+/// their send to the end of their wait for fewer lists in the air, when
+/// that wait is made without the submission lock
+/// ([`crate::perf_flags::most_wait_unlocked`]): the cap of [`LATE_MOST`]
+/// then holds for them as it did with the lock held, and only the
+/// present's copy (one list) and what is not sent ahead go by meanwhile.
+static LATE_ONE: Mutex<()> = Mutex::new(());
+/// The most host lists seen in the air, and the times a submission waited
+/// for fewer.
+static LISTS_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MOST_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Lists past [`LATE_MOST`] that are said in the log.
+const MOST_SLACK: usize = 64;
+
+/// Whether `lists` in the air, with `peak` the most seen before, is a new
+/// peak past the cap and its slack, to be said in the log.
+fn past_the_cap(peak: usize, lists: usize) -> bool {
+    lists > peak && lists > LATE_MOST + MOST_SLACK && (peak <= LATE_MOST + MOST_SLACK || lists >= peak + MOST_SLACK)
+}
+
+/// `lists` host lists are in the air now.
+fn in_air(lists: usize) {
+    let peak = LISTS_PEAK.fetch_max(lists, Ordering::Relaxed);
+    if past_the_cap(peak, lists) {
+        tracing::warn!(
+            "submissions: {lists} host lists in the air, more than the {LATE_MOST} allowed; their descriptor slots and upload memory are held until they land (CLANCY_MOST_WAIT_UNLOCKED=0 waits with the submission lock held)"
+        );
+    }
+}
+
+/// A submission waits for fewer than [`LATE_MOST`] lists in the air: said
+/// the 1st, 2nd, 4th... time.
+fn most_wait() {
+    let n = MOST_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            "submissions: {LATE_MOST} host lists or more in the air; the submitting thread waits for fewer ({n} times so far, the most at once {})",
+            LISTS_PEAK.load(Ordering::Relaxed)
+        );
+    }
+}
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -8630,6 +8678,62 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
 }
 
 #[cfg(test)]
+mod unlock_around_tests {
+    use super::{LATE_MOST, MOST_SLACK, past_the_cap, unlock_around};
+
+    #[test]
+    fn a_peak_past_the_cap_is_said_once_and_then_each_slack_further() {
+        let edge = LATE_MOST + MOST_SLACK;
+        assert!(!past_the_cap(0, LATE_MOST + 1));
+        assert!(!past_the_cap(0, edge));
+        assert!(past_the_cap(0, edge + 1));
+        assert!(past_the_cap(LATE_MOST, edge + 1));
+        assert!(!past_the_cap(edge + 1, edge + 2));
+        assert!(!past_the_cap(edge + 1, edge + 1));
+        assert!(past_the_cap(edge + 1, edge + 1 + MOST_SLACK));
+        assert!(!past_the_cap(edge + 50, edge + 10));
+    }
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn the_wait_runs_once_with_or_without_the_lock() {
+        for ahead in [true, false] {
+            let lock = Mutex::new(());
+            let mut waits = 0;
+            unlock_around(lock.lock().unwrap(), ahead, || {
+                waits += 1;
+                assert_eq!(lock.try_lock().is_ok(), ahead);
+            });
+            assert_eq!(waits, 1);
+            assert!(lock.try_lock().is_ok());
+        }
+    }
+
+    /// Two submitting threads: what each sends is put in order under the
+    /// lock, so the one that takes it during the other's wait is behind it,
+    /// and the first sends again only once its wait has ended.
+    #[test]
+    fn a_submission_made_during_the_wait_is_behind_the_waiting_one() {
+        let sent = Mutex::new(Vec::new());
+        let (landed, lands) = mpsc::channel();
+        std::thread::scope(|threads| {
+            let mut held = sent.lock().unwrap();
+            held.push("first");
+            threads.spawn(|| {
+                sent.lock().unwrap().push("other queue");
+                landed.send(()).unwrap();
+            });
+            // The other's submission is what ends this wait: with the lock
+            // held it would never end.
+            unlock_around(held, true, || lands.recv_timeout(Duration::from_secs(10)).unwrap());
+            sent.lock().unwrap().push("second");
+        });
+        assert_eq!(*sent.lock().unwrap(), ["first", "other queue", "second"]);
+    }
+}
+
+#[cfg(test)]
 mod late_signal_tests {
     use super::{Late, Line, settle_late_signal};
     use crate::object::{self, S_OK, This};
@@ -8922,6 +9026,32 @@ fn warm_plane_pipelines() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    line_wait(why, true, done);
+}
+
+/// Lets go of the submission lock `held` ahead of `wait` (`ahead`) or
+/// behind it.
+///
+/// Ahead is as good for the order of submissions: the caller's lists are on
+/// the queue and in the line of flights already, both done under the lock,
+/// so whoever takes it next comes behind them either way; and the caller
+/// itself goes on (to its next submission, a signal, its return to the
+/// title) only after `wait`, as before. What ends the wait, the thread that
+/// lands flights, never takes the lock.
+fn unlock_around<G>(held: G, ahead: bool, wait: impl FnOnce()) {
+    if ahead {
+        drop(held);
+        wait();
+    } else {
+        wait();
+        drop(held);
+    }
+}
+
+/// [`relay_wait`], by a caller that holds the submission lock (`locked`) or
+/// has let it go: only the first stops the clock of the lock's holder
+/// ([`working`]), which may be another thread's by now.
+fn line_wait(why: usize, locked: bool, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
@@ -8931,7 +9061,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if line.line.iter().any(|item| matches!(item, Late::Run(f) if f.queue == crate::queues::COMPUTE)) {
         crate::queues::settled();
     }
-    let was_working = working(false);
+    let was_working = locked && working(false);
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
@@ -8942,7 +9072,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     drop(line);
     drop(zone);
     stood(waiting);
-    working(was_working);
+    if locked {
+        working(was_working);
+    }
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
@@ -10688,15 +10820,26 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
-            hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+        // One exchanged with no drain's copies behind it waited behind the
+        // handle's entry: it is the entry from here on, before the handle's
+        // slots are made again below. A loaded handle's upload is on the
+        // queue ahead of anything sent from here on
+        // (`crate::mips::level_image`). With the handles' changes told
+        // apart, all of the drain's under one lock and told together.
+        if crate::descriptor::stage::mips_apart() {
+            for (_, hosted) in &shows {
+                hosted.set_sent(number);
+            }
+            crate::texevents::handles_sent(&shows);
+            for (handle, _) in &shows {
+                crate::mips::sent(*handle);
+            }
+        } else {
+            for (handle, hosted) in &shows {
+                hosted.set_sent(number);
+                crate::texevents::handle_sent(*handle, hosted);
+                crate::mips::sent(*handle);
+            }
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
@@ -12689,6 +12832,8 @@ impl Host {
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
+        let ahead = crate::perf_flags::most_wait_unlocked();
+        let _one = ahead.then(|| LATE_ONE.lock().unwrap_or_else(|e| e.into_inner()));
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, true, false, queue, after)
@@ -12722,6 +12867,7 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += order.len();
+            in_air(*flying);
             items.push(Late::Run(Flight {
                 number: sent.number,
                 queue: sent.queue,
@@ -12742,16 +12888,19 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
-        if most {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
-        } else {
+        if !most {
             LINE_MOVED.notify_one();
         }
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
+        unlock_around(submitted, ahead, || {
+            if most {
+                most_wait();
+                // Until there are fewer, not until there are none.
+                line_wait(WHY_MOST, !ahead, |line| line.lists < LATE_MOST);
+            }
+        });
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -12806,6 +12955,7 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += 1;
+            in_air(*flying);
             items.push(Late::Run(Flight {
                 number,
                 queue: sent.queue,
@@ -12903,6 +13053,9 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        // Measuring aid (`CLANCY_CPU_COUNTS`): the submission's time from
+        // here, past the waits for flights above.
+        let counted = crate::cpucounts::clock();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         let behind = late && flying();
@@ -13066,8 +13219,8 @@ impl Host {
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
-        let mut ends: Vec<usize> = Vec::new();
-        let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut groups = Groups::with_capacity(runs.len());
+        let merge = late && crate::perf_flags::submit_merge();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -13142,10 +13295,12 @@ impl Host {
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
-            groups_of.push(ends.len());
-            if late && list.ends_at_write() {
-                ends.push(lists.len());
-            }
+            // With `CLANCY_SUBMIT_MERGE`, only where a wait of the other
+            // host queue has named what it writes there
+            // (`crate::list::write_end_mergeable`).
+            groups.run(lists.len(), late && list.ends_at_write(), || {
+                merge && crate::list::write_end_mergeable(&list.deferred().writes, queue)
+            });
         }
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
@@ -13317,24 +13472,26 @@ impl Host {
                     self.behind_fetch();
                     order
                 });
-                // The compare list in a call of its own (see `check_at`).
-                if let Some(at) = check_at
-                    && at > 0
-                    && !ends.contains(&at)
-                {
-                    ends.push(at);
-                    ends.sort_unstable();
-                }
-                // A group that would end with the submission's last list
-                // is the submission itself.
-                ends.retain(|&end| end < lists.len());
+                // The compare list in a call of its own (see `check_at`); no
+                // end at the last list.
+                groups.close(lists.len(), check_at);
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &groups.ends)
             });
             self.card_sent(queue);
+            // Measuring aid (`CLANCY_CPU_COUNTS`): the submission's time on
+            // this thread up to here, its waits for flights left out, and its
+            // calls to the queue.
+            if crate::cpucounts::on() {
+                use crate::cpucounts::{N, add};
+                add(N::SubmitNs, counted.map_or(0, |c| c.elapsed().saturating_sub(settled).as_nanos() as u64));
+                add(N::Submits, 1);
+                add(N::SubmitCalls, groups.calls(lists.len(), check_at) as u64);
+                add(N::SubmitMerged, groups.saved(lists.len(), check_at) as u64);
+            }
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -13343,7 +13500,7 @@ impl Host {
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
-            for (&list, &group) in runs.iter().zip(&groups_of) {
+            for (&list, &group) in runs.iter().zip(&groups.of) {
                 for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                     let range = (*address, *address + *len);
                     match closed
@@ -16764,8 +16921,9 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
+        // SAFETY: plain creation of a read-back buffer. (Refused for want of
+        // memory: once more after letting go of what is kept, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("a read-back buffer", size, || unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -16774,7 +16932,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        });
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
@@ -16840,8 +16998,11 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        // SAFETY: plain creation and mapping of an upload buffer. (Refused for
+        // want of memory: once more, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("an upload buffer", size, || unsafe {
+            // A first try made and then refused the map: let go before the second.
+            buffer = None;
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -16855,7 +17016,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -17160,7 +17321,8 @@ impl Meter {
             };
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, 99th {:.1}, \
+                 largest {:.1}",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -17169,6 +17331,7 @@ impl Meter {
                 at(&times, 1.0),
                 at(&steps, 0.5),
                 at(&steps, 0.95),
+                at(&steps, 0.99),
                 at(&steps, 1.0),
             );
         }
@@ -17194,6 +17357,7 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         self.line_frames += 1;
+        crate::streamwait::presented();
         crate::metrics::presented(crate::frame::current());
         crate::ab::presented(|_, _, _| {});
         crate::cpucounts::presented();
@@ -18651,7 +18815,7 @@ impl Host {
                 if reflex.is_active() {
                     reflex.swap_start();
                 }
-                presented(p.swap_chain.Present(present_interval(), present_flags()));
+                presented(crate::warm_release::present(|| p.swap_chain.Present(present_interval(), present_flags())));
                 if reflex.is_active() {
                     reflex.swap_end();
                 }
@@ -19223,6 +19387,11 @@ impl Host {
         Some((desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart))
     }
 
+    /// The card's real PCI vendor id.
+    pub(crate) fn vendor(&self) -> Option<u32> {
+        self.adapter.as_ref().and_then(|a| crate::realcard::desc1(a).ok()).map(|d| d.VendorId)
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
@@ -19422,8 +19591,11 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        // SAFETY: plain creation and mapping of a CPU-visible buffer. (Refused
+        // for want of memory: once more, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("a shared buffer", size, || unsafe {
+            // A first try made and then refused the map: let go before the second.
+            buffer = None;
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -19437,7 +19609,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -19628,8 +19800,9 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
+        // SAFETY: plain creation of a device-local buffer. (Refused for want of
+        // memory: once more, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("a card buffer", size, || unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -19638,7 +19811,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        });
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
@@ -19683,16 +19856,20 @@ impl Host {
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_BARRIER_LAYOUT_UNDEFINED,
-                    None,
-                    None,
-                    None,
-                    &mut buffer,
-                ).map(|()| {
+                // (Refused for want of memory: once more, `crate::oomretry`.)
+                crate::oomretry::once_more("a title buffer", size, || {
+                    device.CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        None,
+                        &mut buffer,
+                    )
+                })
+                .map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
                         crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
@@ -19848,8 +20025,8 @@ impl Host {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        // SAFETY: plain creation. (Refused for want of memory: once more, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("a mapped card heap", bytes, || unsafe { self.device.CreateHeap(&desc, &mut heap) });
         match made.as_ref().ok().and(heap) {
             Some(heap) => {
                 crate::hostmem::heap(pool, &heap);
@@ -19883,8 +20060,8 @@ impl Host {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        // SAFETY: plain creation. (Refused for want of memory: once more, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("a card heap for buffers", bytes, || unsafe { self.device.CreateHeap(&desc, &mut heap) });
         match made.as_ref().ok().and(heap) {
             Some(heap) => {
                 crate::hostmem::heap(pool, &heap);
@@ -22445,3 +22622,164 @@ mod retired_lock_order_tests {
         assert!(counts.iter().all(|c| c.load(Ordering::SeqCst) == 1));
     }
 }
+
+/// Where the `ExecuteCommandLists` calls of a submission's lists end
+/// ([`Host::send_groups`]): places in its lists, rising, each below their
+/// count once [`Groups::close`]d; per run, the call its list is in (its
+/// writes count from the signal behind that call, or from the submission's
+/// fence after the last); and the ends `CLANCY_SUBMIT_MERGE` left out.
+#[derive(Debug, Default)]
+struct Groups {
+    ends: Vec<usize>,
+    of: Vec<usize>,
+    merged: Vec<usize>,
+}
+
+impl Groups {
+    fn with_capacity(runs: usize) -> Groups {
+        Groups { ends: Vec::new(), of: Vec::with_capacity(runs), merged: Vec::new() }
+    }
+
+    /// A run whose lists end at place `at`: where `ends_at_write` (its list
+    /// ends at a value write a queue may wait for), the call ends there
+    /// unless `merged` says the write may share it with what follows.
+    fn run(&mut self, at: usize, ends_at_write: bool, merged: impl FnOnce() -> bool) {
+        self.of.push(self.ends.len());
+        if ends_at_write {
+            if merged() { self.merged.push(at) } else { self.ends.push(at) }
+        }
+    }
+
+    /// The submission's `len` lists made: the compare list at `check_at`
+    /// in a call of its own, and no end at the last list (a call that ends
+    /// there is the submission's own).
+    fn close(&mut self, len: usize, check_at: Option<usize>) {
+        if let Some(at) = check_at
+            && at > 0
+            && !self.ends.contains(&at)
+        {
+            self.ends.push(at);
+            self.ends.sort_unstable();
+        }
+        self.ends.retain(|&end| end < len);
+    }
+
+    /// The calls with lists in them that `ends` cut `len` lists into (an
+    /// end repeated, or at 0, makes a call with none: only its signal).
+    fn calls_with(ends: impl Iterator<Item = usize>, len: usize) -> usize {
+        let mut calls = 0;
+        let mut start = 0;
+        for end in ends.chain([len]) {
+            if end > start {
+                calls += 1;
+                start = end;
+            }
+        }
+        calls
+    }
+
+    /// Of a closed submission of `len` lists, its calls with the title's
+    /// lists (the compare list's own call left out; none where it has no
+    /// lists).
+    fn calls(&self, len: usize, check_at: Option<usize>) -> usize {
+        Self::calls_with(self.ends.iter().copied(), len).saturating_sub(usize::from(check_at.is_some()))
+    }
+
+    /// The calls the ends left out saved: those of the submission had they
+    /// ended calls, less those it has.
+    fn saved(&self, len: usize, check_at: Option<usize>) -> usize {
+        if self.merged.is_empty() {
+            return 0;
+        }
+        let mut all: Vec<usize> = self.ends.iter().chain(&self.merged).copied().filter(|&e| e < len).collect();
+        all.sort_unstable();
+        let had = Self::calls_with(all.into_iter(), len).saturating_sub(usize::from(check_at.is_some()));
+        had.saturating_sub(self.calls(len, check_at))
+    }
+}
+
+#[cfg(test)]
+mod groups_tests {
+    use super::Groups;
+
+    /// Runs as (where their lists end, whether at a write, whether merged).
+    fn made(runs: &[(usize, bool, bool)], len: usize, check_at: Option<usize>) -> Groups {
+        let mut g = Groups::with_capacity(runs.len());
+        for &(at, write, merged) in runs {
+            g.run(at, write, || merged);
+        }
+        g.close(len, check_at);
+        g
+    }
+
+    /// The mark a run's writes count from, as the submission takes it.
+    fn mark(g: &Groups, run: usize, marks: &[u64], fence: u64) -> u64 {
+        marks.get(g.of[run]).copied().unwrap_or(fence)
+    }
+
+    #[test]
+    fn without_the_switch_each_write_ends_its_call() {
+        // Four runs of two lists each (a prelude and the title's), the
+        // second and third ending at waited writes; the compare list last.
+        let g = made(&[(2, false, false), (4, true, false), (6, true, false), (8, false, false)], 9, Some(8));
+        assert_eq!(g.ends, [4, 6, 8]);
+        assert_eq!(g.of, [0, 0, 1, 2]);
+        // Calls: [0,4) [4,6) [6,8) and the compare list's [8,9), left out.
+        assert_eq!(g.calls(9, Some(8)), 3);
+        assert_eq!(g.saved(9, Some(8)), 0);
+        // The marks the signals behind the calls gave: each write its own.
+        let marks = [11, 12, 13];
+        assert_eq!([1, 2, 3].map(|r| mark(&g, r, &marks, 14)), [11, 12, 13]);
+    }
+
+    #[test]
+    fn a_merged_write_counts_from_the_next_signal() {
+        // The second run's write is waited for by its own queue only.
+        let g = made(&[(2, false, false), (4, true, true), (6, true, false), (8, false, false)], 9, Some(8));
+        assert_eq!(g.ends, [6, 8]);
+        assert_eq!(g.of, [0, 0, 0, 1]);
+        assert_eq!(g.calls(9, Some(8)), 2);
+        assert_eq!(g.saved(9, Some(8)), 1);
+        // Its write counts from the signal behind the third run's list,
+        // never from an earlier one.
+        let marks = [12, 13];
+        assert_eq!(mark(&g, 1, &marks, 14), 12);
+        assert_eq!(mark(&g, 2, &marks, 14), 12);
+        // A write the other queue waits for keeps its own end.
+        assert!(g.ends.contains(&6));
+    }
+
+    #[test]
+    fn a_merged_write_at_the_end_saves_nothing() {
+        // The last list ends at the write: its end was never a call's.
+        let g = made(&[(2, false, false), (4, true, true)], 4, None);
+        assert!(g.ends.is_empty());
+        assert_eq!(g.calls(4, None), 1);
+        assert_eq!(g.saved(4, None), 0);
+        // Its write counts from the submission's fence.
+        assert_eq!(mark(&g, 1, &[], 20), 20);
+        // The same at the end with the compare list behind it: that end
+        // was the compare list's own.
+        let g = made(&[(2, true, true)], 3, Some(2));
+        assert_eq!(g.ends, [2]);
+        assert_eq!((g.calls(3, Some(2)), g.saved(3, Some(2))), (1, 0));
+    }
+
+    #[test]
+    fn empty_calls_are_not_counted() {
+        // Nothing sent: only the signal.
+        let g = made(&[], 0, None);
+        assert_eq!(g.calls(0, None), 0);
+        // Only the compare list.
+        let g = made(&[], 1, Some(0));
+        assert_eq!(g.calls(1, Some(0)), 0);
+        // A run whose list was left out repeats the end before it: one
+        // call with lists, and no saving where the repeat was merged.
+        let g = made(&[(2, true, false), (2, true, false), (4, false, false)], 4, None);
+        assert_eq!(g.ends, [2, 2]);
+        assert_eq!(g.calls(4, None), 2);
+        let g = made(&[(2, true, false), (2, true, true), (4, false, false)], 4, None);
+        assert_eq!(g.saved(4, None), 0);
+    }
+}
+

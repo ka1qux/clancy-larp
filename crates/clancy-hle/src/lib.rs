@@ -90,6 +90,7 @@ pub use clancy_gpu::latewarp;
 pub use clancy_gpu::mfg;
 pub use clancy_gpu::ffx;
 pub use clancy_gpu::fsr;
+pub use clancy_gpu::xess;
 pub use clancy_gpu::sharpen;
 pub use clancy_gpu::slfg;
 pub use clancy_gpu::console;
