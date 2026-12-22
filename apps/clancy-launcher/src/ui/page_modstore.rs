@@ -394,11 +394,17 @@ impl App {
         self.mcat.looking = None;
         self.mods_view = None;
         match (work, result) {
-            (Work::ModInstall(entries), Ok(keys)) => {
+            (Work::ModInstall(entries), Ok(lines)) => {
                 let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                let (restored, keys): (Vec<&String>, Vec<&String>) = lines.iter().partition(|l| l.starts_with(modstore::RESTORED));
                 let mut text = fmt(self.t("mcat_done"), &[&names.join(", ")]);
                 if !keys.is_empty() {
+                    let keys: Vec<&str> = keys.iter().map(|k| k.as_str()).collect();
                     text = format!("{text}\n\n{}", fmt(self.t("mcat_keys_written"), &[&keys.join(", ")]));
+                }
+                if !restored.is_empty() {
+                    let files: Vec<&str> = restored.iter().map(|r| r.trim_start_matches(modstore::RESTORED)).collect();
+                    text = format!("{text}\n\n{}", fmt(self.t("mcat_restored"), &[&files.join(", ")]));
                 }
                 self.say(text, Kind::Info);
             }

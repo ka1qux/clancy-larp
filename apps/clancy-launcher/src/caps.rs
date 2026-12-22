@@ -23,6 +23,9 @@ pub const PRELOAD_PROGRESS: &str = "preload_progress";
 /// [`crate::saveimport`].
 pub const SAVE_IMPORT: &str = "save_import";
 
+/// Intel XeSS as the upscaler (`upscaler = xess`, experimental, any card), from `libxess.dll` in
+/// `CLANCY_XESS_PATH`.
+pub const XESS_SR: &str = "xess_sr";
 /// `clancy.exe benchmark` (the Performance page's run, its result and code to share); version 2:
 /// `--scene`, the default scene ([`crate::bench`]).
 pub const BENCHMARK: &str = "benchmark";

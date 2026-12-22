@@ -1027,6 +1027,20 @@ code came from:
   only after two frames with inputs, and before its inputs are tagged, and
   XeLL left without its wait, rewritten, behind CLANCY_XESS_FG_STEADY, off
   (crates/clancy-gpu/src/xefg.rs Steady, resumes, pause).
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  2.0: from commits 6418b00a1 (#670) and cf2419083 (#675) by Dr.Jumbled
+  (aptenstudio), the pass after DLSS super resolution against the title's
+  ray-traced stipple, a notch of the luma of period 2 and a temporal blend in
+  a tone-mapped YCoCg, rewritten, behind CLANCY_DLSS_STABILISE, off
+  (crates/clancy-gpu/src/stabilise.rs, stabilise.hlsl); and Ray
+  Reconstruction's frames left unsharpened, behind CLANCY_DLSS_RR_SHARPEN=0
+  (crates/clancy-gpu/src/dlss.rs sharpens).
+- tequila (https://github.com/neon-agi/tequila), commits 2203420 (v3.1.0)
+  and 6fd0212 (v3.1.1) by neon-agi, GPL-3.0-or-later, in 2.0: Intel XeSS
+  super resolution in place of the title's FidelityFX upscaler, with its
+  context kept for every render size its quality setting takes instead of
+  made again at each frame, rewritten against the headers of Intel's XeSS SDK
+  3.0.2 (crates/clancy-gpu/src/xess.rs).
 - DarlingLucia (https://github.com/Praisser/DarlingLucia), commit c75b97f
   (pull request #21, merged by Praisser) by Satyam (Krighz on GitHub: the
   pull request's author, whose profile name is Satyam; the commit also names

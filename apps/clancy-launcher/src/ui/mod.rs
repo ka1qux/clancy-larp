@@ -278,6 +278,19 @@ struct Reco {
     notes: String,
 }
 
+/// An FSR mode's words for Intel's upscaler in the same mode, said to be experimental: "FSR
+/// Quality (67%)" is "XeSS Quality (67%, experimental)".
+fn xess_label(fsr: &str, experimental: &str) -> String {
+    let named = fsr.replacen("FSR", "XeSS", 1);
+    if let Some(open) = named.strip_suffix(')') {
+        format!("{open}, {experimental})")
+    } else if let Some(open) = named.strip_suffix('）') {
+        format!("{open}，{experimental}）")
+    } else {
+        format!("{named} ({experimental})")
+    }
+}
+
 /// The changes `ours` (the launcher's) then `game` (the game's own) that `keep` leaves ticked:
 /// the boxes stand in that order.
 /// A first start (no suggestion seen) on an NVIDIA card with the upscaler still the default,
@@ -372,6 +385,9 @@ pub struct App {
     /// few seconds old, as the game may have crashed since the page was first shown (#1163: the
     /// report of a crash of the day before was opened with five newer ones in the log).
     last_crash: Option<(std::time::Instant, Option<services::Crash>)>,
+    /// What the last game's `play.log` said of Intel's upscaler, and when it was read and the
+    /// log's time then: read again when the log changed, at most every ten seconds.
+    xess_seen: Option<(std::time::Instant, Option<std::time::SystemTime>, Option<services::XessSeen>)>,
     /// The Performance page's benchmark: a run under way, and the last one's outcome.
     bench: page_bench::BenchView,
     /// The supporters' running line of the side bar (empty: none to show), and the list being
@@ -811,6 +827,7 @@ impl App {
             running: (None, Vec::new()),
             tdr: (None, None),
             last_crash: None,
+            xess_seen: None,
             bench: page_bench::BenchView::default(),
             donors: (Vec::new(), None),
             preparing: None,
@@ -2082,6 +2099,14 @@ impl App {
                         v.push((format!("fsr {m}"), self.t(&key).to_owned()));
                     }
                 }
+                // Intel's upscaler, where this clancy.exe has it: experimental, on any card, never
+                // the default nor a recommendation (its library is fetched when picked).
+                if self.has_cap(caps::XESS_SR) {
+                    for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
+                        let key = format!("v_fsr_{}", m.replace(' ', "_"));
+                        v.push((format!("xess {m}"), xess_label(self.t(&key), self.t("v_experimental"))));
+                    }
+                }
                 v.push(("game taa".into(), t("v_game_taa")));
                 v
             }
@@ -2858,7 +2883,12 @@ impl App {
                 let entries = entries.clone();
                 let dir = mods::main_dir(&layer);
                 std::thread::spawn(move || {
-                    let done = modstore::install_all(&layer.home, &dir, &entries, &p).map(|all| all.into_iter().flat_map(|i| i.keys).collect());
+                    // The keys written, then the files of code put back (marked), for the page's words.
+                    let done = modstore::install_all(&layer.home, &dir, &entries, &p).map(|all| {
+                        let mut lines: Vec<String> = all.iter().flat_map(|i| i.keys.clone()).collect();
+                        lines.extend(all.iter().flat_map(|i| i.restored.iter().map(|r| format!("{}{r}", modstore::RESTORED))));
+                        lines
+                    });
                     let _ = tx.send(done.map_err(told));
                 });
             }
@@ -3909,6 +3939,42 @@ mod tests {
         app.page = GRAPHICS;
         title(&mut app, 1);
         assert_eq!(app.subs[GRAPHICS], PART_QUALITY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where Intel's upscaler refused, the page names what the runtime ran instead by the game's card:
+    /// FSR on AMD, DLSS on an NVIDIA RTX, else the game's own (never FSR on an Intel card or NVIDIA).
+    #[test]
+    fn a_refused_xess_names_the_runtimes_fallback_by_the_card() {
+        let (dir, mut app) = folder("xess-fallback");
+        let bin = app.root.layer.as_ref().unwrap().bin.clone();
+        std::fs::create_dir_all(bin.join("fsr")).unwrap();
+        std::fs::write(bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
+        std::fs::create_dir_all(bin.join("dlss")).unwrap();
+        std::fs::write(bin.join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
+        let own = app.t("xess_own_aa").to_owned();
+        for (gpu, want) in [("AMD Radeon RX 7800 XT", "FSR"), ("NVIDIA GeForce RTX 4070", "DLSS"), ("Intel(R) Arc(TM) B580 Graphics", own.as_str()), ("NVIDIA GeForce GTX 1660", own.as_str())] {
+            app.hw = Some(card(gpu, 12.0, 2560, 1440));
+            assert_eq!(app.runtime_fallback(), want, "{gpu}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Intel's upscaler is offered only where this clancy.exe has it, as experimental, and is not
+    /// the default.
+    #[test]
+    fn xess_is_offered_where_clancy_has_it_and_never_by_default() {
+        let (dir, mut app) = folder("xess-sr");
+        assert!(!app.choices("upscaler").0.iter().any(|v| v.starts_with("xess ")));
+        app.caps = Some(caps::Caps::parse("xess_sr\t1\n"));
+        let (values, labels) = app.choices("upscaler");
+        let at = values.iter().position(|v| v == "xess quality").unwrap();
+        assert_eq!(labels[at], "XeSS Quality (67%, experimental)");
+        assert_eq!(values.iter().filter(|v| v.starts_with("xess ")).count(), 6);
+        assert!(!crate::settings::Settings::default().get("upscaler").starts_with("xess"));
+        assert_eq!(xess_label("FSR native (anti-aliasing only)", "experimental"), "XeSS native (anti-aliasing only, experimental)");
+        assert_eq!(xess_label("FSR 质量（67%）", "实验性"), "XeSS 质量（67%，实验性）");
+        assert_eq!(xess_label("FSR", "x"), "XeSS (x)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
