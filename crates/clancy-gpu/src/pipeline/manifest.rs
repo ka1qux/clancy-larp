@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 252] = [
+const RUNTIME_ONLY: [&str; 261] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -532,6 +532,16 @@ const RUNTIME_ONLY: [&str; 252] = [
     // Which stops of the title's own it goes on from (`apps/clancy` `title_stops`): the
     // title's CPU code, not a pipeline.
     "CLANCY_SKIP_TITLE_STOPS",
+    // The batch contexts of the title's frame jobs and the wait for a free one (`apps/clancy`
+    // `job_contexts`, `clancy_loader::wait_for_job_contexts`): the title's CPU jobs, not a pipeline.
+    "CLANCY_JOB_CONTEXTS",
+    "CLANCY_JOB_CONTEXT_WAIT",
+    // Whether a push onto the title's full ring of render-phase jobs waits for room (`apps/clancy`
+    // `phase_room`): which thread records a phase and when, not how.
+    "CLANCY_PHASE_QUEUE_WAIT",
+    // Whether a put into a queue of the title yields its core while it waits for its turn
+    // (`apps/clancy` `queue_put`): the title's CPU code, not a pipeline.
+    "CLANCY_QUEUE_PUT_YIELD",
     // Whether a submission waits for fewer lists in the air without the submission lock
     // (`crate::perf_flags`): how submissions wait, not a pipeline.
     "CLANCY_MOST_WAIT_UNLOCKED",
@@ -620,6 +630,17 @@ const RUNTIME_ONLY: [&str; 252] = [
     // Whether the listed graphics pipelines stay resident from the menu on (`super::make`), as
     // `CLANCY_KEEP_GRAPHICS_PIPELINES`.
     "CLANCY_PIPELINES_ALL",
+    // Code of the title's CPU in four hot places (`apps/clancy` `title_spin`) and three guards
+    // of its pools and record sets (`vehicle_pool`, `record_set`, `pool_empty`): processor
+    // code, not a pipeline.
+    "CLANCY_TITLE_SPIN",
+    "CLANCY_VEHICLE_POOL_GUARD",
+    "CLANCY_RECORD_SET_GUARD",
+    "CLANCY_POOL_EMPTY_GUARD",
+    // Whether a mip handle's change is told apart from the changes of buffer memory
+    // (`crate::descriptor::stage::mips_changed`): which staged views are made again, not the
+    // title's pipelines.
+    "CLANCY_MIP_CHANGES_APART",
     // On a small card, freed copy ranges placed again and geometry in 2 MB chunks (`crate::cardmem`):
     // memory.
     "CLANCY_SMALL_CARD_PACK",

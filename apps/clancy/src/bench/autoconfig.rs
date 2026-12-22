@@ -30,7 +30,7 @@ use clancy_game::cost::{self, Level, Source};
 use super::result::BenchResult;
 
 /// The frame rate aimed at when none is asked for.
-pub(crate) const DEFAULT_TARGET_FPS: u32 = 30;
+pub(crate) const DEFAULT_TARGET_FPS: u32 = 60;
 
 /// How low the upscaler's mode may go for the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]

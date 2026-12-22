@@ -46,14 +46,19 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod job_contexts;
 mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod phase_order;
+mod phase_room;
 mod photodump;
 mod pieces;
+mod queue_put;
+mod pool_empty;
 mod record_pool;
+mod record_set;
 mod run;
 mod save_import;
 mod scene_queue;
@@ -65,9 +70,11 @@ mod tablewriters;
 mod tdr_cmd;
 #[cfg(test)]
 mod title_exe;
+mod title_spin;
 mod title_stops;
 mod translate;
 mod ultrawide;
+mod vehicle_pool;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -1021,13 +1028,13 @@ mod tests {
     }
 
     #[test]
-    fn autoconfig_aims_at_30_fps_unless_told() {
+    fn autoconfig_aims_at_60_fps_unless_told() {
         let Ok(Cli { command: super::Command::Autoconfig { target_fps, measured_only, prefer, .. }, .. }) =
             Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt"])
         else {
             panic!("autoconfig with a result only");
         };
-        assert_eq!((target_fps, measured_only, prefer), (30, false, super::bench::autoconfig::Prefer::Quality));
+        assert_eq!((target_fps, measured_only, prefer), (60, false, super::bench::autoconfig::Prefer::Quality));
         let parsed = Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "60", "--prefer", "quality", "--upscalers", "dlss,fsr"]);
         assert!(parsed.is_ok());
         assert!(Cli::try_parse_from(["clancy", "autoconfig", "--target-fps", "60"]).is_err(), "a result is needed");

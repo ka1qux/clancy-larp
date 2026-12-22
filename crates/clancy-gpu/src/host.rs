@@ -10820,15 +10820,26 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
-            hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+        // One exchanged with no drain's copies behind it waited behind the
+        // handle's entry: it is the entry from here on, before the handle's
+        // slots are made again below. A loaded handle's upload is on the
+        // queue ahead of anything sent from here on
+        // (`crate::mips::level_image`). With the handles' changes told
+        // apart, all of the drain's under one lock and told together.
+        if crate::descriptor::stage::mips_apart() {
+            for (_, hosted) in &shows {
+                hosted.set_sent(number);
+            }
+            crate::texevents::handles_sent(&shows);
+            for (handle, _) in &shows {
+                crate::mips::sent(*handle);
+            }
+        } else {
+            for (handle, hosted) in &shows {
+                hosted.set_sent(number);
+                crate::texevents::handle_sent(*handle, hosted);
+                crate::mips::sent(*handle);
+            }
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
