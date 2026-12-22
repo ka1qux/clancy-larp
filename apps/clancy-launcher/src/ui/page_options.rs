@@ -241,6 +241,7 @@ pub(super) struct RowCost<'a> {
     s: &'a Settings,
     fsr: bool,
     dlss: bool,
+    nvidia: bool,
 }
 
 impl RowCost<'_> {
@@ -252,7 +253,7 @@ impl RowCost<'_> {
     /// The cost of the launcher's `setting` at `value`: the game option it writes at that value
     /// ([`options::cost_of_setting`]), as the catalogue gives it; none where that is not sure.
     pub(super) fn at(&self, setting: &str, value: &str) -> Option<CostShown> {
-        let of = options::cost_of_setting(setting, value, self.s, self.fsr, self.dlss)?;
+        let of = options::cost_of_setting(setting, value, self.s, self.fsr, self.dlss, self.nvidia)?;
         let (cost, also) = self.cat.cost_for(&of)?;
         Some(cost_shown(&self.words, cost, also))
     }
@@ -297,7 +298,7 @@ impl App {
         } else {
             (false, false)
         };
-        Some(RowCost { words, cat, s: &self.s, fsr, dlss })
+        Some(RowCost { words, cat, s: &self.s, fsr, dlss, nvidia: self.has_nvidia })
     }
 }
 

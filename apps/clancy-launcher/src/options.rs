@@ -241,12 +241,12 @@ pub struct CostOf {
 /// answers here, [`crate::play::dlss_answers`]: its files and an NVIDIA card or OptiScaler).
 /// `None` where it writes none, or what it writes is not sure from here: then no cost is shown
 /// rather than a wrong one.
-pub fn cost_of_setting(setting: &str, value: &str, s: &Settings, fsr: bool, dlss: bool) -> Option<CostOf> {
+pub fn cost_of_setting(setting: &str, value: &str, s: &Settings, fsr: bool, dlss: bool, nvidia: bool) -> Option<CostOf> {
     let key = COST_ROWS.iter().find(|(k, _)| *k == setting)?.1;
     // The layer upscales (and so takes the frame generation and the sharpening) by DLSS where it
-    // answers, else by FSR in the same mode, else not at all (`off` in the file), as
-    // `play::menu_choices` falls back.
-    let runs = |up: &str| if up.starts_with("dlss ") { dlss || fsr } else { up.starts_with("fsr ") && fsr };
+    // answers, else by FSR in the same mode but on an NVIDIA card, else not at all (`off` in the
+    // file), as `play::menu_choices` falls back.
+    let runs = |up: &str| if up.starts_with("dlss ") { dlss || (fsr && !nvidia) } else { up.starts_with("fsr ") && fsr };
     let plain = |v: &str| Some(CostOf { key, value: v.to_owned(), also: None });
     match setting {
         "upscaler" => {
@@ -812,7 +812,7 @@ mod tests {
     #[test]
     fn a_launcher_row_shows_the_cost_of_what_it_writes() {
         let s = Settings::default();
-        let of = |setting: &str, value: &str, s: &Settings, fsr: bool, dlss: bool| cost_of_setting(setting, value, s, fsr, dlss).map(|c| (c.key, c.value, c.also));
+        let of = |setting: &str, value: &str, s: &Settings, fsr: bool, dlss: bool| cost_of_setting(setting, value, s, fsr, dlss, false).map(|c| (c.key, c.value, c.also));
         // The upscaler: its mode, by DLSS or by FSR in its place; none without either, nor for the game's own.
         assert_eq!(of("upscaler", "fsr quality", &s, true, false), Some(("upscaler_mode", "quality".into(), None)));
         assert_eq!(of("upscaler", "dlss ultra performance", &s, true, false), Some(("upscaler_mode", "ultra performance".into(), None)));
@@ -852,7 +852,7 @@ mod tests {
         for (setting, value) in [("resolution", "2560x1440"), ("frame_rate", "30"), ("frame_rate", "60"), ("texture_detail", "1 level down"), ("texture_upgrades", "40"), ("vsync", "on")] {
             s.set(setting, value);
             let (file, _) = crate::play::menu_choices(&s, None);
-            let c = cost_of_setting(setting, value, &s, false, false).expect(setting);
+            let c = cost_of_setting(setting, value, &s, false, false, false).expect(setting);
             let written = file.iter().find(|(k, _)| *k == c.key).map(|(_, v)| v.as_str());
             assert_eq!(written, Some(c.value.as_str()), "{setting} = {value}");
         }
@@ -868,7 +868,7 @@ mod tests {
     fn a_launcher_rows_cost_comes_from_the_catalogue() {
         let cat = parse(COSTED).unwrap();
         let s = Settings::default();
-        let gpu = |setting: &str, value: &str| cost_of_setting(setting, value, &s, true, true).and_then(|of| cat.cost_for(&of).map(|(c, _)| c.gpu));
+        let gpu = |setting: &str, value: &str| cost_of_setting(setting, value, &s, true, true, false).and_then(|of| cat.cost_for(&of).map(|(c, _)| c.gpu));
         // It changes with the value.
         assert_eq!(gpu("upscaler", "fsr quality"), Some(Level::Medium));
         assert_eq!(gpu("upscaler", "fsr ultra performance"), Some(Level::None));
@@ -881,7 +881,7 @@ mod tests {
         assert_eq!(gpu("texture_detail", "full"), None);
         let mut up = Settings::default();
         up.set("upscaler", "fsr performance");
-        let fg = |cat: &Catalog, value: &str| cost_of_setting("frame_generation", value, &up, true, true).and_then(|of| cat.cost_for(&of).map(|(c, also)| (c.gpu, also.and_then(|a| a.number.clone()))));
+        let fg = |cat: &Catalog, value: &str| cost_of_setting("frame_generation", value, &up, true, true, false).and_then(|of| cat.cost_for(&of).map(|(c, also)| (c.gpu, also.and_then(|a| a.number.clone()))));
         // FSR's: its own measured line.
         let fsr_number = Some("This generator's own memory in a player's log: ~119 MB of card memory (AMD card).".to_owned());
         assert_eq!(fg(&cat, "fsr 2x"), Some((Level::Medium, fsr_number)));
