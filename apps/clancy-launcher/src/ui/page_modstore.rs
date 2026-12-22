@@ -291,7 +291,13 @@ fn clashes<'a>(id: &str, installed: impl Iterator<Item = &'a str> + Clone) -> Ve
 /// A row of the catalogue: its name and note on the left, its buttons on the right (not one of the
 /// pages' rows the search finds: the list is the network's).
 fn store_row(ui: &mut egui::Ui, title: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(c::FIELD).corner_radius(CornerRadius::same(R_MD)).inner_margin(egui::Margin::same(SP_MD as i8)).show(ui, |ui| {
+    // The card's own colour, a line around it: a button of the fields' colour stands out on it.
+    egui::Frame::new()
+        .fill(c::CARD)
+        .stroke(Stroke::new(1.0, c::CARD_LINE))
+        .corner_radius(CornerRadius::same(R_MD))
+        .inner_margin(egui::Margin::same(SP_MD as i8))
+        .show(ui, |ui| {
         ui.set_width(ui.available_width());
         // The words on the left, the control in a column of its own width on the right: nothing it
         // holds goes over the words nor past the row.
