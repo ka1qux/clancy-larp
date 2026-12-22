@@ -579,16 +579,15 @@ const TIME_CRITICAL: i32 = 15;
 /// but on a PC of few cores they take the processor from the threads the
 /// title waits on in a frame, and the frame waits on threads that cannot run
 /// (on a 6-core PC, 13 to 28 % of frames over 50 ms; 2 % with the cap).
-/// So it is held by default on every processor ([`priority_cap`]): on a
-/// small one, on a hybrid one, where the efficiency cores are those threads'
-/// place (20 threads, processor-bound: 49.1 and 47.6 fps with the cap, 46.1
-/// and 45.8 without), and on a large one of one kind of core, where ten of
-/// the title's job threads at highest spin while they wait. (Held at normal,
-/// a 16-thread PC of one kind of core was measured elsewhere at +3.4 % fps
-/// and -4 % on the 99th percentile frame; an earlier test of the cap at
-/// above normal here, with the threads that record the title's lists still
-/// raised to highest, lost about 10 fps on a 16-thread PC: to be measured
-/// again on such a PC.)
+/// So it is held by default on a small processor and on a hybrid one
+/// ([`priority_cap`]), where the efficiency cores are those threads' place
+/// (20 threads, processor-bound: 49.1 and 47.6 fps with the cap, 46.1 and
+/// 45.8 without). A large processor of one kind of core has room for the
+/// title's highest threads, and there the cap left them below the threads
+/// that record its lists (still raised to highest): a 16-thread PC lost
+/// about 10 fps to it. `all` holds them there too (held at normal, a
+/// 16-thread PC of one kind of core was measured elsewhere at +3.4 % fps),
+/// to be measured A/B on such a PC before it is a default.
 /// Time critical passes as asked: it is the level of the title's audio mixer
 /// (`apu`), which must not run late, and a thread cannot be told for the
 /// title's audio at the call (it names its threads, if at all, apart).
@@ -606,35 +605,39 @@ fn capped(priority: i32) -> i32 {
 }
 
 /// `CLANCY_TITLE_PRIORITY_CAP`, read at the title's first call: as asked,
-/// else on, whatever the processor.
+/// or on a small or a hybrid processor (`clancy_core::processors`).
 fn priority_cap() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = parse_priority_cap(std::env::var_os("CLANCY_TITLE_PRIORITY_CAP").as_deref());
-        let on = priority_cap_on(asked);
+        let on = priority_cap_on(asked, clancy_core::processors::small() || clancy_core::processors::hybrid());
         if on {
             tracing::info!(
                 "thread priority: the title's threads run at above normal at most (time critical kept, for its \
                  audio); CLANCY_TITLE_PRIORITY_CAP=0 passes its priorities on as asked"
             );
         } else {
-            tracing::info!("thread priority: the title's threads run as it asks (asked with CLANCY_TITLE_PRIORITY_CAP=0)");
+            tracing::info!(
+                "thread priority: the title's threads run as it asks (asked with CLANCY_TITLE_PRIORITY_CAP=0, or a large \
+                 processor of one kind of core; =all holds them at above normal there too)"
+            );
         }
         on
     })
 }
 
-/// Whether the cap holds, as `asked` ([`parse_priority_cap`]): on unless
-/// asked off, on every processor.
-fn priority_cap_on(asked: Option<bool>) -> bool {
-    asked.unwrap_or(true)
+/// Whether the cap holds: as `asked` ([`parse_priority_cap`]), else on a
+/// small or hybrid processor (`small_or_hybrid`) only.
+fn priority_cap_on(asked: Option<bool>, small_or_hybrid: bool) -> bool {
+    asked.unwrap_or(small_or_hybrid)
 }
 
 /// `Some(false)` for `0` / `off` (or another off word), `Some(true)` for an
-/// on word, `None` (the default) unset or for another word.
+/// on word or `all` (held on every processor), `None` (by the processor)
+/// unset or for another word.
 fn parse_priority_cap(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     let off = ["0", "off", "false", "no"];
-    let words = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+    let words = ["0", "off", "false", "no", "1", "on", "true", "yes", "all"];
     clancy_core::switch::word_in("CLANCY_TITLE_PRIORITY_CAP", value, &words).map(|w| !off.contains(&w))
 }
 
@@ -691,12 +694,16 @@ mod tests {
         }
     }
 
-    /// Unset, the cap holds on every processor; asked off it never does.
+    /// Unset, the cap holds on a small or hybrid processor only; `all` (or an
+    /// on word) holds it on every one, an off word on none.
     #[test]
-    fn the_priority_cap_is_on_unless_asked_off() {
-        assert!(priority_cap_on(None));
-        assert!(priority_cap_on(Some(true)));
-        assert!(!priority_cap_on(Some(false)));
+    fn the_priority_cap_is_by_the_processor_unless_asked() {
+        assert!(priority_cap_on(None, true));
+        assert!(!priority_cap_on(None, false), "a large processor of one kind of core");
+        let all = parse_priority_cap(Some(OsStr::new(" ALL ")));
+        assert_eq!(all, Some(true));
+        assert!(priority_cap_on(all, false));
+        assert!(!priority_cap_on(Some(false), true));
     }
 
     /// A mask of `SetThreadAffinityMask` is placed as one of `SetThreadGroupAffinity`: only
