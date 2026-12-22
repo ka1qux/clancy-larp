@@ -105,7 +105,7 @@ impl App {
     /// Whether the layer runs the upscaler chosen, from what is in this folder ([`upscaler_runs`]).
     pub(super) fn upscaled(&self) -> bool {
         let layer = self.root.layer.as_ref();
-        upscaler_runs(self.s.get("upscaler"), play::has_fsr(layer), play::has_dlss(layer), play::has_xess_sr(layer))
+        upscaler_runs(self.s.get("upscaler"), play::has_fsr(layer), play::has_dlss(layer), play::has_xess_sr(layer), self.has_nvidia)
     }
 
     /// What the page says of frame generation on a card under 10 GB ([`system::fg_warning`]):
@@ -183,10 +183,10 @@ impl App {
         ui.add_space(4.0);
         let was = self.s.get("upscaler").to_owned();
         self.picker_card(ui, "upscaler", "upscaler", "upscaler_note", true);
-        // Intel's upscaler picked: its library fetched (or checked, and fetched again where its
-        // SHA-256 is not Intel's) with the frame generation's, from the same package.
+        // Intel's upscaler picked: its library alone taken from XeSS's package (or checked, and
+        // taken again where its SHA-256 is not Intel's); the frame generation's files are not.
         if self.s.get("upscaler").starts_with("xess ") && !was.starts_with("xess ") && self.task.is_none() && self.root.layer.is_some() {
-            self.start_task(Work::Deps(vec![deps::Set::Xess]));
+            self.start_task(Work::Deps(vec![deps::Set::XessSr]));
         }
         let uses_fsr = fsr && self.s.get("upscaler") != "game taa";
         // Clancy's upscaler at PLAY (`play::menu_choices`): DLSS where its DLL is here, else the
@@ -194,7 +194,7 @@ impl App {
         // come with the upscaler's dispatch. DLSS alone is enough (1.7.7: it asked for FSR).
         let dlss = play::has_dlss(self.root.layer.as_ref());
         let chosen = self.s.get("upscaler").to_owned();
-        let upscaled = upscaler_runs(&chosen, fsr, dlss, play::has_xess_sr(self.root.layer.as_ref()));
+        let upscaled = upscaler_runs(&chosen, fsr, dlss, play::has_xess_sr(self.root.layer.as_ref()), self.has_nvidia);
         // Each row that is off says why, with the download that mends it where one does.
         let fsr_off: Off = if uses_fsr {
             None
@@ -321,10 +321,11 @@ impl App {
 /// DLSS's (`dlss`) in the folder: DLSS asked runs by DLSS, or by FSR in the same mode; FSR asked
 /// by FSR; the game's own anti-aliasing never. Without one the layer has nothing to take frame
 /// generation's inputs from, and turns it off.
-pub(super) fn upscaler_runs(chosen: &str, fsr: bool, dlss: bool, xess: bool) -> bool {
-    // Intel's upscaler without its library falls to DLSS or FSR in the same mode (`play::menu_choices`).
+pub(super) fn upscaler_runs(chosen: &str, fsr: bool, dlss: bool, xess: bool, nvidia: bool) -> bool {
+    // Intel's upscaler without its library falls to the card maker's own (`play::menu_choices`):
+    // DLSS on an NVIDIA card (else the game's own), FSR on any other.
     if chosen.starts_with("xess ") {
-        xess || dlss || fsr
+        xess || if nvidia { dlss } else { fsr }
     } else if chosen.starts_with("dlss ") {
         dlss || fsr
     } else {

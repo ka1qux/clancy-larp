@@ -75,8 +75,8 @@ pub fn has_xess(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
 }
 
-/// Intel's upscaler, `libxess.dll`, in `bin\xess` ([`crate::deps::Set::Xess`], with the frame
-/// generation's files).
+/// Intel's upscaler, `libxess.dll`, in `bin\xess` ([`crate::deps::Set::XessSr`], beside the
+/// frame generation's files).
 pub fn has_xess_sr(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("xess").join("libxess.dll").is_file())
 }
@@ -236,12 +236,17 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
     // A DLSS choice with no DLSS here (the DLL not fetched, or another card now): the same mode by FSR.
     let series_s = s.get("console") == "series-s";
     let mut up = upscaler_for_console(s.get("upscaler"), series_s, series_s && native_stopped_as_series_s(layer));
-    // Intel's upscaler (experimental) with its library not here: the card's own in the same mode,
-    // DLSS where it answers, else FSR.
+    // Intel's upscaler (experimental) with its library not here: the card's maker's own in the
+    // same mode, never another maker's. On an NVIDIA card DLSS where it answers, else (a GTX, or
+    // DLSS not fetched) the game's own; on any other card FSR.
     if let Some(mode) = mode_of(&up, "xess ")
         && !has_xess_sr(layer)
     {
-        up = if dlss_answers(layer, nvidia) { format!("dlss {mode}") } else { format!("fsr {mode}") };
+        up = match (nvidia, dlss_answers(layer, nvidia)) {
+            (true, true) => format!("dlss {mode}"),
+            (true, false) => "game taa".to_owned(),
+            (false, _) => format!("fsr {mode}"),
+        };
     }
     if let Some(mode) = mode_of(&up, "dlss ")
         && !dlss_answers(layer, nvidia)
@@ -1735,12 +1740,18 @@ mod tests {
         let mut s = Settings::default();
         s.set("upscaler", "xess balanced");
         let get = |v: &Values, k: &str| v.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
-        // Not here: DLSS in the same mode where it answers, else FSR; no folder asked of the layer.
+        // Not here: the card maker's own in the same mode, never another maker's: DLSS on an
+        // NVIDIA card where it answers, else the game's own (a GTX); FSR on any other card. No
+        // folder asked of the layer.
         let layer = layer_in(&d, true, true);
         let (file, _) = menu_choices_on(&s, Some(&layer), true);
         assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("dlss".into()), Some("balanced".into())));
         let (file, _) = menu_choices_on(&s, Some(&layer), false);
         assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("fsr".into()), Some("balanced".into())));
+        let gtx = scratch("xess-sr-gtx");
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&gtx, true, false)), true);
+        assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("off".into()), None));
+        let _ = std::fs::remove_dir_all(&gtx);
         let e = environment(&s, &layer, true, "20260101-000000");
         assert!(!e.iter().any(|(n, _)| n == "CLANCY_XESS_PATH"));
         // Here: XeSS in the file on any card, with its sharpening and frame generation, and its folder.
