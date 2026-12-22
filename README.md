@@ -57,7 +57,7 @@ card. Where the code came from is in [NOTICE](NOTICE).
 | **Upscaling** | FSR 3.1 / FSR 4 (as anti-aliasing at native resolution, or upscaling), DLSS where available, and frame generation. |
 | **Picture at your screen's size** | The picture is made at the monitor's resolution instead of the console's 4K, so 1440p and 1080p screens get a sharp image. |
 | **Input** | Mouse and keyboard with a 1:1 mouse camera, Xbox pads, DualSense / DualShock 4 with adaptive triggers and lightbar. |
-| **Display** | HDR10 (Rec.2100 PQ) or SDR, borderless or windowed, a 30/40/60 fps cap, the Series X or Series S console profile. |
+| **Display** | HDR10 (Rec.2100 PQ) or SDR, borderless or windowed, a frame-rate cap (30 by default, 40/60/120/240 on request), the Series X or Series S console profile. |
 | **Tools** | An in-game settings menu (F10), a performance panel (F9), per-frame metrics to CSV, log bundles for bug reports. |
 
 ## Requirements
@@ -746,8 +746,9 @@ Two commands measure the game and propose settings from what they measured:
   different ones, the comparison is only indicative).
 - `clancy autoconfig --from <result> [--target-fps N]
   [--prefer quality|balanced|performance] [--measured-only]
-  [--upscalers dlss,fsr]`: the settings that reach `N` (default 60) frames a
-  second, proposed and not written: `autoconfig 1`, `target_fps`,
+  [--upscalers dlss,fsr]`: the settings that reach `N` frames a second (default:
+  the frame-rate cap the result had, 30 where it was left at default; a higher
+  cap the player chose is the target), proposed and not written: `autoconfig 1`, `target_fps`,
   `measured_fps`, `predicted_fps` (with nothing changed, the measured one),
   `reachable yes|no` (yes only with 5% to spare, or already met), `basis
   measured|estimated`, `limit gpu|cpu|cap`, then `set <key> <value> <was>

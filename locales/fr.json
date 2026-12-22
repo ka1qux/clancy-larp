@@ -565,7 +565,7 @@
         "setting.frame_generation.label": "Génération d'images",
         "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers.",
         "setting.frame_generator.label": "Générateur d'images",
-        "setting.frame_rate.about": "Images par seconde visées : définit l'intervalle d'image et le pas minimal de l'horloge du jeu.",
+        "setting.frame_rate.about": "Images par seconde visées : définit l'intervalle d'image et le pas minimal de l'horloge du jeu. La valeur par défaut est 30 ; la génération d'images en affiche davantage en plus.",
         "setting.frame_rate.label": "Limite d'IPS",
         "setting.fsr4_model.about": "Expérimental : lequel des modèles FSR 4 de la bibliothèque d'AMD met l'image à l'échelle. La valeur par défaut garde le choix d'AMD pour la carte et ne change rien. Lite, INT8 pour RX 6000 et INT8 demandent un temps de carte différent. Ils n'ont pas été essayés sur une RX 6000 et leurs images n'ont pas été comparées côte à côte. Cartes AMD RX 6000, RX 7000 et RX 9000, avec FSR 4 actif.",
         "setting.fsr4_model.label": "Modèle FSR 4 (expérimental)",

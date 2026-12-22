@@ -562,7 +562,7 @@
         "setting.frame_generation.label": "Generazione di frame",
         "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 6x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler.",
         "setting.frame_generator.label": "Generatore di frame",
-        "setting.frame_rate.about": "Frame al secondo a cui punta il gioco: l'intervallo tra i frame che richiede e il passo minimo del suo orologio di gioco.",
+        "setting.frame_rate.about": "Frame al secondo a cui punta il gioco: l'intervallo tra i frame che richiede e il passo minimo del suo orologio di gioco. Il valore predefinito è 30; la generazione di frame mostra altre immagini in aggiunta a questi.",
         "setting.frame_rate.label": "Limite di frame rate",
         "setting.fsr4_model.about": "Sperimentale: quale dei modelli FSR 4 della libreria di AMD ingrandisce l'immagine. Il valore predefinito mantiene la scelta di AMD per la scheda e non cambia nulla. Lite, INT8 per RX 6000 e INT8 richiedono tempi diversi della scheda. Non sono stati provati su una RX 6000 e le immagini non sono state confrontate fianco a fianco. Schede AMD RX 6000, RX 7000 e RX 9000, con FSR 4 in uso.",
         "setting.fsr4_model.label": "Modello FSR 4 (sperimentale)",
