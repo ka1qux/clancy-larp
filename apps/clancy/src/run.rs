@@ -370,7 +370,7 @@ pub fn run(
     unsafe { clancy_hle::joinwake::install(&hash, image.base()) };
     keep_display_on();
     crate::hooks::first_person(&hash, image.base());
-    // The vignette switch (F10), before the title runs.
+    // The screen effects' switches (F10: vignette, film grain, lens flares, depth of field, heat haze), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::screenfx::install(&hash, image.base()) };
     // The gameplay camera's field of view (F10), before the title runs.

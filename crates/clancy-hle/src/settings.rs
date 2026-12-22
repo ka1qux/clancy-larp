@@ -754,8 +754,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => clancy_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
-        // Left out unless asked for: off by default.
-        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value != Some(1.0)),
+        // Each of these is as the title draws it unless asked to be left out.
+        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::DepthOfField => crate::screenfx::set(crate::screenfx::Effect::DepthOfField, value == Some(0.0)),
@@ -2465,6 +2465,27 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
+    }
+
+    #[test]
+    fn every_screen_effect_is_left_in_at_default_and_out_only_when_asked_off() {
+        use crate::screenfx::{Effect, is_off};
+        for (effect, target) in [
+            (Effect::Vignette, Target::Vignette),
+            (Effect::FilmGrain, Target::FilmGrain),
+            (Effect::LensFlares, Target::LensFlares),
+            (Effect::DepthOfField, Target::DepthOfField),
+            (Effect::HeatHaze, Target::HeatHaze),
+        ] {
+            super::ours(target, Some(0.0));
+            assert!(is_off(effect), "{target:?}: off is left out");
+            super::ours(target, None);
+            assert!(!is_off(effect), "{target:?}: the default draws it as the title does");
+            super::ours(target, Some(0.0));
+            super::ours(target, Some(1.0));
+            assert!(!is_off(effect), "{target:?}: on draws it");
+            super::ours(target, None);
+        }
     }
 
     #[test]
