@@ -12,7 +12,8 @@
 //! Those that take it: `CLANCY_SLOT_VIEWS_SKIP`, `CLANCY_GLOBAL_TABLE_LOCKS`,
 //! `CLANCY_RT_LIVE_PAGES`, `CLANCY_BUFOBJ_PAGES` and `CLANCY_SUBMIT_MERGE` (`crate::perf_flags`), and
 //! `CLANCY_TITLE_SPIN` (`apps/clancy` `title_spin`, through [`switch_bit`] and
-//! [`bits_at`]).
+//! [`bits_at`]), `CLANCY_TITLE_FAST_SCAN` and `CLANCY_TITLE_PSO_CACHE`
+//! (`apps/clancy` `title_cpu`, through [`switch_bit`] and [`switch_on`]).
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};

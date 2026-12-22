@@ -66,7 +66,7 @@ pub fn addressing(base: usize, lo: usize, hi: usize) -> Vec<usize> {
 }
 
 /// The `jne` of every loop in the code that adds or takes away the count's
-/// step by `lock cmpxchg` (`super::cas::rewrite` takes it).
+/// step by `lock cmpxchg` (as `super::cas::is_loop` reads it).
 pub fn cas_loops(base: usize) -> Vec<usize> {
     let mut found = Vec::new();
     each(base, |_, i| {
@@ -78,7 +78,7 @@ pub fn cas_loops(base: usize) -> Vec<usize> {
                 let core: Vec<Instruction> = Decoder::with_ip(64, bytes, lea as u64, DecoderOptions::NONE).into_iter().take(6).collect();
                 if core.len() == 6 && core[2].ip() == i.ip() {
                     let end = core[5].next_ip() as usize;
-                    if super::cas::rewrite(lea, &bytes[..end - lea]).is_ok() {
+                    if super::cas::is_loop(lea, &bytes[..end - lea]) {
                         found.push(core[5].ip() as usize);
                     }
                 }

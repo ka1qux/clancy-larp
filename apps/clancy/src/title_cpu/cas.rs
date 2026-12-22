@@ -144,6 +144,17 @@ fn bytes_of<'a>(old: &'a [u8], at: usize, i: &Instruction) -> &'a [u8] {
 /// length, whole instructions, no branch. An error says what was not as
 /// expected.
 pub(super) fn rewrite(at: usize, old: &[u8]) -> Result<Vec<u8>, String> {
+    rewritten(at, old, true)
+}
+
+/// Whether `old` at `at` is such a loop, from its `lea` to its `jne` (with
+/// nothing before it: then there is no room to rewrite it in place).
+#[cfg(test)]
+pub(super) fn is_loop(at: usize, old: &[u8]) -> bool {
+    rewritten(at, old, false).is_ok()
+}
+
+fn rewritten(at: usize, old: &[u8], make: bool) -> Result<Vec<u8>, String> {
     let all: Vec<Instruction> = Decoder::with_ip(64, old, at as u64, DecoderOptions::NONE).into_iter().collect();
     if all.iter().any(Instruction::is_invalid) || all.iter().map(Instruction::len).sum::<usize>() != old.len() || all.len() < 6 {
         return Err("not whole instructions".into());
@@ -178,6 +189,9 @@ pub(super) fn rewrite(at: usize, old: &[u8]) -> Result<Vec<u8>, String> {
     }
     if !matches!(jne.code(), Code::Jne_rel8_64 | Code::Jne_rel32_64) || jne.near_branch_target() != lea.ip() {
         return Err("the loop's jne".into());
+    }
+    if !make {
+        return Ok(Vec::new());
     }
     // Before the loop: no-ops and the read of the word (both dropped: the
     // read only gave the loop its first guess), and a `lea` of another
@@ -307,7 +321,7 @@ mod tests {
     /// word's base register at `cell` less the operand's displacement.
     fn start(old: &[u8], rva: usize, cell: &AtomicU32, flags: u64) -> Ctx {
         let all: Vec<Instruction> = Decoder::with_ip(64, old, rva as u64, DecoderOptions::NONE).into_iter().collect();
-        let x = all.iter().find(|i| i.mnemonic() == Mnemonic::Cmpxchg).unwrap();
+        let x = all.iter().find(|i| matches!(i.mnemonic(), Mnemonic::Cmpxchg | Mnemonic::Xadd)).unwrap();
         let mut ctx = Ctx::filled(0x1111_2222_0000_0000 ^ rva as u64);
         ctx.set(x.memory_base(), (cell.as_ptr() as u64).wrapping_sub(x.memory_displacement64()));
         ctx.flags = flags;
@@ -321,16 +335,18 @@ mod tests {
             for word in [0u32, 1, 0x03FF_FFFF, 0x0400_0000, 0x7FFF_FFFF, 0x8000_0000, 0xFC00_0000, 0xFFFF_FFFF, 0x1234_5678] {
                 for flags in [0x202u64, 0x202 | 0x8D5] {
                     for first_guess in [Some(word), Some(word ^ 0x40), None] {
-                        let (a, b) = (AtomicU32::new(word), AtomicU32::new(word));
-                        let mut ca = start(old, rva, &a, flags);
-                        let mut cb = start(old, rva, &b, flags);
+                        // One word for both, so that the base register is the same.
+                        let cell = AtomicU32::new(word);
+                        let mut ca = start(old, rva, &cell, flags);
                         if let Some(g) = first_guess {
                             ca.set(Register::RCX, u64::from(g));
-                            cb.set(Register::RCX, u64::from(g));
                         }
+                        let mut cb = ca.clone();
                         run(old, &mut ca);
+                        let after_title = cell.swap(word, Ordering::Relaxed);
                         run(&new, &mut cb);
-                        assert_eq!(a.load(Ordering::Relaxed), b.load(Ordering::Relaxed), "{rva:#x} word {word:#x}");
+                        assert_eq!(after_title, cell.load(Ordering::Relaxed), "{rva:#x} word {word:#x}");
+                        assert_eq!(after_title, word.wrapping_add(if old.windows(4).any(|w| w == [0, 0, 0, 4]) { 0x0400_0000 } else { 0xFC00_0000 }));
                         assert_eq!(ca.regs, cb.regs, "{rva:#x} word {word:#x} flags {flags:#x} guess {first_guess:?}");
                         assert_eq!(ca.flags & 0x8D5, cb.flags & 0x8D5, "{rva:#x} word {word:#x} flags {flags:#x}");
                     }

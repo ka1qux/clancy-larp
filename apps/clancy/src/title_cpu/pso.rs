@@ -372,7 +372,7 @@ extern "win64" fn teardown(rcx: usize, rdx: usize, r8: usize, r9: usize) -> usiz
     STATE.next_epoch();
     if STATE.verify.load(Ordering::Relaxed) {
         let (checked, differed) = (STATE.checked.load(Ordering::Relaxed), STATE.differed.load(Ordering::Relaxed));
-        tracing::info!("title cpu: the pipeline table torn down; {checked} kept objects checked, {differed} not the lookup's ({SWITCH}=verify)");
+        tracing::info!("title cpu: the pipeline table torn down; {checked} kept objects checked, {differed} differed from the lookup ({SWITCH}=verify)");
     }
     r
 }
