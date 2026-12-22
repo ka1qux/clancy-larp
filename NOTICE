@@ -1138,6 +1138,14 @@ its Player container, unchanged, with the blob count files Clancy writes added
 and the author's game options (SettingsProfileSettings) left out. The save is
 game data from the author's own play; no licence names it.
 
+Installed by the player in mods\vise (or by the launcher from its fixed list),
+not in Clancy's zip nor in this repository, and started by clancy from there
+(apps/clancy/src/script_host.rs, CLANCY_VISE): VISE
+(https://github.com/letilav0/VISE), by letilav0, MIT License, "Copyright (c)
+2026 letilav0". clancy calls its published entry points
+(vise_core_set_game_image, vise_core_bootstrap, vise_core_get_status) as its
+own xinput1_4.dll adapter does; none of its code is in this tree.
+
 Changes in this tree were made with Claude Code (https://claude.com/claude-code).
 
 This repository contains no game files, code or assets, and it is not
