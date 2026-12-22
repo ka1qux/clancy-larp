@@ -70,6 +70,12 @@ foreach ($s in $Stage) { if ($s -notin $known) { throw "-Stage takes $($known -j
 $Stage = @($known | Where-Object { $_ -in $Stage })
 if ('Build' -in $Stage -and 'Plain' -in $Stage) { throw '-Stage takes Build or Plain, not both' }
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+# git names the default hold file and the commit in the release note.
+$git = [bool](Get-Command git -ErrorAction SilentlyContinue)
+if (-not $git) {
+    if (-not $HoldFile) { throw 'git is not on the PATH: the hold file (git config clancy.holdFile) cannot be read. Put Git on the PATH, or pass -HoldFile <file>' }
+    if ('Build' -in $Stage) { throw 'git is not on the PATH: -Stage Build writes the commit into the note beside clancy.exe. Put Git on the PATH' }
+}
 if (-not $HoldFile) { $HoldFile = (& git -C $repo config --get clancy.holdFile) | Select-Object -First 1 }
 if ($HoldFile) { "hold file: $HoldFile" }
 $pgoDir = Join-Path $repo 'target\pgo'
@@ -124,9 +130,16 @@ function Get-TrimFlags {
     ($from | Where-Object { $_ -and $_ -notmatch '\s' } | ForEach-Object { "/d1trimfile:$($_.TrimEnd('\'))\" }) -join ' '
 }
 
-function Wait-Clear {
+# -Game: before a session of the game, a hold that is a training run's own (its first line
+# names pgo) or a queue's (it names fila, the queue that hands it over) is not waited for:
+# the measurement holding it is this one. Before cargo every hold is waited for.
+function Test-OwnHold {
+    $first = Get-Content -LiteralPath $HoldFile -TotalCount 1 -ErrorAction SilentlyContinue
+    return [bool]($first -match 'pgo|fila')
+}
+function Wait-Clear([switch]$Game) {
     if ($HoldFile) {
-        while (Test-Path -LiteralPath $HoldFile) {
+        while ((Test-Path -LiteralPath $HoldFile) -and -not ($Game -and (Test-OwnHold))) {
             "$(Get-Date -Format HH:mm:ss) waiting: $HoldFile is there"
             Start-Sleep -Seconds 60
         }
@@ -213,7 +226,7 @@ function Invoke-Collect {
     if ($Runner) {
         & $Runner -Name $Name -Repo $repo -Profile 'pgo-gen' -Seconds $Seconds -More $env_ @RunnerArgs
     } elseif ($GameExe) {
-        Wait-Clear
+        Wait-Clear -Game
         foreach ($k in $env_.Keys) { Set-Item "Env:$k" $env_[$k] }
         $p = Start-Process -FilePath $genExe -ArgumentList @('run', $GameExe, '--execute') -PassThru -WorkingDirectory $pgoDir
         if (-not $p.WaitForExit($Seconds * 1000)) { Stop-Process -Id $p.Id -Force }

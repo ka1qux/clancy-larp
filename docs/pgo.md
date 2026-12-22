@@ -85,7 +85,10 @@ Options of `pgo.ps1`: `-Jobs` (cargo's parallel jobs, 6 by default),
 `target\pgo\clancy.profdata` by default), `-HoldFile <file>` (cargo stages
 and Collect with `-GameExe` wait while that file exists, for a machine that
 also measures; by default the file named by `git config clancy.holdFile`, a
-setting of the local clone and of its worktrees, not of the sources),
+setting of the local clone and of its worktrees, not of the sources; Collect
+does not wait for a hold whose first line names `pgo` or `fila`, the training
+run's own or a queue's; without git on the PATH, `-HoldFile` has to be given,
+and Build refuses, its note needing the commit),
 `-Keep` (Collect adds to the counts of earlier sessions instead of starting
 anew), `-Runner <script>` (Collect through a script of one's own that starts
 and ends the game; it is given `-Name -Repo -Profile pgo-gen -Seconds -More`,

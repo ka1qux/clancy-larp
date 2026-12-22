@@ -425,8 +425,10 @@ names that folder when the program runs elsewhere. `tools\package.ps1 -Out
 <folder>` copies the layer, the replacement shaders and the launcher (as `Clancy Launcher.exe`)
 into a folder ready to play (what the release zip holds). The published
 `clancy.exe` is a profile-guided build, trained on a session of the game:
-`tools\pgo.ps1` ([docs/pgo.md](docs/pgo.md)); `package.ps1 -NoPgo` packs a
-plain one.
+`tools\pgo.ps1` ([docs/pgo.md](docs/pgo.md)). Without a profile,
+`tools\pgo.ps1 -Stage Plain,Launcher` builds both programs with the paths
+remapped, and `package.ps1 -NoPgo` packs them; `package.ps1` refuses a program
+from a plain `cargo build`, which keeps the paths of the user's folders.
 
 Tests and lints:
 
