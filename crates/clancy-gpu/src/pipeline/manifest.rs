@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 263] = [
+const RUNTIME_ONLY: [&str; 264] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -655,6 +655,8 @@ const RUNTIME_ONLY: [&str; 263] = [
     // Textures made for placed views let go when the pager unmaps their memory (`crate::resource`):
     // memory.
     "CLANCY_PLACED_UNMAP_RELEASE",
+    // The mods loader's order and tries (`apps/clancy/src/mods.rs`).
+    "CLANCY_MODS_LEGACY_ORDER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
