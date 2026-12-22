@@ -28,6 +28,7 @@ mod modstore;
 mod nativekeys;
 mod optiscaler;
 mod options;
+mod pagefile;
 mod paths;
 mod play;
 mod preload;
@@ -64,6 +65,10 @@ fn note_panics(logs: &std::path::Path) {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Run as Administrator to set the page file (the PLAY check's button): that alone, no window.
+    if args.iter().any(|a| a == "--set-pagefile") {
+        std::process::exit(pagefile::run(&args));
+    }
     let lang = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1)).cloned();
     let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<usize>().ok());
     let search = args.iter().position(|a| a == "--search").and_then(|i| args.get(i + 1)).cloned();
