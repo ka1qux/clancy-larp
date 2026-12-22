@@ -178,14 +178,10 @@ fn multiplier_of(value: Option<&str>) -> u32 {
 }
 
 /// The multiplier the settings ask for: XeSS as the generator, `count` frames generated to each. With frame generation
-/// off, Intel's swap chain is made for 4x all the same, generating nothing until the menu asks: the menu turns it on
-/// while the game runs.
+/// off nothing of Intel's is made: no swap chain, no XeLL in place of the card maker's latency reduction (Reflex,
+/// Anti-Lag 2, Frame Warp), Intel's library not altered. Turned on in the menu, it comes at the next start (said there).
 fn from_settings(xess: bool, count: u32) -> u32 {
-    match (xess, count) {
-        (false, _) => 0,
-        (true, 0) => 4,
-        (true, n) => (n + 1).min(4),
-    }
+    if xess && count > 0 { (count + 1).min(4) } else { 0 }
 }
 
 /// Intel's swap chain was asked for by `CLANCY_XESS_FG`.
@@ -1208,11 +1204,8 @@ mod tests {
         assert_eq!(multiplier_of(Some("5")), 0);
         assert_eq!(multiplier_of(None), 0);
         // The menu's frame generation count, 1 to 5 frames generated: 2x to 4x.
-        // Off at the start: made for 4x, generating nothing until the menu turns it on.
-        assert_eq!(from_settings(true, 0), 4);
-        let mut follows = true;
-        assert_eq!(super::live(4, 0, 0, &mut follows), 0);
-        assert_eq!(super::live(4, 0, 2, &mut follows), 3);
+        // Off at the start: nothing of Intel's is made.
+        assert_eq!(from_settings(true, 0), 0);
         assert_eq!(from_settings(true, 1), 2);
         assert_eq!(from_settings(true, 2), 3);
         assert_eq!(from_settings(true, 5), 4);

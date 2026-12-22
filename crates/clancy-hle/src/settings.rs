@@ -670,6 +670,16 @@ pub(super) fn step(count: usize, now: usize, back: bool, hidden: impl Fn(usize) 
     now
 }
 
+/// The index among all of an option's values (0: the default) of the `visible`-th one this card is offered: the lists of
+/// the menu leave the hidden ones out ([`choice_hidden`]).
+pub(super) fn raw_index(def: &Setting, visible: usize) -> usize {
+    raw_index_with(def, visible, |at| index_hidden(def, at))
+}
+
+fn raw_index_with(def: &Setting, visible: usize, hidden: impl Fn(usize) -> bool) -> usize {
+    (0..=def.choices.len()).filter(|&at| !hidden(at)).nth(visible).unwrap_or(visible.min(def.choices.len()))
+}
+
 /// Whether index `at` of an option's values (0: the default) is a hidden choice ([`choice_hidden`]).
 pub(super) fn index_hidden(def: &Setting, at: usize) -> bool {
     at > 0 && choice_hidden(def.target, def.choices[at - 1].text)
@@ -2502,6 +2512,43 @@ mod tests {
         // The variable wins.
         let var = |name: &str| (name == "CLANCY_FRAME_GENERATOR").then(|| "fsr".to_owned());
         assert_eq!(super::frame_generation_in(text, &var).0, Some(2.0));
+    }
+
+    /// A choice from the menu's list (the hidden ones left out) is the choice of that text, on an NVIDIA card and on an
+    /// AMD card, for every option with choices hidden.
+    #[test]
+    fn a_choice_from_the_list_is_the_one_shown() {
+        use super::{hidden_for, raw_index_with};
+        let mut seen = 0;
+        for (nvidia, amd) in [(true, false), (false, true)] {
+            for def in SETTINGS.iter() {
+                let hidden = |at: usize| at > 0 && hidden_for(def.target, def.choices[at - 1].text, nvidia, amd);
+                if !(1..=def.choices.len()).any(hidden) {
+                    continue;
+                }
+                seen += 1;
+                let shown: Vec<Option<&str>> = std::iter::once(None)
+                    .chain(def.choices.iter().enumerate().filter(|(i, _)| !hidden(i + 1)).map(|(_, c)| Some(c.text)))
+                    .collect();
+                for (j, text) in shown.iter().enumerate() {
+                    let raw = raw_index_with(def, j, hidden);
+                    assert!(!hidden(raw), "{}: {j}", def.key);
+                    assert_eq!(raw.checked_sub(1).map(|i| def.choices[i].text), *text, "{} on nvidia={nvidia}: {j}", def.key);
+                }
+                let at = |text: &str| shown.iter().position(|t| *t == Some(text)).unwrap();
+                let pick = |text: &str| def.choices[raw_index_with(def, at(text), hidden) - 1].text;
+                if nvidia && def.key == "frame_generator" {
+                    assert_eq!(pick("mvfg"), "mvfg");
+                    assert_eq!(pick("xess"), "xess");
+                }
+                if amd && def.key == "upscaler" {
+                    assert_eq!(pick("fsr"), "fsr");
+                    assert_eq!(pick("dittosr"), "dittosr");
+                }
+            }
+        }
+        // The upscaler and the frame generator, each on both cards.
+        assert_eq!(seen, 4);
     }
 
     #[test]

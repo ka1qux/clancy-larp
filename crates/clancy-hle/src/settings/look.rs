@@ -293,6 +293,8 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
+            // `to` counts the values the list shows, the hidden ones left out.
+            let to = super::raw_index(s.opts[o].def, to);
             if menu::index(s.opts[o].wanted) != to {
                 menu::change(s, o, menu::pick(to));
             }
@@ -955,7 +957,7 @@ fn view(s: &mut State) -> View {
                 notes.push(format!("	{}", t(key)));
             }
             // What the value under the cursor costs (the one chosen while no list is open), after the warnings.
-            let shown = s.menu.look.choosing.unwrap_or(menu::index(opt.wanted));
+            let shown = s.menu.look.choosing.map_or(menu::index(opt.wanted), |k| super::raw_index(opt.def, k));
             cost_note = super::cost::of_setting(opt.def, shown).map(super::cost::note);
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
