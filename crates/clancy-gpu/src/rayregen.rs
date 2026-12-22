@@ -381,9 +381,9 @@ pub(crate) fn srv_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
 
 // --- The prepass and the remodulation ------------------------------------------------
 
-/// Below this, a channel of the albedo is taken as no albedo: the colour goes to the library as it
-/// is and comes back as it is (the same test both ways, so a pixel the library passes through is
-/// given back exactly).
+/// The least albedo the colour is divided by and multiplied by again: one floor on every channel,
+/// with no branch, so that neighbouring pixels and frames never jump between two rules (the same
+/// floor both ways, so a pixel the library passes through comes back exactly).
 pub(crate) const ALBEDO_LEAST: f32 = 0.01;
 
 const PREP_HLSL: &str = r#"
@@ -478,13 +478,13 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 albedo = saturate(tDiffuse.Load(c).rgb + tSpecular.Load(c).rgb);
     uAlbedo[id.xy] = float4(albedo, 1.0);
 
-    // The light alone: the colour over the albedo, channel by channel, where there is albedo.
+    // The light alone: the colour over the albedo, channel by channel, floored.
     float3 color = tColor.Load(c).rgb;
     if (any(isnan(color)) || any(isinf(color)))
     {
         color = float3(0.0, 0.0, 0.0);
     }
-    float3 light = albedo >= AlbedoLeast ? color / max(albedo, AlbedoLeast) : color;
+    float3 light = color / max(albedo, AlbedoLeast);
     uLight[id.xy] = float4(min(max(light, 0.0), HALF_MOST), 1.0);
 }
 "#;
@@ -513,8 +513,8 @@ void main(uint3 id : SV_DispatchThreadID)
     int3 c = int3(id.xy, 0);
     float3 light = tLight.Load(c).rgb;
     float3 albedo = tAlbedo.Load(c).rgb;
-    // The same test as the prepass's: where it divided, multiply back; elsewhere as it came.
-    float3 color = albedo >= AlbedoLeast ? light * max(albedo, AlbedoLeast) : light;
+    // The same floor as the prepass's divided by.
+    float3 color = light * max(albedo, AlbedoLeast);
     uColor[id.xy] = float4(color, 1.0);
 }
 "#;
@@ -1568,9 +1568,16 @@ mod tests {
             // Every texel moves a quarter of the picture right (in pixels times the scale 2).
             let vectors: Vec<f32> = (0..n).flat_map(|_| [0.5f32, 0.0]).collect();
             let normals: Vec<f32> = (0..n).flat_map(|i| if i == 0 { [0.0f32, 0.0, -2.0, 0.25] } else { [0.0, 1.0, 0.0, 0.5] }).collect();
-            // Texel 1 has no albedo: its colour goes through as it is.
-            let diffuse: Vec<f32> = (0..n).flat_map(|i| if i == 1 { [0.0f32; 4] } else { [0.2f32, 0.3, 0.9, 1.0] }).collect();
-            let specular: Vec<f32> = (0..n).flat_map(|i| if i == 1 { [0.0f32; 4] } else { [0.04f32, 0.04, 0.3, 1.0] }).collect();
+            // Texel 1 has no albedo, texel 2 one about the floor (0.009 under it, 0.011 over, 0):
+            // both are divided by the floor where under it, with no jump.
+            let diffuse: Vec<f32> = (0..n)
+                .flat_map(|i| match i {
+                    1 => [0.0f32; 4],
+                    2 => [0.009, 0.011, 0.0, 1.0],
+                    _ => [0.2, 0.3, 0.9, 1.0],
+                })
+                .collect();
+            let specular: Vec<f32> = (0..n).flat_map(|i| if i == 1 || i == 2 { [0.0f32; 4] } else { [0.04f32, 0.04, 0.3, 1.0] }).collect();
             let color: Vec<f32> = (0..n).flat_map(|_| [2.4f32, 0.68, 5.0, 1.0]).collect();
             // The last frame: everything 10 further away.
             let prev: Vec<f32> = (0..n).map(|i| view_z(i) - 10.0).collect();
@@ -1668,11 +1675,15 @@ mod tests {
                 let (oct, rough) = if i == 0 { ([1.0f32, 1.0], 0.25) } else { ([0.5f32, 1.0], 0.5) };
                 assert!(near(nr[0], oct[0], 1e-5) && near(nr[1], oct[1], 1e-5) && near(nr[2], rough, 1e-6), "texel {i}: normals {nr:?}");
                 let a = &out[3][i * 4..i * 4 + 4];
-                let albedo = if i == 1 { [0.0f32, 0.0, 0.0] } else { [0.24, 0.34, 1.0] };
+                let albedo = match i {
+                    1 => [0.0f32, 0.0, 0.0],
+                    2 => [0.009, 0.011, 0.0],
+                    _ => [0.24, 0.34, 1.0],
+                };
                 assert!((0..3).all(|k| near(a[k], albedo[k], 1e-5)), "texel {i}: albedo {a:?}");
-                // The light: the colour over the albedo; as it is where there is none.
+                // The light: the colour over the albedo, floored at 0.01.
                 let l = &out[4][i * 4..i * 4 + 4];
-                let light = if i == 1 { [2.4f32, 0.68, 5.0] } else { [10.0, 2.0, 5.0] };
+                let light: [f32; 3] = std::array::from_fn(|k| color[i * 4 + k] / albedo[k].max(ALBEDO_LEAST));
                 assert!((0..3).all(|k| near(l[k], light[k], light[k] * 1e-5)), "texel {i}: light {l:?}");
                 // And back: the colour again, exactly as it came.
                 let c = &out[5][i * 4..i * 4 + 4];
