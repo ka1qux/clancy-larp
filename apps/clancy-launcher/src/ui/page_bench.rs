@@ -142,7 +142,7 @@ impl App {
                     paths::show_in_folder(file);
                 }
                 match proposal {
-                    Some(Ok(p)) => self.bench_proposal(ui, &p),
+                    Some(Ok(p)) => self.bench_proposal(ui, &p, result.get("config.upscaler")),
                     Some(Err(e)) => banner(ui, &fmt(self.t("auto_failed"), &[&e]), true),
                     None => {}
                 }
@@ -180,7 +180,7 @@ impl App {
 
     /// The automatic configuration's proposal: each change with what it does to the picture (an
     /// estimate where it was not measured on a card like this), its notes, and Apply.
-    fn bench_proposal(&mut self, ui: &mut egui::Ui, p: &bench::Proposal) {
+    fn bench_proposal(&mut self, ui: &mut egui::Ui, p: &bench::Proposal, ran: Option<&str>) {
         ui.add_space(6.0);
         ui.label(RichText::new(fmt(self.t("auto_title"), &[&p.target_fps])).strong());
         let summary = if p.sets.is_empty() {
@@ -206,7 +206,7 @@ impl App {
         if self.bench.applied {
             ui.label(RichText::new(self.t("auto_applied")).color(c::SUB));
         } else if button(ui, self.t("b_apply"), true, 0.0, 32.0).clicked() {
-            self.apply_proposal(p);
+            self.apply_proposal(p, ran);
         }
     }
 
@@ -234,8 +234,8 @@ impl App {
 
     /// The proposal kept: the launcher's own choices in its settings (written to the game at the
     /// next PLAY), the others into the game's `settings.ini` now.
-    fn apply_proposal(&mut self, p: &bench::Proposal) {
-        let (ours, game) = bench::apply(&p.sets, &self.s);
+    fn apply_proposal(&mut self, p: &bench::Proposal, ran: Option<&str>) {
+        let (ours, game) = bench::apply(&p.sets, &self.s, ran, self.has_nvidia);
         for (k, v) in ours {
             self.s.set(k, v);
         }
@@ -303,7 +303,7 @@ mod tests {
             draw(&mut app);
         }
         app.s.set("upscaler", "fsr quality");
-        app.apply_proposal(&proposal);
+        app.apply_proposal(&proposal, Some("fsr"));
         assert!(app.bench.applied);
         assert_eq!(app.s.get("upscaler"), "fsr balanced");
         let files = options::Files::of(app.root.layer.as_ref().unwrap(), app.s.get("game_dir"));

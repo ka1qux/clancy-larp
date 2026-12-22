@@ -2390,6 +2390,11 @@ impl App {
     /// game started once it has ended): never with this folder's game open, nor without a list of
     /// pipelines. Whether it started.
     fn begin_prepare(&mut self, then_play: bool) -> bool {
+        // A benchmark runs the game (or fetches its scene): nothing else starts until it ends.
+        if self.benchmarking() {
+            self.say(self.t("m_bench_running"), Kind::Warning);
+            return false;
+        }
         // A PLAY waiting for DLSS INT8's files is given up: this runs the game instead.
         self.int8_wait = false;
         if self.preparing.is_some() {

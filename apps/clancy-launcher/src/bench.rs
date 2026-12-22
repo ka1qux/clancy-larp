@@ -59,6 +59,7 @@ pub fn ensure_scene(home: &Path, progress: &Progress) -> Result<PathBuf, SceneEr
     let fetched = clancy_net::download_at_most(SCENE_URL, &path, SCENE_MOST, |done, _| say(format!("clancy-bench-scene-1.zip: {} KB", done >> 10)));
     if let Err(e) = fetched {
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("zip.part"));
         let text = format!("{e:#}");
         return Err(if text.contains("answered 404") { SceneError::NotYet } else { SceneError::Failed(text) });
     }
@@ -188,14 +189,21 @@ pub fn read_proposal(out: &str) -> Option<Proposal> {
 }
 
 /// `autoconfig`'s arguments: the language of its words, the result, the target, and the upscalers
-/// that run here (none named: the card maker's).
+/// that run here: `none` where the card maker's does not (its files not here), so that no frame
+/// rate is promised from one that PLAY would not run.
 pub fn autoconfig_args(lang: &str, result: &Path, target: &str, upscalers: &[&str]) -> Vec<String> {
-    let mut a = vec!["--lang".to_owned(), crate::options::clancy_language(lang).to_owned(), "autoconfig".to_owned(), "--from".to_owned(), result.display().to_string(), "--target-fps".to_owned(), target.to_owned()];
-    if !upscalers.is_empty() {
-        a.push("--upscalers".to_owned());
-        a.push(upscalers.join(","));
-    }
-    a
+    let ups = if upscalers.is_empty() { "none".to_owned() } else { upscalers.join(",") };
+    vec![
+        "--lang".to_owned(),
+        crate::options::clancy_language(lang).to_owned(),
+        "autoconfig".to_owned(),
+        "--from".to_owned(),
+        result.display().to_string(),
+        "--target-fps".to_owned(),
+        target.to_owned(),
+        "--upscalers".to_owned(),
+        ups,
+    ]
 }
 
 /// The upscalers that run here, for `autoconfig`: the card maker's only (never FSR on an NVIDIA
@@ -211,28 +219,38 @@ pub fn upscalers_here(nvidia: bool, dlss_answers: bool, fsr: bool) -> Vec<&'stat
 /// [`apply`]'s two lists: the launcher's own choices, and the game's options.
 pub type Applied = (Vec<(&'static str, String)>, Vec<(String, String)>);
 
+/// Words of the options a proposal never changes, whatever it says (textures, distances, levels of
+/// detail, memory budgets and limits): the runtime never proposes them, and the launcher keeps
+/// to it too.
+const NEVER: [&str; 7] = ["texture", "lod", "distance", "budget", "stream", "imposter", "limit"];
+
 /// A proposal's changes as the launcher keeps them: those of its own pages into its settings
 /// (they are written to the game's files at each PLAY: the upscaler and its mode, the frame rate,
-/// the frame generation) and the others into the game's `settings.ini` as they are.
-pub fn apply(sets: &[Set], s: &Settings) -> Applied {
+/// the frame generation) and the others into the game's `settings.ini` as they are. `ran`: the
+/// upscaler the run had (`config.upscaler`), the family a new mode goes with; `nvidia`: the card's
+/// maker, whose upscaler alone is taken (DLSS on NVIDIA, FSR elsewhere). Never a frame generation
+/// but off, nor an option of [`NEVER`].
+pub fn apply(sets: &[Set], s: &Settings, ran: Option<&str>, nvidia: bool) -> Applied {
     let mut ours = Vec::new();
     let mut game = Vec::new();
     let get = |key: &str| sets.iter().find(|x| x.key == key).map(|x| x.new.as_str());
-    let now = s.get("upscaler");
     if get("upscaler").is_some() || get("upscaler_mode").is_some() {
-        let (family, mode) = now.split_once(' ').unwrap_or(("", ""));
-        let by = get("upscaler").unwrap_or(family);
+        let (family, mode) = s.get("upscaler").split_once(' ').unwrap_or(("", ""));
+        let by = get("upscaler").or(ran).unwrap_or(family);
         let mode = get("upscaler_mode").unwrap_or(mode);
-        if matches!(by, "dlss" | "fsr" | "xess") && !mode.is_empty() {
+        let makers = if nvidia { "dlss" } else { "fsr" };
+        if by == makers && !mode.is_empty() {
             ours.push(("upscaler", format!("{by} {mode}")));
         }
     }
     for x in sets {
-        match x.key.as_str() {
+        let key = x.key.to_ascii_lowercase();
+        match key.as_str() {
             "upscaler" | "upscaler_mode" => {}
-            "frame_rate" => ours.push(("frame_rate", x.new.clone())),
+            "frame_rate" if crate::bench::TARGETS.contains(&x.new.as_str()) || ["120", "240"].contains(&x.new.as_str()) => ours.push(("frame_rate", x.new.clone())),
             "frame_generation" if x.new == "off" => ours.push(("frame_generation", "off".to_owned())),
-            "frame_generation" | "frame_generator" => {}
+            "frame_rate" | "frame_generation" | "frame_generator" => {}
+            _ if NEVER.iter().any(|w| key.contains(w)) => {}
             _ => game.push((x.key.clone(), x.new.clone())),
         }
     }
@@ -282,6 +300,10 @@ pub fn run(job: &Job) -> Outcome {
     }
     let mut again = job.scene;
     loop {
+        // Stopped while the scene came: nothing written, nothing started.
+        if job.stop.load(Relaxed) {
+            return Outcome::Stopped;
+        }
         let out = home.join("benchmarks").join(format!("bench-{}.txt", crate::paths::stamp_now()));
         let _ = std::fs::create_dir_all(home.join("benchmarks"));
         let (code, stdout) = match measure(job, &benchmark_args(&out, scene.as_deref())) {
@@ -336,8 +358,15 @@ fn measure(job: &Job, args: &[String]) -> anyhow::Result<(Option<i32>, String)> 
             let _ = child.wait();
             break None;
         }
-        if let Some(status) = child.try_wait()? {
-            break status.code();
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => {}
+            // Not known whether it runs: ended, so that the page is not freed over a running game.
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
@@ -430,10 +459,12 @@ mod tests {
     fn autoconfig_is_asked_in_the_launchers_language_with_the_card_makers_upscaler() {
         let a = autoconfig_args("pt", Path::new(r"C:\b.txt"), "60", &upscalers_here(true, true, true));
         assert_eq!(a, ["--lang", "pt-BR", "autoconfig", "--from", r"C:\b.txt", "--target-fps", "60", "--upscalers", "dlss"]);
+        // The maker's not here: none, never the runtime's own guess.
+        assert_eq!(autoconfig_args("en", Path::new("r.txt"), "30", &[])[7..], ["--upscalers".to_owned(), "none".to_owned()]);
         assert_eq!(upscalers_here(true, false, true), Vec::<&str>::new(), "never FSR on an NVIDIA card");
         assert_eq!(upscalers_here(false, true, true), ["fsr"], "never DLSS on another card");
         assert_eq!(upscalers_here(false, false, false), Vec::<&str>::new());
-        assert!(!autoconfig_args("en", Path::new("r.txt"), "30", &[]).contains(&"--upscalers".to_owned()));
+
     }
 
     #[test]
@@ -441,15 +472,29 @@ mod tests {
         let mut s = Settings::default();
         s.set("upscaler", "dlss quality");
         let set = |key: &str, new: &str| Set { key: key.into(), new: new.into(), ..Set::default() };
-        let (ours, game) = apply(&[set("upscaler_mode", "balanced"), set("shadow_quality", "high"), set("frame_rate", "60"), set("frame_generation", "off")], &s);
+        let (ours, game) = apply(&[set("upscaler_mode", "balanced"), set("shadow_quality", "high"), set("frame_rate", "60"), set("frame_generation", "off")], &s, Some("dlss"), true);
         assert_eq!(ours, [("upscaler", "dlss balanced".to_owned()), ("frame_rate", "60".to_owned()), ("frame_generation", "off".to_owned())]);
         assert_eq!(game, [("shadow_quality".to_owned(), "high".to_owned())]);
         // The upscaler and its mode both changed.
         s.set("upscaler", "game taa");
-        let (ours, _) = apply(&[set("upscaler", "dlss"), set("upscaler_mode", "quality")], &s);
+        let (ours, _) = apply(&[set("upscaler", "dlss"), set("upscaler_mode", "quality")], &s, Some("off"), true);
         assert_eq!(ours, [("upscaler", "dlss quality".to_owned())]);
-        // A mode alone where the game's own runs: nothing to make of it.
-        let (ours, _) = apply(&[set("upscaler_mode", "quality")], &s);
+        // A mode alone where the game's own ran: nothing to make of it.
+        let (ours, _) = apply(&[set("upscaler_mode", "quality")], &s, Some("off"), true);
         assert!(ours.is_empty());
+        // FSR kept from before on an NVIDIA card (it ran as DLSS): the new mode goes with DLSS.
+        s.set("upscaler", "fsr quality");
+        let (ours, _) = apply(&[set("upscaler_mode", "balanced")], &s, Some("dlss"), true);
+        assert_eq!(ours, [("upscaler", "dlss balanced".to_owned())]);
+        // Never another maker's upscaler, a frame generation but off, a texture, a distance or a budget.
+        let (ours, game) = apply(
+            &[set("upscaler", "fsr"), set("frame_generation", "2x"), set("texture_detail", "1 level down"), set("object_detail_distance", "0.5"), set("grass_lod", "low"), set("Stream_Budget", "2000"), set("frame_rate", "15")],
+            &s,
+            Some("dlss"),
+            true,
+        );
+        assert!(ours.is_empty() && game.is_empty(), "{ours:?} {game:?}");
+        let (ours, _) = apply(&[set("upscaler", "dlss"), set("upscaler_mode", "quality")], &s, Some("fsr"), false);
+        assert!(ours.is_empty(), "never DLSS on another card");
     }
 }
