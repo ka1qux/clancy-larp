@@ -152,7 +152,8 @@ fn meter(share: f32, colour: [u8; 3]) -> Meter {
 enum Line {
     /// The build, the play time, and the processor and the card.
     Brand(String, Option<String>),
-    /// The rate and the frame time, and the rate shown with frame generation.
+    /// The title's rate and frame time, and the rate shown with frame generation (the large
+    /// number is then the rate shown, the title's own small beside it: `perf::headline`).
     Hero(Option<(f32, f32)>, Option<f64>),
     /// The last frames' times and how many the graph has room for.
     Graph(Vec<f32>, usize),
@@ -476,8 +477,9 @@ impl Card<'_> {
         }
     }
 
-    /// The rate, large, with its unit in Clancy's red and, with frame generation, the rate shown;
-    /// the frame time at the right.
+    /// The rate, large, with its unit in Clancy's red; with frame generation the large rate is what
+    /// the screen shows and the title's own rate is small beside it (`perf::headline`). The title's
+    /// frame time at the right.
     fn hero(&mut self, rate: Option<(f32, f32)>, shown: Option<f64>) {
         let (left, right) = (self.left, self.right);
         let baseline = self.y + 40.0;
@@ -488,15 +490,16 @@ impl Card<'_> {
             self.y += 48.0;
             return;
         };
-        let figure = format!("{fps:.0}");
+        let head = super::super::perf::headline(f64::from(fps), shown, super::super::perf::big());
+        let figure = format!("{:.0}", head.big);
         let mut x = left + self.wide(HERO, &figure);
         self.write(left, baseline, HERO, WHITE, 1.0, Align::Left, &figure);
         x += 6.0;
         self.write(x, baseline, HERO_UNIT, ACCENT, 1.0, Align::Left, "FPS");
         x += self.wide(HERO_UNIT, "FPS");
-        if let Some(shown) = shown {
+        if let Some(small) = head.small {
             x += 10.0;
-            x += self.pill(x, baseline, &format!("FG {shown:.0}"), GREEN);
+            x += self.pill(x, baseline, &small.pill(), GREEN);
         }
         let time = if ms < 99.95 { format!("{ms:.1}") } else { format!("{ms:.0}") };
         let ms_w = self.wide(HERO_UNIT, "MS");

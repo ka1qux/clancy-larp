@@ -479,6 +479,7 @@
         "perf.fan": "风扇",
         "perf.frame_gen": "帧生成",
         "perf.game_own": "游戏自带",
+        "perf.game_rate": "游戏",
         "perf.heaps_free": "堆空闲空间",
         "perf.longest": "最长帧",
         "perf.output": "输出",

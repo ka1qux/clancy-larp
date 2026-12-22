@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 263] = [
+const RUNTIME_ONLY: [&str; 264] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -214,6 +214,9 @@ const RUNTIME_ONLY: [&str; 263] = [
     // How the medium performance panel is drawn (`crate::overlay::perf`): the
     // panel only.
     "CLANCY_PERF_OVERLAY_STYLE",
+    // What the performance panels' large number is while frame generation runs
+    // (`crate::overlay::perf`): the panel only.
+    "CLANCY_PERF_OVERLAY_BIG",
     // The host's own fast paths and their A/B switches: how descriptor slots
     // are locked (`descriptor::host`'s stripes), the per-list memo of shadow
     // copies, the copy batching, view mirroring, list reuse, held-object
