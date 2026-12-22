@@ -47,6 +47,9 @@ pub enum Target {
     /// Which FSR 4 model AMD's library runs (`clancy_gpu::fsr::ask_fsr4_model`): 0 its own
     /// pick (auto), 1 INT8, 2 INT8 for RX 6000, 3 Lite.
     Fsr4Model,
+    /// The pass after DLSS super resolution that steadies the title's ray-traced stipple
+    /// (`clancy_gpu::stabilise`): 0 off, 1 notch, 2 temporal, 3 on.
+    DlssStabilise,
     /// Title RT denoiser patch mode (`clancy_hle::settings::title_denoisers`):
     /// 0 on (default), 1 reflections (spatial filters off), 2 reflections raw
     /// (reflection filters + reflection temporal history off, GI preserved),
@@ -135,6 +138,7 @@ impl Target {
             Target::DlssRr => Some("off"),
             Target::FsrRayRegen => Some("off"),
             Target::Fsr4Model => Some("auto"),
+            Target::DlssStabilise => Some("off"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
@@ -176,6 +180,7 @@ impl Target {
             | Target::DlssRr
             | Target::FsrRayRegen
             | Target::Fsr4Model
+            | Target::DlssStabilise
             | Target::TitleDenoisers
             | Target::Sharpening
             | Target::HudPlacement
@@ -479,9 +484,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside clancy.exe, or CLANCY_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside clancy.exe, or CLANCY_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off). Or Intel XeSS (experimental, any card; its libxess.dll in the folder xess beside clancy.exe, or CLANCY_XESS_PATH).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("xess", 4.0)],
         when: When::Start(UPSCALER_AT_START),
         env: Some("CLANCY_UPSCALER"),
     },
@@ -522,6 +527,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("CLANCY_DLSS_RR"),
+    },
+    Setting {
+        key: "dlss_stabilise",
+        page: Page::Picture,
+        label: "DLSS stabiliser (experimental)",
+        about: "Experimental: a pass after DLSS that steadies the fine stipple of the ray-traced reflections and shadows, which DLSS keeps and the title's own anti-aliasing smooths away (hair, chrome and glossy paint that shimmer). Notch: only at the native size (DLAA), takes out the pattern that alternates every pixel. Temporal: blends in the frames before where a still pixel flickers. On: both. Not with Ray Reconstruction, FSR, XeSS or DittoSR. Off by default: the picture stays as DLSS made it. NVIDIA cards.",
+        target: Target::DlssStabilise,
+        choices: &[c("off", 0.0), c("notch", 1.0), c("temporal", 2.0), c("on", 3.0)],
+        when: When::Now,
+        env: Some("CLANCY_DLSS_STABILISE"),
     },
     Setting {
         key: "fsr_ray_regen",
