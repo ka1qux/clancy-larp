@@ -131,7 +131,7 @@ fn disk_free_result(ok: i32, free: u64) -> Option<u64> {
 }
 
 /// What the host disk under `dir` has free, or `None` when it cannot be queried.
-pub(crate) fn disk_free(dir: &Path) -> Option<u64> {
+pub fn disk_free(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;

@@ -246,6 +246,20 @@ fn power_reason(saver: bool, battery: bool, on_ac: bool, plan: &str, overlay: &s
 
 const DISPLAY_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
+/// The graphics cards the registry lists, with their driver's version, for a log.
+pub fn card_names() -> Vec<String> {
+    (0..32)
+        .filter_map(|i| {
+            let key = format!(r"{DISPLAY_CLASS}\{i:04}");
+            let name = reg_text(&key, "DriverDesc")?;
+            Some(match reg_text(&key, "DriverVersion") {
+                Some(v) => format!("{name} (driver {v})"),
+                None => name,
+            })
+        })
+        .collect()
+}
+
 /// The display adapters the registry lists: (name, provider, memory bytes).
 fn adapters() -> Vec<(String, String, u64)> {
     (0..32)
@@ -267,6 +281,31 @@ pub fn animations_on() -> bool {
     // SAFETY: a BOOL's room for the answer, as SPI_GETCLIENTAREAANIMATION wants.
     let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
     read == 0 || on != 0
+}
+
+/// Whether a card is AMD's RDNA 4 by its name: a Radeon RX 9000 (RX 9060, RX 9070...) or a Radeon
+/// AI PRO R9000 (R9700...). FSR Ray Regeneration runs on these only.
+pub fn rdna4(gpu: &str) -> bool {
+    let g = gpu.to_ascii_uppercase();
+    let four_digits_after = |mark: &str| {
+        g.match_indices(mark).any(|(at, _)| {
+            let rest = &g[at + mark.len()..];
+            rest.len() >= 3 && rest.as_bytes()[..3].iter().all(u8::is_ascii_digit) && rest.as_bytes().get(3).is_none_or(|b| !b.is_ascii_digit())
+        })
+    };
+    (g.contains("AMD") || g.contains("RADEON")) && (four_digits_after("RX 9") || four_digits_after("PRO R9"))
+}
+
+/// Whether the cards Windows lists hold an RX 9000 ([`rdna4`]; `CLANCY_LAUNCHER_RDNA4=1` says yes,
+/// for testing).
+pub fn has_rdna4() -> bool {
+    std::env::var("CLANCY_LAUNCHER_RDNA4").is_ok_and(|v| v.trim() == "1") || adapters().iter().any(|(n, _, _)| rdna4(n))
+}
+
+/// Whether a card is AMD's, by its name.
+pub fn amd(gpu: &str) -> bool {
+    let g = gpu.to_ascii_uppercase();
+    g.contains("AMD") || g.contains("RADEON")
 }
 
 /// An NVIDIA card in this PC (`CLANCY_LAUNCHER_NVIDIA=1` says yes, for testing).
@@ -657,15 +696,12 @@ pub fn gpu_tier(gpu: &str) -> Tier {
 }
 
 /// The game's own options the suggestion sets for `hw` (in its `settings.ini`): the crowd and
-/// traffic by the processor and, on cards under 7 GB or of the two lowest [`Tier`]s (1.9), the
-/// distances of the Light profile (the detail kept farther away takes the card's memory the
-/// textures need, and its drawing the card's time). Motion blur off on every card (7). On cards
-/// under 10 GB (2.0) every option of [`above_default_keys`] at `default`, the title's own.
+/// traffic by the processor, and motion blur off on every card (7). On cards under 10 GB (2.0)
+/// every option of [`above_default_keys`] at `default`, the title's own. No distance is shortened on
+/// any card (2.0): detail, grass or textures drawn nearer is seen coming in as the player moves, and
+/// the suggestion never trades that for speed.
 pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
     let mut out = population_for(hw).map_or_else(Vec::new, |part| vec![("crowd_density", part.to_owned()), ("traffic_density", part.to_owned())]);
-    if (hw.vram_gb > 0.0 && hw.vram_gb < 7.0) || gpu_tier(&hw.gpu) <= Tier::Entry {
-        out.extend([("object_detail_distance", "0.75".to_owned()), ("grass_lod", "0.5".to_owned()), ("texture_distance_all", "0.75".to_owned())]);
-    }
     out.push(("motion_blur", "off".to_owned()));
     // Why: the only pair of logs measured, the game's preset 3 with the global illumination,
     // reflections and ray-traced shadows high (and XeFG on), took 803 MB of the alias pool against
@@ -772,7 +808,8 @@ pub fn expand_back_to_default(entries: Vec<(&'static str, String)>) -> Vec<(&'st
 /// the Light distances on the two lowest tiers, more texture upgrades only on the strongest.
 /// 7 (1.9.6): the upscaler's sharpening at 0.5 and motion blur off on every card; on cards of
 /// 12 GB and more the anisotropic filtering at 16x, and on AMD's of them the sharper distant
-/// textures ([`wants_sharper_textures`]). See [`RECO_VERSION_UNDER_10`] for 8.
+/// textures ([`wants_sharper_textures`]). See [`RECO_VERSION_UNDER_10`] for 8. In 2.0 the Light
+/// distances were taken out on every card with no new version: nothing more is offered by it.
 pub const RECO_VERSION: &str = "7";
 
 /// The version of [`recommendation`] for cards under 10 GB ([`under_10_gb`]). 8 (2.0): a 1080p
@@ -965,9 +1002,21 @@ pub const PS5_PRO_KEY: &str = "ps5_pro_options";
 /// Settings as keys and values.
 pub type Choices = Vec<(&'static str, String)>;
 
+/// The upscaler in `mode` by the card's maker, for what the launcher picks by itself (a profile,
+/// the suggestion, a first start): DLSS on an NVIDIA RTX card; the game's own on another NVIDIA
+/// card (a GTX has no DLSS, and FSR is never offered on an NVIDIA card); FSR on any other.
+pub fn card_upscaler(gpu: &str, mode: &str) -> String {
+    let g = gpu.to_ascii_uppercase();
+    if !g.contains("NVIDIA") {
+        format!("fsr {mode}")
+    } else if g.contains("RTX") {
+        format!("dlss {mode}")
+    } else {
+        "game taa".to_owned()
+    }
+}
+
 pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
-    let g = hw.gpu.to_ascii_uppercase();
-    let by = if g.contains("NVIDIA") && g.contains("RTX") { "dlss" } else { "fsr" };
     let v = hw.vram_gb;
     let known = v > 0.0;
     let (upscaler, rate, texture, console, ultra_off) = match profile {
@@ -998,7 +1047,7 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
         Profile::Ps5Pro => ("quality", "60", if known && v < 9.0 { "1 level down" } else { "full" }, "series-x", false),
     };
     let mut ours = vec![
-        ("upscaler", format!("{by} {upscaler}")),
+        ("upscaler", card_upscaler(&hw.gpu, upscaler)),
         ("frame_rate", rate.to_owned()),
         ("texture_detail", texture.to_owned()),
         ("frame_generation", "off".to_owned()),
@@ -1010,19 +1059,10 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
     if profile == Profile::High {
         ours.extend(sharper_textures(hw));
     }
-    let (render, grass, textures, people) = match profile {
-        Profile::Light => ("0.75", "0.5", "0.75", "50%"),
-        Profile::Balanced => ("1", "1", "1", "100%"),
-        Profile::High => ("1.5", "1", "1", "100%"),
-        Profile::Ps5Pro => ("1", "1", "1", "100%"),
-    };
-    let mut game = vec![
-        ("object_detail_distance", render.to_owned()),
-        ("grass_lod", grass.to_owned()),
-        ("texture_distance_all", textures.to_owned()),
-        ("crowd_density", people.to_owned()),
-        ("traffic_density", people.to_owned()),
-    ];
+    // The distances (detail, grass, textures) are the player's alone (2.0): nearer is seen coming in
+    // as the player moves, and no profile sets them, up or down.
+    let people = if profile == Profile::Light { "50%" } else { "100%" };
+    let mut game = vec![("crowd_density", people.to_owned()), ("traffic_density", people.to_owned())];
     if profile == Profile::Ps5Pro {
         game.push((PS5_PRO_KEY, String::new()));
     }
@@ -1107,10 +1147,10 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     if few && matches!(upscaler.as_str(), "fsr native" | "fsr ultra quality" | "fsr quality") {
         upscaler = "fsr balanced".to_owned();
     }
-    let g = hw.gpu.to_ascii_uppercase();
-    let upscaler_is_dlss = g.contains("NVIDIA") && g.contains("RTX");
-    if upscaler_is_dlss {
-        upscaler = upscaler.replacen("fsr ", "dlss ", 1);
+    // The table's mode by the card's maker ([`card_upscaler`]): never FSR on an NVIDIA card.
+    let upscaler_is_dlss = card_upscaler(&hw.gpu, "").starts_with("dlss");
+    if let Some(mode) = upscaler.strip_prefix("fsr ") {
+        upscaler = card_upscaler(&hw.gpu, mode);
     }
     // 30 FPS, which the game holds evenly on most cards (it draws 26 to 40 in the city on
     // them; a cap it cannot reach leaves the frames uneven); 60 only on the strongest tier with a
@@ -1307,9 +1347,9 @@ mod tests {
         assert_eq!(cpu_short("13th Gen Intel(R) Core(TM) i5-13600KF"), "13th Gen Intel Core i5-13600KF");
         assert_eq!(cpu_short("AMD Ryzen 5 5600 6-Core Processor             "), "AMD Ryzen 5 5600");
         assert_eq!(cpu_short("Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz"), "Intel Xeon E5-2670 v3");
-        // An RX 6600 is of the entry tier: the Light distances too (1.9), and motion blur off; its
-        // 8 GB the options that the PS5 Pro and ultra quality raise at `default` as well (2.0).
-        assert_eq!(recommendation_game(&with("AMD Ryzen 5 5600 6-Core Processor", 12)).len(), 6 + above_default_keys().len());
+        // The crowd and the traffic, motion blur off, and on an 8 GB card the options that the PS5 Pro
+        // and ultra quality raise at `default` (2.0); no distance.
+        assert_eq!(recommendation_game(&with("AMD Ryzen 5 5600 6-Core Processor", 12)).len(), 3 + above_default_keys().len());
     }
 
     #[test]
@@ -1342,7 +1382,12 @@ mod tests {
         assert_eq!(get(&ours, "upscaler").unwrap(), "dlss quality");
         assert_eq!(get(&ours, "texture_detail").unwrap(), "full");
         assert_eq!(get(&ours, "quality_ultra"), None);
-        assert_eq!(get(&game, "object_detail_distance").unwrap(), "1.5");
+        // No profile sets a distance.
+        for p in [Profile::Light, Profile::Balanced, Profile::High, Profile::Ps5Pro] {
+            let (_, game) = profile(&rtx, p);
+            assert!(["object_detail_distance", "grass_lod", "texture_distance_all"].iter().all(|k| get(&game, k).is_none()), "{p:?}");
+        }
+        assert_eq!(get(&game, "crowd_density").unwrap(), "100%");
         let (ours, _) = profile(&hw("NVIDIA GeForce RTX 3050", 6.0, 1920, 1080, 60), Profile::Light);
         assert_eq!(get(&ours, "upscaler").unwrap(), "dlss performance");
         assert_eq!(get(&ours, "texture_detail").unwrap(), "2 levels down");
@@ -1421,6 +1466,28 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), PS5_PRO.len());
+    }
+
+    /// Nothing the launcher picks by itself gives FSR to an NVIDIA card: the suggestion and every
+    /// profile on a GTX 1660 and a GTX 1080 take the game's own, on an RTX 3060 DLSS.
+    #[test]
+    fn no_choice_of_the_launchers_gives_fsr_to_an_nvidia_card() {
+        for (gpu, want) in [("NVIDIA GeForce GTX 1660 SUPER", "game taa"), ("NVIDIA GeForce GTX 1080", "game taa"), ("NVIDIA GeForce RTX 3060", "dlss ")] {
+            for (vram, h) in [(6.0, 1080), (8.0, 1440), (12.0, 2160)] {
+                let pc = hw(gpu, vram, h * 16 / 9, h, 60);
+                let up = |c: &Choices| c.iter().find(|(k, _)| *k == "upscaler").map(|(_, v)| v.clone()).unwrap();
+                let reco = up(&recommendation(&pc));
+                assert!(reco.starts_with(want), "{gpu} {vram} GB {h}p: {reco}");
+                for p in [Profile::Light, Profile::Balanced, Profile::High, Profile::Ps5Pro] {
+                    let (ours, _) = profile(&pc, p);
+                    assert!(up(&ours).starts_with(want), "{gpu} {p:?}: {}", up(&ours));
+                }
+            }
+        }
+        assert_eq!(card_upscaler("AMD Radeon RX 7800 XT", "quality"), "fsr quality");
+        assert_eq!(card_upscaler("Intel(R) Arc(TM) B580 Graphics", "balanced"), "fsr balanced");
+        assert_eq!(card_upscaler("NVIDIA RTX A5000", "quality"), "dlss quality");
+        assert_eq!(card_upscaler("NVIDIA Quadro P4000", "quality"), "game taa");
     }
 
     fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
@@ -1541,6 +1608,17 @@ mod tests {
     }
 
     #[test]
+    fn an_rx_9000_is_told_by_its_name() {
+        for yes in ["AMD Radeon RX 9070 XT", "AMD Radeon RX 9070", "AMD Radeon RX 9060 XT", "AMD Radeon AI PRO R9700"] {
+            assert!(rdna4(yes), "{yes}");
+        }
+        for no in ["AMD Radeon RX 7900 XTX", "AMD Radeon RX 6950 XT", "AMD Radeon RX 590", "AMD Radeon R9 290X", "NVIDIA GeForce RTX 5090", "Intel(R) Arc(TM) B580 Graphics", "AMD Radeon(TM) 890M"] {
+            assert!(!rdna4(no), "{no}");
+        }
+        assert!(amd("AMD Radeon RX 7800 XT") && amd("AMD Radeon(TM) Graphics") && !amd("NVIDIA GeForce RTX 4070"));
+    }
+
+    #[test]
     fn cards_are_ranked_by_name() {
         assert_eq!(gpu_tier("NVIDIA GeForce RTX 3060"), Tier::Entry);
         assert_eq!(gpu_tier("NVIDIA GeForce RTX 3060 Ti"), Tier::Mid);
@@ -1590,10 +1668,13 @@ mod tests {
         assert_eq!(pick(&recommendation(&on), "hdr").as_deref(), Some("on"));
         on.hdr = Some(false);
         assert_eq!(pick(&recommendation(&on), "hdr").as_deref(), Some("off"));
-        // The Light distances on cards under 7 GB and on the two lowest tiers.
-        assert_eq!(pick(&recommendation_game(&hw("NVIDIA GeForce RTX 2060", 6.0, 1920, 1080, 60)), "grass_lod").as_deref(), Some("0.5"));
-        assert_eq!(pick(&recommendation_game(&hw("NVIDIA GeForce RTX 3060", 12.0, 1920, 1080, 60)), "grass_lod").as_deref(), Some("0.5"));
-        assert_eq!(pick(&recommendation_game(&hw("NVIDIA GeForce RTX 4070", 12.0, 1920, 1080, 60)), "grass_lod"), None);
+        // No distance shortened, on any card (2.0): it is seen as pop-in.
+        for (gpu, vram) in [("NVIDIA GeForce RTX 2060", 6.0), ("NVIDIA GeForce RTX 3060", 12.0), ("Intel(R) UHD Graphics 770", 1.0), ("NVIDIA GeForce RTX 4070", 12.0)] {
+            let game = recommendation_game(&hw(gpu, vram, 1920, 1080, 60));
+            for key in ["object_detail_distance", "grass_lod", "texture_distance_all"] {
+                assert_eq!(pick(&game, key), None, "{gpu}: {key}");
+            }
+        }
         // Never the native size; the part drawn by the card's tier.
         let up = |g: &str, v: f64, w: u32, h: u32| recommendation(&hw(g, v, w, h, 60))[1].1.clone();
         assert_eq!(up("NVIDIA GeForce RTX 3060", 12.0, 1920, 1080), "dlss balanced");
@@ -1607,7 +1688,8 @@ mod tests {
         assert_eq!(up("NVIDIA GeForce RTX 4090", 24.0, 3840, 2160), "dlss balanced");
         assert_eq!(up("AMD Radeon RX 6600", 8.0, 1280, 720), "fsr balanced");
         assert_eq!(up("AMD Radeon RX 6600", 12.0, 1280, 720), "fsr ultra quality");
-        assert_eq!(up("NVIDIA GeForce GTX 1660", 6.0, 1920, 1080), "fsr performance");
+        // Never FSR on an NVIDIA card: the game's own on a GTX.
+        assert_eq!(up("NVIDIA GeForce GTX 1660", 6.0, 1920, 1080), "game taa");
         // 30 FPS but on the strongest tier with a 60 Hz screen or more.
         let rate = |g: &str, v: f64, hz: u32| recommendation(&hw(g, v, 1920, 1080, hz))[2].1.clone();
         assert_eq!(rate("NVIDIA GeForce RTX 3060", 12.0, 144), "30");

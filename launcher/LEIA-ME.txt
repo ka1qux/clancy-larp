@@ -15,8 +15,8 @@ O Clancy roda o jogo de Xbox Series no Windows, usando a SUA cópia do jogo
    clancy.exe para 2048 MB. Sem isso o jogo fecha depois de um tempo com
    "Device Lost" (0x887A0005). Placas AMD e Intel pulam este passo.
 
-3. Na janela do Clancy Launcher, na página "Jogo", clique em "Procurar..." e escolha a pasta da sua cópia
-   do jogo. No painel "Status", todas as bolinhas devem ficar verdes.
+3. Na janela do Clancy Launcher, na página "Início", clique em "Procurar..." e escolha a pasta da sua cópia
+   do jogo. Abra o "Status", na mesma página: todas as bolinhas devem ficar verdes.
 
 4. Aperte  JOGAR
 

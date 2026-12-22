@@ -112,7 +112,9 @@ pub fn host_settings() -> String {
     // before they existed.
     for (name, on) in [
         ("lower_opt", super::lower_opt()),
-        ("native_f16", super::native_f16()),
+        ("native_f16", super::native_f16() == super::NativeF16::All),
+        // (an AMD card's: the check's outcome, not the driver it ran under)
+        ("native_f16_checked", super::native_f16() == super::NativeF16::Checked),
         ("native_bit_ops", super::native_bit_ops()),
         ("quad_swizzle", super::quad_swizzle()),
         ("lds_batch", super::lds_batch()),
@@ -132,6 +134,11 @@ pub fn host_settings() -> String {
         }
     }
     for name in crate::LATER_SWITCHES {
+        // (What is asked of 16-bit operations is not what an AMD host does with them: the
+        // forms in use are above. A card that fails the check keeps every translation it has.)
+        if *name == "CLANCY_NATIVE_F16" {
+            continue;
+        }
         if let Some(value) = std::env::var_os(name) {
             put(name, &format!("{:?}", value.to_string_lossy()));
         }

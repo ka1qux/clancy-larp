@@ -4217,11 +4217,14 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         return;
     };
     let since = cpucounts::clock();
-    if !(crate::perf_flags::bufobj_pages() && object_pages_up(shadow, object)) {
+    // (By default only a copy that goes up by the copy queue: one the CPU
+    // writes in the card's memory goes whole unless asked, `perf_flags`.)
+    let mapped = shadow.writes_in().is_some();
+    if !(crate::perf_flags::bufobj_pages(mapped) && object_pages_up(shadow, object)) {
         // Where the switch changes in the run (`CLANCY_AB`), a whole upload
         // says that the copy's pages are other than the sums kept, and
         // keeps the order of the uploads by pages beside it.
-        let sums = crate::perf_flags::bufobj_pages_ever().then(|| {
+        let sums = crate::perf_flags::bufobj_pages_ever(mapped).then(|| {
             let mut sums = shadow.sums.lock().unwrap_or_else(|e| e.into_inner());
             sums.forget();
             sums

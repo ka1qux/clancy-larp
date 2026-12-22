@@ -81,9 +81,40 @@ A profile that does not match a real card is harmless: those hosts key on the so
 and Proton hosts are not stood in for (the translator reads Wine once per process); they key
 on the sources, as do runs with any translator switch set and diagnostics builds.
 
+### An AMD card's own 16-bit operations
+
+With `CLANCY_NATIVE_F16=1` on an AMD card, what the translator makes depends on a check the card
+runs at the start (`clancy-gpu/src/f16check.rs`, `clancy-shader/src/emit/f16_check.rs`): the
+console's 16-bit operations both ways, compared bit for bit. The key takes the check's outcome,
+`native_f16_checked=1` in the host's settings, and neither the driver nor the switch:
+
+- a driver update runs the check again at the next start, as every start does. It passes again:
+  the same key, nothing is translated again (the driver compiles its pipelines again, as after
+  every driver update);
+- it no longer passes: the key of a host without the switch, whose translations the cache may
+  still hold, and back to the other set when a later driver passes;
+- a card that fails, or could not run the check, has the settings, the profile and the kept
+  translations of any other card of its kind. `CLANCY_NATIVE_F16` is the one later switch whose
+  value is left out of the settings.
+
+While the switch is off by default no profile has `native_f16_checked`, so those hosts key on the
+sources. Before it is turned on by default, `PROFILES` needs the two hosts it makes, `amd` and
+`amd-rdna2` that passed (`set_host_half_checked`), beside the two that did not: each then has
+its own epochs in the manifest, and a release translates again only the programs whose output
+changed in that form. `clancy shader-key` names the profile of the card in the PC, before any
+device is made: it should then give the changes of whichever of the card's two profiles changed
+more.
+
+### Seeing what a switch changes
+
+`clancy shader-manifest --switches --dir <folder>` translates the corpus with the translator
+switches of the environment and writes its digests in a folder of its own, for a comparison with
+those of a run without them (two folders, or a copy of one: the run says how many programs
+differ from the digests already there). It refuses the repository's folder.
+
 ## In the launcher (1.8.5)
 
-**Support > Shader cache** measures the cache folder on a thread of its own and splits it into this version and the old ones: compiled pipelines are kept per card and driver (`pipelines\blobs-windows-v1-<card>-<driver>-<mode>`), so after a driver update the old driver's folder is never read again. The folder written last is the one in use; **Delete old** removes the others, **Clear** empties everything. Past 3 GB of old folders the launcher offers their removal once at its start (declined, again only after 2 GB more). The graphics driver's own shader caches (AMD `DxcCache` and `DxCache`, NVIDIA `DXCache` under `%LOCALAPPDATA%`) are shown too, with a Clear that keeps files in use.
+**Performance > Shader cache** measures the cache folder on a thread of its own and splits it into this version and the old ones: compiled pipelines are kept per card and driver (`pipelines\blobs-windows-v1-<card>-<driver>-<mode>`), so after a driver update the old driver's folder is never read again. The folder written last is the one in use; **Delete old** removes the others, **Clear** empties everything. Past 3 GB of old folders the launcher offers their removal once at its start (declined, again only after 2 GB more). The graphics driver's own shader caches (AMD `DxcCache` and `DxCache`, NVIDIA `DXCache` under `%LOCALAPPDATA%`) are shown too, with a Clear that keeps files in use.
 
 ## Release step
 

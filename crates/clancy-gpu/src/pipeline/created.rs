@@ -927,7 +927,10 @@ pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
         .map_or_else(HashSet::new, |bytes| {
-            let cap = drawn_cap(std::env::var("CLANCY_DRAWN_CAP").ok().as_deref(), super::total_ram_gib(), card_memory());
+            let value = std::env::var("CLANCY_DRAWN_CAP").ok();
+            let card = card_memory();
+            let cap = drawn_cap(value.as_deref(), super::total_ram_gib(), card);
+            let cap = small_card_drawn_cap(cap, value.as_deref(), small_card_pipelines_asked(), card);
             let latest = latest_drawn(&bytes, cap);
             if latest.len() < drawn_index(&bytes).0.len() {
                 tracing::info!(
@@ -952,6 +955,54 @@ fn drawn_cap(value: Option<&str>, ram_gib: Option<u64>, card_bytes: Option<u64>)
         Some(n) => n,
         None if roomy => usize::MAX,
         None => DRAWN_CAP,
+    }
+}
+
+/// The drawn pipelines kept on a card under [`SMALL_CARD_UNDER`] with
+/// `CLANCY_SMALL_CARD_PIPELINES=1` ([`small_card_drawn_cap`]): some 4,096 of
+/// the card's 70 KB each (about 290 MB, against 420 MB at [`DRAWN_CAP`]).
+const SMALL_CARD_DRAWN_CAP: usize = 4096;
+
+/// The same under [`TINY_CARD_UNDER`] (6 GB cards and less).
+const TINY_CARD_DRAWN_CAP: usize = 2048;
+
+/// Cards under this take [`SMALL_CARD_DRAWN_CAP`] (as `crate::cardmem` tells
+/// a small card).
+const SMALL_CARD_UNDER: u64 = 10 << 30;
+
+/// Cards under this take [`TINY_CARD_DRAWN_CAP`]. An 8 GB card reports a
+/// little under 8 GiB, a 6 GB one a little under 6.
+const TINY_CARD_UNDER: u64 = 7 << 30;
+
+/// `CLANCY_SMALL_CARD_PIPELINES=1`: fewer drawn pipelines kept on a small
+/// card ([`small_card_drawn_cap`]). Off by default until measured.
+fn small_card_pipelines_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_SMALL_CARD_PIPELINES");
+        if on {
+            tracing::info!(
+                "pipelines: fewer drawn pipelines kept on a card under 10 GB (CLANCY_SMALL_CARD_PIPELINES)"
+            );
+        }
+        on
+    })
+}
+
+/// [`drawn_cap`]'s `cap`, lowered on a small card with `asked`
+/// (`CLANCY_SMALL_CARD_PIPELINES`) where `CLANCY_DRAWN_CAP` (`value`) names
+/// no number: to [`SMALL_CARD_DRAWN_CAP`] under [`SMALL_CARD_UNDER`] of
+/// `card_bytes` and [`TINY_CARD_DRAWN_CAP`] under [`TINY_CARD_UNDER`], never
+/// raised. A pipeline left out is made from its blob at its first draw (a
+/// hitch the first time), as one past the cap always was.
+fn small_card_drawn_cap(cap: usize, value: Option<&str>, asked: bool, card_bytes: Option<u64>) -> usize {
+    if !asked || value.map(str::trim).and_then(|v| v.parse::<usize>().ok()).is_some() {
+        return cap;
+    }
+    match card_bytes {
+        Some(bytes) if bytes < TINY_CARD_UNDER => cap.min(TINY_CARD_DRAWN_CAP),
+        Some(bytes) if bytes < SMALL_CARD_UNDER => cap.min(SMALL_CARD_DRAWN_CAP),
+        _ => cap,
     }
 }
 
@@ -1589,6 +1640,32 @@ mod tests {
     }
 
     #[test]
+    fn a_small_card_keeps_fewer_drawn_pipelines_only_when_asked() {
+        const GIB: u64 = 1 << 30;
+        let card8 = Some(8 * GIB - (200 << 20));
+        let card6 = Some(6 * GIB - (200 << 20));
+        let card12 = Some(12 * GIB - (200 << 20));
+        // Off: the cap as it was, on every card.
+        for card in [card6, card8, card12, None] {
+            assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, false, card), DRAWN_CAP);
+        }
+        // Asked: 4,096 on an 8 GB card, 2,048 on a 6 GB one, none lower elsewhere.
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, card8), SMALL_CARD_DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, card6), TINY_CARD_DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, Some(10 * GIB)), DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(usize::MAX, None, true, card12), usize::MAX);
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, None, true, None), DRAWN_CAP);
+        // A word that is no number still lets it lower; never raised.
+        assert_eq!(small_card_drawn_cap(DRAWN_CAP, Some("lots"), true, card8), SMALL_CARD_DRAWN_CAP);
+        assert_eq!(small_card_drawn_cap(1000, None, true, card8), 1000);
+        // A number in CLANCY_DRAWN_CAP wins.
+        assert_eq!(small_card_drawn_cap(6000, Some("6000"), true, card8), 6000);
+        assert_eq!(small_card_drawn_cap(usize::MAX, Some("0"), true, card6), usize::MAX);
+        // The kept pipelines' card memory, at the 70 KB each the cap's doc gives.
+        assert!(SMALL_CARD_DRAWN_CAP as u64 * (70 << 10) < 300 << 20);
+    }
+
+    #[test]
     fn the_drawn_cap_is_lifted_from_24_gb_and_an_11_gb_card_unless_asked() {
         const GIB: u64 = 1 << 30;
         let (card8, card12, card16) = (Some(8 * GIB - (256 << 20)), Some(12 * GIB - (256 << 20)), Some(16 * GIB));
@@ -1842,23 +1919,30 @@ mod tests {
     /// Writes the translation (DXIL container) of the programs named in `CLANCY_DUMP_PROGRAMS` (16-hex
     /// hashes, commas; `all-compute` for every compute program) from the cache in `CLANCY_LIST_BENCH_DIR`
     /// to `CLANCY_DUMP_OUT\<hash>.<stage>.dxil`, translated as on an AMD host with 64-lane waves (an RX 9000
-    /// or RX 7000). For compiling them offline with AMD's compiler (RGA) to find one that crashes it.
+    /// or RX 7000), or as on an NVIDIA one with `CLANCY_DUMP_NVIDIA=1`, under the translator switches set,
+    /// each checked by the DXIL validator where there is one. For compiling them offline with AMD's
+    /// compiler (RGA) to find one that crashes it, and to see what a switch makes of them.
     #[test]
     #[ignore = "offline: CLANCY_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn dump_translations_for_an_amd_host() {
-        use clancy_shader::emit::{set_host_amd, set_host_max_wave, set_host_rdna2, translate};
+        use clancy_shader::emit::validator::Validator;
+        use clancy_shader::emit::{SLOT_TABLES, set_host_amd, set_host_half_checked, set_host_max_wave, set_host_nvidia, set_host_rdna2, translate};
         let (Some(dir), Some(out)) = (std::env::var_os("CLANCY_LIST_BENCH_DIR"), std::env::var_os("CLANCY_DUMP_OUT")) else { return };
         let (dir, out) = (std::path::PathBuf::from(dir), std::path::PathBuf::from(out));
         std::fs::create_dir_all(&out).unwrap();
-        set_host_amd(true);
+        let nvidia = std::env::var_os("CLANCY_DUMP_NVIDIA").is_some_and(|v| v == "1");
+        set_host_nvidia(nvidia);
+        set_host_amd(!nvidia);
+        set_host_half_checked(!nvidia);
         set_host_rdna2(false);
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
         // CLANCY_DUMP_WAVE=32 translates as with `wave_lanes = 32` (the RX 9000 workaround).
-        let wave = std::env::var("CLANCY_DUMP_WAVE").ok().and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(64);
+        let wave = std::env::var("CLANCY_DUMP_WAVE").ok().and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(if nvidia { 32 } else { 64 });
         set_host_max_wave(wave);
         let wanted = std::env::var("CLANCY_DUMP_PROGRAMS").unwrap_or_default().to_ascii_lowercase();
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
         let (stored, _) = ListedShaders::new(&bytes);
-        let (mut written, mut failed) = (0usize, 0usize);
+        let (mut written, mut failed, mut invalid) = (0usize, 0usize, 0usize);
         for (short, (_, container, _)) in &stored.0 {
             let short = format!("{short:016x}");
             // `all`: every program of the cache; `all-compute`: its compute programs.
@@ -1873,6 +1957,13 @@ mod tests {
                         continue;
                     }
                     std::fs::write(out.join(format!("{short}.{stage}.dxil")), &t.dxil).unwrap();
+                    if let Some(Err(why)) = validator.as_mut().map(|v| v.validate(&mut t.dxil.clone())) {
+                        invalid += 1;
+                        println!("{short} {stage}: not valid: {}", why.lines().next().unwrap_or_default());
+                    }
+                    if t.root_cbvs.contains(&SLOT_TABLES) {
+                        println!("{short} {stage}: its table lists as constants (raw too: {})", t.root_srvs.contains(&SLOT_TABLES));
+                    }
                     written += 1;
                 }
                 Err(e) => {
@@ -1881,7 +1972,7 @@ mod tests {
                 }
             }
         }
-        println!("written {written}, not translated {failed}, programs in the cache {}", stored.0.len());
+        println!("written {written}, not translated {failed}, not valid {invalid} (checked: {}), programs in the cache {}", validator.is_some(), stored.0.len());
     }
 
     /// Which of the pixel programs named in device-removed reports are in the live-quads form,

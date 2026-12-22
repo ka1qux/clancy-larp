@@ -4,31 +4,6 @@ use super::*;
 
 impl App {
     pub(super) fn page_game(&mut self, ui: &mut egui::Ui) {
-        if let Some(r) = self.check.release() {
-            let mut title = fmt(self.t("home_upd"), &[&r.version_text()]);
-            if r.is_test() {
-                title = format!("{title} ({})", self.t("upd_tests"));
-            }
-            let b = fmt(self.t("b_update"), &[&r.version_text()]);
-            let url = r.notes_url();
-            let (mut go, mut notes) = (false, false);
-            let why = self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None });
-            let top = ui.cursor().top();
-            card_help(ui, &title, Help { note: self.t("home_upd_note"), more: self.more_of("home_upd_note"), link: None }, why, |ui| {
-                go = button(ui, &b, false, 120.0, 32.0).clicked();
-                notes = button(ui, self.t("b_notes"), false, 120.0, 32.0).clicked();
-            });
-            // The block's "is out" clicked: this row brought into sight.
-            if std::mem::take(&mut self.upd_scroll) {
-                ui.scroll_to_rect(Rect::from_min_max(pos2(ui.min_rect().left(), top), ui.cursor().left_top()), Some(Align::Min));
-            }
-            if notes {
-                paths::open(&url);
-            }
-            if go {
-                self.on_update();
-            }
-        }
         // A driver of the card older than half a year: said, with the maker's page, until the
         // player dismisses it for that driver (a laptop maker's driver may be all there is).
         if let Some(d) = self.hw.as_ref().and_then(|h| h.driver.clone())
@@ -147,7 +122,11 @@ impl App {
         } else {
             push("st_agility", Dot::Bad, self.t("agility_missing").to_owned(), paths::AGILITY_PAGE.to_owned(), Some(Fix::Get(deps::Set::Agility)));
         }
-        if play::has_fsr(l) {
+        let rx9000 = self.hw.as_ref().is_some_and(|h| system::rdna4(&h.gpu));
+        if play::has_fsr(l) && rx9000 && !play::has_fsr_denoiser(l) {
+            // An RX 9000 card with FSR from before 2.0: Ray Regeneration's file alone is fetched.
+            push("st_fsr", Dot::Warn, self.t("fsr_no_rr").to_owned(), paths::FSR_PAGE.to_owned(), Some(Fix::Get(deps::Set::Fsr)));
+        } else if play::has_fsr(l) {
             push("st_fsr", Dot::Good, found.clone(), path(l.map(|l| l.bin.join("fsr"))), None);
         } else {
             push("st_fsr", Dot::Warn, self.t("fsr_missing").to_owned(), paths::FSR_PAGE.to_owned(), Some(Fix::Get(deps::Set::Fsr)));

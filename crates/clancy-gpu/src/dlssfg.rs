@@ -1952,7 +1952,7 @@ impl Presenting {
         }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let ok = crate::host::presented(unsafe {
-            self.swap_chain.Present(crate::host::present_interval(), crate::host::present_flags())
+            crate::warm_release::present(|| self.swap_chain.Present(crate::host::present_interval(), crate::host::present_flags()))
         });
         if let Some(r) = reflex {
             r.swap_end();

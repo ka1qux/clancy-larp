@@ -320,6 +320,15 @@ const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
 /// 0x6304 (`ds_read_b32` under restored EXEC after `ds_write_b32` under `s[0:1]`).
 const IDLE_LDS_READS_NVIDIA: &[u64] = &[0xeb9a057a81d18c42];
 
+/// Programs that read their view tables' slots through a constant buffer of the stage's lists
+/// (`lower::with_table_cbv`), on an NVIDIA host and only where `CLANCY_TABLE_CBV` asks for it.
+const TABLE_CBV: &[u64] = include!("by_hash/table_cbv.rs");
+
+/// Whether program `h` is one of [`TABLE_CBV`] on a host that takes them so.
+pub(super) fn table_cbv_of(h: u64) -> bool {
+    TABLE_CBV.contains(&h) && super::table_cbv()
+}
+
 /// Whether the program in `c` is one of [`IDLE_LDS_READS`].
 pub(super) fn idle_lds_reads(c: &Container) -> bool {
     idle_lds_reads_of(hash(c))
@@ -1149,6 +1158,11 @@ fn rules_digest_with_scoped(
         f.u64(fixes);
         any = true;
     }
+    // [`TABLE_CBV`]: those programs' own keys, so the switch translates no other again
+    if table_cbv_of(h) {
+        push_tag!(19);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1208,6 +1222,31 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_read_as_constants_are_in_their_programs_keys_alone() {
+        let digest = |h, on| {
+            let was = super::super::TEST_TABLE_CBV.replace(Some(on));
+            let mut tags = Vec::new();
+            let d = rules_digest(h, None, Rules::default(), true, Some(&mut tags));
+            super::super::TEST_TABLE_CBV.set(was);
+            (d, tags.contains(&19))
+        };
+        for &h in TABLE_CBV {
+            assert!(!digest(h, false).1 && digest(h, true).1, "{h:016x}");
+            assert_ne!(digest(h, false).0, digest(h, true).0, "{h:016x}");
+        }
+        // Another program's key is the same with the switch and without; so is that of the
+        // program a replacement runs in place of, which takes the raw lists.
+        for h in [1, 0x2561_af95_77c4_7289] {
+            assert_eq!(digest(h, false), digest(h, true), "{h:016x}");
+        }
+        assert!(TABLE_CBV.is_sorted_by(|a, b| a < b));
+        // Off where nothing asks for it.
+        if std::env::var_os("CLANCY_TABLE_CBV").is_none() {
+            assert!(!table_cbv_of(TABLE_CBV[0]));
+        }
+    }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
@@ -1347,7 +1386,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 7);
+        assert_eq!(aux.len(), 8);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");

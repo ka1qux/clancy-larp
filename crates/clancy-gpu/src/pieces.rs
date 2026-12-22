@@ -141,11 +141,19 @@ const CHUNK: u64 = 4 << 20;
 /// its memory: smaller chunks give more of the memory of released pieces back, for more mapping
 /// operations on the graphics queue. For cards of 8 GB, where streamed geometry is the second
 /// largest pool past the budget (700-800 MB of the card's 7.4-7.6 GB in a run at their limits);
-/// not yet measured. Read once, at the first large buffer.
+/// not yet measured. Read once, at the first large buffer. Unset, 2 MB on a small card with
+/// `CLANCY_SMALL_CARD_PACK=1` (`crate::cardmem::small_card_pack`), settled once the card is
+/// known (4 MB before).
 fn chunk() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&bytes) = BYTES.get() {
+        return bytes;
+    }
+    let asked = std::env::var("CLANCY_GEOMETRY_CHUNK_MB").ok();
+    let Some(asked) = chunk_asked(asked, crate::cardmem::small_card_pack) else {
+        return CHUNK;
+    };
     *BYTES.get_or_init(|| {
-        let asked = std::env::var("CLANCY_GEOMETRY_CHUNK_MB").ok();
         let bytes = chunk_for(asked.as_deref());
         match asked.as_deref().map(str::trim) {
             None => {}
@@ -162,6 +170,16 @@ fn chunk() -> u64 {
     })
 }
 
+/// The value [`chunk`] goes by: `CLANCY_GEOMETRY_CHUNK_MB` as set (`set`), else `2` where the
+/// small card's packing is on (`pack`, asked only where it is unset), else unset; `None` while
+/// that waits for the card.
+fn chunk_asked(set: Option<String>, pack: impl FnOnce() -> Option<bool>) -> Option<Option<String>> {
+    if set.is_some() {
+        return Some(set);
+    }
+    Some(pack()?.then(|| "2".to_owned()))
+}
+
 /// [`chunk`] for the value of `CLANCY_GEOMETRY_CHUNK_MB`.
 fn chunk_for(var: Option<&str>) -> u64 {
     match var.map(str::trim) {
@@ -173,7 +191,18 @@ fn chunk_for(var: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod chunk_tests {
-    use super::{CHUNK, LARGE, chunk_for};
+    use super::{CHUNK, LARGE, chunk_asked, chunk_for};
+
+    #[test]
+    fn the_small_card_pack_asks_2_mb_only_where_the_variable_is_unset() {
+        let set = |v: &str| Some(v.to_owned());
+        assert_eq!(chunk_asked(set("4"), || panic!("asked")), Some(set("4")));
+        assert_eq!(chunk_asked(set("1"), || Some(true)), Some(set("1")));
+        assert_eq!(chunk_asked(None, || Some(true)), Some(set("2")));
+        assert_eq!(chunk_asked(None, || Some(false)), Some(None));
+        assert_eq!(chunk_asked(None, || None), None);
+        assert_eq!(chunk_for(chunk_asked(None, || Some(true)).unwrap().as_deref()), 2 << 20);
+    }
 
     #[test]
     fn geometry_chunks_are_4_mb_unless_1_or_2_are_asked() {

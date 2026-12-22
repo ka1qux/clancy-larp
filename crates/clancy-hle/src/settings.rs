@@ -23,6 +23,7 @@ mod cost;
 mod display;
 mod extra;
 mod file;
+mod hdrcal;
 mod look;
 mod menu;
 mod script;
@@ -579,7 +580,7 @@ fn env_with(
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::DlssRr | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze | Target::VSync => {
+        Target::DlssRr | Target::FsrRayRegen | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze | Target::VSync => {
             switch_value(&text)
         }
         // The words `clancy_gpu`'s FSR 4 model takes, `auto` its own pick (0).
@@ -631,10 +632,14 @@ fn fsr4_model_value(text: &str) -> Option<f64> {
     }
 }
 
-/// Whether option `def` is left out of the menu on this PC: the FSR 4 model on any card that is
-/// not AMD's (never offered on NVIDIA's or Intel's).
+/// Whether option `def` is left out of the menu on this PC: the FSR 4 model and FSR Ray
+/// Regeneration on any card that is not AMD's (never offered on NVIDIA's or Intel's).
 pub(super) fn hidden(def: &Setting) -> bool {
-    def.target == Target::Fsr4Model && !clancy_gpu::fsr::fsr4_model_offered()
+    match def.target {
+        Target::Fsr4Model => !clancy_gpu::fsr::fsr4_model_offered(),
+        Target::FsrRayRegen => !clancy_gpu::rayregen::offered(),
+        _ => false,
+    }
 }
 
 /// A switch's value as a variable gives it: `0`, `off`, `false`, `no` or
@@ -670,6 +675,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => clancy_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::DlssRr => clancy_gpu::dlssd::set(value == Some(1.0)),
+        Target::FsrRayRegen => clancy_gpu::rayregen::set(value == Some(1.0)),
         Target::Fsr4Model => clancy_gpu::fsr::ask_fsr4_model(value.map(|v| v as u32)),
         Target::TitleDenoisers => {
             TITLE_DENOISERS.store(value.map_or(0, |v| (v as u32).min(3)), Ordering::Relaxed);
@@ -754,6 +760,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => clancy_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => clancy_gpu::dlss::status(),
         Target::DlssRr => clancy_gpu::dlssd::status(),
+        Target::FsrRayRegen => clancy_gpu::rayregen::status(),
         Target::Fsr4Model => clancy_gpu::fsr::fsr4_model_status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
@@ -865,6 +872,162 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
         }
     }
     value
+}
+
+/// Every option of the settings file at `settings` with its value as kept: the choice its last
+/// line names, as the option lists it, or `default` for an option the file leaves out or gives
+/// a value the option does not take (as the menu reads it, an old key as its current one). For
+/// a run's record (`clancy benchmark`).
+pub fn kept_values(settings: &Path) -> Vec<(&'static str, String)> {
+    let text = read_text(settings).unwrap_or_default();
+    kept_values_in(&text)
+}
+
+fn kept_values_in(text: &str) -> Vec<(&'static str, String)> {
+    let file = file::File::parse(text);
+    let mut last: std::collections::HashMap<&str, &str> = Default::default();
+    for e in file.entries() {
+        last.insert(e.key, e.value);
+    }
+    SETTINGS
+        .iter()
+        .map(|s| {
+            let kept = last.get(s.key).and_then(|v| parse(s, v)).flatten();
+            (s.key, kept.map_or_else(|| "default".to_owned(), |i| s.choices[i].text.to_owned()))
+        })
+        .collect()
+}
+
+/// The options a variable fixes, of those `lookup` has: the option's key, the variable's name
+/// and the value as the option lists it (`CLANCY_FRAME_GENERATION=0` is `off`), or as a number
+/// or a size where it is none of the listed ones. A value the option does not take fixes
+/// nothing, as when the title runs. For a run's record (`clancy benchmark`).
+pub fn fixed_by_variables(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str, String)> {
+    SETTINGS
+        .iter()
+        .filter_map(|s| {
+            let var = s.env?;
+            let (_, value) = env_with(s, var, lookup)?;
+            let text = match s.choices.iter().find(|c| (c.value - value).abs() < 1e-4) {
+                Some(c) => c.text.to_owned(),
+                None if matches!(s.target, Target::OutputSize { .. }) => {
+                    let (w, h) = clancy_game::settings::size_of(value);
+                    format!("{w}x{h}")
+                }
+                None if s.target == Target::Language => "default".to_owned(),
+                None => value.to_string(),
+            };
+            Some((s.key, var, text))
+        })
+        .collect()
+}
+
+/// Whether [`write_values`] would take `values`: the keys and values it would refuse.
+pub fn check_values(values: &[(String, String)]) -> Result<(), String> {
+    with_values("", values).map(|_| ())
+}
+
+/// Writes `values` (an option's key and a value it takes, or `default`) into the settings file
+/// at `settings`, each on its key's line as the menu writes it, every comment kept; a file that
+/// is not there is made. Each is checked first: with a key or a value the options do not have,
+/// nothing is written and the error names them.
+pub fn write_values(settings: &Path, values: &[(String, String)]) -> Result<(), String> {
+    let text = match read_text(settings) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", settings.display())),
+    };
+    let text = with_values(&text, values)?;
+    std::fs::write(settings, text).map_err(|e| format!("{}: {e}", settings.display()))
+}
+
+fn with_values(text: &str, values: &[(String, String)]) -> Result<String, String> {
+    let mut file = file::File::parse(text);
+    let mut wrong = Vec::new();
+    let mut picked = Vec::new();
+    for (key, value) in values {
+        let key = key.trim();
+        let key = clancy_game::settings::renamed_key(key).unwrap_or(key);
+        match SETTINGS.iter().find(|s| s.key == key) {
+            None => wrong.push(format!("{key}: no such option")),
+            Some(s) => match parse(s, value.trim()) {
+                None => wrong.push(format!("{key}: no value {value}")),
+                Some(pick) => picked.push((s, pick.map_or("default", |i| s.choices[i].text))),
+            },
+        }
+    }
+    if !wrong.is_empty() {
+        return Err(wrong.join("; "));
+    }
+    for (s, value) in picked {
+        file.set(s.key, value, s.page);
+    }
+    Ok(file.text())
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::{SETTINGS, check_values, fixed_by_variables, kept_values_in, with_values};
+
+    fn value(kept: &[(&str, String)], key: &str) -> String {
+        kept.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()).unwrap()
+    }
+
+    #[test]
+    fn every_option_is_read_with_its_last_value_or_default() {
+        let text = "[picture]\nupscaler = FSR\nupscaler = dlss ; mine\nupscaler_mode = quality\nframe_rate = 7\n";
+        let kept = kept_values_in(text);
+        assert_eq!(kept.len(), SETTINGS.len());
+        assert_eq!(value(&kept, "upscaler"), "dlss");
+        assert_eq!(value(&kept, "upscaler_mode"), "quality");
+        // A value the option does not take, and a key left out.
+        assert_eq!(value(&kept, "frame_rate"), "default");
+        assert_eq!(value(&kept, "global_illumination_quality"), "default");
+    }
+
+    #[test]
+    fn what_a_variable_fixes_is_said_as_the_option_lists_it() {
+        let fixed = fixed_by_variables(&|name| {
+            Some(match name {
+                "CLANCY_FRAME_GENERATION" => "0".to_owned(),
+                "CLANCY_UPSCALER" => "FSR".to_owned(),
+                "CLANCY_UPSCALER_SCALE" => "0.5".to_owned(),
+                "CLANCY_FRAME_RATE" => " 75 ".to_owned(),
+                "CLANCY_RESOLUTION" => "2560x1600".to_owned(),
+                "CLANCY_TEXTURE_DETAIL" => "nine".to_owned(),
+                _ => return None,
+            })
+        });
+        let value = |key: &str| fixed.iter().find(|f| f.0 == key).map(|f| f.2.as_str());
+        assert_eq!(value("frame_generation"), Some("off"));
+        assert_eq!(value("upscaler"), Some("fsr"));
+        assert_eq!(value("upscaler_mode"), Some("performance"));
+        assert_eq!(value("frame_rate"), Some("75"));
+        assert_eq!(value("resolution"), Some("2560x1600"));
+        // Not a value of the option: the title does not take it either.
+        assert_eq!(value("texture_detail"), None);
+        assert_eq!(fixed.len(), 5);
+        let two = fixed_by_variables(&|name| (name == "CLANCY_FRAME_GENERATION").then(|| "2".to_owned()));
+        assert_eq!(two, [("frame_generation", "CLANCY_FRAME_GENERATION", "2x".to_owned())]);
+    }
+
+    #[test]
+    fn values_are_written_on_their_lines_or_refused_together() {
+        let text = "; mine\n[picture]\nupscaler_mode = native ; kept\n";
+        let out = with_values(
+            text,
+            &[("upscaler_mode".into(), "Balanced".into()), ("global_illumination_quality".into(), "default".into())],
+        )
+        .unwrap();
+        assert!(out.starts_with("; mine\n[picture]\nupscaler_mode = balanced ; kept\n"), "{out}");
+        let kept = kept_values_in(&out);
+        assert_eq!(value(&kept, "upscaler_mode"), "balanced");
+        assert_eq!(value(&kept, "global_illumination_quality"), "default");
+        let err = with_values(text, &[("upscaler_mode".into(), "huge".into()), ("nothing".into(), "1".into())]).unwrap_err();
+        assert!(check_values(&[("upscaler_mode".into(), "huge".into())]).is_err());
+        assert!(check_values(&[("upscaler_mode".into(), "quality".into())]).is_ok());
+        assert!(err.contains("upscaler_mode: no value huge") && err.contains("nothing: no such option"), "{err}");
+    }
 }
 
 #[cfg(test)]
@@ -1386,6 +1549,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::FsrRayRegen
             | Target::Fsr4Model
             | Target::TitleDenoisers
             | Target::Sharpening
@@ -1453,6 +1617,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::DlssRr
+            | Target::FsrRayRegen
             | Target::Fsr4Model
             | Target::TitleDenoisers
             | Target::Sharpening
@@ -2156,6 +2321,21 @@ mod tests {
         }
         for junk in ["", "2", "3", "boost"] {
             assert_eq!(from_env("title_denoisers", VAR, junk), None, "{junk:?}");
+        }
+    }
+
+    /// Every option's variable keeps the warm manifest but those named here: one left in its
+    /// identity makes a run that has it describe every pipeline again. An option added later is
+    /// placed here or in the manifest's runtime list, by what reads it.
+    #[test]
+    fn every_option_s_variable_is_placed_for_the_warm_manifest() {
+        const IN_THE_IDENTITY: [&str; 1] = ["CLANCY_HDR"];
+        for var in SETTINGS.iter().filter_map(|s| s.env).filter(|v| v.starts_with("CLANCY_")) {
+            assert_eq!(
+                clancy_gpu::pipeline::keeps_warm_manifest(var),
+                !IN_THE_IDENTITY.contains(&var),
+                "{var}: placed otherwise for the warm manifest than listed here"
+            );
         }
     }
 

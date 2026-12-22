@@ -6,12 +6,58 @@
 //! `v_pk_fma_f16`, `v_pk_fmac_f16`) 16-bit float ops directly in DXIL `half` (`f16`),
 //! setting `flags::NATIVE_16BIT_OPS`. Back-to-back chains stay in native `half` SSA
 //! registers via the intra-block `opt.rs` pack/unpack peephole.
+//!
+//! On an AMD host ([`NativeF16::Checked`]) only the operations whose 16-bit form gives the bits
+//! of the 32-bit one are lowered so ([`checked_half_op`]).
 
 use super::super::bitcode::{Attr, Bin, Cast, V, pred};
 use super::super::shader::flags;
+use super::super::{NativeF16, native_f16};
 use super::{Lower, Why};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
+
+/// A 16-bit float operation of the console's, by how the host's own form of it compares with
+/// the 32-bit one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum HalfOp {
+    /// An f32 made an f16, to nearest even.
+    Narrow,
+    /// An f16 made an f32.
+    Widen,
+    /// Sums, differences and products.
+    Arithmetic,
+    /// Minima, maxima and medians.
+    MinMax,
+    Compare,
+    /// Fractions and roundings to a whole number.
+    Whole,
+    /// From 16-bit integers.
+    FromInt,
+    /// Fused multiply-adds: the 32-bit form rounds twice, the 16-bit one once, so some of their
+    /// results differ by a step on every host.
+    Fused,
+    /// Reciprocals, roots, logarithms, exponentials, sines: estimates in either width.
+    Estimate,
+}
+
+/// Whether an AMD host that passed `emit::f16_check` takes the 16-bit form of `op`: those that
+/// can give the 32-bit form's bits. The others do not on an RX 7800 XT: its own conversion of an
+/// f32 rounds toward zero, not to nearest (its 16-bit sums and products do round to nearest); a
+/// fused multiply-add rounds once where the 32-bit form rounds twice; the estimates are other
+/// estimates.
+pub(in super::super) fn checked_half_op(op: HalfOp) -> bool {
+    !matches!(op, HalfOp::Narrow | HalfOp::Fused | HalfOp::Estimate)
+}
+
+/// Whether `op` is the host's own 16-bit operation here.
+pub(super) fn half_op_native(op: HalfOp) -> bool {
+    match native_f16() {
+        NativeF16::Off => false,
+        NativeF16::All => true,
+        NativeF16::Checked => checked_half_op(op),
+    }
+}
 
 impl Lower<'_> {
     /// Converts the low 16 bits of an `i32` value to native DXIL `half`.
@@ -30,6 +76,22 @@ impl Lower<'_> {
         let i32t = self.s.t.i32;
         let b = self.s.m.cast(c, Cast::Bitcast, h, i16t);
         self.s.m.cast(c, Cast::ZExt, b, i32t)
+    }
+
+    /// The bits of `h`, the result of a 16-bit operation. On an AMD host a NaN is made quiet, as
+    /// the 32-bit forms make it ([`Self::f16_bits`]): the card's own operations hand a signalling
+    /// NaN on as it is. (`clamped`: the result of a clamp, which is no NaN.)
+    fn half_result(&mut self, h: V, clamped: bool) -> V {
+        let u = self.half_to_u32(h);
+        if clamped || native_f16() != NativeF16::Checked {
+            return u;
+        }
+        let c = self.cur;
+        let (magnitude, infinity, quiet) = (self.s.m.i32(0x7FFF), self.s.m.i32(0x7C00), self.s.m.i32(0x200));
+        let size = self.s.m.bin(c, Bin::And, u, magnitude);
+        let nan = self.s.m.cmp(c, pred::IUGT, size, infinity);
+        let quieted = self.s.m.bin(c, Bin::Or, u, quiet);
+        self.s.m.select(c, nan, quieted, u)
     }
 
     /// Native `half` `fcmp` for `v_cmp_*_f16` / `v_cmpx_*_f16` under `CLANCY_NATIVE_F16=1`.
@@ -158,12 +220,12 @@ impl Lower<'_> {
         name: &str,
         guard: Option<V>,
     ) -> Option<Result<(), Why>> {
-        if !super::super::native_f16() || self.float_mode.round16 == Some(3) {
+        if self.float_mode.round16 == Some(3) {
             return None;
         }
         match name {
-            "v_cvt_f16_f32" => Some(self.cvt_f16_f32_native(inst, guard)),
-            "v_cvt_f32_f16" => Some(self.cvt_f32_f16_native(inst, guard)),
+            "v_cvt_f16_f32" if half_op_native(HalfOp::Narrow) => Some(self.cvt_f16_f32_native(inst, guard)),
+            "v_cvt_f32_f16" if half_op_native(HalfOp::Widen) => Some(self.cvt_f32_f16_native(inst, guard)),
             _ => None,
         }
     }
@@ -204,7 +266,7 @@ impl Lower<'_> {
         name: &str,
         guard: Option<V>,
     ) -> Option<Result<(), Why>> {
-        if !super::super::native_f16() || self.float_mode.round16 == Some(3) {
+        if native_f16() == NativeF16::Off || self.float_mode.round16 == Some(3) {
             return None;
         }
         if let Some(r) = self.try_cvt_f16_native(inst, name, guard) {
@@ -214,6 +276,19 @@ impl Lower<'_> {
             unreachable!()
         };
         if v.omod != 0 {
+            return None;
+        }
+        let op = match name {
+            "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" => HalfOp::Arithmetic,
+            "v_min_f16" | "v_max_f16" | "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => HalfOp::MinMax,
+            "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => HalfOp::Fused,
+            "v_fract_f16" | "v_trunc_f16" | "v_floor_f16" | "v_ceil_f16" | "v_rndne_f16" => HalfOp::Whole,
+            "v_cvt_f16_u16" | "v_cvt_f16_i16" => HalfOp::FromInt,
+            // (the two above with a switch of their own off)
+            "v_cvt_f16_f32" => HalfOp::Narrow,
+            _ => HalfOp::Estimate,
+        };
+        if !half_op_native(op) {
             return None;
         }
         if matches!(
@@ -321,7 +396,7 @@ impl Lower<'_> {
         if v.clamp {
             r = self.s.op(c, "unary.f16", Attr::ReadNone, halft, 7, &[r]);
         }
-        let u = self.half_to_u32(r);
+        let u = self.half_result(r, v.clamp);
         self.write_half(inst, u, guard)
     }
 
@@ -381,7 +456,7 @@ impl Lower<'_> {
         if v.clamp {
             r = self.s.op(c, "unary.f16", Attr::ReadNone, halft, 7, &[r]);
         }
-        let u = self.half_to_u32(r);
+        let u = self.half_result(r, v.clamp);
         self.write_half(inst, u, guard)
     }
 
@@ -393,7 +468,12 @@ impl Lower<'_> {
         op: &str,
         guard: Option<V>,
     ) -> Option<Result<(), Why>> {
-        if !super::super::native_f16() || self.float_mode.round16 == Some(3) {
+        let form = match op {
+            "add_f16" | "mul_f16" => HalfOp::Arithmetic,
+            "min_f16" | "max_f16" => HalfOp::MinMax,
+            _ => HalfOp::Fused,
+        };
+        if !half_op_native(form) || self.float_mode.round16 == Some(3) {
             return None;
         }
         let Fields::Valu(v) = &inst.fields else {
@@ -457,7 +537,7 @@ impl Lower<'_> {
             if v.clamp {
                 r = self.s.op(c, "unary.f16", Attr::ReadNone, halft, 7, &[r]);
             }
-            halves[lane] = self.half_to_u32(r);
+            halves[lane] = self.half_result(r, v.clamp);
         }
         let k16 = self.s.m.i32(16);
         let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
@@ -473,23 +553,23 @@ impl Lower<'_> {
 #[cfg(test)]
 mod tests {
     use crate::dxbc::{Container, FourCC};
-    use crate::emit::{TEST_NATIVE_F16, emit};
+    use crate::emit::{NATIVE_F16_AS, NativeF16, emit};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
         UsedResource,
     };
     use crate::{io, ir, resource, structure};
 
-    struct NativeF16Guard(Option<bool>);
+    struct NativeF16Guard(Option<NativeF16>);
     impl NativeF16Guard {
         fn set(on: bool) -> Self {
-            let prev = TEST_NATIVE_F16.replace(Some(on));
-            Self(prev)
+            let form = if on { NativeF16::All } else { NativeF16::Off };
+            Self(NATIVE_F16_AS.replace(Some(form)))
         }
     }
     impl Drop for NativeF16Guard {
         fn drop(&mut self) {
-            TEST_NATIVE_F16.set(self.0);
+            NATIVE_F16_AS.set(self.0);
         }
     }
 

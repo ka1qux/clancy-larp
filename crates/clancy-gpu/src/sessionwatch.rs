@@ -665,6 +665,8 @@ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
         return;
     }
     static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+    // The streaming's waits, read with the minute's line and said after it.
+    let mut waits = String::new();
     let lines = {
         let mut w = WATCH
             .lock()
@@ -677,7 +679,10 @@ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
                 draws,
             },
             &mut figures,
-            &mut crate::cardmem::stream_minute,
+            &mut || {
+                waits = crate::streamwait::minute();
+                crate::cardmem::stream_minute()
+            },
         )
     };
     for line in lines {
@@ -685,6 +690,9 @@ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
             Line::Info(l) => tracing::info!("{l}"),
             Line::Warn(l) => tracing::warn!("{l}"),
         }
+    }
+    if !waits.is_empty() {
+        tracing::info!("{waits}");
     }
     if let Some(l) = step_look(secs) {
         tracing::info!("{l}");

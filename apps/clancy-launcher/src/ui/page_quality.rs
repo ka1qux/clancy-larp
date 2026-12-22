@@ -1,4 +1,4 @@
-//! The Quality page.
+//! Graphics' profiles, its upscaling and its quality.
 
 use super::*;
 
@@ -87,7 +87,7 @@ impl App {
     /// Whether the layer runs the upscaler chosen, from what is in this folder ([`upscaler_runs`]).
     pub(super) fn upscaled(&self) -> bool {
         let layer = self.root.layer.as_ref();
-        upscaler_runs(self.s.get("upscaler"), play::has_fsr(layer), play::has_dlss(layer))
+        upscaler_runs(self.s.get("upscaler"), play::has_fsr(layer), play::has_dlss(layer), self.has_nvidia)
     }
 
     /// What the page says of frame generation on a card under 10 GB ([`system::fg_warning`]):
@@ -108,7 +108,8 @@ impl App {
         }
     }
 
-    pub(super) fn page_quality(&mut self, ui: &mut egui::Ui) {
+    /// The anti-aliasing, the upscaler and the frame generation.
+    pub(super) fn upscaling(&mut self, ui: &mut egui::Ui) {
         let fsr = play::has_fsr(self.root.layer.as_ref());
         // The shortcuts take DLSS on an NVIDIA card that has it here (as the profiles and the
         // suggestion do), FSR elsewhere.
@@ -169,7 +170,7 @@ impl App {
         // come with the upscaler's dispatch. DLSS alone is enough (1.7.7: it asked for FSR).
         let dlss = play::has_dlss(self.root.layer.as_ref());
         let chosen = self.s.get("upscaler").to_owned();
-        let upscaled = upscaler_runs(&chosen, fsr, dlss);
+        let upscaled = upscaler_runs(&chosen, fsr, dlss, self.has_nvidia);
         // Each row that is off says why, with the download that mends it where one does.
         let fsr_off: Off = if uses_fsr {
             None
@@ -178,7 +179,10 @@ impl App {
         } else {
             Some(("why_fsr_only", None))
         };
-        self.picker_card_off(ui, "fsr_version", "fsr_version", "fsr_version_note", fsr_off);
+        // FSR's version: not on an NVIDIA card, where FSR is never used.
+        if !self.has_nvidia {
+            self.picker_card_off(ui, "fsr_version", "fsr_version", "fsr_version_note", fsr_off);
+        }
         // The DLSS upscaler's version, where DLSS is here and asked for; an older one is fetched
         // when picked.
         if dlss {
@@ -255,7 +259,11 @@ impl App {
         if system::offers_amd_texture_distance(self.hw.as_ref()) {
             self.toggle_card(ui, "amd_texture_distance", "tex_distance", "tex_distance_note", true);
         }
-        head(ui, self.t("grp_memory"), false);
+    }
+
+    /// The textures and the card's memory, and the ultra quality.
+    pub(super) fn quality(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_memory"), true);
         self.picker_card(ui, "texture_detail", "texture", "texture_note", true);
         self.picker_card(ui, "stream_budget", "budget", "budget_note", true);
         self.picker_card(ui, "texture_upgrades", "upgrades", "upgrades_note", true);
@@ -271,12 +279,29 @@ impl App {
         }
     }
 
+    /// The ray tracing's one choice of the launcher.
+    pub(super) fn ray_tracing(&mut self, ui: &mut egui::Ui) {
+        head(ui, self.t("grp_rt"), false);
+        // A card the layer uses no micromaps on: the switch grey and off, saying why; what was
+        // chosen stays saved. Not told without the Agility SDK, whose runtime reports the tier.
+        if self.hw.as_ref().is_some_and(|h| h.omm == Some(false)) && play::has_agility(self.root.layer.as_ref()) {
+            na_row(ui, self.t("rt_omm"), self.t("rt_omm_no"));
+        } else {
+            self.toggle_card(ui, "rt_omm", "rt_omm", "rt_omm_note", true);
+        }
+    }
 }
 
 /// Whether the layer runs the upscaler `chosen` (`<family> <mode>`), given FSR's files (`fsr`) and
 /// DLSS's (`dlss`) in the folder: DLSS asked runs by DLSS, or by FSR in the same mode; FSR asked
 /// by FSR; the game's own anti-aliasing never. Without one the layer has nothing to take frame
 /// generation's inputs from, and turns it off.
-pub(super) fn upscaler_runs(chosen: &str, fsr: bool, dlss: bool) -> bool {
-    if chosen.starts_with("dlss ") { dlss || fsr } else { chosen.starts_with("fsr ") && fsr }
+pub(super) fn upscaler_runs(chosen: &str, fsr: bool, dlss: bool, nvidia: bool) -> bool {
+    // DLSS not here falls to FSR but on an NVIDIA card, where the game's own runs; FSR on an NVIDIA
+    // card is DLSS's (`play::menu_choices`).
+    if chosen.starts_with("dlss ") || (nvidia && chosen.starts_with("fsr ")) {
+        dlss || (fsr && !nvidia)
+    } else {
+        chosen.starts_with("fsr ") && fsr
+    }
 }

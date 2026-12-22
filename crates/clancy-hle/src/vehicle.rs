@@ -178,6 +178,11 @@ pub enum Seat {
     Passenger,
 }
 
+/// Whether `seat` is one that drives or flies.
+pub fn at_the_controls(seat: Seat) -> bool {
+    matches!(seat, Seat::Driver | Seat::AircraftPilot)
+}
+
 fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }

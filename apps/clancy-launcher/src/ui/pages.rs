@@ -1,7 +1,5 @@
-//! The five pages the side bar shows, made of the older pages' parts: Home (the game folder,
-//! the suggestion, updates and the status), Graphics (the window and the picture), Controls,
-//! Mods (since 1.9; F10's own options are at the end of Graphics and Controls) and Support (the version and its
-//! updates, logs, saves, the cache, the GPU timeout, the launcher, and the advanced options behind a switch).
+//! Home (the game folder, the suggestion, updates and the status) and Graphics (its sub-tabs, made of
+//! the older pages' parts), what the pages share, and the pages' ids of before.
 
 use super::*;
 
@@ -34,15 +32,9 @@ impl App {
             let title = if ok { self.t("hero_ready") } else { self.t("hero_missing") };
             ui.label(RichText::new(title.to_uppercase()).font(cond(24.0)).color(c::TEXT));
             match self.check.release() {
-                // A new version: a link to its row on this page (the red dot on Home says it too).
+                // A new version: said here once, its buttons with the block's own below.
                 Some(r) => {
-                    let link = ui.add(egui::Link::new(RichText::new(fmt(self.t("upd_banner"), &[&r.version_text()])).font(desc()).color(c::ACCENT_TEXT)));
-                    if link.has_focus() {
-                        focus_ring(ui, link.rect, R_SM);
-                    }
-                    if link.clicked() {
-                        self.upd_scroll = true;
-                    }
+                    ui.label(RichText::new(fmt(self.t("upd_banner"), &[&r.version_text()])).font(desc()).color(c::ACCENT_TEXT));
                 }
                 None => {
                     ui.label(RichText::new(fmt(self.t("hero_sub"), &[&self.root.version])).font(desc()).color(c::SUB));
@@ -71,22 +63,43 @@ impl App {
                 ui.add_space(8.0);
             }
             ui.add_space(4.0);
+            let busy = self.preparing.is_some() || self.task.is_some();
+            // What this folder lacks of the DLLs, at once (the one download a new folder needs).
+            let sets = self.missing_sets();
+            // The update is the block's red button where nothing else is missing.
+            let first = sets.is_empty();
             ui.horizontal(|ui| {
-                let busy = self.preparing.is_some() || self.task.is_some();
-                // What this folder lacks of the DLLs, at once (the one download a new folder needs).
-                let sets = self.missing_sets();
                 if !sets.is_empty()
                     && self.root.layer.is_some()
                     && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("hero_get"), true, 0.0, CTL_H)).inner.on_hover_text(self.t("hero_get_tip")).clicked()
                 {
                     self.start_task(Work::Deps(sets));
                 }
-                // The one thing to do here besides playing: Support is in the side bar.
+                // The one thing to do here besides playing: the rest of it is on Performance.
                 let tip = if self.more_of("t_prepare_note").is_empty() { self.t("t_prepare_note") } else { self.more_of("t_prepare_note") };
                 if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("t_prepare"), false, 0.0, CTL_H)).inner.on_hover_text(tip).clicked() {
                     self.prepare_shaders();
                 }
             });
+            // A new version: updated from here (Settings has the other versions), its notes beside, on
+            // a line of their own (four buttons on one do not fit in every language).
+            if let Some(r) = self.check.release() {
+                let mut label = fmt(self.t("b_update"), &[&r.version_text()]);
+                if r.is_test() {
+                    label = format!("{label} ({})", self.t("upd_tests"));
+                }
+                let url = r.notes_url();
+                ui.add_space(SP_XS);
+                ui.horizontal(|ui| {
+                    let update = ui.add_enabled_ui(!busy, |ui| button(ui, &label, first, 0.0, CTL_H)).inner.on_hover_text(self.t("home_upd_note"));
+                    if update.clicked() {
+                        self.on_update();
+                    }
+                    if button(ui, self.t("b_notes"), false, 0.0, CTL_H).clicked() {
+                        paths::open(&url);
+                    }
+                });
+            }
         });
         match fix {
             Some(Some(f)) => self.apply_fix(f),
@@ -185,87 +198,28 @@ impl App {
     }
 
     pub(super) fn page_graphics(&mut self, ui: &mut egui::Ui) {
-        // A long page: its sections one click away, under its title.
-        jump_bar(ui, self.t("jump_to"));
+        // The profile is of the whole page: over its sub-tabs, whichever is open.
         self.profile_card(ui);
-        self.page_display(ui);
-        ui.add_space(12.0);
-        self.page_quality(ui);
-        self.distances(ui);
-        self.game_options(ui, false);
-    }
-
-    /// Mods (1.9: the game's options moved to Graphics and Controls).
-    pub(super) fn page_game_mods(&mut self, ui: &mut egui::Ui) {
-        self.page_mods(ui);
-    }
-
-    pub(super) fn page_support(&mut self, ui: &mut egui::Ui) {
-        // The version and its updates first: where a player comes to see which one this is, and
-        // to look for a newer one.
-        self.update_section(ui);
-        head(ui, self.t("grp_launcher_lang"), false);
-        self.language_row(ui);
-        ui.add_space(12.0);
-        self.page_tools(ui);
-        // Shown in full (1.9; behind a switch before, which players did not find), and before the
-        // supporters, whose whole list is long.
-        head(ui, self.t("tab_advanced"), false);
-        // A standing word, not a state: under the heading as a note (D3).
-        self.foot(ui, "adv_show_note");
-        self.page_advanced(ui);
-        ui.add_space(12.0);
-        self.donors_section(ui);
-    }
-}
-
-impl App {
-    /// Support's top supporters: rank, name and message, then the way to support the
-    /// project.
-    fn donors_section(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("donors_top"), false);
-        let resp = ui.vertical(|ui| {
-            if self.donors.0.is_empty() {
-                ui.label(RichText::new(self.t("donors_none")).font(desc()).color(c::SUB));
+        ui.add_space(SP_MD);
+        match self.sub_tabs(ui, GRAPHICS) {
+            PART_IMAGE => self.page_display(ui),
+            PART_UPSCALING => {
+                self.upscaling(ui);
+                self.frame_tools(ui);
             }
-            for (n, d) in self.donors.0.iter().enumerate() {
-                // A row: the medal and the name with the message.
-                let r = egui::Frame::new().inner_margin(egui::Margin::symmetric(2, 9)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (m, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                        ui.painter().circle_filled(m.center(), 13.0, medal_colour(n));
-                        let ink = if n < 3 { c::MEDAL_INK } else { c::TEXT };
-                        paint_text(ui, m.center(), Align2::CENTER_CENTER, &(n + 1).to_string(), cond(11.0), ink);
-                        ui.add_space(8.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(RichText::new(&d.name).font(title_font()).color(c::TEXT));
-                            if !d.message.is_empty() {
-                                ui.add(egui::Label::new(RichText::new(format!("\u{201c}{}\u{201d}", d.message)).font(desc()).color(c::SUB)).truncate());
-                            }
-                        });
-                    });
-                });
-                let rect = r.response.rect;
-                ui.painter().hline(rect.x_range(), rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
+            PART_QUALITY => {
+                self.quality(ui);
+                self.distances(ui);
+                self.ray_tracing(ui);
             }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if button(ui, self.t("b_donate"), true, 0.0, 34.0).on_hover_text(self.t("donate_tip")).clicked() {
-                    paths::open(paths::DONATE_URL);
-                }
-                ui.add_space(8.0);
-                if button(ui, self.t("donate_kofi"), true, 0.0, 34.0).on_hover_text(self.t("donate_kofi_tip")).clicked() {
-                    paths::open(paths::KOFI_URL);
-                }
-                ui.add_space(8.0);
-                ui.label(RichText::new(self.t("donors_note")).font(desc()).color(c::SUB));
-            });
-        });
-        if std::mem::take(&mut self.scroll_to_donors) {
-            resp.response.scroll_to_me(Some(Align::Min));
+            _ => self.game_options(ui, false),
         }
+    }
+
+    /// The width of a page's buttons, so that they are all as wide: the widest words of `keys` (120 at
+    /// the least).
+    pub(super) fn buttons_w(&self, ui: &egui::Ui, keys: &[&str]) -> f32 {
+        keys.iter().map(|k| text_width(ui, self.t(k), body()) + 36.0).fold(120.0, f32::max)
     }
 }
 
@@ -283,10 +237,12 @@ fn hero_rows(rows: Vec<StatusRow>) -> Vec<StatusRow> {
 pub(super) fn page_of_old(id: &str) -> Option<&'static str> {
     Some(match id {
         "game" => "home",
-        "display" | "quality" => "graphics",
+        // The game's options (F10) had a page; they are Graphics' last sub-tab.
+        "display" | "quality" | "options" => "graphics",
         "controls" => "controls",
-        "options" | "mods" => "game_mods",
-        "advanced" | "tools" => "support",
+        "mods" => "game_mods",
+        "advanced" => "performance",
+        "tools" => "support",
         _ => return None,
     })
 }
@@ -297,11 +253,23 @@ mod tests {
 
     #[test]
     fn every_old_page_opens_the_page_that_holds_it_now() {
-        for old in ["game", "display", "quality", "controls", "options", "advanced", "mods", "tools"] {
-            let new = page_of_old(old).expect(old);
-            assert!(PAGES.iter().any(|p| p.0 == new), "{old} -> {new}");
+        let now = [
+            ("game", HOME),
+            ("display", GRAPHICS),
+            ("quality", GRAPHICS),
+            ("controls", CONTROLS),
+            ("options", GRAPHICS),
+            ("advanced", PERFORMANCE),
+            ("mods", MODS),
+            ("tools", SUPPORT),
+        ];
+        for (old, page) in now {
+            assert_eq!(page_of_old(old), Some(PAGES[page].0), "{old}");
         }
-        assert_eq!(page_of_old("graphics"), None);
+        // The ids of the pages of now are their own (Support is still one).
+        for (id, _, _) in PAGES.iter().filter(|p| p.0 != "controls") {
+            assert_eq!(page_of_old(id), None, "{id}");
+        }
     }
 
     /// UX-1: Home's block lists what stops the game before what is worth a look, three at most,

@@ -1276,7 +1276,12 @@ impl State {
         // on foot only. In a seat the left trigger is the brake or reverse
         // (the keyboard's move-down key presses it there) and in flight the
         // throttle. The seat is read only while the trigger is held.
-        clancy_gpu::note_aim(aim && crate::vehicle::seat() == crate::vehicle::Seat::None);
+        let seat = || crate::vehicle::seat();
+        clancy_gpu::note_aim(aim && seat() == crate::vehicle::Seat::None);
+        if clancy_gpu::metrics_on() {
+            // The same aid's `driving` column.
+            clancy_gpu::streamwait::note_driving(crate::vehicle::at_the_controls(seat()));
+        }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
