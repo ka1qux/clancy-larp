@@ -66,6 +66,18 @@ pub fn chosen_mode() -> Option<(u32, u32)> {
         .filter(|&(w, h)| w >= 640 && h >= 360)
 }
 
+/// The refresh rate of the monitor named `device` (`\\.\DISPLAY1`) in its current mode, in
+/// hertz; `None` where Windows does not say (0 and 1 mean the hardware's default).
+pub fn refresh_hz(device: &str) -> Option<u32> {
+    let name: Vec<u16> = device.encode_utf16().chain(Some(0)).collect();
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: a terminated device name and a mode structure of the size it says.
+    unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }
+        .as_bool()
+        .then_some(mode.dmDisplayFrequency)
+        .filter(|&hz| hz > 1)
+}
+
 /// Every monitor of the desktop, in Windows' order.
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {

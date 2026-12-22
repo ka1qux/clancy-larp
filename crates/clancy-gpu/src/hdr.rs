@@ -230,6 +230,52 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     }
 }
 
+/// One monitor as Windows has it now, for a crash report: its device name
+/// (`\\.\DISPLAY1`, no model or serial), its size on the desktop, its
+/// refresh rate, whether Windows shows it in HDR and its peak brightness.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputFacts {
+    pub device: String,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_hz: Option<u32>,
+    pub hdr: bool,
+    pub max_nits: f32,
+}
+
+/// Every monitor of every adapter, as [`OutputFacts`], in DXGI's order (a
+/// monitor that two adapters list is said once).
+pub fn outputs() -> Vec<OutputFacts> {
+    let mut found: Vec<OutputFacts> = Vec::new();
+    // SAFETY: plain DXGI queries that fill our structures.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return found };
+        let mut adapter_index = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
+            let mut output_index = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(output_index) {
+                if let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) {
+                    let device = output_name(&desc);
+                    let r = desc.DesktopCoordinates;
+                    if !found.iter().any(|f| f.device == device) {
+                        found.push(OutputFacts {
+                            refresh_hz: crate::monitor::refresh_hz(&device),
+                            device,
+                            width: r.right - r.left,
+                            height: r.bottom - r.top,
+                            hdr: desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                            max_nits: desc.MaxLuminance,
+                        });
+                    }
+                }
+                output_index += 1;
+            }
+            adapter_index += 1;
+        }
+    }
+    found
+}
+
 /// What Windows says of the display HDR goes to ([`output_desc`]): whether it has the display in
 /// HDR mode, and the luminance it gives for it in nits (none where it gives no usable number).
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -168,7 +168,7 @@ impl ImportResolver for HleResolver {
 pub(crate) fn hook_return_lost(hook: &str) -> ! {
     let text = hook_return_lost_text(hook, std::thread::current().name());
     tracing::error!("{text}");
-    clancy_loader::log_crash(&text);
+    clancy_loader::log_fatal(&text, clancy_loader::ABORT_EXIT_CODE);
     std::process::abort();
 }
 

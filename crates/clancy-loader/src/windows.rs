@@ -92,6 +92,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         "image mapped"
     );
     crate::threads::mapped(&loaded);
+    // For the crash report: the code against its file (`crate::code_flip`).
+    crate::code_flip::image_mapped(loaded.base(), &loaded.info, &loaded.path);
     Ok(loaded)
 }
 

@@ -85,7 +85,7 @@ fn stop(what: &str, why: &str) -> ! {
     buffers::before_stopping(&format!("copies back: {what}: {why}"));
     let text = format!("copies back: {what}: {why}; stopping");
     tracing::error!("{text}");
-    clancy_loader::log_crash(&format!("clancy: {text}"));
+    clancy_loader::log_fatal(&format!("clancy: {text}"), clancy_loader::ABORT_EXIT_CODE);
     std::process::abort()
 }
 

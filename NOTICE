@@ -1193,6 +1193,13 @@ code came from:
   its draw, only where every draw waits for its pipeline; no code taken,
   written anew here (crates/clancy-gpu/src/pipeline/make.rs ask_ahead,
   CLANCY_PIPELINE_ASK_AHEAD).
+- Palmline (https://github.com/DismalWraps/Palmline), commit 216e4b0 by
+  DismalWraps, GPL-3.0-or-later, in 2.0: the crash report's comparison of
+  the title's code around a fault with its file, a few bits apart taken for
+  a memory fault, address words compared as the loader moved them (its
+  code_flip.rs). Written again here, with the memory manager's word on
+  whether the page was written in the process, behind CLANCY_CODE_FLIP
+  (crates/clancy-loader/src/code_flip.rs).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

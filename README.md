@@ -476,6 +476,7 @@ text and change nothing:
   preload_progress	1
   benchmark	2
   autoconfig	1
+  report_bundle	1
   xess_mfg	1
   xess_sr	1
   vise	1
@@ -491,7 +492,7 @@ text and change nothing:
   command below (format 1); `preload_progress`: the preload run's
   progress and stop files and `preload-status`, below; `benchmark` and
   `autoconfig`: the commands of the same names below (`benchmark 2`: its
-  `--scene`); `xess_mfg`:
+  `--scene`); `report_bundle`: the `report-bundle` command below; `xess_mfg`:
   `CLANCY_XESS_FG` takes `3` and `4` on any card (Intel's limit lifted in
   memory, `CLANCY_XESS_FG_UNLOCK`), and the multiplier changes while the game
   runs; `xess_sr`: `CLANCY_UPSCALER=xess`, Intel XeSS super
@@ -534,6 +535,27 @@ text and change nothing:
   `failed` and `stopped`, a line each with a tab. A file
   `<CLANCY_DATA_DIR>\logs\prepare-stop` makes it save what is made and leave
   within a few seconds with exit code 79; the file is deleted.
+- `clancy.exe report-bundle [--last | --crash <id>] [--with-dump] [--out <zip>]
+  [--data <dir>] [--logs <dir>]`: a crash's report in one zip, for an issue:
+  the crash's entry of `crashes.log`, the run's `play.log` and `play-out.log`
+  when they are of that run, `settings.ini`, `controls.ini`, the hardware and
+  a summary. The crash dump goes in only with `--with-dump`: it holds every
+  thread's stack and the modules' paths, and can hold pieces of text from
+  memory. Taken out of every file: paths outside Clancy's and the game's
+  folders (`<path>`), the account's and the PC's names, e-mail, IP and MAC
+  addresses and account ids; not everything personal can be recognised, so
+  look into the zip before you attach it. The issue's title and body are made
+  of known fields only. It sends nothing and never writes over a file: with
+  an `--out` that is already there it fails. It prints, a `key<TAB>value` a
+  line (a `\`, a line break and a tab in a value written `\\`, `\n` and
+  `\t`), the zip's path (`zip`), the crash's id (`crash`), its place
+  (`address`), the issues of a known crash (`known`), whether there is a
+  crash dump (`dump_available`) and whether it is in the zip (`dump`), what
+  the player must read first (`notice`), what is in the zip (`in_zip`), an
+  issue's `title` and `body` (markdown, at most 60 lines) and `query`, the
+  `title=...&body=...` of the address of a new issue, under 8 KB. `--list`
+  prints the crashes there are instead, `crash<TAB>id<TAB>build<TAB>line`,
+  newest first.
 The launcher reads and writes the layer's settings through `clancy.exe`, so
 that it and the menu over the game (F10) never disagree. Each prints UTF-8, one
 record a line, its fields apart by tabs; `--lang <tag>` (`en`, `de`, `es`,
