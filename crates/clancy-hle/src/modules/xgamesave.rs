@@ -1018,6 +1018,10 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 
 /// A read of at least this many bytes is a save being loaded (a slot's
 /// header for the load menu is a few hundred): the log says it at info.
+/// It is also how the weather fix tells a load (`crate::weather::loaded`):
+/// the title reads the save it loads whole, in one read. A load it would
+/// not see (smaller reads, a copy kept in memory) is one the weather fix
+/// takes for no load, and only a game that goes back stops it there.
 const READ_LOGGED: usize = 64 << 10;
 
 /// Reads the named blobs (all of them for `None`) of a container.

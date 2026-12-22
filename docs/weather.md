@@ -39,6 +39,8 @@ cannot be made, the fix stays off for that run and `play.log` says why. The copy
   clear seen (an earlier date or season, nine or more flags fewer: a new game), outside missions and cutscenes,
   counts the same; the log names the sign (`the game went back ... why=...`). Otherwise the season is left as it is, and
   `play.log` says `this save's story flags were not seen cleared before it loaded`.
+- A load is told by the title reading a whole game save of 64 KiB or more: `play.log` says `game save: read` with its
+  size.
 - `play.log` says it once a run: `weather fix: the season set to the story's ... before=winter, cycle 0 after=spring,
   cycle 1`, or that it was already there.
 

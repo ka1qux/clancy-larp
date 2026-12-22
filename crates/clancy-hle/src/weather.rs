@@ -1865,6 +1865,45 @@ mod tests {
         assert!(!asked.is_empty() && asked.iter().all(|a| *a == [0, 1]), "{asked:?}");
     }
 
+    /// A save of the late chapter (autumn's) in play, settled; then a new
+    /// game begun over it, or a load not counted, with no load and no clear
+    /// seen: the flags still say the late chapter and the clock is days
+    /// earlier. No look asks for autumn, whatever comes. With the season not
+    /// read either, the date alone does it; and where nothing goes back, the
+    /// same looks do ask for it (what holds it is the date).
+    #[test]
+    fn a_game_gone_back_with_no_load_and_no_clear_never_gets_the_late_season() {
+        let seasons = seasons();
+        for (season_read, new_game_at, asks) in [(true, 3_480, false), (false, 3_480, false), (false, 16_000, true)] {
+            let (mut session, mut settled, mut story) = (Session::new(), Settled::default(), Story::new());
+            let mut look = |minutes: i64, active: [u32; 2]| {
+                let season = seasons.season(active).filter(|_| season_read);
+                let (load, trusted) = story.look(1, 0, Where { minutes, season, flags: 300, busy: false });
+                if load {
+                    (session, settled) = (Session::new(), Settled::default());
+                }
+                let settled = settled.look(minutes, active, (0, 0x5000, 512, 300), false);
+                if settled {
+                    story.in_play();
+                }
+                let want = seasons.ahead(0, active).unwrap().filter(|_| trusted);
+                let m = minutes as i32;
+                session.decide(&Seen { active, want, step: 0, settled, ..seen(m, -1, false, 0) }).set_season.map(|(w, _)| w)
+            };
+            // The late chapter in play, in its season, settled.
+            for i in 0..10 {
+                assert_eq!(look(15_000 + i, [3, 0]), None);
+            }
+            // The new game, in winter, its flags not cleared.
+            let asked: Vec<_> = (0..200).filter_map(|i| look(new_game_at + i, [0, 0])).collect();
+            if asks {
+                assert!(!asked.is_empty() && asked.iter().all(|a| *a == [3, 0]), "{asked:?}");
+            } else {
+                assert!(asked.is_empty(), "season read {season_read}: {asked:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_season_asked_for_is_the_chapters_own_and_never_one_past_it() {
         let s = seasons();
