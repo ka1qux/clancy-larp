@@ -29,11 +29,20 @@ const AGILITY_FILES: [(&str, &str); 2] = [
     ("d3d12SDKLayers.dll", "3140822F550003D322B0A0681E0C40AF7364C561296A1D7EEB96B3258C9CD32D"),
 ];
 const FSR_BASE: &str = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/";
-const FSR_FILES: [(&str, &str); 3] = [
+const FSR_FILES: [(&str, &str); 4] = [
     ("amd_fidelityfx_loader_dx12.dll", "E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB"),
     ("amd_fidelityfx_upscaler_dx12.dll", "AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"),
     ("amd_fidelityfx_framegeneration_dx12.dll", "E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6"),
+    (FSR_DENOISER, "4CA5182D5C8A855441E0C82673716E4776F9AFCFADFDB4225D2FC6113B0F853C"),
 ];
+/// FSR Ray Regeneration's denoiser (1.2.1.4555, 9 MB, signed by AMD): fetched only for an AMD
+/// Radeon RX 9000 card, the one it runs on ([`fsr_files`]).
+pub const FSR_DENOISER: &str = "amd_fidelityfx_denoiser_dx12.dll";
+
+/// FSR's files fetched here: the denoiser only with an RX 9000 card (`rdna4`).
+fn fsr_files(rdna4: bool) -> Vec<(&'static str, &'static str)> {
+    FSR_FILES.iter().copied().filter(|(n, _)| rdna4 || *n != FSR_DENOISER).collect()
+}
 /// The DLSS fetched by default, and the older upscalers that can be picked in its place (the
 /// SHA-256 of each `nvngx_dlss.dll`, all signed by NVIDIA): 310.5.3, the first of the second
 /// transformer model's presets (M); 3.7.20, the last of the convolutional model, lighter on RTX
@@ -282,8 +291,8 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
         }
         Set::Fsr | Set::Dlss => {
             let (sub, base, files, who, label) = match set {
-                Set::Fsr => ("fsr", FSR_BASE, &FSR_FILES[..], "Advanced Micro Devices", "FSR"),
-                _ => ("dlss", DLSS_BASE, &DLSS_FILES[..], "NVIDIA Corporation", "DLSS"),
+                Set::Fsr => ("fsr", FSR_BASE, fsr_files(crate::system::has_rdna4()), "Advanced Micro Devices", "FSR"),
+                _ => ("dlss", DLSS_BASE, DLSS_FILES.to_vec(), "NVIDIA Corporation", "DLSS"),
             };
             let dir = bin.join(sub);
             std::fs::create_dir_all(&dir)?;
@@ -304,6 +313,19 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
     }
     let _ = std::fs::remove_dir_all(&temp);
     Ok(done)
+}
+
+#[cfg(test)]
+mod fsr_tests {
+    use super::*;
+
+    #[test]
+    fn the_ray_regeneration_denoiser_is_fetched_for_an_rx_9000_card_only() {
+        let names = |rdna4| fsr_files(rdna4).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(names(true).len(), 4);
+        assert!(names(true).contains(&FSR_DENOISER));
+        assert_eq!(names(false), ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"]);
+    }
 }
 
 #[cfg(test)]

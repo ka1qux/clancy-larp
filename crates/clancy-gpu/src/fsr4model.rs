@@ -508,6 +508,54 @@ pub(crate) fn checks(before: [u32; 4]) -> String {
         .join(", ")
 }
 
+/// The model a context made since `before` runs: its provider's, else the first yes given while
+/// it was made; `None` for no FSR 4 model of the library (FSR 3, another provider).
+pub(crate) fn runs(before: [u32; 4], context: *mut c_void) -> Option<Model> {
+    provider_of(context).or_else(|| taken(answers_since(before)))
+}
+
+/// The model AMD's library itself would have taken while a context was made since `before`: the
+/// first of the providers asked whose own check said yes.
+pub(crate) fn amd_pick(before: [u32; 4]) -> Option<Model> {
+    Model::ALL.into_iter().find(|m| {
+        let last = LAST[m.index()].load(Relaxed);
+        ASKED[m.index()].load(Relaxed) != before[m.index()] && last & 1 != 0 && last & 2 != 0
+    })
+}
+
+/// The model to name beside FSR's version: the one that runs (`runs`), where it is not AMD's own
+/// pick (`amd_pick`); none where it is, or where no FSR 4 model runs.
+pub(crate) fn shown(runs: Option<Model>, amd_pick: Option<Model>) -> Option<Model> {
+    runs.filter(|&r| Some(r) != amd_pick && r != Model::Fp8)
+}
+
+/// The model the last context of AMD's runtime runs where it is not AMD's own pick ([`shown`]):
+/// `Model` index + 1, 0 none.
+static SHOWN: AtomicU8 = AtomicU8::new(0);
+
+/// Kept at each context AMD's runtime makes ([`shown`]).
+pub(crate) fn set_shown(model: Option<Model>) {
+    SHOWN.store(model.map_or(0, |m| m.index() as u8 + 1), Relaxed);
+}
+
+/// The model named beside FSR's version now ([`set_shown`]).
+pub(crate) fn shown_now() -> Option<Model> {
+    match SHOWN.load(Relaxed) {
+        0 => None,
+        m => Some(Model::ALL[usize::from(m - 1)]),
+    }
+}
+
+/// The message of a model's short name beside FSR's version (the panel, F10's status).
+pub(crate) fn label_key(model: Model) -> Option<&'static str> {
+    match model {
+        Model::Fp8 => None,
+        Model::Int8 => Some("status.fsr4_runs_int8"),
+        Model::Int8Rdna2 => Some("status.fsr4_runs_int8_rdna2"),
+        Model::Lite => Some("status.fsr4_runs_lite"),
+    }
+}
+
 /// The line for the log after a context is made with `asked` asked for
 /// (installed when the creation began): the one whose provider the context
 /// has (its first pointer, as the runtime's internal header has it, read
@@ -836,6 +884,24 @@ mod tests {
         assert_eq!(make_context(), Some(Model::Int8));
         assert_eq!(chosen(), Some(Model::Int8));
         disarm();
+    }
+
+    #[test]
+    fn the_model_is_named_where_it_is_not_amd_s_own_pick() {
+        // Lite on an RX 7000 card (AMD's own: INT8), INT8 on an RX 9000 card (AMD's own: FP8).
+        assert_eq!(shown(Some(Model::Lite), Some(Model::Int8)), Some(Model::Lite));
+        assert_eq!(shown(Some(Model::Int8), Some(Model::Fp8)), Some(Model::Int8));
+        assert_eq!(shown(Some(Model::Int8Rdna2), Some(Model::Int8)), Some(Model::Int8Rdna2));
+        // AMD's own pick, asked for or not, or no FSR 4 model (FSR 3): nothing named.
+        assert_eq!(shown(Some(Model::Int8), Some(Model::Int8)), None);
+        assert_eq!(shown(Some(Model::Fp8), Some(Model::Fp8)), None);
+        assert_eq!(shown(None, Some(Model::Int8)), None);
+        // AMD's own not known: the model that runs is named.
+        assert_eq!(shown(Some(Model::Lite), None), Some(Model::Lite));
+        for m in [Model::Int8, Model::Int8Rdna2, Model::Lite] {
+            let key = label_key(m).expect("a name");
+            assert!(clancy_core::i18n::lookup(key).is_some(), "{key}");
+        }
     }
 
     #[test]

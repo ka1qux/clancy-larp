@@ -233,7 +233,10 @@ impl App {
         } else {
             Some(("why_fsr_only", None))
         };
-        self.picker_card_off(ui, "fsr_version", "fsr_version", "fsr_version_note", fsr_off);
+        // FSR's version: not on an NVIDIA card, where FSR is never used.
+        if !self.has_nvidia {
+            self.picker_card_off(ui, "fsr_version", "fsr_version", "fsr_version_note", fsr_off);
+        }
         // The DLSS upscaler's version, where DLSS is here and asked for; an older one is fetched
         // when picked.
         if dlss {
@@ -353,11 +356,12 @@ impl App {
 /// generation's inputs from, and turns it off.
 pub(super) fn upscaler_runs(chosen: &str, fsr: bool, dlss: bool, xess: bool, nvidia: bool) -> bool {
     // Intel's upscaler without its library falls to the card maker's own (`play::menu_choices`):
-    // DLSS on an NVIDIA card (else the game's own), FSR on any other.
+    // DLSS on an NVIDIA card (else the game's own), FSR on any other. DLSS not here falls to FSR
+    // but on an NVIDIA card, where the game's own runs; FSR on an NVIDIA card is DLSS's.
     if chosen.starts_with("xess ") {
         xess || if nvidia { dlss } else { fsr }
-    } else if chosen.starts_with("dlss ") {
-        dlss || fsr
+    } else if chosen.starts_with("dlss ") || (nvidia && chosen.starts_with("fsr ")) {
+        dlss || (fsr && !nvidia)
     } else {
         chosen.starts_with("fsr ") && fsr
     }

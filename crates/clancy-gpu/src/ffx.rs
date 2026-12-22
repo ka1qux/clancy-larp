@@ -60,6 +60,16 @@ pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 pub const CREATE_FGSWAPCHAIN_WRAP_DX12: u64 = 0x0003_0001;
 pub const DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
 pub const CREATE_FGSWAPCHAIN_VERSION_DX12: u64 = 0x0003_000B;
+/// AMD FSR Ray Regeneration (`ffx_denoiser.h`, effect 5): its context, its
+/// dispatch (the head of a chain of one description per signal), the direct
+/// diffuse signal's description, and the query of its card memory.
+pub const CREATE_DENOISER: u64 = 0x0005_0001;
+pub const DISPATCH_DENOISER: u64 = 0x0005_0041;
+pub const DISPATCH_DENOISER_DIRECT_DIFFUSE: u64 = 0x0005_0044;
+pub const QUERY_DENOISER_GPU_MEMORY: u64 = 0x0005_0082;
+/// Its settings: the library's own value of one, and setting one.
+pub const QUERY_DENOISER_DEFAULT_KEYVALUE: u64 = 0x0005_0081;
+pub const CONFIGURE_DENOISER_KEYVALUE: u64 = 0x0005_0021;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
@@ -424,6 +434,14 @@ fn beside_exe(dir_name: &str) -> Result<String, String> {
     Ok(beside.display().to_string())
 }
 
+/// The file `name` in the folder AMD's loader is loaded from (`CLANCY_FSR_PATH`, else `fsr\\`
+/// beside `clancy.exe`), where the loader finds its effect libraries; `None` where there is no
+/// such folder to look in.
+pub fn beside_loader(name: &str) -> Option<std::path::PathBuf> {
+    let loader = library_path(Library::Amd).ok()?;
+    Some(std::path::Path::new(&loader).parent()?.join(name))
+}
+
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
     let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
@@ -490,11 +508,36 @@ fn load(library: Library) -> Result<String, String> {
     match library {
         Library::Amd => {
             let framegeneration = names(CREATE_FRAMEGENERATION);
-            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+            // Ray Regeneration's versions only where it is asked for: asking the loader for an
+            // effect's versions may load that effect's library (`crate::rayregen` checks it is not
+            // in the process otherwise).
+            let denoiser = crate::rayregen::requested().then(|| names(CREATE_DENOISER));
+            crate::rayregen::check_not_loaded();
+            Ok(loader_line(&path, &upscaler, &framegeneration, denoiser.as_deref()))
         }
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+/// The loader's line for `play.log`: Ray Regeneration's versions only where they were asked for.
+fn loader_line(path: &str, upscaler: &str, framegeneration: &str, denoiser: Option<&str>) -> String {
+    let mut line = format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}");
+    if let Some(denoiser) = denoiser {
+        line.push_str(&format!("; ray regeneration versions {denoiser}"));
+    }
+    line
+}
+
+#[cfg(test)]
+mod loader_line_tests {
+    #[test]
+    fn ray_regeneration_is_named_only_where_asked_for() {
+        let off = super::loader_line("fsr\\l.dll", "4.1.2", "4.0.0", None);
+        assert!(!off.contains("ray regeneration"), "{off}");
+        let on = super::loader_line("fsr\\l.dll", "4.1.2", "4.0.0", Some("1.2.1"));
+        assert!(on.ends_with("; ray regeneration versions 1.2.1"), "{on}");
     }
 }
 

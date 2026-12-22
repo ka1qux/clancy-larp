@@ -10,7 +10,7 @@
 //! two sides are by chance alone.
 //!
 //! Those that take it: `CLANCY_SLOT_VIEWS_SKIP`, `CLANCY_GLOBAL_TABLE_LOCKS`,
-//! `CLANCY_RT_LIVE_PAGES` and `CLANCY_BUFOBJ_PAGES` (`crate::perf_flags`), and
+//! `CLANCY_RT_LIVE_PAGES`, `CLANCY_BUFOBJ_PAGES` and `CLANCY_SUBMIT_MERGE` (`crate::perf_flags`), and
 //! `CLANCY_TITLE_SPIN` (`apps/clancy` `title_spin`, through [`switch_bit`] and
 //! [`bits_at`]).
 

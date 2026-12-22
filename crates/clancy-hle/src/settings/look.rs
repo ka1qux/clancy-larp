@@ -138,7 +138,7 @@ pub(super) const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.upscaler",
-                &["upscaler", "scaling_mode", "upscaler_mode", "fsr4_model", "dlss_rr", "title_denoisers", "upscaler_sharpening"],
+                &["upscaler", "scaling_mode", "upscaler_mode", "fsr4_model", "dlss_rr", "fsr_ray_regen", "title_denoisers", "upscaler_sharpening"],
             ),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
@@ -1271,6 +1271,7 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
         "fsr4_model" => clancy_gpu::fsr::fsr4_model_unused().is_some(),
+        "fsr_ray_regen" => clancy_gpu::rayregen::dimmed(),
         _ => false,
     }
 }

@@ -354,14 +354,20 @@ pub fn question_output(cmd: &mut std::process::Command) -> std::io::Result<std::
 /// [`question_output`] with a deadline and a most kept of its own.
 pub fn question_output_within(cmd: &mut std::process::Command, deadline: std::time::Duration, max: usize) -> std::io::Result<std::process::Output> {
     use std::process::Stdio;
-    /// Never closed here: Windows closes it as the launcher ends, and its processes with it.
-    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (child, _helper) = spawn_helper(cmd)?;
-    if let Some(job) = *JOB.get_or_init(ending_job) {
-        put_in_job(job, &child);
-    }
+    end_with_launcher(&child);
     output_within(child, deadline, max)
+}
+
+/// `child` ended when the launcher ends (a question, the benchmark and the game it runs): in a
+/// job that Windows closes with the launcher.
+pub fn end_with_launcher(child: &std::process::Child) {
+    /// Never closed here: Windows closes it as the launcher ends, and its processes with it.
+    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(job) = *JOB.get_or_init(ending_job) {
+        put_in_job(job, child);
+    }
 }
 
 /// A job whose processes end when its last handle closes (the handle, as a number to be shared).

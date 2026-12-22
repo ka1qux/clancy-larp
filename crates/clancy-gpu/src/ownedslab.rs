@@ -262,14 +262,33 @@ fn make() -> Option<ID3D12Heap> {
 }
 
 /// `CLANCY_SLAB_REUSE=1`: copies placed in ranges freed by others
-/// ([`reuse_buffer`]), with `CLANCY_COPY_SLAB` on. Off by default.
+/// ([`reuse_buffer`]), with `CLANCY_COPY_SLAB` on. Off by default; unset,
+/// on a small card with `CLANCY_SMALL_CARD_PACK=1`
+/// (`crate::cardmem::small_card_pack`), settled once the card is known.
 pub(crate) fn reuse_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let set = std::env::var_os("CLANCY_SLAB_REUSE").is_some();
+    let Some(on) = reuse_for(set.then(|| clancy_core::switch::on("CLANCY_SLAB_REUSE")), crate::cardmem::small_card_pack)
+    else {
+        return false;
+    };
     *ON.get_or_init(|| {
-        let on = clancy_core::switch::on("CLANCY_SLAB_REUSE");
-        tracing::info!(on, "perf: owned host copies placed in ranges freed by others (CLANCY_SLAB_REUSE)");
+        tracing::info!(on, set, "perf: owned host copies placed in ranges freed by others (CLANCY_SLAB_REUSE)");
         on
     })
+}
+
+/// [`reuse_on`] for `CLANCY_SLAB_REUSE` as `set` (`None` unset) and the
+/// small card's packing (`pack`, asked only where it is unset): `None` while
+/// that waits for the card.
+fn reuse_for(set: Option<bool>, pack: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    match set {
+        Some(on) => Some(on),
+        None => pack(),
+    }
 }
 
 /// The ranges of one heap of [`reuse_buffer`]: those never placed (from
@@ -639,6 +658,17 @@ impl Tag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_follows_its_own_variable_before_the_small_card_pack() {
+        // Set: as set, the pack not asked.
+        assert_eq!(reuse_for(Some(false), || panic!("asked")), Some(false));
+        assert_eq!(reuse_for(Some(true), || panic!("asked")), Some(true));
+        // Unset: the pack's answer, waiting with it for the card.
+        assert_eq!(reuse_for(None, || Some(true)), Some(true));
+        assert_eq!(reuse_for(None, || Some(false)), Some(false));
+        assert_eq!(reuse_for(None, || None), None);
+    }
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
