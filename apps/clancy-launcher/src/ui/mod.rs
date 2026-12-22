@@ -1588,7 +1588,15 @@ impl App {
     fn copy_saves_from(&mut self, folder: PathBuf) {
         let here = self.root.layer.as_ref().map_or(0, |l| services::saves_in(&l.data).0);
         if here > 0 {
-            self.ask_verb(fmt(self.t("m_saves_now_here"), &[&here.to_string()]), "b_replace", Then::Saves(Some(folder)));
+            // Replaced as the Saves page replaces them ([`App::replace_saves`]): these backed up first,
+            // never copied over.
+            let Some((_, data)) = self.title_data() else { return };
+            let title = data.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let Some(from) = play::saves_source(&folder, &title) else {
+                self.say(fmt(self.t("m_saves_failed"), &[&folder.display().to_string()]), Kind::Warning);
+                return;
+            };
+            self.ask_verb(fmt(self.t("m_saves_now_here"), &[&here.to_string()]), "b_replace", Then::ImportSaves(from));
         } else {
             self.import_saves(&folder);
         }
@@ -3906,21 +3914,41 @@ mod tests {
     }
 
     /// B3: the saves' card, answered after this folder got saves of its own: asked before they are
-    /// replaced (carefully), never copied over at once.
+    /// replaced (carefully), and replaced as the Saves page does: these backed up first, and found
+    /// again whole in the backup.
     #[test]
-    fn saves_found_by_now_are_not_written_over_without_asking() {
+    fn saves_found_by_now_are_backed_up_before_they_are_replaced() {
         let (dir, mut app) = folder("saves-now");
-        let data = app.root.layer.as_ref().unwrap().data.clone();
-        let saves = data.join("PPSA01547").join("saves");
+        std::fs::write(Path::new(app.s.get("game_dir")).join("MicrosoftGame.config"), "<Config><TitleId>7952987A</TitleId></Config>").unwrap();
+        let layer = app.root.layer.clone().unwrap();
+        let saves = layer.data.join("7952987A").join("saves");
         std::fs::create_dir_all(&saves).unwrap();
-        std::fs::write(saves.join("save0.dat"), b"x").unwrap();
+        std::fs::write(saves.join("save0.dat"), b"mine").unwrap();
         let other = dir.join("other");
+        let theirs = other.join("data").join("7952987A").join("saves");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("save0.dat"), b"theirs").unwrap();
         app.copy_saves_from(other.clone());
         assert_eq!(app.dialogs.len(), 1);
-        let d = app.dialogs.back().unwrap();
+        let d = app.dialogs.pop_back().unwrap();
         assert!(d.careful);
-        assert!(matches!(&d.yes, Then::Saves(Some(f)) if *f == other));
         assert_eq!(d.labels, Some((app.t("b_replace"), app.t("b_cancel"))));
+        assert!(matches!(&d.yes, Then::ImportSaves(f) if *f == other.join("data").join("7952987A")), "the Saves page's way, not a copy over");
+        // Answered yes: the other folder's saves here, these in a backup, whole.
+        app.run(d.yes, &egui::Context::default());
+        assert_eq!(std::fs::read(saves.join("save0.dat")).unwrap(), b"theirs");
+        let mut kept = Vec::new();
+        let mut stack = vec![layer.home.join("backups")];
+        while let Some(at) = stack.pop() {
+            for e in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                if e.path().is_dir() {
+                    stack.push(e.path());
+                } else if e.file_name() == "save0.dat" {
+                    kept.push(std::fs::read(e.path()).unwrap());
+                }
+            }
+        }
+        assert_eq!(kept, [b"mine".to_vec()], "the saves of before, in the backup");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

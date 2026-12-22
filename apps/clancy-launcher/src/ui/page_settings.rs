@@ -514,6 +514,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The card's links: the other versions always (a packaged launcher), the one of before where
+    /// there was one.
+    #[test]
+    fn the_update_card_has_its_links() {
+        let (dir, mut app) = folder("update-links");
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        app.root.version = "1.9.9".to_owned();
+        app.root.packaged = true;
+        app.check = Check::Latest;
+        let drawn = draw(&mut app, &ctx, CONTENT_W);
+        assert!(drawn.has(app.t("b_versions")), "{:?}", drawn.said);
+        assert!(!drawn.said.iter().any(|w| w.contains("1.9.7")), "no version of before yet");
+        app.s.set("prev_version", "1.9.7");
+        let drawn = draw(&mut app, &ctx, CONTENT_W);
+        assert!(drawn.has(app.t("b_versions")) && drawn.has(&fmt(app.t("b_back_to"), &["1.9.7"])), "{:?}", drawn.said);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// N4: a new test build's two buttons in the narrowest card, in each language (the longest
     /// words in German and French): nothing runs out of the card, the second button goes under the first.
     #[test]
