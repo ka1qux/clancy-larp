@@ -59,9 +59,10 @@ arquivo):
 | DirectX 12 Agility SDK | Microsoft (nuget.org) | **Sim** |
 | AMD FSR (imagem mais nítida) | AMD (GitHub) | Recomendado |
 | NVIDIA DLSS (só placas NVIDIA RTX; nas outras é pulado) | NVIDIA (GitHub) | Recomendado em RTX |
+| Intel XeSS (geração de quadros, qualquer placa) | Intel (GitHub) | Opcional |
 
 Responda **Sim**: o download roda dentro da janela, que avisa quando terminar
-(uns 120 MB, 240 MB numa placa NVIDIA, uma vez só). Os botões **Baixar** do painel **Status** baixam de
+(uns 195 MB, 315 MB numa placa NVIDIA, uma vez só). Os botões **Baixar** de **Início > Status** baixam de
 novo um arquivo de cada vez.
 
 ### Passo 4 - Só placas NVIDIA: aumente o espaço de shaders do driver
@@ -89,11 +90,12 @@ abre):
 
 1. Na página **Início**, clique em **Procurar...** e escolha a pasta da sua
    cópia do jogo (a que tem o `game_scarlett_master.exe`).
-2. Olhe o painel **Status**: todas as linhas devem ficar com a **bolinha
-   verde**. Se alguma ficar vermelha, o botão **Baixar** ao lado instala o que
-   falta. Uma placa de vídeo que não consegue rodar o jogo (sem mesh shaders)
-   também aparece ali.
-3. O idioma da janela fica na página **Suporte**.
+2. Abra o **Status**, na mesma página: todas as linhas devem ficar com a
+   **bolinha verde**. Se alguma ficar vermelha, o botão **Baixar** ao lado
+   instala o que falta. Uma placa de vídeo que não consegue rodar o jogo (sem
+   mesh shaders) também aparece ali.
+3. O idioma da janela fica em **Configurações** (a engrenagem no pé da barra
+   lateral, ao lado do Discord), em *Idioma do launcher*.
 
 ### Passo 6 - Jogue
 
@@ -129,15 +131,19 @@ a ajuda de linha de comando e fecha.
   pergunta uma vez, na primeira abertura. Em **Gráficos > Perfil** dá para
   ajustar a imagem toda de uma vez (*Leve*, *Equilibrado*, *Alto*), vendo
   antes tudo o que muda.
-- **O launcher** tem cinco páginas: **Início** (pasta do jogo, sugestão,
-  status), **Gráficos** (perfis, janela, upscaler, versões do FSR e do DLSS,
-  geração de quadros, texturas, distância de renderização, da grama e das
-  texturas, densidade de pedestres e de tráfego, e as opções gráficas do
-  próprio jogo, que é melhor deixar no padrão), **Controles** (entrada,
-  mouse, controles e o editor de teclas), **Mods** (o OptiScaler, os
-  controles nativos de teclado e mouse, opcionais, e as pastas de mods) e
-  **Suporte** (idioma, último crash com o que tentar, logs, saves, cache de
-  shaders, atualizações, apoiadores e as opções avançadas).
+- **O launcher** tem sete páginas na barra lateral, e as **Configurações** na
+  engrenagem ao pé dela: **Início** (pasta do jogo, sugestão, status),
+  **Gráficos** (perfis e, em sub-abas: imagem e janela; upscaler, versões do
+  FSR e do DLSS, geração de quadros e o OptiScaler; qualidade, com texturas,
+  distâncias, densidade de pedestres e de tráfego; e as opções gráficas do
+  próprio jogo, que é melhor deixar no padrão), **Desempenho** (cache de
+  shaders, pipelines, processador e diagnóstico), **Controles** (entrada,
+  mouse, controle e o editor de teclas), **Saves** (pasta, backups, saves de
+  outro console e o clima), **Mods** (teclado e mouse nativos, opcionais, as
+  pastas de mods e a loja offline) e **Suporte** (último crash com o que
+  tentar, logs, verificação de memória, tempo-limite da GPU, áudio e
+  variáveis extras). Em **Configurações**: atualizações, idioma e exportar ou
+  importar os ajustes.
 - **F10** no jogo abre o menu do Clancy (imagem, controles, limite de FPS,
   SDR/HDR); **F9** mostra o painel de desempenho.
 - **F6** solta e recaptura o mouse; **[** e **]** mudam a sensibilidade;
@@ -153,12 +159,14 @@ a ajuda de linha de comando e fecha.
   espelhos...) ainda estão em teste: trocá-las com o jogo rodando pode
   estragar a imagem ou derrubar o FPS. Depois de mudar uma delas, reinicie o
   jogo.
-- **F9** mostra, além do FPS: a resolução em que o jogo desenha, a de saída,
-  o upscaler ativo e a RAM do jogo e do PC; o painel completo mostra também o
+- **F9** mostra, além do FPS (com geração de quadros, os quadros mostrados em
+  destaque e o FPS do próprio jogo pequeno ao lado): a resolução em que o
+  jogo desenha, a de saída, o upscaler ativo e a RAM do jogo e do PC; o
+  painel completo mostra também o
   uso e o clock da CPU e da placa de vídeo, a temperatura, a ventoinha e o
   consumo da placa (o que o driver informar) e a memória de vídeo.
 - Os seus saves ficam na pasta do Clancy (`data\`). **Atualizações:** o
-  launcher procura uma versão nova ao abrir; em *Suporte > Este launcher*
+  launcher procura uma versão nova ao abrir; em *Configurações > Atualizações*
   ele baixa, confere o SHA-256 e instala por cima da pasta (saves,
   configurações, cache e DLLs ficam). As versões são numeradas (`v1.1.0`,
   ...); a sua aparece no topo da janela e no arquivo `VERSION`. (Quem tem a
@@ -190,11 +198,11 @@ resolução menor, ou com um processador mais lento, aparece como mais FPS.
 
 | O que acontece | O que fazer |
 |---|---|
-| Fecha na hora / "no device" | Falta o DirectX: clique em **Baixar** no painel **Status** do launcher. |
+| Fecha na hora / "no device" | Falta o DirectX: clique em **Baixar** em **Início > Status**, no launcher. |
 | Placa NVIDIA: fecha com "Device Lost" / 0x887A0005 depois de um tempo | O espaço de shaders do driver está no padrão de 512 MB. Clique com o botão direito em **`nvidia-shader-heap.cmd`**, na pasta do Clancy > **Executar como administrador**: ele ajusta para 2048 MB só para o `clancy.exe` (um perfil do driver chamado "Clancy (shader heap)"). Uma vez basta. |
 | Fecha ou trava depois de um tempo, sem erro de placa | Memória virtual: o jogo usa de 24 a 30 GB numa sessão longa. A RAM e o arquivo de paginação juntos precisam de pelo menos 40 GB; desde a 1.7.3 o launcher não abre o jogo com menos e mostra o passo a passo, com os tamanhos a digitar (Iniciar, digite "Exibir configurações avançadas do sistema", Desempenho: Configurações, Avançado, Memória virtual: Alterar). |
 | A primeira abertura demora muito | É a preparação dos shaders: acompanhe o contador. |
-| Imagem borrada num monitor 1440p ou 1080p | Na página **Tela**, deixe ligado *Imagem no tamanho da tela*; use o FSR nativo. |
+| Imagem borrada num monitor 1440p ou 1080p | Em **Gráficos > Imagem**, deixe ligado *Imagem no tamanho da tela*; use o FSR nativo. |
 | Pequenos engasgos na primeira vez que vê um lugar | Normal: o Clancy guarda o que foi preparado para as próximas vezes. |
 | Controle de PlayStation não funciona | Feche o Steam e o DS4Windows, que pegam o controle. |
 | Outro problema | Na página **Suporte**, em *Logs para relatar um bug*, clique em **Gerar zip** e abra uma [issue](https://github.com/ka1qux/clancy-larp/issues) com ele. O Suporte também mostra o último crash do jogo com o que tentar. |

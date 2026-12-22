@@ -30,7 +30,7 @@ use clancy_game::cost::{self, Level, Source};
 use super::result::BenchResult;
 
 /// The frame rate aimed at when none is asked for.
-pub(crate) const DEFAULT_TARGET_FPS: u32 = 30;
+pub(crate) const DEFAULT_TARGET_FPS: u32 = 60;
 
 /// How low the upscaler's mode may go for the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
@@ -483,7 +483,7 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
     };
     let foreign = matches!(effective, "dlss" | "fsr") && Some(effective) != own;
     // The title's own upscaler renders at two thirds: quality's size.
-    let title_own = !matches!(effective, "dlss" | "fsr" | "dittosr");
+    let title_own = !matches!(effective, "dlss" | "fsr" | "dittosr" | "xess");
     let mode = if title_own {
         Some(QUALITY_MODE)
     } else {
@@ -552,7 +552,7 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
             new_cap = Some(f64::from(step));
         }
         // With no upscaler of this card's maker to propose, the mode stays too.
-        let moves = own.is_some() || effective == "dittosr";
+        let moves = own.is_some() || matches!(effective, "dittosr" | "xess");
         if !moves {
             note("no_upscaler", &[]);
         }
@@ -756,16 +756,16 @@ mod tests {
     const NOT_USED: &[&str] = &[
         "advisor", "alpha_transmission", "antilag2", "async_compute_enabled", "controls", "crowd_density", "damage_models_enabled",
         "decal_quality", "deepsurface_quality", "depth_of_field", "desired_fps", "directional_screen_space_shadow_quality",
-        "display_mode", "dlss_rr", "ds_haptics", "ds_lightbar", "ds_trigger_strength", "ds_triggers", "exposure", "fg_backend",
+        "display_mode", "dlss_rr", "dlss_stabilise", "ds_haptics", "ds_lightbar", "ds_trigger_strength", "ds_triggers", "exposure", "fg_backend",
         "film_grain", "first_person", "flight_mouse", "fov_first_on_foot", "fov_first_vehicle", "fov_third_on_foot",
-        "fov_third_vehicle", "frame_generator", "fsr4_model", "fur_display_quality", "gamma", "graphics_quality_preset", "hair_simulation_quality",
+        "fov_third_vehicle", "frame_generator", "fsr4_model", "fsr_ray_regen", "fur_display_quality", "gamma", "graphics_quality_preset", "hair_simulation_quality",
         "haptics_gain", "hdr", "hdr_paper_white", "hdr_peak_nits", "heat_haze", "hud_placement", "hud_scale", "invert_y", "language",
         "lens_flares", "lens_flares_screen_res_div_exponent", "map_msaa", "mfg_unlocker", "motion_blur", "motion_blur_limit",
-        "motion_blur_scale", "nvapi_cvv", "output", "panel_color", "panel_corner", "panel_opacity", "panel_scale",
+        "motion_blur_scale", "neural_rendering", "nvapi_cvv", "output", "panel_color", "panel_corner", "panel_opacity", "panel_scale",
         "panel_small_detail", "perf_overlay", "perf_warnings", "pom_quality", "prompts", "reflex", "reflex_warp", "resolution",
         "rt_dynamic_shadows", "scaling_mode", "sensitivity", "shadow_alpha_tinted_shadows", "shadow_long_shadows",
         "shadow_particle_shadows", "sharpen_intensity", "ssro_sample_count", "stretch", "subsurface_scatter_quality",
-        "sync_interval", "taa", "tessellation", "timecycle_quality", "title_denoisers", "traffic_density", "transfer_queues_enabled",
+        "sync_interval", "taa", "tessellation", "timecycle_quality", "title_denoisers", "traffic_density", "transfer_queues_enabled", "ultrawide_menus",
         "upscaler_sharpening", "vehicle_auto_center", "vignette", "vrs_enabled",
         "vsync", "water_reflection_res_x", "water_reflection_res_y", "water_reflection_ssr", "water_simulation_quality",
         "water_surface_wave_sim_quality", "water_tessellation_quality", "weather_fix", "wheel_invert", "world_height_shadow_quality",

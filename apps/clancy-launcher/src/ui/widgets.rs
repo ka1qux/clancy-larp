@@ -209,7 +209,7 @@ pub(super) fn na_row(ui: &mut egui::Ui, title: &str, why: &str) {
             ui.spacing_mut().item_spacing.x = SP_SM;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("\u{E72E}").font(icon(8.5)).color(c::SUB));
-                ui.label(RichText::new(title).font(title_font()).color(c::DIM));
+                ui.label(RichText::new(title).font(title_font()).color(c::SUB));
                 ui.label(RichText::new("\u{00B7}").font(desc()).color(c::DIM));
                 ui.add(egui::Label::new(RichText::new(why).font(desc()).color(c::SUB)).wrap());
             });
@@ -423,7 +423,8 @@ pub(super) fn note_side(ui: &egui::Ui, id: egui::Id, width: f32) {
 
 fn row(ui: &mut egui::Ui, title: &str, help: Help, why: Option<Why>, below: bool, min_words: f32, control: impl FnOnce(&mut egui::Ui)) -> bool {
     let enabled = why.is_none();
-    let (title_color, note_color) = if enabled { (c::TEXT, c::SUB) } else { (c::DIM, c::DIM) };
+    // Off: the title and note still readable (SUB on the page passes AA); the control shows it is off.
+    let (title_color, note_color) = if enabled { (c::TEXT, c::SUB) } else { (c::SUB, c::SUB) };
     let mut fixed = false;
     let words = |ui: &mut egui::Ui, fixed: &mut bool| {
         ui.vertical(|ui| {
@@ -576,9 +577,11 @@ pub(super) fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -
     let track = if !enabled {
         c::FIELD_OFF
     } else if hover {
-        c::FIELD_HOVER.lerp_to_gamma(c::ACCENT_HOVER, t)
+        // On, the chosen paper (as a picked segment), not the red: red is for PLAY and the one main
+        // button of a page.
+        c::FIELD_HOVER.lerp_to_gamma(c::WHITE, t)
     } else {
-        c::FIELD.lerp_to_gamma(c::ACCENT, t)
+        c::FIELD.lerp_to_gamma(c::CHOSEN, t)
     };
     p.rect_filled(sw, CornerRadius::same(12), track);
     // Off, the track's edge, as a field's.
@@ -587,7 +590,7 @@ pub(super) fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -
     }
     let d = 18.0;
     let x = egui::lerp(sw.left() + 3.0 + d / 2.0..=sw.right() - 3.0 - d / 2.0, t);
-    let knob = if enabled { c::SUB.lerp_to_gamma(c::WHITE, t) } else { c::DIM };
+    let knob = if enabled { c::SUB.lerp_to_gamma(c::CHOSEN_TEXT, t) } else { c::DIM };
     p.circle_filled(pos2(x, sw.center().y), d / 2.0, knob);
     if resp.has_focus() {
         focus_ring(ui, sw, 12);
@@ -881,6 +884,26 @@ pub(super) fn tab_strip(ui: &mut egui::Ui, names: &[&str], open: usize) -> Optio
 /// A button: the accent's (`primary`) or the fields' colours, words in the same font either
 /// way. Its height is one of the two controls' heights: CTL_H_SM for a `height` up to it,
 /// CTL_H for any taller.
+/// A link for what is rarely wanted (another version, the one of before): its words in SUB, the
+/// text's colour and a line under them under the pointer; a button to screen readers.
+pub(super) fn quiet_link(ui: &mut egui::Ui, s: &str) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let galley = ui.painter().layout_no_wrap(s.to_owned(), strong(), c::SUB);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x, CTL_H_SM), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, s));
+    let lit = enabled && resp.hovered();
+    let ink = if !enabled { c::DIM } else if lit { c::TEXT } else { c::SUB };
+    let at = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley.clone(), ink);
+    if lit {
+        ui.painter().hline(rect.x_range(), at.y + galley.size().y, Stroke::new(1.0, c::TEXT));
+    }
+    if resp.has_focus() {
+        focus_ring(ui, rect.expand(2.0), R_SM);
+    }
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
 pub(super) fn button(ui: &mut egui::Ui, s: &str, primary: bool, min_width: f32, height: f32) -> egui::Response {
     button_said(ui, s, s, primary, min_width, height)
 }

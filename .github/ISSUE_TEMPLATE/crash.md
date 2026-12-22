@@ -13,4 +13,4 @@ about: O jogo fechou, travou ou algo não funciona / The game closed, froze or s
 
 O que estava acontecendo no jogo / What was happening in the game:
 
-(Arraste aqui o zip de logs: launcher > Ferramentas > Gerar zip / Drag the logs zip here: launcher > Tools > Make zip)
+(Arraste aqui o zip de logs: launcher > Suporte > Logs para relatar um bug > Gerar zip / Drag the logs zip here: launcher > Support > Logs for a bug report > Make zip)

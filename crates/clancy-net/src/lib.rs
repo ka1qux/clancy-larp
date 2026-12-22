@@ -412,6 +412,11 @@ pub fn signer(path: &Path) -> Result<String> {
 pub fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // A name from a package (a mod's, made by anyone) is never read as one of tar's options (`-…`,
+    // `@file`) nor as a pattern (`*`, `?`, `[`): refused, and the names follow `--` all the same.
+    if let Some(bad) = members.iter().find(|m| !plain_member(m)) {
+        bail!("{} has a file whose name the launcher does not take: {bad:?}", archive.display());
+    }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
     let tar = system.join("System32").join("tar.exe");
@@ -420,6 +425,7 @@ pub fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
         .arg(archive)
         .arg("-C")
         .arg(dir)
+        .arg("--")
         .args(members)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -430,9 +436,38 @@ pub fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// A member's name tar takes only as a name: not empty, not an option (`-`) nor a list of names
+/// (`@`), with no pattern's character.
+fn plain_member(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with(['-', '@']) && !name.contains(['*', '?', '[', ']'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name made to look like one of tar's options never runs what it names: it is refused before
+    /// tar is started. A plain one is still unpacked (after `--`).
+    #[test]
+    fn a_members_name_is_never_one_of_tars_options() {
+        let dir = std::env::temp_dir().join(format!("clancy-net-unzip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("a.txt"), b"plain").unwrap();
+        let zip = dir.join("p.zip");
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+        let made = std::process::Command::new(system.join("System32").join("tar.exe")).arg("-a").arg("-cf").arg(&zip).arg("-C").arg(dir.join("src")).arg("a.txt").output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let out = dir.join("x");
+        for bad in ["--use-compress-program=cmd /c echo injected> pwned.txt & rem x.dll", "-T x", "@list", "*.dll", "a?.txt", "[a].txt", ""] {
+            assert!(unzip(&zip, &out, &[bad.to_owned()]).is_err(), "{bad:?}");
+        }
+        assert!(!dir.join("pwned.txt").exists() && !out.join("pwned.txt").exists() && !Path::new("pwned.txt").exists());
+        unzip(&zip, &out, &["a.txt".to_owned()]).unwrap();
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"plain");
+        assert!(plain_member("Kerosene/settings.ini") && plain_member("a-b.dll") && !plain_member("-x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A pinned file's length is the most a download of it may be: one byte over is given up, the
     /// file's own length and the unbounded download are not.

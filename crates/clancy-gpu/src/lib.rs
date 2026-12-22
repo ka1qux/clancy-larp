@@ -41,6 +41,7 @@ macro_rules! eprintln {
 }
 
 mod ab;
+pub use ab::{bits_at as ab_bits_at, switch_bit as ab_switch_bit, switch_on as ab_switch_on};
 mod ahead;
 pub use ahead::late as upload_ahead_late;
 mod metrics;
@@ -66,9 +67,12 @@ mod heaps;
 mod hitch;
 mod sparse;
 pub mod cardmem;
+mod cardheld;
 mod hostmem;
 mod lowram;
 pub use lowram::{memory_pressure, on_memory_pressure};
+/// A creation refused for want of memory, tried once more after letting go of what is kept.
+mod oomretry;
 mod pagefile;
 mod drivercache;
 mod poolheap;
@@ -109,6 +113,8 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+pub mod rayregen;
+pub mod nrnet;
 mod fsr4model;
 mod fsrfg;
 mod xefg;
@@ -175,6 +181,8 @@ mod sessionwatch;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+pub mod stabilise;
+pub mod xess;
 mod memory;
 mod shadow;
 mod safecopy;

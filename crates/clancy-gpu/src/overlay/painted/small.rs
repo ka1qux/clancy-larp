@@ -1,11 +1,13 @@
 //! The small performance panel as a card: the medium card's top, smaller, of the same dark
 //! translucent ground, rounded corners and faint border. The build at its top in Clancy's red;
-//! under it the title's frame rate, large, with its unit and, with frame generation, the rate
-//! shown in a green outline; unless hidden, the frame time and the 1 % low at the right of the rate
+//! under it the frame rate, large, with its unit and, with frame generation, the title's own rate
+//! small in a green outline (the large rate is then what the screen shows, `perf::headline`);
+//! unless hidden, the frame time and the 1 % low at the right of the rate
 //! and a line of the last frames' times under them, coloured as the medium card's graph. Painted
 //! from a [`Snapshot`] on the panel's own thread (`painted::paint_loop`).
 
 use super::super::panels::{self, Part};
+use super::super::perf;
 use super::canvas::{Align, Canvas, Face, Type, measure, rounded_cover};
 use super::medium::{ACCENT, GREEN, LABEL, LINE, QUIET, WHITE, plot, ty};
 use super::paint::Snapshot;
@@ -68,8 +70,11 @@ pub(super) fn paint(s: &Snapshot, height: u32, widest: &mut [f32; 2]) -> Canvas 
 /// times where `detail`; it does not narrow below `widest`, which it raises to its own width.
 fn card(s: &Snapshot, k: f32, detail: bool, widest: &mut f32) -> Canvas {
     let wide = |t: Type, text: &str| measure(t.at(k), text) / k;
-    let rate = format!("{:.0}", s.fps);
-    let shown = (s.generation.0 > 1).then(|| format!("FG {:.0}", s.screen_fps));
+    // The large number is what the screen shows while frame generation runs, the title's own rate
+    // small beside it (`perf::headline`).
+    let head = perf::headline(s.fps, s.shown, perf::big());
+    let rate = format!("{:.0}", head.big);
+    let shown = head.small.map(perf::Small::pill);
     let ms = s.frame_ms;
     let time = if ms < 99.95 { format!("{ms:.1}") } else { format!("{ms:.0}") };
     // (Until a hundred frames count, a dash in the 1 % low's place.)
@@ -108,10 +113,10 @@ fn card(s: &Snapshot, k: f32, detail: bool, widest: &mut f32) -> Canvas {
         write(&mut c, right, baseline, BUILD, LABEL, Align::Right, time);
     }
 
-    // The rate, its unit in Clancy's red, and with frame generation the rate shown.
+    // The rate, its unit in Clancy's red, and with frame generation the title's own rate small.
     let top = PAD_TOP + BRAND_ROW;
     let baseline = top + RATE_BASE;
-    let colour = if s.fps > 0.0 { WHITE } else { QUIET };
+    let colour = if head.big > 0.0 { WHITE } else { QUIET };
     write(&mut c, left, baseline, RATE, colour, Align::Left, &rate);
     let mut x = left + rate_w + 6.0;
     write(&mut c, x, baseline, RATE_UNIT, ACCENT, Align::Left, "FPS");
@@ -171,8 +176,7 @@ pub(super) mod tests {
             fps: 72.4,
             frame_ms: 13.8,
             low1_fps: 46.0,
-            generation: if generation { (2, false) } else { (0, false) },
-            screen_fps: if generation { 144.6 } else { 72.4 },
+            shown: generation.then_some(144.6),
             counted: true,
             times,
             height: 1080,
@@ -206,17 +210,16 @@ pub(super) mod tests {
         assert!(without.h < with.h, "{} < {}", without.h, with.h);
     }
 
-    /// Frame generation's pill widens the card; it does not narrow again while it shows.
+    /// The game's rate in the pill widens the card; it does not narrow again while it shows.
     #[test]
     fn the_card_does_not_narrow_while_it_shows() {
         let mut widest = 0.0;
         let mut s = Snapshot { playtime: None, ..sample(false) };
         let narrow = card(&s, 1.0, false, &mut widest).w;
-        s.generation = (3, false);
-        s.screen_fps = 27.0;
+        s.shown = Some(217.2);
         let wide = card(&s, 1.0, false, &mut widest).w;
         assert!(wide > narrow, "{wide} > {narrow}");
-        s.generation = (0, false);
+        s.shown = None;
         assert_eq!(card(&s, 1.0, false, &mut widest).w, wide);
     }
 

@@ -465,7 +465,7 @@ fn module_loaded(name: &str) -> bool {
 }
 
 /// The SHA-256 of `data`, by the system's provider.
-fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
     let mut digest = [0u8; 32];
     // SAFETY: the system's SHA-256 pseudo-handle, no secret, `data` and a 32-byte output.
@@ -476,7 +476,7 @@ fn sha256(data: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// The SHA-256 of the file at `path`, as 64 lower-case hex digits, for the log.
-fn sha256_file(path: &Path) -> Option<String> {
+pub(crate) fn sha256_file(path: &Path) -> Option<String> {
     let digest = sha256(&std::fs::read(path).ok()?)?;
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }

@@ -189,14 +189,14 @@ fn read_up_to(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize
 
 /// A junction or other reparse point (walkdir sees only symbolic links as links).
 #[cfg(windows)]
-fn is_reparse_point(path: &Path) -> bool {
+pub(crate) fn is_reparse_point(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 #[cfg(not(windows))]
-fn is_reparse_point(_: &Path) -> bool {
+pub(crate) fn is_reparse_point(_: &Path) -> bool {
     false
 }
 
@@ -237,6 +237,12 @@ pub fn zip_entries(zip: &[u8]) -> Result<Source, &'static str> {
 /// against `limits.total` before it is inflated, and the inflate writes into a buffer of that
 /// size and one byte, so a stream that runs past what its entry says stops there.
 pub fn zip_entries_within(zip: &[u8], limits: Limits) -> Result<Source, &'static str> {
+    zip_files_within(zip, limits, |_, bytes| wanted(bytes))
+}
+
+/// The entries of a zip that `keep` takes (by name and bytes), in memory, read and refused as
+/// [`zip_entries_within`]'s.
+pub fn zip_files_within(zip: &[u8], limits: Limits, keep: impl Fn(&str, &[u8]) -> bool) -> Result<Source, &'static str> {
     // The end of the central directory: its signature within the last 64 KiB and 22 bytes.
     let tail = zip.len().saturating_sub(0xFFFF + 22);
     let end = (tail..zip.len().saturating_sub(21)).rev().find(|&i| zip[i..i + 4] == *b"PK\x05\x06").ok_or("no zip directory")?;
@@ -309,7 +315,7 @@ pub fn zip_entries_within(zip: &[u8], limits: Limits) -> Result<Source, &'static
         if bytes.len() as u64 != size || crate::ziplogs::crc32(&bytes) != crc {
             return Err("entry fails its CRC");
         }
-        if wanted(&bytes) {
+        if keep(&name, &bytes) {
             source.entries.push(Entry { name, bytes });
         }
     }
@@ -719,7 +725,7 @@ pub fn run(source: PathBuf, data: Option<PathBuf>, backups: Option<PathBuf>, dry
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -730,7 +736,7 @@ mod tests {
     }
 
     /// A small `JSAV`: one block in its index, pointing into its text.
-    fn jsav(tag: u8) -> Vec<u8> {
+    pub(crate) fn jsav(tag: u8) -> Vec<u8> {
         let text = format!("{{\"CodeSaveBlocks\":[{{\"tag\":{tag},\"cash\":999}}]}}");
         let block_at = 16 + 20;
         let mut out = b"JSAV".to_vec();
@@ -759,7 +765,7 @@ mod tests {
     }
 
     /// A zip of `(name, bytes, deflated, unix mode)` entries, with the CRC each needs.
-    fn zip(entries: &[(&str, &[u8], bool, Option<u32>)]) -> Vec<u8> {
+    pub(crate) fn zip(entries: &[(&str, &[u8], bool, Option<u32>)]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut directory = Vec::new();
         for (name, bytes, deflated, mode) in entries {

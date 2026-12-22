@@ -46,18 +46,27 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod job_contexts;
 mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+// Only in the instrumented build of `tools/pgo.ps1`.
+#[cfg(clancy_pgo_gen)]
+mod pgo;
 mod phase_order;
+mod phase_room;
 mod photodump;
 mod pieces;
+mod queue_put;
+mod pool_empty;
 mod record_pool;
+mod record_set;
 mod report_bundle;
 mod run;
 mod save_import;
 mod scene_queue;
+mod script_host;
 mod shader;
 mod shader_manifest;
 mod subrender;
@@ -66,9 +75,12 @@ mod tablewriters;
 mod tdr_cmd;
 #[cfg(test)]
 mod title_exe;
+mod title_spin;
 mod title_stops;
 mod translate;
 mod ultrawide;
+mod uw_menus;
+mod vehicle_pool;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -386,7 +398,7 @@ enum Command {
     /// its version, separated by a tab. For the launcher.
     Capabilities,
     /// Run the game for a short measured stretch on a copy of the data folder (the saves are
-    /// never touched), end it, and write the result (`key<TAB>value` lines: the build, the
+    /// never touched; with `--scene`, the scene's save in their place), end it, and write the result (`key<TAB>value` lines: the build, the
     /// card, the settings, the frame rates, the card's time and a code to share). With the
     /// game's environment, as the launcher starts it; after `--`, `clancy run`'s arguments.
     #[cfg(windows)]
@@ -415,8 +427,12 @@ enum Command {
         /// Keep the copy of the data folder and the run's files (their folder is printed).
         #[arg(long)]
         keep_data: bool,
+        /// The benchmark's scene (a zip or a folder holding a `saves` folder): its save is the
+        /// one the run starts from, in place of the player's, which stay out of the copy.
+        #[arg(long, value_name = "ZIP|FOLDER")]
+        scene: Option<PathBuf>,
         /// Print the fields of a share code and stop.
-        #[arg(long, value_name = "CODE", conflicts_with_all = ["seconds", "warmup", "route", "out", "timeout", "set", "keep_data"])]
+        #[arg(long, value_name = "CODE", conflicts_with_all = ["seconds", "warmup", "route", "out", "timeout", "set", "keep_data", "scene"])]
         decode: Option<String>,
         /// `clancy run`'s arguments (the title's executable first), after `--`.
         #[arg(last = true)]
@@ -753,6 +769,16 @@ pub(crate) fn purge_delay_set() -> Option<i64> {
     PURGE_DELAY_SET.get().copied().flatten()
 }
 
+/// The training run of a profile-guided build (`pgo.rs`): its counters written on a
+/// timer. Empty in every other build. A call that stays in both (never inlined), so
+/// that `main` has the same shape in the training build and in the final one and
+/// keeps its counts.
+#[inline(never)]
+fn pgo_start() {
+    #[cfg(clancy_pgo_gen)]
+    pgo::start();
+}
+
 fn main() -> Result<()> {
     let _ = PURGE_DELAY_SET.set(tune_mimalloc());
     agility::choose();
@@ -829,8 +855,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Command::Benchmark { seconds, warmup, route, out, timeout, set, keep_data, decode: None, run_args } => {
-            match bench::run(bench::Options { seconds, warmup, route, out, timeout, set, keep_data, run_args }) {
+        Command::Benchmark { seconds, warmup, route, out, timeout, set, keep_data, scene, decode: None, run_args } => {
+            match bench::run(bench::Options { seconds, warmup, route, out, timeout, set, keep_data, scene, run_args }) {
                 // A refusal before the run: `error <code> <why>` and its own exit code.
                 Err(e) if e.is::<bench::Refused>() => {
                     let refused = e.downcast::<bench::Refused>().expect("checked");
@@ -884,6 +910,8 @@ fn main() -> Result<()> {
         } => {
             // The log's first lines: which clancy this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // The training run of a profile-guided build writes its counters on a timer.
+            pgo_start();
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside clancy.exe as its own dependency.
@@ -1073,13 +1101,13 @@ mod tests {
     }
 
     #[test]
-    fn autoconfig_aims_at_30_fps_unless_told() {
+    fn autoconfig_aims_at_60_fps_unless_told() {
         let Ok(Cli { command: super::Command::Autoconfig { target_fps, measured_only, prefer, .. }, .. }) =
             Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt"])
         else {
             panic!("autoconfig with a result only");
         };
-        assert_eq!((target_fps, measured_only, prefer), (30, false, super::bench::autoconfig::Prefer::Quality));
+        assert_eq!((target_fps, measured_only, prefer), (60, false, super::bench::autoconfig::Prefer::Quality));
         let parsed = Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "60", "--prefer", "quality", "--upscalers", "dlss,fsr"]);
         assert!(parsed.is_ok());
         assert!(Cli::try_parse_from(["clancy", "autoconfig", "--target-fps", "60"]).is_err(), "a result is needed");
@@ -1098,6 +1126,12 @@ mod tests {
         assert!(Cli::try_parse_from(["clancy", "benchmark", "--seconds", "5"]).is_err());
         assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x"]).is_ok());
         assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x", "--seconds", "30"]).is_err());
+        let parsed = Cli::try_parse_from(["clancy", "benchmark", "--scene", "C:\\l\\bench\\scene\\s.zip", "--", "g.exe"]);
+        let Ok(Cli { command: super::Command::Benchmark { scene: Some(scene), .. }, .. }) = parsed else {
+            panic!("benchmark's scene");
+        };
+        assert_eq!(scene, PathBuf::from("C:\\l\\bench\\scene\\s.zip"));
+        assert!(Cli::try_parse_from(["clancy", "benchmark", "--decode", "CLB1-x", "--scene", "s.zip"]).is_err());
     }
 
     #[cfg(windows)]

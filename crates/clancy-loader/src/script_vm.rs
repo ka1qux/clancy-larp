@@ -18,12 +18,20 @@
 //! time, with what the crash report would have said of the fault.
 //! `CLANCY_SCRIPT_FAULT=1` leaves the fault to end the run.
 //!
+//! A mod may detour the interpreter's entry (`hooks::script::ENTRY`) with an absolute jump into
+//! a function of its own that calls the interpreter on through a trampoline: the interpreter's
+//! return address is then in that function, and the game's call is one frame further up. The
+//! program names the module whose detour that may be ([`allow_detour_module`]); a call is still
+//! taken for the game's when the entry holds that jump into that module, the return address is
+//! in it, and the game's two return addresses are found further up the stack, at their own
+//! distance from each other, within [`DETOUR_FRAME_MOST`] bytes.
+//!
 //! The crash report says when a fault is in the interpreter, and for the
 //! videogame mission's read names the call whose result was null and the
 //! paths it was given, to find which of the engine's answers is missing.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_POINTERS};
@@ -35,6 +43,49 @@ const NULL_PAGE_END: usize = 0x1_0000;
 
 /// Frames of one call past which a thread is taken for something else.
 const MOST_LEVELS: usize = 4096;
+
+/// `jmp qword ptr [rip+0]`, then the absolute target: the detour a mod writes at the
+/// interpreter's entry ([`allow_detour_module`]).
+pub(crate) const DETOUR_JUMP: [u8; 6] = [0xff, 0x25, 0, 0, 0, 0];
+
+/// The most stack a mod's detour function takes between the game's call and its own call of
+/// the interpreter.
+pub(crate) const DETOUR_FRAME_MOST: usize = 0x800;
+
+/// The module (its first byte and one past its last) whose detour of the interpreter's entry
+/// may stand between the game's call and the interpreter; 0, 0 for none.
+static DETOUR_MODULE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Names the module (`start..end`, its whole image) whose detour of the interpreter's entry a
+/// fault's call may go through ([`in_a_call`]). Set by the program once that module is in;
+/// the last one named counts.
+pub fn allow_detour_module(start: usize, end: usize) {
+    DETOUR_MODULE[0].store(0, Relaxed);
+    DETOUR_MODULE[1].store(end, Relaxed);
+    DETOUR_MODULE[0].store(start, Relaxed);
+}
+
+/// What is at the interpreter's entry of the title mapped at `base` (build 1.0.2.1): `None`
+/// where it is not [`DETOUR_JUMP`] (the title's own code, or another kind of patch), else
+/// whether the jump's target is in the module [`allow_detour_module`] named.
+pub fn detour_recognised(base: usize) -> Option<bool> {
+    detour_at(&Live, base, detour_module())
+}
+
+fn detour_at(memory: &impl Memory, base: usize, module: Option<(usize, usize)>) -> Option<bool> {
+    let mut entry = [0u8; DETOUR_JUMP.len()];
+    if !memory.read(base.checked_add(script::ENTRY)?, &mut entry) || entry != DETOUR_JUMP {
+        return None;
+    }
+    let target = memory.word(base.checked_add(script::ENTRY + DETOUR_JUMP.len())?)?;
+    Some(module.is_some_and(|(start, end)| target >= start && target < end))
+}
+
+fn detour_module() -> Option<(usize, usize)> {
+    let start = DETOUR_MODULE[0].load(Relaxed);
+    let end = DETOUR_MODULE[1].load(Relaxed);
+    (start != 0 && start < end).then_some((start, end))
+}
 
 /// What [`call_end`] reads and [`end_call`] writes.
 pub(crate) trait Memory {
@@ -128,7 +179,21 @@ pub(crate) fn call_end(
     kind: usize,
     address: usize,
 ) -> Option<CallEnd> {
-    let thread = in_a_call(memory, base, rip, rsp, kind, address)?;
+    call_end_with(memory, base, rip, rsp, kind, address, detour_module())
+}
+
+/// [`call_end`] with the detour module given.
+#[cfg(test)]
+fn call_end_with(
+    memory: &impl Memory,
+    base: usize,
+    rip: usize,
+    rsp: usize,
+    kind: usize,
+    address: usize,
+    detour: Option<(usize, usize)>,
+) -> Option<CallEnd> {
+    let thread = in_a_call(memory, base, rip, rsp, kind, address, detour)?;
     unwound(memory, base, rsp, thread)
 }
 
@@ -151,7 +216,20 @@ pub(crate) fn ending(
     kind: usize,
     address: usize,
 ) -> Option<Ending> {
-    let thread = in_a_call(memory, base, rip, rsp, kind, address)?;
+    ending_with(memory, base, rip, rsp, kind, address, detour_module())
+}
+
+/// [`ending`] with the detour module given.
+fn ending_with(
+    memory: &impl Memory,
+    base: usize,
+    rip: usize,
+    rsp: usize,
+    kind: usize,
+    address: usize,
+    detour: Option<(usize, usize)>,
+) -> Option<Ending> {
+    let thread = in_a_call(memory, base, rip, rsp, kind, address, detour)?;
     if let Some(end) = unwound(memory, base, rsp, thread) {
         return Some(Ending::Unwound(end));
     }
@@ -169,7 +247,8 @@ pub(crate) fn returned(thread: usize, memory: &mut impl Memory) {
 /// The script thread, if the fault is a read or write through a null object inside the
 /// interpreter's body, the title's code is as [`script::CODE`] says, and the frame's slots
 /// agree (the thread, its stack field, running) with the two return addresses of a call the
-/// game made.
+/// game made: right above the interpreter's frame, or above the frame of the detour of
+/// `detour`'s module ([`through_detour`]).
 fn in_a_call(
     memory: &impl Memory,
     base: usize,
@@ -177,6 +256,7 @@ fn in_a_call(
     rsp: usize,
     kind: usize,
     address: usize,
+    detour: Option<(usize, usize)>,
 ) -> Option<usize> {
     if !matches!(kind, 0 | 1)
         || address >= NULL_PAGE_END
@@ -199,12 +279,46 @@ fn in_a_call(
         || memory.word(at(script::STACK_SLOT)?)? != thread.checked_add(script::STACK)?
         || !memory.read(thread + script::STATE, &mut state)
         || state[0] != script::RUNNING
-        || memory.word(at(script::RETURN_SLOT)?)? != base.checked_add(script::CALLED_FROM)?
-        || memory.word(at(script::WRAPPER_SLOT)?)? != base.checked_add(script::WRAPPER_RETURN)?
     {
         return None;
     }
+    let returns = memory.word(at(script::RETURN_SLOT)?)?;
+    let game_slot = if returns == base.checked_add(script::CALLED_FROM)? {
+        at(script::RETURN_SLOT)?
+    } else {
+        through_detour(memory, base, at(script::RETURN_SLOT)?, returns, detour?)?
+    };
+    let wrapper = game_slot.checked_add(script::WRAPPER_SLOT - script::RETURN_SLOT)?;
+    if memory.word(wrapper)? != base.checked_add(script::WRAPPER_RETURN)? {
+        return None;
+    }
     Some(thread)
+}
+
+/// Where the game's return address (`+CALLED_FROM`) is, for an interpreter whose return
+/// address (`returns`, at `slot`) is in the detour module `start..end`: the interpreter's entry
+/// holds [`DETOUR_JUMP`] to a target in that module, and the game's two return addresses are
+/// found above `slot`, within [`DETOUR_FRAME_MOST`] bytes, at their own distance apart.
+fn through_detour(
+    memory: &impl Memory,
+    base: usize,
+    slot: usize,
+    returns: usize,
+    (start, end): (usize, usize),
+) -> Option<usize> {
+    let inside = |a: usize| a >= start && a < end;
+    if !inside(returns) {
+        return None;
+    }
+    if detour_at(memory, base, Some((start, end))) != Some(true) {
+        return None;
+    }
+    let called_from = base.checked_add(script::CALLED_FROM)?;
+    let wrapper = base.checked_add(script::WRAPPER_RETURN)?;
+    let apart = script::WRAPPER_SLOT - script::RETURN_SLOT;
+    (1..=DETOUR_FRAME_MOST / 8)
+        .map(|i| slot + i * 8)
+        .find(|&s| memory.word(s) == Some(called_from) && memory.word(s + apart) == Some(wrapper))
 }
 
 /// The call's ending by hand, where the thread's frames, its result slot and its fields let
@@ -718,6 +832,83 @@ mod tests {
             .0
             .retain(|(start, _)| *start != THREAD + script::LOCALS);
         assert!(end_of(&memory, 0x3de5030, 0, 0x2c).is_none());
+    }
+
+    /// A mod's detour of the interpreter's entry: the module at `MODULE`, the jump to it at the
+    /// entry, the interpreter's return address in it, and the game's two return addresses
+    /// `frame` bytes further up than without it.
+    const MODULE: (usize, usize) = (0x7ffd_1000_0000, 0x7ffd_1040_0000);
+
+    fn detoured(frame: usize) -> Synthetic {
+        let mut memory = Synthetic::of_a_call(BASE, RSP, THREAD, 3, TLS, 5);
+        let mut entry = DETOUR_JUMP.to_vec();
+        entry.extend_from_slice(&(MODULE.0 + 0x2_1000).to_le_bytes());
+        memory.set(BASE + script::ENTRY, &entry);
+        memory.set(RSP + script::RETURN_SLOT, &(MODULE.0 + 0x2_1234).to_le_bytes());
+        memory.set(RSP + script::WRAPPER_SLOT, &0usize.to_le_bytes());
+        let game = RSP + script::RETURN_SLOT + 8 + frame;
+        memory.set(game, &(BASE + script::CALLED_FROM).to_le_bytes());
+        memory.set(game + script::WRAPPER_SLOT - script::RETURN_SLOT, &(BASE + script::WRAPPER_RETURN).to_le_bytes());
+        memory
+    }
+
+    #[test]
+    fn a_call_through_the_named_modules_detour_is_still_the_games() {
+        let rip = BASE + 0x3de5030;
+        for frame in [0, 0x98, 0x1f8] {
+            let memory = detoured(frame);
+            let end = call_end_with(&memory, BASE, rip, RSP, 0, 0x2c, Some(MODULE));
+            assert_eq!(end.map(|e| (e.thread, e.levels, e.resume)), Some((THREAD, 3, BASE + script::EXIT)), "{frame:#x}");
+            assert!(matches!(ending_with(&memory, BASE, rip, RSP, 0, 0x2c, Some(MODULE)), Some(Ending::Unwound(_))));
+            // No module named: the run ends there, as before.
+            assert!(ending_with(&memory, BASE, rip, RSP, 0, 0x2c, None).is_none(), "{frame:#x}");
+        }
+        // The calls made straight by the game still end with a module named.
+        let direct = Synthetic::of_a_call(BASE, RSP, THREAD, 3, TLS, 5);
+        assert!(call_end_with(&direct, BASE, rip, RSP, 0, 0x2c, Some(MODULE)).is_some());
+    }
+
+    #[test]
+    fn anything_but_that_modules_jump_and_frame_is_left_to_end_the_run() {
+        let rip = BASE + 0x3de5030;
+        let ends = |memory: &Synthetic, module| ending_with(memory, BASE, rip, RSP, 0, 0x2c, module).is_some();
+        assert!(ends(&detoured(0x98), Some(MODULE)));
+        // Another module named: neither the jump's target nor the return address is in it.
+        assert!(!ends(&detoured(0x98), Some((0x7ffd_2000_0000, 0x7ffd_2040_0000))));
+        // The entry as the title has it, or another kind of jump.
+        let mut memory = detoured(0x98);
+        memory.set(BASE + script::ENTRY, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55]);
+        assert!(!ends(&memory, Some(MODULE)));
+        let mut memory = detoured(0x98);
+        memory.set(BASE + script::ENTRY, &[0xe9, 0, 0, 0, 0, 0x90]);
+        assert!(!ends(&memory, Some(MODULE)));
+        // The jump into another module.
+        let mut memory = detoured(0x98);
+        let mut entry = DETOUR_JUMP.to_vec();
+        entry.extend_from_slice(&0x7ffd_2000_0000usize.to_le_bytes());
+        memory.set(BASE + script::ENTRY, &entry);
+        assert!(!ends(&memory, Some(MODULE)));
+        // The interpreter's return address outside the module.
+        let mut memory = detoured(0x98);
+        memory.set(RSP + script::RETURN_SLOT, &(MODULE.1 + 8).to_le_bytes());
+        assert!(!ends(&memory, Some(MODULE)));
+        // The game's frame too far up, or its wrapper's return not at its distance.
+        assert!(!ends(&detoured(DETOUR_FRAME_MOST), Some(MODULE)));
+        let mut memory = detoured(0x98);
+        let game = RSP + script::RETURN_SLOT + 8 + 0x98;
+        memory.set(game + script::WRAPPER_SLOT - script::RETURN_SLOT, &0usize.to_le_bytes());
+        memory.set(game + script::WRAPPER_SLOT - script::RETURN_SLOT + 8, &(BASE + script::WRAPPER_RETURN).to_le_bytes());
+        assert!(!ends(&memory, Some(MODULE)));
+    }
+
+    #[test]
+    fn the_jump_at_the_entry_is_told_by_its_target() {
+        let memory = detoured(0x98);
+        assert_eq!(detour_at(&memory, BASE, Some(MODULE)), Some(true));
+        assert_eq!(detour_at(&memory, BASE, Some((0x7ffd_2000_0000, 0x7ffd_2040_0000))), Some(false));
+        assert_eq!(detour_at(&memory, BASE, None), Some(false));
+        let plain = Synthetic::of_a_call(BASE, RSP, THREAD, 3, TLS, 5);
+        assert_eq!(detour_at(&plain, BASE, Some(MODULE)), None, "nothing at the entry");
     }
 
     #[test]

@@ -164,22 +164,17 @@ impl Recorder {
         let screen = (presents - presents0) as f64 / secs;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, _, amd, streamline) = super::perf::generation();
+        let (each, _, _, streamline) = super::perf::generation();
         let (_, height) = output();
         Snapshot {
             playtime: super::perf::playtime_line(),
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
-            generation: (times, amd),
-            // (Through Streamline our presents are the title's: the generated ones are its own.)
-            screen_fps: if times > 1 && streamline {
-                title * f64::from(times)
-            } else if times > 1 {
-                screen
-            } else {
-                title
-            },
+            // The pictures the screen shows, counted as the medium panel does (through Streamline
+            // our presents are the title's: the generated ones are its own; under AMD's swap chain
+            // too, which adds them).
+            shown: super::perf::shown_rate(super::perf::Counted::now(streamline), each, (title > 0.0).then_some(title), Some(screen)),
             counted: lows.is_some(),
             // (For the line under the figures: copied twice a second, a few hundred bytes.)
             times: self.minute.range(self.minute.len().saturating_sub(small::FRAMES)..).map(|f| f.1).collect(),
@@ -562,8 +557,7 @@ mod tests {
                 fps: 60.0,
                 frame_ms: 16.7,
                 low1_fps: 56.0,
-                generation: (2, false),
-                screen_fps: 120.0,
+                shown: Some(120.0),
                 counted: true,
                 times: (0..small::FRAMES).map(|i| 16.7 + (i % 7) as f32 * 0.3).collect(),
                 height: h,

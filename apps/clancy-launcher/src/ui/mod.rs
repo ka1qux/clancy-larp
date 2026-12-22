@@ -14,7 +14,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{cachesize, caps, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
+use crate::{bench, cachesize, caps, pagefile, modstore, neural, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
 
 mod brand;
 mod theme;
@@ -24,10 +24,12 @@ mod page_game;
 mod page_display;
 mod page_quality;
 mod page_performance;
+mod page_bench;
 mod page_controls;
 mod page_options;
 mod page_saves;
 mod page_mods;
+mod page_modstore;
 mod page_support;
 mod page_settings;
 mod page_supporters;
@@ -77,12 +79,16 @@ const PART_MORE: usize = 3;
 const PART_GENERAL: usize = 0;
 const PART_KEYS: usize = 1;
 const PART_GAMEPAD: usize = 2;
+const PART_INSTALLED: usize = 0;
+const PART_CATALOG: usize = 1;
+const PART_EXTRAS: usize = 2;
 
 /// The names (text keys) of a page's sub-tabs, in order; none for a page without.
 fn parts_of(page: usize) -> &'static [&'static str] {
     match page {
         GRAPHICS => &["part_image", "part_upscaling", "part_quality", "part_f10"],
         CONTROLS => &["part_general", "part_keys", "part_gamepad"],
+        MODS => &["part_installed", "part_catalog", "part_extras"],
         _ => &[],
     }
 }
@@ -147,6 +153,15 @@ enum Work {
     /// A save of another console looked at (`false`), or brought into the game's saves (`true`)
     /// ([`saveimport`]).
     ConsoleSave(PathBuf, bool),
+    /// Mods of the catalogue installed together (those a mod needs first) ([`modstore`]).
+    ModInstall(Vec<modstore::Entry>),
+    /// Mods of the catalogue taken out (their ids: VISE with the mods on it).
+    ModRemove(Vec<String>),
+    /// Neural rendering made ready ([`neural::prepare`]): its runtime, then its model from NVIDIA's
+    /// file picked by the player, or found in the games here.
+    Neural(Option<PathBuf>),
+    /// Neural rendering's files taken out (`bin\nr`).
+    NeuralRemove,
 }
 
 struct Task {
@@ -158,8 +173,8 @@ struct Task {
 /// What an answer leads to.
 enum Then {
     Nothing,
-    /// The DLLs of a new folder.
-    Deps(Vec<deps::Set>),
+    /// The DLLs PLAY lacked, from its question: once here, playing is offered (never started by itself).
+    DepsForPlay(Vec<deps::Set>),
     /// The saves of a folder beside, copied in (`Some`) or declined.
     Saves(Option<PathBuf>),
     /// The saves of a folder chosen on the Saves page (a [`play::saves_source`]) put in place
@@ -167,6 +182,18 @@ enum Then {
     ImportSaves(PathBuf),
     /// A save of another console, looked at and wanted ([`App::console_save`]).
     ConsoleSave(PathBuf),
+    /// Mods of the catalogue installed, the player having been told what they are.
+    ModInstall(Vec<modstore::Entry>),
+    /// Mods of the catalogue taken out, the player having been told which (VISE and those on it).
+    ModRemove(Vec<String>),
+    /// Neural rendering made ready, the player having been told what it is (NVIDIA's file picked).
+    Neural(Option<PathBuf>),
+    /// Neural rendering's files taken out.
+    NeuralRemove,
+    /// NVIDIA's file picked by the player (none was found in the games here).
+    NeuralPick,
+    /// Neural rendering's row turned back off (its question declined).
+    NeuralOff,
     /// The title's data copied from the folder used before into the one chosen for it, which
     /// has none (the Saves page's data folder).
     CopyData(PathBuf, PathBuf),
@@ -213,6 +240,10 @@ enum Then {
     CancelClose,
     /// The window closed in the middle of a swap (the next start puts the folder right).
     ForceClose,
+    /// The page file to set, said with its drive and sizes first ([`pagefile`]).
+    PageFile,
+    /// That page file written by Windows' `reg.exe` run as Administrator, then read back.
+    PageFileApply(pagefile::Plan),
     /// Windows' Performance Options opened (its Advanced tab has the page file).
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (Graphics).
@@ -264,8 +295,30 @@ struct Reco {
     notes: String,
 }
 
+/// An FSR mode's words for Intel's upscaler in the same mode, said to be experimental: "FSR
+/// Quality (67%)" is "XeSS Quality (67%, experimental)".
+fn xess_label(fsr: &str, experimental: &str) -> String {
+    let named = fsr.replacen("FSR", "XeSS", 1);
+    if let Some(open) = named.strip_suffix(')') {
+        format!("{open}, {experimental})")
+    } else if let Some(open) = named.strip_suffix('）') {
+        format!("{open}，{experimental}）")
+    } else {
+        format!("{named} ({experimental})")
+    }
+}
+
 /// The changes `ours` (the launcher's) then `game` (the game's own) that `keep` leaves ticked:
 /// the boxes stand in that order.
+/// A first start (no suggestion seen) on an NVIDIA card with the upscaler still the default,
+/// FSR's anti-aliasing at native size: the card maker's own in its place, DLAA on an RTX, the
+/// game's own on another. FSR is never left on an NVIDIA card by the launcher itself.
+fn first_upscaler(s: &mut Settings, gpu: &str) {
+    if s.get("reco_version").is_empty() && Some(s.get("upscaler")) == crate::settings::default_of("upscaler") && gpu.to_ascii_uppercase().contains("NVIDIA") {
+        s.set("upscaler", system::card_upscaler(gpu, "native"));
+    }
+}
+
 fn picked<A, B>(ours: Vec<A>, game: Vec<B>, keep: &[bool]) -> (Vec<A>, Vec<B>) {
     let n = ours.len();
     let ours = ours.into_iter().enumerate().filter(|(i, _)| keep.get(*i).copied().unwrap_or(true)).map(|(_, x)| x).collect();
@@ -333,6 +386,19 @@ pub struct App {
     /// The mods' list and what is installed for frame generation, read when a page that shows them
     /// (Mods, Graphics' upscaling) is shown (again after a change or Refresh).
     mods_view: Option<ModsView>,
+    /// The page file's Administrator run (`reg.exe`), how it ended.
+    pagefile_rx: Option<Receiver<pagefile::Outcome>>,
+    /// The new version's zip size being asked for its clean update's question.
+    clean_size_rx: Option<Receiver<(Release, u64)>>,
+    /// Neural rendering's files here (read on a thread), that read under way, and its row to be turned
+    /// back off (its question declined).
+    neural: (Option<neural::State>, Option<Receiver<neural::State>>, bool),
+    /// NVIDIA's file being picked by the player.
+    neural_pick_rx: Option<Receiver<Option<PathBuf>>>,
+    /// The Mods page's catalogue of the community's mods.
+    mcat: page_modstore::ModStoreView,
+    /// The Mods page was opened this session (its first opening chose its sub-tab).
+    mods_opened: bool,
     /// The Game options page: what it shows, and the catalogue being asked for.
     opts: OptionsView,
     /// When this folder's running game was last looked for, and its processes (PLAY becomes
@@ -345,6 +411,11 @@ pub struct App {
     /// few seconds old, as the game may have crashed since the page was first shown (#1163: the
     /// report of a crash of the day before was opened with five newer ones in the log).
     last_crash: Option<(std::time::Instant, Option<services::Crash>)>,
+    /// What the last game's `play.log` said of Intel's upscaler, and when it was read and the
+    /// log's time then: read again when the log changed, at most every ten seconds.
+    xess_seen: Option<(std::time::Instant, Option<std::time::SystemTime>, Option<services::XessSeen>)>,
+    /// The Performance page's benchmark: a run under way, and the last one's outcome.
+    bench: page_bench::BenchView,
     /// The supporters' running line of the side bar (empty: none to show), and the list being
     /// fetched (on a thread of its own, once, beside the update check).
     donors: (Vec<donors::Donor>, Option<Receiver<Vec<donors::Donor>>>),
@@ -368,13 +439,19 @@ pub struct App {
     /// The suggestion for this PC waiting on Home's block (D1: offered there, not asked at the
     /// start): how many of its lines would change something.
     reco_offer: Option<usize>,
+    /// The DLLs being fetched were PLAY's: playing is offered once they are here.
+    play_after_deps: bool,
+    /// Virtual memory, looked at every few seconds (`poll`): when, the check's words, whether PLAY is
+    /// refused and how much Windows can commit (GB), and whether a page file set here waits for a restart.
+    memory: (Option<std::time::Instant>, Option<(String, bool, f64)>, bool),
+    /// What was found at the start (saves in another folder, the last crash): cards on Home, not
+    /// questions before the window is seen.
+    notices: Vec<Notice>,
     /// Home's Status group open, and to be scrolled to once (the footer's "Missing" clicked).
     status_open: bool,
     status_scroll: bool,
     /// The frame rate's "Other" chosen: its number field shown, whatever the number.
     rate_other: bool,
-    /// Windows shows animations: the supporters' list may move.
-    motion: bool,
     /// The page and the sub-tab of this visit, and the notes shown in a box on it because it is their
     /// first (kept in `notes_seen` at once, still boxed until the page is left).
     visit: ((usize, usize), Vec<&'static str>),
@@ -451,6 +528,8 @@ enum Fix {
     Get(deps::Set),
     /// The game folder picked.
     Browse,
+    /// The page file set (its drive and sizes said first).
+    PageFile,
     /// Home's Status group, open.
     Home,
 }
@@ -497,8 +576,9 @@ struct StatusRow {
 }
 
 /// The DLLs a folder without the Agility SDK is offered at once (Home's block, PLAY): the SDK,
-/// FSR and, on an NVIDIA card, DLSS, each where it is not here yet.
-fn deps_bundle(agility: bool, fsr: bool, dlss_all: bool, nvidia: bool) -> Vec<deps::Set> {
+/// FSR, on an NVIDIA card DLSS, and Intel's XeSS last (its frame generation, on any card: the
+/// owner's), each where it is not here yet. Fetched in this order ([`fetch_sets`]).
+fn deps_bundle(agility: bool, fsr: bool, xess: bool, dlss_all: bool, nvidia: bool) -> Vec<deps::Set> {
     let mut sets = Vec::new();
     if !agility {
         sets.push(deps::Set::Agility);
@@ -509,7 +589,39 @@ fn deps_bundle(agility: bool, fsr: bool, dlss_all: bool, nvidia: bool) -> Vec<de
     if nvidia && !dlss_all {
         sets.push(deps::Set::Dlss);
     }
+    if !xess {
+        sets.push(deps::Set::Xess);
+    }
     sets
+}
+
+/// `sets` fetched in their order by `install`: the lines of what was done. The Agility SDK, without
+/// which the game does not start, stops the rest where it fails (an error, with what was done before
+/// it); another's failure (FSR, DLSS, XeSS) is said among the lines and the rest goes on, so PLAY
+/// still has what it needs. Where none was fetched (one file asked, or every one failing) it is an
+/// error: "downloaded and checked" is said only of something that was.
+fn fetch_sets(sets: &[deps::Set], mut install: impl FnMut(deps::Set) -> anyhow::Result<Vec<String>>, told: impl Fn(anyhow::Error) -> String, not_fetched: &str) -> Result<Vec<String>, String> {
+    let (mut lines, mut failed, mut got) = (Vec::new(), Vec::new(), false);
+    for &set in sets {
+        match install(set) {
+            Ok(mut done) => {
+                got = true;
+                lines.append(&mut done);
+            }
+            Err(e) if set == deps::Set::Agility => {
+                return Err(format!("{}{}", lines.iter().map(|l| format!("{l}\n")).collect::<String>(), told(e)));
+            }
+            Err(e) => {
+                let said = told(e);
+                lines.push(format!("{not_fetched} {said}"));
+                failed.push(said);
+            }
+        }
+    }
+    if !got && !failed.is_empty() {
+        return Err(failed.join("\n"));
+    }
+    Ok(lines)
 }
 
 /// What PLAY waiting for DLSS INT8's files does at a look ([`App::poll`]).
@@ -644,16 +756,27 @@ struct PrepView {
 
 /// The first of what PLAY needs that is missing (its status row's key), as the footer names it:
 /// the layer, the Agility SDK, the game's folder.
-fn first_missing(layer: bool, agility: bool, game: bool) -> Option<&'static str> {
+fn first_missing(layer: bool, game: bool, memory: bool, agility: bool) -> Option<&'static str> {
+    // PLAY's own order: the layer, the game's folder, virtual memory, then the files it fetches.
     if !layer {
         Some("st_layer")
-    } else if !agility {
-        Some("st_agility")
     } else if !game {
         Some("st_game")
+    } else if !memory {
+        Some("st_memory")
+    } else if !agility {
+        Some("st_agility")
     } else {
         None
     }
+}
+
+/// What was found at the start, a card on Home with its two answers.
+enum Notice {
+    /// Saves in another Clancy folder beside this one: its words and that folder.
+    Saves(String, PathBuf),
+    /// The game closed with an error last time: its words, the crash and when.
+    Crash(String, services::Crash, String),
 }
 
 /// Enter pressed (no modifier) for PLAY: not while egui has a widget in the keyboard's focus
@@ -714,10 +837,14 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(system::hardware(layer.as_ref()));
         });
-        let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg(), system::animations_on());
+        let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg());
         app.take_f10_changes();
         app.load_caps();
         app.load_shader_key();
+        // Opened on Mods (its last page, or asked): its sub-tab chosen as a first opening chooses it.
+        if app.page == MODS {
+            app.first_mods_tab();
+        }
         app
     }
 
@@ -738,10 +865,13 @@ impl App {
     }
 
     /// The window's state for `root`, the hardware coming from `hw_rx`.
-    fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool, motion: bool) -> App {
+    fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool) -> App {
         let mut s = Settings::load(&root.ini());
         root.with_data(s.get("data_dir"));
         play::turn_weather_on_once(&mut s, root.layer.as_ref(), &root.ini());
+        play::distances_back_once(&mut s, root.layer.as_ref(), &root.ini());
+        play::effects_back_once(&mut s, root.layer.as_ref(), &root.ini());
+        play::store_on_once(&mut s, &root.ini());
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
         let last = s.get("last_tab");
         let last = pages::page_of_old(last).unwrap_or(last);
@@ -771,10 +901,18 @@ impl App {
             power: (None, None),
             rtss: (None, false),
             mods_view: None,
+            pagefile_rx: None,
+            clean_size_rx: None,
+            neural: (None, None, false),
+            neural_pick_rx: None,
+            mcat: page_modstore::ModStoreView::default(),
+            mods_opened: false,
             opts: OptionsView::default(),
             running: (None, Vec::new()),
             tdr: (None, None),
             last_crash: None,
+            xess_seen: None,
+            bench: page_bench::BenchView::default(),
             donors: (Vec::new(), None),
             preparing: None,
             prep: PrepView::default(),
@@ -785,10 +923,12 @@ impl App {
             key_wait: None,
             key_note: String::new(),
             reco_offer: None,
+            play_after_deps: false,
+            memory: (None, None, false),
+            notices: Vec::new(),
             status_open: false,
             status_scroll: false,
             rate_other: false,
-            motion,
             visit: ((page, 0), Vec::new()),
             search: Search::default(),
             changed: ChangedView::default(),
@@ -824,6 +964,10 @@ impl App {
     }
 
     /// Whether this folder's `clancy.exe` has `name` (version 1 or newer); not while it has not said.
+    pub(super) fn has_cap_at(&self, name: &str, version: u32) -> bool {
+        self.caps.as_ref().is_some_and(|c| c.has(name, version))
+    }
+
     pub(super) fn has_cap(&self, name: &str) -> bool {
         self.caps.as_ref().is_some_and(|c| c.has(name, 1))
     }
@@ -882,13 +1026,79 @@ impl App {
 
     /// A folder or a file dialog is open (on a thread of its own): only one at a time.
     fn picking(&self) -> bool {
-        self.folder_rx.is_some() || self.settings_rx.is_some()
+        self.folder_rx.is_some() || self.settings_rx.is_some() || self.neural_pick_rx.is_some()
+    }
+
+    /// Neural rendering's files here, read on a thread where not yet (and again after its work).
+    pub(super) fn neural_state(&mut self) -> Option<neural::State> {
+        if let Some(rx) = &self.neural.1
+            && let Ok(s) = rx.try_recv()
+        {
+            self.neural.0 = Some(s);
+            self.neural.1 = None;
+        }
+        if self.neural.0.is_none() && self.neural.1.is_none() && self.task.is_none() {
+            let bin = self.root.layer.as_ref().map(|l| l.bin.clone())?;
+            if cfg!(test) {
+                self.neural.0 = Some(neural::state(&bin));
+            } else {
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(neural::state(&bin));
+                });
+                self.neural.1 = Some(rx);
+            }
+        }
+        self.neural.0
+    }
+
+    /// NVIDIA's file picked by the player (a thread of its own), then made ready from it.
+    fn pick_nvidia_file(&mut self) {
+        if self.picking() {
+            return;
+        }
+        let title = self.t("nr_pick_title").to_owned();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(paths::pick_nvidia_file(&title));
+        });
+        self.neural_pick_rx = Some(rx);
+    }
+
+    fn poll_neural_pick(&mut self) {
+        let Some(rx) = &self.neural_pick_rx else { return };
+        let Ok(picked) = rx.try_recv() else { return };
+        self.neural_pick_rx = None;
+        if let Some(path) = picked {
+            self.neural_work(Work::Neural(Some(path)));
+        }
+    }
+
+    /// Neural rendering's files installed or removed: never with the game open (it holds `bin\nr`,
+    /// and the folder would be left half done).
+    fn neural_work(&mut self, work: Work) {
+        if self.game_running_here() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+        } else {
+            self.start_task(work);
+        }
+    }
+
+    /// Neural rendering's question before anything is fetched: what it is, whose, what it costs; its
+    /// yes "Download and prepare", its no turns the row back off; Enter is not its yes.
+    pub(super) fn ask_neural(&mut self) {
+        let labels = (self.t("b_nr_prepare"), self.t("b_cancel"));
+        self.ask_careful(self.t("m_nr_ask"), "", Kind::Question, Then::Neural(None));
+        if let Some(d) = self.dialogs.back_mut() {
+            d.no = Then::NeuralOff;
+            d.labels = Some(labels);
+        }
     }
 
     /// The DLLs this folder is offered at once ([`deps_bundle`]).
     fn missing_sets(&self) -> Vec<deps::Set> {
         let l = self.root.layer.as_ref();
-        deps_bundle(play::has_agility(l), play::has_fsr(l), play::has_dlss_all(l), self.has_nvidia)
+        deps_bundle(play::has_agility(l), play::has_fsr(l), play::has_xess(l), play::has_dlss_all(l), self.has_nvidia)
     }
 
     /// A row's or a block's fix, done.
@@ -900,6 +1110,7 @@ impl App {
                 }
             }
             Fix::Browse => self.browse_game_dir(),
+            Fix::PageFile => self.ask_pagefile(),
             Fix::Home => {
                 self.page = HOME;
                 self.status_open = true;
@@ -960,7 +1171,7 @@ impl App {
         matches!(self.lang, Lang::ZhCn | Lang::ZhTw)
     }
 
-    fn lang_of(code: &str) -> Lang {
+    pub(crate) fn lang_of(code: &str) -> Lang {
         Lang::from_code(code).unwrap_or_else(|| {
             use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
             // SAFETY: a plain query.
@@ -984,6 +1195,70 @@ impl App {
             self.say(fmt(self.t("m_choices_not_saved"), &[&ini.display().to_string(), &e.to_string()]), Kind::Warning);
         }
         self.saved = self.s.clone();
+    }
+
+    /// The page file the launcher would set, said (its drive, its sizes, the restart), or why none.
+    fn ask_pagefile(&mut self) {
+        let (ram, _) = system::memory();
+        let ram_gb = ram as f64 / f64::from(1u32 << 30);
+        let system_drive = pagefile::system_drive();
+        match pagefile::plan(ram_gb, &system_drive, &pagefile::fixed_drives()) {
+            Some(plan) => {
+                let gb = |mb: u64| (mb / 1024).to_string();
+                let mut words = fmt(self.t("m_pagefile_ask"), &[&plan.drive, &gb(plan.min_mb), &gb(plan.max_mb)]);
+                // Elsewhere than the system drive: it keeps a small one, said.
+                if pagefile::keeps_system(&plan, &system_drive) {
+                    words = format!("{words}\n\n{}", fmt(self.t("m_pagefile_keep_system"), &[&system_drive]));
+                }
+                let labels = (self.t("b_pagefile_apply"), self.t("b_cancel"));
+                self.ask(words, Kind::Question, Then::PageFileApply(plan));
+                if let Some(d) = self.dialogs.back_mut() {
+                    d.labels = Some(labels);
+                }
+            }
+            None => self.say(fmt(self.t("m_pagefile_no_space"), &[&pagefile::room_needed(ram_gb).ceil().to_string()]), Kind::Warning),
+        }
+    }
+
+    /// The page file written by Windows' `reg.exe` run as Administrator (Windows asks first), on a
+    /// thread: the drive's room looked at again, and the value made here from what the registry has now.
+    fn apply_pagefile(&mut self, plan: &pagefile::Plan) {
+        if self.pagefile_rx.is_some() {
+            return;
+        }
+        let (ram, _) = system::memory();
+        let ram_gb = ram as f64 / f64::from(1u32 << 30);
+        if !pagefile::still_fits(plan, ram_gb, &pagefile::fixed_drives()) {
+            self.say(fmt(self.t("m_pagefile_no_space"), &[&pagefile::room_needed(ram_gb).ceil().to_string()]), Kind::Warning);
+            return;
+        }
+        // Not read: nothing written (written from nothing, the other drives' page files would be lost).
+        let Some(existing) = system::reg_multi(pagefile::KEY, "PagingFiles") else {
+            self.say(fmt(self.t("m_pagefile_failed"), &["13"]), Kind::Warning);
+            return;
+        };
+        let entries = pagefile::new_entries(&existing, plan, &pagefile::system_drive());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(pagefile::write(&entries));
+        });
+        self.pagefile_rx = Some(rx);
+    }
+
+    /// The Administrator run's end: set (a restart said, never made), declined, or failed (nothing changed).
+    fn poll_pagefile(&mut self) {
+        let Some(rx) = &self.pagefile_rx else { return };
+        let Ok(outcome) = rx.try_recv() else { return };
+        self.pagefile_rx = None;
+        match outcome {
+            pagefile::Outcome::Set => {
+                pagefile::mark_restart(&self.root.dir);
+                self.say(self.t("m_pagefile_done"), Kind::Info);
+            }
+            pagefile::Outcome::Declined => self.say(self.t("m_pagefile_declined"), Kind::Warning),
+            pagefile::Outcome::Unconfirmed => self.say(self.t("m_pagefile_unconfirmed"), Kind::Warning),
+            pagefile::Outcome::Failed(code) => self.say(fmt(self.t("m_pagefile_failed"), &[&code.to_string()]), Kind::Warning),
+        }
     }
 
     /// A note (OK) shown after the ones before it.
@@ -1187,11 +1462,20 @@ impl App {
     fn run(&mut self, then: Then, ctx: &egui::Context) {
         match then {
             Then::Nothing => {}
-            Then::Deps(sets) => self.start_task(Work::Deps(sets)),
+            Then::DepsForPlay(sets) => {
+                self.play_after_deps = true;
+                self.start_task(Work::Deps(sets));
+            }
             Then::Saves(None) => self.s.set("saves_import", "declined"),
             Then::Saves(Some(folder)) => self.import_saves(&folder),
             Then::ImportSaves(from) => self.replace_saves(&from),
             Then::ConsoleSave(from) => self.console_save(from, true),
+            Then::ModInstall(entries) => self.mod_work(Work::ModInstall(entries)),
+            Then::ModRemove(ids) => self.mod_work(Work::ModRemove(ids)),
+            Then::Neural(dll) => self.neural_work(Work::Neural(dll)),
+            Then::NeuralRemove => self.neural_work(Work::NeuralRemove),
+            Then::NeuralPick => self.pick_nvidia_file(),
+            Then::NeuralOff => self.neural.2 = true,
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
             Then::Reco(changes, game) => {
@@ -1338,6 +1622,8 @@ impl App {
             Then::VirtualMemory => {
                 let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
             }
+            Then::PageFile => self.ask_pagefile(),
+            Then::PageFileApply(plan) => self.apply_pagefile(&plan),
             Then::OptiScaler(part) => {
                 if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
@@ -1398,7 +1684,59 @@ impl App {
 
     fn ok(&self) -> bool {
         let layer = self.root.layer.as_ref();
-        layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok
+        layer.is_some() && play::has_agility(layer) && self.game_state() == GameExe::Ok && !self.memory_blocks()
+    }
+
+    /// Whether PLAY is refused for too little virtual memory (its check on).
+    fn memory_blocks(&self) -> bool {
+        self.s.on("memory_check") && self.memory.1.as_ref().is_some_and(|m| m.1)
+    }
+
+    /// Virtual memory looked at again where it was not for 5 seconds (registry and disks: not each frame).
+    fn poll_memory(&mut self) {
+        if cfg!(test) || self.memory.0.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        self.memory = (Some(std::time::Instant::now()), system::memory_check(self.lang), pagefile::restart_pending(&self.root.dir));
+    }
+
+    /// This folder's game already open: closing it asked, its yes "Close the game" and never Enter (the
+    /// Enter that pressed PLAY, in this frame or a later one, must not close a game with its progress).
+    fn ask_end_running(&mut self, here: Vec<u32>) {
+        self.ask_verb(self.t("m_running_here"), "b_end_now", Then::EndGame(here));
+        if let Some(d) = self.dialogs.back_mut() {
+            d.kind = Kind::Warning;
+        }
+    }
+
+    /// The saves of another folder copied here, from Home's card: looked at again first, and where this
+    /// folder has saves by now (the game played meanwhile), asked before they are replaced (the copy
+    /// writes over them).
+    fn copy_saves_from(&mut self, folder: PathBuf) {
+        let here = self.root.layer.as_ref().map_or(0, |l| services::saves_in(&l.data).0);
+        if here > 0 {
+            // Replaced as the Saves page replaces them ([`App::replace_saves`]): these backed up first,
+            // never copied over.
+            let Some((_, data)) = self.title_data() else { return };
+            let title = data.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let Some(from) = play::saves_source(&folder, &title) else {
+                self.say(fmt(self.t("m_saves_failed"), &[&folder.display().to_string()]), Kind::Warning);
+                return;
+            };
+            self.ask_verb(fmt(self.t("m_saves_now_here"), &[&here.to_string()]), "b_replace", Then::ImportSaves(from));
+        } else {
+            self.import_saves(&folder);
+        }
+    }
+
+    /// A question whose yes undoes something (closes the game, deletes, resets): its yes says what it
+    /// does (`verb`), its other button Cancel, and Enter is not its yes.
+    fn ask_verb(&mut self, text: impl Into<String>, verb: &str, yes: Then) {
+        let labels = (self.t(verb), self.t("b_cancel"));
+        self.ask_careful(text, "", Kind::Question, yes);
+        if let Some(d) = self.dialogs.back_mut() {
+            d.labels = Some(labels);
+        }
     }
 
     /// A look for a newer version, on a thread of its own; `asked`: the player asked for it.
@@ -1502,7 +1840,7 @@ impl App {
         }
         let Some((folder, count, newest)) = services::other_saves(&self.root) else { return };
         let ask = fmt(self.t("m_saves_found"), &[&folder.display().to_string(), &count.to_string(), &paths::local_time(newest)]);
-        self.ask_or(ask, Kind::Question, Then::Saves(Some(folder)), Then::Saves(None));
+        self.notices.push(Notice::Saves(ask, folder));
     }
 
     /// Whether the saves may be touched now: not with the game open, nor while a task works (it may be
@@ -1672,7 +2010,7 @@ impl App {
         }
         let when = paths::local_time(crash.when);
         let ask = format!("{}\n\n{}", fmt(self.t("m_crash_found"), &[&when, &what]), self.t(services::crash_hint(&crash.what)));
-        self.ask(ask, Kind::Warning, Then::Report(crash, when));
+        self.notices.push(Notice::Crash(ask, crash, when));
     }
 
     fn report(&mut self, crash: &services::Crash, when: &str) {
@@ -2021,6 +2359,8 @@ impl App {
                     .collect()
             }
             "frame_rate" => ["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
+            "bench_scene" => vec![("default".into(), t("v_scene_default")), ("save".into(), t("v_scene_save"))],
+            "bench_target" => bench::TARGETS.iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
             "upscaler" => {
                 let mut v = Vec::new();
                 if self.has_nvidia {
@@ -2029,9 +2369,21 @@ impl App {
                         v.push((format!("dlss {m}"), self.t(&key).to_owned()));
                     }
                 }
-                for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
-                    let key = format!("v_fsr_{}", m.replace(' ', "_"));
-                    v.push((format!("fsr {m}"), self.t(&key).to_owned()));
+                // FSR is never offered on an NVIDIA card: only its RTX cards are supported, and
+                // DLSS is theirs (a choice of FSR made before runs as DLSS, `play::menu_choices`).
+                if !self.has_nvidia {
+                    for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
+                        let key = format!("v_fsr_{}", m.replace(' ', "_"));
+                        v.push((format!("fsr {m}"), self.t(&key).to_owned()));
+                    }
+                }
+                // Intel's upscaler, where this clancy.exe has it: experimental, on any card, never
+                // the default nor a recommendation (its library is fetched when picked).
+                if self.has_cap(caps::XESS_SR) {
+                    for m in ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"] {
+                        let key = format!("v_fsr_{}", m.replace(' ', "_"));
+                        v.push((format!("xess {m}"), xess_label(self.t(&key), self.t("v_experimental"))));
+                    }
                 }
                 v.push(("game taa".into(), t("v_game_taa")));
                 v
@@ -2052,13 +2404,16 @@ impl App {
             }
             "fg_backend" => vec![("ngx".into(), t("v_fg_clancy")), ("streamline".into(), "NVIDIA Streamline".into())],
             "frame_generation" => {
-                let mut v = vec![
-                    ("off".to_owned(), t("v_off_f")),
-                    ("fsr 2x".to_owned(), "FSR 2×".to_owned()),
+                let mut v = vec![("off".to_owned(), t("v_off_f"))];
+                // FSR's frame generation not on an NVIDIA card either (off there, `play::menu_choices`).
+                if !self.has_nvidia {
+                    v.push(("fsr 2x".to_owned(), "FSR 2×".to_owned()));
+                }
+                v.extend([
                     ("mvfg 2x".to_owned(), "MVFG 2×".to_owned()),
                     ("mvfg 3x".to_owned(), "MVFG 3×".to_owned()),
                     ("mvfg 4x".to_owned(), "MVFG 4×".to_owned()),
-                ];
+                ]);
                 // On RTX 40 and 50 cards NVIDIA's own frame generation is the recommended one (it
                 // runs on their hardware); Intel XeSS on every other card (1.7.2).
                 let rtx = self.hw.as_ref().and_then(|h| system::rtx_series(&h.gpu)).unwrap_or(0);
@@ -2148,6 +2503,11 @@ impl App {
     /// on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         let Some(layer) = self.root.layer.clone() else { return };
+        // A benchmark runs the game: nothing else starts until it ends.
+        if self.benchmarking() {
+            self.say(self.t("m_bench_running"), Kind::Warning);
+            return;
+        }
         // Clancy's keys being written: the game reads the file as it starts.
         if self.keys.write.is_some() {
             return;
@@ -2212,15 +2572,25 @@ impl App {
         }
         if from <= 1
             && self.s.on("memory_check")
-            && let Some((w, block)) = system::memory_check(self.lang)
+            && let Some((w, block, _)) = system::memory_check(self.lang)
         {
             // Under 32 GB the game runs out of memory for sure: not started; Windows' page file
             // settings offered (Support, Memory check turns the check off).
             if block {
-                self.ask(w, Kind::Error, Then::VirtualMemory);
+                // Set by the launcher (with Windows' Administrator question), or by hand in Windows.
+                self.ask_or(w, Kind::Error, Then::PageFile, Then::VirtualMemory);
+                if let Some(d) = self.dialogs.back_mut() {
+                    d.labels = Some((text(self.lang, "b_pagefile_fix"), text(self.lang, "b_pagefile_windows")));
+                }
             } else {
                 self.ask(w, Kind::Warning, Then::Play(2));
             }
+            return;
+        }
+        // The page file set from here, Windows not restarted since: it is not in use yet (the check
+        // above reads what is set), said at each PLAY until the restart.
+        if from <= 1 && self.s.on("memory_check") && pagefile::restart_pending(&self.root.dir) {
+            self.ask(self.t("m_pagefile_restart"), Kind::Warning, Then::Play(2));
             return;
         }
         // No Agility SDK: the game cannot make its device. The one question about the DLLs
@@ -2230,7 +2600,7 @@ impl App {
             self.page = HOME;
             self.status_open = true;
             let sets = self.missing_sets();
-            self.ask_detail(self.t("m_deps_first"), self.t("m_deps_first_detail"), Kind::Question, Then::Deps(sets));
+            self.ask_detail(self.t("m_deps_first"), self.t("m_deps_first_detail"), Kind::Question, Then::DepsForPlay(sets));
             return;
         }
         // This folder's game only: one started from another folder runs on its own files, and
@@ -2238,7 +2608,7 @@ impl App {
         if from <= 3 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
-                self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                self.ask_end_running(here);
                 return;
             }
         }
@@ -2295,7 +2665,7 @@ impl App {
         if from >= 8 {
             let here = paths::game_processes_of(&layer.exe);
             if !here.is_empty() {
-                self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                self.ask_end_running(here);
                 return;
             }
         }
@@ -2347,6 +2717,10 @@ impl App {
     /// Performance's and Home's Prepare: the game started only to make the shaders earlier games used
     /// ([`play::prepare`]), when there is a list of them and the game is not running.
     fn prepare_shaders(&mut self) {
+        if self.benchmarking() {
+            self.say(self.t("m_bench_running"), Kind::Warning);
+            return;
+        }
         self.begin_prepare(false);
     }
 
@@ -2354,6 +2728,11 @@ impl App {
     /// game started once it has ended): never with this folder's game open, nor without a list of
     /// pipelines. Whether it started.
     fn begin_prepare(&mut self, then_play: bool) -> bool {
+        // A benchmark runs the game (or fetches its scene): nothing else starts until it ends.
+        if self.benchmarking() {
+            self.say(self.t("m_bench_running"), Kind::Warning);
+            return false;
+        }
         // A PLAY waiting for DLSS INT8's files is given up: this runs the game instead.
         self.int8_wait = false;
         if self.preparing.is_some() {
@@ -2666,19 +3045,9 @@ impl App {
         match &work {
             Work::Deps(sets) => {
                 let sets = sets.clone();
+                let not_fetched = self.t("deps_not_fetched").to_owned();
                 std::thread::spawn(move || {
-                    let mut lines = Vec::new();
-                    for set in sets {
-                        match deps::install(&layer.bin, set, &p) {
-                            Ok(mut done) => lines.append(&mut done),
-                            Err(e) => {
-                                let _ = tx.send(Err(format!("{}{}", lines.iter().map(|l| format!("{l}
-")).collect::<String>(), told(e))));
-                                return;
-                            }
-                        }
-                    }
-                    let _ = tx.send(Ok(lines));
+                    let _ = tx.send(fetch_sets(&sets, |set| deps::install(&layer.bin, set, &p), told, &not_fetched));
                 });
             }
             Work::Update(release) => {
@@ -2788,6 +3157,53 @@ impl App {
                     let _ = tx.send(result.map_err(told));
                 });
             }
+            Work::ModInstall(entries) => {
+                let entries = entries.clone();
+                let dir = mods::main_dir(&layer);
+                std::thread::spawn(move || {
+                    // The keys written, then the files of code put back (marked), for the page's words.
+                    let done = modstore::install_all(&layer.home, &dir, &entries, &p).map(|all| {
+                        let mut lines: Vec<String> = all.iter().flat_map(|i| i.keys.clone()).collect();
+                        lines.extend(all.iter().flat_map(|i| i.restored.iter().map(|r| format!("{}{r}", modstore::RESTORED))));
+                        lines
+                    });
+                    let _ = tx.send(done.map_err(told));
+                });
+            }
+            Work::ModRemove(ids) => {
+                let ids = ids.clone();
+                let dir = mods::main_dir(&layer);
+                std::thread::spawn(move || {
+                    // Those on VISE first, then VISE: the files removed, all of them.
+                    let mut files = Vec::new();
+                    for id in ids.iter().rev() {
+                        match modstore::remove(&layer.home, &dir, id) {
+                            Ok(mut f) => files.append(&mut f),
+                            Err(e) => {
+                                let _ = tx.send(Err(told(e)));
+                                return;
+                            }
+                        }
+                    }
+                    let _ = tx.send(Ok(files));
+                });
+            }
+            Work::Neural(dll) => {
+                let dll = dll.clone();
+                std::thread::spawn(move || {
+                    let say = |s: String| {
+                        if let Ok(mut words) = p.lock() {
+                            *words = s;
+                        }
+                    };
+                    let _ = tx.send(neural::prepare(&layer.bin, dll.as_deref(), &say));
+                });
+            }
+            Work::NeuralRemove => {
+                std::thread::spawn(move || {
+                    let _ = tx.send(neural::remove(&layer.bin).map(|()| Vec::new()).map_err(|e| format!("{e:#}")));
+                });
+            }
             Work::ConsoleSave(from, bring) => {
                 let (from, bring) = (from.clone(), *bring);
                 let env = play::helper_environment(&self.s, &layer);
@@ -2808,6 +3224,11 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_pagefile();
+        self.poll_clean_size();
+        self.poll_neural_pick();
+        self.poll_memory();
+        self.poll_bench();
         // The shader caches' sizes, measured once (again after a cleanup); with old pipeline
         // folders past 3 GB, their removal is offered once a session.
         if self.cache_sizes.is_none()
@@ -2829,7 +3250,10 @@ impl App {
             if !self.old_offered && sizes.old_mb >= 3072 && sizes.old_mb >= seen + 2048 && !self.game_running_here() {
                 self.old_offered = true;
                 let text = fmt(self.t("m_cache_old_offer"), &[&cachesize::gb(sizes.old_mb, self.comma())]);
-                self.ask_or(text, Kind::Question, Then::RemoveOld(sizes.old.clone()), Then::DeclineOld(sizes.old_mb));
+                self.ask_verb(text, "b_delete_now", Then::RemoveOld(sizes.old.clone()));
+                if let Some(d) = self.dialogs.back_mut() {
+                    d.no = Then::DeclineOld(sizes.old_mb);
+                }
             }
             self.cache_sizes = Some(sizes);
             ctx.request_repaint();
@@ -2921,7 +3345,7 @@ impl App {
                 Int8Next::Stop => self.int8_wait = false,
                 Int8Next::Running => {
                     self.int8_wait = false;
-                    self.ask(self.t("m_running_here"), Kind::Warning, Then::EndGame(here));
+                    self.ask_end_running(here);
                 }
                 Int8Next::Play => {
                     self.int8_wait = false;
@@ -2938,6 +3362,7 @@ impl App {
             {
                 dlssint8::warm(dlssint8::folder(layer));
             }
+            first_upscaler(&mut self.s, &hw.gpu);
             self.hw = Some(hw);
             self.hw_rx = None;
             self.fill_prepared_driver();
@@ -2998,6 +3423,7 @@ impl App {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
                 }
                 (Some(Work::Deps(_)), Err(e)) => {
+                    self.play_after_deps = false;
                     self.say(e, Kind::Warning);
                 }
                 (Some(Work::MoveCache(_, to)), Ok(_)) => {
@@ -3064,6 +3490,38 @@ impl App {
                         .map_err(|reason| saveimport::Failed { code: String::new(), reason })
                         .and_then(|said| saveimport::parse(said.first().map_or("", String::as_str)));
                     self.console_save_said(from, brought, answer);
+                }
+                (Some(w @ (Work::ModInstall(_) | Work::ModRemove(_))), result) => self.mod_work_done(&w, result),
+                (Some(Work::Neural(_)), result) => {
+                    self.neural.0 = None;
+                    match result {
+                        Ok(_) => self.say(self.t("m_nr_ready"), Kind::Info),
+                        // None found here, or the one picked not NVIDIA's: the player may pick one.
+                        Err(e) if e == neural::NO_FILE || e == neural::BAD_FILE => {
+                            let labels = (self.t("b_nr_pick"), self.t("b_later"));
+                            let words = self.t(if e == neural::NO_FILE { "m_nr_no_file" } else { "m_nr_bad_file" });
+                            self.ask(words, Kind::Warning, Then::NeuralPick);
+                            if let Some(d) = self.dialogs.back_mut() {
+                                d.labels = Some(labels);
+                            }
+                        }
+                        Err(e) => self.say(fmt(self.t("m_nr_failed"), &[&e]), Kind::Warning),
+                    }
+                }
+                (Some(Work::NeuralRemove), result) => {
+                    self.neural.0 = None;
+                    match result {
+                        Ok(_) => self.say(self.t("m_nr_removed"), Kind::Info),
+                        Err(e) => self.say(fmt(self.t("m_nr_failed"), &[&e]), Kind::Warning),
+                    }
+                }
+                // Fetched from PLAY's question: ready, and playing offered (its files in the detail).
+                (Some(Work::Deps(_)), Ok(lines)) if std::mem::take(&mut self.play_after_deps) => {
+                    let labels = (self.t("b_play_now"), self.t("b_later"));
+                    self.ask_detail(self.t("m_deps_ready"), lines.join("\n"), Kind::Question, Then::Play(0));
+                    if let Some(d) = self.dialogs.back_mut() {
+                        d.labels = Some(labels);
+                    }
                 }
                 (Some(Work::Deps(_)), Ok(lines)) => {
                     self.say(fmt(self.t("m_deps_done"), &[&lines.join("
@@ -3138,7 +3596,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
-        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
+        if keys_busy || self.int8_wait || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -3314,24 +3772,82 @@ impl App {
         if self.task.is_some() {
             return;
         }
+        self.ask_version_as(l, false);
+    }
+
+    /// [`App::ask_version`], a newer one installed clean (`clean`: its files put in place of these,
+    /// which go to a backup) instead of over the folder.
+    pub(super) fn ask_version_as(&mut self, l: &update::Listed, clean: bool) {
+        if self.task.is_some() {
+            return;
+        }
         let rel = l.release.clone();
         let mb = (l.size.unwrap_or(18 << 20) as f64 / f64::from(1u32 << 20)).round().max(1.0);
         let (from, to) = (self.root.version.clone(), rel.version_text());
         match update::act_of(&from, &rel) {
-            update::Act::Update => {
+            update::Act::Update if !clean => {
                 let ask = fmt(self.t("m_update"), &[&from, &to, &format!("{mb:.0}")]);
                 self.ask(ask, Kind::Question, Then::Update(rel));
             }
-            act => {
-                let backup = clean::backup_dir(&self.root.dir, &from, &paths::stamp_now());
-                let mut ask = if act == update::Act::Reinstall { fmt(self.t("m_reinstall"), &[&to, &format!("{mb:.0}")]) } else { fmt(self.t("m_clean"), &[&from, &to, &format!("{mb:.0}")]) };
-                if act == update::Act::Back {
-                    ask = format!("{ask}\n\n{}", self.t("m_clean_older"));
-                }
-                let detail = fmt(self.t("m_clean_detail"), &[&backup.display().to_string()]);
-                self.ask_detail(ask, detail, if act == update::Act::Back { Kind::Warning } else { Kind::Question }, Then::Clean(rel, backup));
-            }
+            act => self.ask_clean(rel, mb, act),
         }
+    }
+
+    /// A clean install of `rel` asked (`mb` its zip): newer (a clean update), the same again, or older
+    /// (said to be riskier); the backup folder in its detail, with the older backups' pruning. A careful
+    /// question: its yes says what it does, its other button Cancel, and Enter is not its yes.
+    fn ask_clean(&mut self, rel: Release, mb: f64, act: update::Act) {
+        let (from, to) = (self.root.version.clone(), rel.version_text());
+        let backup = clean::backup_dir(&self.root.dir, &from, &paths::stamp_now());
+        let mut ask = if act == update::Act::Reinstall { fmt(self.t("m_reinstall"), &[&to, &format!("{mb:.0}")]) } else { fmt(self.t("m_clean"), &[&from, &to, &format!("{mb:.0}")]) };
+        if act == update::Act::Back {
+            ask = format!("{ask}\n\n{}", self.t("m_clean_older"));
+        }
+        let detail = format!("{}\n{}", fmt(self.t("m_clean_detail"), &[&backup.display().to_string()]), fmt(self.t("m_clean_pruned"), &[&clean::KEEP_BACKUPS.to_string()]));
+        let verb = match act {
+            update::Act::Update => "b_clean_now",
+            update::Act::Reinstall => "b_ver_reinstall",
+            update::Act::Back => "b_ver_back",
+        };
+        let labels = (self.t(verb), self.t("b_cancel"));
+        self.ask_careful(ask, detail, if act == update::Act::Back { Kind::Warning } else { Kind::Question }, Then::Clean(rel, backup));
+        if let Some(d) = self.dialogs.back_mut() {
+            d.labels = Some(labels);
+        }
+    }
+
+    /// The new version installed clean (Settings' card): its files in place of these, which go to a
+    /// backup; nothing the new one lacks is left behind.
+    pub(super) fn on_clean_update(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
+        let Some(rel) = self.check.release().cloned() else {
+            self.start_check(true);
+            return;
+        };
+        if self.clean_size_rx.is_some() {
+            return;
+        }
+        // The zip's size asked of its server off the window's thread; the question when it answers.
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let bytes = clancy_net::size(&rel.zip_url()).unwrap_or(18 << 20);
+            let _ = tx.send((rel, bytes));
+        });
+        self.clean_size_rx = Some(rx);
+    }
+
+    fn poll_clean_size(&mut self) {
+        let Some(rx) = &self.clean_size_rx else { return };
+        let Ok((rel, bytes)) = rx.try_recv() else { return };
+        self.clean_size_rx = None;
+        // A task begun meanwhile (an update, another install): not asked over it.
+        if self.task.is_some() {
+            return;
+        }
+        let mb = ((bytes as f64) / f64::from(1u32 << 20)).round().max(1.0);
+        self.ask_clean(rel, mb, update::Act::Update);
     }
 
     fn on_update(&mut self) {
@@ -3415,7 +3931,7 @@ impl App {
             self.mods_view = None;
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
-            egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
+            egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
                 if moved {
@@ -3472,6 +3988,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::startfail::frame();
         let ctx = ui.ctx().clone();
         self.first_frames(&ctx);
         self.poll(&ctx);
@@ -3559,15 +4076,49 @@ mod tests {
     }
 
     #[test]
-    fn a_new_folder_is_offered_the_agility_sdk_with_fsr_and_dlss_on_nvidia_only() {
+    fn a_new_folder_is_offered_the_agility_sdk_fsr_and_xess_and_dlss_on_nvidia_only() {
         use deps::Set::*;
-        assert_eq!(deps_bundle(false, false, false, false), vec![Agility, Fsr]);
-        assert_eq!(deps_bundle(false, false, false, true), vec![Agility, Fsr, Dlss]);
-        assert_eq!(deps_bundle(false, true, true, true), vec![Agility]);
-        assert_eq!(deps_bundle(true, false, true, true), vec![Fsr]);
-        assert!(deps_bundle(true, true, true, true).is_empty());
+        assert_eq!(deps_bundle(false, false, false, false, false), vec![Agility, Fsr, Xess]);
+        assert_eq!(deps_bundle(false, false, false, false, true), vec![Agility, Fsr, Dlss, Xess]);
+        assert_eq!(deps_bundle(false, true, true, true, true), vec![Agility]);
+        assert_eq!(deps_bundle(true, false, true, true, true), vec![Fsr]);
+        // Intel's XeSS with the rest, on any card, where it is not here.
+        assert_eq!(deps_bundle(true, true, false, true, false), vec![Xess]);
+        assert!(deps_bundle(true, true, true, true, true).is_empty());
         // No DLSS for a card that is not NVIDIA's, whatever is here.
-        assert!(!deps_bundle(false, false, false, false).contains(&Dlss));
+        assert!(!deps_bundle(false, false, false, false, false).contains(&Dlss));
+    }
+
+    /// The bundle fetched in its order: the Agility SDK's failure stops it (the game would not
+    /// start); FSR's, DLSS's or XeSS's is said and the rest is fetched, and it ends well (PLAY's Play
+    /// now still offered).
+    #[test]
+    fn only_the_agility_sdk_stops_the_bundle_where_it_fails() {
+        use deps::Set::{Agility, Dlss, Fsr, Xess};
+        let told = |e: anyhow::Error| format!("{e:#}");
+        let fails = |bad: deps::Set| {
+            move |set: deps::Set| if set == bad { Err(anyhow::anyhow!("{set:?} broke")) } else { Ok(vec![format!("{set:?} done")]) }
+        };
+        let all = [Agility, Fsr, Dlss, Xess];
+        // XeSS (last) or FSR failing: the rest fetched, said, and a good end.
+        let got = fetch_sets(&all, fails(Xess), told, "not fetched:").unwrap();
+        assert_eq!(got, ["Agility done", "Fsr done", "Dlss done", "not fetched: Xess broke"]);
+        let got = fetch_sets(&all, fails(Fsr), told, "not fetched:").unwrap();
+        assert_eq!(got, ["Agility done", "not fetched: Fsr broke", "Dlss done", "Xess done"]);
+        // The Agility SDK failing: stopped there.
+        let mut asked = Vec::new();
+        let err = fetch_sets(&all, |set| {
+            asked.push(set);
+            if set == Agility { Err(anyhow::anyhow!("no SDK")) } else { Ok(Vec::new()) }
+        }, told, "not fetched:").unwrap_err();
+        assert_eq!((asked, err.as_str()), (vec![Agility], "no SDK"));
+        // One file asked (a Status row's Get, SDL, Streamline...), or every one failing: an error, never
+        // "downloaded and checked" of nothing.
+        assert_eq!(fetch_sets(&[Xess], fails(Xess), told, "not fetched:"), Err("Xess broke".to_owned()));
+        let none = fetch_sets(&[Fsr, Xess], |set| Err(anyhow::anyhow!("{set:?} broke")), told, "not fetched:");
+        assert_eq!(none, Err("Fsr broke\nXess broke".to_owned()));
+        // One fetched and one failing: a good end, the failure said among the lines.
+        assert_eq!(fetch_sets(&[Fsr, Xess], fails(Xess), told, "not fetched:"), Ok(vec!["Fsr done".to_owned(), "not fetched: Xess broke".to_owned()]));
     }
 
     /// A launcher folder of its own in the temp folder: `bin\clancy.exe` (an empty file, never
@@ -3583,7 +4134,7 @@ mod tests {
         std::fs::File::create(game.join(paths::GAME_EXE)).unwrap().set_len(2 << 20).unwrap();
         std::fs::write(game.join("appdata0.rpf"), b"RPF").unwrap();
         // No hardware thread (it would run clancy.exe), no NVIDIA, no animations.
-        let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false, false, false);
+        let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false, false);
         app.s.set("game_dir", game.display().to_string());
         // The tests' game has no MicrosoftGame.config: its word on the weather fix is a test's own.
         app.weather_said = true;
@@ -3596,6 +4147,73 @@ mod tests {
     /// D1: no question about the DLLs when the window opens; PLAY with the Agility SDK missing
     /// asks to download it (and FSR), shows Home's status, and starts nothing; the download
     /// done is said, and the game is not started by itself.
+    /// A question whose yes undoes something says what it does, its other button is Cancel, and
+    /// Enter is not its yes (closing the game, deleting the cache, resetting).
+    /// B1: this folder's game open at PLAY: closing it is asked with "Close the game", a careful
+    /// question (Enter, the one that pressed PLAY, is not its yes).
+    #[test]
+    fn the_game_already_open_is_not_closed_by_plays_enter() {
+        let (dir, mut app) = folder("running-here");
+        app.ask_end_running(vec![42]);
+        let d = app.dialogs.back().unwrap();
+        assert!(d.careful && d.kind == Kind::Warning && d.text == app.t("m_running_here"));
+        assert!(matches!(&d.yes, Then::EndGame(p) if *p == vec![42]) && matches!(d.no, Then::Nothing));
+        assert_eq!(d.labels, Some((app.t("b_end_now"), app.t("b_cancel"))));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B3: the saves' card, answered after this folder got saves of its own: asked before they are
+    /// replaced (carefully), and replaced as the Saves page does: these backed up first, and found
+    /// again whole in the backup.
+    #[test]
+    fn saves_found_by_now_are_backed_up_before_they_are_replaced() {
+        let (dir, mut app) = folder("saves-now");
+        std::fs::write(Path::new(app.s.get("game_dir")).join("MicrosoftGame.config"), "<Config><TitleId>7952987A</TitleId></Config>").unwrap();
+        let layer = app.root.layer.clone().unwrap();
+        let saves = layer.data.join("7952987A").join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("save0.dat"), b"mine").unwrap();
+        let other = dir.join("other");
+        let theirs = other.join("data").join("7952987A").join("saves");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("save0.dat"), b"theirs").unwrap();
+        app.copy_saves_from(other.clone());
+        assert_eq!(app.dialogs.len(), 1);
+        let d = app.dialogs.pop_back().unwrap();
+        assert!(d.careful);
+        assert_eq!(d.labels, Some((app.t("b_replace"), app.t("b_cancel"))));
+        assert!(matches!(&d.yes, Then::ImportSaves(f) if *f == other.join("data").join("7952987A")), "the Saves page's way, not a copy over");
+        // Answered yes: the other folder's saves here, these in a backup, whole.
+        app.run(d.yes, &egui::Context::default());
+        assert_eq!(std::fs::read(saves.join("save0.dat")).unwrap(), b"theirs");
+        let mut kept = Vec::new();
+        let mut stack = vec![layer.home.join("backups")];
+        while let Some(at) = stack.pop() {
+            for e in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                if e.path().is_dir() {
+                    stack.push(e.path());
+                } else if e.file_name() == "save0.dat" {
+                    kept.push(std::fs::read(e.path()).unwrap());
+                }
+            }
+        }
+        assert_eq!(kept, [b"mine".to_vec()], "the saves of before, in the backup");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_question_that_undoes_says_its_verb_and_enter_is_not_its_yes() {
+        let (dir, mut app) = folder("verb");
+        app.ask_verb("x", "b_end_now", Then::Nothing);
+        let d = app.dialogs.back().unwrap();
+        assert!(d.careful && d.ask == Ask::YesNo);
+        assert_eq!(d.labels, Some((app.t("b_end_now"), app.t("b_cancel"))));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_dlls_are_asked_for_at_play_not_at_the_start() {
         let (dir, mut app) = folder("play-deps");
@@ -3610,11 +4228,24 @@ mod tests {
         let d = app.dialogs.front().unwrap();
         assert_eq!(d.text, app.t("m_deps_first"));
         assert!(d.ask == Ask::YesNo);
-        assert!(matches!(&d.yes, Then::Deps(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr]));
+        assert!(matches!(&d.yes, Then::DepsForPlay(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr, deps::Set::Xess]));
         assert!(matches!(d.no, Then::Nothing));
         assert_eq!(app.page, HOME);
         assert!(app.status_open);
-        // The download (as its thread would end it): said, and PLAY waits for the player.
+        // The download (as its thread would end it), from that question: ready, and playing offered
+        // (its own buttons), never started by itself.
+        app.play_after_deps = true;
+        app.dialogs.clear();
+        let (tx, rx) = channel();
+        tx.send(Ok(vec!["D3D12Core.dll".to_owned()])).unwrap();
+        app.task = Some(Task { work: Work::Deps(vec![deps::Set::Agility]), progress: Arc::new(Mutex::new(String::new())), done: rx });
+        app.poll(&ctx);
+        assert!(app.task.is_none() && !app.play_after_deps);
+        let d = app.dialogs.front().unwrap();
+        assert_eq!((d.text.as_str(), d.detail.as_str()), (app.t("m_deps_ready"), "D3D12Core.dll"));
+        assert!(matches!(d.yes, Then::Play(0)) && matches!(d.no, Then::Nothing));
+        assert_eq!(d.labels, Some((app.t("b_play_now"), app.t("b_later"))));
+        // Fetched from elsewhere (Home's button): said, and PLAY waits for the player.
         app.dialogs.clear();
         let (tx, rx) = channel();
         tx.send(Ok(vec!["D3D12Core.dll".to_owned()])).unwrap();
@@ -3636,7 +4267,7 @@ mod tests {
         for lang in Lang::ALL {
             let (title, rest) = first_sentence(text(lang, "m_deps_first"));
             assert!(!title.is_empty() && title.chars().count() <= 140, "{}: {title}", lang.code());
-            assert!(rest.contains("120") && rest.contains("240"), "{}: its size: {rest}", lang.code());
+            assert!(rest.contains("195") && rest.contains("315"), "{}: its size: {rest}", lang.code());
             assert!(text(lang, "m_deps_first_detail").contains("SHA-256"), "{}", lang.code());
             assert!(!text(lang, "m_deps_first").contains("SHA-256"), "{}", lang.code());
         }
@@ -3671,6 +4302,45 @@ mod tests {
             }
             assert!(app.dialogs.is_empty(), "kind {n} left a dialog");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clean install (a newer version, the same again, an older one) is never started by Enter: a
+    /// careful question, its yes saying what it does, the older backups' pruning said.
+    #[test]
+    fn a_clean_install_is_not_started_by_enter() {
+        let (dir, mut app) = folder("clean-enter");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        app.root.version = "1.9.9".to_owned();
+        let enter = || {
+            let event = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            vec![event(true), event(false)]
+        };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events, ..Default::default() };
+            let mut led = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                if let Some(then) = app.show_dialog(ui.ctx()) {
+                    led = Some(then);
+                }
+            });
+            out.textures_delta.clear();
+            led
+        };
+        for (tag, act, verb) in [("v1.9.10", update::Act::Update, "b_clean_now"), ("v1.9.9", update::Act::Reinstall, "b_ver_reinstall"), ("v1.9.7", update::Act::Back, "b_ver_back")] {
+            app.ask_clean(update::release_of_tag(tag).unwrap(), 20.0, act);
+            let d = app.dialogs.back().unwrap();
+            assert!(d.careful && matches!(d.yes, Then::Clean(..)), "{tag}");
+            assert_eq!(d.labels, Some((app.t(verb), app.t("b_cancel"))), "{tag}");
+            assert!(d.detail.contains(&fmt(app.t("m_clean_pruned"), &[&clean::KEEP_BACKUPS.to_string()])), "{tag}: {}", d.detail);
+            frame(&mut app, Vec::new());
+            let led = frame(&mut app, enter());
+            assert!(matches!(led, Some(Then::Nothing)), "{tag}: Enter started a clean install");
+            assert!(app.dialogs.is_empty());
+        }
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3814,6 +4484,64 @@ mod tests {
         title(&mut app, 1);
         assert_eq!(app.subs[GRAPHICS], PART_QUALITY);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where Intel's upscaler refused, the page names what the runtime ran instead by the game's card:
+    /// FSR on AMD, DLSS on an NVIDIA RTX, else the game's own (never FSR on an Intel card or NVIDIA).
+    #[test]
+    fn a_refused_xess_names_the_runtimes_fallback_by_the_card() {
+        let (dir, mut app) = folder("xess-fallback");
+        let bin = app.root.layer.as_ref().unwrap().bin.clone();
+        std::fs::create_dir_all(bin.join("fsr")).unwrap();
+        std::fs::write(bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
+        std::fs::create_dir_all(bin.join("dlss")).unwrap();
+        std::fs::write(bin.join("dlss").join("nvngx_dlss.dll"), b"x").unwrap();
+        let own = app.t("xess_own_aa").to_owned();
+        for (gpu, want) in [("AMD Radeon RX 7800 XT", "FSR"), ("NVIDIA GeForce RTX 4070", "DLSS"), ("Intel(R) Arc(TM) B580 Graphics", own.as_str()), ("NVIDIA GeForce GTX 1660", own.as_str())] {
+            app.hw = Some(card(gpu, 12.0, 2560, 1440));
+            assert_eq!(app.runtime_fallback(), want, "{gpu}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Intel's upscaler is offered only where this clancy.exe has it, as experimental, and is not
+    /// the default.
+    #[test]
+    fn xess_is_offered_where_clancy_has_it_and_never_by_default() {
+        let (dir, mut app) = folder("xess-sr");
+        assert!(!app.choices("upscaler").0.iter().any(|v| v.starts_with("xess ")));
+        app.caps = Some(caps::Caps::parse("xess_sr\t1\n"));
+        let (values, labels) = app.choices("upscaler");
+        let at = values.iter().position(|v| v == "xess quality").unwrap();
+        assert_eq!(labels[at], "XeSS Quality (67%, experimental)");
+        assert_eq!(values.iter().filter(|v| v.starts_with("xess ")).count(), 6);
+        assert!(!crate::settings::Settings::default().get("upscaler").starts_with("xess"));
+        assert_eq!(xess_label("FSR native (anti-aliasing only)", "experimental"), "XeSS native (anti-aliasing only, experimental)");
+        assert_eq!(xess_label("FSR 质量（67%）", "实验性"), "XeSS 质量（67%，实验性）");
+        assert_eq!(xess_label("FSR", "x"), "XeSS (x)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A first start on an NVIDIA card does not keep the default FSR: DLAA on an RTX, the game's
+    /// own on a GTX; another card, a choice made, or a suggestion seen are left as they are.
+    #[test]
+    fn a_first_start_on_nvidia_leaves_no_fsr() {
+        let first = |gpu: &str, upscaler: Option<&str>, seen: bool| {
+            let mut s = Settings::default();
+            if let Some(u) = upscaler {
+                s.set("upscaler", u);
+            }
+            if seen {
+                s.set("reco_version", "7");
+            }
+            first_upscaler(&mut s, gpu);
+            s.get("upscaler").to_owned()
+        };
+        assert_eq!(first("NVIDIA GeForce RTX 3060", None, false), "dlss native");
+        assert_eq!(first("NVIDIA GeForce GTX 1660 SUPER", None, false), "game taa");
+        assert_eq!(first("AMD Radeon RX 7800 XT", None, false), "fsr native");
+        assert_eq!(first("NVIDIA GeForce RTX 3060", Some("fsr quality"), false), "fsr quality");
+        assert_eq!(first("NVIDIA GeForce RTX 3060", None, true), "fsr native");
     }
 
     /// A key editor waits for a key only while it is in sight: leaving Controls stops it, and so does
@@ -4130,7 +4858,8 @@ mod tests {
             assert_eq!(r.tag, tag);
             assert_eq!(backup.parent(), Some(dir.join("backups").as_path()));
             assert!(backup.file_name().unwrap().to_string_lossy().starts_with("before-1.9.9-"), "{}", backup.display());
-            assert_eq!(d.detail, fmt(app.t("m_clean_detail"), &[&backup.display().to_string()]));
+            assert!(d.detail.starts_with(&fmt(app.t("m_clean_detail"), &[&backup.display().to_string()])), "{}", d.detail);
+            assert!(d.careful, "{tag}: Enter is not its yes");
             assert_eq!(d.text.contains(app.t("m_clean_older")), older, "{tag}");
             assert!(d.text.contains("19 MB"), "{}", d.text);
             assert!(d.kind == if older { Kind::Warning } else { Kind::Question }, "{tag}");
@@ -4448,11 +5177,10 @@ mod tests {
     fn the_options_the_ps5_pro_wrote_go_back_to_default_on_a_card_under_10_gb_only() {
         let ps5: String = system::PS5_PRO.iter().map(|(k, v)| format!("{k} = {v}\r\n")).collect();
         let (dir, mut app, settings) = folder_with_options("reco-ps5-pro", &ps5);
-        // What stays: the lowest levels (and motion blur off), the `medium`s, the 2 of the
-        // vehicles in high detail and of the sun's screen-space shadows (their scales go to 8 and
-        // 3), and what is not a picture's level (the frame's pace, the game's own features).
+        // What stays: the lowest levels, the `medium`s, the 2 of the vehicles in high detail and of
+        // the sun's screen-space shadows (their scales go to 8 and 3), and what is not a picture's
+        // level (the frame's pace, the game's own features).
         let stay = [
-            "motion_blur",
             "rt_directional_shadows",
             "local_shadow_quality",
             "shadow_soft_shadows",

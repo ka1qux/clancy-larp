@@ -8,8 +8,8 @@
 //! The title sharpens neither: its FidelityFX dispatch asks for none (the
 //! FSR object's sharpness, 0 from its constructor), and its own sharpening
 //! pass runs only below upscaler mode 2, so never with TAA2 (6) or
-//! FidelityFX (7). Off
-//! by default, as on the console.
+//! FidelityFX (7). The title's own is off, as on the console; the layer's
+//! strength, left at default, is [`DEFAULT`].
 //!
 //! # The pass ([`record`])
 //!
@@ -57,6 +57,12 @@ use windows::core::Interface;
 
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
+
+/// The strength the layer asks for when the option is left at default (the
+/// settings' `upscaler_sharpening`; 0.2 until 2.0). On a scale of 0 to 1 that is
+/// each upscaler's own: FSR's RCAS takes it as its sharpness, NVIDIA Image
+/// Scaling ([`config`]) takes 0.5 as the middle of its slider (the slider's 0).
+pub const DEFAULT: f64 = 0.5;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
@@ -380,7 +386,7 @@ impl Pass {
 
 /// Whether shaders on the host can sample `format` and store to it through
 /// a typed unordered access view.
-fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+pub(crate) fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {

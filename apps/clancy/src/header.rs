@@ -183,9 +183,10 @@ fn hash_file(path: &Path) -> Option<(u64, [u8; 32])> {
     Some((bytes.len() as u64, sha256(&bytes)))
 }
 
-/// SHA-256 (FIPS 180-4), for the program's own file only: the published
-/// releases are listed by this hash, and the workspace has no crate for it.
-fn sha256(data: &[u8]) -> [u8; 32] {
+/// SHA-256 (FIPS 180-4), for the program's own file (the published releases
+/// are listed by this hash) and the benchmark's scene (the launcher checks
+/// its download by it); the workspace has no crate for it.
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
         0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,

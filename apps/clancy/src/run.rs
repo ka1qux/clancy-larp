@@ -256,13 +256,36 @@ pub fn run(
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = clancy_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
-                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+                let applied = crate::hud_virtual::install(image.base(), &hash, &original, size)?;
+                println!("hud            experimental virtual stage {}x{} ({applied} verified patches)", size.0, size.1);
                 size
+            } else if let Some(stage) = crate::uw_menus::stage(&hash, series_s, res) {
+                // The menus to the screen edges (`ultrawide_menus`): the interface laid out on a
+                // stage of the output's shape. Refused, the title keeps its 16:9 stage.
+                match crate::hud_virtual::install(image.base(), &hash, &original, stage) {
+                    Ok(applied) => {
+                        clancy_hle::modules::d3d12x::set_wide_stage(stage);
+                        println!(
+                            "menus          interface laid out at {}x{} for the screen's width ({applied} verified patches)",
+                            stage.0, stage.1
+                        );
+                        stage
+                    }
+                    Err(error) => {
+                        clancy_hle::modules::d3d12x::wide_menus_left_out();
+                        tracing::warn!("ultrawide menus: interface stage not placed ({error:#}); the menus stay 16:9");
+                        (3840, 2160)
+                    }
+                }
             } else {
                 (3840, 2160)
             };
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
+            if clancy_hle::modules::d3d12x::wide_stage().is_some() || clancy_hle::modules::d3d12x::virtual_hud() {
+                // SAFETY: as above; each hook checks the title's bytes first.
+                unsafe { crate::uw_menus::install_canvas_hooks(&hash, image.base()) };
+            }
             let _ = clancy_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
@@ -290,6 +313,8 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     // After the recording threads (their count, and their detour of the
     // phases), before the title runs.
+    // The job ring's reads first: the order moves the lock call before one of them.
+    crate::phase_room::install(&hash, image.base());
     crate::phase_order::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
@@ -298,6 +323,15 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    // The vehicles' buffer pool is the range allocator's: its walks guarded
+    // (`CLANCY_VEHICLE_POOL_GUARD`, off); the title's spins and contention
+    // (`CLANCY_TITLE_SPIN`, off); the record sets' 16-bit limit
+    // (`CLANCY_RECORD_SET_GUARD`, off); the empty element pool's stop
+    // (`CLANCY_POOL_EMPTY_GUARD`, on).
+    crate::vehicle_pool::install(&hash, image.base());
+    crate::title_spin::install(&hash, image.base());
+    crate::record_set::install(&hash, image.base());
+    crate::pool_empty::install(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -310,6 +344,8 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     // After the other hooks, whose checks read the title's own bytes.
     zero_loops(&image);
+    // The other console instructions the processor lacks, replaced where each first faults.
+    console_instructions(&image);
     dlss(&hash, &image)?;
     apply_denoiser_patches(&hash, image.base());
     if clancy_hle::modules::d3d12x::virtual_hud()
@@ -328,13 +364,15 @@ pub fn run(
     crate::entry_type::install(&hash, image.base());
     crate::scene_queue::count(&hash, image.base());
     crate::title_stops::install(&hash, image.base());
+    crate::job_contexts::install(&hash, image.base());
+    crate::queue_put::install(&hash, image.base());
     crate::hooks::hair_tile_shadows(&hash, image.base());
     // Job workers woken at the main thread's joins (`CLANCY_JOIN_WAKE`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::joinwake::install(&hash, image.base()) };
     keep_display_on();
     crate::hooks::first_person(&hash, image.base());
-    // The vignette switch (F10), before the title runs.
+    // The screen effects' switches (F10: vignette, film grain, lens flares, depth of field, heat haze), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::screenfx::install(&hash, image.base()) };
     // The gameplay camera's field of view (F10), before the title runs.
@@ -383,6 +421,9 @@ pub fn run(
     clancy_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The script host of `mods\vise` (`CLANCY_VISE`), after the mods and clancy's own hooks,
+    // before the title's first code: it hooks the title as it finds it.
+    crate::script_host::start(image.base(), image.info().size_of_image, hash.as_str());
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
@@ -624,6 +665,7 @@ fn dlss(hash: &str, image: &clancy_loader::LoadedImage) -> Result<()> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", clancy_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", clancy_hle::fsr::prepare(ditto)),
+        (dlss::XESS, "XeSS", clancy_hle::xess::prepare()),
     ] {
         match prepared {
             Ok(line) => {
@@ -1145,6 +1187,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>, execute:
         }
     }
     let Some(settings) = settings else { return (stream, card) };
+    // Before the mods' loading picks a frame generation backend (`mods::load_all`): XeSS asked for by the file.
+    if let (Some(generator), count) = clancy_hle::settings::frame_generation_at_start(&settings) {
+        println!("settings       frame generator {generator} and frame generation {count:?} known at the start");
+    }
     let value = clancy_hle::settings::menu_reader(&settings);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("output", "CLANCY_HDR", |v| (v == "1").then_some("1")),
@@ -1372,6 +1418,27 @@ fn zero_loops(image: &clancy_loader::LoadedImage) {
         ),
         Err(e) => tracing::warn!("console instructions: clzero loops not patched: {e}"),
     }
+}
+
+/// The title's `insertq`, `monitorx` and `mwaitx` replaced where each first faults, on a
+/// processor without them (`clancy_loader::console_patch`, `CLANCY_CONSOLE_INSN_PATCH`): one
+/// exception an execution otherwise. And the counts of the console instructions in the log
+/// (`CLANCY_LOG_CONSOLE_FAULTS`).
+fn console_instructions(image: &clancy_loader::LoadedImage) {
+    let on = clancy_loader::console_patch::install(image.base(), image.info().size_of_image as usize);
+    let what = match (on.insertq, on.waits) {
+        (true, true) => Some("insertq, monitorx and mwaitx"),
+        (true, false) => Some("insertq"),
+        (false, true) => Some("monitorx and mwaitx"),
+        (false, false) => None,
+    };
+    if let Some(what) = what {
+        tracing::info!("console instructions: {what} replaced where each first faults (CLANCY_CONSOLE_INSN_PATCH)");
+    }
+    if let Some(why) = on.insertq_refused {
+        tracing::warn!("console instructions: insertq stays emulated: {why}");
+    }
+    clancy_loader::console_patch::start_report();
 }
 
 /// Keeps the screen and the PC awake while the game runs: Windows counts only the keyboard and
