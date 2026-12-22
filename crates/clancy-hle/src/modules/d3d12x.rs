@@ -123,5 +123,6 @@ pub(crate) fn module() -> HleModule {
 
 /// Computes the experimental title-side HUD dimensions selected in settings.
 pub use clancy_gpu::hud_layout::{
-    enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
+    enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, set_wide_stage, virtual_hud,
+    wide_menus_asked, wide_menus_left_out, wide_menus_stage, wide_stage,
 };

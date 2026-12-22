@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 265] = [
+const RUNTIME_ONLY: [&str; 272] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -607,6 +607,7 @@ const RUNTIME_ONLY: [&str; 265] = [
     "CLANCY_VSYNC",
     "CLANCY_HUD_PLACEMENT",
     "CLANCY_HUD_SCALE",
+    "CLANCY_UW_MENUS",
     // NVIDIA's latency markers and its frame warp (`crate::reflex`, `crate::latewarp`).
     "CLANCY_REFLEX",
     "CLANCY_REFLEX_WARP",
@@ -660,6 +661,14 @@ const RUNTIME_ONLY: [&str; 265] = [
     "CLANCY_PLACED_UNMAP_RELEASE",
     // The mods loader's order and tries (`apps/clancy/src/mods.rs`).
     "CLANCY_MODS_LEGACY_ORDER",
+    // Intel's XeSS frame generation, its limit off Intel's cards, its frames' pace and where XeLL waits
+    // (`crate::xefg`): Intel's own shaders and what is shown, not the title's pipelines.
+    "CLANCY_XESS_PATH",
+    "CLANCY_XESS_FG_UNLOCK",
+    "CLANCY_XESS_FG_PACING",
+    "CLANCY_XESS_FG_XELL_TICK",
+    "CLANCY_XESS_FG_STEADY",
+    "CLANCY_XESS_FG_RING2",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

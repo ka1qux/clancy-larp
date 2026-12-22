@@ -841,6 +841,20 @@ code came from:
   Clancy's. The port's commit is by skuza-oss, under that GitHub account's
   address; the changes after it are Clancy's. DLSS INT8 is experimental in
   2.0, off unless the player turns it on.
+- The menus over the whole width of a screen wider than 16:9, in 2.0: VODKA
+  (https://github.com/skuza-oss/vodka, by skuza, GPL-3.0-or-later), read at
+  its 0.9.0-rc.4 (crates/larp-ultrawide, built in by skuza-oss in commit
+  0e0b3ca9), which carries VI-Ultrawide v0.1.9
+  (https://github.com/outcome/VI-Ultrawide, commit 2368fc4, by outcome;
+  "Copyright (c) 2026 PicaroDL", MIT License, its text below with the other
+  MIT licences), with its loading art option (#6 and #7, credited there to
+  exacting-hook): the interface laid out at the output's shape, the full-screen 3840x2160
+  canvases set to stretch given the viewport's shape as their design width
+  (+0x12a5002, the getter +0x7bcd50), and the loading screens' NoBorder movies
+  read as ShowAll and clipped to their 16:9 stage (+0x13cc090, +0x13cc16f).
+  Rewritten in Clancy (apps/clancy/src/uw_menus.rs, CLANCY_UW_MENUS); the
+  stage of 2160 high through the experimental virtual HUD's redirection, its
+  option, the refusals and the tests are Clancy's.
 - Stability guards, in 2.0, all GPL-3.0-or-later: VODKA
   (https://github.com/skuza-oss/vodka), pull request #3135 by HombaGay420:
   0xff, the title's own "no type", as the answer to the unchecked third type
@@ -993,6 +1007,26 @@ code came from:
   credits it to LarpCeption v2 (https://github.com/larpalpatin/LarpCeption,
   commit a5213351 by REA, GPL-3.0), Delusion 2.0.0 by DelusionalWizard and
   larp frontier by cuddlyblanket.
+- XeSS frame generation at 3x and 4x off Intel's cards, in 2.0: MFG Unlocker
+  (https://github.com/dashdogy/MFG-Unlocker), release 1.7.3, by dashdogy,
+  MIT, "Copyright (c) 2026 Michael Robles", the MIT licence below: the
+  places in Intel's libxess_fg.dll and libxell.dll that hold the limit, the
+  place of the count of its ring of generated pictures and the check of it
+  (OutputRing, CLANCY_XESS_FG_RING2), and the manner of the checked write
+  (source/native/xess/host_unlock.cpp, host_unlock.h), written anew in
+  crates/clancy-gpu/src/xefg/unlock.rs. Its
+  programs derived from Intel's XeSS SDK, which its licence does not cover,
+  were not taken, nor its pacing's code; that the queue of the presents may
+  wait in a thread's place was learned from it (source/native/xess/
+  sdk_pacing.cpp), written anew in xefg/pace.rs. That the menu's count is
+  followed from its first change on was seen in VGLALALA's vodka-rdna
+  a757f2b (crates/larp-gpu/src/xefg.rs, GPL-3.0-or-later), written anew.
+  XeLL's wait at the game tick follows Teagar's report (issue #912).
+- tequila (https://github.com/neon-agi/tequila), commit 6fd0212 (v3.1.1) by
+  neon-agi, GPL-3.0-or-later, in 2.0: XeSS frame generation switched on again
+  only after two frames with inputs, and before its inputs are tagged, and
+  XeLL left without its wait, rewritten, behind CLANCY_XESS_FG_STEADY, off
+  (crates/clancy-gpu/src/xefg.rs Steady, resumes, pause).
 - DarlingLucia (https://github.com/Praisser/DarlingLucia), commit c75b97f
   (pull request #21, merged by Praisser) by Satyam (Krighz on GitHub: the
   pull request's author, whose profile name is Satyam; the commit also names
@@ -1089,7 +1123,8 @@ Corporation", MIT; from Xbox2Windows, "Copyright (c) 2026 Xbox2Windows
 contributors", MIT; from gta6x (https://github.com/HolyRoses/gta6-explorer),
 "Copyright (c) 2026 HolyRoses", MIT; and from bcdec
 (https://github.com/iOrange/bcdec), "Copyright (c) 2022 Sergii Kudlai", MIT
-or the Unlicense, used under MIT. Each of those MIT licences reads:
+or the Unlicense, used under MIT. Each of those MIT licences, and that of
+VI-Ultrawide named above (read, not linked: its ideas rewritten), reads:
 
   Permission is hereby granted, free of charge, to any person obtaining a
   copy of this software and associated documentation files (the

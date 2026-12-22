@@ -595,7 +595,7 @@ fn env_with(
         // Nits, any number of the variable's range (`clancy_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
-        Target::WeatherFix => match text.trim().to_ascii_lowercase().as_str() {
+        Target::WeatherFix | Target::UltrawideMenus => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -690,6 +690,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrPeakNits => clancy_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
         Target::HudPlacement => clancy_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => clancy_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
+        Target::UltrawideMenus => clancy_gpu::hud_layout::ask_wide_menus(value),
         Target::FrameGenerator => clancy_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => clancy_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => clancy_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
@@ -764,7 +765,8 @@ fn ours_status(target: Target) -> String {
         Target::Fsr4Model => clancy_gpu::fsr::fsr4_model_status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
-        Target::HudPlacement | Target::HudScale => String::new(),
+        Target::HudPlacement | Target::HudScale => clancy_gpu::hud_layout::hud_rows_status(),
+        Target::UltrawideMenus => clancy_gpu::hud_layout::wide_menus_status(),
         Target::FrameGenerator => {
             let said = clancy_gpu::dlssfg::status();
             let hint = clancy_gpu::dlssfg::xess_hint();
@@ -1555,6 +1557,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::UltrawideMenus
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -1623,6 +1626,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::UltrawideMenus
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator

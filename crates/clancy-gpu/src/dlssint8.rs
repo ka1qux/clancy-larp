@@ -476,7 +476,7 @@ fn sha256(data: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// The SHA-256 of the file at `path`, as 64 lower-case hex digits, for the log.
-fn sha256_file(path: &Path) -> Option<String> {
+pub(crate) fn sha256_file(path: &Path) -> Option<String> {
     let digest = sha256(&std::fs::read(path).ok()?)?;
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
