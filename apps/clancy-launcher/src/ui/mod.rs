@@ -3683,7 +3683,7 @@ impl App {
             self.mods_view = None;
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
-            egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
+            egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
                 if moved {

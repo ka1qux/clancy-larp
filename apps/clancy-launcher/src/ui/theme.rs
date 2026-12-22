@@ -15,7 +15,7 @@ pub(super) mod ui_colors {
     pub const FIELD: Color32 = Color32::from_rgb(0x20, 0x1F, 0x22);
     pub const FIELD_HOVER: Color32 = Color32::from_rgb(0x2A, 0x29, 0x2D);
     pub const FIELD_DOWN: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1F);
-    pub const FIELD_LINE: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3F);
+    pub const FIELD_LINE: Color32 = Color32::from_rgb(0x63, 0x62, 0x68);
     pub const FIELD_OFF: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x20);
     pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xE1, 0xD6);
     pub const SUB: Color32 = Color32::from_rgb(0xA3, 0x9E, 0x97);

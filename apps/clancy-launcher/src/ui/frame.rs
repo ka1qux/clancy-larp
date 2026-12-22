@@ -150,10 +150,10 @@ impl App {
         // Portuguese to its own, English to everyone else.
         let tiny = FontId::new(pt(8.0), small().family);
         let made = if self.lang == Lang::Pt { "Feito no Brasil" } else { "Made in Brazil" };
-        let made = paint_text(ui, pos2(axis, mark.bottom() + 8.0), Align2::CENTER_TOP, &format!("v{}  \u{b7}  {made}", self.root.version), tiny.clone(), c::DIM);
+        let made = paint_text(ui, pos2(axis, mark.bottom() + 8.0), Align2::CENTER_TOP, &format!("v{}  \u{b7}  {made}", self.root.version), tiny.clone(), c::SUB);
         let [by, author, on] = ["by ", paths::AUTHOR, " on X"].map(|t| size(ui, t, tiny.clone()));
         let left = (axis - (by.x + author.x + on.x) / 2.0).round();
-        paint_text(ui, pos2(left, made.bottom() + 2.0), Align2::LEFT_TOP, "by ", tiny.clone(), c::DIM);
+        paint_text(ui, pos2(left, made.bottom() + 2.0), Align2::LEFT_TOP, "by ", tiny.clone(), c::SUB);
         let author = Rect::from_min_size(pos2(left + by.x, made.bottom() + 2.0), author);
         let resp = ui.interact(author.expand(2.0), ui.scope_id().with("author"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, paths::AUTHOR));
@@ -161,7 +161,7 @@ impl App {
         if resp.hovered() {
             ui.painter().hline(author.x_range(), author.bottom() - 1.0, Stroke::new(1.0, c::TEXT));
         }
-        paint_text(ui, author.right_top(), Align2::LEFT_TOP, " on X", tiny, c::DIM);
+        paint_text(ui, author.right_top(), Align2::LEFT_TOP, " on X", tiny, c::SUB);
         if resp.has_focus() {
             focus_ring(ui, author.expand(2.0), 4);
         }
@@ -179,9 +179,9 @@ impl App {
         let word = self.t("search_open");
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{word}, Ctrl+K")));
         let lit = resp.hovered();
-        ui.painter().rect(search, CornerRadius::same(9), if lit { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
+        ui.painter().rect(search, CornerRadius::same(R_MD), if lit { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
         if resp.has_focus() {
-            focus_ring(ui, search, 9);
+            focus_ring(ui, search, R_MD);
         }
         paint_text(ui, pos2(search.left() + 22.0, search.center().y), Align2::CENTER_CENTER, "\u{E721}", icon(11.0), c::SUB);
         let label = paint_text(ui, pos2(search.left() + 44.0, search.center().y), Align2::LEFT_CENTER, word, strong(), if lit { c::TEXT } else { c::NAV_TEXT });
@@ -199,9 +199,9 @@ impl App {
         let name = fmt(self.t("chg_title"), &[&count.to_string()]);
         let resp = ui.interact(changed, ui.scope_id().with("changed"), Sense::click()).on_hover_text(self.t("chg_tip"));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-        ui.painter().rect(changed, CornerRadius::same(9), if resp.hovered() { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
+        ui.painter().rect(changed, CornerRadius::same(R_MD), if resp.hovered() { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
         if resp.has_focus() {
-            focus_ring(ui, changed, 9);
+            focus_ring(ui, changed, R_MD);
         }
         if count > 0 {
             // The glyph and the count side by side, centred in the button. Past 99 only that is said

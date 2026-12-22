@@ -135,6 +135,10 @@ impl App {
     /// The PC's facts in one line, a "·" between them; a dot only where there is a state to
     /// show (the driver: fine, or old).
     fn facts(&mut self, ui: &mut egui::Ui) {
+        // Nothing until the PC is read: the console's name alone read as a stray line.
+        if self.hw.is_none() {
+            return;
+        }
         let mut facts: Vec<(String, Option<Color32>)> = Vec::new();
         if let Some(hw) = &self.hw {
             facts.push((hw.gpu.clone(), None));

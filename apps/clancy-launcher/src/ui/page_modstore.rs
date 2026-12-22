@@ -470,13 +470,14 @@ fn cut(text: &str, most: usize) -> String {
     format!("{}…", head[..at].trim_end_matches([',', ';', ':', '.', ' ']))
 }
 
-/// A small label in a frame of its colour (a mod's trust, or what to know of it).
+/// A small label on a tint of its colour (a mod's trust, or what to know of it): a pill, filled and
+/// with no edge, so that it does not read as a button.
 fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
-        .stroke(Stroke::new(1.0, color))
-        .corner_radius(CornerRadius::same(R_SM))
-        .inner_margin(egui::Margin::symmetric(6, 1))
-        .show(ui, |ui| ui.label(RichText::new(text).font(desc()).color(color)));
+        .fill(color.gamma_multiply(0.16))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| ui.label(RichText::new(text).font(small()).color(color)));
 }
 
 /// A row: its name and trust, its line of facts with its page's link, its description, what to know
@@ -498,7 +499,7 @@ fn store_row(ui: &mut egui::Ui, row: &Row, page_words: &str, control: impl FnOnc
                 ui.vertical(|ui| {
                     ui.set_width(words);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(row.title).strong().color(c::TEXT));
+                        ui.label(RichText::new(row.title).font(title_font()).color(c::TEXT));
                         if let Some((text, color)) = row.badge {
                             chip(ui, text, color);
                         }

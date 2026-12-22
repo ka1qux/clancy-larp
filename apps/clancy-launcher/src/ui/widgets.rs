@@ -209,7 +209,7 @@ pub(super) fn na_row(ui: &mut egui::Ui, title: &str, why: &str) {
             ui.spacing_mut().item_spacing.x = SP_SM;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("\u{E72E}").font(icon(8.5)).color(c::SUB));
-                ui.label(RichText::new(title).font(title_font()).color(c::DIM));
+                ui.label(RichText::new(title).font(title_font()).color(c::SUB));
                 ui.label(RichText::new("\u{00B7}").font(desc()).color(c::DIM));
                 ui.add(egui::Label::new(RichText::new(why).font(desc()).color(c::SUB)).wrap());
             });
@@ -423,7 +423,8 @@ pub(super) fn note_side(ui: &egui::Ui, id: egui::Id, width: f32) {
 
 fn row(ui: &mut egui::Ui, title: &str, help: Help, why: Option<Why>, below: bool, min_words: f32, control: impl FnOnce(&mut egui::Ui)) -> bool {
     let enabled = why.is_none();
-    let (title_color, note_color) = if enabled { (c::TEXT, c::SUB) } else { (c::DIM, c::DIM) };
+    // Off: the title and note still readable (SUB on the page passes AA); the control shows it is off.
+    let (title_color, note_color) = if enabled { (c::TEXT, c::SUB) } else { (c::SUB, c::SUB) };
     let mut fixed = false;
     let words = |ui: &mut egui::Ui, fixed: &mut bool| {
         ui.vertical(|ui| {

@@ -45,7 +45,7 @@ impl App {
         // The game folder: a field and Browse.
         let mut dir = self.s.get("game_dir").to_owned();
         let mut browse = false;
-        let folder = egui::Frame::new().inner_margin(egui::Margin::symmetric(2, 13)).show(ui, |ui| {
+        let folder = egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(self.t("game_folder")).font(title_font()));
             ui.label(RichText::new(self.t("browse_desc")).font(desc()).color(c::SUB));
@@ -222,12 +222,13 @@ impl App {
                 let mut job = egui::text::LayoutJob::default();
                 job.append(&title, 0.0, egui::TextFormat { font_id: cond(10.0), color: c::SUB, extra_letter_spacing: 0.6, ..Default::default() });
                 let galley = ui.painter().layout_job(job);
-                let w = 16.0 + SP_SM + galley.size().x;
+                // Its words on the page's line (as every heading), the chevron after them.
+                let w = galley.size().x + SP_SM + 16.0;
                 let (r, resp) = ui.allocate_exact_size(vec2(w, CTL_H_SM), Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, self.status_open, &title));
                 let color = if resp.hovered() { c::TEXT } else { c::SUB };
-                chevron(ui, Rect::from_center_size(pos2(r.left() + 8.0, r.center().y), vec2(14.0, 14.0)), color, self.status_open);
-                ui.painter().galley(pos2(r.left() + 16.0 + SP_SM, r.center().y - galley.size().y / 2.0), galley, color);
+                ui.painter().galley(pos2(r.left(), r.center().y - galley.size().y / 2.0), galley, color);
+                chevron(ui, Rect::from_center_size(pos2(r.right() - 8.0, r.center().y), vec2(14.0, 14.0)), color, self.status_open);
                 if resp.has_focus() {
                     focus_ring(ui, r, R_SM);
                 }

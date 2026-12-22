@@ -8,8 +8,6 @@ impl App {
         // The version and its updates first: where a player comes to see which one this is, and
         // to look for a newer one.
         self.update_section(ui);
-        head(ui, self.t("grp_launcher_lang"), false);
-        self.language_row(ui);
         self.launcher_groups(ui);
     }
 
@@ -245,7 +243,9 @@ impl App {
                 act = "set_export";
             }
         });
+        // This launcher, one group: its language first.
         head(ui, self.t("grp_launcher"), false);
+        self.language_row(ui);
         self.toggle_card(ui, "close_on_play", "close_on_play", "", true);
         card(ui, self.t("t_reset"), self.t("t_reset_note"), true, |ui| {
             if button(ui, self.t("b_reset"), false, bw, 32.0).clicked() {
