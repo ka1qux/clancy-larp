@@ -292,8 +292,8 @@ pub fn offered() -> Result<(Generator, u32), String> {
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
-            let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
-            format!("DLSS: {why}; FSR: {fsr}")
+            // The default's two: on an NVIDIA card DLSS alone (never FSR there), and FSR's reason only where it has one.
+            default_why(&why, offered_by(Generator::Fsr).err().filter(|_| !nvidia()).as_deref())
         } else {
             format!("{}: {why}", generator.name())
         }
@@ -387,6 +387,10 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
+    // Waiting for XeSS (`xess_hint` says so) with no generator running: nothing else is to start.
+    if waits_for_xess(xess_asked(), false, running().is_some()) {
+        return String::new();
+    }
     if let Some(said) = crate::slfg::status() {
         return said;
     }
@@ -448,6 +452,14 @@ fn wanted() -> (Generator, u32) {
     match offered_by(generator) {
         Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
+    }
+}
+
+/// Why the default generator does not generate: DLSS's reason, and FSR's where there is one to say.
+fn default_why(dlss: &str, fsr: Option<&str>) -> String {
+    match fsr.filter(|f| !f.is_empty()) {
+        Some(fsr) => format!("DLSS: {dlss}; FSR: {fsr}"),
+        None => format!("DLSS: {dlss}"),
     }
 }
 
@@ -3952,7 +3964,15 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod xess_wait_tests {
-    use super::waits_for_xess;
+    use super::{default_why, waits_for_xess};
+
+    /// The default's reason: no empty "FSR: " where FSR has nothing to say (or is not said, on an NVIDIA card).
+    #[test]
+    fn the_defaults_reason_names_only_what_has_one() {
+        assert_eq!(default_why("an RTX 40 or newer", None), "DLSS: an RTX 40 or newer");
+        assert_eq!(default_why("an RTX 40 or newer", Some("")), "DLSS: an RTX 40 or newer");
+        assert_eq!(default_why("no driver", Some("no runtime")), "DLSS: no driver; FSR: no runtime");
+    }
 
     /// XeSS asked for and not presenting: a generator that does not run is not started; the one that runs goes on.
     #[test]
