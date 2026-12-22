@@ -2876,8 +2876,9 @@ thread_local! {
 
 /// Whether the legacy multiply (`0 x anything = 0`, [`Lower::legacy_mul`]) asks whether either of
 /// two factors the program computes is zero with one compare, `min(|a|, |b|) == 0`, in place of
-/// `a == 0 || b == 0`: only on an AMD host, there on by default since 2.0 and off where
-/// `CLANCY_AMD_LEGACY_MUL_MIN` is `0`, `off`, `false` or `no`.
+/// `a == 0 || b == 0`: only on an AMD host and where `CLANCY_AMD_LEGACY_MUL_MIN` asks for it. Off
+/// by default in 2.0: a directional shadow regression (shadows move with the camera) is under
+/// investigation; `=1` turns it on.
 ///
 /// The same answer for every pair of bits, whatever the host does with denormals as long as it
 /// does one thing in a program (a DXIL program has one f32 denormal mode):
@@ -2892,7 +2893,7 @@ thread_local! {
 /// The product itself is the same instruction either way. Not every bit of a program's results
 /// is the same on a card: of two NaN factors the product has one's payload and sign, and an RX
 /// 7800 XT's driver ordered the factors the other way beside the one compare (`-|a| * |b|`; the
-/// result a NaN in both). Only which NaN comes out of two NaNs changes; on by default since 2.0.
+/// result a NaN in both). Only which NaN comes out of two NaNs changes.
 ///
 /// Why: AMD's shader compiler keeps the two compares and the scalar `or` of their lane masks,
 /// a round trip between the vector and the scalar units for each multiply.
@@ -2902,7 +2903,7 @@ pub(super) fn legacy_mul_one_compare() -> bool {
         return on;
     }
     static ASKED: super::NvidiaSwitch = std::sync::OnceLock::new();
-    host_is_amd() && super::switch_asked(&ASKED, "CLANCY_AMD_LEGACY_MUL_MIN") != Some(false)
+    host_is_amd() && super::switch_asked(&ASKED, "CLANCY_AMD_LEGACY_MUL_MIN") == Some(true)
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
