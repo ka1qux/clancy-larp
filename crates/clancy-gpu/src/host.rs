@@ -19381,6 +19381,11 @@ impl Host {
         Some((desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart))
     }
 
+    /// The card's real PCI vendor id.
+    pub(crate) fn vendor(&self) -> Option<u32> {
+        self.adapter.as_ref().and_then(|a| crate::realcard::desc1(a).ok()).map(|d| d.VendorId)
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter

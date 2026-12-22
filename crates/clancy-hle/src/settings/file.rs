@@ -247,6 +247,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         "the hook is placed once, before the title starts" => {
             "setting.start_reason.weather_fix"
         },
+        clancy_game::settings::ULTRAWIDE_MENUS_AT_START => "setting.start_reason.ultrawide_menus",
         "the title takes the value while it runs, but draws with it only once its renderer's resources are made again" => {
             "setting.start_reason.rt_local_shadows"
         },
