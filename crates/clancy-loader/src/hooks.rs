@@ -120,7 +120,7 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     KnownEnd {
         rvas: &[0x2215c35, WATCHDOG_TRAP],
         cause: "the game stood still for 30 s and its own watchdog closed it: while loading for the first time it is pipelines being compiled; during play it is usually the graphics card that stopped answering",
-        what_helps: "while loading for the first time, start again: the pipelines compiled so far are kept. During play: keep Windows' default GPU timeout (the launcher's Support page), try textures one level lower and update the graphics driver. If it happens every time, send the report. CLANCY_STACKS_AT_KILL=1 shows what stood still; CLANCY_TITLE_WATCHDOG=0 tells the watchdog to quit",
+        what_helps: "while loading for the first time, start again: the pipelines compiled so far are kept. During play: keep Windows' default GPU timeout (the launcher's Support > Windows' GPU timeout), try textures one level lower and update the graphics driver. If it happens every time, send the report. CLANCY_STACKS_AT_KILL=1 shows what stood still; CLANCY_TITLE_WATCHDOG=0 tells the watchdog to quit",
     },
 ];
 

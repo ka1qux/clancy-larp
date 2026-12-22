@@ -154,6 +154,41 @@ fn clamp_hdr_override_false_disables_on_nvidia() {
     );
 }
 
+/// The check of an AMD card's 16-bit operations runs only with `CLANCY_NATIVE_F16` asked on: unset
+/// (here, in this process) and set off, no AMD host asks for it; set on, one does.
+#[test]
+fn the_16_bit_check_runs_only_where_asked() {
+    if std::env::var_os("CLANCY_NATIVE_F16").is_none() {
+        let _lock = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = HostGuard;
+        clancy_shader::emit::set_host_amd(true);
+        assert!(!clancy_shader::emit::half_check_wanted(), "unset");
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    for (value, wanted) in [("1", true), ("0", false), ("off", false)] {
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", "the_16_bit_check_child", "--ignored", "--nocapture"])
+            .env("CLANCY_NATIVE_F16", value)
+            .env("CHECK_WANTED", if wanted { "1" } else { "0" })
+            .output()
+            .expect("spawn child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "CLANCY_NATIVE_F16={value}: {stdout}");
+    }
+}
+
+#[ignore]
+#[test]
+fn the_16_bit_check_child() {
+    let Ok(wanted) = std::env::var("CHECK_WANTED") else { return };
+    let _lock = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = HostGuard;
+    clancy_shader::emit::set_host_amd(false);
+    assert!(!clancy_shader::emit::half_check_wanted(), "not AMD's");
+    clancy_shader::emit::set_host_amd(true);
+    assert_eq!(clancy_shader::emit::half_check_wanted(), wanted == "1");
+}
+
 #[ignore]
 #[test]
 fn clamp_hdr_override_false_child() {

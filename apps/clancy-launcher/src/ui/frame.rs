@@ -1,4 +1,5 @@
-//! The window's frame: the side bar (the mark, the pages, the supporters) and the footer (the status and PLAY).
+//! The window's frame: the side bar (the mark, the pages, the supporters, the gear of Settings) and the
+//! footer (the status and PLAY).
 
 use super::*;
 
@@ -6,6 +7,10 @@ use super::*;
 /// the space between.
 pub(super) const CHANGED_W: f32 = 40.0;
 pub(super) const CHANGED_GAP: f32 = 6.0;
+
+/// The gear of Settings beside Discord at the foot of the side bar, and the space between.
+const GEAR_W: f32 = 40.0;
+const GEAR_GAP: f32 = 6.0;
 
 impl App {
     pub(super) fn toggle_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) {
@@ -105,7 +110,7 @@ impl App {
         changed
     }
 
-    /// The launcher's language, a row of the Support page.
+    /// The launcher's language, a row of the Settings page.
     pub(super) fn language_row(&mut self, ui: &mut egui::Ui) {
         let mut lang_value = self.lang.code().to_owned();
         let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
@@ -129,38 +134,48 @@ impl App {
     /// left out (the tip and the button's name still have it).
     pub(super) fn nav_width(&self, ctx: &egui::Context) -> f32 {
         let width = |s: &str, font: FontId| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font, c::TEXT).size().x);
-        let widest = PAGES.iter().map(|p| width(self.t(p.1), head_font(12.5))).fold(0.0, f32::max);
+        let widest = PAGES[..NAV].iter().map(|p| width(self.t(p.1), head_font(12.5))).fold(0.0, f32::max);
         (12.0 + 44.0 + widest + 24.0).max(224.0)
     }
 
     pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
-        // The mark and the name, the version under them, and where it is made.
-        let mark = Rect::from_min_size(pos2(rect.left() + 24.0, rect.top() + 26.0), vec2(28.0, 34.0));
+        // The mark and the name, and under them the version with where it is made, then the author (their
+        // page on X): each line centred over the search and the pages.
+        const MARK: egui::Vec2 = vec2(28.0, 34.0);
+        const MARK_GAP: f32 = 12.0;
+        let axis = rect.center().x.round() + 1.0;
+        let size = |ui: &egui::Ui, text: &str, font: FontId| ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, c::TEXT).size());
+        let name_w = size(ui, "CLANCY", cond(21.0)).x;
+        let mark = Rect::from_min_size(pos2((axis - (MARK.x + MARK_GAP + name_w) / 2.0).round(), rect.top() + 26.0), MARK);
         super::brand::paint_mark(ui.painter(), mark);
-        let name = paint_text(ui, pos2(mark.right() + 12.0, mark.center().y - 3.0), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
-        let version = paint_text(ui, pos2(name.left() + 1.0, name.bottom() - 1.0), Align2::LEFT_TOP, &format!("v{}", self.root.version), small(), c::DIM);
-        // The stamp, from the mark's edge: Portuguese to its own, English to everyone else, then the
-        // author (their page on X).
-        let tiny = FontId::new(pt(7.5), small().family);
+        paint_text(ui, pos2(mark.right() + MARK_GAP, mark.center().y), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
+        // Portuguese to its own, English to everyone else.
+        let tiny = FontId::new(pt(8.0), small().family);
         let made = if self.lang == Lang::Pt { "Feito no Brasil" } else { "Made in Brazil" };
-        let made = paint_text(ui, pos2(mark.left(), version.bottom() + 1.0), Align2::LEFT_TOP, &format!("{made} \u{b7} by "), tiny.clone(), c::DIM);
-        let room = ui.fonts_mut(|f| f.layout_no_wrap(paths::AUTHOR.to_owned(), tiny.clone(), c::SUB).size());
-        let author = Rect::from_min_size(made.right_top(), room);
+        let made = paint_text(ui, pos2(axis, mark.bottom() + 8.0), Align2::CENTER_TOP, &format!("v{}  \u{b7}  {made}", self.root.version), tiny.clone(), c::DIM);
+        let [by, author, on] = ["by ", paths::AUTHOR, " on X"].map(|t| size(ui, t, tiny.clone()));
+        let left = (axis - (by.x + author.x + on.x) / 2.0).round();
+        paint_text(ui, pos2(left, made.bottom() + 2.0), Align2::LEFT_TOP, "by ", tiny.clone(), c::DIM);
+        let author = Rect::from_min_size(pos2(left + by.x, made.bottom() + 2.0), author);
         let resp = ui.interact(author.expand(2.0), ui.scope_id().with("author"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, paths::AUTHOR));
-        paint_text(ui, author.min, Align2::LEFT_TOP, paths::AUTHOR, tiny, if resp.hovered() { c::TEXT } else { c::SUB });
+        paint_text(ui, author.min, Align2::LEFT_TOP, paths::AUTHOR, tiny.clone(), if resp.hovered() { c::TEXT } else { c::SUB });
+        if resp.hovered() {
+            ui.painter().hline(author.x_range(), author.bottom() - 1.0, Stroke::new(1.0, c::TEXT));
+        }
+        paint_text(ui, author.right_top(), Align2::LEFT_TOP, " on X", tiny, c::DIM);
         if resp.has_focus() {
             focus_ring(ui, author.expand(2.0), 4);
         }
-        if resp.on_hover_text(paths::AUTHOR_URL).clicked() {
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(paths::AUTHOR_URL).clicked() {
             paths::open(paths::AUTHOR_URL);
         }
         // The search, under the mark: a field's look, its word and its key (Ctrl+K opens the same box),
         // and beside it the button of the options changed from their default.
         let ctx = ui.ctx().clone();
         self.refresh_changed(&ctx);
-        let line = Rect::from_min_size(pos2(rect.left() + 14.0, mark.bottom() + 34.0), vec2(rect.width() - 26.0, 36.0));
+        let line = Rect::from_min_size(pos2(rect.left() + 14.0, author.bottom() + 14.0), vec2(rect.width() - 26.0, 36.0));
         let search = Rect::from_min_max(line.min, pos2(line.right() - CHANGED_W - CHANGED_GAP, line.bottom()));
         let changed = Rect::from_min_max(pos2(line.right() - CHANGED_W, line.top()), line.max);
         let resp = ui.interact(search, ui.scope_id().with("search"), Sense::click()).on_hover_text(self.t("search_tip"));
@@ -207,9 +222,17 @@ impl App {
             self.open_changed_panel(&ctx);
         }
         let top = search.bottom() + 16.0;
-        const ROW: f32 = 42.0;
-        for (n, (_, key, glyph)) in PAGES.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(rect.left() + 14.0, top + (ROW + 4.0) * n as f32), vec2(rect.width() - 26.0, ROW));
+        // At the bottom: the Discord server and the gear of Settings beside it, the ways to support
+        // Clancy above them (outlined buttons), the supporters running above those.
+        let bottom = Rect::from_min_size(pos2(rect.left() + 14.0, rect.bottom() - 18.0 - 40.0), vec2(rect.width() - 26.0, 40.0));
+        let discord = Rect::from_min_max(bottom.min, pos2(bottom.right() - GEAR_W - GEAR_GAP, bottom.bottom()));
+        let gear = Rect::from_min_max(pos2(bottom.right() - GEAR_W, bottom.top()), bottom.max);
+        let card = bottom.translate(vec2(0.0, -48.0));
+        // The pages' rows: lower in a short window, so that every one fits over the buttons.
+        const ROW_GAP: f32 = 4.0;
+        let row = ((card.top() - 12.0 - top) / NAV as f32 - ROW_GAP).floor().clamp(32.0, 42.0);
+        for (n, (_, key, glyph)) in PAGES[..NAV].iter().enumerate() {
+            let r = Rect::from_min_size(pos2(rect.left() + 14.0, top + (row + ROW_GAP) * n as f32), vec2(rect.width() - 26.0, row));
             let resp = ui.interact(r, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
             let sel = self.page == n;
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, self.t(key)));
@@ -228,18 +251,14 @@ impl App {
             }
             // A new version: a red dot on Home, where its update row is (and its block says it).
             let p = ui.painter();
-            if PAGES[n].0 == "home" && self.check.release().is_some() {
+            if n == HOME && self.check.release().is_some() {
                 p.circle_filled(pos2(r.right() - 16.0, r.center().y), 4.0, c::ACCENT);
             }
             paint_text(ui, pos2(r.left() + 22.0, r.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), if sel { c::ACCENT } else { c::SUB });
             let font = FontId::new(pt(11.0), eframe::egui::FontFamily::Name(if sel { "semibold" } else { "medium" }.into()));
             paint_text(ui, pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, self.t(key), font, if sel || resp.hovered() { c::TEXT } else { c::NAV_TEXT });
         }
-        let below = top + (ROW + 4.0) * PAGES.len() as f32 + 12.0;
-        // At the bottom: the Discord server, Support Clancy above it (outlined buttons), the
-        // supporters running above them.
-        let discord = Rect::from_min_size(pos2(rect.left() + 14.0, rect.bottom() - 18.0 - 40.0), vec2(rect.width() - 26.0, 40.0));
-        let card = discord.translate(vec2(0.0, -48.0));
+        let below = top + (row + ROW_GAP) * NAV as f32 + 12.0;
         if discord.top() >= below {
             let resp = ui.interact(discord, ui.scope_id().with("discord"), Sense::click());
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, "Discord"));
@@ -261,7 +280,9 @@ impl App {
                 paths::open(paths::DISCORD_URL);
             }
         }
-        // Above it the top supporters, three rows in sight running upward through all of them
+        // The gear, whatever the window's height: Settings is in no row above.
+        self.gear(ui, gear);
+        // Above them the top supporters, three rows in sight running upward through all of them
         // (still under the pointer): a medal and the name.
         let shown = self.donors.0.len().min(3);
         let podium = Rect::from_min_max(pos2(card.left(), card.top() - 12.0 - 26.0 - 24.0 * shown as f32), pos2(card.right(), card.top() - 12.0));
@@ -333,9 +354,44 @@ impl App {
                 focus_ring(ui, podium, 10);
             }
             if resp.on_hover_text(self.t("donors_tip")).clicked() {
-                self.page = PAGES.iter().position(|p| p.0 == "support").unwrap_or(self.page);
-                self.scroll_to_donors = true;
+                self.page = SUPPORTERS;
             }
+        }
+    }
+
+    /// The side bar's gear in `rect`: it opens Settings, lit while that page is open, with a red dot
+    /// while a new version is known (its updates are on that page), as Home's row.
+    fn gear(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let (_, key, glyph) = PAGES[SETTINGS];
+        let sel = self.page == SETTINGS;
+        let mut name = self.t(key).to_owned();
+        let new = self.check.release().map(|r| fmt(self.t("home_upd"), &[&r.version_text()]));
+        if let Some(new) = &new {
+            name = format!("{name}. {new}");
+        }
+        let resp = ui.interact(rect, ui.scope_id().with("gear"), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, &name));
+        let p = ui.painter();
+        if sel || resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(9), if sel { c::NAV_SEL } else { c::NAV_HOVER });
+        }
+        p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, if sel { c::ACCENT } else { c::FIELD_LINE }), StrokeKind::Inside);
+        if resp.has_focus() {
+            focus_ring(ui, rect, 9);
+        }
+        let ink = if sel {
+            c::ACCENT
+        } else if resp.hovered() {
+            c::TEXT
+        } else {
+            c::SUB
+        };
+        paint_text(ui, rect.center(), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), ink);
+        if new.is_some() {
+            ui.painter().circle_filled(pos2(rect.right() - 9.0, rect.top() + 9.0), 4.0, c::ACCENT);
+        }
+        if resp.on_hover_text(format!("{name}\n{}", self.t("sub_settings"))).clicked() {
+            self.page = SETTINGS;
         }
     }
 
@@ -536,7 +592,104 @@ const PODIUM_SLIDE: f64 = 0.4;
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::folder;
     use super::*;
+
+    /// A frame of the side bar in a window `height` tall, with `events`: what a screen reader finds
+    /// on it (the kind, the name and the place of each).
+    fn bar(app: &mut App, ctx: &egui::Context, height: f32, events: Vec<egui::Event>) -> Vec<(egui::Role, String, Rect)> {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(940.0, height))), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let width = app.nav_width(ui.ctx());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))), |ui| app.nav(ui));
+        });
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
+        nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                let b = n.bounds()?;
+                Some((n.role(), n.label()?.to_owned(), Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
+            })
+            .collect()
+    }
+
+    /// `folder` with five supporters and F10's catalogue said to be missing (no clancy.exe asked).
+    fn with_supporters(name: &str) -> (PathBuf, App, egui::Context) {
+        let (dir, mut app) = folder(name);
+        app.opts.cat = Some((app.lang, None));
+        app.donors.0 = (1..=5).map(|n| donors::Donor { name: format!("Supporter {n}"), message: String::new() }).collect();
+        let ctx = egui::Context::default();
+        fonts(&ctx, true);
+        style(&ctx);
+        ctx.enable_accesskit();
+        (dir, app, ctx)
+    }
+
+    fn place(nodes: &[(egui::Role, String, Rect)], role: egui::Role, name: &str) -> Option<Rect> {
+        nodes.iter().find(|(r, n, _)| *r == role && n == name).map(|(_, _, rect)| *rect)
+    }
+
+    /// Every page's row, the gear, Discord and the donation buttons are on the side bar at any height
+    /// the window has, the supporters too from 720 points up (its height at first), none over another.
+    #[test]
+    fn the_side_bar_holds_every_page_and_the_gear_with_nothing_over_another() {
+        use egui::Role::{Button, Link, Tab};
+        let (dir, mut app, ctx) = with_supporters("nav-rows");
+        for lang in Lang::ALL {
+            app.lang = lang;
+            app.opts.cat = Some((lang, None));
+            for height in [540.0, 720.0, 760.0, 1000.0] {
+                bar(&mut app, &ctx, height, Vec::new());
+                let nodes = bar(&mut app, &ctx, height, Vec::new());
+                let mut wanted: Vec<(egui::Role, &str)> = PAGES[..NAV].iter().map(|p| (Tab, app.t(p.1))).collect();
+                wanted.extend([(Button, app.t("tab_settings")), (Link, "Discord"), (Link, "PIX"), (Link, "Ko-fi")]);
+                if height >= 720.0 {
+                    wanted.push((Link, app.t("donors_top")));
+                }
+                let at = |(role, name): (egui::Role, &str)| place(&nodes, role, name).unwrap_or_else(|| panic!("{} at {height}: no {name}", lang.code()));
+                let places: Vec<Rect> = wanted.iter().map(|&w| at(w)).collect();
+                let bar_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(app.nav_width(&ctx), height));
+                for (i, a) in places.iter().enumerate() {
+                    assert!(bar_rect.contains_rect(*a), "{} at {height}: {} is at {a:?}", lang.code(), wanted[i].1);
+                    for (j, b) in places.iter().enumerate().skip(i + 1) {
+                        assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "{} at {height}: {} {a:?} over {} {b:?}", lang.code(), wanted[i].1, wanted[j].1);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The gear opens Settings, and says a new version; the supporters' card opens their page; no row
+    /// of the side bar is either.
+    #[test]
+    fn the_gear_opens_settings_and_the_supporters_their_page() {
+        let (dir, mut app, ctx) = with_supporters("nav-gear");
+        let click = |app: &mut App, at: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+                bar(app, &ctx, 760.0, events);
+            }
+        };
+        bar(&mut app, &ctx, 760.0, Vec::new());
+        let nodes = bar(&mut app, &ctx, 760.0, Vec::new());
+        let gear = place(&nodes, egui::Role::Button, app.t("tab_settings")).expect("the gear");
+        let supporters = place(&nodes, egui::Role::Link, app.t("donors_top")).expect("the supporters");
+        click(&mut app, gear.center());
+        assert_eq!(app.page, SETTINGS);
+        click(&mut app, supporters.center());
+        assert_eq!(app.page, SUPPORTERS);
+        // Neither of them is a row of the side bar.
+        assert!(PAGES[..NAV].iter().all(|p| p.0 != "settings" && p.0 != "supporters"));
+        // A new version: the gear's name says it.
+        let new = update::release_of_tag("v9.9.9").expect("a release");
+        app.check = Check::New(new.clone());
+        let nodes = bar(&mut app, &ctx, 760.0, Vec::new());
+        let name = format!("{}. {}", app.t("tab_settings"), fmt(app.t("home_upd"), &[&new.version_text()]));
+        assert!(place(&nodes, egui::Role::Button, &name).is_some(), "{nodes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_supporters_move_a_name_at_a_time_and_not_at_all_without_animations() {

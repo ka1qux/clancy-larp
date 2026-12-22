@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 209] = [
+const RUNTIME_ONLY: [&str; 269] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -451,8 +451,27 @@ const RUNTIME_ONLY: [&str; 209] = [
     // Whether a thread that ends gives back its unused staging slots
     // (`crate::descriptor::stage`): descriptor slots, not pipelines.
     "CLANCY_STAGED_EXIT_RETURN",
-    // The DirectStorage workers' thread priority: scheduling, not pipelines.
+    // The DirectStorage workers' thread priority, count, staging and handles,
+    // and what they do while requests are late (`clancy_hle` dstorage and its
+    // `catchup`): scheduling, not pipelines. (A player asked to try more
+    // workers had every pipeline made again.)
     "CLANCY_DSTORAGE_PRIORITY",
+    "CLANCY_DSTORAGE_WORKERS",
+    "CLANCY_DSTORAGE_STAGING_MB",
+    "CLANCY_DSTORAGE_SIDE_BY_SIDE",
+    "CLANCY_DSTORAGE_FILE_READS",
+    "CLANCY_DSTORAGE_CATCH_UP",
+    "CLANCY_DSTORAGE_LATE_BOOST",
+    "CLANCY_DSTORAGE_URGENT",
+    "CLANCY_DSTORAGE_HELPERS",
+    // The decoded-result store's size and its check (`clancy_hle` dstorage
+    // `store`, the only reader of either): which bytes are kept on disk and
+    // whether a hit is decoded again to compare, never a pipeline.
+    "CLANCY_DSTORAGE_CACHE_GB",
+    "CLANCY_DSTORAGE_CACHE_CHECK",
+    // Whether a Series S streamed pool rises by the card's room (`crate::pager`):
+    // how much streams, not how a pipeline is made.
+    "CLANCY_SERIES_S_TEXTURE_ROOM",
     // Whether the phone photo readers read an item's block at its row pitch
     // (`apps/clancy` `copyback`): CPU reads, not pipelines.
     "CLANCY_PHOTO_LAYOUT",
@@ -510,6 +529,31 @@ const RUNTIME_ONLY: [&str; 209] = [
     // Whether the settings menu and the pipelines' progress are 2.0's painted cards
     // (`crate::overlay::cards`): what the overlay draws, not the title's pipelines.
     "CLANCY_MENU_CARD",
+    // Which stops of the title's own it goes on from (`apps/clancy` `title_stops`): the
+    // title's CPU code, not a pipeline.
+    "CLANCY_SKIP_TITLE_STOPS",
+    // The batch contexts of the title's frame jobs and the wait for a free one (`apps/clancy`
+    // `job_contexts`, `clancy_loader::wait_for_job_contexts`): the title's CPU jobs, not a pipeline.
+    "CLANCY_JOB_CONTEXTS",
+    "CLANCY_JOB_CONTEXT_WAIT",
+    // Whether a push onto the title's full ring of render-phase jobs waits for room (`apps/clancy`
+    // `phase_room`): which thread records a phase and when, not how.
+    "CLANCY_PHASE_QUEUE_WAIT",
+    // Whether a put into a queue of the title yields its core while it waits for its turn
+    // (`apps/clancy` `queue_put`): the title's CPU code, not a pipeline.
+    "CLANCY_QUEUE_PUT_YIELD",
+    // Whether a submission waits for fewer lists in the air without the submission lock
+    // (`crate::perf_flags`): how submissions wait, not a pipeline.
+    "CLANCY_MOST_WAIT_UNLOCKED",
+    // Whether a pipeline nobody asked for is let go during a present (`crate::warm_release`):
+    // when one is released, not how it is made.
+    "CLANCY_PRESENT_RELEASE_TURN",
+    // The room of the title's scene queue (`apps/clancy` `scene_queue`): where an array of
+    // the title's lies, not a pipeline.
+    "CLANCY_SCENE_QUEUE_ROOM",
+    // Whether a pack's entry with no type is passed over (`apps/clancy` `entry_type`):
+    // the title's reading of its files, not a pipeline.
+    "CLANCY_ENTRY_TYPE_GUARD",
     // The decoded zlib kept in memory (`clancy_hle` dstorage) and the helpers that make a
     // large burst's textures (`crate::mips::burst`): when bytes and textures are made, not
     // what a pipeline is.
@@ -524,11 +568,95 @@ const RUNTIME_ONLY: [&str; 209] = [
     "CLANCY_GLOBAL_TABLE_LOCKS",
     "CLANCY_RT_LIVE_PAGES",
     "CLANCY_BUFOBJ_PAGES",
+    // How many calls a submission's lists go to the queue in (`crate::host` `Host::submit`).
+    "CLANCY_SUBMIT_MERGE",
     "CLANCY_CPU_COUNTS",
     "CLANCY_AB",
+    // The variables below are the menu's options and the launcher's choices. What the title
+    // describes otherwise under one of them has another key of its own (`super::make::key_of`);
+    // the layer makes the same blob's name of the same key, since none is read by the
+    // translation, the replacements, the root signature or the host's description
+    // (`HostPipeline::make`). The same options set in settings.ini or in F10 were never in
+    // the identity. `CLANCY_HDR` and `CLANCY_RT_OMM` stay in it: the first as decided before,
+    // the second is the translation's and a pipeline flag.
+    //
+    // The title's own state on the CPU: its weather schedule (`clancy_hle::weather`; the
+    // launcher sets it for a preparation alone, whose manifest the game then threw away) and
+    // its first-person view (`clancy_hle::firstperson`).
+    "CLANCY_WEATHER_FIX",
+    "CLANCY_FIRST_PERSON",
+    // The layer's texts, what the title's store says is owned (`clancy_hle`'s `xstore`), and a
+    // test of the launcher's that `clancy.exe` does not read.
+    "CLANCY_LANGUAGE",
+    "CLANCY_OWNED",
+    "CLANCY_LAUNCHER_NVIDIA",
+    // The mouse (`clancy_hle`'s `gameinput`), as the input mapping above.
+    "CLANCY_MOUSE_SENS",
+    "CLANCY_MOUSE_INVERT_Y",
+    // The window's monitor, the display mode the title is told and the swap chain's size
+    // (`crate::monitor`, `crate::dxgi`, `crate::output_mode`), the title's output size in its
+    // settings block, the frame clock (`crate::frame`), the present's interval, and the HUD
+    // planes' viewports (`crate::hud_layout`).
+    "CLANCY_MONITOR",
+    "CLANCY_DISPLAY_SIZE",
+    "CLANCY_RESOLUTION",
+    "CLANCY_FRAME_RATE",
+    "CLANCY_VSYNC",
+    "CLANCY_HUD_PLACEMENT",
+    "CLANCY_HUD_SCALE",
+    // NVIDIA's latency markers and its frame warp (`crate::reflex`, `crate::latewarp`).
+    "CLANCY_REFLEX",
+    "CLANCY_REFLEX_WARP",
+    // Which upscaler and frame generator run in place of the title's, at which scale, and the
+    // layer's own passes after them (`crate::dlss`, `crate::dlssd`, `crate::dlssfg`,
+    // `crate::xefg`, `crate::sharpen`, `crate::planes`), whose pipelines are not the title's.
+    "CLANCY_UPSCALER",
+    "CLANCY_UPSCALER_SCALE",
+    "CLANCY_DLSS_RR",
+    // AMD's denoiser before FSR (`crate::rayregen`): its prepass and its context are the layer's.
+    "CLANCY_FSR_RAY_REGEN",
+    "CLANCY_SHARPENING",
+    "CLANCY_EXPOSURE",
+    "CLANCY_FRAME_GENERATION",
+    "CLANCY_FRAME_GENERATOR",
+    "CLANCY_XESS_FG",
+    // Which of its denoising passes the title dispatches: bytes of its CPU code
+    // (`apps/clancy` `apply_denoiser_patches`).
+    "CLANCY_TITLE_DENOISERS",
+    // The white and the peak of the HDR10 picture (`crate::hdr`): constants of the layer's own
+    // passes and the luminance the title is told.
+    "CLANCY_HDR_PAPER_WHITE",
+    "CLANCY_HDR_MAX_NITS",
+    // Where upload memory lies on an NVIDIA card (`crate::nvapi`) and how many levels streamed
+    // textures drop (`crate::cardmem`): memory.
+    "CLANCY_CVV",
+    "CLANCY_TEXTURE_DETAIL",
+    // Whether the listed graphics pipelines stay resident from the menu on (`super::make`), as
+    // `CLANCY_KEEP_GRAPHICS_PIPELINES`.
+    "CLANCY_PIPELINES_ALL",
+    // Code of the title's CPU in four hot places (`apps/clancy` `title_spin`) and three guards
+    // of its pools and record sets (`vehicle_pool`, `record_set`, `pool_empty`): processor
+    // code, not a pipeline.
+    "CLANCY_TITLE_SPIN",
+    "CLANCY_VEHICLE_POOL_GUARD",
+    "CLANCY_RECORD_SET_GUARD",
+    "CLANCY_POOL_EMPTY_GUARD",
+    // Whether a mip handle's change is told apart from the changes of buffer memory
+    // (`crate::descriptor::stage::mips_changed`): which staged views are made again, not the
+    // title's pipelines.
+    "CLANCY_MIP_CHANGES_APART",
+    // On a small card, freed copy ranges placed again and geometry in 2 MB chunks (`crate::cardmem`):
+    // memory.
+    "CLANCY_SMALL_CARD_PACK",
+    // Fewer drawn pipelines kept on a small card (`super::created`): memory.
+    "CLANCY_SMALL_CARD_PIPELINES",
+    // The budget by what the card really holds of ours (`crate::cardheld`): memory.
+    "CLANCY_CARD_RESIDENT",
+    // Textures made for placed views let go when the pager unmaps their memory (`crate::resource`):
+    // memory.
+    "CLANCY_PLACED_UNMAP_RELEASE",
     // Intel's XeSS frame generation, its limit off Intel's cards, its frames' pace and where XeLL waits
     // (`crate::xefg`): Intel's own shaders and what is shown, not the title's pipelines.
-    "CLANCY_XESS_FG",
     "CLANCY_XESS_PATH",
     "CLANCY_XESS_FG_UNLOCK",
     "CLANCY_XESS_FG_PACING",
@@ -546,8 +674,13 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
 /// manifest before (the paths themselves are still read by their own code,
 /// with its own rules). Not
 /// `CLANCY_SHADER_REPLACE`, whose replacements a description is made from, nor
-/// `CLANCY_GAME_DIR`, the title itself.
-const PLACES: [&str; 12] = [
+/// `CLANCY_GAME_DIR`, the title itself. The measuring files too (`CLANCY_METRICS`, the card
+/// times' CSVs): a run that records them (the launcher's box names the file by the hour, and
+/// `clancy benchmark` sets them all) kept no manifest for the next plain run.
+const PLACES: [&str; 15] = [
+    "CLANCY_METRICS",
+    "CLANCY_CARD_TIMES_CSV",
+    "CLANCY_CARD_PHASES_CSV",
     "CLANCY_DATA_DIR",
     "CLANCY_CACHE_DIR",
     "CLANCY_CAPTURE",
@@ -1157,6 +1290,11 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     if clancy_shader::emit::clamp_hdr_enabled() {
         hash.update(b"clamp_hdr");
     }
+    // 16-bit operations an AMD card passed the check for (`crate::f16check`): the outcome, which
+    // the switch's value below does not say; only where on, as above.
+    if clancy_shader::emit::native_f16() == clancy_shader::emit::NativeF16::Checked {
+        hash.update(b"native_f16_checked");
+    }
     // Functions returning from one block (under Wine), as the shader cache hashes it.
     hash.update(&[u8::from(clancy_shader::emit::single_return())]);
     hash.update(&clancy_shader::emit::shader_opt().to_le_bytes());
@@ -1566,7 +1704,48 @@ mod tests {
         for value in ["1", "0", "probe"] {
             assert_eq!(with(Some(("CLANCY_WATER_DISTURBER_ORDER", value))), base, "CLANCY_WATER_DISTURBER_ORDER={value}");
         }
-        assert_ne!(with(Some(("CLANCY_RESOLUTION", "3840x2160"))), base);
+        assert_ne!(with(Some(("CLANCY_ROOT_FLAGS", "0"))), base);
+    }
+
+    /// The launcher's preparation and the game's start after it share one warm manifest. Both
+    /// environments as `apps/clancy-launcher` `play.rs` makes them: `environment_for`'s for a
+    /// player who set most of its rows, and `preload_environment`'s own on top. The weather fix,
+    /// off in the preparation and not said in the start, gave them two identities, and the game
+    /// described again every pipeline the preparation had gone through.
+    #[test]
+    fn a_preparation_and_the_game_after_it_have_one_identity() {
+        let game = [
+            ("CLANCY_GAME_DIR", "D:\\game"),
+            ("CLANCY_DATA_DIR", "D:\\clancy\\data"),
+            ("CLANCY_CACHE_DIR", "D:\\clancy\\cache"),
+            ("CLANCY_SHADER_REPLACE", "D:\\clancy\\bin\\shader-replace"),
+            ("CLANCY_SKIP_INTRO", "1"),
+            ("CLANCY_DISPLAY_SIZE", "host"),
+            ("CLANCY_RESOLUTION", "2560x1440"),
+            ("CLANCY_MONITOR", "\\\\.\\DISPLAY2"),
+            ("CLANCY_FSR_PATH", "D:\\clancy\\bin\\fsr"),
+            ("CLANCY_FRAME_RATE", "75"),
+            ("CLANCY_RT_OMM", "0"),
+            ("CLANCY_PIPELINES_ALL", "1"),
+            ("CLANCY_SHADER_THREADS", "6"),
+            ("CLANCY_OWNED", "9NBLGGH00001"),
+        ];
+        let preparation = [("CLANCY_PRELOAD", "1"), ("CLANCY_WEATHER_FIX", "0"), ("CLANCY_PRELOAD_WINDOW", "minimized")];
+        let identity = |vars: &[(&str, &str)]| {
+            let mut p = parts();
+            p.env = blob_env(vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let start = identity(&game);
+        assert_eq!(identity(&[&game[..], &preparation].concat()), start);
+        // The fix told off in the start too (its saves not copied yet), or its row on.
+        for weather in ["0", "1"] {
+            assert_eq!(identity(&[&game[..], &[("CLANCY_WEATHER_FIX", weather)]].concat()), start);
+        }
+        // What does change a description still parts them.
+        assert_ne!(identity(&[&game[..], &preparation, &[("CLANCY_RT_WALK_REPLACE", "1")]].concat()), start);
+        let micromaps: Vec<_> = game.iter().copied().filter(|(k, _)| *k != "CLANCY_RT_OMM").collect();
+        assert_ne!(identity(&micromaps), start);
     }
 
     /// A test harness gives each run its own script file; the path is no input
@@ -1630,6 +1809,8 @@ mod tests {
                 ("CLANCY_CAPTURE", "\"D:\\runs\\a\\cap\""),
                 ("CLANCY_INPUT_SCRIPT", "0:A;3:A"),
                 ("CLANCY_DLSS_PATH", "D:\\dlss"),
+                ("CLANCY_METRICS", "D:\\runs\\a\\metrics-20261221-1200.csv"),
+                ("CLANCY_CARD_PHASES_CSV", "D:\\runs\\a\\phases.csv"),
             ]
             .into_iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),

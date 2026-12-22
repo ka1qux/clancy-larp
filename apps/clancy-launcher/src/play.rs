@@ -71,6 +71,11 @@ pub fn has_sdl(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("sdl").join("SDL3.dll").is_file())
 }
 
+/// FSR Ray Regeneration's denoiser beside FSR's files (fetched for an RX 9000 card only).
+pub fn has_fsr_denoiser(layer: Option<&Layer>) -> bool {
+    layer.is_some_and(|l| l.bin.join("fsr").join(crate::deps::FSR_DENOISER).is_file())
+}
+
 pub fn has_xess(layer: Option<&Layer>) -> bool {
     layer.is_some_and(|l| l.bin.join("xess").join("libxess_fg.dll").is_file() && l.bin.join("xess").join("libxell.dll").is_file())
 }
@@ -223,23 +228,32 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
     // A DLSS choice with no DLSS here (the DLL not fetched, or another card now): the same mode by FSR.
     let series_s = s.get("console") == "series-s";
     let mut up = upscaler_for_console(s.get("upscaler"), series_s, series_s && native_stopped_as_series_s(layer));
+    // Never FSR on an NVIDIA card (only its RTX cards are supported): FSR chosen there (before 2.0,
+    // or on another card) is the same mode by DLSS.
+    if nvidia && let Some(mode) = mode_of(&up, "fsr ") {
+        up = format!("dlss {mode}");
+    }
+    // DLSS chosen where it does not answer: the same mode by FSR on another maker's card (the card
+    // changed); on an NVIDIA card the game's own (a GTX, or DLSS not fetched).
     if let Some(mode) = mode_of(&up, "dlss ")
         && !dlss_answers(layer, nvidia)
     {
-        up = format!("fsr {mode}");
+        up = if nvidia { "game taa".to_owned() } else { format!("fsr {mode}") };
     }
+    // FSR's frame generation is not offered on an NVIDIA card either: off there.
+    let fg = if nvidia && s.get("frame_generation") == "fsr 2x" { "off" } else { s.get("frame_generation") };
     if let Some(mode) = mode_of(&up, "dlss ") {
         file.push(("upscaler", "dlss".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"));
+        frame_generation(&mut file, fg);
     } else if let Some(mode) = mode_of(&up, "fsr ")
         && has_fsr(layer)
     {
         file.push(("upscaler", "fsr".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"));
+        frame_generation(&mut file, fg);
     } else {
         file.push(("upscaler", "off".into()));
         file.push(("frame_generation", "off".into()));
@@ -572,6 +586,46 @@ fn record_weather(data: &Path, key: &'static str, value: &str) -> std::io::Resul
 /// The title's data folder, where its id is known.
 fn title_data(s: &Settings, layer: &Layer) -> Option<PathBuf> {
     crate::paths::title_id(s.get("game_dir")).map(|id| layer.data.join(id))
+}
+
+/// The draw distances the Light profile and the suggestion on small and weak cards wrote before 2.0,
+/// all three at once: what neither does any more (they made things come in as the player moved).
+const OLD_LIGHT: [(&str, &str); 3] = [("object_detail_distance", "0.75"), ("grass_lod", "0.5"), ("texture_distance_all", "0.75")];
+
+/// Once, for settings from before 2.0 (`launcher.ini` with no `distances_version`): the title's
+/// `settings.ini` with all three distances as [`OLD_LIGHT`] has them is put back to the title's own,
+/// and said in `logs\launcher.log`. Any other mix was the player's and stays. Saved to `ini` once the
+/// title's data was looked at; where it cannot be yet (no game folder found, a folder moved), or a
+/// file could not be written, it is tried again at the next start.
+pub fn distances_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
+    use crate::settings::DISTANCES_VERSION;
+    if s.get("distances_version") == DISTANCES_VERSION {
+        return;
+    }
+    let Some((l, data)) = layer.and_then(|l| title_data(s, l).map(|d| (l, d))) else { return };
+    let file = data.join("settings.ini");
+    let text = crate::options::read_text(&file);
+    let number = |v: &str| v.trim().parse::<f64>().ok();
+    let old = OLD_LIGHT.iter().all(|(k, v)| crate::options::value_in(&text, k).is_some_and(|now| number(&now).is_some() && number(&now) == number(v)));
+    if old {
+        let back: Vec<(&str, String)> = OLD_LIGHT.iter().map(|(k, _)| (*k, "default".to_owned())).collect();
+        if crate::options::set_values(&file, &back).is_err() {
+            return;
+        }
+        launcher_log(&l.home, "the draw distances of the old Light profile (0.75, 0.5, 0.75) put back to the game's own");
+    }
+    s.set("distances_version", DISTANCES_VERSION);
+    let _ = s.save(ini);
+}
+
+/// A line in `logs\launcher.log`: what the launcher changed by itself.
+fn launcher_log(home: &Path, what: &str) {
+    use std::io::Write;
+    let logs = home.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("launcher.log")) {
+        let _ = write!(f, "{} {what}\r\n", crate::paths::stamp_now());
+    }
 }
 
 /// The weather fix turned on once for settings from before it was the default (`launcher.ini` with no
@@ -1133,7 +1187,25 @@ fn stream_budget(value: &str) -> Option<u32> {
 /// the window knows for DLSS INT8 (the card, clancy.exe's word, its files checked).
 #[cfg_attr(test, allow(dead_code))]
 pub fn start(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate) -> anyhow::Result<Vec<String>> {
-    launch(s, layer, false, false, int8).map(|(unwritten, _)| unwritten)
+    launch(s, layer, Run::Play, int8).map(|(unwritten, _)| unwritten)
+}
+
+/// What [`launch`] starts.
+enum Run<'a> {
+    Play,
+    /// A preparation of the shaders, its window minimised or not.
+    Prepare(bool),
+    /// `clancy.exe benchmark` with these arguments of its own: it starts the game as PLAY does, on a
+    /// copy of the player's data, and prints its result (stdout piped).
+    Bench(&'a [String]),
+}
+
+/// The benchmark ([`crate::bench`]): the game's files written and its environment given as for
+/// PLAY, `clancy.exe benchmark <bench> -- <PLAY's arguments>`; its stdout piped (the result), its
+/// errors to `logs\benchmark.log`.
+#[cfg_attr(test, allow(dead_code))]
+pub fn benchmark(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate, bench: &[String]) -> anyhow::Result<std::process::Child> {
+    launch(s, layer, Run::Bench(bench), int8).map(|(_, child)| child)
 }
 
 /// Starts the game only to make its shaders (`CLANCY_PRELOAD=1`): it makes every pipeline the
@@ -1144,7 +1216,7 @@ pub fn start(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate) -> anyho
 /// window once it makes pipelines ([`crate::preload::WINDOW_VAR`]); an older one is not told.
 #[cfg_attr(test, allow(dead_code))]
 pub fn prepare(s: &Settings, layer: &Layer, int8: &crate::dlssint8::Gate, minimized: bool) -> anyhow::Result<std::process::Child> {
-    launch(s, layer, true, minimized, int8).map(|(_, child)| child)
+    launch(s, layer, Run::Prepare(minimized), int8).map(|(_, child)| child)
 }
 
 /// The weather fix off in this run alone, whatever `settings.ini` says.
@@ -1192,7 +1264,7 @@ pub fn native_keys_active(s: &Settings) -> bool {
 }
 
 #[cfg_attr(test, allow(dead_code))]
-fn launch(s: &Settings, layer: &Layer, preload: bool, minimized: bool, int8: &crate::dlssint8::Gate) -> anyhow::Result<(Vec<String>, std::process::Child)> {
+fn launch(s: &Settings, layer: &Layer, run: Run, int8: &crate::dlssint8::Gate) -> anyhow::Result<(Vec<String>, std::process::Child)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut unwritten = Vec::new();
@@ -1249,18 +1321,31 @@ fn launch(s: &Settings, layer: &Layer, preload: bool, minimized: bool, int8: &cr
             eprintln!("{WRITTEN} not written: {e}");
         }
     }
-    let env = run_environment(s, layer, preload.then_some(minimized), &crate::paths::stamp_now(), int8);
+    let preparing = if let Run::Prepare(minimized) = run { Some(minimized) } else { None };
+    let env = run_environment(s, layer, preparing, &crate::paths::stamp_now(), int8);
     let logs = layer.home.join("logs");
-    let name = if preload { "prepare" } else { "play" };
+    let name = match run {
+        Run::Play => "play",
+        Run::Prepare(_) => "prepare",
+        Run::Bench(_) => "benchmark",
+    };
     let mut err = std::fs::File::create(logs.join(format!("{name}.log")))?;
     // DLSS INT8 turned on and not passed: the log says why (the card not read yet, another card...).
     if let Some(why) = crate::dlssint8::skipped(s, int8) {
         use std::io::Write;
         let _ = writeln!(err, "launcher: DLSS INT8 is on but not used for this run: {why}");
     }
-    let out = std::fs::File::create(logs.join(format!("{name}-out.log")))?;
     let mut cmd = std::process::Command::new(&layer.exe);
-    cmd.args(arguments(s)).current_dir(&layer.home).stdout(out).stderr(err).creation_flags(CREATE_NO_WINDOW);
+    match run {
+        // The benchmark's own arguments, then PLAY's after `--` (without its `run`).
+        Run::Bench(bench) => {
+            cmd.args(bench).arg("--").args(arguments(s).into_iter().skip(1)).stdout(std::process::Stdio::piped());
+        }
+        _ => {
+            cmd.args(arguments(s)).stdout(std::fs::File::create(logs.join(format!("{name}-out.log")))?);
+        }
+    }
+    cmd.current_dir(&layer.home).stderr(err).creation_flags(CREATE_NO_WINDOW);
     // The launcher's own CLANCY_* variables are not passed on: only what it sets.
     with_environment(&mut cmd, &env);
     let child = cmd.spawn()?;
@@ -1606,17 +1691,45 @@ mod tests {
     }
 
     #[test]
-    fn dlss_without_its_dll_is_the_same_fsr_mode_and_no_fsr_is_off() {
+    fn fsr_chosen_on_an_nvidia_card_runs_as_dlss_or_the_games_own() {
+        let d = scratch("fsr-on-nvidia");
+        let mut s = Settings::default();
+        s.set("upscaler", "fsr balanced");
+        s.set("frame_generation", "fsr 2x");
+        let get = |file: &Values, k: &str| file.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        // An RTX with DLSS: the same mode by DLSS, FSR's frame generation off.
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, true)), true);
+        assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("dlss".into()), Some("balanced".into())));
+        assert_eq!(get(&file, "frame_generation"), Some("off".into()));
+        assert_eq!(get(&file, "frame_generator"), None);
+        // Without DLSS (a GTX): the game's own.
+        let gtx = scratch("fsr-on-gtx");
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&gtx, true, false)), true);
+        assert_eq!(get(&file, "upscaler"), Some("off".into()));
+        // Another card: FSR as chosen, its frame generation too.
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&gtx, true, false)), false);
+        assert_eq!((get(&file, "upscaler"), get(&file, "frame_generator")), (Some("fsr".into()), Some("fsr".into())));
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&gtx);
+    }
+
+    #[test]
+    fn dlss_without_its_dll_is_the_same_fsr_mode_on_another_card_the_games_own_on_nvidia() {
         let d = scratch("dlss");
         let mut s = Settings::default();
         s.set("upscaler", "dlss quality");
         s.set("frame_generation", "mvfg 3x");
-        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, false)), true);
+        // Another maker's card now (the card changed): the same mode by FSR.
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, false)), false);
         let get = |k: &str| file.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("upscaler"), Some("fsr"));
         assert_eq!(get("upscaler_mode"), Some("quality"));
         assert_eq!(get("frame_generator"), Some("mvfg"));
         assert_eq!(get("frame_generation"), Some("3x"));
+        // An NVIDIA card without DLSS fetched: the game's own, never FSR.
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, false)), true);
+        assert!(file.contains(&("upscaler", "off".into())), "{file:?}");
+        assert!(file.contains(&("frame_generation", "off".into())));
         let d2 = scratch("nofsr");
         let (file, menu) = menu_choices_on(&s, Some(&layer_in(&d2, false, false)), true);
         assert!(file.contains(&("upscaler", "off".into())));
@@ -1805,6 +1918,55 @@ mod tests {
         let text = written_text(before, [(&one("vsync", "off"), true), (&one("prompts", "xbox"), false), (&one("invert_y", "1"), true)]);
         let at = |k: &str| crate::options::value_in(&text, k);
         assert_eq!((at("settings.vsync").as_deref(), at("menu.prompts").as_deref(), at("controls.invert_y").as_deref()), (Some("off"), Some("auto"), Some("1")));
+    }
+
+    /// The old Light profile's three distances, all of them, go back to the game's own once; any other
+    /// mix stays, and a version said does nothing.
+    #[test]
+    fn the_old_light_distances_go_back_once() {
+        let d = scratch("distances");
+        let game = d.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let layer = layer_in(&d, false, false);
+        let data = layer.data.join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        let ini = d.join("launcher.ini");
+        let file = data.join("settings.ini");
+        let old = || Settings::parse(&format!("game_dir = {}\r\n", game.display()));
+        let at = |k: &str| crate::options::value_in(&crate::options::read_text(&file), k);
+        for (text, back) in [
+            ("object_detail_distance = 0.75\ngrass_lod = 0.50\ntexture_distance_all = 0.75\nvsync = on\n", true),
+            ("object_detail_distance = 0.75\ngrass_lod = 1\ntexture_distance_all = 0.75\n", false),
+            ("object_detail_distance = 1.5\ngrass_lod = 0.5\ntexture_distance_all = 0.75\n", false),
+            ("grass_lod = 0.5\n", false),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let mut s = old();
+            assert!(s.get("distances_version").is_empty());
+            distances_back_once(&mut s, Some(&layer), &ini);
+            assert_eq!(s.get("distances_version"), crate::settings::DISTANCES_VERSION);
+            assert_eq!(at("object_detail_distance").as_deref() == Some("default"), back, "{text}");
+            assert_eq!(at("grass_lod").as_deref() == Some("default"), back, "{text}");
+            if back {
+                assert_eq!(at("vsync").as_deref(), Some("on"));
+                assert!(std::fs::read_to_string(d.join("logs").join("launcher.log")).unwrap().contains("Light"));
+            }
+            // Once: the same file again is left alone.
+            std::fs::write(&file, "object_detail_distance = 0.75\ngrass_lod = 0.5\ntexture_distance_all = 0.75\n").unwrap();
+            distances_back_once(&mut s, Some(&layer), &ini);
+            assert_eq!(at("grass_lod").as_deref(), Some("0.5"));
+        }
+        // The title's data not found yet: nothing kept, looked at again at the next start.
+        let mut s = Settings::parse("game_dir = D:\\nowhere\r\n");
+        distances_back_once(&mut s, Some(&layer), &ini);
+        assert!(s.get("distances_version").is_empty());
+        let mut s = old();
+        distances_back_once(&mut s, None, &ini);
+        assert!(s.get("distances_version").is_empty());
+        // A new install has the version: nothing done.
+        assert_eq!(Settings::default().get("distances_version"), crate::settings::DISTANCES_VERSION);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Turned on once; an older launcher that drops the version does not have it turned on again over

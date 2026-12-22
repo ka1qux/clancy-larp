@@ -7,6 +7,7 @@
 //! which paints the card and shows it.
 
 mod canvas;
+pub mod hdrcal;
 mod medium;
 pub mod menu;
 pub(crate) mod notice;

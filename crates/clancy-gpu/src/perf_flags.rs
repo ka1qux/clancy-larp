@@ -34,6 +34,19 @@ pub(crate) fn copy_slab() -> bool {
     env_bool(&ON, "CLANCY_COPY_SLAB", "owned host copies placed together in shared heaps")
 }
 
+/// A submission that finds the most host lists in the air waits for fewer
+/// after it has let go of the submission lock (`CLANCY_MOST_WAIT_UNLOCKED`,
+/// on by default, `=0` waits with the lock held; `crate::host`
+/// `unlock_around`): the present's copy, the fed heap's early copies, the
+/// settles and the submissions that are waited for need not stand behind
+/// that wait. Submissions sent ahead still go one at a time up to the end
+/// of their wait (`LATE_ONE`), so the cap holds.
+#[inline]
+pub(crate) fn most_wait_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "CLANCY_MOST_WAIT_UNLOCKED", "a submission waits for fewer lists in the air without the submission lock")
+}
+
 /// An indirect dispatch the host runs in parts goes in as many parts of
 /// 65,535 groups in x as the output size needs, up to eight (524,280
 /// groups), in place of two (131,070) (`CLANCY_INDIRECT_PARTS`, on by
@@ -228,9 +241,9 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     })
 }
 
-/// An opt-in switch, read once and said in the log; one that `CLANCY_AB`
-/// names (`crate::ab`) changes by its phases in place of going by its own
-/// variable.
+/// A switch on by default (off with `0` / `off`, [`flag_on`]), read once
+/// and said in the log; one that `CLANCY_AB` names (`crate::ab`) changes by
+/// its phases in place of going by its own variable.
 struct Opt(OnceLock<(bool, Option<u32>)>);
 
 impl Opt {
@@ -241,7 +254,7 @@ impl Opt {
     fn asked(&self, var: &str, label: &str) -> (bool, Option<u32>) {
         *self.0.get_or_init(|| {
             let bit = crate::ab::bit(var);
-            let on = bit.is_none() && skip_untouched_asked(std::env::var_os(var).as_deref());
+            let on = bit.is_none() && flag_on(std::env::var_os(var).as_deref());
             tracing::info!(on, by_phases = bit.is_some(), "perf: {label} ({var})");
             (on, bit)
         })
@@ -264,8 +277,10 @@ impl Opt {
 
 /// A table's entries named by their bytes' place are looked over for those a
 /// program takes as a slot alone only where the program takes some
-/// (`CLANCY_SLOT_VIEWS_SKIP=1`, off by default; `crate::draw` `slot_viewed`).
-/// The list is the same either way.
+/// (`CLANCY_SLOT_VIEWS_SKIP`, on unless `0` / `off`; `crate::draw`
+/// `slot_viewed`). The list is the same either way. Measured in one run by
+/// phases (21/12, RX 7800 XT, 6 cores at 1280x720): the time at the slot
+/// views 2.40 -> 2.04 ms a frame; no change of the frame time proved.
 #[inline]
 pub(crate) fn slot_views_skip() -> bool {
     static ON: Opt = Opt::new();
@@ -278,8 +293,12 @@ const TABLE_LOCKS_SAID: (&str, &str) =
 
 /// The first bind of a global block in a frame, where the block's setter
 /// binds no other, keeps out only the threads that come for the same block's
-/// table, in place of those of every block's (`CLANCY_GLOBAL_TABLE_LOCKS=1`,
-/// off by default; `apps/clancy` `tablewriters`).
+/// table, in place of those of every block's (`CLANCY_GLOBAL_TABLE_LOCKS`, on
+/// unless `0` / `off`; `apps/clancy` `tablewriters`). Measured in one run by
+/// phases (21/12, RX 7800 XT, 6 cores at 1280x720): waits at the tables 1.52
+/// -> 0.29 ms a frame, writing them 3.29 -> 4.15 ms over the threads, no wait
+/// stuck, no setter seen to bind another block; no change of the frame time
+/// proved.
 #[inline]
 pub fn global_table_locks() -> bool {
     TABLE_LOCKS.now(TABLE_LOCKS_SAID.0, TABLE_LOCKS_SAID.1)
@@ -298,8 +317,10 @@ const LIVE_PAGES_SAID: (&str, &str) =
     ("CLANCY_RT_LIVE_PAGES", "host ray tracing: the table of bottom levels made again by changed pages");
 
 /// The table of the bottom levels alive is made again by the 4 MiB pages of
-/// their names that changed, in place of whole (`CLANCY_RT_LIVE_PAGES=1`,
-/// off by default; `crate::rt` `live`).
+/// their names that changed, in place of whole (`CLANCY_RT_LIVE_PAGES`, on
+/// unless `0` / `off`; `crate::rt` `live`). Measured in one run by phases
+/// (21/12, RX 7800 XT, 6 cores at 1280x720, on foot): 0.070 -> 0.028 ms a
+/// frame, 86% fewer entries read.
 #[inline]
 pub(crate) fn rt_live_pages() -> bool {
     LIVE_PAGES.now(LIVE_PAGES_SAID.0, LIVE_PAGES_SAID.1)
@@ -312,23 +333,111 @@ pub(crate) fn rt_live_pages_ever() -> bool {
     LIVE_PAGES.ever(LIVE_PAGES_SAID.0, LIVE_PAGES_SAID.1)
 }
 
-static OBJECT_PAGES: Opt = Opt::new();
-const OBJECT_PAGES_SAID: (&str, &str) =
-    ("CLANCY_BUFOBJ_PAGES", "only the changed pages of a buffer object go up at a lock's close");
+/// Which buffer objects' copies get only their changed pages at a lock's
+/// close (`CLANCY_BUFOBJ_PAGES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectPages {
+    /// None: every close sends the whole object (`0` / `off`).
+    Off,
+    /// Those that go up by the copy queue alone (unset, or any other value):
+    /// the copies not in card memory the CPU maps (`CLANCY_BUFOBJ_MAPPED`).
+    Queued,
+    /// Those too that the CPU writes where the card has them (`1` / `on`).
+    All,
+}
+
+impl ObjectPages {
+    /// For a copy the CPU writes in the card's memory (`mapped`) or not.
+    pub(crate) fn takes(self, mapped: bool) -> bool {
+        match self {
+            ObjectPages::Off => false,
+            ObjectPages::Queued => !mapped,
+            ObjectPages::All => true,
+        }
+    }
+}
+
+/// [`ObjectPages`] by the variable's value.
+fn object_pages_asked(value: Option<&std::ffi::OsStr>) -> ObjectPages {
+    if !flag_on(value) {
+        ObjectPages::Off
+    } else if skip_untouched_asked(value) {
+        ObjectPages::All
+    } else {
+        ObjectPages::Queued
+    }
+}
+
+/// The pages switch as read, and its bit where `CLANCY_AB` names it.
+static OBJECT_PAGES: OnceLock<(ObjectPages, Option<u32>)> = OnceLock::new();
+
+fn object_pages() -> (ObjectPages, Option<u32>) {
+    *OBJECT_PAGES.get_or_init(|| {
+        let var = "CLANCY_BUFOBJ_PAGES";
+        let bit = crate::ab::bit(var);
+        let pages = if bit.is_some() { ObjectPages::Off } else { object_pages_asked(std::env::var_os(var).as_deref()) };
+        // (`on`: as the other switches, for the scripts that read the line.)
+        tracing::info!(
+            on = pages != ObjectPages::Off,
+            copies = ?pages,
+            by_phases = bit.is_some(),
+            "perf: only the changed pages of a buffer object go up at a lock's close ({var})"
+        );
+        (pages, bit)
+    })
+}
 
 /// Of a buffer object whose write lock closes, only the 4 KiB pages that
-/// changed go up to its copy (`CLANCY_BUFOBJ_PAGES=1`, off by default;
-/// `crate::pagesums`).
+/// changed go up to its copy (`CLANCY_BUFOBJ_PAGES`; `crate::pagesums`),
+/// for a copy the CPU writes in the card's memory (`mapped`) or one that
+/// goes up by the copy queue. On by default for the latter alone: measured
+/// with `CLANCY_BUFOBJ_MAPPED=0` in one run by phases (21/12, RX 7800 XT, 6
+/// cores at 1280x720), 22.2 -> 1.85 MB sent up a frame, the time at the
+/// closes 4.31 -> 2.77 ms a frame, the frame 0.7 ms shorter (median and
+/// mean, 95% intervals clear of 0 and of the run with nothing changed). The
+/// one run with it on for the copies the CPU writes ended with the card
+/// standing still in the menu: those take it only with `1` / `on`. With
+/// `CLANCY_AB` naming it, a phase that has it on has it for both.
 #[inline]
-pub(crate) fn bufobj_pages() -> bool {
-    OBJECT_PAGES.now(OBJECT_PAGES_SAID.0, OBJECT_PAGES_SAID.1)
+pub(crate) fn bufobj_pages(mapped: bool) -> bool {
+    match object_pages() {
+        (_, Some(bit)) => crate::ab::on(bit),
+        (pages, None) => pages.takes(mapped),
+    }
 }
 
 /// [`bufobj_pages`], or it is on in other phases of the run: the sums kept
 /// in those are forgotten by the whole uploads of the others.
 #[inline]
-pub(crate) fn bufobj_pages_ever() -> bool {
-    OBJECT_PAGES.ever(OBJECT_PAGES_SAID.0, OBJECT_PAGES_SAID.1)
+pub(crate) fn bufobj_pages_ever(mapped: bool) -> bool {
+    match object_pages() {
+        (_, Some(_)) => true,
+        (pages, None) => pages.takes(mapped),
+    }
+}
+
+static SUBMIT_MERGE: Opt = Opt::new();
+const SUBMIT_MERGE_SAID: (&str, &str) = (
+    "CLANCY_SUBMIT_MERGE",
+    "a submission's lists in fewer calls: no signal behind a value write that only its own queue waits for",
+);
+
+/// A list of a submission that ends at a bottom-of-pipe value write ends
+/// its `ExecuteCommandLists` call (and the fence is signalled behind it)
+/// only where a wait on the other host queue has named the written memory:
+/// a waiter on the same queue goes behind the whole submission anyway
+/// (`CLANCY_SUBMIT_MERGE=1`, off by default; `crate::host` `Host::submit`).
+#[inline]
+pub(crate) fn submit_merge() -> bool {
+    SUBMIT_MERGE.now(SUBMIT_MERGE_SAID.0, SUBMIT_MERGE_SAID.1)
+}
+
+/// [`submit_merge`], or it is on in other phases of the run: the host
+/// queues the waits come from are noted in the phases it is off in too
+/// (`crate::list` `waited_from`).
+#[inline]
+pub(crate) fn submit_merge_ever() -> bool {
+    SUBMIT_MERGE.ever(SUBMIT_MERGE_SAID.0, SUBMIT_MERGE_SAID.1)
 }
 
 /// An opt-in switch (`CLANCY_OPT_SKIP_UNTOUCHED_LISTS`, `CLANCY_RETIRE_HOLD`):
@@ -372,6 +481,25 @@ mod tests {
 
     use super::flag_on;
     use std::ffi::OsStr;
+
+    #[test]
+    fn changed_pages_go_by_the_copy_queue_alone_unless_asked() {
+        use super::{ObjectPages, object_pages_asked};
+        assert_eq!(object_pages_asked(None), ObjectPages::Queued);
+        for v in ["", "yes", "2", "queued"] {
+            assert_eq!(object_pages_asked(Some(OsStr::new(v))), ObjectPages::Queued, "{v:?}");
+        }
+        for v in ["1", " on ", "ON", "1\r\n"] {
+            assert_eq!(object_pages_asked(Some(OsStr::new(v))), ObjectPages::All, "{v:?}");
+        }
+        for v in ["0", " off", "OFF", "0 "] {
+            assert_eq!(object_pages_asked(Some(OsStr::new(v))), ObjectPages::Off, "{v:?}");
+        }
+        // Where the CPU writes the copy in the card's memory, only when asked.
+        assert!(ObjectPages::Queued.takes(false) && !ObjectPages::Queued.takes(true));
+        assert!(ObjectPages::All.takes(false) && ObjectPages::All.takes(true));
+        assert!(!ObjectPages::Off.takes(false) && !ObjectPages::Off.takes(true));
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {

@@ -34,6 +34,10 @@ pub(super) mod ui_colors {
     /// ACCENT_SMALL under the pointer: darker, not lighter, so that its words keep their
     /// contrast (WHITE on it 5.65:1; a light veil took it to 4.35).
     pub const ACCENT_SMALL_HOVER: Color32 = Color32::from_rgb(0xC4, 0x1F, 0x28);
+    /// What is chosen among others (a segment, a sub-tab): paper, with BASE's words on it (14:1), so
+    /// that the red is left to what acts (PLAY, a button that does something) and to what is wrong.
+    pub const CHOSEN: Color32 = Color32::from_rgb(0xE8, 0xE1, 0xD6);
+    pub const CHOSEN_TEXT: Color32 = Color32::from_rgb(0x15, 0x14, 0x16);
     pub const OFF: Color32 = Color32::from_rgb(0x3A, 0x38, 0x3A);
     pub const FOCUS: Color32 = Color32::from_rgb(0xF0, 0x5A, 0x62);
     pub const GOOD: Color32 = Color32::from_rgb(102, 187, 106);

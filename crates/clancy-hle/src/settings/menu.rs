@@ -381,6 +381,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
+    // A read of the display ended (the menu opened, or the HDR calibration shows): taken here,
+    // on the input's thread, with no wait for DXGI.
+    if super::hdrcal::poll(s) && s.menu.open {
+        show(s);
+    }
     // The settings import's file dialog ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
     if let Some(result) = share::take_picked() {
@@ -508,6 +513,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
+            super::hdrcal::menu_opened();
             #[cfg(windows)]
             mouse::on_settings_opened();
             s.menu.swallow = None;
@@ -560,6 +566,9 @@ pub(super) fn close(s: &mut State) {
     s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
+    // The HDR calibration closes with the menu, as cancelled (its patterns off, the paper white
+    // back to the row's).
+    super::hdrcal::close(s);
     s.menu.note = None;
     s.menu.swallow = Some(Swallow::start(
         s.menu.held,
@@ -579,6 +588,14 @@ pub fn mouse(event: super::look::Mouse, client: (i32, i32), client_size: (u32, u
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    // The HDR calibration over the menu: its own card, whatever the menu's look.
+    if s.menu.open && s.menu.look.hdrcal.is_some() {
+        let hit = overlay::hdrcal::hover(overlay::hdrcal::point(client, client_size));
+        if super::hdrcal::on_mouse(s, event, hit) && s.menu.open {
+            show(s);
+        }
+        return true;
+    }
     if !s.menu.open || classic(s) || !overlay::cards() {
         return false;
     }
