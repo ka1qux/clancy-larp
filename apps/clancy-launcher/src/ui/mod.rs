@@ -961,7 +961,7 @@ impl App {
         matches!(self.lang, Lang::ZhCn | Lang::ZhTw)
     }
 
-    fn lang_of(code: &str) -> Lang {
+    pub(crate) fn lang_of(code: &str) -> Lang {
         Lang::from_code(code).unwrap_or_else(|| {
             use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
             // SAFETY: a plain query.

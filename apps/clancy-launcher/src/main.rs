@@ -7,7 +7,8 @@
 //! picture of it); `--versions` (Support's list of the published versions open, with `--page 4`);
 //! `--dry-run` (no window: prints what PLAY would write and start, to the
 //! console it was started from); `--update` (no window: what the update button does, told
-//! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
+//! there); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked);
+//! `--renderer opengl|d3d12` (only that way of drawing the window tried, see `startfail`).
 #![windows_subsystem = "windows"]
 
 mod cachesize;
@@ -30,6 +31,7 @@ mod preload;
 mod saveimport;
 mod services;
 mod settings;
+mod startfail;
 mod system;
 mod texts;
 mod transfer;
@@ -97,35 +99,54 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--get-deps") {
         std::process::exit(get_deps(&root));
     }
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([940.0, 720.0])
-            .with_min_inner_size([760.0, 540.0])
-            .with_title("Clancy")
-            .with_icon(std::sync::Arc::new(ui::window_icon())),
-        centered: true,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Clancy",
-        options,
-        Box::new(move |cc| {
-            let mut app = ui::App::new(root, lang, page);
-            app.recovered(&recovered);
-            if let Some(words) = &search {
-                app.search_on_start(words);
-            }
-            if versions {
-                app.open_versions();
-            }
-            if changed {
-                app.open_changed();
-            }
-            ui::fonts(&cc.egui_ctx, app.chinese());
-            ui::style(&cc.egui_ctx);
-            Ok(Box::new(app))
-        }),
-    )
+    // OpenGL first, Direct3D 12 where the driver gives no OpenGL; told where neither opens.
+    let logs = here.clone().unwrap_or_else(|| std::path::PathBuf::from(".")).join("logs");
+    let mut failed = Vec::new();
+    for renderer in startfail::renderers(&args) {
+        let options = eframe::NativeOptions {
+            viewport: eframe::egui::ViewportBuilder::default()
+                .with_inner_size([940.0, 720.0])
+                .with_min_inner_size([760.0, 540.0])
+                .with_title("Clancy")
+                .with_icon(std::sync::Arc::new(ui::window_icon())),
+            centered: true,
+            renderer,
+            ..Default::default()
+        };
+        let (root, lang, recovered, search) = (root.clone(), lang.clone(), recovered.clone(), search.clone());
+        // A driver that panics the renderer (some give a context it cannot draw with) is one
+        // that failed too: the panic is noted by the hook, and the next renderer tried.
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eframe::run_native(
+            "Clancy",
+            options,
+            Box::new(move |cc| {
+                let mut app = ui::App::new(root, lang, page);
+                app.recovered(&recovered);
+                if let Some(words) = &search {
+                    app.search_on_start(words);
+                }
+                if versions {
+                    app.open_versions();
+                }
+                if changed {
+                    app.open_changed();
+                }
+                ui::fonts(&cc.egui_ctx, app.chinese());
+                ui::style(&cc.egui_ctx);
+                Ok(Box::new(app))
+            }),
+        )));
+        let error = match opened {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => e.to_string(),
+            Err(panic) => startfail::panic_text(&*panic),
+        };
+        startfail::note_tried(&logs, renderer, &error);
+        failed.push((renderer, error));
+    }
+    let code = lang.unwrap_or_else(|| settings::Settings::load(&root.ini()).get("ui_language").to_owned());
+    startfail::tell(&logs, ui::App::lang_of(&code), &failed);
+    std::process::exit(1);
 }
 
 /// `--dry-run`: the files and the environment PLAY would write and the command it would start,

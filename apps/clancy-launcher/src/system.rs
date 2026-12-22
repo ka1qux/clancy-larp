@@ -246,6 +246,20 @@ fn power_reason(saver: bool, battery: bool, on_ac: bool, plan: &str, overlay: &s
 
 const DISPLAY_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
+/// The graphics cards the registry lists, with their driver's version, for a log.
+pub fn card_names() -> Vec<String> {
+    (0..32)
+        .filter_map(|i| {
+            let key = format!(r"{DISPLAY_CLASS}\{i:04}");
+            let name = reg_text(&key, "DriverDesc")?;
+            Some(match reg_text(&key, "DriverVersion") {
+                Some(v) => format!("{name} (driver {v})"),
+                None => name,
+            })
+        })
+        .collect()
+}
+
 /// The display adapters the registry lists: (name, provider, memory bytes).
 fn adapters() -> Vec<(String, String, u64)> {
     (0..32)
