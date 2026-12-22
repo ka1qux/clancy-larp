@@ -275,7 +275,7 @@ impl App {
             }
         });
         match act {
-            "reset" => self.ask(self.t("m_reset"), Kind::Question, Then::Reset),
+            "reset" => self.ask_verb(self.t("m_reset"), "b_reset_now", Then::Reset),
             "reset_game" => self.ask_reset_game(),
             "supporters" => self.page = SUPPORTERS,
             "set_export" => self.pick_settings_file(true),

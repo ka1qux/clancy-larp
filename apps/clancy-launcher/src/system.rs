@@ -1243,7 +1243,7 @@ pub fn blocks(reach_gb: f64) -> bool {
 /// whether PLAY is refused ([`blocks`]), or `None`. A file of a fixed size counts at its maximum; one Windows manages grows only as far
 /// as the drive's free space and Windows' own cap for it (three times the RAM, at least 4 GB, at
 /// most an eighth of the drive). Mixed or unreadable: not judged.
-pub fn memory_check(lang: Lang) -> Option<(String, bool)> {
+pub fn memory_check(lang: Lang) -> Option<(String, bool, f64)> {
     const NEED_GB: f64 = 40.0;
     let (ram, limit) = memory();
     if ram == 0 {
@@ -1300,7 +1300,7 @@ pub fn memory_check(lang: Lang) -> Option<(String, bool)> {
         let now = fmt(t("m_memory_now"), &[&n0((now_gb + free).min(cap), lang)]);
         let block = blocks(reach);
         let template = t(if block { "m_memory_block" } else { "m_memory" });
-        return Some((fmt(template, &[&n0(reach, lang), &n0(ram_gb, lang), &now, &fix]), block));
+        return Some((fmt(template, &[&n0(reach, lang), &n0(ram_gb, lang), &now, &fix]), block, reach));
     }
     let reach = ram_gb + fixed_gb;
     if reach >= NEED_GB {
@@ -1311,7 +1311,7 @@ pub fn memory_check(lang: Lang) -> Option<(String, bool)> {
     let fix = fmt(t("m_memory_fixed"), &[&initial.to_string(), &max.to_string()]);
     let block = blocks(reach);
     let template = t(if block { "m_memory_block" } else { "m_memory" });
-    Some((fmt(template, &[&n0(reach, lang), &n0(ram_gb, lang), &now, &fix]), block))
+    Some((fmt(template, &[&n0(reach, lang), &n0(ram_gb, lang), &now, &fix]), block, reach))
 }
 
 #[cfg(test)]

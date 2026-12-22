@@ -23,6 +23,7 @@ impl App {
         self.t(match fix {
             Fix::Get(_) => "get_it",
             Fix::Browse => "browse",
+            Fix::PageFile => "b_pagefile_short",
             Fix::Home => "tab_home",
         })
     }
@@ -443,7 +444,7 @@ impl App {
         } else {
             // Ready, or the first thing PLAY lacks, named (a click opens Home's status at it).
             let l = self.root.layer.as_ref();
-            let missing = first_missing(l.is_some(), play::has_agility(l), self.game_state() == GameExe::Ok);
+            let missing = first_missing(l.is_some(), self.game_state() == GameExe::Ok, !self.memory_blocks(), play::has_agility(l));
             let status = match missing {
                 // PLAY waiting for DLSS INT8's files to be checked.
                 None if self.int8_wait => self.t("int8_play_wait").to_owned(),
@@ -488,7 +489,7 @@ impl App {
             self.skip_prepare();
         }
         if clicked && ending {
-            self.ask(self.t("m_end_game"), Kind::Question, Then::EndOnly(self.running.1.clone()));
+            self.ask_verb(self.t("m_end_game"), "b_end_now", Then::EndOnly(self.running.1.clone()));
         } else if clicked {
             self.play(ctx, 0);
         }
@@ -636,9 +637,11 @@ mod tests {
 
     #[test]
     fn the_status_names_the_first_thing_play_lacks() {
-        assert_eq!(first_missing(false, false, false), Some("st_layer"));
-        assert_eq!(first_missing(true, false, false), Some("st_agility"));
-        assert_eq!(first_missing(true, true, false), Some("st_game"));
-        assert_eq!(first_missing(true, true, true), None);
+        // PLAY's order: the layer, the game's folder, virtual memory, the files it fetches.
+        assert_eq!(first_missing(false, false, false, false), Some("st_layer"));
+        assert_eq!(first_missing(true, false, false, false), Some("st_game"));
+        assert_eq!(first_missing(true, true, false, false), Some("st_memory"));
+        assert_eq!(first_missing(true, true, true, false), Some("st_agility"));
+        assert_eq!(first_missing(true, true, true, true), None);
     }
 }

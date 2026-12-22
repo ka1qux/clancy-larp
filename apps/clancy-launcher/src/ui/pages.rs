@@ -7,6 +7,7 @@ impl App {
     pub(super) fn page_home(&mut self, ui: &mut egui::Ui) {
         self.hero(ui);
         self.update_strip(ui);
+        self.notices(ui);
         ui.add_space(6.0);
         if let Some(hw) = self.hw.as_ref().filter(|h| h.unsupported) {
             banner(ui, &fmt(self.t(hw.unsupported_key()), &[&hw.gpu, &hw.refusal_detail()]), true);
@@ -176,7 +177,8 @@ impl App {
         }
         let (url, said) = (r.notes_url(), fmt(self.t("home_upd"), &[&r.version_text()]));
         let busy = self.preparing.is_some() || self.task.is_some();
-        let first = self.ok();
+        // Red only where the block above has no main button of its own (one red at a time).
+        let first = self.ok() && !self.prepare_waits();
         egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_MD)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Sides::new().shrink_left().spacing(SP_MD).show(
@@ -200,6 +202,44 @@ impl App {
             );
         });
         ui.add_space(8.0);
+    }
+
+    /// What was found at the start (saves elsewhere, the last crash): a card each under the block,
+    /// its words and its two answers; answered, it goes.
+    fn notices(&mut self, ui: &mut egui::Ui) {
+        let mut answered = None;
+        for (n, notice) in self.notices.iter().enumerate() {
+            let (words, edge, yes, no) = match notice {
+                Notice::Saves(words, _) => (words, c::SUB, "b_saves_copy", "b_not_now"),
+                Notice::Crash(words, ..) => (words, c::WARN, "b_crash_report", "b_dismiss"),
+            };
+            let frame = egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_MD)).inner_margin(egui::Margin { left: 18, right: 16, top: 12, bottom: 12 });
+            let shown = frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(words).font(desc()).color(c::TEXT)).wrap());
+                ui.add_space(SP_SM);
+                ui.horizontal(|ui| {
+                    if button(ui, self.t(yes), false, 0.0, CTL_H_SM).clicked() {
+                        answered = Some((n, true));
+                    }
+                    if button(ui, self.t(no), false, 0.0, CTL_H_SM).clicked() {
+                        answered = Some((n, false));
+                    }
+                });
+            });
+            let r = shown.response.rect;
+            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), CornerRadius { nw: R_MD, sw: R_MD, ne: 0, se: 0 }, edge);
+            ui.add_space(8.0);
+        }
+        if let Some((n, yes)) = answered {
+            let then = match self.notices.remove(n) {
+                Notice::Saves(_, folder) => Then::Saves(yes.then_some(folder)),
+                Notice::Crash(_, crash, when) if yes => Then::Report(crash, when),
+                Notice::Crash(..) => Then::Nothing,
+            };
+            let ctx = ui.ctx().clone();
+            self.run(then, &ctx);
+        }
     }
 
     pub(super) fn page_graphics(&mut self, ui: &mut egui::Ui) {
