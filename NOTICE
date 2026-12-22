@@ -917,9 +917,11 @@ code came from:
 - XeSS frame generation at 3x and 4x off Intel's cards, in 2.0: MFG Unlocker
   (https://github.com/dashdogy/MFG-Unlocker), release 1.7.3, by dashdogy,
   MIT, "Copyright (c) 2026 Michael Robles", the MIT licence below: the
-  places in Intel's libxess_fg.dll and libxell.dll that hold the limit, and
-  the manner of the checked write (source/native/xess/host_unlock.cpp,
-  host_unlock.h), written anew in crates/clancy-gpu/src/xefg/unlock.rs. Its
+  places in Intel's libxess_fg.dll and libxell.dll that hold the limit, the
+  place of the count of its ring of generated pictures and the check of it
+  (OutputRing, CLANCY_XESS_FG_RING2), and the manner of the checked write
+  (source/native/xess/host_unlock.cpp, host_unlock.h), written anew in
+  crates/clancy-gpu/src/xefg/unlock.rs. Its
   programs derived from Intel's XeSS SDK, which its licence does not cover,
   were not taken, nor its pacing's code; that the queue of the presents may
   wait in a thread's place was learned from it (source/native/xess/
