@@ -114,6 +114,7 @@ const SECTIONS: &[(usize, &str, Need)] = &[
     (SAVES, "grp_weather", Need::Always),
     (MODS, "grp_native_keys", Need::Always),
     (MODS, "grp_mods", Need::Always),
+    (MODS, "grp_mod_catalog", Need::Always),
     (MODS, "grp_store", Need::Always),
     (SUPPORT, "grp_files", Need::Always),
     (SUPPORT, "grp_audio", Need::Always),
