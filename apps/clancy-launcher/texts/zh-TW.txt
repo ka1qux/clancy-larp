@@ -658,6 +658,7 @@ st_rebar = Resizable BAR
 st_sdl = SDL3（其他手把）
 st_streamline = NVIDIA Streamline
 st_xess = Intel XeSS 影格生成，選用
+start_failed = Clancy 啟動器無法開啟視窗：顯示卡驅動程式既未提供 OpenGL，也未提供 Direct3D 12。\n請從顯示卡廠商的網站更新驅動程式。在遠端桌面或虛擬機器中，請在電腦本機上開啟。\n嘗試過的內容記錄在 {0}。
 store_owned_hint = 例如：9NBLGGH4R2V6, 9P1234567890
 store_owned_note = 以逗號分隔、離線時視為已擁有的額外 Store ID（CLANCY_OWNED）。查詢過的 ID 見 play.log
 store_owned_title = 額外的 Store ID

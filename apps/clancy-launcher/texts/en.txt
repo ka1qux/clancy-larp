@@ -658,6 +658,7 @@ st_rebar = Resizable BAR
 st_sdl = SDL3 (other controllers)
 st_streamline = NVIDIA Streamline
 st_xess = Intel XeSS frame generation, optional
+start_failed = The Clancy launcher could not open its window: the graphics driver gave it neither OpenGL nor Direct3D 12.\nUpdate the graphics driver from the card maker's site. On a remote desktop or in a virtual machine, open it on the PC itself.\nWhat was tried is in {0}.
 store_owned_hint = e.g. 9NBLGGH4R2V6, 9P1234567890
 store_owned_note = Extra comma-separated Store IDs treated as owned offline (CLANCY_OWNED). Check play.log for queried IDs
 store_owned_title = Additional Store IDs

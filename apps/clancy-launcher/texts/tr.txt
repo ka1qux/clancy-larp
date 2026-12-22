@@ -658,6 +658,7 @@ st_rebar = Resizable BAR
 st_sdl = SDL3 (diğer kumandalar)
 st_streamline = NVIDIA Streamline
 st_xess = Intel XeSS kare üretimi, isteğe bağlı
+start_failed = Clancy başlatıcısı penceresini açamadı: grafik sürücüsü ona ne OpenGL ne de Direct3D 12 verdi.\nGrafik sürücüsünü kart üreticisinin sitesinden güncelleyin. Uzak masaüstünde veya sanal makinede, onu doğrudan bilgisayarda açın.\nDenenenler {0} içinde.
 store_owned_hint = örn.: 9NBLGGH4R2V6, 9P1234567890
 store_owned_note = Çevrimdışı satın alınmış sayılan, virgülle ayrılmış ek Store kimlikleri (CLANCY_OWNED). Sorgulanan kimlikler play.log içinde
 store_owned_title = Ek Store kimlikleri
