@@ -1133,7 +1133,8 @@ code came from:
   nested console program of its test (crates/clancy-shader/src/emit/lower.rs
   stuck_flag, halt_folded, mark_stuck; emit/bitcode.rs private_global;
   emit/loop_exit_tests.rs; CLANCY_LOOP_STUCK; the loops where the group
-  meets left out of it are Clancy's). VODKA
+  meets or that hold a whole-wave section, and the lane-pairs form, left out
+  of it are Clancy's). VODKA
   (https://github.com/skuza-oss/vodka, by skuza), commit 42d8d128 by skuzadev,
   from the work of HombaGay420 in pull request #2656 there: the first bind of
   each pipeline made one thread at a time under locks striped by its address
