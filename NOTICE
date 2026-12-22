@@ -1066,6 +1066,19 @@ code came from:
   CLANCY_VEHICLE_POOL_GUARD) and the empty element pool's take that answers
   nothing in place of its int3 (apps/larp/src/poolfull.rs;
   apps/clancy/src/pool_empty.rs, CLANCY_POOL_EMPTY_GUARD).
+- larp-more-better (see above, account larp-more-better), releases v0.7.0
+  (862f596) and v0.8.0 (b72e757), as v0.8.1 (82a3657) has them, in 2.0,
+  rewritten here: the six far-lamp programs that sample the lamps' light
+  profiles as the cube array they are, by hash (its #248 and #129;
+  crates/larp-shader/src/emit/by_hash/cube_arrays.rs and lower.rs;
+  crates/clancy-shader/src/emit/by_hash/cube_arrays.rs, lower.rs,
+  CLANCY_CUBE_ARRAYS), the grace before the idle DLSS super resolution is let
+  go under ray reconstruction, longer each time it is made again and kept
+  after three in a minute (crates/larp-gpu/src/dlss.rs;
+  crates/clancy-gpu/src/dlss.rs, CLANCY_DLSS_SR_BACKOFF), and a creation the
+  system refuses for want of memory tried once more after letting go of what
+  is kept (crates/larp-gpu/src/cardmem/commit.rs;
+  crates/clancy-gpu/src/oomretry.rs, CLANCY_OOM_RETRY).
 - VODKA (https://github.com/skuza-oss/vodka, by skuza), commit bc10254
   (v0.6.2) by skuzadev, after MrHumanRebel's pull request #5698 to larp
   (https://github.com/larpcity/larp), GPL-3.0-or-later, in 2.0: a mip
