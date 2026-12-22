@@ -476,6 +476,7 @@
         "perf.fan": "fan",
         "perf.frame_gen": "kare üretimi",
         "perf.game_own": "oyunun kendi",
+        "perf.game_rate": "oyun",
         "perf.heaps_free": "yığın boş alan",
         "perf.longest": "en uzun",
         "perf.output": "çıkış",
