@@ -443,8 +443,9 @@ enum Command {
     /// costs, without writing them (`key<TAB>value` lines, a `set` line a change).
     Autoconfig {
         /// The frame rate to reach (the title's own frames; frame generation never counts).
-        #[arg(long, default_value_t = bench::autoconfig::DEFAULT_TARGET_FPS, value_parser = clap::value_parser!(u32).range(10..=240))]
-        target_fps: u32,
+        /// Without it: the frame-rate cap the run had (30 where it was left at default).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(10..=240))]
+        target_fps: Option<u32>,
         /// The benchmark's result file.
         #[arg(long, value_name = "FILE")]
         from: PathBuf,
@@ -873,7 +874,7 @@ fn main() -> Result<()> {
             use anyhow::Context;
             let text = std::fs::read_to_string(&from).with_context(|| format!("reading {}", from.display()))?;
             let result = bench::result::BenchResult::parse(&text).map_err(anyhow::Error::msg)?;
-            let ask = bench::autoconfig::Ask { target_fps: target_fps.into(), prefer, measured_only, upscalers };
+            let ask = bench::autoconfig::Ask { target_fps: bench::autoconfig::target_for(&result, target_fps), prefer, measured_only, upscalers };
             let proposal = bench::autoconfig::propose(&result, &ask).map_err(anyhow::Error::msg)?;
             print!("{}", bench::autoconfig::text(&proposal));
             Ok(())
@@ -1102,13 +1103,16 @@ mod tests {
     }
 
     #[test]
-    fn autoconfig_aims_at_60_fps_unless_told() {
+    fn autoconfig_aims_at_the_players_cap_unless_told() {
         let Ok(Cli { command: super::Command::Autoconfig { target_fps, measured_only, prefer, .. }, .. }) =
             Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt"])
         else {
             panic!("autoconfig with a result only");
         };
-        assert_eq!((target_fps, measured_only, prefer), (60, false, super::bench::autoconfig::Prefer::Quality));
+        // No target asked: the result's cap decides (`bench::autoconfig::target_for`).
+        assert_eq!((target_fps, measured_only, prefer), (None, false, super::bench::autoconfig::Prefer::Quality));
+        let asked = Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "60"]);
+        assert!(matches!(asked, Ok(Cli { command: super::Command::Autoconfig { target_fps: Some(60), .. }, .. })));
         let parsed = Cli::try_parse_from(["clancy", "autoconfig", "--from", "r.txt", "--target-fps", "60", "--prefer", "quality", "--upscalers", "dlss,fsr"]);
         assert!(parsed.is_ok());
         assert!(Cli::try_parse_from(["clancy", "autoconfig", "--target-fps", "60"]).is_err(), "a result is needed");

@@ -29,8 +29,28 @@ use clancy_game::cost::{self, Level, Source};
 
 use super::result::BenchResult;
 
-/// The frame rate aimed at when none is asked for.
-pub(crate) const DEFAULT_TARGET_FPS: u32 = 60;
+/// The frame rate aimed at when none is asked for and the player has not raised the cap: the
+/// cap the layer gives the title's frames where nobody chose one (30 since 2.0).
+pub(crate) const DEFAULT_TARGET_FPS: u32 = clancy_game::settings::DEFAULT_FRAME_RATE;
+
+/// The frame rate to aim at: the one asked for (`--target-fps`), else the player's own frame-rate
+/// cap as the run had it (the result's `frame_rate`: the file's value, or the variable's where one
+/// fixed it), else [`DEFAULT_TARGET_FPS`] where the cap was left at default. A cap past the
+/// command's range (a variable can say 1 to 1000) is aimed at as far as the range goes.
+pub(crate) fn target_for(r: &BenchResult, asked: Option<u32>) -> f64 {
+    if let Some(target) = asked {
+        return f64::from(target);
+    }
+    r.config()
+        .find(|(key, _)| *key == "frame_rate")
+        .and_then(|(_, value)| value.trim().parse::<f64>().ok())
+        .filter(|cap| cap.is_finite() && *cap >= 1.0)
+        .map_or(f64::from(DEFAULT_TARGET_FPS), |cap| cap.clamp(MIN_TARGET_FPS, MAX_TARGET_FPS))
+}
+
+/// The range of a target (`--target-fps`).
+const MIN_TARGET_FPS: f64 = 10.0;
+const MAX_TARGET_FPS: f64 = 240.0;
 
 /// How low the upscaler's mode may go for the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
@@ -111,10 +131,10 @@ const REFERENCE_SIZE: (u32, u32) = (2560, 1440);
 /// The steps the frame-rate cap takes (the settings' `frame_rate` choices).
 const CAPS: [u32; 5] = [30, 40, 60, 120, 240];
 
-/// The title's own values of the options left at `default` (its log line of
-/// its own values): the output size and the frame-rate cap.
+/// The title's own value of the output size left at `default` (its log line of its own values).
+/// The frame-rate cap left at `default` is not the title's own: it is the layer's
+/// ([`DEFAULT_TARGET_FPS`]).
 const TITLE_SIZE: (u32, u32) = (3840, 2160);
-const TITLE_CAP: f64 = 30.0;
 
 /// The goal over the target: the noise of one run and some.
 const MARGIN: f64 = 1.05;
@@ -458,8 +478,7 @@ pub(crate) fn propose(r: &BenchResult, ask: &Ask) -> Result<Proposal, String> {
 
     // The frame-rate cap, and whether the target is made.
     let cap = match value("frame_rate") {
-        "default" if fps <= TITLE_CAP * 1.03 => Some(TITLE_CAP),
-        "default" => None,
+        "default" => Some(f64::from(DEFAULT_TARGET_FPS)),
         v => v.parse::<f64>().ok().filter(|c| (1.0..=1000.0).contains(c)),
     };
     let capped = cap.is_some_and(|c| fps >= 0.97 * c);
@@ -992,7 +1011,7 @@ mod tests {
         assert_eq!((to(&p, "frame_rate"), p.changes.len()), (Some("60"), 1), "{p:?}");
         assert!(p.reachable && p.predicted_fps <= 60.0, "{p:?}");
         assert_eq!(p.basis, Basis::Estimated);
-        // The title's own cap is 30.
+        // The cap left at default is the layer's 30.
         let p = quality(&result(AMD, 29.9, 12.0, ROOM, &[("upscaler", "fsr"), (MODE, "native")]), 60.0);
         assert_eq!(to(&p, "frame_rate"), Some("60"));
         // The cap is never lowered.
@@ -1000,6 +1019,43 @@ mod tests {
             let p = quality(&result(AMD, fps, 1000.0 / fps, ROOM, &with(NATIVE, &[("frame_rate", "120")])), target);
             assert!(set(&p, "frame_rate").is_none(), "{p:?}");
         }
+    }
+
+    #[test]
+    fn the_target_is_the_players_cap_unless_asked() {
+        let target = |config: &[(&str, &str)], asked: Option<u32>| target_for(&result(AMD, 30.0, 12.0, ROOM, config), asked);
+        // The cap left at default (or not in the result): the layer's 30.
+        assert_eq!(DEFAULT_TARGET_FPS, 30);
+        assert_eq!(target(&[("upscaler", "fsr")], None), 30.0);
+        assert_eq!(target(&[("frame_rate", "default")], None), 30.0);
+        // Raised: the player's value, each step the option has.
+        for cap in CAPS {
+            assert_eq!(target(&[("frame_rate", &cap.to_string())], None), f64::from(cap));
+        }
+        // A variable can say more than the command takes: aimed at as far as the range goes.
+        assert_eq!(target(&[("frame_rate", "300")], None), 240.0);
+        assert_eq!(target(&[("frame_rate", "5")], None), 10.0);
+        // A word that is no number is no cap.
+        assert_eq!(target(&[("frame_rate", "off")], None), 30.0);
+        // A target asked for wins.
+        assert_eq!(target(&[("frame_rate", "120")], Some(60)), 60.0);
+        assert_eq!(target(&[], Some(45)), 45.0);
+    }
+
+    #[test]
+    fn a_run_at_the_default_cap_made_its_target_and_one_at_a_raised_cap_aims_at_it() {
+        // At default the cap is 30: a run at it made the target the cap gives, and loses nothing.
+        let held = result(AMD, 29.9, 12.0, ROOM, &[("upscaler", "fsr"), (MODE, "quality")]);
+        let p = quality(&held, target_for(&held, None));
+        assert_eq!(p.target_fps, 30.0);
+        assert!(p.reachable && noted(&p, "met") && set(&p, "frame_rate").is_none(), "{p:?}");
+        assert!(p.changes.iter().all(|c| c.reason == "headroom"), "only a sharper picture, on card time left idle: {p:?}");
+        // The player raised the cap to 60 and the run made 45, the card full: it aims at 60, and
+        // the cap itself is not touched.
+        let raised = result(AMD, 45.0, 22.0, ROOM, &with(NATIVE, &[(MODE, "quality"), ("global_illumination_quality", "ultra")]));
+        let p = quality(&raised, target_for(&raised, None));
+        assert_eq!(p.target_fps, 60.0);
+        assert!(!p.changes.is_empty() && set(&p, "frame_rate").is_none(), "{p:?}");
     }
 
     #[test]
