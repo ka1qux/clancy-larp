@@ -37,6 +37,9 @@ pub(crate) const FEATURES: &[(&str, u32)] = &[
     ("xess_mfg", 1),
     // `CLANCY_UPSCALER=xess`: Intel XeSS super resolution, any card, from `libxess.dll` in `CLANCY_XESS_PATH`.
     ("xess_sr", 1),
+    // `mods\vise\vise_core.dll` started by clancy itself, without its `xinput1_4.dll` (`CLANCY_VISE`,
+    // `script_host`), with the script fault recovery through its detour.
+    ("vise", 1),
 ];
 
 /// The command's output: [`FEATURES`], a line each.
@@ -60,7 +63,7 @@ mod tests {
     fn one_line_per_feature_a_tab_between_name_and_version() {
         assert_eq!(
             text(FEATURES),
-            "shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\ncost\t1\nsave_import\t1\npreload_progress\t1\nbenchmark\t2\nautoconfig\t1\nxess_mfg\t1\nxess_sr\t1\n"
+            "shader_threads\t1\ndlss_int8\t1\nprompts\t1\ncontrols\t1\ncost\t1\nsave_import\t1\npreload_progress\t1\nbenchmark\t2\nautoconfig\t1\nxess_mfg\t1\nxess_sr\t1\nvise\t1\n"
         );
         assert_eq!(text(&[("a", 1), ("b_c", 2)]), "a\t1\nb_c\t2\n");
         assert_eq!(text(&[]), "");
