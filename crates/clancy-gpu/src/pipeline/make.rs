@@ -1398,10 +1398,13 @@ pub(crate) fn ask_ahead(p: &Arc<Pending>) {
 }
 
 /// [`ask_ahead`] where draws wait for every pipeline: `workers` says
-/// whether there are workers to make it (else nothing is asked: the draw
-/// makes it, as before).
+/// whether there are workers to make it (else nothing is asked nor marked:
+/// the draw makes it, as before).
 fn ask_ahead_fed(p: &Arc<Pending>, workers: impl FnOnce() -> bool) {
-    if p.base.is_some() || (p.ahead.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) >= REQUESTED) {
+    if p.base.is_some()
+        || (p.ahead.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) >= REQUESTED)
+        || !workers()
+    {
         return;
     }
     // Marked under the queue's lock, where a worker making it only for its
@@ -1412,7 +1415,7 @@ fn ask_ahead_fed(p: &Arc<Pending>, workers: impl FnOnce() -> bool) {
         p.ahead.store(true, Ordering::Relaxed);
         p.queue_state.load(Ordering::Relaxed)
     };
-    if asks_ahead_at(state) && workers() {
+    if asks_ahead_at(state) {
         ASKED_AHEAD.fetch_add(1, Ordering::Relaxed);
         start(p, REQUESTED);
     }
@@ -7255,26 +7258,29 @@ mod ask_ahead_tests {
         assert!(!asks_ahead_at(MAKING));
     }
 
-    /// Bound, it is kept once made, as one a draw asked for: neither made
-    /// for its blob alone nor let go after.
+    /// Bound while a worker makes it only for its blob: marked, so that it
+    /// is kept once made, as one a draw asked for (neither made for its
+    /// blob alone nor let go after), and not queued again.
     #[test]
     fn a_pipeline_bound_ahead_is_kept_once_made() {
         let p = Arc::new(Pending::with_key(Vec::new(), None, "ask-ahead-kept-test".to_owned()));
         assert!(p.needs_blob_only(false));
-        let mut asked = false;
-        ask_ahead_fed(&p, || {
-            asked = true;
-            false
-        });
-        assert!(asked, "the workers are looked for");
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        ask_ahead_fed(&p, || true);
         assert!(p.ahead.load(Ordering::Relaxed));
-        // With no workers nothing is queued: the draw makes it, as before.
-        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
         assert!(!p.needs_blob_only(false));
         assert!(!p.release_if_unasked(false));
         assert!(!p.warmed.load(Ordering::Relaxed));
         // The draw's own ask is left to the draw.
         assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+
+        // With no workers nothing is marked nor queued: the draw makes it,
+        // as before.
+        let none = Arc::new(Pending::with_key(Vec::new(), None, "ask-ahead-no-workers-test".to_owned()));
+        ask_ahead_fed(&none, || false);
+        assert!(!none.ahead.load(Ordering::Relaxed));
+        assert_eq!(none.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
 
         let q = Pending::with_key(Vec::new(), None, "ask-ahead-unbound-test".to_owned());
         assert!(q.release_if_unasked(false));
