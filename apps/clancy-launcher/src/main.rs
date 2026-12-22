@@ -28,6 +28,7 @@ mod modstore;
 mod nativekeys;
 mod optiscaler;
 mod options;
+mod pagefile;
 mod paths;
 mod play;
 mod preload;

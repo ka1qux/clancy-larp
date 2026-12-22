@@ -14,7 +14,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{bench, cachesize, caps, modstore, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
+use crate::{bench, cachesize, caps, pagefile, modstore, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
 
 mod brand;
 mod theme;
@@ -227,6 +227,10 @@ enum Then {
     CancelClose,
     /// The window closed in the middle of a swap (the next start puts the folder right).
     ForceClose,
+    /// The page file to set, said with its drive and sizes first ([`pagefile`]).
+    PageFile,
+    /// That page file written by Windows' `reg.exe` run as Administrator, then read back.
+    PageFileApply(pagefile::Plan),
     /// Windows' Performance Options opened (its Advanced tab has the page file).
     VirtualMemory,
     /// OptiScaler (or MFG Unlocker) downloaded and installed (Graphics).
@@ -369,6 +373,8 @@ pub struct App {
     /// The mods' list and what is installed for frame generation, read when a page that shows them
     /// (Mods, Graphics' upscaling) is shown (again after a change or Refresh).
     mods_view: Option<ModsView>,
+    /// The page file's Administrator run (`reg.exe`), how it ended.
+    pagefile_rx: Option<Receiver<pagefile::Outcome>>,
     /// The Mods page's catalogue of the community's mods.
     mcat: page_modstore::ModStoreView,
     /// The Mods page was opened this session (its first opening chose its sub-tab).
@@ -822,6 +828,7 @@ impl App {
             power: (None, None),
             rtss: (None, false),
             mods_view: None,
+            pagefile_rx: None,
             mcat: page_modstore::ModStoreView::default(),
             mods_opened: false,
             opts: OptionsView::default(),
@@ -1043,6 +1050,70 @@ impl App {
             self.say(fmt(self.t("m_choices_not_saved"), &[&ini.display().to_string(), &e.to_string()]), Kind::Warning);
         }
         self.saved = self.s.clone();
+    }
+
+    /// The page file the launcher would set, said (its drive, its sizes, the restart), or why none.
+    fn ask_pagefile(&mut self) {
+        let (ram, _) = system::memory();
+        let ram_gb = ram as f64 / f64::from(1u32 << 30);
+        let system_drive = pagefile::system_drive();
+        match pagefile::plan(ram_gb, &system_drive, &pagefile::fixed_drives()) {
+            Some(plan) => {
+                let gb = |mb: u64| (mb / 1024).to_string();
+                let mut words = fmt(self.t("m_pagefile_ask"), &[&plan.drive, &gb(plan.min_mb), &gb(plan.max_mb)]);
+                // Elsewhere than the system drive: it keeps a small one, said.
+                if pagefile::keeps_system(&plan, &system_drive) {
+                    words = format!("{words}\n\n{}", fmt(self.t("m_pagefile_keep_system"), &[&system_drive]));
+                }
+                let labels = (self.t("b_pagefile_apply"), self.t("b_cancel"));
+                self.ask(words, Kind::Question, Then::PageFileApply(plan));
+                if let Some(d) = self.dialogs.back_mut() {
+                    d.labels = Some(labels);
+                }
+            }
+            None => self.say(fmt(self.t("m_pagefile_no_space"), &[&pagefile::room_needed(ram_gb).ceil().to_string()]), Kind::Warning),
+        }
+    }
+
+    /// The page file written by Windows' `reg.exe` run as Administrator (Windows asks first), on a
+    /// thread: the drive's room looked at again, and the value made here from what the registry has now.
+    fn apply_pagefile(&mut self, plan: &pagefile::Plan) {
+        if self.pagefile_rx.is_some() {
+            return;
+        }
+        let (ram, _) = system::memory();
+        let ram_gb = ram as f64 / f64::from(1u32 << 30);
+        if !pagefile::still_fits(plan, ram_gb, &pagefile::fixed_drives()) {
+            self.say(fmt(self.t("m_pagefile_no_space"), &[&pagefile::room_needed(ram_gb).ceil().to_string()]), Kind::Warning);
+            return;
+        }
+        // Not read: nothing written (written from nothing, the other drives' page files would be lost).
+        let Some(existing) = system::reg_multi(pagefile::KEY, "PagingFiles") else {
+            self.say(fmt(self.t("m_pagefile_failed"), &["13"]), Kind::Warning);
+            return;
+        };
+        let entries = pagefile::new_entries(&existing, plan, &pagefile::system_drive());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(pagefile::write(&entries));
+        });
+        self.pagefile_rx = Some(rx);
+    }
+
+    /// The Administrator run's end: set (a restart said, never made), declined, or failed (nothing changed).
+    fn poll_pagefile(&mut self) {
+        let Some(rx) = &self.pagefile_rx else { return };
+        let Ok(outcome) = rx.try_recv() else { return };
+        self.pagefile_rx = None;
+        match outcome {
+            pagefile::Outcome::Set => {
+                pagefile::mark_restart(&self.root.dir);
+                self.say(self.t("m_pagefile_done"), Kind::Info);
+            }
+            pagefile::Outcome::Declined => self.say(self.t("m_pagefile_declined"), Kind::Warning),
+            pagefile::Outcome::Unconfirmed => self.say(self.t("m_pagefile_unconfirmed"), Kind::Warning),
+            pagefile::Outcome::Failed(code) => self.say(fmt(self.t("m_pagefile_failed"), &[&code.to_string()]), Kind::Warning),
+        }
     }
 
     /// A note (OK) shown after the ones before it.
@@ -1399,6 +1470,8 @@ impl App {
             Then::VirtualMemory => {
                 let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
             }
+            Then::PageFile => self.ask_pagefile(),
+            Then::PageFileApply(plan) => self.apply_pagefile(&plan),
             Then::OptiScaler(part) => {
                 if self.game_running_here() {
                     self.say(self.t("m_close_game"), Kind::Warning);
@@ -2300,10 +2373,20 @@ impl App {
             // Under 32 GB the game runs out of memory for sure: not started; Windows' page file
             // settings offered (Support, Memory check turns the check off).
             if block {
-                self.ask(w, Kind::Error, Then::VirtualMemory);
+                // Set by the launcher (with Windows' Administrator question), or by hand in Windows.
+                self.ask_or(w, Kind::Error, Then::PageFile, Then::VirtualMemory);
+                if let Some(d) = self.dialogs.back_mut() {
+                    d.labels = Some((text(self.lang, "b_pagefile_fix"), text(self.lang, "b_pagefile_windows")));
+                }
             } else {
                 self.ask(w, Kind::Warning, Then::Play(2));
             }
+            return;
+        }
+        // The page file set from here, Windows not restarted since: it is not in use yet (the check
+        // above reads what is set), said at each PLAY until the restart.
+        if from <= 1 && self.s.on("memory_check") && pagefile::restart_pending(&self.root.dir) {
+            self.ask(self.t("m_pagefile_restart"), Kind::Warning, Then::Play(2));
             return;
         }
         // No Agility SDK: the game cannot make its device. The one question about the DLLs
@@ -2931,6 +3014,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_pagefile();
         self.poll_bench();
         // The shader caches' sizes, measured once (again after a cleanup); with old pipeline
         // folders past 3 GB, their removal is offered once a session.
