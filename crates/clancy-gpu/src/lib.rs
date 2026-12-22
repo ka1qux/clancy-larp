@@ -41,6 +41,7 @@ macro_rules! eprintln {
 }
 
 mod ab;
+pub use ab::{bits_at as ab_bits_at, switch_bit as ab_switch_bit, switch_on as ab_switch_on};
 mod ahead;
 pub use ahead::late as upload_ahead_late;
 mod metrics;

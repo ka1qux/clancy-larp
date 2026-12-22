@@ -366,6 +366,7 @@ Performance > Diagnostics) writes one line per frame:
 | `card_*_mb` | the layer's pools: textures, copies, streamed, geometry, ray tracing, bindings, free space held in the heaps |
 | `aim` | 1 while the left trigger (aim, the mouse's right button included) is held on foot; in a vehicle it is the brake or throttle and counts 0 |
 | `pipe_wait_ms`, `pipes_made` | time the game's threads waited for pipelines being made (each wait counted in the frame it ended in) and the pipelines made, since the line before |
+| `mips_told`, `buffer_changes`, `log_lock_us`, `memo_drops` | since the line before: texture level swaps of streamed textures, changes of buffer memory the draws' cached answers depend on (the swaps among them unless `CLANCY_MIP_CHANGES_APART` is on), time spent at the lock of the log of those changes, draw states' memos of buffer copies emptied within a frame (a memo once, whatever it held) |
 
 It is in every build, release included. Other switches for
 measuring: `CLANCY_PERF_OVERLAY=1` (the F9 panel from the start),
@@ -687,7 +688,7 @@ Two commands measure the game and propose settings from what they measured:
   have the same `place` and their `draws_p50` are within about 10%.
 - `clancy autoconfig --from <result> [--target-fps N]
   [--prefer quality|balanced|performance] [--measured-only]
-  [--upscalers dlss,fsr]`: the settings that reach `N` (default 30) frames a
+  [--upscalers dlss,fsr]`: the settings that reach `N` (default 60) frames a
   second, proposed and not written: `autoconfig 1`, `target_fps`,
   `measured_fps`, `predicted_fps` (with nothing changed, the measured one),
   `reachable yes|no` (yes only with 5% to spare, or already met), `basis
