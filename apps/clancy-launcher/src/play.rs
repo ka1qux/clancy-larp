@@ -622,11 +622,6 @@ fn title_data(s: &Settings, layer: &Layer) -> Option<PathBuf> {
 /// all three at once: what neither does any more (they made things come in as the player moved).
 const OLD_LIGHT: [(&str, &str); 3] = [("object_detail_distance", "0.75"), ("grass_lod", "0.5"), ("texture_distance_all", "0.75")];
 
-/// Once, for settings from before 2.0 (`launcher.ini` with no `distances_version`): the title's
-/// `settings.ini` with all three distances as [`OLD_LIGHT`] has them is put back to the title's own,
-/// and said in `logs\launcher.log`. Any other mix was the player's and stays. Saved to `ini` once the
-/// title's data was looked at; where it cannot be yet (no game folder found, a folder moved), or a
-/// file could not be written, it is tried again at the next start.
 /// The Ultimate Edition and the Vice City Pack turned on once for settings from before they were
 /// on by default (`launcher.ini` with no `store_version`), and saved to `ini`; a choice made after
 /// that stays.
@@ -641,6 +636,11 @@ pub fn store_on_once(s: &mut Settings, ini: &Path) {
     let _ = s.save(ini);
 }
 
+/// Once, for settings from before 2.0 (`launcher.ini` with no `distances_version`): the title's
+/// `settings.ini` with all three distances as [`OLD_LIGHT`] has them is put back to the title's own,
+/// and said in `logs\launcher.log`. Any other mix was the player's and stays. Saved to `ini` once the
+/// title's data was looked at; where it cannot be yet (no game folder found, a folder moved), or a
+/// file could not be written, it is tried again at the next start.
 pub fn distances_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
     use crate::settings::DISTANCES_VERSION;
     if s.get("distances_version") == DISTANCES_VERSION {

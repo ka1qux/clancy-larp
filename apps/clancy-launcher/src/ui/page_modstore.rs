@@ -152,6 +152,9 @@ impl App {
         if installed.is_empty() {
             return;
         }
+        // The catalogue read here too: an update is offered without the Catalogue tab opened first.
+        self.load_mcat();
+        self.poll_mcat();
         ui.add_space(SP_LG);
         ui.label(RichText::new(self.t("mcat_installed_title")).strong().color(c::TEXT));
         ui.add_space(SP_XS);
