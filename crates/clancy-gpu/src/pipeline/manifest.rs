@@ -630,6 +630,13 @@ const RUNTIME_ONLY: [&str; 253] = [
     // Whether the listed graphics pipelines stay resident from the menu on (`super::make`), as
     // `CLANCY_KEEP_GRAPHICS_PIPELINES`.
     "CLANCY_PIPELINES_ALL",
+    // Code of the title's CPU in four hot places (`apps/clancy` `title_spin`) and three guards
+    // of its pools and record sets (`vehicle_pool`, `record_set`, `pool_empty`): processor
+    // code, not a pipeline.
+    "CLANCY_TITLE_SPIN",
+    "CLANCY_VEHICLE_POOL_GUARD",
+    "CLANCY_RECORD_SET_GUARD",
+    "CLANCY_POOL_EMPTY_GUARD",
     // Whether a mip handle's change is told apart from the changes of buffer memory
     // (`crate::descriptor::stage::mips_changed`): which staged views are made again, not the
     // title's pipelines.
