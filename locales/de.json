@@ -679,6 +679,7 @@
         "setting.start_reason.title_denoisers": "die Titel-Denoiser-Patches werden einmal beim Start angewendet, bevor der Titel ausgeführt wird",
         "setting.start_reason.ultrawide_menus": "das Spiel legt seine Oberfläche einmal beim Start an",
         "setting.start_reason.upload_buffers": "GPU-Upload-Buffer des Hosts werden einmal bei der Geräteinitialisierung gewählt",
+        "setting.start_reason.upscaler_amd": "auf AMD-Karten folgte auf den Frame-Reset des Spiels für diese Änderung der Ausfall der Grafikkarte; FSR und DittoSR wechseln untereinander sofort",
         "setting.start_reason.upscaler_own": "ein Wechsel zum oder vom eigenen Upscaler des Spiels (aus, oder einer, den dieser PC nicht hat) braucht den Frame-Reset des Spiels, der es abstürzen ließ; DLSS, FSR und DittoSR wechseln untereinander sofort",
         "setting.start_reason.upscaler_reset": "der Frame-Reset, den eine Änderung während des Spiels braucht, ließ das Spiel abstürzen",
         "setting.start_reason.weather_fix": "der Hook wird einmal vor dem Start des Titels gesetzt",

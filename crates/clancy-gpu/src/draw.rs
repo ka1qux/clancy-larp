@@ -4129,8 +4129,9 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            // SAFETY: an open list and a live pipeline. Its first bind is made one thread at a
+            // time (`crate::pipeline::first_bind`).
+            p.first_bind.run(p.pso.as_raw() as usize, || unsafe { l.SetPipelineState(&p.pso) });
             self.host_pipeline = p.pso.as_raw() as usize;
             if p.mesh {
                 list.mesh_bound();

@@ -5071,10 +5071,12 @@ fn warm_mesh(p: &HostPipeline) {
             };
             // SAFETY: the worker's own open list, closed below and never
             // executed; the heaps, root signature and pipeline are live.
+            // (This is the pipeline's first bind, or one beside a title thread's: it takes the same
+            // turn, `super::first_bind`.)
             let closed = unsafe {
                 warm.list.SetDescriptorHeaps(&warm.heaps);
                 warm.list.SetGraphicsRootSignature(&p.root);
-                warm.list.SetPipelineState(&p.pso);
+                p.first_bind.run(windows::core::Interface::as_raw(&p.pso) as usize, || warm.list.SetPipelineState(&p.pso));
                 warm.list.DispatchMesh(1, 1, 1);
                 warm.list.Close()
             };

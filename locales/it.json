@@ -676,6 +676,7 @@
         "setting.start_reason.title_denoisers": "le patch del denoiser del titolo vengono applicate una volta all'avvio prima dell'esecuzione del titolo",
         "setting.start_reason.ultrawide_menus": "il gioco dispone la sua interfaccia una sola volta, all'avvio",
         "setting.start_reason.upload_buffers": "i buffer di upload GPU dell'host vengono scelti una sola volta all'avvio del dispositivo",
+        "setting.start_reason.upscaler_amd": "sulle schede AMD il reset dei frame del gioco per questa modifica è stato seguito dalla perdita della scheda video; FSR e DittoSR si scambiano subito tra loro",
         "setting.start_reason.upscaler_own": "passare all'upscaler del gioco o lasciarlo (disattivato, o uno che questo PC non ha) richiede il reset dei frame del gioco, che lo ha fatto chiudere con un errore; DLSS, FSR e DittoSR si scambiano subito tra loro",
         "setting.start_reason.upscaler_reset": "il reset dei frame richiesto da una modifica durante il gioco lo ha fatto chiudere con un errore",
         "setting.start_reason.weather_fix": "l'hook viene installato una sola volta prima dell'avvio del titolo",

@@ -676,6 +676,7 @@
         "setting.start_reason.title_denoisers": "oyun gürültü giderici yamaları, oyun çalışmadan önce başlangıçta bir kez uygulanır",
         "setting.start_reason.ultrawide_menus": "oyun arayüzünü başlangıçta bir kez yerleştirir",
         "setting.start_reason.upload_buffers": "ana bilgisayar GPU yükleme tamponları aygıt başlatılışında bir kez seçilir",
+        "setting.start_reason.upscaler_amd": "AMD kartlarda bu değişiklik için oyunun kare sıfırlamasının ardından ekran kartı devre dışı kaldı; FSR ve DittoSR kendi aralarında hemen değişir",
         "setting.start_reason.upscaler_own": "oyunun kendi ölçekleyicisine geçmek ya da ondan çıkmak (kapalı veya bu bilgisayarda olmayan biri) oyunun kare sıfırlamasını gerektirir ve bu oyunu çökertti; DLSS, FSR ve DittoSR kendi aralarında hemen değişir",
         "setting.start_reason.upscaler_reset": "oyun sırasında değişiklik için gereken kare sıfırlaması oyunu çökertti",
         "setting.start_reason.weather_fix": "kanca başlık başlamadan önce bir kez yerleştirilir",

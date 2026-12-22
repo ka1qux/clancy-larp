@@ -675,6 +675,7 @@
         "setting.start_reason.title_denoisers": "łatki odszumiacza tytułu są stosowane raz podczas uruchamiania przed startem tytułu",
         "setting.start_reason.ultrawide_menus": "gra układa swój interfejs raz, przy starcie",
         "setting.start_reason.upload_buffers": "bufory wysyłkowe GPU hosta wybierane są raz przy inicjalizacji urządzenia",
+        "setting.start_reason.upscaler_amd": "na kartach AMD po resecie klatki gry dla tej zmiany karta graficzna przestawała działać; FSR i DittoSR zmieniają się między sobą od razu",
         "setting.start_reason.upscaler_own": "zmiana na własny skaler obrazu gry lub z niego (wyłączony albo taki, którego ten PC nie ma) wymaga resetu klatki gry, który powodował awarię; DLSS, FSR i DittoSR zmieniają się między sobą od razu",
         "setting.start_reason.upscaler_reset": "reset klatki wymagany przy zmianie w trakcie gry powodował awarię",
         "setting.start_reason.weather_fix": "hook jest instalowany raz przed uruchomieniem tytułu",

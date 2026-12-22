@@ -181,6 +181,82 @@ const SLEEP_GUARD_LIMIT: u32 = 3;
 static LONG_SLEEP_STREAK: AtomicU32 = AtomicU32::new(0);
 static SLEEP_GUARD_TRIPPED: AtomicBool = AtomicBool::new(false);
 
+/// What a row of long sleeps before the game tick does (`CLANCY_REFLEX_SLEEP_GUARD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardMode {
+    /// Unset or on: [`RETRY_LIMIT`] long sleeps in a row and the sleeps alone are given up; the
+    /// low latency mode and the markers go on (frame generation keeps the Reflex it needs), and
+    /// the sleeps get a new chance when the mode asked for or frame generation changes
+    /// ([`SleepGuard`]).
+    Retry,
+    /// `session`: [`SLEEP_GUARD_LIMIT`] long sleeps in a row turn the low latency mode off for the
+    /// rest of the session (but under Streamline frame generation), as before.
+    Session,
+    /// `0`: no guard.
+    Off,
+}
+
+/// [`GuardMode`] from the variable's value.
+fn parse_guard(value: Option<&std::ffi::OsStr>) -> GuardMode {
+    match clancy_core::switch::word_in(
+        "CLANCY_REFLEX_SLEEP_GUARD",
+        value,
+        &["0", "off", "false", "no", "1", "on", "true", "yes", "session"],
+    ) {
+        Some(w) if ["0", "off", "false", "no"].iter().any(|off| off.eq_ignore_ascii_case(w)) => GuardMode::Off,
+        Some("session") => GuardMode::Session,
+        _ => GuardMode::Retry,
+    }
+}
+
+fn guard_mode() -> GuardMode {
+    static MODE: OnceLock<GuardMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_guard(std::env::var_os("CLANCY_REFLEX_SLEEP_GUARD").as_deref()))
+}
+
+/// [`GuardMode::Retry`]: so many sleeps over [`SLEEP_GUARD_LONG_US`] in a row and the driver is
+/// taken to hang the update thread. One alone, or a few with others between them, also comes of a
+/// loading screen or of the window being moved.
+const RETRY_LIMIT: u32 = 5;
+
+/// [`GuardMode::Retry`]'s state: where the driver's sleep holds the title's update thread for long
+/// again and again, the game is better off without it. (A sleep that never returns cannot be
+/// helped here: its thread is in the driver.)
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SleepGuard {
+    /// Long sleeps since the last that was not.
+    long: u32,
+    /// No sleeps any more, until [`Self::chance`] changes.
+    given_up: bool,
+    /// The mode asked for and whether frame generation is asked for, when the sleeps were last
+    /// asked for: a change of either is a new chance (frame generation's pacing sleeps for reasons
+    /// of its own).
+    chance: Option<(u8, bool)>,
+}
+
+impl SleepGuard {
+    /// A sleep of `us` microseconds is over: whether it is the one that has the sleeps given up.
+    fn slept(&mut self, us: u64) -> bool {
+        self.long = if us > SLEEP_GUARD_LONG_US { self.long + 1 } else { 0 };
+        let give_up = !self.given_up && self.long >= RETRY_LIMIT;
+        self.given_up |= give_up;
+        give_up
+    }
+
+    /// Whether the driver may sleep now, with the mode asked for and frame generation as `chance`.
+    fn may_sleep(&mut self, chance: (u8, bool)) -> bool {
+        if self.chance != Some(chance) {
+            *self = Self { chance: Some(chance), ..Self::default() };
+        }
+        !self.given_up
+    }
+}
+
+fn sleep_guard() -> std::sync::MutexGuard<'static, SleepGuard> {
+    static GUARD: Mutex<SleepGuard> = Mutex::new(SleepGuard { long: 0, given_up: false, chance: None });
+    GUARD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn sleep_guard_step(streak: u32, us: u64) -> (u32, bool) {
     if us > SLEEP_GUARD_LONG_US {
         let next = streak.saturating_add(1);
@@ -540,6 +616,12 @@ fn driver_sleep(api: &Api, frame: u64) {
     if !sleep_enabled() || SLEEP_GUARD_TRIPPED.load(Relaxed) {
         return;
     }
+    let guard = guard_mode();
+    if guard == GuardMode::Retry
+        && !sleep_guard().may_sleep((WANTED.load(Relaxed), crate::dlssfg::asked_count() != 0))
+    {
+        return;
+    }
     let _zone = clancy_tracy::zone!("Reflex: the driver's sleep before the game tick");
     let before = Instant::now();
     let refused = if api.streamline {
@@ -553,7 +635,20 @@ fn driver_sleep(api: &Api, frame: u64) {
     }
     let us = before.elapsed().as_micros() as u64;
     slept(us);
-    if too_long(us) && !SLEEP_GUARD_TRIPPED.swap(true, Relaxed) {
+    if guard == GuardMode::Retry {
+        if sleep_guard().slept(us) {
+            tracing::warn!(
+                streak = RETRY_LIMIT,
+                last_ms = us / 1000,
+                through_streamline = api.streamline,
+                "Reflex: the driver held the update thread over 250 ms 5 times in a row before the game tick; no more \
+                 sleeps until the mode or frame generation changes; the low latency mode and the markers go on \
+                 (CLANCY_REFLEX_SLEEP_GUARD)"
+            );
+        }
+        return;
+    }
+    if guard == GuardMode::Session && too_long(us) && !SLEEP_GUARD_TRIPPED.swap(true, Relaxed) {
         tracing::warn!(
             streak = SLEEP_GUARD_LIMIT,
             last_ms = us / 1000,
@@ -857,7 +952,73 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, Mode, Present, SLEEP_GUARD_LONG_US, effective_mode, parse_sleep_enabled, sleep_guard_step};
+    use super::{
+        GuardMode, Kind, Mode, Present, RETRY_LIMIT, SLEEP_GUARD_LONG_US, SleepGuard, effective_mode, parse_guard,
+        parse_sleep_enabled, sleep_guard_step,
+    };
+
+    #[test]
+    fn the_sleep_guard_retries_by_default_or_as_asked() {
+        let at = |v: &str| parse_guard(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(parse_guard(None), GuardMode::Retry);
+        for retry in ["", "1", "on", " YES ", "what"] {
+            assert_eq!(at(retry), GuardMode::Retry, "{retry:?}");
+        }
+        assert_eq!(at("session"), GuardMode::Session);
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert_eq!(at(off), GuardMode::Off, "{off:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_sleep_that_hangs_again_and_again_is_given_up() {
+        let mut guard = SleepGuard::default();
+        // Pacing, also of generated frames and at a low frame rate, for an hour and more.
+        for i in 0..500_000u64 {
+            assert!(!guard.slept(i % (SLEEP_GUARD_LONG_US + 1)));
+        }
+        assert_eq!(guard, SleepGuard::default());
+        // Single long ones, and rows one short of it.
+        for _ in 0..100 {
+            for _ in 1..RETRY_LIMIT {
+                assert!(!guard.slept(2_000_000));
+            }
+            assert!(!guard.slept(SLEEP_GUARD_LONG_US), "the limit itself is not over it");
+            assert!(!guard.given_up);
+        }
+        // A row of them: given up, and said once.
+        let said: Vec<bool> = (0..RETRY_LIMIT + 2).map(|_| guard.slept(SLEEP_GUARD_LONG_US + 1_000)).collect();
+        assert_eq!(said.iter().position(|&s| s), Some(RETRY_LIMIT as usize - 1));
+        assert_eq!(said.iter().filter(|&&s| s).count(), 1);
+        assert!(guard.given_up);
+        // A short one after it changes nothing.
+        assert!(!guard.slept(0) && guard.given_up);
+    }
+
+    #[test]
+    fn a_change_of_the_mode_or_of_frame_generation_is_a_new_chance() {
+        let (on, boost) = (Mode::On as u8, Mode::Boost as u8);
+        let mut guard = SleepGuard::default();
+        let hang = |guard: &mut SleepGuard, chance| {
+            for _ in 0..RETRY_LIMIT {
+                assert!(guard.may_sleep(chance));
+                guard.slept(1_000_000);
+            }
+            assert!(!guard.may_sleep(chance) && !guard.may_sleep(chance), "for as long as nothing changes");
+        };
+        hang(&mut guard, (on, false));
+        assert!(guard.may_sleep((boost, false)), "another mode");
+        hang(&mut guard, (boost, false));
+        assert!(guard.may_sleep((boost, true)), "frame generation on");
+        hang(&mut guard, (boost, true));
+        assert!(guard.may_sleep((boost, false)), "and off again");
+        // The row of long ones begins anew with it.
+        for _ in 1..RETRY_LIMIT {
+            assert!(!guard.slept(1_000_000));
+        }
+        assert!(guard.may_sleep((boost, false)));
+        assert!(guard.slept(1_000_000) && guard.given_up, "the fifth in a row");
+    }
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {

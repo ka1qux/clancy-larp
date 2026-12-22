@@ -677,6 +677,7 @@
         "setting.start_reason.title_denoisers": "los parches del eliminador de ruido del título se aplican una vez al inicio antes de que se ejecute",
         "setting.start_reason.ultrawide_menus": "el juego dispone su interfaz una vez, al iniciar",
         "setting.start_reason.upload_buffers": "los búferes de subida de la GPU del anfitrión se eligen una vez al iniciar el dispositivo",
+        "setting.start_reason.upscaler_amd": "en tarjetas AMD, tras el reinicio de fotograma del juego para este cambio se perdió la tarjeta gráfica; FSR y DittoSR cambian entre sí al momento",
         "setting.start_reason.upscaler_own": "cambiar al escalador propio del juego o desde él (desactivado, o uno que este PC no tiene) exige el reinicio de fotograma del juego, que lo cerró; DLSS, FSR y DittoSR cambian entre sí al momento",
         "setting.start_reason.upscaler_reset": "el reinicio de fotograma que exige el cambio durante la partida cerró el juego",
         "setting.start_reason.weather_fix": "el hook se instala una vez antes de iniciar el título",

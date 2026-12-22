@@ -679,6 +679,7 @@
         "setting.start_reason.title_denoisers": "游戏降噪器补丁会在程序运行前于启动时一次性应用",
         "setting.start_reason.ultrawide_menus": "游戏只在启动时布置一次界面",
         "setting.start_reason.upload_buffers": "主机 GPU 上传缓冲区在设备启动时选定一次",
+        "setting.start_reason.upscaler_amd": "在 AMD 显卡上，此更改所需的游戏帧重置之后曾发生显卡丢失；FSR 和 DittoSR 之间可立即切换",
         "setting.start_reason.upscaler_own": "切换到游戏自带的超分辨率或从其切换（关闭，或本机没有的一种）需要游戏的帧重置，曾导致游戏崩溃；DLSS、FSR 和 DittoSR 之间可立即切换",
         "setting.start_reason.upscaler_reset": "在游戏中更改所需的帧重置曾导致游戏崩溃",
         "setting.start_reason.weather_fix": "该挂钩仅在程序启动前安装一次",

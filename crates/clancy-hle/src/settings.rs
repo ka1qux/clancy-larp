@@ -97,11 +97,16 @@ impl Opt {
                     When::Now
                 } else if clancy_gpu::dlss::reset_live() {
                     When::Reset
+                } else if clancy_gpu::dlss::reset_held_on_amd() {
+                    When::Start(clancy_game::settings::UPSCALER_AMD_AT_START)
                 } else {
                     When::Start(clancy_game::settings::UPSCALER_OWN_AT_START)
                 }
             }
             _ if self.def.target == Target::UpscalerScale && clancy_gpu::dlss::reset_live() => When::Reset,
+            _ if self.def.target == Target::UpscalerScale && clancy_gpu::dlss::reset_held_on_amd() => {
+                When::Start(clancy_game::settings::UPSCALER_AMD_AT_START)
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && clancy_gpu::hud_layout::virtual_hud() =>
             {

@@ -678,6 +678,7 @@
         "setting.start_reason.title_denoisers": "遊戲降噪器修補程式會在程式執行前於啟動時一次性套用",
         "setting.start_reason.ultrawide_menus": "遊戲只在啟動時配置一次介面",
         "setting.start_reason.upload_buffers": "主機 GPU 上傳緩衝區在裝置啟動時選定一次",
+        "setting.start_reason.upscaler_amd": "在 AMD 顯示卡上，此變更所需的遊戲幀重置之後曾發生顯示卡遺失；FSR 和 DittoSR 之間可立即切換",
         "setting.start_reason.upscaler_own": "切換到遊戲內建的超解析度或從其切換（關閉，或本機沒有的一種）需要遊戲的幀重置，曾導致遊戲當機；DLSS、FSR 和 DittoSR 之間可立即切換",
         "setting.start_reason.upscaler_reset": "在遊戲中變更所需的幀重置曾導致遊戲當機",
         "setting.start_reason.weather_fix": "此掛鉤僅在程式啟動前安裝一次",
