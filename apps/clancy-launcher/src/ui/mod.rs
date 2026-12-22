@@ -574,14 +574,18 @@ struct StatusRow {
 }
 
 /// The DLLs a folder without the Agility SDK is offered at once (Home's block, PLAY): the SDK,
-/// FSR and, on an NVIDIA card, DLSS, each where it is not here yet.
-fn deps_bundle(agility: bool, fsr: bool, dlss_all: bool, nvidia: bool) -> Vec<deps::Set> {
+/// FSR, Intel's XeSS (its frame generation, on any card: the owner's) and, on an NVIDIA card, DLSS,
+/// each where it is not here yet.
+fn deps_bundle(agility: bool, fsr: bool, xess: bool, dlss_all: bool, nvidia: bool) -> Vec<deps::Set> {
     let mut sets = Vec::new();
     if !agility {
         sets.push(deps::Set::Agility);
     }
     if !fsr {
         sets.push(deps::Set::Fsr);
+    }
+    if !xess {
+        sets.push(deps::Set::Xess);
     }
     if nvidia && !dlss_all {
         sets.push(deps::Set::Dlss);
@@ -1061,7 +1065,7 @@ impl App {
     /// The DLLs this folder is offered at once ([`deps_bundle`]).
     fn missing_sets(&self) -> Vec<deps::Set> {
         let l = self.root.layer.as_ref();
-        deps_bundle(play::has_agility(l), play::has_fsr(l), play::has_dlss_all(l), self.has_nvidia)
+        deps_bundle(play::has_agility(l), play::has_fsr(l), play::has_xess(l), play::has_dlss_all(l), self.has_nvidia)
     }
 
     /// A row's or a block's fix, done.
@@ -3992,13 +3996,15 @@ mod tests {
     #[test]
     fn a_new_folder_is_offered_the_agility_sdk_with_fsr_and_dlss_on_nvidia_only() {
         use deps::Set::*;
-        assert_eq!(deps_bundle(false, false, false, false), vec![Agility, Fsr]);
-        assert_eq!(deps_bundle(false, false, false, true), vec![Agility, Fsr, Dlss]);
-        assert_eq!(deps_bundle(false, true, true, true), vec![Agility]);
-        assert_eq!(deps_bundle(true, false, true, true), vec![Fsr]);
-        assert!(deps_bundle(true, true, true, true).is_empty());
+        assert_eq!(deps_bundle(false, false, false, false, false), vec![Agility, Fsr, Xess]);
+        assert_eq!(deps_bundle(false, false, false, false, true), vec![Agility, Fsr, Xess, Dlss]);
+        assert_eq!(deps_bundle(false, true, true, true, true), vec![Agility]);
+        assert_eq!(deps_bundle(true, false, true, true, true), vec![Fsr]);
+        // Intel's XeSS with the rest, on any card, where it is not here.
+        assert_eq!(deps_bundle(true, true, false, true, false), vec![Xess]);
+        assert!(deps_bundle(true, true, true, true, true).is_empty());
         // No DLSS for a card that is not NVIDIA's, whatever is here.
-        assert!(!deps_bundle(false, false, false, false).contains(&Dlss));
+        assert!(!deps_bundle(false, false, false, false, false).contains(&Dlss));
     }
 
     /// A launcher folder of its own in the temp folder: `bin\clancy.exe` (an empty file, never
@@ -4108,7 +4114,7 @@ mod tests {
         let d = app.dialogs.front().unwrap();
         assert_eq!(d.text, app.t("m_deps_first"));
         assert!(d.ask == Ask::YesNo);
-        assert!(matches!(&d.yes, Then::DepsForPlay(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr]));
+        assert!(matches!(&d.yes, Then::DepsForPlay(sets) if *sets == vec![deps::Set::Agility, deps::Set::Fsr, deps::Set::Xess]));
         assert!(matches!(d.no, Then::Nothing));
         assert_eq!(app.page, HOME);
         assert!(app.status_open);
@@ -4147,7 +4153,7 @@ mod tests {
         for lang in Lang::ALL {
             let (title, rest) = first_sentence(text(lang, "m_deps_first"));
             assert!(!title.is_empty() && title.chars().count() <= 140, "{}: {title}", lang.code());
-            assert!(rest.contains("120") && rest.contains("240"), "{}: its size: {rest}", lang.code());
+            assert!(rest.contains("195") && rest.contains("315"), "{}: its size: {rest}", lang.code());
             assert!(text(lang, "m_deps_first_detail").contains("SHA-256"), "{}", lang.code());
             assert!(!text(lang, "m_deps_first").contains("SHA-256"), "{}", lang.code());
         }
