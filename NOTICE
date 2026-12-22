@@ -841,6 +841,20 @@ code came from:
   Clancy's. The port's commit is by skuza-oss, under that GitHub account's
   address; the changes after it are Clancy's. DLSS INT8 is experimental in
   2.0, off unless the player turns it on.
+- The menus over the whole width of a screen wider than 16:9, in 2.0: VODKA
+  (https://github.com/skuza-oss/vodka, by skuza, GPL-3.0-or-later), read at
+  its 0.9.0-rc.4 (crates/larp-ultrawide, built in by skuza-oss in commit
+  0e0b3ca9), which carries VI-Ultrawide v0.1.9
+  (https://github.com/outcome/VI-Ultrawide, commit 2368fc4, by outcome;
+  "Copyright (c) 2026 PicaroDL", MIT License, its text below with the other
+  MIT licences), with its loading art option (#6 and #7, credited there to
+  exacting-hook): the interface laid out at the output's shape, the full-screen 3840x2160
+  canvases set to stretch given the viewport's shape as their design width
+  (+0x12a5002, the getter +0x7bcd50), and the loading screens' NoBorder movies
+  read as ShowAll and clipped to their 16:9 stage (+0x13cc090, +0x13cc16f).
+  Rewritten in Clancy (apps/clancy/src/uw_menus.rs, CLANCY_UW_MENUS); the
+  stage of 2160 high through the experimental virtual HUD's redirection, its
+  option, the refusals and the tests are Clancy's.
 - Stability guards, in 2.0, all GPL-3.0-or-later: VODKA
   (https://github.com/skuza-oss/vodka), pull request #3135 by HombaGay420:
   0xff, the title's own "no type", as the answer to the unchecked third type
@@ -863,6 +877,32 @@ code came from:
   stop of the title's own from Darner (https://git.gtahub.st/TrustNo1/Darner,
   by TrustNo1), its SKIP_TITLE_ASSERTS (apps/clancy/src/title_stops.rs,
   CLANCY_SKIP_TITLE_STOPS).
+- The title's jobs, in 2.0, all GPL-3.0-or-later. The pool of the frame
+  jobs' batch contexts: VODKA (https://github.com/skuza-oss/vodka), commit
+  d0f2baa8 by skuzadev, which adapts pull request #4882 by notgoodatstocks
+  (from Vilocity 85e8db98) and the bounded retry of #1428 by switchboy
+  (re-hosted by BigBungus1234 in #3402): the pool maker's one call of the size
+  lookup moved, and the take's int3 on an empty pool waiting for a context and
+  going on at the take's reload (apps/clancy/src/job_contexts.rs,
+  crates/clancy-loader/src/job_contexts.rs, CLANCY_JOB_CONTEXTS,
+  CLANCY_JOB_CONTEXT_WAIT); larp-more-better
+  (https://git.gtahub.st/larp-more-better/larp-more-better, commit 309fb14,
+  apps/larp/src/jobpool.rs): the pool's name, its context size and the
+  title's limits on the count; larp (https://git.larpcity.xyz/larpcity/larp,
+  main), commit bfed0eb95 (#146) by gamingwithhomie: the same wait; PengVIn
+  (https://iris.radicle.network/z2K8fticzSEZb5PF9YDFk2GHY3V3b.git, commit
+  2aba0df, crates/pengvin-game/src/x3d_fixes.rs): sixteen contexts. The wait
+  for room on the title's full ring of render-phase jobs: vodka-rdna2-21x9
+  (https://github.com/Jarvis-69/vodka-rdna2-21x9), commit 5ef57496 by Edynu:
+  the three pushes' reads of the count and the wait with the lock let go
+  (apps/clancy/src/phase_room.rs, CLANCY_PHASE_QUEUE_WAIT; the count-only
+  default, the start events set while waiting and the time limit are
+  Clancy's). The idea that the threads putting into a queue of the title
+  spin for the one ahead: Palmline (https://github.com/DismalWraps/Palmline),
+  commit 216e4b0 by DismalWraps, from vodka-shot
+  (https://github.com/zbigniewstefaniuk/vodka-shot, commits 460b2ce3 and
+  13f1031b, by zayn); the wait that yields its core in place of their lock is
+  Clancy's (apps/clancy/src/queue_put.rs, CLANCY_QUEUE_PUT_YIELD).
 - larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
   2.0: commit f4947489d by mihalij, with Mert Bak (the vehicle seat's and
   camera's change lines at info, so a release play.log shows them) and, of
@@ -936,6 +976,15 @@ code came from:
   (crates/clancy-gpu/src/mips.rs burst, CLANCY_TEXTURE_HELPERS; here
   through the make-ahead cell, with fewer helpers on six cores). Its other
   zoom change (mip views versioned apart from buffer memory) was not taken.
+- Darner (https://git.gtahub.st/TrustNo1/Darner), commits 92e049cd, 46b69a1e
+  and 641fcacf by trustno1-coder, GPL-3.0-or-later, in 2.0: under a shop's
+  menu opened at the wheel the keys read as in any menu, and Ctrl goes back
+  under the phone; which HUD components show the phone and the menus; the
+  log of the HUD components that change (CLANCY_LOG_HUD)
+  (crates/clancy-hle/src/mousehook.rs, src/modules/gameinput/mouse/
+  wheel_menu.rs, CLANCY_WHEEL_MENU_KEYS). Here gas and brake stay under the
+  phone, keys held as a menu opens or closes wait for their next press, and
+  its two other menu flags are only logged, never used to decide.
 - ztrx-ps5-save-import (https://github.com/LilBigJP/ztrx-ps5-save-import, by
   LilBigJP), GPL-3.0-or-later, in 2.0: read at commit b9b55931 for the
   story save's format: the ASAV header's fields, its checksums (the
@@ -967,6 +1016,183 @@ code came from:
   credits it to LarpCeption v2 (https://github.com/larpalpatin/LarpCeption,
   commit a5213351 by REA, GPL-3.0), Delusion 2.0.0 by DelusionalWizard and
   larp frontier by cuddlyblanket.
+- XeSS frame generation at 3x and 4x off Intel's cards, in 2.0: MFG Unlocker
+  (https://github.com/dashdogy/MFG-Unlocker), release 1.7.3, by dashdogy,
+  MIT, "Copyright (c) 2026 Michael Robles", the MIT licence below: the
+  places in Intel's libxess_fg.dll and libxell.dll that hold the limit, the
+  place of the count of its ring of generated pictures and the check of it
+  (OutputRing, CLANCY_XESS_FG_RING2), and the manner of the checked write
+  (source/native/xess/host_unlock.cpp, host_unlock.h), written anew in
+  crates/clancy-gpu/src/xefg/unlock.rs. Its
+  programs derived from Intel's XeSS SDK, which its licence does not cover,
+  were not taken, nor its pacing's code; that the queue of the presents may
+  wait in a thread's place was learned from it (source/native/xess/
+  sdk_pacing.cpp), written anew in xefg/pace.rs. That the menu's count is
+  followed from its first change on was seen in VGLALALA's vodka-rdna
+  a757f2b (crates/larp-gpu/src/xefg.rs, GPL-3.0-or-later), written anew.
+  XeLL's wait at the game tick follows Teagar's report (issue #912).
+- tequila (https://github.com/neon-agi/tequila), commit 6fd0212 (v3.1.1) by
+  neon-agi, GPL-3.0-or-later, in 2.0: XeSS frame generation switched on again
+  only after two frames with inputs, and before its inputs are tagged, and
+  XeLL left without its wait, rewritten, behind CLANCY_XESS_FG_STEADY, off
+  (crates/clancy-gpu/src/xefg.rs Steady, resumes, pause).
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  2.0: from commits 6418b00a1 (#670) and cf2419083 (#675) by Dr.Jumbled
+  (aptenstudio), the pass after DLSS super resolution against the title's
+  ray-traced stipple, a notch of the luma of period 2 and a temporal blend in
+  a tone-mapped YCoCg, rewritten, behind CLANCY_DLSS_STABILISE, off
+  (crates/clancy-gpu/src/stabilise.rs, stabilise.hlsl); and Ray
+  Reconstruction's frames left unsharpened, behind CLANCY_DLSS_RR_SHARPEN=0
+  (crates/clancy-gpu/src/dlss.rs sharpens).
+- tequila (https://github.com/neon-agi/tequila), commits 2203420 (v3.1.0)
+  and 6fd0212 (v3.1.1) by neon-agi, GPL-3.0-or-later, in 2.0: Intel XeSS
+  super resolution in place of the title's FidelityFX upscaler, with its
+  context kept for every render size its quality setting takes instead of
+  made again at each frame, rewritten against the headers of Intel's XeSS SDK
+  3.0.2 (crates/clancy-gpu/src/xess.rs).
+- DarlingLucia (https://github.com/Praisser/DarlingLucia), commit c75b97f
+  (pull request #21, merged by Praisser) by Satyam (Krighz on GitHub: the
+  pull request's author, whose profile name is Satyam; the commit also names
+  Krighz as co-author), GPL-3.0-or-later, in 2.0: the idea
+  of sending a submission's groups of lists on the graphics queue in one
+  call (its LARP_SUBMIT_MERGE). Written anew here, behind
+  CLANCY_SUBMIT_MERGE: a group still ends where the other host queue waits
+  for the value written there (crates/clancy-gpu/src/host.rs submit,
+  src/list.rs write_end_mergeable). No code taken.
+- PengVIn (https://iris.radicle.network/z2K8fticzSEZb5PF9YDFk2GHY3V3b, commit
+  2aba0df, 0.3.1, by PengVIn, GPL-3.0-or-later), in 2.0, rewritten here behind
+  CLANCY_TITLE_SPIN (apps/clancy/src/title_spin.rs): the title's lock spin
+  that reads before it exchanges and stops at 1024 turns, the job queue's take
+  with a pause before each new try, the frame heap's placement without
+  divisions (crates/pengvin-game/src/spin_fixes.rs) and the streaming bit
+  locked only when clear (crates/pengvin-game/src/tupdate.rs). It credits
+  them to larp-more-better.
+- larp-more-better (see above), commit af6892c, in 2.0, rewritten here: the
+  guard of the record sets' 16-bit limit (crates/larp-hle/src/recguard.rs,
+  from larp-frontier; apps/clancy/src/record_set.rs, CLANCY_RECORD_SET_GUARD),
+  the vehicle buffer pool's walks made first and refused when they would not
+  end (apps/larp/src/vehfree.rs; apps/clancy/src/vehicle_pool.rs,
+  CLANCY_VEHICLE_POOL_GUARD) and the empty element pool's take that answers
+  nothing in place of its int3 (apps/larp/src/poolfull.rs;
+  apps/clancy/src/pool_empty.rs, CLANCY_POOL_EMPTY_GUARD).
+- larp-more-better (see above, account larp-more-better), releases v0.7.0
+  (862f596) and v0.8.0 (b72e757), as v0.8.1 (82a3657) has them, in 2.0,
+  rewritten here: the six far-lamp programs that sample the lamps' light
+  profiles as the cube array they are, by hash (its #248 and #129;
+  crates/larp-shader/src/emit/by_hash/cube_arrays.rs and lower.rs;
+  crates/clancy-shader/src/emit/by_hash/cube_arrays.rs, lower.rs,
+  CLANCY_CUBE_ARRAYS), the grace before the idle DLSS super resolution is let
+  go under ray reconstruction, longer each time it is made again and kept
+  after three in a minute (crates/larp-gpu/src/dlss.rs;
+  crates/clancy-gpu/src/dlss.rs, CLANCY_DLSS_SR_BACKOFF), and a creation the
+  system refuses for want of memory tried once more after letting go of what
+  is kept (crates/larp-gpu/src/cardmem/commit.rs;
+  crates/clancy-gpu/src/oomretry.rs, CLANCY_OOM_RETRY).
+- larp-more-better (see above), commit 862f596 (v0.7.0-experimental) by
+  larp-more-better, in 2.0, rewritten here: the console's insertq replaced
+  where it first faults on a processor without SSE4a by a call to a thunk of
+  SSE2 code with unwind data, and monitorx and mwaitx by a nop and a pause on
+  one without them (crates/larp-loader/src/console_insn/insertq_thunk.rs and
+  console_insn.rs; crates/clancy-loader/src/console_patch.rs,
+  CLANCY_CONSOLE_INSN_PATCH).
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), commit bc10254
+  (v0.6.2) by skuzadev, after MrHumanRebel's pull request #5698 to larp
+  (https://github.com/larpcity/larp), GPL-3.0-or-later, in 2.0: a mip
+  handle's exchange told to the staged views apart from the changes of
+  buffer memory, by versions of their own in stripes, so the count the draw
+  states' answers of buffer copies stand on does not move and the log of
+  changes is not filled; the index's search for views of handles alone; a
+  view of a handle made while its handle changed found by its version; a
+  drain's exchanges under one lock of the registry and told once each
+  (crates/clancy-gpu/src/descriptor/stage.rs mips_changed, meeting_mips,
+  met_while_made; src/texevents.rs handles_sent; src/host.rs mips_send),
+  behind CLANCY_MIP_CHANGES_APART. Its bound on the search of the log (the
+  log here is as short) and its other streaming work were not taken.
+- Card memory on 8 GB cards, in 2.0, all GPL-3.0-or-later unless named:
+  vodka-rdna (https://github.com/VGLALALA/vodka-rdna, by VGLALALA), commit
+  02b78ae, after VODKA (https://github.com/skuza-oss/vodka, by skuza),
+  commits 136d72f and dd7dc80 by skuzadev, after tequila 49973e7 (by
+  recompdev, GPL-3.0): the textures made for placed views of memory the
+  pager unmaps detached under the pager's locks, told to the staged views as
+  one change, held past the running submissions and let go once no list or
+  staged view holds their host copy, with the answers pinned on their thread
+  and weak entries in the per-thread cache; written anew here behind
+  CLANCY_PLACED_UNMAP_RELEASE, with a hold of two seconds past the last
+  holder and the release at the host's sweep (crates/clancy-gpu/src/
+  resource.rs PlacedUnmapped, pager.rs free_map, descriptor/stage.rs
+  placed_textures_changed). Palmline (https://github.com/DismalWraps/Palmline),
+  commit 64befb6 by DismalWraps: the budget by what the card really holds of
+  the process, from the system's GPU Process Memory counters read once a
+  second, and the measurement behind it; written anew here behind
+  CLANCY_CARD_RESIDENT (crates/clancy-gpu/src/cardheld.rs). The figures of
+  4,096 and 2,048 drawn pipelines kept on 8 and 6 GB cards, from tequila's
+  presets (https://github.com/neon-agi/tequila, by neon-agi, gamesetup/
+  main.rs), and VODKA's measurement of reused copy ranges and 2 MB geometry
+  chunks on an 8 GB card: no code taken (CLANCY_SMALL_CARD_PIPELINES,
+  CLANCY_SMALL_CARD_PACK).
+- Jaxe (https://github.com/JaxeMaster/Jaxe, by SovietBearz0r, MrEikka,
+  JaxeMaster and its contributors, GPL-3.0-or-later), read at tag
+  v2026.12.21.2 (commit 07ee75c), in 2.0: the idea of offering AMD's Ray
+  Regeneration denoiser to AMD players (its Neural Rendering page, which
+  sets up a separate suite for it). Written anew here against AMD's own
+  interface (FidelityFX SDK v2.4.0, Kits/FidelityFX/denoisers/include/
+  ffx_denoiser.h, MIT), fed from this tree's Ray Reconstruction inputs
+  (crates/clancy-gpu/src/rayregen.rs, CLANCY_FSR_RAY_REGEN); no code taken.
+- Jaxe (https://github.com/JaxeMaster/Jaxe, by SovietBearz0r, MrEikka,
+  JaxeMaster and its contributors, GPL-3.0-or-later), read at tag
+  v2026.12.21.2 (commit 07ee75c), in 2.0: its "Native Mochi" pass
+  (crates/jaxe-gpu/src/nr.rs), which it adapted from vodka-rdna
+  (https://github.com/VGLALALA/vodka-rdna, by VGLALALA, GPL-3.0-or-later,
+  v1.4.2, native/nr/vodka_nr.h and its nr.rs): the declarations of the
+  library's C interface (ABI 2), its frame and status layouts, the motion
+  vector scale, the ticket returned when a list is done, the release that
+  waits for running lists, the render-size copy of the colour before the
+  upscaler and the stop after repeated refusals. Rewritten here as
+  crates/clancy-gpu/src/nrnet.rs (CLANCY_NEURAL_RENDERING), fed from FSR's
+  dispatch in crates/clancy-gpu/src/fsr.rs, with the library loaded only
+  from the launcher's folder and only at a pinned SHA-256. Also its check
+  of a model file's NRMODEL1 index before use (release/jaxe.ps1,
+  Test-NativeModel), written anew in crates/clancy-nrmodel
+  (is_model_file).
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  2.0: from commits 47c8e38 and a5b88dd (v0.9.0-rc.2) by skuzadev (GitHub
+  skuzadev), the adaptive pacing of the title's flips: the controller that
+  finds the interval a scene keeps, holds each flip one interval after the
+  last, raises the interval after late flips, lowers it while they are on
+  time and lets go at a menu or after a load gap, with its tests of
+  synthetic frame chains (crates/clancy-gpu/src/frame/framepace.rs,
+  CLANCY_PACING=adaptive, on by default). The controller and its tests were
+  written by MiB119 (GitHub MiB119) in that project's pull request #2566
+  (a310a04f) and adapted there by skuzadev, with LarpedChimera (GitHub
+  LarpedChimera) as co-author; the reset after a load gap is a5b88dd's. Its
+  hookup to that project's flip wait, its stop while frames are generated,
+  its waitable timer and its F10 row were not taken; the hookup to Clancy's
+  frame clock (crates/clancy-gpu/src/frame.rs), the flips held at the title's
+  own interval while the controller does not hold, and the choice of mode are
+  Clancy's.
+- VIda-LARP, by Zelbrad, commit 6426a77, through larp
+  (https://git.larpcity.xyz/larpcity/larp, commit fb0a3f07c by gamingwithhomie,
+  GPL-3.0-or-later): even pacing, a frame's begin held to one interval after
+  the last one's (crates/clancy-gpu/src/frame.rs, CLANCY_EVEN_PACING); the
+  credit was in the code's comments until 2.0.
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), read at tag
+  v0.9.0-rc.4, GPL-3.0-or-later, in 2.0, rewritten here: from commit
+  34f5be7 by skuzadev, the title's cache write-back loop left out while its
+  graphics heap is fed, answered with what its first instruction leaves in
+  rax (apps/clancy/src/heap_events.rs, CLANCY_SKIP_TITLE_CLWB); from commit
+  72b2921 by skuzadev, a piece's system copy in the streamed memory's arena
+  read where it is, with the kernel's read when that faults
+  (crates/clancy-gpu/src/pieces.rs, CLANCY_PIECES_READ_IN_PLACE); and from
+  commit c54de2c by skuzadev, the idea of reading a close's title bytes
+  into its upload with the uploads' lock let go, the taker waiting for the
+  reads it took (crates/clancy-gpu/src/shadow.rs Copying,
+  CLANCY_UPLOAD_COPY_OFFLOCK; its skip of unchanged objects was not taken).
+- Revive (https://github.com/VictoryX-dev/Revive, by VictoryX-dev and its
+  contributors), commit af7240e (its #326, by ReVIve-Dev2), in 2.0: the
+  idea of asking for a pipeline not made yet when a list binds it, ahead of
+  its draw, only where every draw waits for its pipeline; no code taken,
+  written anew here (crates/clancy-gpu/src/pipeline/make.rs ask_ahead,
+  CLANCY_PIPELINE_ASK_AHEAD).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
@@ -995,7 +1221,14 @@ Corporation", MIT; from Xbox2Windows, "Copyright (c) 2026 Xbox2Windows
 contributors", MIT; from gta6x (https://github.com/HolyRoses/gta6-explorer),
 "Copyright (c) 2026 HolyRoses", MIT; and from bcdec
 (https://github.com/iOrange/bcdec), "Copyright (c) 2022 Sergii Kudlai", MIT
-or the Unlicense, used under MIT. Each of those MIT licences reads:
+or the Unlicense, used under MIT; and from DLSSNR-AMD
+(https://gitlab.com/mochizuki0323/DLSSNR-AMD), "Copyright (c) 2026
+mochizuki0323", MIT, commit 9419050: its model extractor
+(windows/package/model-tools/dlssnr_extract_model.cpp, with the layer,
+entry and checksum tables it generates), ported to Rust as
+crates/clancy-nrmodel, which makes the neural rendering models from the
+player's own nvngx_dlssnr.dll. Each of those MIT licences, and that of
+VI-Ultrawide named above (read, not linked: its ideas rewritten), reads:
 
   Permission is hereby granted, free of charge, to any person obtaining a
   copy of this software and associated documentation files (the
@@ -1032,6 +1265,38 @@ NVIDIA; kernel packs derived from NVIDIA's kernels and network weights,
 binary only; Intel's XeSS frame generation shaders and weights (MIT); and
 MFG-Unlocker's port of them (by Michael Robles, MIT). Its
 THIRD_PARTY_NOTICES.txt, installed beside it, lists them.
+
+Fetched by the launcher on the player's computer when neural rendering is
+chosen on an AMD RX 7000 or RX 9000 card, not in Clancy's zip nor in this
+repository, and loaded by CLANCY_NEURAL_RENDERING only at its pinned SHA-256:
+the neural rendering library of vodka-rdna (https://github.com/VGLALALA/
+vodka-rdna, release v1.4.2, vodka-nr-win64.zip, by VGLALALA,
+GPL-3.0-or-later; its source is native/nr of that tree; installed as
+bin\nr\neural_amd.dll, which is that release's nr\vodka_nr.dll renamed), built over
+DLSSNR-AMD (https://gitlab.com/mochizuki0323/DLSSNR-AMD, by mochizuki0323,
+MIT) and the components its licences folder lists. The network it runs is
+NVIDIA's: no part of it is in that release or here; the launcher makes the
+model on the player's computer from the player's own copy of NVIDIA's
+nvngx_dlssnr.dll, which remains NVIDIA's property under NVIDIA's terms.
+
+Fetched by the launcher on the player's computer when the benchmark runs, not
+in Clancy's zip nor in this repository: the benchmark's scene
+(clancy-bench-scene-1.zip, SHA-256
+88ece9966961110ec37d9a5563da4999180ed6000936cfa013e7a253c586a2ce, read by
+`clancy benchmark --scene`). It is the "downtown" benchmark save of tequila
+(https://github.com/neon-agi/tequila), by neon-agi (commit 02a6ecf, as its
+v3.1.1 installer carries it): one story save of the game's build 1.0.2.1 and
+its Player container, unchanged, with the blob count files Clancy writes added
+and the author's game options (SettingsProfileSettings) left out. The save is
+game data from the author's own play; no licence names it.
+
+Installed by the player in mods\vise (or by the launcher from its fixed list),
+not in Clancy's zip nor in this repository, and started by clancy from there
+(apps/clancy/src/script_host.rs, CLANCY_VISE): VISE
+(https://github.com/letilav0/VISE), by letilav0, MIT License, "Copyright (c)
+2026 letilav0". clancy calls its published entry points
+(vise_core_set_game_image, vise_core_bootstrap, vise_core_get_status) as its
+own xinput1_4.dll adapter does; none of its code is in this tree.
 
 Changes in this tree were made with Claude Code (https://claude.com/claude-code).
 

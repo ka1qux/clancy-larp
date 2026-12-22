@@ -132,6 +132,20 @@ fn auto_hdr() -> bool {
     *ON.get_or_init(|| auto_hdr_asked(std::env::var("CLANCY_AUTO_HDR").ok().as_deref()))
 }
 
+/// Whether the `hdr` row left at default is on, for the settings menu: `CLANCY_AUTO_HDR` asks for
+/// HDR10 and Windows has the display in HDR mode, as the last read says ([`reported`], read each
+/// time the menu opens), or, before one, as the swap chain was made ([`hdr_active`]). A display
+/// Windows has in SDR stays SDR, so there the default is off, whatever the variable says.
+pub fn default_on() -> bool {
+    default_hdr(auto_hdr(), reported().map(|r| r.hdr), hdr_active())
+}
+
+/// [`default_on`] from its parts: the variable asks, what the last read says of the display (none
+/// before one), and whether the swap chain presents HDR10.
+fn default_hdr(auto: bool, display_in_hdr: Option<bool>, active: bool) -> bool {
+    auto && display_in_hdr.unwrap_or(active)
+}
+
 /// A `CLANCY_AUTO_HDR` value: on for `1`, `on` or `true` (the spaces around
 /// it left out), off for anything else or none.
 fn auto_hdr_asked(value: Option<&str>) -> bool {
@@ -446,8 +460,8 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 #[cfg(test)]
 mod tests {
     use super::{
-        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, auto_hdr_asked, env_hdr,
-        env_max_nits, env_paper_white, hdr_wanted, nits_wanted,
+        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, auto_hdr_asked, default_hdr,
+        env_hdr, env_max_nits, env_paper_white, hdr_wanted, nits_wanted,
     };
     use std::sync::atomic::Ordering;
 
@@ -462,6 +476,24 @@ mod tests {
             assert!(hdr_wanted(2, None, auto));
         }
         assert!(!hdr_wanted(0, None, false), "off by default");
+    }
+
+    #[test]
+    fn the_hdr_row_at_default_is_on_only_with_auto_hdr_and_a_display_in_hdr() {
+        // Without the variable: off, on any display.
+        for display in [None, Some(false), Some(true)] {
+            for active in [false, true] {
+                assert!(!default_hdr(false, display, active), "{display:?} {active}");
+            }
+        }
+        // With it: on where Windows has the display in HDR mode, off on one in SDR (the variable
+        // asks, the display decides), whatever the swap chain was made as.
+        assert!(default_hdr(true, Some(true), false));
+        assert!(!default_hdr(true, Some(false), true));
+        assert!(!default_hdr(true, Some(false), false));
+        // Before the display is read: as the swap chain was made.
+        assert!(default_hdr(true, None, true));
+        assert!(!default_hdr(true, None, false));
     }
 
     #[test]

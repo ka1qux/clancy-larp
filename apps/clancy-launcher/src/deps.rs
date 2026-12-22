@@ -11,7 +11,9 @@
 //!   asks for it, with the frame generation of `bin\dlss\` beside it (NGX finds both in the
 //!   folder `CLANCY_DLSS_PATH` names);
 //! - `bin\xess\`: Intel XeSS frame generation and XeLL from the XeSS SDK v3.0.2 (Intel's GitHub
-//!   release; the whole package, 73 MB, of which two DLLs and Intel's license are kept), when asked.
+//!   release; the whole package, 73 MB, of which two DLLs and Intel's license are kept), with the
+//!   files a new folder is offered at once (2.0, any card);
+//!   its upscaler, `libxess.dll` (77.8 MB unpacked), from the same package, only when it is picked.
 //!
 //! A file already in place with the right SHA-256 is kept; nothing half-written is left.
 
@@ -33,6 +35,11 @@ const FSR_FILES: [(&str, &str); 3] = [
     ("amd_fidelityfx_upscaler_dx12.dll", "AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE"),
     ("amd_fidelityfx_framegeneration_dx12.dll", "E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6"),
 ];
+/// FSR Ray Regeneration's denoiser (1.2.1.4555, 9 MB, signed by AMD), from the same SDK beside
+/// FSR's files: fetched only when the player turns its F10 row on, on an RX 9000 card
+/// ([`Set::FsrDenoiser`]), never with FSR.
+pub const FSR_DENOISER: &str = "amd_fidelityfx_denoiser_dx12.dll";
+const FSR_DENOISER_FILES: [(&str, &str); 1] = [(FSR_DENOISER, "4CA5182D5C8A855441E0C82673716E4776F9AFCFADFDB4225D2FC6113B0F853C")];
 /// The DLSS fetched by default, and the older upscalers that can be picked in its place (the
 /// SHA-256 of each `nvngx_dlss.dll`, all signed by NVIDIA): 310.5.3, the first of the second
 /// transformer model's presets (M); 3.7.20, the last of the convolutional model, lighter on RTX
@@ -57,6 +64,9 @@ const XESS_FILES: [(&str, &str); 2] = [
     ("libxess_fg.dll", "EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27"),
     ("libxell.dll", "D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7"),
 ];
+/// Intel's upscaler (2.0, experimental), `libxess.dll` 2.0.2.68 from the same package, signed by
+/// Intel: 77.8 MB that only a player who picks it gets ([`Set::XessSr`]).
+const XESS_SR_FILES: [(&str, &str); 1] = [("libxess.dll", "251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7")];
 
 /// SDL3 (zlib licence), its official Windows build: pads XInput does not see (Nintendo's,
 /// the Switch 2 Pro Controller over USB, 8BitDo and others), read by `clancy.exe` from
@@ -86,6 +96,10 @@ pub enum Set {
     /// The older DLSS upscaler [`DLSS_OLDER`]`[n]`.
     DlssOlder(usize),
     Xess,
+    /// Intel's upscaler, from XeSS's package too, when it is picked.
+    XessSr,
+    /// FSR Ray Regeneration's denoiser, beside FSR's files.
+    FsrDenoiser,
     Sdl,
     Streamline,
 }
@@ -161,20 +175,21 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
                 done.push(format!("Agility SDK: installed in {} (signed by Microsoft, SHA-256 checked)", dir.display()));
             }
         }
-        Set::Xess => {
+        Set::Xess | Set::XessSr => {
+            let (files, label) = if set == Set::Xess { (&XESS_FILES[..], "XeSS") } else { (&XESS_SR_FILES[..], "XeSS upscaler") };
             let dir = bin.join("xess");
             std::fs::create_dir_all(&dir)?;
-            if XESS_FILES.iter().all(|(n, sha)| has_sha(&dir.join(n), sha)) {
-                done.push(format!("XeSS: already in {}", dir.display()));
+            if files.iter().all(|(n, sha)| has_sha(&dir.join(n), sha)) {
+                done.push(format!("{label}: already in {}", dir.display()));
             } else {
                 let pkg = temp.join("XeSS_SDK_3.0.2.zip");
                 save_checked(XESS_URL, &pkg, XESS_SHA, &say)?;
                 let x = temp.join("xess");
                 let _ = std::fs::remove_dir_all(&x);
-                let mut members: Vec<String> = XESS_FILES.iter().map(|(n, _)| format!("bin/{n}")).collect();
+                let mut members: Vec<String> = files.iter().map(|(n, _)| format!("bin/{n}")).collect();
                 members.push("LICENSE.txt".to_owned());
                 clancy_net::unzip(&pkg, &x, &members)?;
-                for (n, sha) in XESS_FILES {
+                for (n, sha) in files {
                     let from = x.join("bin").join(n);
                     if !from.is_file() {
                         bail!("{n} is not in the package");
@@ -190,7 +205,7 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
                 let _ = std::fs::copy(x.join("LICENSE.txt"), dir.join("LICENSE.txt"));
                 let _ = std::fs::remove_dir_all(&x);
                 let _ = std::fs::remove_file(&pkg);
-                done.push(format!("XeSS: installed in {} (signed by Intel, SHA-256 checked)", dir.display()));
+                done.push(format!("{label}: installed in {} (signed by Intel, SHA-256 checked)", dir.display()));
             }
         }
         Set::Streamline => {
@@ -273,9 +288,10 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
                 }
             }
         }
-        Set::Fsr | Set::Dlss => {
+        Set::Fsr | Set::FsrDenoiser | Set::Dlss => {
             let (sub, base, files, who, label) = match set {
                 Set::Fsr => ("fsr", FSR_BASE, &FSR_FILES[..], "Advanced Micro Devices", "FSR"),
+                Set::FsrDenoiser => ("fsr", FSR_BASE, &FSR_DENOISER_FILES[..], "Advanced Micro Devices", "FSR Ray Regeneration"),
                 _ => ("dlss", DLSS_BASE, &DLSS_FILES[..], "NVIDIA Corporation", "DLSS"),
             };
             let dir = bin.join(sub);
@@ -297,6 +313,17 @@ pub fn install(bin: &Path, set: Set, progress: &Progress) -> Result<Vec<String>>
     }
     let _ = std::fs::remove_dir_all(&temp);
     Ok(done)
+}
+
+#[cfg(test)]
+mod fsr_tests {
+    use super::*;
+
+    #[test]
+    fn the_ray_regeneration_denoiser_is_a_set_of_its_own_never_fetched_with_fsr() {
+        assert!(!FSR_FILES.iter().any(|(n, _)| *n == FSR_DENOISER));
+        assert_eq!(FSR_DENOISER_FILES.map(|(n, _)| n), [FSR_DENOISER]);
+    }
 }
 
 #[cfg(test)]

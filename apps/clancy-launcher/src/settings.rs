@@ -21,6 +21,21 @@ pub const STAY_VERSION: &str = "1";
 /// turned on once, and a choice made after that stays ([`crate::play::turn_weather_on_once`]).
 pub const WEATHER_VERSION: &str = "1";
 
+/// The draw distances of the Light profile and of the suggestion on small cards before 2.0 are put
+/// back once, for settings saved before (with no `distances_version`):
+/// [`crate::play::distances_back_once`].
+pub const DISTANCES_VERSION: &str = "1";
+
+/// Motion blur, turned off by the suggestion (from 7) and the PS5 Pro profile before 2.0, is put back
+/// to the game's own once, for settings saved before (with no `effects_version`):
+/// [`crate::play::effects_back_once`].
+pub const EFFECTS_VERSION: &str = "1";
+
+/// The Ultimate Edition and the Vice City Pack are on by default since 2.0 (the owner's); settings
+/// saved before (with no `store_version`) are turned on once, and a choice made after that stays
+/// ([`crate::play::store_on_once`]).
+pub const STORE_VERSION: &str = "1";
+
 /// Every key with its default, in the order they are written.
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("ui_language", ""),
@@ -34,10 +49,14 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("screen_size", "on"),
     ("frame_rate", "60"),
     ("vsync", "off"),
-    ("even_pacing", "off"),
+    ("frame_pacing", "on"),
     ("hdr", "off"),
     ("exposure", "0"),
     ("upscaler", "fsr native"),
+    // The benchmark's scene (`default`, the city's centre the same for every PC, or the player's
+    // `save`) and the frame rate its proposal aims at.
+    ("bench_scene", "default"),
+    ("bench_target", "60"),
     ("fsr_version", "newest"),
     ("dlss_version", "newest"),
     ("anisotropy", "off"),
@@ -62,6 +81,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("audio_lock", "auto"),
     ("weather_fix", "on"),
     ("weather_version", WEATHER_VERSION),
+    ("distances_version", DISTANCES_VERSION),
+    ("effects_version", EFFECTS_VERSION),
+    ("store_version", STORE_VERSION),
     ("cache_dir", ""),
     ("data_dir", ""),
     ("cache_old_seen", "0"),
@@ -81,8 +103,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("dlss_int8", "off"),
     ("dlss_int8_mode", "auto-performance"),
     ("dlss_int8_fg", "off"),
-    ("store_ultimate", "off"),
-    ("store_vice_city", "off"),
+    ("store_ultimate", "on"),
+    ("store_vice_city", "on"),
     ("store_owned", ""),
     ("extra", ""),
     ("reco_version", ""),
@@ -120,6 +142,9 @@ pub const RESET_KEEPS: &[&str] = &[
     "ui_language", "game_dir", "last_tab", "nv_heap", "nv_heap_crash", "update_check", "saves_import", "crash_seen", "prompts_version", "priority_version", "notes_seen", "prev_version",
     "prepared_for", "prepare_asked", "prepare_tries",
     "weather_version",
+    "distances_version",
+    "effects_version",
+    "store_version",
 ];
 
 /// The default of `key`; `None` for a key the launcher does not keep.
@@ -159,7 +184,8 @@ impl Settings {
         let mut prompts_version = None;
         let mut priority_version = None;
         let mut stay_version = None;
-        let (mut known, mut weather_version) = (false, false);
+        let (mut known, mut weather_version, mut distances_version, mut store_version) = (false, false, false, false);
+        let mut effects_version = false;
         for line in text.lines() {
             let line = line.trim_start_matches('\u{feff}');
             let Some((key, value)) = line.split_once('=') else { continue };
@@ -178,11 +204,24 @@ impl Settings {
             }
             known |= default_of(key).is_some();
             weather_version |= key == "weather_version";
+            distances_version |= key == "distances_version";
+            effects_version |= key == "effects_version";
+            store_version |= key == "store_version";
             s.set(key, value.trim());
         }
         // Saved before 2.0: no version of it, for the window to turn it on once.
         if known && !weather_version {
             s.set("weather_version", "");
+        }
+        // Likewise for the distances put back once, and the store's content turned on once.
+        if known && !distances_version {
+            s.set("distances_version", "");
+        }
+        if known && !effects_version {
+            s.set("effects_version", "");
+        }
+        if known && !store_version {
+            s.set("store_version", "");
         }
         // Written before 1.7.4 (see [`PROMPTS_VERSION`]): `xbox`, the old default, becomes `auto`.
         if prompts_version != Some(PROMPTS_VERSION) {

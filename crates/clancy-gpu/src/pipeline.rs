@@ -1106,13 +1106,18 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
-/// List method: logs each pipeline's shaders the first time a list binds
-/// it, so a run lists the shaders its frames need first.
+/// List method: a pipeline not made yet is asked for ahead of its draws
+/// ([`make::ask_ahead`], `CLANCY_PIPELINE_ASK_AHEAD`), and each pipeline's
+/// shaders are logged the first time a list binds it, so a run lists the
+/// shaders its frames need first.
 pub(crate) fn bound(this: This) {
     if this.is_null() {
         return;
     }
     let p = pipeline(this);
+    if !p.builder {
+        make::ask_ahead(&p.host);
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }

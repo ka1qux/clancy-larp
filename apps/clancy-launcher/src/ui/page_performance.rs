@@ -5,7 +5,9 @@ use super::*;
 
 impl App {
     pub(super) fn page_performance(&mut self, ui: &mut egui::Ui) {
-        self.cache_group(ui);
+        let bench = self.has_cap(caps::BENCHMARK);
+        self.bench_group(ui);
+        self.cache_group(ui, !bench);
         head(ui, self.t("grp_pipelines"), false);
         // A standing word, not a state: under the heading as a note (D3).
         self.foot(ui, "adv_show_note");
@@ -36,8 +38,8 @@ impl App {
 
     /// The shader caches: Clancy's (this version's and the old ones'), the driver's, the preparation
     /// of the shaders and the cache's folder.
-    fn cache_group(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_cache"), true);
+    fn cache_group(&mut self, ui: &mut egui::Ui, first: bool) {
+        head(ui, self.t("grp_cache"), first);
         let bw = self.buttons_w(ui, &["b_clear", "b_clear_old", "b_prepare", "browse", "b_default"]);
         let mut act = "";
         let comma = self.comma();
@@ -87,14 +89,14 @@ impl App {
             "cache_old" => {
                 if let Some(z) = &self.cache_sizes {
                     let ask = fmt(self.t("m_cache_old_ask"), &[&cachesize::gb(z.old_mb, self.comma())]);
-                    self.ask(ask, Kind::Question, Then::RemoveOld(z.old.clone()));
+                    self.ask_verb(ask, "b_delete_now", Then::RemoveOld(z.old.clone()));
                 }
             }
             "driver_cache" => {
                 if let Some(z) = &self.cache_sizes {
                     let total: u64 = z.drivers.iter().map(|(_, _, mb)| mb).sum();
                     let ask = fmt(self.t("m_driver_ask"), &[&cachesize::gb(total, self.comma())]);
-                    self.ask(ask, Kind::Question, Then::ClearDriver(z.drivers.iter().map(|(_, d, _)| d.clone()).collect()));
+                    self.ask_verb(ask, "b_clear_now", Then::ClearDriver(z.drivers.iter().map(|(_, d, _)| d.clone()).collect()));
                 }
             }
             "cache" => {
@@ -106,7 +108,7 @@ impl App {
                         // The size measured in the background (`cachesize`), not counted again here.
                         let mb = self.cache_sizes.as_ref().map_or_else(|| "?".to_owned(), |z| z.total_mb.to_string());
                         let ask = fmt(self.t("m_clear"), &[&mb]);
-                        self.ask(ask, Kind::Question, Then::ClearCache(dir));
+                        self.ask_verb(ask, "b_delete_now", Then::ClearCache(dir));
                     }
                 } else {
                     self.say(self.t("m_no_layer"), Kind::Warning);

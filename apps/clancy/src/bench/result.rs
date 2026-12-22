@@ -4,7 +4,8 @@
 //!
 //! Nothing in either names the player or the machine: no user, no path, no
 //! computer name. The card, the processor and their memory are products; the
-//! place is a hash of the save the run started from.
+//! place is a hash of the save the run started from, or the scene's SHA-256
+//! (`scene_sha256`), the same for everyone.
 
 /// The format's name and version, the first two lines.
 pub(crate) const FORMAT: &str = "clancy-benchmark";

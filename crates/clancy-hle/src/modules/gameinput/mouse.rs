@@ -32,8 +32,14 @@ use super::{
 #[cfg(windows)]
 mod pad_cursor;
 
+/// The keys at the wheel under a menu of the title's or the phone.
+mod wheel_menu;
+
 /// `clancy controls-catalog`, `controls-set` and `controls-reset`.
 pub mod commands;
+
+use crate::mousehook::HudScreen;
+use wheel_menu::Place;
 
 #[cfg(windows)]
 pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
@@ -3758,7 +3764,12 @@ fn apply_driving_overrides(
             }
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    *left_y = lean(keys);
+}
+
+/// Shift / Ctrl at the wheel: the left stick up / down.
+fn lean(keys: &[KeyState]) -> f32 {
+    f32::from(key_held(keys, 0x10)) - f32::from(key_held(keys, 0x11))
 }
 
 /// Whether `vk` is a Ctrl key (either side, or the generic one).
@@ -4028,13 +4039,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         0
     };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
-    };
 
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
@@ -4046,6 +4050,28 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
+    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+
+    // A menu of the title's or the phone over the wheel (`wheel_menu`), read
+    // only at the wheel; keys held since before it opened or closed wait for
+    // their next press.
+    let (place, place_changed, (keys, mb)) = {
+        let mut carried = wheel_menu::CARRIED.lock().unwrap_or_else(|e| e.into_inner());
+        let screens = wheel_menu::enabled();
+        let hud = if screens && driving { crate::mousehook::hud_screen() } else { HudScreen::None };
+        let was = carried.place;
+        // In play matters only for a seat that reads as none after the wheel.
+        let playing = !screens || driving || flying || !was.from_the_wheel() || crate::vehicle::playing();
+        let place = was.next(driving, flying, hud, playing);
+        let changed = carried.step(place, keys, mb, |place, keys, mb| {
+            wheel_menu::pressed(&cfg, keys, mb, place, false, cinematic, direct_active)
+        });
+        if changed {
+            wheel_menu::note(was, place);
+        }
+        (place, changed, carried.free(keys, mb))
+    };
+    let keys: &[KeyState] = &keys;
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `CLANCY_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
@@ -4068,58 +4094,23 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::mousehook::clear_motion();
     }
 
-    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
-    let mut buttons = if flying {
-        eval_flight_buttons(&cfg, keys, mb, direct_active)
-    } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
-    };
+    let wheel_menu::Pressed { mut buttons, mut left_trigger, mut right_trigger, mut left_x, mut left_y } =
+        wheel_menu::pressed(&cfg, keys, mb, place, wheel_open, cinematic, direct_active);
     {
         let mut tap = CTRL_TAP.lock().unwrap_or_else(|e| e.into_inner());
-        if driving {
-            buttons |= tap.step(ctrl_bound_bits(&cfg, keys, mb), super::now());
-        } else {
+        if place_changed {
             *tap = CtrlTap::default();
+        }
+        match place {
+            Place::Wheel => buttons |= tap.step(ctrl_bound_bits(&cfg, keys, mb), super::now()),
+            // A Ctrl that goes back does so while held, not as a tap.
+            Place::Phone => buttons |= tap.step(wheel_menu::ctrl_bound_bits_under_phone(&cfg, keys), super::now()),
+            Place::Foot | Place::Flight | Place::Menu => *tap = CtrlTap::default(),
         }
     }
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
-
-    // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
-    // mouse buttons; the hard LMB/RMB claims only stand while that trigger
-    // is not itself bound to a mouse button and, in the pilot's seat, while no
-    // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
-    let mut left_trigger =
-        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
-    let mut right_trigger =
-        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
-    let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
-    let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
-    if driving {
-        apply_driving_overrides(
-            &cfg,
-            keys,
-            mb,
-            wheel_open,
-            cinematic,
-            &mut buttons,
-            &mut left_trigger,
-            &mut right_trigger,
-            &mut left_y,
-        );
-    } else if flying {
-        apply_flight_overrides(
-            &cfg,
-            keys,
-            mb,
-            &mut buttons,
-            &mut left_trigger,
-            &mut right_trigger,
-            &mut left_x,
-            &mut left_y,
-        );
-    }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
     // LB, RB and the triggers.

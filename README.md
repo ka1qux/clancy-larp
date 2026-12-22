@@ -124,9 +124,10 @@ file is the genuine one (its digital signature and its fingerprint):
 | DirectX 12 Agility SDK | Microsoft (nuget.org) | **Yes** |
 | AMD FSR (sharper picture) | AMD (GitHub) | Recommended |
 | NVIDIA DLSS (NVIDIA RTX cards only; skipped on other cards) | NVIDIA (GitHub) | Recommended on RTX |
+| Intel XeSS (frame generation, any card) | Intel (GitHub) | Optional |
 
 Answer **Yes**: the download runs inside the window and it tells you when it
-is done (about 120 MB, 240 MB on an NVIDIA card, only once). The *Get it* buttons on the **Status** panel
+is done (about 195 MB, 315 MB on an NVIDIA card, only once). The *Get it* buttons in **Home > Status**
 fetch a file again one at a time.
 
 ### Step 4 - NVIDIA cards only: raise the driver's shader heap
@@ -155,10 +156,12 @@ too):
 
 1. On the **Home** page, press **Browse...** and select the folder of your
    copy of the game (the one with `game_scarlett_master.exe`).
-2. Look at the **Status** panel: every line should have a **green dot**. A
-   *Get it* button next to a red line installs what is missing. A graphics
-   card that cannot run the game (no mesh shaders) is said there too.
-3. Pick the launcher's language on the **Support** page if you like.
+2. Open **Status**, on the same page: every line should have a **green
+   dot**. A *Get it* button next to a red line installs what is missing. A
+   graphics card that cannot run the game (no mesh shaders) is said there
+   too.
+3. Pick the launcher's language under **Settings** (the gear at the foot of
+   the side bar, beside Discord), *Language of the launcher*, if you like.
 
 ### Step 6 - Play
 
@@ -182,14 +185,16 @@ repository.
 - **Recommended settings** (Home page): the launcher reads the graphics card's
   memory, the screen, the RAM and the processor and suggests the output
   resolution, the upscaler mode and its sharpening, the frame-rate cap, the
-  texture detail, the pedestrian and traffic density and motion blur off (and,
+  texture detail, the pedestrian and traffic density (and,
   on cards of 12 GB or more, anisotropic filtering 16x and, on AMD's, the
   sharper distant textures); nothing changes unless you accept. A new
   folder asks once, at its first open. **Graphics > Profile** sets the whole
   picture at once (*Light*, *Balanced*, *High*), listing every change first.
 - **F10** in the game opens Clancy's menu (picture, controls, frame rate);
-  **F9** shows the performance panel: the frame rate, the size the game
-  renders at and the output's, the upscaler and the game's and the PC's RAM;
+  **F9** shows the performance panel: the frame rate (with frame generation,
+  the frames shown large and the game's own rate small beside it), the size
+  the game renders at and the output's, the upscaler and the game's and the
+  PC's RAM;
   the full one also the CPU's and the graphics card's load and clocks, the
   card's temperature, fan and power draw (as far as the driver reports them)
   and the video memory.
@@ -205,7 +210,7 @@ repository.
   untested: changing them while playing
   can spoil the picture or the frame rate; restart the game after one.
 - Your saves stay in the Clancy folder (`data\`). **Updates:** the launcher
-  looks for a newer release when it opens; *Support > This launcher* downloads it,
+  looks for a newer release when it opens; *Settings > Updates* downloads it,
   checks its SHA-256 and installs it over the folder (saves, settings, cache
   and the DLLs stay). Releases are numbered (`v1.1.0`, ...); the version is in
   the window's header and in `VERSION`. (From v1.0.0, the first release,
@@ -229,8 +234,8 @@ game without the launcher ([Running without the launcher](#running-without-the-l
 ## The launcher
 
 `Clancy Launcher.exe` (a native Windows program, no script) opens a dark window in eleven
-languages with five pages in the side bar (`Ctrl+1` to `Ctrl+5`) and **PLAY** at the bottom of
-every page. Settings are rows with a line of help; numbers (field of view, scales, distances,
+languages with seven pages in the side bar (`Ctrl+1` to `Ctrl+7`), Settings behind the gear at its foot,
+and **PLAY** at the bottom of every page. Settings are rows with a line of help; numbers (field of view, scales, distances,
 density) are sliders, two or three choices a segmented control. The window scales sharply at
 125-200 % Windows scaling and opens on the page used last; its choices are kept in
 `launcher.ini` beside it. Those the in-game F10 menu also has are written into the game's own
@@ -239,11 +244,14 @@ variables.
 
 | Page | What is in it |
 |---|---|
-| **Home** | The game folder, the recommended settings for this PC (graphics card, screen, RAM and processor), Series X or S, the language of the layer's menus, button icons, skipping the intro, and a status panel that checks the layer, the Agility SDK, FSR, DLSS, the graphics card and the shader cache, with a *Get it* next to whatever is missing. *Prepare shaders* compiles ahead the shaders earlier games used. |
-| **Graphics** | Profiles (*Light*, *Balanced*, *High*, *For this PC*); window and monitor, render resolution, frame-rate cap, V-Sync, HDR10, exposure; the upscaler (FSR or DLSS, native to performance), the FSR and DLSS versions (DLSS 310.9.16, 310.5.3 or the lighter 3.7.20), sharpening, frame generation; texture detail and streaming budget; render, grass and texture distance; pedestrian and traffic density; and the game's own F10 options in tabs (best left at the game's values). |
-| **Controls** | Input (auto / mouse and keyboard / pad), first-person view, mouse sensitivity and inverted Y, DualSense triggers, other pads through SDL3. The game's own control options of F10. With the native keyboard and mouse mod on, a key editor: click a key and press the new one. |
-| **Mods** | OptiScaler for frame generation on RTX 20 and 30 cards, the optional native keyboard and mouse controls (truekeys; with it the game does not switch to a controller), and the `mods` folders with each mod's switch. |
-| **Support** | The launcher's language, the last crash with what to try, the logs and saves folders, a logs zip for a bug report, the shader cache (this version and old drivers or cards, the driver's own cache, cleaning), the GPU timeout, updates, the supporters, and the advanced options (diagnostics, audio, ray tracing, pipelines, processor priority, extra `CLANCY_*` variables). |
+| **Home** | The game folder, the recommended settings for this PC (graphics card, screen, RAM and processor), Series X or S, the language of the layer's menus, button icons, skipping the intro, and *Status*, a group that checks the layer, the Agility SDK, FSR, DLSS, XeSS and Streamline, the graphics card, the driver and the shader cache, with a *Get it* next to whatever is missing. |
+| **Graphics** | Profiles (*Light*, *Balanced*, *High*, *For this PC*), over four sub-tabs. *Image*: window and monitor, render resolution, frame-rate cap, V-Sync, HDR10, exposure. *Upscaling*: the upscaler (FSR or DLSS, native to performance), the FSR and DLSS versions (DLSS 310.9.16, 310.5.3 or the lighter 3.7.20), sharpening, frame generation, and under it OptiScaler, MFG Unlocker and DLSS INT8 for RTX 20 and 30 cards. *Quality*: texture detail and streaming budget; render, grass and texture distance; pedestrian and traffic density; ray tracing. *More options (F10)*: the game's own F10 options (best left at the game's values). |
+| **Performance** | The shader cache (this version and old drivers or cards, the driver's own cache, cleaning, its folder) and *Prepare shaders*, which compiles ahead the shaders earlier games used; shaders and pipelines (every known pipeline at the start, pipeline wait, shader threads); the processor (priority, MMCSS); diagnostics (the performance panel from the start, frame times and memory to a CSV). |
+| **Controls** | Three sub-tabs. *General*: input (auto / mouse and keyboard / pad), first-person view, mouse sensitivity and inverted Y, the game's own control options of F10. *Keys*: with the native keyboard and mouse mod on, a key editor: click a key and press the new one. *Gamepad*: DualSense triggers, other pads through SDL3. |
+| **Saves** | The saves folder (another Clancy's can be chosen), a copy of the saves before each start, *Saves and settings* (open the folder, import from a backup), a save from a PS5 or an Xbox, and the weather fix (experimental). |
+| **Mods** | The optional native keyboard and mouse controls (with it the game does not switch to a controller), the `mods` folders with each mod's switch, and the offline store. |
+| **Support** | The last crash with what to try and a button to report it, the logs, a logs zip for a bug report, the memory check, Windows' GPU timeout, the game's audio memory, and extra `CLANCY_*` variables. |
+| **Settings** (the gear) | Updates, the launcher's language, export and import of the launcher's choices, and this launcher (close the window at PLAY, default options, the project's page, the supporters). |
 
 <details>
 <summary>The other pages</summary>
@@ -323,7 +331,7 @@ Use over a drive stays under the budget Windows gives the process:
 ![Card memory during a drive](docs/images/drive-memory.svg)
 
 For cards of 8-10 GB, *Texture detail* one or two levels down and a lower
-*Streaming budget* (Quality tab) take memory off. The charts are made from
+*Streaming budget* (Graphics > Quality) take memory off. The charts are made from
 the layer's own metrics (`CLANCY_METRICS`, below).
 
 ## Frame time: what this version changes
@@ -350,8 +358,8 @@ a lower resolution, or with a slower processor, as more frames a second.
 
 ## Measuring performance
 
-`CLANCY_METRICS=<file.csv>` (the *Record frame times and memory* box on the
-Support page, under Advanced) writes one line per frame:
+`CLANCY_METRICS=<file.csv>` (the *Record frame times and memory* box in
+Performance > Diagnostics) writes one line per frame:
 
 | Columns | What they hold |
 |---|---|
@@ -361,6 +369,7 @@ Support page, under Advanced) writes one line per frame:
 | `card_*_mb` | the layer's pools: textures, copies, streamed, geometry, ray tracing, bindings, free space held in the heaps |
 | `aim` | 1 while the left trigger (aim, the mouse's right button included) is held on foot; in a vehicle it is the brake or throttle and counts 0 |
 | `pipe_wait_ms`, `pipes_made` | time the game's threads waited for pipelines being made (each wait counted in the frame it ended in) and the pipelines made, since the line before |
+| `mips_told`, `buffer_changes`, `log_lock_us`, `memo_drops` | since the line before: texture level swaps of streamed textures, changes of buffer memory the draws' cached answers depend on (the swaps among them unless `CLANCY_MIP_CHANGES_APART` is on), time spent at the lock of the log of those changes, draw states' memos of buffer copies emptied within a frame (a memo once, whatever it held) |
 
 It is in every build, release included. Other switches for
 measuring: `CLANCY_PERF_OVERLAY=1` (the F9 panel from the start),
@@ -415,7 +424,12 @@ SDK DLLs: the launcher (`cargo build --release -p clancy-launcher`, then
 compiled by the build into `target\shader-replace`; `CLANCY_SHADER_REPLACE`
 names that folder when the program runs elsewhere. `tools\package.ps1 -Out
 <folder>` copies the layer, the replacement shaders and the launcher (as `Clancy Launcher.exe`)
-into a folder ready to play (what the release zip holds).
+into a folder ready to play (what the release zip holds). The published
+`clancy.exe` is a profile-guided build, trained on a session of the game:
+`tools\pgo.ps1` ([docs/pgo.md](docs/pgo.md)). Without a profile,
+`tools\pgo.ps1 -Stage Plain,Launcher` builds both programs with the paths
+remapped, and `package.ps1 -NoPgo` packs them; `package.ps1` refuses a program
+from a plain `cargo build`, which keeps the paths of the user's folders.
 
 Tests and lints:
 
@@ -460,9 +474,12 @@ text and change nothing:
   cost	1
   save_import	1
   preload_progress	1
-  benchmark	1
+  benchmark	2
   autoconfig	1
   report_bundle	1
+  xess_mfg	1
+  xess_sr	1
+  vise	1
   ```
 
   `shader_threads`: `CLANCY_SHADER_THREADS`, the most threads that prepare
@@ -474,8 +491,15 @@ text and change nothing:
   the settings catalog's `cost` lines; `save_import`: the `save-import`
   command below (format 1); `preload_progress`: the preload run's
   progress and stop files and `preload-status`, below; `benchmark` and
-  `autoconfig`: the commands of the same names below; `report_bundle`: the
-  `report-bundle` command below.
+  `autoconfig`: the commands of the same names below (`benchmark 2`: its
+  `--scene`); `report_bundle`: the `report-bundle` command below; `xess_mfg`:
+  `CLANCY_XESS_FG` takes `3` and `4` on any card (Intel's limit lifted in
+  memory, `CLANCY_XESS_FG_UNLOCK`), and the multiplier changes while the game
+  runs; `xess_sr`: `CLANCY_UPSCALER=xess`, Intel XeSS super
+  resolution on any card, from `libxess.dll` in `CLANCY_XESS_PATH`; `vise`:
+  VISE installed in `mods\vise\` is started by `clancy.exe` itself, without
+  its `xinput1_4.dll` (`CLANCY_VISE`; the layout in
+  [docs/controls-and-input.md](docs/controls-and-input.md)).
 - `clancy.exe preload-status [--data <dir>] [--cache <dir>]`: what a preload
   run (`CLANCY_PRELOAD=1`) would make, from the cache's files alone, in a few
   seconds and with no device (DXGI only lists the cards and their drivers).
@@ -665,8 +689,8 @@ clancy.exe save-import --data '<data folder>' 'D:\PS5\save.zip'
 Two commands measure the game and propose settings from what they measured:
 
 - `clancy benchmark [--seconds N] [--warmup S] [--route orbit|walk|still|<script>]
-  [--out <file>] [--timeout S] [--set key=value]... [--keep-data] -- <clancy run's
-  arguments>`: with the game's own environment (as the launcher starts it),
+  [--out <file>] [--timeout S] [--set key=value]... [--keep-data] [--scene <zip|folder>]
+  -- <clancy run's arguments>`: with the game's own environment (as the launcher starts it),
   copies the title's data folder (`temp` and `benchmarks` left out) to a
   folder of its own and starts the game on the copy, so the player's saves are never written;
   the pad plays the standard start (A every 3 s) and then the route (`orbit`:
@@ -681,14 +705,28 @@ Two commands measure the game and propose settings from what they measured:
   game is open) or `no_space` (exit code 4, no room for the copy in the
   temporary folder). The game runs in a job object, so ending the benchmark
   ends it too. `--set` changes the copy's settings for this
-  run only, over the environment's too. `clancy benchmark --decode <code>` prints a share code's fields.
+  run only, over the environment's too. The weather fix is off in every run
+  (`weather_fix = off` in the copy), so that the season and the weather are the
+  save's. `--scene` takes the save of a scene in place of the player's: a zip
+  (or a folder) holding the title's `saves` folder as the title writes it, the
+  only user and the title's own configuration, one story save and its `Player`,
+  one version each. It is read whole and checked before anything is copied
+  (names, manifests, the story save's checksums against its header blob); a
+  scene that fails is refused with `error bad_scene <reason>` (exit code 5).
+  The player's saves stay out of the copy; their own `SettingsProfileSettings`
+  (the title's menu options) goes beside the scene's save, and a scene's own is
+  passed over. `clancy benchmark --decode <code>` prints a share code's fields.
 
   The result is `key<TAB>value` lines in UTF-8: `format clancy-benchmark`,
   `version 1`, `clancy`, `commit`, `status` (`ok`, `no_world`, `exited`,
   `stalled`, `no_frames`), the system (`card`, `vendor`, `card_vram_mb`,
   `driver`, `cpu`, `threads`, `ram_mb`, `os`), the run (`route`, `seconds`,
   `warmup_s`, `world_s`, `place`: 8 hex digits of a hash of the data of the
-  newest story save, the one it started from,
+  newest story save, the one it started from, or with `--scene` `scene-` and
+  the first 12 hex digits of the scene's SHA-256 (of its zip, or of a folder's
+  files), then `scene_sha256` (the whole of it) and `scene_options` (`player`:
+  the player's own options of the title's menus went beside the scene's save;
+  `none`: the player has none, so the title's defaults),
   `console`, `resolution` (the output size the game's log gives, else the
   settings'; `resolution_from game|settings`), `by_variable`: the options a variable fixes, as
   `<key>=<variable>`, `config.<key>` for every option of the settings file),
@@ -702,10 +740,13 @@ Two commands measure the game and propose settings from what they measured:
   own frames: generated ones are not counted. The `place` does not lead back
   to a save or a person, but two codes made from the same save have the same
   one, and who has that save can tell. Two results compare when they
-  have the same `place` and their `draws_p50` are within about 10%.
+  have the same `place` and their `draws_p50` are within about 10%; with a
+  scene, also the same `scene_options` (the menus' options are the player's,
+  and options the settings file leaves at `default` may follow them: with
+  different ones, the comparison is only indicative).
 - `clancy autoconfig --from <result> [--target-fps N]
   [--prefer quality|balanced|performance] [--measured-only]
-  [--upscalers dlss,fsr]`: the settings that reach `N` (default 30) frames a
+  [--upscalers dlss,fsr]`: the settings that reach `N` (default 60) frames a
   second, proposed and not written: `autoconfig 1`, `target_fps`,
   `measured_fps`, `predicted_fps` (with nothing changed, the measured one),
   `reachable yes|no` (yes only with 5% to spare, or already met), `basis
@@ -731,7 +772,7 @@ Two commands measure the game and propose settings from what they measured:
 | Problem | What to do |
 |---|---|
 | The first start takes long | It is compiling every shader once; watch the counter. Later starts are quick. |
-| "No device" / closes at once | `bin\D3D12\D3D12Core.dll` is missing (the launcher's Game tab shows it): press *Get it* on the launcher's Status panel. |
+| "No device" / closes at once | `bin\D3D12\D3D12Core.dll` is missing (the launcher's *Home > Status* shows it): press *Get it* there. |
 | NVIDIA: "Device Lost" / 0x887A0005 after a while | The driver's shader heap is at its default 512 MB. Right-click **`nvidia-shader-heap.cmd`** in the Clancy folder > **Run as administrator**: it sets 2048 MB for `clancy.exe` only (a driver profile named "Clancy (shader heap)"). Once is enough. |
 | Soft picture on a 1440p or 1080p screen | Turn on *Picture at the size of the screen*; use FSR native if you have the DLLs. |
 | Hitches the first time a place is seen | New pipelines are being made; they are cached for the next time, and those drawn in earlier sessions are kept in memory once made (`CLANCY_KEEP_DRAWN_PIPELINES`, on). *Make every known pipeline at the start* trades a longer start and more memory for fewer hitches. |

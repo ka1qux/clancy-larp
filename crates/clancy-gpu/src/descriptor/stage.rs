@@ -25,7 +25,9 @@
 //!   placed texture's view shows changes: its entry is made, replaced or
 //!   removed at the title's events, or a texture object comes to lie or
 //!   lies no more at its address ([`changed`] of the address, by
-//!   `crate::texevents` and `crate::resource`).
+//!   `crate::texevents` and `crate::resource`; with
+//!   `CLANCY_MIP_CHANGES_APART` on, [`mips_changed`] of a mip handle,
+//!   which leaves the count of buffer changes alone).
 //!
 //! Each is told at its event, and the views it meets answer no more from
 //! then on: a bind finds none and makes the view again, in another slot
@@ -590,6 +592,174 @@ impl Drop for Live {
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
+/// Whether a change of what a mip handle shows (`crate::texevents`: its
+/// texture exchanged, made, released) is told apart from the changes of
+/// buffer memory ([`mips_changed`]): `CLANCY_MIP_CHANGES_APART`, off unless
+/// set to an on word.
+///
+/// A handle is a name with [`crate::mips::HANDLE`] set, never an address of
+/// memory, so no buffer view and no host copy of a buffer can meet it. Told
+/// through [`changed`], each exchange still moved [`SEQ`]: every draw
+/// state's answers of buffer copies were dropped at its next ask
+/// (`crate::draw`'s `Memo`), the bind of input buffers was recorded again,
+/// the log of changes filled with handles, and each staged view made
+/// meanwhile searched that log under its lock ([`met_since`]). When the
+/// player aims, the streaming of textures exchanges thousands of handles at
+/// once.
+pub(crate) fn mips_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_MIP_CHANGES_APART");
+        tracing::info!(
+            on,
+            "staged views: a mip handle's exchange told apart from the changes of buffer memory, the draw states' \
+             answers of buffer copies kept (CLANCY_MIP_CHANGES_APART)"
+        );
+        on
+    })
+}
+
+/// Versions of the mip handles' changes, by stripe (a handle's value modulo
+/// the count): moved by [`mips_changed`] in place of [`SEQ`]. A making of a
+/// view of a handle reads its stripe before it begins and looks again
+/// before it puts the view where others find it ([`met_while_made`]). They
+/// guard only views being made: two handles of one stripe can make a making
+/// begin again, never clear a view put in place.
+static MIP_VERSIONS: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
+
+fn mip_version(handle: u64) -> &'static AtomicU64 {
+    &MIP_VERSIONS[(handle % MIP_VERSIONS.len() as u64) as usize]
+}
+
+/// The mip handle a view shows (a placed texture view whose address is a
+/// handle): the views [`mips_changed`] makes again.
+fn mip_handle(view: &View) -> Option<u64> {
+    let View::Placed(false, resource, _) = view else { return None };
+    if resource[0] == BUFFER {
+        return None;
+    }
+    range(view).map(|(at, _)| at).filter(|&at| crate::mips::is_handle(at))
+}
+
+/// What each of the mip handles `handles` shows may be another from now
+/// on: the staged views of them answer no more and are made again at their
+/// next use, as [`changed`] of `[handle, handle + 1)` does, but [`SEQ`] does
+/// not move and nothing goes to the log of changes. Called after the
+/// registry's change (`crate::texevents`), each handle once. The versions
+/// first, then each index once, none held with another: a making either
+/// saw the change, or finds its version moved under its index's lock
+/// ([`met_while_made`]), or put its view in its index already, where this
+/// finds it.
+pub(crate) fn mips_changed(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    if COUNTING.load(Relaxed) {
+        MIPS_TOLD.fetch_add(handles.len() as u64, Relaxed);
+    }
+    count_n(N::MipChanges, handles.len() as u64);
+    for &handle in handles {
+        debug_assert!(crate::mips::is_handle(handle));
+        mip_version(handle).fetch_add(1, SeqCst);
+    }
+    for (index, table, counter) in
+        [(&RANGED, &TABLE, N::Looked), (&RANGED_ENTRIES, &PLACED_TABLE, N::LookedPlaced)]
+    {
+        if let Some(ranged) = index.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let (looked, searched) =
+                ranged.meeting_mips(handles, |i, &generation| clear_answer(table.made(i), generation));
+            count_n(counter, looked);
+            count_n(N::Searched, searched);
+        }
+    }
+    if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let (looked, searched) = ranged.meeting_mips(handles, |_, kept| mark_met(kept));
+        count_n(N::LookedPlaced, looked);
+        count_n(N::Searched, searched);
+    }
+    // (No view of per-frame memory is of a handle: those are buffer views
+    // in the title's graphics heap.)
+}
+
+/// A kept view's entry, met by a change: it answers no more for
+/// `generation`, counted as moved.
+fn clear_answer(entry: Option<&Entry>, generation: u32) {
+    if let Some(e) = entry {
+        let key = e.key.load(Acquire);
+        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+            moved_now();
+            count(N::Cleared);
+        }
+    }
+}
+
+/// A view kept by address, met by a change: said on it, counted as moved
+/// once.
+fn mark_met(kept: &Kept) {
+    if !kept.met.swap(true, AcqRel) {
+        moved_now();
+        count(N::MetPlaced);
+    }
+}
+
+/// Whether a change told after a making began meets the view it made, of
+/// range `range`: `stamp` the [`SEQ`] and `mip` the version of the view's
+/// handle ([`mip_version`], of a view of one) read before the making.
+/// Looked at under the index's lock, before the view is put there.
+fn met_while_made(range: (u64, u64), stamp: u64, mip: Option<u64>) -> bool {
+    mip.is_some_and(|version| mip_version(range.0).load(SeqCst) != version)
+        || (SEQ.load(SeqCst) != stamp && met_since(stamp, range))
+}
+
+/// Measuring aid (`crate::metrics`, the CSV's last columns): mip handle
+/// changes told (either way), and the time spent at the log of changes'
+/// lock by those asking it ([`met_since`], [`changes_in`]), waiting
+/// included. Both are counted only while [`count_changes`] is on: no shared
+/// count is written otherwise.
+static MIPS_TOLD: AtomicU64 = AtomicU64::new(0);
+static LOG_NS: AtomicU64 = AtomicU64::new(0);
+static COUNTING: AtomicBool = AtomicBool::new(false);
+
+/// Turns the measuring aid on (`crate::metrics`, with a CSV).
+pub(crate) fn count_changes() {
+    COUNTING.store(true, Relaxed);
+}
+
+/// Whether the measuring aid is on.
+pub(crate) fn counting() -> bool {
+    COUNTING.load(Relaxed)
+}
+
+/// Since the start: mip handle changes told, changes of buffer memory told
+/// ([`SEQ`]), nanoseconds at the log's lock.
+pub(crate) fn change_counts() -> (u64, u64, u64) {
+    (MIPS_TOLD.load(Relaxed), SEQ.load(Relaxed), LOG_NS.load(Relaxed))
+}
+
+/// The log of changes, locked, with the time from here until it is let go
+/// counted while measuring.
+fn log_locked() -> LogLocked {
+    let since = COUNTING.load(Relaxed).then(std::time::Instant::now);
+    LogLocked(CHANGES.lock().unwrap_or_else(|e| e.into_inner()), since)
+}
+
+struct LogLocked(std::sync::MutexGuard<'static, VecDeque<(u64, u64, u64)>>, Option<std::time::Instant>);
+
+impl std::ops::Deref for LogLocked {
+    type Target = VecDeque<(u64, u64, u64)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for LogLocked {
+    fn drop(&mut self) {
+        if let Some(since) = self.1 {
+            LOG_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+}
+
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
 /// answer no more and are made again at their next use, and the answers
@@ -600,43 +770,70 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
+    if crate::mips::is_handle(start) && COUNTING.load(Relaxed) {
+        MIPS_TOLD.fetch_add(1, Relaxed);
+    }
+    changed_ranges(&[(start, end)]);
+}
+
+/// The placed textures at each of `addresses` left the table of textures
+/// made for placed views (`crate::resource`'s `PlacedUnmapped`): as
+/// [`changed`] of each address, told as one change, so a release of many
+/// moves the count once.
+pub(crate) fn placed_textures_changed(addresses: &[u64]) {
+    let ranges: Vec<(u64, u64)> = addresses.iter().filter_map(|&at| Some((at, at.checked_add(1)?))).collect();
+    if !ranges.is_empty() {
+        changed_ranges(&ranges);
+    }
+}
+
+/// Appends one change's `ranges` under its count `seq`, the oldest changes
+/// leaving whole: [`changes_in`] and [`met_since`] tell a log that lost a
+/// count by its first, so none may lose part of its ranges. One change of
+/// more ranges than the log holds stands as one of every address.
+fn record_changes(log: &mut VecDeque<(u64, u64, u64)>, seq: u64, ranges: &[(u64, u64)]) {
+    if ranges.len() >= LOG {
+        log.clear();
+        log.push_back((seq, 0, u64::MAX));
+        return;
+    }
+    while log.len() + ranges.len() > LOG {
+        let Some(&(oldest, ..)) = log.front() else { break };
+        while log.front().is_some_and(|c| c.0 == oldest) {
+            log.pop_front();
+        }
+    }
+    log.extend(ranges.iter().map(|&(start, end)| (seq, start, end)));
+}
+
+/// [`changed`] of every range of `ranges` (each non-empty), as one change.
+fn changed_ranges(ranges: &[(u64, u64)]) {
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        record_changes(&mut log, seq, ranges);
     }
+    for &(start, end) in ranges {
+        meet(start, end);
+    }
+}
+
+/// What [`changed`] does past the log for `[start, end)`.
+fn meet(start: u64, end: u64) {
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            if let Some(e) = entry_made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
-                }
-            }
-        });
+        let (looked, searched) = ranged.meeting(start, end, |i, &generation| clear_answer(entry_made(i), generation));
         count_n(N::Looked, looked);
         count_n(N::Searched, searched);
     }
     // The same for the entries of placed textures and mip handles.
     if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            if let Some(e) = PLACED_TABLE.made(i) {
-                let key = e.key.load(Acquire);
-                if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
-                    count(N::Cleared);
-                }
-            }
-        });
+        let (looked, searched) =
+            ranged.meeting(start, end, |i, &generation| clear_answer(PLACED_TABLE.made(i), generation));
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
     }
@@ -648,12 +845,7 @@ pub(crate) fn changed(start: u64, end: u64) {
     // (After the count, as above. Nothing is dropped here: the index lets
     // go of a view only where its map does.)
     if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |_, kept| {
-            if !kept.met.swap(true, AcqRel) {
-                moved_now();
-                count(N::MetPlaced);
-            }
-        });
+        let (looked, searched) = ranged.meeting(start, end, |_, kept| mark_met(kept));
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
     }
@@ -718,7 +910,7 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let log = log_locked();
     if log.front().is_none_or(|c| c.0 > after + 1) {
         return None;
     }
@@ -738,7 +930,7 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let log = log_locked();
     log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
@@ -975,6 +1167,32 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
                 if let Some((with, _, to)) = self.by_id.get(&id)
                     && start < *to
                 {
+                    f(id, with);
+                }
+            }
+        }
+        (looked, searched)
+    }
+
+    /// [`Ranged::meeting`] of `[handle, handle + 1)` for each of the mip
+    /// handles `handles`, looking only at the ranges that begin at the
+    /// handle: a view of a handle has that range ([`range`], of class 1),
+    /// and no memory lies at a handle's value, so no other range meets one.
+    fn meeting_mips(&self, handles: &[u64], mut f: impl FnMut(K, &T)) -> (u64, u64) {
+        let Some(starts) = self.by_start.get(1).filter(|s| !s.is_empty()) else { return (0, 0) };
+        let (mut looked, mut searched) = (0, 0);
+        for &handle in handles {
+            let (block, _) = Self::blocks(1, handle, handle + 1);
+            if !self.near.contains_key(&(1, block)) {
+                continue;
+            }
+            searched += 1;
+            for &(start, id) in starts.range((handle, K::default())..) {
+                if start != handle {
+                    break;
+                }
+                looked += 1;
+                if let Some((with, _, _)) = self.by_id.get(&id) {
                     f(id, with);
                 }
             }
@@ -1516,7 +1734,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     if is_other(&view) {
         return Got::Other(view);
     }
-    let kept = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
+    let (kept, mip) = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
         Ok(kept) => kept,
         Err(got) => return got,
     };
@@ -1533,7 +1751,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         // moved ([`MOVED`]: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
+        if kept.range.is_some_and(|range| met_while_made(range, kept.stamp, mip)) {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
@@ -1596,7 +1814,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         count(N::Gone);
         return Got::Gone;
     };
-    let kept = match make_kept(view, words) {
+    let (kept, mip) = match make_kept(view, words) {
         Ok(kept) => kept,
         Err(got) => return got,
     };
@@ -1613,7 +1831,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         // moved ([`MOVED`]: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
+        if kept.range.is_some_and(|range| met_while_made(range, kept.stamp, mip)) {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
@@ -1712,7 +1930,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         return Got::Gone;
     };
     match make_kept(view, key) {
-        Ok(kept) => {
+        Ok((kept, mip)) => {
             if let Some((start, end)) = kept.range {
                 let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
                 // A change told while it was made (after the stamp) that
@@ -1720,7 +1938,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                 // ends now, counted as moved ([`MOVED`]: the list that takes
                 // its word is taken again at its next bind). (A change told
                 // after this look finds it in `ranged` and says so on it.)
-                if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
+                if met_while_made((start, end), kept.stamp, mip) {
                     moved_now();
                     count(N::MetWhileMade);
                     retire(Ended::Kept(kept.clone()));
@@ -1746,10 +1964,13 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
 }
 
 /// Makes `view`'s host view in a staging slot, as a kept view of record
-/// words `key`; what the list's entry is instead if it cannot.
+/// words `key`; what the list's entry is instead if it cannot. With it, of
+/// a view of a mip handle, the handle's version read before the making
+/// ([`met_while_made`]; needed only until the view is put in place, so not
+/// kept with it).
 // `Got` is the list entry itself, by value, on the per-view hot path.
 #[allow(clippy::result_large_err)]
-fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
+fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, Option<u64>), Got> {
     let Some(heap) = heap() else {
         count(N::Direct);
         return Err(Got::Direct(view));
@@ -1761,6 +1982,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     let at = cpu(heap, slot);
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
+    let mip = mip_handle(&view).map(|handle| mip_version(handle).load(SeqCst));
     let null = of_nothing(&view);
     #[cfg(feature = "diagnostics")]
     {
@@ -1843,7 +2065,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
-    Ok(Arc::new(Kept {
+    let kept = Arc::new(Kept {
         staged,
         view,
         key,
@@ -1853,7 +2075,8 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         resolved,
         texture,
         used: AtomicU64::new(0),
-    }))
+    });
+    Ok((kept, mip))
 }
 
 /// At the title's making of `view`, a placed view whose record words are
@@ -2511,7 +2734,9 @@ enum N {
     /// Views kept by address a change met at its event ([`changed`]): each
     /// moved [`MOVED`].
     MetPlaced = 41,
-    End = 42,
+    /// Mip handles told apart ([`mips_changed`]): their changes, not in [`SEQ`].
+    MipChanges = 42,
+    End = 43,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2619,7 +2844,7 @@ pub(crate) fn line(frames: f64) {
          placed buffer views {:.0} and placed texture views {:.0} kept by address, the title's null views {:.0}), {:.0} \
          made at a single slot (no staging slot), {:.0} refused by their making (shader views of textures {:.0} and of \
          buffers {:.0}, unordered views of textures {:.0} and of buffers {:.0}, placed buffer views {:.0}, placed \
-         texture views {:.0}), {:.0} records naming no view; {:.1} changes and {:.1} releases of resources with views \
+         texture views {:.0}), {:.0} records naming no view; {:.1} changes (and {:.1} of mip handles told apart) and {:.1} releases of resources with views \
          told ({:.1} of the changes outside the memory of all views of per-frame memory; the changes searched {:.1} size \
          classes of the kept views' ranges and looked at {:.1} \
          kept views of table entries, {:.1} kept by address and {:.1} views of per-frame memory), {:.1} staged views \
@@ -2644,6 +2869,7 @@ pub(crate) fn line(frames: f64) {
         per(N::Refused + 5),
         per(N::Gone.into()),
         changes as f64 / frames,
+        per(N::MipChanges.into()),
         per(N::Releases.into()),
         per(N::PastFrames.into()),
         per(N::Searched.into()),
@@ -2709,12 +2935,287 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_log_drops_whole_changes_and_one_too_large_stands_for_all() {
+        let mut log = VecDeque::new();
+        record_changes(&mut log, 1, &[(1, 2), (3, 4)]);
+        let many: Vec<(u64, u64)> = (0..LOG as u64 - 2).map(|i| (10 + i, 11 + i)).collect();
+        record_changes(&mut log, 2, &many);
+        assert_eq!(log.len(), LOG);
+        // One more: change 1 leaves whole, not only its first range.
+        record_changes(&mut log, 3, &[(7, 8)]);
+        assert!(log.iter().all(|c| c.0 != 1));
+        assert_eq!(log.front().map(|c| c.0), Some(2));
+        assert_eq!(log.back(), Some(&(3, 7, 8)));
+        // A change of more ranges than the log holds: every address, alone.
+        let huge: Vec<(u64, u64)> = (0..LOG as u64).map(|i| (i, i + 1)).collect();
+        record_changes(&mut log, 4, &huge);
+        assert_eq!(log.iter().copied().collect::<Vec<_>>(), [(4, 0, u64::MAX)]);
+    }
+
+    #[test]
+    fn a_release_of_placed_textures_is_one_change_of_their_addresses() {
+        let at = 0x7_0000_0000_u64;
+        placed_textures_changed(&[]);
+        let before = seq();
+        placed_textures_changed(&[at, at + 256, u64::MAX]);
+        let after = seq();
+        assert!(after > before);
+        // (Other tests may tell changes of their own meanwhile.)
+        if let Some(told) = changes_in(before, after) {
+            assert!(told.contains(&(at, at + 1)) && told.contains(&(at + 256, at + 257)));
+            assert!(told.iter().all(|&(a, b)| a < b), "no range at the end of the addresses");
+        }
+        assert!(met_since(before, (at + 256, at + 257)));
+    }
+
     /// Where a test's threads give their unused slots back: a test has no
     /// view heap ([`free_list`]).
     pub(super) static FREE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
     fn registered(mine: &Weak<Mutex<Mine>>) -> bool {
         MINES.lock().unwrap().iter().any(|m| m.ptr_eq(mine))
+    }
+
+    /// A mip handle of index `index` at generation `generation`.
+    fn handle(generation: u64, index: u64) -> u64 {
+        crate::mips::HANDLE | generation << 24 | index
+    }
+
+    #[test]
+    fn only_a_texture_view_placed_at_a_handle_is_a_view_of_a_handle() {
+        let h = handle(11, 0x73);
+        let placed = |unordered: bool, kind: u32, at: u64| {
+            let mut resource = [0; 14];
+            resource[0] = kind;
+            // (A buffer's length, read by `range`.)
+            resource[4] = 256;
+            let mut desc = [0; 16];
+            desc[10] = at as u32;
+            desc[11] = (at >> 32) as u32;
+            View::Placed(unordered, resource, desc)
+        };
+        const TEXTURE_2D: u32 = 3;
+        assert_eq!(mip_handle(&placed(false, TEXTURE_2D, h)), Some(h));
+        // A buffer view whose address has the handle's bit: not a handle's view.
+        assert_eq!(mip_handle(&placed(false, BUFFER, h)), None);
+        // A texture at an address of memory, and an unordered view at a handle.
+        assert_eq!(mip_handle(&placed(false, TEXTURE_2D, 0x7800_0000)), None);
+        assert_eq!(mip_handle(&placed(true, TEXTURE_2D, h)), None);
+        // Views of resources and constants: none.
+        assert_eq!(mip_handle(&View::Constant(h, 256)), None);
+    }
+
+    #[test]
+    fn the_mip_search_finds_what_the_range_search_finds_of_each_handle() {
+        let base = handle(1, 0);
+        let next = handle(2, 0);
+        let mut index = Ranged::<u32, u32>::default();
+        index.insert(1, 1, 0x1000, 0x2000);
+        index.insert(2, 2, base, base + 1);
+        index.insert(3, 3, base, base + 1);
+        index.insert(4, 4, base + 1, base + 2);
+        index.insert(5, 5, next, next + 1);
+        index.insert(6, 6, base, base + 1);
+        // (Moved: no longer at the handle.)
+        index.insert(6, 7, base + 7, base + 8);
+        index.remove(2);
+        // A buffer of one byte, also of class 1, at an address.
+        index.insert(8, 8, 0x3000, 0x3001);
+        let handles = [next, base + 6, base, base + 7];
+        let mut expected = Vec::new();
+        for h in handles {
+            index.meeting(h, h + 1, |id, &generation| expected.push((id, generation)));
+        }
+        let mut found = Vec::new();
+        let (looked, _) = index.meeting_mips(&handles, |id, &generation| found.push((id, generation)));
+        assert_eq!(found, expected);
+        assert_eq!(found, [(5, 5), (3, 3), (6, 7)]);
+        assert_eq!(looked, 3);
+        // Nothing of class 1 at all: nothing searched.
+        let empty = Ranged::<u32, u32>::default();
+        assert_eq!(empty.meeting_mips(&handles, |_, _| panic!("nothing to meet")), (0, 0));
+    }
+
+    #[test]
+    fn a_mip_change_leaves_the_count_and_the_log_of_buffer_changes_alone() {
+        let h = handle(3, 0x31);
+        // (Other tests tell changes side by side: the count may move between
+        // two reads, but not every time.)
+        let quiet = (0..64).any(|_| {
+            let before = seq();
+            mips_changed(&[h, h + 1]);
+            seq() == before
+        });
+        assert!(quiet, "the count of buffer changes moved at every mip change");
+        let before = seq();
+        mips_changed(&[h]);
+        let after = seq();
+        let logged = changes_in(before, after).unwrap_or_default();
+        assert!(!logged.iter().any(|&(start, end)| start <= h && h < end), "{logged:x?}");
+        // A buffer's change still moves it and is in the log.
+        let before = seq();
+        changed(0x7300_0000, 0x7300_0040);
+        let after = seq();
+        assert!(after > before);
+        assert!(changes_in(before, after).is_some_and(|c| c.contains(&(0x7300_0000, 0x7300_0040))));
+        assert!(met_since(before, (0x7300_0020, 0x7300_0021)));
+    }
+
+    #[test]
+    fn a_mip_change_meets_a_view_of_its_handle_being_made_and_no_other() {
+        let h = handle(4, 0x41);
+        // (One past it is in the next stripe.)
+        let other = h + 1;
+        let stamp = seq();
+        let version = mip_version(h).load(SeqCst);
+        let other_version = mip_version(other).load(SeqCst);
+        mips_changed(&[h]);
+        assert!(met_while_made((h, h + 1), stamp, Some(version)));
+        assert!(!met_while_made((other, other + 1), seq(), Some(other_version)));
+        // Made after the change: it saw it.
+        assert!(!met_while_made((h, h + 1), seq(), Some(mip_version(h).load(SeqCst))));
+        // A buffer view's making is judged by the log alone, as before.
+        let stamp = seq();
+        assert!(!met_while_made((0x7400_0000, 0x7400_0100), stamp, None));
+        changed(0x7400_0080, 0x7400_0081);
+        assert!(met_while_made((0x7400_0000, 0x7400_0100), stamp, None));
+    }
+
+    #[test]
+    fn a_mip_change_clears_the_kept_views_of_its_handle_only() {
+        // Entries of the table of placed views no other test uses.
+        let (shown, beside, buffer) = (PAGE as u32 * 900 + 1, PAGE as u32 * 900 + 2, PAGE as u32 * 900 + 3);
+        let h = handle(5, 0x51);
+        let generation = 9;
+        let key = |slot: u64| u64::from(generation | TEXTURE) << 32 | slot;
+        for (i, slot) in [(shown, 11), (beside, 12), (buffer, 13)] {
+            PLACED_TABLE.entry(i).unwrap().key.store(key(slot), SeqCst);
+        }
+        {
+            let mut ranged = RANGED_ENTRIES.lock().unwrap();
+            let ranged = ranged.get_or_insert_with(Ranged::default);
+            ranged.insert(shown, generation, h, h + 1);
+            ranged.insert(beside, generation, h + 2, h + 3);
+            ranged.insert(buffer, generation, 0x7500_0000, 0x7500_1000);
+        }
+        let moved_before = moved();
+        mips_changed(&[h]);
+        assert_eq!(PLACED_TABLE.made(shown).unwrap().key.load(SeqCst), 0);
+        assert_eq!(PLACED_TABLE.made(beside).unwrap().key.load(SeqCst), key(12));
+        assert_eq!(PLACED_TABLE.made(buffer).unwrap().key.load(SeqCst), key(13));
+        assert!(moved() > moved_before);
+        // A buffer's change clears the buffer's, as before.
+        changed(0x7500_0800, 0x7500_0801);
+        assert_eq!(PLACED_TABLE.made(buffer).unwrap().key.load(SeqCst), 0);
+        let mut ranged = RANGED_ENTRIES.lock().unwrap();
+        let ranged = ranged.as_mut().unwrap();
+        for i in [shown, beside, buffer] {
+            ranged.remove(i);
+        }
+    }
+
+    #[test]
+    fn mip_versions_told_from_many_threads_lose_no_change() {
+        // Handles of one stripe, told from 8 threads at once, in batches:
+        // each change moves the stripe's version once (no lock guards it),
+        // and a making that began before them all finds them.
+        let first = handle(6, 0x61);
+        let stripe = MIP_VERSIONS.len() as u64;
+        let before = mip_version(first).load(SeqCst);
+        let tellers: Vec<_> = (0..8u64)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for round in 0..500u64 {
+                        let handles = [first + stripe * (t * 2), first + stripe * (t * 2 + 1)];
+                        mips_changed(&handles[..1 + (round % 2) as usize]);
+                    }
+                })
+            })
+            .collect();
+        for t in tellers {
+            t.join().unwrap();
+        }
+        // 8 threads, 500 rounds, one or two handles of the stripe each.
+        assert_eq!(mip_version(first).load(SeqCst) - before, 8 * (250 + 250 * 2));
+        assert!(met_while_made((first, first + 1), seq(), Some(before)));
+    }
+
+    #[test]
+    fn a_view_put_in_place_while_its_handle_changes_never_stays_answering() {
+        // A making of a view of handle `h` that read the handle's version
+        // before its change, and puts the view in place as `take_entry`
+        // does (under the index's lock: the look, the index, the key) while
+        // another thread tells the change. Either the look finds the change
+        // and nothing is put in place, or the change finds the view in the
+        // index and clears its key: no key of the old texture stays.
+        const ROUNDS: u32 = 600;
+        let i = PAGE as u32 * 900 + 10;
+        let h = handle(10, 0x63);
+        let generation = 4;
+        let key = u64::from(generation | TEXTURE) << 32 | 21;
+        let e = PLACED_TABLE.entry(i).unwrap();
+        // Of every three rounds: the view put first, the change told first,
+        // and both let go at once.
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let making = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let mut put = Vec::new();
+                for round in 0..ROUNDS {
+                    // Before the making.
+                    let stamp = seq();
+                    let version = mip_version(h).load(SeqCst);
+                    gate.wait();
+                    if round % 3 == 1 {
+                        gate.wait();
+                    }
+                    {
+                        let mut ranged = RANGED_ENTRIES.lock().unwrap();
+                        let ranged = ranged.get_or_insert_with(Ranged::default);
+                        let met = met_while_made((h, h + 1), stamp, Some(version));
+                        if !met {
+                            ranged.insert(i, generation, h, h + 1);
+                            PLACED_TABLE.made(i).unwrap().key.store(key, SeqCst);
+                        }
+                        put.push(!met);
+                    }
+                    if round % 3 == 0 {
+                        gate.wait();
+                    }
+                    // The round's end, and the next one's beginning.
+                    gate.wait();
+                    gate.wait();
+                }
+                put
+            })
+        };
+        let mut left = Vec::new();
+        for round in 0..ROUNDS {
+            gate.wait();
+            if round % 3 == 0 {
+                gate.wait();
+            }
+            mips_changed(&[h]);
+            if round % 3 == 1 {
+                gate.wait();
+            }
+            gate.wait();
+            left.push(e.key.swap(0, SeqCst));
+            if let Some(ranged) = RANGED_ENTRIES.lock().unwrap().as_mut() {
+                ranged.remove(i);
+            }
+            gate.wait();
+        }
+        let put = making.join().unwrap();
+        for (round, (left, put)) in left.into_iter().zip(put).enumerate() {
+            assert_eq!(left, 0, "round {round}: a view of the old texture still answers (put in place: {put})");
+            match round % 3 {
+                0 => assert!(put, "round {round}: put before the change"),
+                1 => assert!(!put, "round {round}: put after the change it did not see"),
+                _ => {}
+            }
+        }
     }
 
     #[test]

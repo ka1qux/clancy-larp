@@ -22,6 +22,7 @@ clancy-pipeline = { path = "crates/clancy-pipeline" }
 clancy-game = { path = "crates/clancy-game" }
 clancy-tracy = { path = "crates/clancy-tracy" }
 clancy-net = { path = "crates/clancy-net" }
+clancy-nrmodel = { path = "crates/clancy-nrmodel" }
 
 # External crates
 anyhow = "1.0.104"
@@ -59,6 +60,8 @@ mimalloc = { version = "0.1.52", default-features = false }
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+# Set only by `tools/pgo.ps1` for the instrumented build (`apps/clancy/src/pgo.rs`).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(clancy_pgo_gen)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -80,8 +83,15 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 # Across crates: every title call enters `clancy-hle` and crosses into
-# `clancy-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# `clancy-gpu`, and without this nothing is inlined over that line. The
+# whole program as one unit (`fat`, one code generation unit): every
+# function is seen by every caller, and a profile-guided build
+# (`tools/pgo.ps1`, docs/pgo.md) names the same functions in its training
+# and its final build. Slower to build (docs/pgo.md has the times).
+lto = "fat"
+codegen-units = 1
+# Unwinding stays: hooks the title calls catch a panic (`catch_unwind`)
+# instead of taking the game down.
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p clancy --features diagnostics`),
@@ -93,4 +103,10 @@ inherits = "release"
 # (`cargo build --profile tracy -p clancy --features tracy`), in its own
 # folder beside release and diag.
 [profile.tracy]
+inherits = "release"
+
+# The instrumented build of a profile-guided release (`tools/pgo.ps1
+# -Stage Instrument`): release code generation, in its own folder so the
+# release build stays where it is.
+[profile.pgo-gen]
 inherits = "release"

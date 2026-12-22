@@ -2235,6 +2235,25 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// Every kept mip texture leaves the store now (counted, as the trim's), if
+/// the store's lock is free (`crate::oomretry`: a creation was refused for
+/// want of memory): none otherwise, so a creation made under the lock does
+/// not wait on itself. Returns their bytes.
+pub(crate) fn drop_kept_now() -> u64 {
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return 0,
+    };
+    let Some(m) = g.as_mut() else { return 0 };
+    let frame = crate::frame::current();
+    let mut bytes = 0;
+    while let Some(b) = m.store.drop_oldest(frame) {
+        bytes += b;
+    }
+    bytes
+}
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`), and the heaps' compaction ([`compact`]).
 pub(crate) fn submission() {

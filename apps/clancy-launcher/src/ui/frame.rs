@@ -8,10 +8,6 @@ use super::*;
 pub(super) const CHANGED_W: f32 = 40.0;
 pub(super) const CHANGED_GAP: f32 = 6.0;
 
-/// The gear of Settings beside Discord at the foot of the side bar, and the space between.
-const GEAR_W: f32 = 40.0;
-const GEAR_GAP: f32 = 6.0;
-
 impl App {
     pub(super) fn toggle_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) {
         self.toggle_card_off(ui, key, title, note, if enabled { None } else { Some(("", None)) });
@@ -27,6 +23,7 @@ impl App {
         self.t(match fix {
             Fix::Get(_) => "get_it",
             Fix::Browse => "browse",
+            Fix::PageFile => "b_pagefile_short",
             Fix::Home => "tab_home",
         })
     }
@@ -134,7 +131,7 @@ impl App {
     /// left out (the tip and the button's name still have it).
     pub(super) fn nav_width(&self, ctx: &egui::Context) -> f32 {
         let width = |s: &str, font: FontId| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font, c::TEXT).size().x);
-        let widest = PAGES[..NAV].iter().map(|p| width(self.t(p.1), head_font(12.5))).fold(0.0, f32::max);
+        let widest = PAGES[..NAV].iter().chain([&PAGES[SETTINGS]]).map(|p| width(self.t(p.1), head_font(12.5))).fold(0.0, f32::max);
         (12.0 + 44.0 + widest + 24.0).max(224.0)
     }
 
@@ -153,10 +150,10 @@ impl App {
         // Portuguese to its own, English to everyone else.
         let tiny = FontId::new(pt(8.0), small().family);
         let made = if self.lang == Lang::Pt { "Feito no Brasil" } else { "Made in Brazil" };
-        let made = paint_text(ui, pos2(axis, mark.bottom() + 8.0), Align2::CENTER_TOP, &format!("v{}  \u{b7}  {made}", self.root.version), tiny.clone(), c::DIM);
+        let made = paint_text(ui, pos2(axis, mark.bottom() + 8.0), Align2::CENTER_TOP, &format!("v{}  \u{b7}  {made}", self.root.version), tiny.clone(), c::SUB);
         let [by, author, on] = ["by ", paths::AUTHOR, " on X"].map(|t| size(ui, t, tiny.clone()));
         let left = (axis - (by.x + author.x + on.x) / 2.0).round();
-        paint_text(ui, pos2(left, made.bottom() + 2.0), Align2::LEFT_TOP, "by ", tiny.clone(), c::DIM);
+        paint_text(ui, pos2(left, made.bottom() + 2.0), Align2::LEFT_TOP, "by ", tiny.clone(), c::SUB);
         let author = Rect::from_min_size(pos2(left + by.x, made.bottom() + 2.0), author);
         let resp = ui.interact(author.expand(2.0), ui.scope_id().with("author"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, paths::AUTHOR));
@@ -164,7 +161,7 @@ impl App {
         if resp.hovered() {
             ui.painter().hline(author.x_range(), author.bottom() - 1.0, Stroke::new(1.0, c::TEXT));
         }
-        paint_text(ui, author.right_top(), Align2::LEFT_TOP, " on X", tiny, c::DIM);
+        paint_text(ui, author.right_top(), Align2::LEFT_TOP, " on X", tiny, c::SUB);
         if resp.has_focus() {
             focus_ring(ui, author.expand(2.0), 4);
         }
@@ -182,9 +179,9 @@ impl App {
         let word = self.t("search_open");
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{word}, Ctrl+K")));
         let lit = resp.hovered();
-        ui.painter().rect(search, CornerRadius::same(9), if lit { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
+        ui.painter().rect(search, CornerRadius::same(R_MD), if lit { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
         if resp.has_focus() {
-            focus_ring(ui, search, 9);
+            focus_ring(ui, search, R_MD);
         }
         paint_text(ui, pos2(search.left() + 22.0, search.center().y), Align2::CENTER_CENTER, "\u{E721}", icon(11.0), c::SUB);
         let label = paint_text(ui, pos2(search.left() + 44.0, search.center().y), Align2::LEFT_CENTER, word, strong(), if lit { c::TEXT } else { c::NAV_TEXT });
@@ -202,9 +199,9 @@ impl App {
         let name = fmt(self.t("chg_title"), &[&count.to_string()]);
         let resp = ui.interact(changed, ui.scope_id().with("changed"), Sense::click()).on_hover_text(self.t("chg_tip"));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-        ui.painter().rect(changed, CornerRadius::same(9), if resp.hovered() { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
+        ui.painter().rect(changed, CornerRadius::same(R_MD), if resp.hovered() { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
         if resp.has_focus() {
-            focus_ring(ui, changed, 9);
+            focus_ring(ui, changed, R_MD);
         }
         if count > 0 {
             // The glyph and the count side by side, centred in the button. Past 99 only that is said
@@ -222,177 +219,112 @@ impl App {
             self.open_changed_panel(&ctx);
         }
         let top = search.bottom() + 16.0;
-        // At the bottom: the Discord server and the gear of Settings beside it, the ways to support
-        // Clancy above them (outlined buttons), the supporters running above those.
-        let bottom = Rect::from_min_size(pos2(rect.left() + 14.0, rect.bottom() - 18.0 - 40.0), vec2(rect.width() - 26.0, 40.0));
-        let discord = Rect::from_min_max(bottom.min, pos2(bottom.right() - GEAR_W - GEAR_GAP, bottom.bottom()));
-        let gear = Rect::from_min_max(pos2(bottom.right() - GEAR_W, bottom.top()), bottom.max);
-        let card = bottom.translate(vec2(0.0, -48.0));
-        // The pages' rows: lower in a short window, so that every one fits over the buttons.
+        // At the bottom, the whole width: Discord, and above it the way to support Clancy (its page
+        // has PIX and Ko-fi); side by side where the window is too short for both; the top supporters
+        // over them where there is room.
+        const BUTTON_H: f32 = 40.0;
         const ROW_GAP: f32 = 4.0;
-        let row = ((card.top() - 12.0 - top) / NAV as f32 - ROW_GAP).floor().clamp(32.0, 42.0);
-        for (n, (_, key, glyph)) in PAGES[..NAV].iter().enumerate() {
-            let r = Rect::from_min_size(pos2(rect.left() + 14.0, top + (row + ROW_GAP) * n as f32), vec2(rect.width() - 26.0, row));
-            let resp = ui.interact(r, ui.scope_id().with(("nav", n)), Sense::click()).on_hover_text(fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", n + 1)]));
-            let sel = self.page == n;
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, self.t(key)));
-            if resp.clicked() {
-                self.page = n;
+        // Between the pages and Settings: a hairline with room around it.
+        const SEP: f32 = 13.0;
+        let inner = |y: f32, h: f32| Rect::from_min_size(pos2(rect.left() + 14.0, y), vec2(rect.width() - 26.0, h));
+        let last = inner(rect.bottom() - 18.0 - BUTTON_H, BUTTON_H);
+        let rows_for = |bottom: f32| ((bottom - 12.0 - top - SEP) / (NAV + 1) as f32 - ROW_GAP).floor();
+        let stacked = rows_for(last.top() - 8.0 - BUTTON_H) >= 32.0;
+        let (support, discord) = if stacked {
+            (last.translate(vec2(0.0, -(BUTTON_H + 8.0))), last)
+        } else {
+            let half = ((last.width() - 6.0) / 2.0).floor();
+            (Rect::from_min_size(last.min, vec2(half, BUTTON_H)), Rect::from_min_max(pos2(last.right() - half, last.top()), last.max))
+        };
+        // Above them the top supporters (the first three, still, and a way to all of them), where the
+        // rows fit over them at their lowest.
+        let shown = self.donors.0.len().min(3);
+        const ROW_H: f32 = 24.0;
+        let podium = Rect::from_min_max(pos2(support.left(), support.top() - 12.0 - 30.0 - ROW_H * shown as f32), pos2(last.right(), support.top() - 12.0));
+        let podium_fits = shown > 0 && rows_for(podium.top()) >= 32.0;
+        // The pages' rows, then Settings: lower in a short window, so that every one fits over the rest.
+        let row = rows_for(if podium_fits { podium.top() } else { support.top() }).clamp(32.0, 42.0);
+        for n in 0..=NAV {
+            let page = if n < NAV { n } else { SETTINGS };
+            let y = top + (row + ROW_GAP) * n as f32 + if n == NAV { SEP } else { 0.0 };
+            if n == NAV {
+                ui.painter().hline(rect.left() + 26.0..=rect.right() - 24.0, (y - SEP / 2.0 - ROW_GAP / 2.0).round() + 0.5, Stroke::new(1.0, c::LINE));
             }
-            let p = ui.painter();
-            if sel {
-                p.rect_filled(r, CornerRadius::same(9), c::NAV_SEL);
-                p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + 11.0), vec2(3.0, r.height() - 22.0)), CornerRadius::same(1), c::ACCENT);
-            } else if resp.hovered() {
-                p.rect_filled(r, CornerRadius::same(9), c::NAV_HOVER);
-            }
-            if resp.has_focus() {
-                focus_ring(ui, r, 9);
-            }
-            // A new version: a red dot on Home, where its update row is (and its block says it).
-            let p = ui.painter();
-            if n == HOME && self.check.release().is_some() {
-                p.circle_filled(pos2(r.right() - 16.0, r.center().y), 4.0, c::ACCENT);
-            }
-            paint_text(ui, pos2(r.left() + 22.0, r.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), if sel { c::ACCENT } else { c::SUB });
-            let font = FontId::new(pt(11.0), eframe::egui::FontFamily::Name(if sel { "semibold" } else { "medium" }.into()));
-            paint_text(ui, pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, self.t(key), font, if sel || resp.hovered() { c::TEXT } else { c::NAV_TEXT });
+            self.nav_row(ui, page, inner(y, row));
         }
-        let below = top + (row + ROW_GAP) * NAV as f32 + 12.0;
-        if discord.top() >= below {
-            let resp = ui.interact(discord, ui.scope_id().with("discord"), Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, "Discord"));
-            let p = ui.painter();
-            if resp.hovered() {
-                p.rect_filled(discord, CornerRadius::same(9), c::NAV_HOVER);
+        let below = top + (row + ROW_GAP) * (NAV + 1) as f32 + SEP + 8.0;
+        if support.top() >= below {
+            let words = self.t("b_support_us");
+            if outlined(ui, support, "support", '\u{EB51}', c::ACCENT, words, None, c::ACCENT).on_hover_text(self.t("support_us_tip")).clicked() {
+                self.page = SUPPORTERS;
             }
-            let blue = c::DISCORD;
-            p.rect_stroke(discord, CornerRadius::same(9), Stroke::new(1.0, if resp.hovered() { blue } else { c::FIELD_LINE }), StrokeKind::Inside);
-            if resp.has_focus() {
-                focus_ring(ui, discord, 9);
-            }
-            let label = "Discord";
-            let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x);
-            let x = discord.center().x - (20.0 + lw) / 2.0;
-            paint_text(ui, pos2(x + 7.0, discord.center().y), Align2::CENTER_CENTER, "\u{E8F2}", icon(12.0), blue);
-            paint_text(ui, pos2(x + 20.0, discord.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
-            if resp.on_hover_text(self.t("discord_tip")).clicked() {
+            if outlined(ui, discord, "discord", '\u{E8F2}', c::DISCORD, "Discord", Some('\u{E8A7}'), c::DISCORD).on_hover_text(self.t("discord_tip")).clicked() {
                 paths::open(paths::DISCORD_URL);
             }
         }
-        // The gear, whatever the window's height: Settings is in no row above.
-        self.gear(ui, gear);
-        // Above them the top supporters, three rows in sight running upward through all of them
-        // (still under the pointer): a medal and the name.
-        let shown = self.donors.0.len().min(3);
-        let podium = Rect::from_min_max(pos2(card.left(), card.top() - 12.0 - 26.0 - 24.0 * shown as f32), pos2(card.right(), card.top() - 12.0));
-        if card.top() >= below {
-            // Two buttons side by side in the card's place, each with its own tip: PIX (the
-            // LivePix page, for Brazil) and Ko-fi (card or PayPal, for any other country).
-            const GAP: f32 = 6.0;
-            let half = ((card.width() - GAP) / 2.0).floor();
-            let ways = [
-                (Rect::from_min_size(card.min, vec2(half, card.height())), "donate", "PIX", "donate_tip", paths::DONATE_URL),
-                (Rect::from_min_size(pos2(card.max.x - half, card.top()), vec2(half, card.height())), "kofi", "Ko-fi", "donate_kofi_tip", paths::KOFI_URL),
-            ];
-            for (part, id, label, tip, url) in ways {
-                let resp = ui.interact(part, ui.scope_id().with(id), Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, label));
-                let p = ui.painter();
-                if resp.hovered() {
-                    p.rect_filled(part, CornerRadius::same(9), c::NAV_HOVER);
-                }
-                p.rect_stroke(part, CornerRadius::same(9), Stroke::new(1.0, if resp.hovered() { c::ACCENT } else { c::FIELD_LINE }), StrokeKind::Inside);
-                if resp.has_focus() {
-                    focus_ring(ui, part, 9);
-                }
-                let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x);
-                let x = part.center().x - (18.0 + lw) / 2.0;
-                paint_text(ui, pos2(x + 6.0, part.center().y), Align2::CENTER_CENTER, "\u{EB51}", icon(11.0), c::ACCENT);
-                paint_text(ui, pos2(x + 18.0, part.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
-                if resp.on_hover_text(self.t(tip)).clicked() {
-                    paths::open(url);
-                }
-            }
-        }
-        if shown > 0 && podium.top() >= below {
+        if podium_fits && podium.top() >= below {
             let resp = ui.interact(podium, ui.scope_id().with("donors"), Sense::click());
             let p = ui.painter();
-            p.rect_filled(podium, CornerRadius::same(10), if resp.hovered() { c::NAV_HOVER } else { c::NAV_SEL });
-            paint_text(ui, pos2(podium.left() + 12.0, podium.top() + 15.0), Align2::LEFT_CENTER, &self.t("donors_top").to_uppercase(), FontId::new(pt(8.5), eframe::egui::FontFamily::Name("cond".into())), c::SUB);
-            const ROW_H: f32 = 24.0;
-            let all = self.donors.0.len();
-            let rows = Rect::from_min_max(pos2(podium.left(), podium.top() + 26.0), pos2(podium.right(), podium.bottom() - 2.0));
-            // More than fit: a name up every few seconds, the list followed by itself; still
-            // with Windows' animations off.
-            let (shift, next) = podium_shift(ui.ctx().input(|i| i.time), all, shown, self.motion, resp.hovered(), ROW_H);
-            let first = (shift / ROW_H) as usize;
-            for k in 0..=shown {
-                let n = (first + k) % all;
-                if k == shown && all <= shown {
-                    break;
-                }
-                let d = &self.donors.0[n];
-                let y = rows.top() + ROW_H * (first + k) as f32 - shift + ROW_H / 2.0;
-                let clip = ui.painter().with_clip_rect(rows);
+            p.rect(podium, CornerRadius::same(R_MD), if resp.hovered() { c::NAV_HOVER } else { c::NAV_SEL }, Stroke::new(1.0, c::CARD_LINE), StrokeKind::Inside);
+            let head = FontId::new(pt(8.5), eframe::egui::FontFamily::Name("cond".into()));
+            paint_text(ui, pos2(podium.left() + 12.0, podium.top() + 16.0), Align2::LEFT_CENTER, &self.t("donors_top").to_uppercase(), head, c::SUB);
+            paint_text(ui, pos2(podium.right() - 12.0, podium.top() + 16.0), Align2::RIGHT_CENTER, &format!("{} \u{203A}", self.t("donors_all")), small(), if resp.hovered() { c::TEXT } else { c::SUB });
+            let rows = Rect::from_min_max(pos2(podium.left(), podium.top() + 30.0), pos2(podium.right() - 12.0, podium.bottom() - 2.0));
+            let clip = ui.painter().with_clip_rect(rows);
+            for (n, d) in self.donors.0.iter().take(shown).enumerate() {
+                let y = rows.top() + ROW_H * n as f32 + ROW_H / 2.0;
                 let medal = pos2(podium.left() + 21.0, y);
                 clip.circle_filled(medal, 8.0, medal_colour(n));
                 let number = FontId::new(pt(7.5), eframe::egui::FontFamily::Name("cond".into()));
-                clip.text(medal, Align2::CENTER_CENTER, (n + 1).to_string(), number, if n < 3 { c::MEDAL_INK } else { c::TEXT });
+                clip.text(medal, Align2::CENTER_CENTER, (n + 1).to_string(), number, c::MEDAL_INK);
                 let name = ui.fonts_mut(|f| f.layout(d.name.clone(), strong(), c::TEXT, f32::INFINITY));
-                let names = clip.with_clip_rect(Rect::from_min_max(pos2(medal.x + 14.0, rows.top()), pos2(podium.right() - 12.0, rows.bottom())).intersect(rows));
-                names.galley(pos2(medal.x + 14.0, y - name.size().y / 2.0), name, c::TEXT);
-            }
-            // Drawn again only while a name slides, and when the next one is due.
-            if let Some(next) = next
-                && ui.ctx().input(|i| i.focused)
-            {
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(next));
+                clip.galley(pos2(medal.x + 14.0, y - name.size().y / 2.0), name, c::TEXT);
             }
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, self.t("donors_top")));
             if resp.has_focus() {
-                focus_ring(ui, podium, 10);
+                focus_ring(ui, podium, R_MD);
             }
-            if resp.on_hover_text(self.t("donors_tip")).clicked() {
+            if resp.on_hover_text(self.t("donors_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.page = SUPPORTERS;
             }
         }
     }
 
-    /// The side bar's gear in `rect`: it opens Settings, lit while that page is open, with a red dot
-    /// while a new version is known (its updates are on that page), as Home's row.
-    fn gear(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let (_, key, glyph) = PAGES[SETTINGS];
-        let sel = self.page == SETTINGS;
-        let mut name = self.t(key).to_owned();
-        let new = self.check.release().map(|r| fmt(self.t("home_upd"), &[&r.version_text()]));
-        if let Some(new) = &new {
-            name = format!("{name}. {new}");
-        }
-        let resp = ui.interact(rect, ui.scope_id().with("gear"), Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, &name));
-        let p = ui.painter();
-        if sel || resp.hovered() {
-            p.rect_filled(rect, CornerRadius::same(9), if sel { c::NAV_SEL } else { c::NAV_HOVER });
-        }
-        p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, if sel { c::ACCENT } else { c::FIELD_LINE }), StrokeKind::Inside);
-        if resp.has_focus() {
-            focus_ring(ui, rect, 9);
-        }
-        let ink = if sel {
-            c::ACCENT
-        } else if resp.hovered() {
-            c::TEXT
-        } else {
-            c::SUB
+    /// A row of the side bar in `r`: `page`'s glyph and name, lit while it is open. Settings' row says
+    /// a new version (a red dot; its updates are on that page).
+    fn nav_row(&mut self, ui: &mut egui::Ui, page: usize, r: Rect) {
+        let (_, key, glyph) = PAGES[page];
+        let sel = self.page == page;
+        let new = (page == SETTINGS).then(|| self.check.release().map(|r| fmt(self.t("home_upd"), &[&r.version_text()]))).flatten();
+        let name = match &new {
+            Some(new) => format!("{}. {new}", self.t(key)),
+            None => self.t(key).to_owned(),
         };
-        paint_text(ui, rect.center(), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), ink);
+        let tip = if page < NAV { fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", page + 1)]) } else { self.t("sub_settings").to_owned() };
+        let resp = ui.interact(r, ui.scope_id().with(("nav", page)), Sense::click()).on_hover_text(tip);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, &name));
+        if resp.clicked() {
+            if page == MODS && self.page != MODS {
+                self.first_mods_tab();
+            }
+            self.page = page;
+        }
+        let p = ui.painter();
+        if sel {
+            p.rect_filled(r, CornerRadius::same(R_MD), c::NAV_SEL);
+            p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + 11.0), vec2(3.0, r.height() - 22.0)), CornerRadius::same(1), c::ACCENT);
+        } else if resp.hovered() {
+            p.rect_filled(r, CornerRadius::same(R_MD), c::NAV_HOVER);
+        }
+        if resp.has_focus() {
+            focus_ring(ui, r, R_MD);
+        }
         if new.is_some() {
-            ui.painter().circle_filled(pos2(rect.right() - 9.0, rect.top() + 9.0), 4.0, c::ACCENT);
+            ui.painter().circle_filled(pos2(r.right() - 16.0, r.center().y), 4.0, c::ACCENT);
         }
-        if resp.on_hover_text(format!("{name}\n{}", self.t("sub_settings"))).clicked() {
-            self.page = SETTINGS;
-        }
+        paint_text(ui, pos2(r.left() + 22.0, r.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), if sel { c::ACCENT } else { c::SUB });
+        let font = FontId::new(pt(11.0), eframe::egui::FontFamily::Name(if sel { "semibold" } else { "medium" }.into()));
+        paint_text(ui, pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, self.t(key), font, if sel || resp.hovered() { c::TEXT } else { c::NAV_TEXT });
     }
 
     pub(super) fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -413,7 +345,8 @@ impl App {
         let play_font = cond(17.0);
         let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), play_font.clone(), c::TEXT).size().x);
         let play_w = (tw + 90.0).max(180.0);
-        let play_rect = Rect::from_min_size(pos2(rect.right() - 24.0 - play_w, rect.center().y - 23.0), vec2(play_w, 46.0));
+        // Its right edge where the pages' content ends, the status's words where it starts.
+        let play_rect = Rect::from_min_size(pos2(rect.right() - 48.0 - play_w, rect.center().y - 23.0), vec2(play_w, 46.0));
         let enabled = self.root.layer.is_some() && self.task.is_none() && !preparing && !self.prep.asking();
         let mut clicked = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
@@ -442,11 +375,6 @@ impl App {
                 // mark's C arms, PLAY's alone in the window.
                 let edge = if ending { Stroke::new(1.0, c::BAD) } else { Stroke::NONE };
                 ui.painter().add(egui::Shape::convex_polygon(play_shape(r, PLAY_CUT), fill, edge));
-                // A point of light along its top edge, as if lit from above. Still: it moves
-                // with nothing, so there is nothing for Windows' animations setting to turn off.
-                if on && !ending {
-                    ui.painter().hline(r.left() + PLAY_CUT..=r.right(), r.top() + 0.5, Stroke::new(1.0, c::PLAY_GLOW));
-                }
                 if resp.has_focus() {
                     // The keyboard's focus 3 points outside, its cuts parallel to the button's.
                     const GAP: f32 = 3.0;
@@ -467,12 +395,11 @@ impl App {
                 clicked = resp.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
             });
         });
-        // The Enter keycap left of PLAY.
-        let kw = ui.fonts_mut(|f| f.layout_no_wrap("Enter".to_owned(), small(), c::SUB).size().x) + 16.0;
-        let key = Rect::from_min_size(pos2(play_rect.left() - 12.0 - kw, rect.center().y - 11.0), vec2(kw, 22.0));
-        let left = rect.left() + 32.0;
+        // What stands left of PLAY (Skip while the shaders are prepared) ends here; Enter is in PLAY's tip.
+        let key = Rect::from_min_size(pos2(play_rect.left() - 8.0, rect.center().y - 11.0), vec2(0.0, 22.0));
+        let left = rect.left() + 36.0;
         let mut skip = false;
-        let sr = if let Some(task) = &self.task {
+        if let Some(task) = &self.task {
             // A download or an install: its words and a thin bar under them, whatever the page.
             let words = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
             let room = (key.left() - 24.0 - left).max(120.0);
@@ -487,7 +414,6 @@ impl App {
             if let Some(done) = progress_fraction(&words) {
                 ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done, bar.height())), CornerRadius::same(2), c::ACCENT);
             }
-            sr
         } else if let Some(p) = &self.preparing {
             // The shaders being prepared: their count and the time left (or the time taken), the thin
             // bar where counted, and Skip where the Enter keycap stands (PLAY waits meanwhile).
@@ -513,11 +439,10 @@ impl App {
                     skip = button(ui, label, false, skip_w, CTL_H_SM).on_hover_text(self.t("prep_skip_tip")).clicked();
                 });
             });
-            sr
         } else {
             // Ready, or the first thing PLAY lacks, named (a click opens Home's status at it).
             let l = self.root.layer.as_ref();
-            let missing = first_missing(l.is_some(), play::has_agility(l), self.game_state() == GameExe::Ok);
+            let missing = first_missing(l.is_some(), self.game_state() == GameExe::Ok, !self.memory_blocks(), play::has_agility(l));
             let status = match missing {
                 // PLAY waiting for DLSS INT8's files to be checked.
                 None if self.int8_wait => self.t("int8_play_wait").to_owned(),
@@ -527,32 +452,40 @@ impl App {
                 Some(k) => fmt(self.t("missing_item"), &[self.t(k)]),
             };
             let ok = missing.is_none();
-            let sr = paint_text(ui, pos2(left + 16.0, rect.center().y), Align2::LEFT_CENTER, &status, strong(), if ok { c::TEXT } else { c::ACCENT_TEXT });
-            ui.painter().circle_filled(pos2(left + 4.0, rect.center().y), 4.5, if ok { c::GOOD } else { c::ACCENT });
-            if !ok {
-                let sresp = ui.interact(sr.expand(6.0), ui.scope_id().with("status"), Sense::click());
+            // The words in the text's colour (PLAY is the one red here); the dot says how it stands:
+            // ready, what PLAY fetches by itself (the Agility SDK), or what stops it.
+            let dot = match missing {
+                None => c::GOOD,
+                Some("st_agility") => c::WARN,
+                Some(_) => c::BAD,
+            };
+            ui.painter().circle_filled(pos2(left - 12.0, rect.center().y), 4.5, dot);
+            if ok {
+                paint_text(ui, pos2(left, rect.center().y), Align2::LEFT_CENTER, &status, strong(), c::TEXT);
+            } else {
+                // A link to Home's status: an arrow after its words, underlined under the pointer.
+                let shown = format!("{status}  \u{203A}");
+                let size = ui.fonts_mut(|f| f.layout_no_wrap(shown.clone(), strong(), c::TEXT).size());
+                let sr = Rect::from_min_size(pos2(left, rect.center().y - size.y / 2.0), size);
+                let sresp = ui.interact(sr.expand2(vec2(6.0, 10.0)), ui.scope_id().with("status"), Sense::click());
                 sresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &status));
+                paint_text(ui, sr.left_center(), Align2::LEFT_CENTER, &shown, strong(), c::TEXT);
+                if sresp.hovered() {
+                    ui.painter().hline(sr.x_range(), sr.bottom(), Stroke::new(1.0, c::TEXT));
+                }
                 if sresp.has_focus() {
                     focus_ring(ui, sr.expand(6.0), R_SM);
                 }
-                if sresp.on_hover_text(self.t("missing_tip")).clicked() {
+                if sresp.on_hover_text(self.t("missing_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.apply_fix(Fix::Home);
                 }
             }
-            sr
-        };
-        // The Enter keycap beside PLAY, where it fits right of the status (Skip in its place while
-        // the shaders are prepared).
-        if !preparing && key.left() > sr.right() + 24.0 {
-            let p = ui.painter();
-            p.rect_stroke(key, CornerRadius::same(R_SM), Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
-            paint_text(ui, key.center(), Align2::CENTER_CENTER, "Enter", small(), c::SUB);
         }
         if skip {
             self.skip_prepare();
         }
         if clicked && ending {
-            self.ask(self.t("m_end_game"), Kind::Question, Then::EndOnly(self.running.1.clone()));
+            self.ask_verb(self.t("m_end_game"), "b_end_now", Then::EndOnly(self.running.1.clone()));
         } else if clicked {
             self.play(ctx, 0);
         }
@@ -562,33 +495,35 @@ impl App {
 /// How far PLAY's corners are cut (across; up by [`BRAND_SLOPE`] of it).
 const PLAY_CUT: f32 = 16.0;
 
-/// The supporters' list's place: one name further every [`PODIUM_STEP`] seconds, sliding over
-/// [`PODIUM_SLIDE`] (`t` the window's clock), the list followed by itself; still with Windows'
-/// animations off (`motion` false) or with fewer names than rows. Held under the pointer. With
-/// it, how long until it has to be drawn again (none: still).
-pub(super) fn podium_shift(t: f64, all: usize, shown: usize, motion: bool, hovered: bool, row_h: f32) -> (f32, Option<f64>) {
-    if !motion || all <= shown {
-        return (0.0, None);
+/// An outlined button of the side bar in `rect`: a glyph (`ink`) and its words, centred, and a
+/// trailing glyph (a link's arrow) at its right; its edge goes `lit` under the pointer. Where the
+/// words do not fit, the glyph alone (the words still its name and in its tip).
+#[allow(clippy::too_many_arguments)]
+fn outlined(ui: &mut egui::Ui, rect: Rect, id: &str, glyph: char, ink: Color32, words: &str, trailing: Option<char>, lit: Color32) -> egui::Response {
+    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(if trailing.is_some() { egui::Role::Link } else { egui::Role::Button }, true, words));
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(R_MD), c::NAV_HOVER);
     }
-    let step = (t / PODIUM_STEP).floor();
-    let into = t - step * PODIUM_STEP;
-    let total = row_h * all as f32;
-    let settled = (step as f32 * row_h).rem_euclid(total);
-    if hovered {
-        return (settled, None);
+    p.rect_stroke(rect, CornerRadius::same(R_MD), Stroke::new(1.0, if resp.hovered() { lit } else { c::FIELD_LINE }), StrokeKind::Inside);
+    if resp.has_focus() {
+        focus_ring(ui, rect, R_MD);
     }
-    if into < PODIUM_SLIDE {
-        // Eased out: fast at first, settling into place.
-        let x = (into / PODIUM_SLIDE) as f32;
-        let eased = 1.0 - (1.0 - x) * (1.0 - x);
-        ((settled - row_h + eased * row_h).rem_euclid(total), Some(0.0))
-    } else {
-        (settled, Some(PODIUM_STEP - into))
+    let tail = if trailing.is_some() && rect.width() > 150.0 { 24.0 } else { 0.0 };
+    let lw = ui.fonts_mut(|f| f.layout_no_wrap(words.to_owned(), strong(), c::TEXT).size().x);
+    let fits = 20.0 + lw + 2.0 * tail + 16.0 <= rect.width();
+    let x = rect.center().x - if fits { (20.0 + lw) / 2.0 } else { 7.0 };
+    paint_text(ui, pos2(x + 7.0, rect.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), ink);
+    if fits {
+        paint_text(ui, pos2(x + 20.0, rect.center().y), Align2::LEFT_CENTER, words, strong(), c::TEXT);
+        if let Some(t) = trailing.filter(|_| tail > 0.0) {
+            paint_text(ui, pos2(rect.right() - 16.0, rect.center().y), Align2::CENTER_CENTER, &t.to_string(), icon(9.0), c::SUB);
+        }
     }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-const PODIUM_STEP: f64 = 4.0;
-const PODIUM_SLIDE: f64 = 0.4;
 
 #[cfg(test)]
 mod tests {
@@ -630,10 +565,11 @@ mod tests {
         nodes.iter().find(|(r, n, _)| *r == role && n == name).map(|(_, _, rect)| *rect)
     }
 
-    /// Every page's row, the gear, Discord and the donation buttons are on the side bar at any height
-    /// the window has, the supporters too from 720 points up (its height at first), none over another.
+    /// Every page's row, Settings', Discord and the way to support Clancy are on the side bar at any
+    /// height the window has, the supporters too from 720 points up (its height at first), none over
+    /// another.
     #[test]
-    fn the_side_bar_holds_every_page_and_the_gear_with_nothing_over_another() {
+    fn the_side_bar_holds_every_page_and_settings_with_nothing_over_another() {
         use egui::Role::{Button, Link, Tab};
         let (dir, mut app, ctx) = with_supporters("nav-rows");
         for lang in Lang::ALL {
@@ -643,7 +579,7 @@ mod tests {
                 bar(&mut app, &ctx, height, Vec::new());
                 let nodes = bar(&mut app, &ctx, height, Vec::new());
                 let mut wanted: Vec<(egui::Role, &str)> = PAGES[..NAV].iter().map(|p| (Tab, app.t(p.1))).collect();
-                wanted.extend([(Button, app.t("tab_settings")), (Link, "Discord"), (Link, "PIX"), (Link, "Ko-fi")]);
+                wanted.extend([(Tab, app.t("tab_settings")), (Link, "Discord"), (Button, app.t("b_support_us"))]);
                 if height >= 720.0 {
                     wanted.push((Link, app.t("donors_top")));
                 }
@@ -661,10 +597,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The gear opens Settings, and says a new version; the supporters' card opens their page; no row
-    /// of the side bar is either.
+    /// Settings' row opens it, and says a new version; the supporters' card and the support button open
+    /// their page; the pages' rows (Ctrl+1 to 7) are neither.
     #[test]
-    fn the_gear_opens_settings_and_the_supporters_their_page() {
+    fn settings_row_opens_settings_and_the_supporters_their_page() {
         let (dir, mut app, ctx) = with_supporters("nav-gear");
         let click = |app: &mut App, at: egui::Pos2| {
             let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
@@ -674,48 +610,34 @@ mod tests {
         };
         bar(&mut app, &ctx, 760.0, Vec::new());
         let nodes = bar(&mut app, &ctx, 760.0, Vec::new());
-        let gear = place(&nodes, egui::Role::Button, app.t("tab_settings")).expect("the gear");
+        let settings = place(&nodes, egui::Role::Tab, app.t("tab_settings")).expect("Settings' row");
         let supporters = place(&nodes, egui::Role::Link, app.t("donors_top")).expect("the supporters");
-        click(&mut app, gear.center());
+        let support = place(&nodes, egui::Role::Button, app.t("b_support_us")).expect("the support button");
+        click(&mut app, settings.center());
         assert_eq!(app.page, SETTINGS);
         click(&mut app, supporters.center());
         assert_eq!(app.page, SUPPORTERS);
+        app.page = HOME;
+        click(&mut app, support.center());
+        assert_eq!(app.page, SUPPORTERS);
         // Neither of them is a row of the side bar.
         assert!(PAGES[..NAV].iter().all(|p| p.0 != "settings" && p.0 != "supporters"));
-        // A new version: the gear's name says it.
+        // A new version: Settings' row's name says it.
         let new = update::release_of_tag("v9.9.9").expect("a release");
         app.check = Check::New(new.clone());
         let nodes = bar(&mut app, &ctx, 760.0, Vec::new());
         let name = format!("{}. {}", app.t("tab_settings"), fmt(app.t("home_upd"), &[&new.version_text()]));
-        assert!(place(&nodes, egui::Role::Button, &name).is_some(), "{nodes:?}");
+        assert!(place(&nodes, egui::Role::Tab, &name).is_some(), "{nodes:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn the_supporters_move_a_name_at_a_time_and_not_at_all_without_animations() {
-        const H: f32 = 24.0;
-        // Still: animations off, or every name in sight.
-        assert_eq!(podium_shift(9.0, 10, 3, false, false, H), (0.0, None));
-        assert_eq!(podium_shift(9.0, 3, 3, true, false, H), (0.0, None));
-        // Between steps: a whole row, drawn again when the next is due (not 30 times a second).
-        let (shift, next) = podium_shift(9.0, 10, 3, true, false, H);
-        assert_eq!(shift, 2.0 * H);
-        assert!((next.unwrap() - 3.0).abs() < 1e-9);
-        // Sliding: between two rows, drawn again at once.
-        let (shift, next) = podium_shift(8.2, 10, 3, true, false, H);
-        assert!(shift > H && shift < 2.0 * H, "{shift}");
-        assert_eq!(next, Some(0.0));
-        // Past the last name: the first again.
-        assert_eq!(podium_shift(40.5, 10, 3, true, false, H).0, 0.0);
-        // Under the pointer: held, nothing to draw.
-        assert_eq!(podium_shift(8.2, 10, 3, true, true, H), (2.0 * H, None));
-    }
-
-    #[test]
     fn the_status_names_the_first_thing_play_lacks() {
-        assert_eq!(first_missing(false, false, false), Some("st_layer"));
-        assert_eq!(first_missing(true, false, false), Some("st_agility"));
-        assert_eq!(first_missing(true, true, false), Some("st_game"));
-        assert_eq!(first_missing(true, true, true), None);
+        // PLAY's order: the layer, the game's folder, virtual memory, the files it fetches.
+        assert_eq!(first_missing(false, false, false, false), Some("st_layer"));
+        assert_eq!(first_missing(true, false, false, false), Some("st_game"));
+        assert_eq!(first_missing(true, true, false, false), Some("st_memory"));
+        assert_eq!(first_missing(true, true, true, false), Some("st_agility"));
+        assert_eq!(first_missing(true, true, true, true), None);
     }
 }

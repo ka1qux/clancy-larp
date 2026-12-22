@@ -338,6 +338,8 @@ fn submit_cut(this: This, lists: &[This]) {
     crate::dlssfg::submitted(lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
+        // The host queue these waits are on (`CLANCY_SUBMIT_MERGE`).
+        crate::list::waited_from(&parts, crate::queues::for_kind(queue(this).kind));
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::debug!(
@@ -1176,7 +1178,7 @@ fn base_plane(planes: &[Plane]) -> usize {
         .unwrap_or(0)
 }
 
-/// With `CLANCY_MMCSS=1` (the launcher's Advanced switch), the title's presenting thread joins
+/// With `CLANCY_MMCSS=1` (the launcher's Performance > Processor switch), the title's presenting thread joins
 /// Windows' "Games" multimedia task (MMCSS), once per thread: the scheduler then runs it ahead of
 /// ordinary threads, as Windows does for a game's frame thread. Off by default until measured.
 fn games_task() {

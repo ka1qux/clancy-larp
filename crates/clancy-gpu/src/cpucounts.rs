@@ -24,7 +24,17 @@
 //!   (`CLANCY_BUFOBJ_PAGES`);
 //! - `view_tables`, `view_looked`, `view_entries`, `view_ms`: the tables stages read, those of
 //!   them looked over for slot views, the entries passed, and the time (one look in
-//!   [`SAMPLE`] is timed) (`CLANCY_SLOT_VIEWS_SKIP`).
+//!   [`SAMPLE`] is timed) (`CLANCY_SLOT_VIEWS_SKIP`);
+//! - `submit_ms`, `submits`, `submit_calls`, `submit_merged`: the host submissions sent ahead
+//!   (`crate::host` `Host::submit`): their time on the submitting thread from after the waits
+//!   for flights before them to their lists sent, the waits for flights inside left out; how
+//!   many; their `ExecuteCommandLists` calls of the title's lists (the compare list's own call
+//!   left out, none for a submission with no lists); and the calls `CLANCY_SUBMIT_MERGE` saved
+//!   (a write it joined at the submission's last list saves none);
+//! - `uploads_wait_ms`, `uploads_copy_wait_ms`: the time threads stood at the lock of the uploads
+//!   of buffer objects and taken buffers (`crate::shadow`), summed over threads, and the time
+//!   the submissions that take those uploads waited for the closes still reading their bytes
+//!   with the lock let go (`CLANCY_UPLOAD_COPY_OFFLOCK`).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -66,9 +76,15 @@ pub enum N {
     ViewLooked,
     ViewEntries,
     ViewNs,
+    SubmitNs,
+    Submits,
+    SubmitCalls,
+    SubmitMerged,
+    UploadsWaitNs,
+    UploadsCopyWaitNs,
 }
 
-const COUNTS: usize = N::ViewNs as usize + 1;
+const COUNTS: usize = N::UploadsCopyWaitNs as usize + 1;
 /// Those counted since the start.
 const EVER: [N; 2] = [N::TableNesting, N::TableStuck];
 static NOW: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
@@ -212,7 +228,8 @@ pub(crate) fn presented() {
         "processor counts: ab={} phase_s={:.1} presents={} world_s={:.0} draws={:.0} frame_ms={:.2} live_ms={:.4} live_made={:.2} live_read={:.0} \
          live_pages={:.1} table_wait_ms={:.4} table_waits={:.2} table_write_ms={:.4} table_firsts={:.1} \
          table_apart={:.1} table_nested={:.2} table_nesting={} table_stuck={} object_mb={:.3} object_up_mb={:.3} object_ms={:.4} object_ups={:.1} view_tables={:.0} \
-         view_looked={:.0} view_entries={:.0} view_ms={:.4}",
+         view_looked={:.0} view_entries={:.0} view_ms={:.4} submit_ms={:.4} submits={:.2} submit_calls={:.2} \
+         submit_merged={:.2} uploads_wait_ms={:.4} uploads_copy_wait_ms={:.4}",
         line.ab,
         before.as_secs_f64(),
         line.presents,
@@ -239,6 +256,12 @@ pub(crate) fn presented() {
         per(N::ViewLooked),
         per(N::ViewEntries),
         ms(N::ViewNs),
+        ms(N::SubmitNs),
+        per(N::Submits),
+        per(N::SubmitCalls),
+        per(N::SubmitMerged),
+        ms(N::UploadsWaitNs),
+        ms(N::UploadsCopyWaitNs),
     );
     if ab != line.ab {
         (line.ab, line.phase) = (ab, now);

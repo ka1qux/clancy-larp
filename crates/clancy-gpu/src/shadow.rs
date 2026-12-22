@@ -4138,12 +4138,71 @@ fn run_copies(offset: u64, len: u64, runs: Option<&[(u64, u64)]>) -> impl Iterat
 struct Sends {
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
+    /// Of the uploads in `sends`, those whose bytes are still being written
+    /// with this lock let go ([`owned_upload_offlock`]): the taker waits
+    /// for them ([`owned_sends`]). None while none were.
+    copying: Option<Arc<Copying>>,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
+    copying: None,
 });
+
+/// Uploads cut and queued under [`OWNED_SENDS`] whose bytes are written
+/// after it is let go ([`owned_upload_offlock`]), counted from the cut to
+/// the end of the write; a taker of the queue they are in waits until none
+/// is left ([`Copying::wait`]). One per taking: the uploads cut after a
+/// taking are counted in the next one, so a taker never waits for an
+/// upload it did not take.
+#[derive(Default)]
+struct Copying {
+    left: Mutex<usize>,
+    done: std::sync::Condvar,
+}
+
+impl Copying {
+    /// One more upload being written; it ends when the guard goes. Under
+    /// [`OWNED_SENDS`], in the section that queues the upload.
+    fn begin(self: &Arc<Self>) -> CopyingNow {
+        *self.left.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        CopyingNow(self.clone())
+    }
+
+    /// Until every upload counted has been written.
+    fn wait(&self) {
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        while *left > 0 {
+            left = self.done.wait(left).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// An upload being written ([`Copying::begin`]): written once this goes,
+/// even if the write panicked (a taker never waits for good).
+struct CopyingNow(Arc<Copying>);
+
+impl Drop for CopyingNow {
+    fn drop(&mut self) {
+        // The CPU's write-combined stores out before the taker can see the
+        // count fall.
+        written_out();
+        let mut left = self.0.left.lock().unwrap_or_else(|e| e.into_inner());
+        *left -= 1;
+        if *left == 0 {
+            self.0.done.notify_all();
+        }
+    }
+}
+
+/// [`OWNED_SENDS`], with the time stood at it counted (`CLANCY_CPU_COUNTS`).
+fn sends_lock() -> std::sync::MutexGuard<'static, Sends> {
+    let since = crate::cpucounts::clock();
+    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    crate::cpucounts::spent(crate::cpucounts::N::UploadsWaitNs, since);
+    sends
+}
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
@@ -4197,7 +4256,7 @@ fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
 ) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
-    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sends = sends_lock();
     let piece = sends.staging.cut_from(len, made)?;
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, piece))
@@ -4217,11 +4276,14 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         return;
     };
     let since = cpucounts::clock();
-    if !(crate::perf_flags::bufobj_pages() && object_pages_up(shadow, object)) {
+    // (By default only a copy that goes up by the copy queue: one the CPU
+    // writes in the card's memory goes whole unless asked, `perf_flags`.)
+    let mapped = shadow.writes_in().is_some();
+    if !(crate::perf_flags::bufobj_pages(mapped) && object_pages_up(shadow, object)) {
         // Where the switch changes in the run (`CLANCY_AB`), a whole upload
         // says that the copy's pages are other than the sums kept, and
         // keeps the order of the uploads by pages beside it.
-        let sums = crate::perf_flags::bufobj_pages_ever().then(|| {
+        let sums = crate::perf_flags::bufobj_pages_ever(mapped).then(|| {
             let mut sums = shadow.sums.lock().unwrap_or_else(|e| e.into_inner());
             sums.forget();
             sums
@@ -4263,7 +4325,7 @@ fn object_pages_up(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) ->
     let (start, len) = (shadow.start as usize, shadow.len as usize);
     let mapped = shadow.writes_in();
     if mapped.is_some() && !sums.known() {
-        drop(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(sends_lock());
     }
     // A page not readable reads as zeros.
     let title = |at: usize, to: &mut [u8]| {
@@ -4321,16 +4383,22 @@ fn pages_queued(shadow: &Arc<Shadow>, pages: &crate::pagesums::Gathered) -> bool
     let len = pages.bytes.len() as u64;
     let mut made: Option<crate::staging::Made> = None;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sends = sends_lock();
         match sends.staging.cut_from(len, &mut made) {
             Ok(crate::staging::Piece { buffer: upload, offset, data, arena }) => {
-                // SAFETY: the piece's mapping, `len` bytes at least, written
-                // under this lock.
-                unsafe { std::ptr::copy_nonoverlapping(pages.bytes.as_ptr(), data, pages.bytes.len()) };
                 let runs = Some(pages.runs.clone());
                 sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, runs, arena });
                 OWNED_WAITING.store(true, Ordering::Release);
-                drop(sends);
+                // The bytes, gathered under the copy's own lock (held by the
+                // caller across this), written with the uploads' lock let go
+                // where asked ([`owned_upload_offlock`]).
+                let _copying = crate::perf_flags::upload_copy_offlock().then(|| copying(&mut sends));
+                let held = _copying.is_none().then_some(sends);
+                // SAFETY: the piece's mapping, `len` bytes at least, cut for
+                // this upload alone; a taker waits for `_copying`.
+                unsafe { std::ptr::copy_nonoverlapping(pages.bytes.as_ptr(), data, pages.bytes.len()) };
+                drop(held);
+                drop(_copying);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return true;
@@ -4353,13 +4421,22 @@ fn pages_queued(shadow: &Arc<Shadow>, pages: &crate::pagesums::Gathered) -> bool
 /// [`owned_upload`] with all of the copy's bytes.
 fn owned_upload_whole(shadow: &Arc<Shadow>, why: Upload) {
     if shadow.writes_in().is_some() {
-        owned_upload_mapped(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()), shadow, why);
+        owned_upload_mapped(sends_lock(), shadow, why);
         return;
     }
+    // A close's queued upload: its bytes read with the lock let go. A
+    // readback object's is hashed beside in the order of the queue, and a
+    // copy's first upload is another's ([`first_sends`]).
+    let offlock = matches!(why, Upload::Written) && shadow.readback.is_none() && crate::perf_flags::upload_copy_offlock();
     let mut made: Option<crate::staging::Made> = None;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sends = sends_lock();
         match sends.staging.cut_from(shadow.len, &mut made) {
+            Ok(piece) if offlock => {
+                owned_upload_offlock(sends, piece, shadow, why);
+                drop(made);
+                return;
+            }
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
@@ -4411,6 +4488,42 @@ fn owned_upload_held(
     write_up(into, shadow, why);
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, runs: None, arena });
     OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// [`owned_upload_held`] with the title's bytes read after `sends` is let
+/// go (`CLANCY_UPLOAD_COPY_OFFLOCK`): the upload is queued in the section
+/// that cut it, as one there would be, and counted as being written
+/// ([`Copying`]) until its bytes are, before this returns; a submission that
+/// takes it waits for that ([`owned_sends`]). The uploads reach the copy in
+/// the order they were cut, and each holds bytes read after its own cut:
+/// those of its close or later ones, so the last of them holds those of the
+/// last close or later. Two closes of one copy at once on two threads can
+/// read in the other order, the later cut then holding the earlier read;
+/// both reads follow both cuts, so the copy still ends with every byte of
+/// the later close.
+fn owned_upload_offlock(
+    mut sends: std::sync::MutexGuard<'static, Sends>,
+    piece: crate::staging::Piece,
+    shadow: &Arc<Shadow>,
+    why: Upload,
+) {
+    let len = shadow.len;
+    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, runs: None, arena });
+    OWNED_WAITING.store(true, Ordering::Release);
+    let _copying = copying(&mut sends);
+    drop(sends);
+    // SAFETY: the upload memory's mapping, `len` bytes at least, cut for
+    // this upload alone; alive with the upload, which the queue holds, and
+    // taken by a submission only once `_copying` is gone.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    write_up(into, shadow, why);
+}
+
+/// One more upload of the queue in `sends` being written with the lock let
+/// go ([`Copying`]).
+fn copying(sends: &mut Sends) -> CopyingNow {
+    sends.copying.get_or_insert_with(Default::default).begin()
 }
 
 /// [`owned_upload`] of a copy the CPU writes in card memory
@@ -4506,11 +4619,20 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = sends_lock();
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+    }
+    // Those still being written with the lock let go are waited for, the
+    // lock let go: an upload cut from now on is the next taking's.
+    let copying = s.copying.take();
+    drop(s);
+    if let Some(copying) = copying {
+        let since = crate::cpucounts::clock();
+        copying.wait();
+        crate::cpucounts::spent(crate::cpucounts::N::UploadsCopyWaitNs, since);
     }
     sends
 }
@@ -5215,7 +5337,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // A copy the CPU writes in card memory: the lock alone, no
             // upload memory ([`owned_upload_mapped`]).
             let mapped_first = (first && copy.writes_in().is_some())
-                .then(|| OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+                .then(sends_lock);
             let sends = if first && mapped_first.is_none() && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
@@ -6227,5 +6349,85 @@ mod retire_tests {
         assert!(!dropped.load(Ordering::SeqCst), "replaced shadow must not drop inline under BUFFERS.write()");
         drop(stale);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+}
+
+/// The count of uploads written with the uploads' lock let go
+/// ([`owned_upload_offlock`]), which a taker waits on.
+#[cfg(test)]
+mod offlock_tests {
+    use super::{Copying, CopyingNow};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn a_taking_with_nothing_being_written_does_not_wait() {
+        Copying::default().wait();
+        let c = Arc::new(Copying::default());
+        drop(c.begin());
+        drop(c.begin());
+        c.wait();
+    }
+
+    /// The taker returns only after every write it counted has ended, and
+    /// sees the bytes written.
+    #[test]
+    fn a_taker_waits_for_the_writes_it_took() {
+        let c = Arc::new(Copying::default());
+        let written = Arc::new(AtomicU32::new(0));
+        let guards: Vec<CopyingNow> = (0..4).map(|_| c.begin()).collect();
+        let writers: Vec<_> = guards
+            .into_iter()
+            .enumerate()
+            .map(|(i, guard)| {
+                let written = written.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20 + 10 * i as u64));
+                    written.fetch_add(1, Ordering::Relaxed);
+                    drop(guard);
+                })
+            })
+            .collect();
+        c.wait();
+        assert_eq!(written.load(Ordering::Relaxed), 4);
+        for w in writers {
+            w.join().unwrap();
+        }
+    }
+
+    /// A write that panics still ends its count: the taker is never left
+    /// waiting for good.
+    #[test]
+    fn a_write_that_panics_still_ends() {
+        let c = Arc::new(Copying::default());
+        let guard = c.begin();
+        let writer = std::thread::spawn(move || {
+            let _guard = guard;
+            panic!("a write that fails");
+        });
+        assert!(writer.join().is_err());
+        c.wait();
+    }
+
+    /// A write counted after a taking is the next taking's: the first
+    /// taker does not wait for it.
+    #[test]
+    fn a_taker_does_not_wait_for_a_write_cut_after_it() {
+        let first = Arc::new(Copying::default());
+        let second = Arc::new(Copying::default());
+        let held = second.begin();
+        let done = Arc::new(AtomicBool::new(false));
+        let taker = {
+            let (first, done) = (first.clone(), done.clone());
+            std::thread::spawn(move || {
+                first.wait();
+                done.store(true, Ordering::Release);
+            })
+        };
+        taker.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+        drop(held);
+        second.wait();
     }
 }

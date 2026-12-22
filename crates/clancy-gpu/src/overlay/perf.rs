@@ -1,6 +1,6 @@
-//! The performance panel, in a corner of the output: the title's frame rate and frame time over
-//! the last second (with the rate frame generation presents at, while it runs, in brackets after
-//! the title's) and a graph of the last frames' times, the same pair for the slowest hundredth and
+//! The performance panel, in a corner of the output: the frame rate large and the title's frame
+//! time over the last second (while frame generation runs the large rate is what the screen shows,
+//! with the title's own beside it, small: [`headline`]) and a graph of the last frames' times, the same pair for the slowest hundredth and
 //! thousandth of the last minute's frames and for its longest frame, how busy the card is and what
 //! a frame copies, the process's and the card's memory (the card's as use / the limit of the kept
 //! textures / budget), what of the card's memory each of the layer's pools holds
@@ -197,6 +197,132 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     }
 }
 
+/// How the pictures the screen shows are counted while frame generation runs, by what presents
+/// them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Counted {
+    /// The generator presents the generated pictures itself (Streamline's, Intel's swap chain): the
+    /// layer's presents are the title's and each of the title's frames shows `each` pictures.
+    TitleTimesEach,
+    /// AMD's swap chain: the layer presents only the title's pictures and the swap chain adds the
+    /// generated ones, so the layer's presents times `each`.
+    PresentsTimesEach,
+    /// The layer presents every picture (NVIDIA's generation, MVFG, DittoSR, FSR without AMD's swap
+    /// chain): its presents are the pictures shown.
+    Presents,
+}
+
+impl Counted {
+    /// How the pictures are counted where `streamline` is whether the generator presents the
+    /// generated frames itself ([`generation`]'s last figure) and `amd_swap_chain` whether FSR runs
+    /// on AMD's swap chain.
+    pub(super) fn of(streamline: bool, amd_swap_chain: bool) -> Counted {
+        if streamline {
+            Counted::TitleTimesEach
+        } else if amd_swap_chain {
+            Counted::PresentsTimesEach
+        } else {
+            Counted::Presents
+        }
+    }
+
+    /// [`Counted::of`] for the generator that runs now.
+    pub(super) fn now(streamline: bool) -> Counted {
+        let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
+        Counted::of(streamline, amd)
+    }
+}
+
+/// The pictures a second the screen shows while frame generation runs (`each` of them for each of
+/// the title's frames, [`generation`]'s first figure): from the title's frames a second (`game`) or
+/// the layer's presents a second (`presented`), as `how` counts them; `None` while no generation
+/// runs or the count needed is not there yet.
+pub(super) fn shown_rate(how: Counted, each: u32, game: Option<f64>, presented: Option<f64>) -> Option<f64> {
+    if each < 2 {
+        return None;
+    }
+    match how {
+        Counted::TitleTimesEach => game.map(|rate| rate * f64::from(each)),
+        Counted::PresentsTimesEach => presented.map(|rate| rate * f64::from(each)),
+        Counted::Presents => presented,
+    }
+}
+
+/// What the large number of the panels is while frame generation runs
+/// (`CLANCY_PERF_OVERLAY_BIG`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Big {
+    /// The pictures the screen shows, generated ones included; the title's own rate is the small
+    /// figure beside it.
+    Shown,
+    /// The title's own rate, with the pictures shown small beside it (before frame generation
+    /// turned the large number to what the screen shows).
+    Game,
+}
+
+/// [`big`] for the variable's value: `game` (case and surrounding spaces ignored) keeps the
+/// title's rate large; anything else, or none, is the pictures shown.
+fn big_for(value: Option<&str>) -> Big {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("game") => Big::Game,
+        _ => Big::Shown,
+    }
+}
+
+/// What the large number is while frame generation runs: `CLANCY_PERF_OVERLAY_BIG`, read once.
+pub(super) fn big() -> Big {
+    static BIG: std::sync::OnceLock<Big> = std::sync::OnceLock::new();
+    *BIG.get_or_init(|| big_for(std::env::var("CLANCY_PERF_OVERLAY_BIG").ok().as_deref()))
+}
+
+/// The small figure beside the large number while frame generation runs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Small {
+    /// The title's own rate, without the generated pictures.
+    Game(f64),
+    /// The pictures the screen shows ([`Big::Game`]).
+    Shown(f64),
+}
+
+impl Small {
+    /// The figure with its label as the cards' outline says it ("GAME 72", "FG 144").
+    pub(super) fn pill(self) -> String {
+        match self {
+            Small::Game(rate) => format!("{} {rate:.0}", clancy_core::i18n::text("perf.game_rate").to_uppercase()),
+            Small::Shown(rate) => format!("FG {rate:.0}"),
+        }
+    }
+
+    /// The figure as the text panel puts it in brackets after the large number.
+    pub(super) fn bracketed(self) -> String {
+        match self {
+            Small::Game(rate) => format!("({} {rate:.0})", clancy_core::i18n::text("perf.game_rate")),
+            Small::Shown(rate) => format!("({rate:.0})"),
+        }
+    }
+}
+
+/// The large number of the panels and the small one beside it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Headline {
+    pub big: f64,
+    pub small: Option<Small>,
+}
+
+/// The panels' two rates: `game` is the title's own frame rate and `shown` the pictures a second
+/// the screen shows while frame generation runs (`None`: none runs). Without generation the large
+/// number is the title's and there is no small one. With it, the large one is what the screen
+/// shows (never below the title's: a count taken over another while than the title's must not
+/// show the generated pictures as fewer than the title's own), with the title's rate small beside
+/// it; `big` set to [`Big::Game`] puts them the other way round.
+pub(super) fn headline(game: f64, shown: Option<f64>, big: Big) -> Headline {
+    match (shown, big) {
+        (None, _) => Headline { big: game, small: None },
+        (Some(shown), Big::Shown) => Headline { big: shown.max(game), small: Some(Small::Game(game)) },
+        (Some(shown), Big::Game) => Headline { big: game, small: Some(Small::Shown(shown)) },
+    }
+}
+
 /// A size as 16 bits of width over 16 of height (a side of up to 65,535).
 fn pack([width, height]: [u32; 2]) -> u64 {
     (u64::from(width.min(0xFFFF)) << 16) | u64::from(height.min(0xFFFF))
@@ -292,7 +418,8 @@ pub(super) struct Figures {
     /// The title's rate and frame time over the last second (none before a
     /// frame counts).
     pub rate: Option<(f32, f32)>,
-    /// The frames a second the swap chain shows while frame generation runs.
+    /// The frames a second the screen shows while frame generation runs ([`shown_rate`]); the
+    /// panels' large number then ([`headline`]).
     pub shown: Option<f64>,
     /// The last frames' times, oldest first, and how many the graph has room for.
     pub times: Vec<f32>,
@@ -470,6 +597,103 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn without_frame_generation_the_large_number_is_the_games_and_nothing_is_small() {
+    for big in [Big::Shown, Big::Game] {
+        assert_eq!(headline(72.4, None, big), Headline { big: 72.4, small: None });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn with_frame_generation_the_large_number_is_what_the_screen_shows_and_the_games_is_small() {
+    let h = headline(72.4, Some(144.6), Big::Shown);
+    assert_eq!(h, Headline { big: 144.6, small: Some(Small::Game(72.4)) });
+    // Rounded as the panels print them: 145 large over the game's 72.
+    assert_eq!(format!("{:.0}", h.big), "145");
+    let pill = h.small.expect("a small figure").pill();
+    assert!(pill.starts_with(&clancy_core::i18n::text("perf.game_rate").to_uppercase()), "{pill}");
+    assert!(pill.ends_with(" 72"), "{pill}");
+    let bracketed = h.small.expect("a small figure").bracketed();
+    assert!(bracketed.starts_with('(') && bracketed.ends_with(" 72)"), "{bracketed}");
+}
+
+#[cfg(test)]
+#[test]
+fn a_shown_count_under_the_games_does_not_turn_the_large_number_down() {
+    // (Counts over different whiles, at a switch of the generator: the large number holds at the
+    // title's rate rather than showing the generated pictures as fewer.)
+    assert_eq!(headline(72.0, Some(70.0), Big::Shown), Headline { big: 72.0, small: Some(Small::Game(72.0)) });
+    assert_eq!(headline(72.0, Some(f64::NAN), Big::Shown).big, 72.0);
+}
+
+#[cfg(test)]
+#[test]
+fn the_games_rate_stays_large_where_the_variable_says_so() {
+    let h = headline(72.4, Some(144.6), Big::Game);
+    assert_eq!(h, Headline { big: 72.4, small: Some(Small::Shown(144.6)) });
+    assert_eq!(h.small.expect("a small figure").pill(), "FG 145");
+    assert_eq!(h.small.expect("a small figure").bracketed(), "(145)");
+}
+
+#[cfg(test)]
+#[test]
+fn the_large_number_variable_takes_game_and_nothing_else() {
+    assert_eq!(big_for(None), Big::Shown);
+    assert_eq!(big_for(Some("")), Big::Shown);
+    assert_eq!(big_for(Some("shown")), Big::Shown);
+    assert_eq!(big_for(Some("1")), Big::Shown);
+    assert_eq!(big_for(Some("game")), Big::Game);
+    assert_eq!(big_for(Some("  GAME ")), Big::Game);
+}
+
+#[cfg(test)]
+#[test]
+fn the_pictures_shown_are_counted_as_each_generator_presents_them() {
+    // Streamline's DLSS-G (3x at 60 fps) and Intel's swap chain (4x at 50) present the generated
+    // pictures themselves: the title's frames times what each shows.
+    assert_eq!(Counted::of(true, false), Counted::TitleTimesEach);
+    assert_eq!(shown_rate(Counted::TitleTimesEach, 3, Some(60.0), Some(60.0)), Some(180.0));
+    assert_eq!(shown_rate(Counted::TitleTimesEach, 4, Some(50.0), None), Some(200.0));
+    assert_eq!(shown_rate(Counted::TitleTimesEach, 4, None, Some(50.0)), None);
+    // AMD's swap chain: the layer presents the title's pictures only.
+    assert_eq!(Counted::of(false, true), Counted::PresentsTimesEach);
+    assert_eq!(shown_rate(Counted::PresentsTimesEach, 2, Some(70.0), Some(72.0)), Some(144.0));
+    assert_eq!(shown_rate(Counted::PresentsTimesEach, 2, Some(70.0), None), None);
+    // NVIDIA's generation, MVFG, DittoSR and FSR off AMD's swap chain: the layer presents every
+    // picture, so its presents are the pictures shown (more than the title's frames).
+    assert_eq!(Counted::of(false, false), Counted::Presents);
+    assert_eq!(shown_rate(Counted::Presents, 2, Some(72.0), Some(144.0)), Some(144.0));
+    assert_eq!(shown_rate(Counted::Presents, 6, Some(40.0), Some(240.0)), Some(240.0));
+    assert_eq!(shown_rate(Counted::Presents, 2, Some(72.0), None), None);
+    // Streamline presenting the generated frames wins over AMD's swap chain being there.
+    assert_eq!(Counted::of(true, true), Counted::TitleTimesEach);
+    // No generation (nothing generated to each of the title's, or only the title's own): no count.
+    for how in [Counted::TitleTimesEach, Counted::PresentsTimesEach, Counted::Presents] {
+        assert_eq!(shown_rate(how, 0, Some(72.0), Some(72.0)), None);
+        assert_eq!(shown_rate(how, 1, Some(72.0), Some(72.0)), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_counted_generator_gives_a_large_number_over_the_games() {
+    // Each generator's count, through the choice of the large number: the large figure is the
+    // pictures shown and the small the title's own.
+    for (how, each, game, presented, shown) in [
+        (Counted::TitleTimesEach, 2, 60.0, 60.0, 120.0),
+        (Counted::TitleTimesEach, 4, 50.0, 50.0, 200.0),
+        (Counted::PresentsTimesEach, 2, 70.0, 70.0, 140.0),
+        (Counted::Presents, 3, 48.0, 144.0, 144.0),
+    ] {
+        let rate = shown_rate(how, each, Some(game), Some(presented));
+        assert_eq!(rate, Some(shown), "{how:?}");
+        let h = headline(game, rate, Big::Shown);
+        assert_eq!((h.big, h.small), (shown, Some(Small::Game(game))), "{how:?}");
+    }
+}
+
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
@@ -627,7 +851,7 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
-    /// The rate frame generation presents at, in the head.
+    /// The small rate beside the large one while frame generation runs, in the head.
     const GENERATED: [u8; 3] = [132, 204, 148];
 
     /// The card's memory by the layer's pools, under the `VRAM` row: a bar
@@ -667,22 +891,18 @@ mod sampler {
                 (n, sum) = (n + 1, sum + ms);
             }
             let (each, generator, _, streamline) = super::generation();
-            let shown = if streamline {
-                // (Streamline presents the generated frames itself: the title's rate times them.)
-                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
-            } else {
-                match (self.presents.front(), self.presents.back()) {
-                    (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                        let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                        // Under AMD's swap chain only the title's own pictures are presented by
-                        // the layer; the swap chain shows the generated ones besides
-                        // (`crate::fsrfg::proxy`).
-                        let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
-                        Some(if amd { rate * f64::from(each) } else { rate })
-                    }
-                    _ => None,
+            // The pictures the screen shows: counted from the title's frames where the generator
+            // presents the generated ones itself (Streamline's, Intel's), from the layer's presents
+            // elsewhere; under AMD's swap chain only the title's pictures are presented by the
+            // layer and the swap chain shows the generated ones besides (`crate::fsrfg::proxy`).
+            let game = (n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum));
+            let presented = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 => {
+                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
                 }
+                _ => None,
             };
+            let shown = super::shown_rate(super::Counted::now(streamline), each, game, presented);
             let text = clancy_core::i18n::text;
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             // What the picture is: the size the game renders at (while DLSS
@@ -742,19 +962,20 @@ mod sampler {
 
     /// The medium panel as text (`CLANCY_PERF_OVERLAY_STYLE=classic`).
     fn text_panel(f: &Figures) -> Panel {
-        // The title's frames: the last second's rate, large, and its frame
-        // time; after the rate, in brackets, what the swap chain was given
-        // while frame generation runs.
+        // The last second's rate, large, and the title's frame time; while
+        // frame generation runs the large rate is what the screen shows and
+        // the title's own follows it in brackets ([`headline`]).
         let longest = f.times.iter().copied().fold(0.0f32, f32::max);
         let mut head = Vec::new();
         if let Some((fps, ms)) = f.rate {
-            let rate = format!("{fps:.0}");
+            let figures = super::headline(f64::from(fps), f.shown, super::big());
+            let rate = format!("{:.0}", figures.big);
             let mut after = rate.chars().count() as u16 * 2 + 1;
             head.push(span(0, rate, Tone::Heading));
-            if let Some(shown) = f.shown {
-                let shown = format!("({shown:.0})");
-                let width = shown.chars().count() as u16;
-                head.push(span(after, shown, Tone::Rgb(GENERATED)));
+            if let Some(small) = figures.small {
+                let small = small.bracketed();
+                let width = clancy_core::i18n::display_width(&small) as u16;
+                head.push(span(after, small, Tone::Rgb(GENERATED)));
                 after += width + 1;
             }
             head.push(span(after, "fps", Tone::Dim));

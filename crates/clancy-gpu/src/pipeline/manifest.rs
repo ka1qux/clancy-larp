@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 248] = [
+const RUNTIME_ONLY: [&str; 286] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -133,6 +133,8 @@ const RUNTIME_ONLY: [&str; 248] = [
     // the run (`clancy_loader` `entity_test`): CPU code, never a pipeline.
     "CLANCY_ENTITY_FAULT",
     "CLANCY_EVEN_PACING",
+    // How the title's frames are paced (`crate::frame`): waits on its thread, no pipeline.
+    "CLANCY_PACING",
     "CLANCY_FSR_VERSION",
     // FSR 4's model (`crate::fsr4model`): which provider AMD's upscaler library runs, no pipeline of the layer's.
     "CLANCY_FSR4_MODEL",
@@ -187,6 +189,7 @@ const RUNTIME_ONLY: [&str; 248] = [
     "CLANCY_MOUSE_CAMERA",
     "CLANCY_KEYBOARD_DRIVING",
     "CLANCY_FLIGHT_MOUSE",
+    "CLANCY_WHEEL_MENU_KEYS",
     "CLANCY_VEHICLE_AUTO_CENTER",
     // The water disturbers' order (`clancy_hle::water_order`): hooks on the
     // title's CPU code that order its disturber records and count reads. It
@@ -211,9 +214,15 @@ const RUNTIME_ONLY: [&str; 248] = [
     // How much is kept for speed while Windows' commit headroom is low
     // (`crate::lowram`): what is kept, not how a pipeline is made.
     "CLANCY_COMMIT_PRESSURE",
+    // A creation refused for want of memory tried once more after letting go
+    // of what is kept (`crate::oomretry`): what is kept, not how a pipeline is made.
+    "CLANCY_OOM_RETRY",
     // How the medium performance panel is drawn (`crate::overlay::perf`): the
     // panel only.
     "CLANCY_PERF_OVERLAY_STYLE",
+    // What the performance panels' large number is while frame generation runs
+    // (`crate::overlay::perf`): the panel only.
+    "CLANCY_PERF_OVERLAY_BIG",
     // The host's own fast paths and their A/B switches: how descriptor slots
     // are locked (`descriptor::host`'s stripes), the per-list memo of shadow
     // copies, the copy batching, view mirroring, list reuse, held-object
@@ -532,6 +541,16 @@ const RUNTIME_ONLY: [&str; 248] = [
     // Which stops of the title's own it goes on from (`apps/clancy` `title_stops`): the
     // title's CPU code, not a pipeline.
     "CLANCY_SKIP_TITLE_STOPS",
+    // The batch contexts of the title's frame jobs and the wait for a free one (`apps/clancy`
+    // `job_contexts`, `clancy_loader::wait_for_job_contexts`): the title's CPU jobs, not a pipeline.
+    "CLANCY_JOB_CONTEXTS",
+    "CLANCY_JOB_CONTEXT_WAIT",
+    // Whether a push onto the title's full ring of render-phase jobs waits for room (`apps/clancy`
+    // `phase_room`): which thread records a phase and when, not how.
+    "CLANCY_PHASE_QUEUE_WAIT",
+    // Whether a put into a queue of the title yields its core while it waits for its turn
+    // (`apps/clancy` `queue_put`): the title's CPU code, not a pipeline.
+    "CLANCY_QUEUE_PUT_YIELD",
     // Whether a submission waits for fewer lists in the air without the submission lock
     // (`crate::perf_flags`): how submissions wait, not a pipeline.
     "CLANCY_MOST_WAIT_UNLOCKED",
@@ -558,6 +577,8 @@ const RUNTIME_ONLY: [&str; 248] = [
     "CLANCY_GLOBAL_TABLE_LOCKS",
     "CLANCY_RT_LIVE_PAGES",
     "CLANCY_BUFOBJ_PAGES",
+    // How many calls a submission's lists go to the queue in (`crate::host` `Host::submit`).
+    "CLANCY_SUBMIT_MERGE",
     "CLANCY_CPU_COUNTS",
     "CLANCY_AB",
     // The variables below are the menu's options and the launcher's choices. What the title
@@ -592,6 +613,7 @@ const RUNTIME_ONLY: [&str; 248] = [
     "CLANCY_VSYNC",
     "CLANCY_HUD_PLACEMENT",
     "CLANCY_HUD_SCALE",
+    "CLANCY_UW_MENUS",
     // NVIDIA's latency markers and its frame warp (`crate::reflex`, `crate::latewarp`).
     "CLANCY_REFLEX",
     "CLANCY_REFLEX_WARP",
@@ -601,6 +623,18 @@ const RUNTIME_ONLY: [&str; 248] = [
     "CLANCY_UPSCALER",
     "CLANCY_UPSCALER_SCALE",
     "CLANCY_DLSS_RR",
+    // AMD's denoiser before FSR (`crate::rayregen`): its prepass and its context are the layer's.
+    "CLANCY_FSR_RAY_REGEN",
+    // The neural rendering network before or after FSR (`crate::nrnet`): a library of its own on
+    // the layer's copy of the colour or on FSR's output; no pipeline of the title's.
+    "CLANCY_NEURAL_RENDERING",
+    "CLANCY_NEURAL_RENDERING_AFTER",
+    "CLANCY_DLSS_RR_SHARPEN",
+    // When the idle DLSS super resolution goes under ray reconstruction
+    // (`crate::dlss`): a feature of NGX's, not a pipeline of the title's.
+    "CLANCY_DLSS_SR_BACKOFF",
+    "CLANCY_DLSS_STABILISE",
+    "CLANCY_XESS_JITTER",
     "CLANCY_SHARPENING",
     "CLANCY_EXPOSURE",
     "CLANCY_FRAME_GENERATION",
@@ -620,6 +654,52 @@ const RUNTIME_ONLY: [&str; 248] = [
     // Whether the listed graphics pipelines stay resident from the menu on (`super::make`), as
     // `CLANCY_KEEP_GRAPHICS_PIPELINES`.
     "CLANCY_PIPELINES_ALL",
+    // Code of the title's CPU in four hot places (`apps/clancy` `title_spin`) and three guards
+    // of its pools and record sets (`vehicle_pool`, `record_set`, `pool_empty`): processor
+    // code, not a pipeline.
+    "CLANCY_TITLE_SPIN",
+    "CLANCY_VEHICLE_POOL_GUARD",
+    "CLANCY_RECORD_SET_GUARD",
+    "CLANCY_POOL_EMPTY_GUARD",
+    // Whether a mip handle's change is told apart from the changes of buffer memory
+    // (`crate::descriptor::stage::mips_changed`): which staged views are made again, not the
+    // title's pipelines.
+    "CLANCY_MIP_CHANGES_APART",
+    // On a small card, freed copy ranges placed again and geometry in 2 MB chunks (`crate::cardmem`):
+    // memory.
+    "CLANCY_SMALL_CARD_PACK",
+    // Fewer drawn pipelines kept on a small card (`super::created`): memory.
+    "CLANCY_SMALL_CARD_PIPELINES",
+    // The budget by what the card really holds of ours (`crate::cardheld`): memory.
+    "CLANCY_CARD_RESIDENT",
+    // Textures made for placed views let go when the pager unmaps their memory (`crate::resource`):
+    // memory.
+    "CLANCY_PLACED_UNMAP_RELEASE",
+    // The mods loader's order and tries (`apps/clancy/src/mods.rs`).
+    "CLANCY_MODS_LEGACY_ORDER",
+    // Intel's XeSS frame generation, its limit off Intel's cards, its frames' pace and where XeLL waits
+    // (`crate::xefg`): Intel's own shaders and what is shown, not the title's pipelines.
+    "CLANCY_XESS_FG_UNLOCK",
+    "CLANCY_XESS_FG_PACING",
+    "CLANCY_XESS_FG_XELL_TICK",
+    "CLANCY_XESS_FG_STEADY",
+    "CLANCY_XESS_FG_RING2",
+    // The script host of `mods\vise` started before the title (`apps/clancy/src/script_host.rs`):
+    // a mod, not a pipeline.
+    "CLANCY_VISE",
+    // The console instructions replaced where they first fault (`clancy_loader::console_patch`):
+    // the title's processor code, not its pipelines.
+    "CLANCY_CONSOLE_INSN_PATCH",
+    // Whether the title's cache write-back loop runs after its range is heard (`apps/clancy`
+    // `heap_events`): no byte of any buffer follows.
+    "CLANCY_SKIP_TITLE_CLWB",
+    // How a piece's system copy is read on its way up (`crate::pieces`): the same bytes.
+    "CLANCY_PIECES_READ_IN_PLACE",
+    // Which lock a close's title bytes are read under (`crate::shadow`): the same bytes on the card.
+    "CLANCY_UPLOAD_COPY_OFFLOCK",
+    // When a pipeline is asked of the workers, at its bind or at its draw (`super::make`): the same
+    // pipeline, made from the same description.
+    "CLANCY_PIPELINE_ASK_AHEAD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -634,7 +714,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
 /// `CLANCY_GAME_DIR`, the title itself. The measuring files too (`CLANCY_METRICS`, the card
 /// times' CSVs): a run that records them (the launcher's box names the file by the hour, and
 /// `clancy benchmark` sets them all) kept no manifest for the next plain run.
-const PLACES: [&str; 15] = [
+const PLACES: [&str; 16] = [
     "CLANCY_METRICS",
     "CLANCY_CARD_TIMES_CSV",
     "CLANCY_CARD_PHASES_CSV",
@@ -646,6 +726,7 @@ const PLACES: [&str; 15] = [
     "CLANCY_DLSS_PATH",
     "CLANCY_FSR_PATH",
     "CLANCY_DITTOSR_PATH",
+    "CLANCY_XESS_PATH",
     "CLANCY_STREAMLINE_DIR",
     "CLANCY_SDL_PATH",
     "CLANCY_MFG_UNLOCKER_DLL",
@@ -1630,6 +1711,7 @@ mod tests {
             ("CLANCY_PROMPTS", "playstation"),
             ("CLANCY_MOUSE_CAMERA", "direct"),
             ("CLANCY_KEYBOARD_DRIVING", "1"),
+            ("CLANCY_WHEEL_MENU_KEYS", "0"),
             ("CLANCY_VEHICLE_AUTO_CENTER", "0"),
         ] {
             let mut recording = base.clone();

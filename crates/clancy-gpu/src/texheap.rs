@@ -379,8 +379,10 @@ pub(crate) fn texture(
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
-    let made = unsafe {
+    // description the caller holds; the out pointers are ours. (Refused for
+    // want of memory: once more after letting go of what is kept,
+    // `crate::oomretry`; the allocator's lock is not held between the two.)
+    let made = crate::oomretry::once_more_hr("a placed texture", 0, || unsafe {
         clancy_d3d12ma_texture(
             allocator.0,
             host.device.as_raw(),
@@ -392,7 +394,7 @@ pub(crate) fn texture(
             &mut how,
             &mut saved,
         )
-    };
+    });
     if made.is_err() || texture.is_null() {
         // D3D12MA answered out of memory on a removed device (#1035): the
         // device's removal reason is asked.

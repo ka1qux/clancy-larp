@@ -175,27 +175,48 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless the heap is still fed after the
+/// announcement and `CLANCY_SKIP_TITLE_CLWB` is on
+/// ([`heapfeed::skip_title_clwb`]): then what the function returns
+/// ([`writeback_result`]) without its loop. Before the table is set, the
+/// function as it was.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
         return original(address, len);
     }
-    if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
-        }
-        let f = &t.frame_heaps;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
-            }
+    let Some((t, image)) = TABLE.get() else {
+        return original(address, len);
+    };
+    if len > 0 {
+        heapfeed::written(address, len, Event::WriteBack);
+    }
+    let f = &t.frame_heaps;
+    for (i, &heap) in f.written_back.iter().enumerate() {
+        // SAFETY: the title's global, eight bytes per heap.
+        let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+        if base != 0 && base == address {
+            MARKS.job_wrote(i, base, address + len);
         }
     }
+    // Asked again after the announcement: one that found the heap cannot
+    // be fed turns the feed off for good, and the loop runs from then on.
+    if heapfeed::skip_title_clwb() && heapfeed::on() {
+        return writeback_result(address, len);
+    }
     original(address, len)
+}
+
+/// What `xmem_cache_writeback_range(address, len)` leaves in `rax`. Its
+/// entry, checked before the detour is placed (`clancy_game::hooks`
+/// `HeapEvents::writeback`, bytes `48 8D 44 0A FF`), is
+/// `lea rax, [rdx + rcx - 1]`, and the loop after it (each 64-byte line
+/// from the address rounded down, `clwb`, up to `rax`) does not write
+/// `rax`: the address of the range's last byte, wrapped as the `lea`
+/// wraps it.
+const fn writeback_result(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -1640,6 +1661,8 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+    // Read now, so the log says it with the hooks.
+    let _ = heapfeed::skip_title_clwb();
 }
 
 #[cfg(test)]
@@ -1668,5 +1691,36 @@ mod record_pool_tests {
         assert!(record_pool_head_empty(0xABC0_0000_0001_FFFF));
         assert!(!record_pool_head_empty(0));
         assert!(!record_pool_head_empty(0x1_FFFE));
+    }
+}
+
+#[cfg(test)]
+mod writeback_tests {
+    use super::writeback_result;
+
+    /// The title's function (1.0.2.1, `+0x4E4B670`, read from its image):
+    /// `lea rax, [rdx + rcx - 1]`; `and rcx, -64`; a 7-byte `nop`;
+    /// `clwb [rcx]`; `add rcx, 64`; `cmp rcx, rax`; `jbe` back to the
+    /// `clwb`; `ret`. Nothing after the `lea` writes `rax`.
+    #[test]
+    fn a_skipped_write_back_returns_what_the_lea_leaves_in_rax() {
+        assert_eq!(writeback_result(0x2_4000_0000, 0x1000), 0x2_4000_0fff);
+        assert_eq!(writeback_result(0x2_4000_003f, 2), 0x2_4000_0040);
+        assert_eq!(writeback_result(0x2_4000_0000, 0x0AE0_0000), 0x2_4ADF_FFFF);
+        // A length of 0 (the loop still writes one line back): the byte
+        // before the address.
+        assert_eq!(writeback_result(0x2_4000_0040, 0), 0x2_4000_003f);
+        // Wrapped as the `lea` wraps, never a panic on a title thread.
+        assert_eq!(writeback_result(0, 0), u64::MAX);
+        assert_eq!(writeback_result(usize::MAX, 2), 0);
+    }
+
+    /// The entry the detour checks is the `lea` whose result is returned.
+    #[test]
+    fn the_checked_entry_is_the_lea_of_the_result() {
+        let e = clancy_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.heap_events)
+            .expect("1.0.2.1 heap events");
+        assert_eq!(e.writeback.entry, &[0x48, 0x8D, 0x44, 0x0A, 0xFF]);
     }
 }
