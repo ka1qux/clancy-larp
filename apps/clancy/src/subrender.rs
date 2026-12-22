@@ -639,6 +639,35 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// ([`unasked`]).
 const SMALL_THREADS: usize = 6;
 
+/// The switch of [`Fit::Weak`]: on by default on a weak processor only
+/// (`clancy_core::processors::on_when_weak`), `0` gives it the small
+/// processor's [`SMALL_THREADS`].
+const WEAK_SWITCH: &str = "CLANCY_WEAK_RECORDERS";
+
+/// The processor, as it bounds the recording threads run unasked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    /// More than twelve logical processors: as many as there are.
+    Large,
+    /// Twelve or fewer: [`SMALL_THREADS`] at most.
+    Small,
+    /// Eight or fewer, with [`WEAK_SWITCH`] on: the title's own [`BUILT`].
+    /// Each thread added takes one of four cores from the title's other
+    /// threads, and the recording waits for those as much as for itself.
+    Weak,
+}
+
+/// [`Fit`] of this process's processors.
+fn fit() -> Fit {
+    if !clancy_core::processors::small() {
+        Fit::Large
+    } else if clancy_core::processors::weak() && clancy_core::processors::on_when_weak(WEAK_SWITCH) {
+        Fit::Weak
+    } else {
+        Fit::Small
+    }
+}
+
 /// The recording threads to run, if more than the build's: what
 /// `CLANCY_SUBRENDER_WORKERS` asks for, else [`unasked`].
 fn asked(most: usize) -> Option<usize> {
@@ -647,13 +676,18 @@ fn asked(most: usize) -> Option<usize> {
         if rdna4 {
             tracing::info!("recording threads: the title's own {BUILT} on an RX 9000 card (more made the towers' lit windows blink at night; CLANCY_SUBRENDER_WORKERS asks for more)");
         }
-        let small = clancy_core::processors::small();
-        let threads = unasked(most, rdna4, small);
-        if small && threads.is_some_and(|n| n < most) {
-            tracing::info!(
+        let fit = fit();
+        let threads = unasked(most, rdna4, fit);
+        match fit {
+            Fit::Weak if !rdna4 && most > BUILT => tracing::info!(
+                "recording threads: the title's own {BUILT} on 8 logical processors or fewer, not {most} \
+                 ({WEAK_SWITCH}=0 gives {SMALL_THREADS}; CLANCY_SUBRENDER_WORKERS asks for more)"
+            ),
+            Fit::Small if threads.is_some_and(|n| n < most) => tracing::info!(
                 "recording threads: {SMALL_THREADS} on 12 logical processors or fewer, not {most} \
                  (CLANCY_SUBRENDER_WORKERS asks for more)"
-            );
+            ),
+            _ => {}
         }
         return threads;
     };
@@ -668,18 +702,21 @@ fn asked(most: usize) -> Option<usize> {
 }
 
 /// The recording threads to run unasked, if more than the build's: `most`,
-/// but [`SMALL_THREADS`] at most on a `small` processor, where each one
-/// more takes a core from the title's other threads; the build's own on an
+/// but [`SMALL_THREADS`] at most on a small processor ([`Fit::Small`]),
+/// where each one more takes a core from the title's other threads, and the
+/// build's own on a weak one ([`Fit::Weak`]); the build's own on an
 /// RX 9000 card (`rdna4`). There the added threads made every lit window
 /// of the towers go dark together for a frame every few seconds at night;
 /// with the title's own five they do not (a player's RX 9060 XT; the same
 /// on RX 9070 XT cards). `CLANCY_SUBRENDER_WORKERS` still asks for more on
 /// either.
-fn unasked(most: usize, rdna4: bool, small: bool) -> Option<usize> {
-    if rdna4 {
-        return None;
-    }
-    let threads = if small { most.min(SMALL_THREADS) } else { most };
+fn unasked(most: usize, rdna4: bool, fit: Fit) -> Option<usize> {
+    let threads = match fit {
+        _ if rdna4 => return None,
+        Fit::Weak => return None,
+        Fit::Small => most.min(SMALL_THREADS),
+        Fit::Large => most,
+    };
     (threads > BUILT).then_some(threads)
 }
 
@@ -849,22 +886,28 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::{BUILT, SMALL_THREADS, unasked};
+    use super::{BUILT, Fit, SMALL_THREADS, unasked};
 
     #[test]
     fn a_small_processor_runs_six_recording_threads_unasked() {
-        assert_eq!(unasked(8, false, true), Some(SMALL_THREADS));
-        assert_eq!(unasked(8, false, false), Some(8));
+        assert_eq!(unasked(8, false, Fit::Small), Some(SMALL_THREADS));
+        assert_eq!(unasked(8, false, Fit::Large), Some(8));
         // Fewer than six to be had: those.
-        assert_eq!(unasked(6, false, true), Some(6));
-        assert_eq!(unasked(BUILT + 1, false, false), Some(BUILT + 1));
+        assert_eq!(unasked(6, false, Fit::Small), Some(6));
+        assert_eq!(unasked(BUILT + 1, false, Fit::Large), Some(BUILT + 1));
+    }
+
+    #[test]
+    fn a_weak_processor_keeps_the_title_s_own_unasked() {
+        assert_eq!(unasked(8, false, Fit::Weak), None);
+        assert_eq!(unasked(BUILT + 1, false, Fit::Weak), None);
     }
 
     #[test]
     fn the_build_s_own_on_an_rx_9000_card_or_with_none_added() {
-        for small in [true, false] {
-            assert_eq!(unasked(8, true, small), None);
-            assert_eq!(unasked(BUILT, false, small), None);
+        for fit in [Fit::Large, Fit::Small, Fit::Weak] {
+            assert_eq!(unasked(8, true, fit), None);
+            assert_eq!(unasked(BUILT, false, fit), None);
         }
     }
 }
