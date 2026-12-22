@@ -1154,7 +1154,8 @@ chosen on an AMD RX 7000 or RX 9000 card, not in Clancy's zip nor in this
 repository, and loaded by CLANCY_NEURAL_RENDERING only at its pinned SHA-256:
 the neural rendering library of vodka-rdna (https://github.com/VGLALALA/
 vodka-rdna, release v1.4.2, vodka-nr-win64.zip, by VGLALALA,
-GPL-3.0-or-later; its source is native/nr of that tree), built over
+GPL-3.0-or-later; its source is native/nr of that tree; installed as
+bin\nr\neural_amd.dll, which is that release's nr\vodka_nr.dll renamed), built over
 DLSSNR-AMD (https://gitlab.com/mochizuki0323/DLSSNR-AMD, by mochizuki0323,
 MIT) and the components its licences folder lists. The network it runs is
 NVIDIA's: no part of it is in that release or here; the launcher makes the
