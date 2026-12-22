@@ -475,6 +475,7 @@
         "perf.fan": "ventoinha",
         "perf.frame_gen": "geração de quadros",
         "perf.game_own": "o do jogo",
+        "perf.game_rate": "jogo",
         "perf.heaps_free": "espaço livre dos heaps",
         "perf.longest": "mais longo",
         "perf.output": "saída",
