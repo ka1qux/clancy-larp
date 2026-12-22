@@ -625,7 +625,78 @@ fn weather_recorded(data: &Path, key: &str) -> Option<String> {
 }
 
 fn record_weather(data: &Path, key: &'static str, value: &str) -> std::io::Result<()> {
-    set_ini_values(&data.join(WEATHER_RECORD), &vec![(key, value.to_owned())])
+    with_weather_record_locked(data, |text| Some(crate::options::with_value(text, key, value)))
+}
+
+/// The lock of [`WEATHER_RECORD`], beside it: its handle, held with no sharing, is the lock (the
+/// file itself stays; neither the launcher nor the runtime removes it). The runtime takes the same.
+const WEATHER_LOCK: &str = "launcher_weather.ini.lock";
+/// The record written whole here first, then renamed over it (the runtime's name too).
+const WEATHER_NEW: &str = "launcher_weather.ini.new";
+/// How many times the lock is tried, 50 ms apart (10 s), before giving up without writing.
+const WEATHER_LOCK_TRIES: u32 = 200;
+
+/// [`WEATHER_RECORD`] in `data` changed under its lock, as the runtime changes it: the lock taken
+/// (waited for while another program holds it, [`WEATHER_LOCK_TRIES`] times), the record read again
+/// then (absent: empty), `change` given that text (its new text, or `None` to leave it), the new text
+/// written to [`WEATHER_NEW`] and renamed over the record; nothing written where it would not change
+/// (a file made read-only by hand stays). The lock let go, its file left. May wait up to 10 s.
+fn with_weather_record_locked(data: &Path, change: impl FnOnce(&str) -> Option<String>) -> std::io::Result<()> {
+    with_weather_record_locked_for(data, WEATHER_LOCK_TRIES, change)
+}
+
+fn with_weather_record_locked_for(data: &Path, tries: u32, change: impl FnOnce(&str) -> Option<String>) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::create_dir_all(data)?;
+    let lock = data.join(WEATHER_LOCK);
+    let mut tried = 0;
+    let _held = loop {
+        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&lock) {
+            Ok(f) => break f,
+            // Held by another program (sharing, lock, access): tried again 50 ms later.
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33 | 5)) => {
+                tried += 1;
+                if tried >= tries {
+                    return Err(std::io::Error::other(format!("{} held by another program for {} s", lock.display(), u64::from(tries) * 50 / 1000)));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let path = data.join(WEATHER_RECORD);
+    let old = crate::options::read_text(&path);
+    let Some(new) = change(&old) else { return Ok(()) };
+    if new == old {
+        return Ok(());
+    }
+    let tmp = data.join(WEATHER_NEW);
+    let written = std::fs::write(&tmp, new.as_bytes()).and_then(|()| std::fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Where the saves of before the weather fix were copied (`at`, or `none`), recorded under the lock:
+/// the first to record it wins. Where the runtime (or another launcher) recorded it meanwhile, this
+/// copy (`kept`) is taken away and it is a success: the saves are kept. A failure takes it away too.
+fn record_saves_kept(data: &Path, at: &str, kept: Option<&Path>) -> std::io::Result<()> {
+    let mut lost = false;
+    let result = with_weather_record_locked(data, |text| {
+        if crate::options::value_in(text, SAVES_KEPT).is_some_and(|v| !v.is_empty()) {
+            lost = true;
+            None
+        } else {
+            Some(crate::options::with_value(text, SAVES_KEPT, at))
+        }
+    });
+    if (lost || result.is_err())
+        && let Some(k) = kept
+    {
+        let _ = std::fs::remove_dir_all(k);
+    }
+    result
 }
 
 /// The title's data folder, where its id is known.
@@ -814,23 +885,20 @@ pub fn keep_saves_before_weather(s: &Settings, layer: &Layer, stamp: &str) -> Re
         return Ok(());
     }
     let failed = |e: std::io::Error| NoWeather::NotCopied(e.to_string());
+    // Copied first, out of the record's lock (as the runtime does); then recorded under it.
     let kept = backup_before_weather(&data, &layer.home.join("backups"), stamp).map_err(failed)?;
     let at = kept.as_ref().map_or_else(|| "none".to_owned(), |k| k.display().to_string());
-    record_weather(&data, SAVES_KEPT, &at).map_err(|e| {
-        // Not recorded, it would be copied again at each Play: taken away.
-        if let Some(k) = &kept {
-            let _ = std::fs::remove_dir_all(k);
-        }
-        failed(e)
-    })
+    // Not recorded, it would be copied again at each Play: taken away ([`record_saves_kept`]).
+    record_saves_kept(&data, &at, kept.as_deref()).map_err(failed)
 }
 
 /// Other saves about to be put in the title's data folder: copied too before a game with the weather
 /// fix. Said before they are: a change cut short has changed them too.
 pub fn weather_saves_changing(data: &Path) {
-    if weather_recorded(data, SAVES_KEPT).is_some() {
-        let _ = record_weather(data, SAVES_KEPT, "");
-    }
+    // Emptied under the lock, where it has a value (read again there): the one write that may replace one.
+    let _ = with_weather_record_locked(data, |text| {
+        crate::options::value_in(text, SAVES_KEPT).filter(|v| !v.is_empty()).map(|_| crate::options::with_value(text, SAVES_KEPT, ""))
+    });
 }
 
 /// [`weather_saves_changing`] for every title of the data folder `all`.
@@ -2227,6 +2295,139 @@ mod tests {
         assert!(s.get("effects_version").is_empty());
         // A new install has the version: nothing done.
         assert_eq!(Settings::default().get("effects_version"), crate::settings::EFFECTS_VERSION);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn weather_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("clancy-weather-lock-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn hold_lock(data: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(data.join(WEATHER_LOCK)).unwrap()
+    }
+
+    /// A live lock (another program holds it): the write waits, then gives up without writing; the
+    /// record as it was, no `.new` left.
+    #[test]
+    fn a_held_weather_lock_is_waited_for_then_nothing_is_written() {
+        let d = weather_dir("held");
+        std::fs::write(d.join(WEATHER_RECORD), "turned_on = 1\r\n").unwrap();
+        let held = hold_lock(&d);
+        let r = with_weather_record_locked_for(&d, 3, |t| Some(crate::options::with_value(t, SAVES_KEPT, "x")));
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("held by another program")), "{r:?}");
+        assert_eq!(std::fs::read_to_string(d.join(WEATHER_RECORD)).unwrap(), "turned_on = 1\r\n");
+        assert!(!d.join(WEATHER_NEW).exists());
+        drop(held);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The lock let go while it waits: written then.
+    #[test]
+    fn a_weather_lock_let_go_while_waiting_is_taken() {
+        let d = weather_dir("let-go");
+        let held = hold_lock(&d);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(held);
+        });
+        record_weather(&d, TURNED_ON, "1").unwrap();
+        t.join().unwrap();
+        assert_eq!(weather_recorded(&d, TURNED_ON).as_deref(), Some("1"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// No lock file yet (made, and left), or one left by a program gone (not held: taken at once).
+    #[test]
+    fn a_weather_lock_file_left_or_missing_is_taken_and_stays() {
+        let d = weather_dir("left");
+        assert!(!d.join(WEATHER_LOCK).exists());
+        record_weather(&d, TURNED_ON, "1").unwrap();
+        assert!(d.join(WEATHER_LOCK).exists(), "the lock's file stays");
+        assert!(!d.join(WEATHER_NEW).exists());
+        // Left there by a program that let go of it: nothing to wait for.
+        let at = std::time::Instant::now();
+        record_weather(&d, TURNED_ON, "0").unwrap();
+        assert!(at.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(weather_recorded(&d, TURNED_ON).as_deref(), Some("0"));
+        assert!(d.join(WEATHER_LOCK).exists() && !d.join(WEATHER_NEW).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Read again under the lock: a key the other side wrote meanwhile stays, each way.
+    #[test]
+    fn the_weather_record_is_read_again_under_its_lock() {
+        let d = weather_dir("reread");
+        let _ = crate::options::read_text(&d.join(WEATHER_RECORD));
+        std::fs::write(d.join(WEATHER_RECORD), "saves_kept = X\r\n").unwrap();
+        record_weather(&d, TURNED_ON, "1").unwrap();
+        assert_eq!((weather_recorded(&d, SAVES_KEPT).as_deref(), weather_recorded(&d, TURNED_ON).as_deref()), (Some("X"), Some("1")));
+        std::fs::write(d.join(WEATHER_RECORD), "turned_on = 0\r\n").unwrap();
+        record_saves_kept(&d, "Y", None).unwrap();
+        assert_eq!((weather_recorded(&d, SAVES_KEPT).as_deref(), weather_recorded(&d, TURNED_ON).as_deref()), (Some("Y"), Some("0")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The first to record where the saves were copied wins: a copy made meanwhile is taken away, and
+    /// it is a success.
+    #[test]
+    fn the_first_copy_of_the_saves_recorded_wins() {
+        let d = weather_dir("first");
+        let first = r"C:\x\backups\before-weather-fix-1";
+        std::fs::write(d.join(WEATHER_RECORD), format!("turned_on = 1\r\nsaves_kept = {first}\r\n")).unwrap();
+        let mine = d.join("before-weather-fix-2");
+        std::fs::create_dir_all(mine.join("saves")).unwrap();
+        record_saves_kept(&d, &mine.display().to_string(), Some(&mine)).unwrap();
+        assert_eq!(weather_recorded(&d, SAVES_KEPT).as_deref(), Some(first));
+        assert!(!mine.exists(), "the second copy taken away");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Emptied before other saves come in: the value gone, the other lines kept; nothing written where
+    /// it is empty already.
+    #[test]
+    fn the_saves_copy_is_forgotten_before_other_saves_come_in() {
+        let d = weather_dir("empty");
+        std::fs::write(d.join(WEATHER_RECORD), "turned_on = 1\r\nsaves_kept = C:\\x\r\n").unwrap();
+        weather_saves_changing(&d);
+        let text = std::fs::read_to_string(d.join(WEATHER_RECORD)).unwrap();
+        assert_eq!(text, "turned_on = 1\r\nsaves_kept = \r\n");
+        assert_eq!(weather_recorded(&d, SAVES_KEPT), None);
+        assert!(d.join(WEATHER_LOCK).exists() && !d.join(WEATHER_NEW).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The runtime's text and the launcher's read the same: a key's last line, `key = value`, CRLF.
+    #[test]
+    fn the_weather_record_reads_the_same_from_both_sides() {
+        // As the runtime writes it: the launcher's lines kept, its saves_kept one line at the end.
+        let runtime = "turned_on = 1\r\nsaves_kept = C:\\b\\before-weather-fix-3\r\n";
+        assert_eq!(crate::options::value_in(runtime, TURNED_ON).as_deref(), Some("1"));
+        assert_eq!(crate::options::value_in(runtime, SAVES_KEPT).as_deref(), Some(r"C:\b\before-weather-fix-3"));
+        // As the launcher writes it: the last line of the key replaced, an earlier one tolerated.
+        let launcher = crate::options::with_value("saves_kept = old\r\nturned_on = 1\r\nsaves_kept = C:\\a\r\n", SAVES_KEPT, "none");
+        assert_eq!(launcher, "saves_kept = old\r\nturned_on = 1\r\nsaves_kept = none\r\n");
+        assert_eq!(crate::options::value_in(&launcher, SAVES_KEPT).as_deref(), Some("none"));
+    }
+
+    /// No change, no write: a read-only record with the same value is left as it is, and it is fine.
+    #[test]
+    fn a_weather_record_that_would_not_change_is_not_written() {
+        let d = weather_dir("same");
+        let path = d.join(WEATHER_RECORD);
+        std::fs::write(&path, "turned_on = 1\r\n").unwrap();
+        let mut p = std::fs::metadata(&path).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&path, p.clone()).unwrap();
+        record_weather(&d, TURNED_ON, "1").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "turned_on = 1\r\n");
+        assert!(!d.join(WEATHER_NEW).exists());
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        std::fs::set_permissions(&path, p).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

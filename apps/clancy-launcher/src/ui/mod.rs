@@ -2723,8 +2723,12 @@ impl App {
             }
         }
         // The saves of before the weather fix, copied once; without that copy this game goes without it
-        // (the choice stays, and the next PLAY tries again).
-        let without = match play::keep_saves_before_weather(&self.s, &layer, &paths::stamp_now()) {
+        // (the choice stays, and the next PLAY tries again). Never with this folder's game open: then the
+        // runtime copies them, holding the saves (the launcher cannot); the record's lock is held only
+        // by a running game, so its wait (up to 10 s) is not met here.
+        let open = !paths::game_processes_of(&layer.exe).is_empty();
+        let kept = if open { Ok(()) } else { play::keep_saves_before_weather(&self.s, &layer, &paths::stamp_now()) };
+        let without = match kept {
             Ok(()) => None,
             Err(play::NoWeather::NotCopied(e)) => Some(fmt(self.t("m_weather_off"), &[&e])),
             // Said once a session: it is so at every PLAY.
