@@ -513,8 +513,8 @@ pub fn pass_states_may_remake() -> bool {
 /// path of the title's, and a change of size other targets: both take the
 /// reset.
 ///
-/// A change to or from XeSS takes the reset too: its render sizes are taken
-/// up to the next grid line, not the nearest ([`render_size`]).
+/// A change to or from XeSS takes the reset too: under it a side under a
+/// third of the output's is taken to the next grid line ([`render_size`]).
 fn in_place(taken: u64, asked: u64) -> bool {
     let layer = |u: u32| matches!(u, DLSS | FSR | DITTO);
     taken != NOT_TAKEN
@@ -874,18 +874,12 @@ fn size_at(width: i32, height: i32, scale: f64) -> (i32, i32) {
     (side(width), side(height))
 }
 
-/// [`size_at`] for XeSS: each side to the next line of the grid at or past
-/// `scale` of the output's (not the nearest), so that a third of the output
-/// is never read as less, which XeSS does not take.
+/// [`size_at`] for XeSS, which takes no side under a third of the output's:
+/// a side the nearest grid line puts under it goes to the first line past it.
 fn size_up_to(width: i32, height: i32, scale: f64) -> (i32, i32) {
-    if scale >= 1.0 {
-        return (width.max(1), height.max(1));
-    }
-    let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) - 1e-9).ceil() as i32;
-        lines.min(output / GRID).max(1) * GRID
-    };
-    (side(width), side(height))
+    let (w, h) = size_at(width, height, scale);
+    let least = |output: i32| ((output + 3 * GRID - 1) / (3 * GRID) * GRID).min(output / GRID * GRID).max(GRID);
+    (w.max(least(width)).min(width.max(1)), h.max(least(height)).min(height.max(1)))
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -3637,9 +3631,13 @@ mod xess_size_tests {
         assert_eq!(size_up_to(2560, 1440, 0.333), (864, 480));
         assert_eq!(size_up_to(1920, 1080, 0.333), (640, 368));
         assert_eq!(size_up_to(3840, 2160, 0.333), (1280, 720));
-        // On a line already, the same; native is the output; never past the output's last line.
-        assert_eq!(size_up_to(2560, 1440, 0.5), (1280, 720));
-        assert_eq!(size_up_to(1920, 1080, 1.0), (1920, 1080));
-        assert_eq!(size_up_to(1920, 1080, 0.999), (1920, 1072));
+        // Every other mode as the other upscalers have it.
+        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [0.5, 0.58, 0.667, 0.77, 0.999, 1.0] {
+                assert_eq!(size_up_to(w, h, scale), size_at(w, h, scale), "{w}x{h} at {scale}");
+            }
+        }
+        // Never past the output.
+        assert_eq!(size_up_to(40, 20, 0.1), (16, 16));
     }
 }

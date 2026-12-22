@@ -27,11 +27,12 @@
 //!
 //! # Render size
 //!
-//! XeSS takes render sizes from a third of the output's up. The layer's ultra performance size (a third, to the
-//! nearest 16 pixels) can fall a few pixels under that; while XeSS answers the render size is taken up to the next
-//! 16 pixels instead (`crate::dlss` `render_size`), and a change of upscaler to or from XeSS takes the title's frame
-//! reset, which makes the sizes again. A render size still outside every range is read as the nearest size XeSS
-//! takes (said once).
+//! XeSS takes render sizes from a third of the output's up (each quality setting from its optimal size up to the
+//! output's, as XeSS 3.0.2 answers on WARP). The layer's ultra performance size (a third, to the nearest 16 pixels)
+//! can fall a few pixels under that; while XeSS answers such a side goes to the next 16 pixels instead
+//! (`crate::dlss` `render_size`; every other mode keeps the size the other upscalers have), and a change of
+//! upscaler to or from XeSS takes the title's frame reset, which makes the sizes again. A render size still outside
+//! every range is read as the nearest size XeSS takes (said once).
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null_mut;
@@ -695,16 +696,16 @@ mod tests {
         Some(Range { optimal, least, most })
     }
 
-    /// Ranges as XeSS 3 gives them for a 2560x1440 output (scale factors 1.0 to 3.0), each a band around its
-    /// optimal size.
+    /// The ranges `libxess.dll` of the XeSS SDK 3.0.2 gives for a 2560x1440 output, on WARP (the ignored test
+    /// below, 21/12/2026): from each quality's optimal size up to the output's.
     fn ranges() -> Vec<(i32, Option<Range>)> {
         vec![
             (106, range([2560, 1440], [2560, 1440], [2560, 1440])),
-            (105, range([1969, 1108], [1707, 960], [2560, 1440])),
-            (104, range([1707, 960], [1506, 847], [2560, 1440])),
-            (103, range([1506, 847], [1280, 720], [2560, 1440])),
-            (102, range([1280, 720], [1113, 626], [2560, 1440])),
-            (101, range([1113, 626], [854, 480], [2560, 1440])),
+            (105, range([1970, 1108], [1970, 1108], [2560, 1440])),
+            (104, range([1707, 960], [1707, 960], [2560, 1440])),
+            (103, range([1506, 848], [1506, 848], [2560, 1440])),
+            (102, range([1280, 720], [1280, 720], [2560, 1440])),
+            (101, range([1114, 627], [1114, 627], [2560, 1440])),
             (100, range([854, 480], [854, 480], [2560, 1440])),
         ]
     }
@@ -718,9 +719,13 @@ mod tests {
         // Under every range: the nearest, said not to hold it.
         assert_eq!(quality_for([848, 480], &ranges()).map(|(q, _, h)| (q, h)), Some((100, false)));
         // One XeSS refused is never picked; none at all, nothing.
+        // The layer's modes at 2560x1440 (`crate::dlss` `size_up_to`): each in a range.
+        for (render, q) in [([1712, 960], 104), ([1488, 832], 102), ([1280, 720], 102), ([864, 480], 100)] {
+            assert_eq!(quality_for(render, &ranges()).map(|(q, _, h)| (q, h)), Some((q, true)), "{render:?}");
+        }
         let mut some = ranges();
         some[6].1 = None;
-        assert_eq!(quality_for([864, 480], &some).map(|(q, _, h)| (q, h)), Some((101, true)));
+        assert_eq!(quality_for([864, 480], &some).map(|(q, _, h)| (q, h)), Some((101, false)));
         assert_eq!(quality_for([864, 480], &[(100, None)]), None);
     }
 
