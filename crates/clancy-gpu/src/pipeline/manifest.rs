@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 285] = [
+const RUNTIME_ONLY: [&str; 286] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -114,6 +114,7 @@ const RUNTIME_ONLY: [&str; 285] = [
     // older DLSS picked on the Graphics page): NGX's own work, not the title's
     // pipelines.
     "CLANCY_DLSS_PRESET",
+    "CLANCY_DLSS_ULTRA_PERFORMANCE_L",
     // The crowd and traffic parts (`clancy_hle::population`): the title's
     // density getters, no pipeline.
     "CLANCY_CROWD_DENSITY",
