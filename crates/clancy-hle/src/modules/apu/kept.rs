@@ -13,9 +13,11 @@
 //! before and bytes are the same takes those samples and is not decoded.
 //! The decoder's real state then lags behind its chain: the packets taken
 //! from the store wait on the decoder, and are decoded (samples thrown
-//! away) before its next real decode, in their order. A sound that plays as
-//! it played before is not decoded at all; one that departs pays for the
-//! packets before the departure once, where it departs.
+//! away) before its next real decode, in their order. At most
+//! [`BEHIND_MOST`] wait: past that, each packet taken from the store has the
+//! oldest one waiting decoded, so a long sound that plays as before costs a
+//! decode a packet once it is that far in, never a burst, and one that
+//! departs pays for at most that many packets at once, where it departs.
 //!
 //! At most [`BUDGET`] bytes are kept, the oldest given up first.
 
@@ -32,9 +34,11 @@ const SWITCH: &str = "CLANCY_OPUS_CACHE";
 /// The most bytes kept: packets, samples and an entry's own size.
 const BUDGET: usize = 64 << 20;
 
-/// The most packets a decoder lets wait ([`Decoder::behind`]); past it the
-/// next packet is decoded, the waiting ones first.
-const BEHIND_MOST: usize = 4096;
+/// The most packets a decoder lets wait ([`Decoder::behind`]): what a
+/// departure decodes at once at most (64 packets of 20 ms, a few ms of a
+/// weak processor), and past it the oldest is decoded at each packet taken
+/// from the store.
+const BEHIND_MOST: usize = 64;
 
 /// An entry's size besides its packet and samples, counted against [`BUDGET`].
 const ENTRY_OVERHEAD: usize = 96;
@@ -62,7 +66,9 @@ pub(super) struct Decoder {
     chain: u64,
     /// Packets whose samples came from the store, not decoded yet, with
     /// the frame size each was asked with.
-    behind: Vec<(Box<[u8]>, usize)>,
+    behind: VecDeque<(Box<[u8]>, usize)>,
+    /// Where the waiting packets are decoded, their samples thrown away.
+    scratch: Vec<f32>,
     /// Whether this decoder uses the store ([`on`], read when made).
     kept: bool,
 }
@@ -74,7 +80,7 @@ impl Decoder {
 
     fn with_store(sample_rate: i32, channels: usize, kept: bool) -> opus_pure::Result<Decoder> {
         let inner = OpusDecoder::new(sample_rate, channels)?;
-        Ok(Decoder { chain: first_chain(sample_rate, channels), inner, sample_rate, behind: Vec::new(), kept })
+        Ok(Decoder { chain: first_chain(sample_rate, channels), inner, sample_rate, behind: VecDeque::new(), scratch: Vec::new(), kept })
     }
 
     pub(super) fn channels(&self) -> usize {
@@ -96,25 +102,17 @@ impl Decoder {
         }
         let channels = self.inner.channels();
         let next = next_chain(self.chain, packet, frame_size);
-        if self.behind.len() < BEHIND_MOST
-            && let Some(frames) = STORE.lock().unwrap_or_else(|e| e.into_inner()).take(next, self.chain, packet, pcm)
-        {
-            self.behind.push((packet.into(), frame_size));
+        let taken = STORE.lock().unwrap_or_else(|e| e.into_inner()).take(next, self.chain, packet, pcm);
+        if let Some(frames) = taken {
+            if self.behind.len() >= BEHIND_MOST {
+                self.catch_up(self.behind.len() + 1 - BEHIND_MOST);
+            }
+            self.behind.push_back((packet.into(), frame_size));
             self.chain = next;
             COUNTS[0].fetch_add(1, Relaxed);
             return Ok(frames);
         }
-        if !self.behind.is_empty() {
-            let behind = std::mem::take(&mut self.behind);
-            let mut scratch = Vec::new();
-            for (p, size) in &behind {
-                // Each was decoded once in this very state before, when its
-                // samples were kept: the same outcome.
-                scratch.resize(size * channels, 0.0);
-                let _ = self.inner.decode(p, *size, &mut scratch);
-            }
-            COUNTS[2].fetch_add(behind.len() as u64, Relaxed);
-        }
+        self.catch_up(self.behind.len());
         let frames = match self.inner.decode(packet, frame_size, pcm) {
             Ok(frames) => frames,
             Err(e) => {
@@ -125,13 +123,29 @@ impl Decoder {
             }
         };
         let samples = (frames * channels).min(pcm.len());
-        let given = STORE.lock().unwrap_or_else(|e| e.into_inner()).keep(next, self.chain, packet, frames, &pcm[..samples]);
+        // Made before the lock is taken.
+        let entry = Entry { before: self.chain, packet: packet.into(), frames, samples: pcm[..samples].into() };
+        let given = STORE.lock().unwrap_or_else(|e| e.into_inner()).keep(next, entry);
         COUNTS[3].fetch_add(given, Relaxed);
         self.chain = next;
         if (COUNTS[1].fetch_add(1, Relaxed) + 1).is_multiple_of(8192) {
             said();
         }
         Ok(frames)
+    }
+
+    /// Decodes the `n` oldest packets waiting ([`Decoder::behind`]), in
+    /// their order, each with its own frame size, their samples thrown away.
+    fn catch_up(&mut self, n: usize) {
+        let channels = self.inner.channels();
+        let n = n.min(self.behind.len());
+        for (p, size) in self.behind.drain(..n) {
+            // Each was decoded once in this very state before, when its
+            // samples were kept: the same outcome.
+            self.scratch.resize(size * channels, 0.0);
+            let _ = self.inner.decode(&p, size, &mut self.scratch);
+        }
+        COUNTS[2].fetch_add(n as u64, Relaxed);
     }
 }
 
@@ -196,10 +210,8 @@ impl Store {
         Some(e.frames)
     }
 
-    /// Keeps `samples` (`frames` frames) under `chain`, after `before` and
-    /// `packet`: the entries given up for room.
-    fn keep(&mut self, chain: u64, before: u64, packet: &[u8], frames: usize, samples: &[f32]) -> u64 {
-        let entry = Entry { before, packet: packet.into(), frames, samples: samples.into() };
+    /// Keeps `entry` under `chain`: the entries given up for room.
+    fn keep(&mut self, chain: u64, entry: Entry) -> u64 {
         let size = entry.size();
         if size > self.budget {
             return 0;
@@ -238,7 +250,7 @@ fn said() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Decoder, Store};
+    use super::{BEHIND_MOST, Decoder, Entry, Store};
     use opus_pure::{Application, OpusEncoder};
 
     /// `n` packets of 20 ms of a tone that moves, from a fresh encoder.
@@ -291,10 +303,39 @@ mod tests {
     }
 
     #[test]
+    fn a_long_sound_played_again_never_lets_more_than_the_most_wait() {
+        // Three times the most waiting, played twice, then a third time
+        // departing near its end: each packet as a plain decoder gives it,
+        // and never more than the most waiting.
+        let long = packets(2, 3 * BEHIND_MOST, 262.0);
+        let other = packets(2, 2, 784.0);
+        let mut kept = Decoder::with_store(48_000, 2, true).unwrap();
+        let mut plain = Decoder::with_store(48_000, 2, false).unwrap();
+        let departs = long.len() - 5;
+        for play in 0..3 {
+            kept.reset_state().unwrap();
+            plain.reset_state().unwrap();
+            for (i, p) in long.iter().enumerate() {
+                if play == 2 && i == departs {
+                    for o in &other {
+                        assert_eq!(run(&mut kept, o), run(&mut plain, o));
+                    }
+                }
+                assert_eq!(run(&mut kept, p), run(&mut plain, p), "play {play}, packet {i}");
+                assert!(kept.behind.len() <= BEHIND_MOST, "play {play}, packet {i}: {}", kept.behind.len());
+            }
+            if play == 1 {
+                assert_eq!(kept.behind.len(), BEHIND_MOST, "the second play came from the store");
+            }
+        }
+    }
+
+    #[test]
     fn the_store_gives_the_oldest_up_for_room() {
         let mut store = Store::new(3 * (4 + 8 * 4 + super::ENTRY_OVERHEAD));
         for chain in 0..5u64 {
-            store.keep(chain + 100, chain, &[1, 2, 3, 4], 4, &[0.5; 8]);
+            let entry = Entry { before: chain, packet: Box::new([1, 2, 3, 4]), frames: 4, samples: Box::new([0.5; 8]) };
+            store.keep(chain + 100, entry);
         }
         assert_eq!(store.entries.len(), 3);
         let mut pcm = [0f32; 16];
