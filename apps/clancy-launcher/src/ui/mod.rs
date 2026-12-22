@@ -1290,6 +1290,36 @@ impl App {
         }
     }
 
+    /// The first PLAY of a new folder: where the suggestion was never offered nor taken, the PC is read,
+    /// the game's `settings.ini` holds none of the player's choices and the launcher's own picture
+    /// choices are as they came, the suggestion for this card is applied before the game opens (but DLSS
+    /// INT8, a third party's package, never fetched by itself), said in `logs\launcher.log` and on Home
+    /// until Graphics is opened. Anything of the player's: nothing changes. Once.
+    fn reco_on_first_play(&mut self) {
+        if !self.s.get("reco_version").is_empty() {
+            return;
+        }
+        let (Some(hw), Some(layer)) = (self.hw.clone(), self.root.layer.clone()) else { return };
+        let Some(files) = options::Files::of(&layer, self.s.get("game_dir")) else { return };
+        if !play::game_settings_empty(&files.settings) {
+            return;
+        }
+        let chosen = system::recommendation(&hw).iter().any(|(k, _)| crate::settings::default_of(k).is_some_and(|d| self.s.get(k) != d));
+        if chosen {
+            return;
+        }
+        let Some(reco) = self.reco() else { return };
+        for (k, v) in reco.changes.into_iter().filter(|(k, _)| *k != dlssint8::KEY) {
+            self.s.set(k, v);
+        }
+        self.write_game_options(&system::expand_back_to_default(reco.game));
+        self.s.set("reco_version", system::reco_version(&hw));
+        self.s.set("reco_auto", "1");
+        self.reco_offer = None;
+        self.save_choices();
+        play::launcher_log(&layer.home, &format!("the first PLAY of a new folder: the suggestion for {} applied, the player having chosen nothing", hw.gpu));
+    }
+
     /// A note (OK) shown after the ones before it.
     fn say(&mut self, text: impl Into<String>, kind: Kind) {
         self.say_then(text, kind, Then::Nothing);
@@ -2608,6 +2638,11 @@ impl App {
                     return;
                 }
             }
+        }
+        // A new folder's first PLAY with nothing chosen: the suggestion for this card, not the game's
+        // own (a 4K native picture that a card of 16 GB runs at 16 FPS).
+        if from == 0 {
+            self.reco_on_first_play();
         }
         if from == 0 {
             // The packages the game opens first, misplaced, renamed or empty: said before the
@@ -4501,6 +4536,62 @@ mod tests {
     /// Enter is never a yes to a careful question (an import, the game's options put back): its No
     /// has the keyboard, so Enter there is a no; its Yes is a click, or Tab and then Enter; and its
     /// changes scroll by the arrows and the Page keys, whatever the window's size.
+    /// A new folder's first PLAY gets the suggestion for its card (said in the log and on Home); a game
+    /// settings file with the player's choices, or a launcher choice of the player's, is left as it is;
+    /// and it is never applied twice.
+    #[test]
+    fn a_new_folders_first_play_gets_the_suggestion_once_and_never_over_the_players() {
+        let setup = |name: &str| {
+            let (dir, mut app) = folder(name);
+            std::fs::write(PathBuf::from(app.s.get("game_dir")).join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+            app.hw = Some(card("AMD Radeon RX 7800 XT", 15.98, 2560, 1440));
+            let settings = app.root.layer.as_ref().unwrap().data.join("7952987A").join("settings.ini");
+            (dir, app, settings)
+        };
+        let want = system::recommendation(&card("AMD Radeon RX 7800 XT", 15.98, 2560, 1440));
+        let upscaler = want.iter().find(|(k, _)| *k == "upscaler").map(|(_, v)| v.clone()).unwrap();
+        // A new folder: applied, said, once.
+        let (dir, mut app, _settings) = setup("first-reco");
+        assert!(app.s.get("reco_version").is_empty());
+        app.reco_on_first_play();
+        assert_eq!(app.s.get("upscaler"), upscaler);
+        assert_eq!(app.s.get("reco_version"), system::reco_version(app.hw.as_ref().unwrap()));
+        assert_eq!(app.s.get("reco_auto"), "1");
+        let log = std::fs::read_to_string(app.root.layer.as_ref().unwrap().home.join("logs").join("launcher.log")).unwrap();
+        assert!(log.contains("the suggestion for AMD Radeon RX 7800 XT applied"), "{log}");
+        // A second time: not again, whatever was changed since.
+        app.s.set("upscaler", "fsr native");
+        app.reco_on_first_play();
+        assert_eq!(app.s.get("upscaler"), "fsr native");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        // The game's settings with the player's choices: nothing touched.
+        let (dir, mut app, settings) = setup("first-reco-settings");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "; mine\r\nvsync = on\r\n").unwrap();
+        let before = app.s.clone();
+        app.reco_on_first_play();
+        assert_eq!(app.s, before);
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "; mine\r\nvsync = on\r\n");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        // A launcher choice of the player's (the upscaler picked before the first PLAY): nothing changes.
+        let (dir, mut app, _) = setup("first-reco-chosen");
+        app.s.set("upscaler", "fsr performance");
+        app.reco_on_first_play();
+        assert!(app.s.get("reco_version").is_empty() && app.s.get("upscaler") == "fsr performance");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        // The PC not read yet: nothing (the next PLAY, once it is).
+        let (dir, mut app, _) = setup("first-reco-no-hw");
+        app.hw = None;
+        app.reco_on_first_play();
+        assert!(app.s.get("reco_version").is_empty());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(play::game_settings_empty(Path::new("C:\\no such\\settings.ini")));
+    }
+
     #[test]
     fn a_careful_question_is_not_answered_yes_by_enter_and_its_changes_scroll_by_the_keys() {
         let (dir, mut app) = folder("careful");

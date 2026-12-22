@@ -108,6 +108,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("store_owned", ""),
     ("extra", ""),
     ("reco_version", ""),
+    // The suggestion applied by itself at a new folder's first PLAY: `1` until Graphics is opened
+    // (Home says so meanwhile), then `2`.
+    ("reco_auto", ""),
     ("driver_dismissed", ""),
     ("shaders_seen", ""),
     // What the shaders were last prepared for (`version|shader key|driver`, [`crate::preload::Prepared`]),

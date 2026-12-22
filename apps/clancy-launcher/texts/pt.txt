@@ -741,6 +741,7 @@ rebar_tip = O Resizable BAR (Smart Access Memory na AMD) deixa o processador esc
 rebar_unused = ligado na placa, mas sem uso: precisa do Windows 11 24H2 ou mais novo (passe o mouse para ver por quê)
 rebar_unused_tip = O Resizable BAR está ligado na sua placa (a BIOS está certa), mas o Clancy não consegue usá-lo neste PC: o D3D12 só deixa um programa escrever direto na memória da placa no Windows 11 24H2 ou mais novo, com driver de vídeo recente (as GeForce RTX 20 nunca recebem). Atualize o Windows (Configurações > Windows Update) e o driver de vídeo. Numa placa NVIDIA você também pode ligar NVAPI CPU-Visible VRAM (CVV) no menu F10, que usa o recurso em qualquer Windows (vale ao abrir). Sem isso o jogo roda; só que cada quadro leva mais tempo para ser preparado.
 reco = Configurações recomendadas
+reco_auto_note = Aplicamos a configuração recomendada para a sua placa. Você pode mudar em Gráficos.
 reco_cpu = Processador {0} ({1} threads): pedestres e tráfego em {2}
 reco_game_default = Opções gráficas do jogo de volta ao padrão: {0}
 reco_int8 = O DLSS INT8 é experimental: um pacote de terceiros (146 MB), baixado só depois da pergunta dele. Com o Ray Reconstruction do jogo, foi de uns 31 para 34 FPS nas RTX 20 e 30 (medido por outros jogadores).

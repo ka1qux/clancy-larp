@@ -699,6 +699,13 @@ fn record_saves_kept(data: &Path, at: &str, kept: Option<&Path>) -> std::io::Res
     result
 }
 
+/// Whether the game's `settings.ini` at `path` holds none of the player's choices: not there, or with no
+/// `key = value` line (comments and sections aside).
+pub fn game_settings_empty(path: &Path) -> bool {
+    let text = crate::options::read_text(path);
+    !text.lines().map(str::trim).any(|l| !l.is_empty() && !l.starts_with([';', '#', '[']) && l.contains('='))
+}
+
 /// The title's data folder, where its id is known.
 fn title_data(s: &Settings, layer: &Layer) -> Option<PathBuf> {
     crate::paths::title_id(s.get("game_dir")).map(|id| layer.data.join(id))
@@ -776,7 +783,7 @@ pub fn effects_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
 }
 
 /// A line in `logs\launcher.log`: what the launcher changed by itself.
-fn launcher_log(home: &Path, what: &str) {
+pub(crate) fn launcher_log(home: &Path, what: &str) {
     use std::io::Write;
     let logs = home.join("logs");
     let _ = std::fs::create_dir_all(&logs);

@@ -741,6 +741,7 @@ rebar_tip = Resizable BAR（AMD 称为 Smart Access Memory）让处理器直接�
 rebar_unused = 显卡中已开启，但未被使用：需要 Windows 11 24H2 或更新版本（悬停查看原因）
 rebar_unused_tip = 你的显卡已开启 Resizable BAR（BIOS 设置没问题），但 Clancy 在这台电脑上无法使用它：D3D12 只有在 Windows 11 24H2 或更新版本、并使用较新的显卡驱动时，才允许程序直接写入显存（GeForce RTX 20 系列永远不支持）。请更新 Windows（设置 > Windows 更新）和显卡驱动。NVIDIA 显卡也可以在 F10 菜单中开启 NVAPI CPU-Visible VRAM (CVV)，它在任何 Windows 上都能使用（启动时读取）。没有它游戏也能运行，只是每帧需要更长时间准备。
 reco = 推荐设置
+reco_auto_note = 我们已为你的显卡应用推荐设置。你可以在“图形”中更改。
 reco_cpu = 处理器 {0}（{1} 线程）：行人与交通 {2}
 reco_game_default = 游戏画质选项恢复默认：{0}
 reco_int8 = DLSS INT8 是实验性功能：第三方软件包（146 MB），只有在它自己的询问之后才会下载。配合游戏的 Ray Reconstruction，其他玩家在 RTX 20 和 30 上测得约从 31 提升到 34 FPS。
