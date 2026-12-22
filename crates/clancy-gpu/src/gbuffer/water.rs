@@ -427,8 +427,8 @@ fn record(list: &HostList, bound: Bound) -> Result<bool, String> {
     unsafe {
         host.device.CreateShaderResourceView(&surface, Some(&srv(views[0])), cpu(0));
         host.device.CreateShaderResourceView(&depth, Some(&srv(views[1])), cpu(1));
-        host.device.CreateUnorderedAccessView(&kept.surface, None, Some(&uav(SURFACE)), cpu(2));
-        host.device.CreateUnorderedAccessView(&kept.depth, None, Some(&uav(DEPTH)), cpu(3));
+        host.device.CreateUnorderedAccessView(&kept.surface, None::<&ID3D12Resource>, Some(&uav(SURFACE)), cpu(2));
+        host.device.CreateUnorderedAccessView(&kept.depth, None::<&ID3D12Resource>, Some(&uav(DEPTH)), cpu(3));
         if !inputs_to.is_empty() {
             crate::barriers::record_textures(cmd, &inputs_to);
         }
