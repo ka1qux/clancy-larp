@@ -23,6 +23,19 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
+/// Read the switch `name` from the environment for a switch that is on by
+/// default: on when unset, otherwise as [`on`] reads it (an off word, or a
+/// value that is not text, turns it off). Each call reads the variable
+/// again, so a caller that needs a fixed answer caches it.
+pub fn on_by_default(name: &str) -> bool {
+    value_on_by_default(name, std::env::var_os(name).as_deref())
+}
+
+/// [`on_by_default`] from a value already read; `name` is only for the warning.
+fn value_on_by_default(name: &str, value: Option<&OsStr>) -> bool {
+    value.is_none() || value_on(name, value)
+}
+
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
@@ -310,6 +323,18 @@ mod tests {
         // `free` with a lone surrogate in it.
         let value = std::ffi::OsString::from_wide(&[0x66, 0x72, 0xD800, 0x65, 0x65]);
         assert_eq!(word_in("CLANCY_TEST", Some(&value), WORDS), None);
+    }
+
+    #[test]
+    fn a_switch_on_by_default_is_on_unset_and_off_only_when_said() {
+        use super::value_on_by_default;
+        assert!(value_on_by_default("CLANCY_TEST", None));
+        for value in ["1", "on", "yes", " TRUE ", "\"1\""] {
+            assert!(value_on_by_default("CLANCY_TEST", Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in ["0", "off", "false", "no", " 0 ", "\"0\"", ""] {
+            assert!(!value_on_by_default("CLANCY_TEST", Some(OsStr::new(value))), "{value:?}");
+        }
     }
 
     #[test]

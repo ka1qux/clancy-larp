@@ -2806,6 +2806,29 @@ mod list_window_tests {
         assert_eq!(of(&[(0x40, 0)]), Some(0));
     }
 
+    /// Lists the translation let read as constants (their reads in all at most the window's
+    /// 16,384 words, each on a row of four: `clancy_shader::emit` `table_reads_fit`) copied one
+    /// after another from where `into_window` puts them, as `State::lists_as_constants` does,
+    /// lie in one window, wherever the copy starts: no draw is lost at the window's end.
+    #[test]
+    fn lists_that_fit_the_translation_s_count_lie_in_one_window_once_copied() {
+        for reads in [vec![16_384usize], vec![8_192, 8_192], vec![1, 16_380], vec![0, 4, 16_379, 0], vec![3, 5, 7]] {
+            let all: usize = reads.iter().map(|n| n.next_multiple_of(4)).sum();
+            assert!(all <= WINDOW as usize / 4);
+            for offset in (0..2 * WINDOW).step_by(256 * 61) {
+                let mut at = into_window(offset, all as u64 * 4);
+                let mut lists = Vec::new();
+                for &n in &reads {
+                    lists.push((at, n));
+                    if n != 0 {
+                        at += n.next_multiple_of(4) as u64 * 4;
+                    }
+                }
+                assert!(window_of(lists.iter().copied()).is_some(), "{reads:?} from {offset:#x}: {lists:x?}");
+            }
+        }
+    }
+
     #[test]
     fn a_copy_lies_in_one_window_within_twice_its_size() {
         for offset in (0..3 * WINDOW).step_by(256) {

@@ -1,6 +1,6 @@
 //! A thread that puts an entry into one of the title's queues and waits for
 //! the thread ahead of it gives up its core while it waits
-//! (`CLANCY_QUEUE_PUT_YIELD`, off by default; build 1.0.2.1).
+//! (`CLANCY_QUEUE_PUT_YIELD`, on by default since 2.0, `0` off; build 1.0.2.1).
 //!
 //! The title's put (title+0x2425D0, `(queue, entry)`) takes a place with one
 //! counter (`queue+0x12`), writes the entry there (which may run the entry's
@@ -129,10 +129,10 @@ fn stub() -> Vec<u8> {
     s
 }
 
-/// Places the call when [`SWITCH`] asks for it, in the image at `base`.
+/// Places the call unless [`SWITCH`] is off, in the image at `base`.
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
-    if !clancy_core::switch::on(SWITCH) {
+    if !clancy_core::switch::on_by_default(SWITCH) {
         return;
     }
     if blake3_hex != RETAIL_BUILD {

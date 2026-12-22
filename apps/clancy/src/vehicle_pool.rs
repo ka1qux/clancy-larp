@@ -1,6 +1,6 @@
 //! The walks of the vehicles' GPU buffer pool's lists, made once first and
 //! refused when they would not end, build 1.0.2.1 only
-//! (`CLANCY_VEHICLE_POOL_GUARD`, off by default).
+//! (`CLANCY_VEHICLE_POOL_GUARD`, on by default since 2.0, `0` off).
 //!
 //! The pool is the title's 16-bit range allocator (`crate::hooks`
 //! `range_allocator`, issue #395): a table of 20-byte nodes (`+0x908F020`,
@@ -374,9 +374,11 @@ extern "system" fn free(owner: u64) -> u64 {
     original(owner)
 }
 
-/// Whether the guard is asked for: `1` / `on`.
+/// Whether the guard is asked for: unset, `1` or `on` (on by default since
+/// 2.0); `0`, `off`, `false`, `no` or another word leave the title's code
+/// as it is.
 fn wanted(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+    value.map(str::trim).is_none_or(|v| v == "1" || v.eq_ignore_ascii_case("on"))
 }
 
 /// What in the image at `base` is not the code read, if anything.
@@ -391,15 +393,15 @@ unsafe fn differs(base: usize) -> Option<usize> {
     sites.into_iter().find(|&(rva, bytes)| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) } != bytes).map(|(rva, _)| rva)
 }
 
-/// Wraps the pool's two allocations and its free in the image at `base`, if
-/// `CLANCY_VEHICLE_POOL_GUARD` asks and it is build 1.0.2.1. Call before the
+/// Wraps the pool's two allocations and its free in the image at `base`,
+/// unless `CLANCY_VEHICLE_POOL_GUARD` is off, if it is build 1.0.2.1. Call before the
 /// title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if !wanted(std::env::var(SWITCH).ok().as_deref()) {
         return;
     }
     if blake3_hex != RETAIL_BUILD {
-        tracing::warn!("vehicle pool: none for this build ({SWITCH})");
+        tracing::info!("vehicle pool: none for this build ({SWITCH})");
         return;
     }
     // SAFETY: the retail image (its hash), mapped at `base`.
@@ -550,9 +552,10 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_asked() {
-        assert!(!wanted(None));
+    fn the_switch_is_on_unless_said_off() {
+        assert!(wanted(None), "on by default");
         assert!(!wanted(Some("0")));
+        assert!(!wanted(Some("off")));
         assert!(wanted(Some("1")));
         assert!(wanted(Some(" on ")));
     }
