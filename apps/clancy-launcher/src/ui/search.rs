@@ -1540,7 +1540,7 @@ mod tests {
 
     /// A row that is a list or pills is found by the words of its choices, as its page shows them:
     /// `borderless` and `fullscreen` reach Window mode, `dlss` the Upscaler on an NVIDIA card and not
-    /// on another (its page has no DLSS there), in the window's language.
+    /// on another (its page has no DLSS there), `fsr` the other way round, in the window's language.
     #[test]
     fn a_row_is_found_by_the_words_of_its_choices() {
         let (dir, mut app, _ctx) = window("choices");
@@ -1551,12 +1551,13 @@ mod tests {
         let items = app.search_items();
         let hdr = &items[rank(&items, "hdr", MAX_HITS)[0]];
         assert_eq!((hdr.kind, hdr.title.as_str()), (Target::Row, app.t("hdr")));
-        // NVIDIA: DLSS is among the Upscaler's choices and the frame generation's; FSR too, as the page has it.
+        // NVIDIA: DLSS is among the Upscaler's choices and the frame generation's; FSR is not, as the
+        // page has it not there (2.0).
         app.has_nvidia = true;
         assert!(finds(&app, "dlss", app.t("upscaler")));
         assert!(finds(&app, "dlss quality", app.t("upscaler")));
         assert!(finds(&app, "dlss", app.t("framegen")));
-        assert!(finds(&app, "fsr", app.t("upscaler")));
+        assert!(!finds(&app, "fsr balanced", app.t("upscaler")));
         // Another card: no DLSS in the page, so none in the search; FSR is.
         app.has_nvidia = false;
         assert!(!finds(&app, "dlss", app.t("upscaler")));

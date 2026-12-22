@@ -223,23 +223,32 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
     // A DLSS choice with no DLSS here (the DLL not fetched, or another card now): the same mode by FSR.
     let series_s = s.get("console") == "series-s";
     let mut up = upscaler_for_console(s.get("upscaler"), series_s, series_s && native_stopped_as_series_s(layer));
+    // Never FSR on an NVIDIA card (only its RTX cards are supported): FSR chosen there (before 2.0,
+    // or on another card) is the same mode by DLSS.
+    if nvidia && let Some(mode) = mode_of(&up, "fsr ") {
+        up = format!("dlss {mode}");
+    }
+    // DLSS chosen where it does not answer: the same mode by FSR on another maker's card (the card
+    // changed); on an NVIDIA card the game's own (a GTX, or DLSS not fetched).
     if let Some(mode) = mode_of(&up, "dlss ")
         && !dlss_answers(layer, nvidia)
     {
-        up = format!("fsr {mode}");
+        up = if nvidia { "game taa".to_owned() } else { format!("fsr {mode}") };
     }
+    // FSR's frame generation is not offered on an NVIDIA card either: off there.
+    let fg = if nvidia && s.get("frame_generation") == "fsr 2x" { "off" } else { s.get("frame_generation") };
     if let Some(mode) = mode_of(&up, "dlss ") {
         file.push(("upscaler", "dlss".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"));
+        frame_generation(&mut file, fg);
     } else if let Some(mode) = mode_of(&up, "fsr ")
         && has_fsr(layer)
     {
         file.push(("upscaler", "fsr".into()));
         file.push(("upscaler_mode", mode.into()));
         file.push(("upscaler_sharpening", s.get("sharpening").into()));
-        frame_generation(&mut file, s.get("frame_generation"));
+        frame_generation(&mut file, fg);
     } else {
         file.push(("upscaler", "off".into()));
         file.push(("frame_generation", "off".into()));
@@ -1677,17 +1686,45 @@ mod tests {
     }
 
     #[test]
-    fn dlss_without_its_dll_is_the_same_fsr_mode_and_no_fsr_is_off() {
+    fn fsr_chosen_on_an_nvidia_card_runs_as_dlss_or_the_games_own() {
+        let d = scratch("fsr-on-nvidia");
+        let mut s = Settings::default();
+        s.set("upscaler", "fsr balanced");
+        s.set("frame_generation", "fsr 2x");
+        let get = |file: &Values, k: &str| file.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        // An RTX with DLSS: the same mode by DLSS, FSR's frame generation off.
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, true)), true);
+        assert_eq!((get(&file, "upscaler"), get(&file, "upscaler_mode")), (Some("dlss".into()), Some("balanced".into())));
+        assert_eq!(get(&file, "frame_generation"), Some("off".into()));
+        assert_eq!(get(&file, "frame_generator"), None);
+        // Without DLSS (a GTX): the game's own.
+        let gtx = scratch("fsr-on-gtx");
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&gtx, true, false)), true);
+        assert_eq!(get(&file, "upscaler"), Some("off".into()));
+        // Another card: FSR as chosen, its frame generation too.
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&gtx, true, false)), false);
+        assert_eq!((get(&file, "upscaler"), get(&file, "frame_generator")), (Some("fsr".into()), Some("fsr".into())));
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&gtx);
+    }
+
+    #[test]
+    fn dlss_without_its_dll_is_the_same_fsr_mode_on_another_card_the_games_own_on_nvidia() {
         let d = scratch("dlss");
         let mut s = Settings::default();
         s.set("upscaler", "dlss quality");
         s.set("frame_generation", "mvfg 3x");
-        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, false)), true);
+        // Another maker's card now (the card changed): the same mode by FSR.
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, false)), false);
         let get = |k: &str| file.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("upscaler"), Some("fsr"));
         assert_eq!(get("upscaler_mode"), Some("quality"));
         assert_eq!(get("frame_generator"), Some("mvfg"));
         assert_eq!(get("frame_generation"), Some("3x"));
+        // An NVIDIA card without DLSS fetched: the game's own, never FSR.
+        let (file, _) = menu_choices_on(&s, Some(&layer_in(&d, true, false)), true);
+        assert!(file.contains(&("upscaler", "off".into())), "{file:?}");
+        assert!(file.contains(&("frame_generation", "off".into())));
         let d2 = scratch("nofsr");
         let (file, menu) = menu_choices_on(&s, Some(&layer_in(&d2, false, false)), true);
         assert!(file.contains(&("upscaler", "off".into())));

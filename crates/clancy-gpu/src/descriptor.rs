@@ -357,17 +357,7 @@ fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]
     use windows::core::Interface;
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ptrs: std::collections::HashSet<usize> = gone.iter().map(|t| t.as_raw() as usize).collect();
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut n = [0, 0];
-    for &(_, _, heap) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped, under the write lock this read holds off).
-        if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
-            let [made, unmade] = host.unmake_released(&ptrs);
-            n[0] += made;
-            n[1] += unmade;
-        }
-    }
-    drop(heaps);
+    let n = unmake_in_heaps(&ptrs);
     // (A frame reset lets go of a hundred or so: said for the first few such.)
     if n[0] >= 16 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
         tracing::info!(
@@ -378,6 +368,32 @@ fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]
         );
     }
     n[0]
+}
+
+/// Makes null the host slots of every shader heap that show a resource at one of `shown` (raw pointers of
+/// live host resources, which the caller holds): how many, and how many of them were not counted made.
+fn unmake_in_heaps(shown: &std::collections::HashSet<usize>) -> [u32; 2] {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = [0, 0];
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, under the write lock this read holds off).
+        if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
+            let [made, unmade] = host.unmake_released(shown);
+            n[0] += made;
+            n[1] += unmade;
+        }
+    }
+    n
+}
+
+/// The host slots that show one of `shown` (host copies of textures made for placed views whose memory the
+/// pager gave back, `crate::resource`'s `PlacedUnmapped`) made null now, before the textures may go: a slot
+/// the title uses again is made again, of what lies at its address then. How many.
+pub(crate) fn unmake_showing(shown: &std::collections::HashSet<usize>) -> u32 {
+    if shown.is_empty() {
+        return 0;
+    }
+    unmake_in_heaps(shown)[0]
 }
 
 /// `f` on every shader heap of the title that has a host heap; none of them is dropped meanwhile.
