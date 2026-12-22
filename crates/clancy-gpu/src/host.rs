@@ -16921,8 +16921,9 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
+        // SAFETY: plain creation of a read-back buffer. (Refused for want of
+        // memory: once more after letting go of what is kept, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("a read-back buffer", size, || unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -16931,7 +16932,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        });
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
@@ -16997,8 +16998,9 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        // SAFETY: plain creation and mapping of an upload buffer. (Refused for
+        // want of memory: once more, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("an upload buffer", size, || unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -17012,7 +17014,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -19585,8 +19587,9 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        // SAFETY: plain creation and mapping of a CPU-visible buffer. (Refused
+        // for want of memory: once more, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("a shared buffer", size, || unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -19600,7 +19603,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
                 })
-        };
+        });
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -19791,8 +19794,9 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
+        // SAFETY: plain creation of a device-local buffer. (Refused for want of
+        // memory: once more, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("a card buffer", size, || unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -19801,7 +19805,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        });
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
@@ -19846,16 +19850,20 @@ impl Host {
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_BARRIER_LAYOUT_UNDEFINED,
-                    None,
-                    None,
-                    None,
-                    &mut buffer,
-                ).map(|()| {
+                // (Refused for want of memory: once more, `crate::oomretry`.)
+                crate::oomretry::once_more("a title buffer", size, || {
+                    device.CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        None,
+                        &mut buffer,
+                    )
+                })
+                .map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
                         crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
@@ -20011,8 +20019,8 @@ impl Host {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        // SAFETY: plain creation. (Refused for want of memory: once more, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("a mapped card heap", bytes, || unsafe { self.device.CreateHeap(&desc, &mut heap) });
         match made.as_ref().ok().and(heap) {
             Some(heap) => {
                 crate::hostmem::heap(pool, &heap);
@@ -20046,8 +20054,8 @@ impl Host {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        // SAFETY: plain creation. (Refused for want of memory: once more, `crate::oomretry`.)
+        let made = crate::oomretry::once_more("a card heap for buffers", bytes, || unsafe { self.device.CreateHeap(&desc, &mut heap) });
         match made.as_ref().ok().and(heap) {
             Some(heap) => {
                 crate::hostmem::heap(pool, &heap);
