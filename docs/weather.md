@@ -6,17 +6,18 @@ Two faults of the title's own weather, on the consoles as here; the layer causes
   the first chapter's winter, for a whole playthrough.
 - **Rain fix** (`rain_fix`): when the weather is rain, often none falls, or it falls under a clear sky.
 
-Both are **on by default** since 2.0. They need each other little: the weather fix lets the wet seasons come, the
-rain fix makes their rain fall. Either works without the other.
+In 2.0 the rain fix is **on by default** and the weather fix **off**: it is turned on by you, until a later 2.0
+update turns it on for everyone. They need each other little: the weather fix lets the wet seasons come, the rain fix
+makes their rain fall. Either works without the other.
 
-## Turning them off (or on again)
+## Turning them on or off
 
 - `F10` → *Weather fix* and *Rain fix* (New Look: Display → Weather; Classic: the Picture page), at once, or
-- `weather_fix = off`, `rain_fix = off` in `data\7952987A\settings.ini`, or
-- `CLANCY_WEATHER_FIX=0`, `CLANCY_RAIN_FIX=0`, which win over the file.
+- `weather_fix = on` or `off`, `rain_fix = on` or `off` in `data\7952987A\settings.ini`, or
+- `CLANCY_WEATHER_FIX=1` or `0`, `CLANCY_RAIN_FIX=1` or `0`, which win over the file.
 
-An `off` someone chose is kept; only `default` (nothing chosen) became on. `play.log` has one line for each at the
-start, `weather fix: for build 1.0.2.1 ...` and `rain fix: for build 1.0.2.1 ...`, or why one was left out. On any
+An `on` or `off` someone chose is kept; `default` (nothing chosen) follows the default. `play.log` has one line for
+each at the start, `weather fix: for build 1.0.2.1 ...` and `rain fix: for build 1.0.2.1 ...`, or why one was left out. On any
 other game build nothing is read or changed. With both variables at `0` no code of the title is touched.
 
 ## The weather fix changes the season your saves keep
@@ -27,10 +28,23 @@ then on, and **turning the fix off later does not bring the old one back**. To k
 before you load the save.
 
 Before the fix does anything for the first time, the saves are copied whole into `backups\before-weather-fix-<time>`,
-next to the data folder (by the launcher, or by `clancy.exe` where it is started without it). Copying that folder's
-`saves` and `storage` back over the data folder's, with the game closed, brings the old season back. Where the copy
-cannot be made, the fix stays off for that run and `play.log` says why. The copy is recorded in the title's
+next to the data folder (by the launcher, or by `clancy.exe` where it is started without it). Where the copy cannot
+be made, the fix stays off for that run and `play.log` says why. The copy is recorded in the title's
 `launcher_weather.ini` (`saves_kept`), so it is made once.
+
+To go back to that copy:
+
+1. Turn the weather fix off first (`F10`, or `weather_fix = off`). Otherwise the next game copies the saves again and
+   the fix goes on acting.
+2. In the launcher, *Saves* → import, and pick the `backups\before-weather-fix-<time>` folder. It puts the copy's
+   `saves` and `storage` in place of the data folder's whole, after it has kept the saves of now in
+   `backups\saves-<time>`.
+3. Without the launcher, with the game closed: **delete** (or move away) the data folder's `saves` and `storage`
+   first, then copy the backup's in. Copied over them, the folders mix, the game loads the newest version of each
+   save, and that is the one with the new season.
+
+Going back takes every save back to the time of the copy: what was played after it is lost, but for the
+`backups\saves-<time>` that step 2 makes.
 
 - It never goes past the season of the chapter the story has reached, and never backwards.
 - It is asked for once the same save has been played for about 15 seconds outside missions, not while it loads.
