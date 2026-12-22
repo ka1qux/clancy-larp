@@ -596,17 +596,28 @@ fn deps_bundle(agility: bool, fsr: bool, xess: bool, dlss_all: bool, nvidia: boo
 /// `sets` fetched in their order by `install`: the lines of what was done. The Agility SDK, without
 /// which the game does not start, stops the rest where it fails (an error, with what was done before
 /// it); another's failure (FSR, DLSS, XeSS) is said among the lines and the rest goes on, so PLAY
-/// still has what it needs.
+/// still has what it needs. Where none was fetched (one file asked, or every one failing) it is an
+/// error: "downloaded and checked" is said only of something that was.
 fn fetch_sets(sets: &[deps::Set], mut install: impl FnMut(deps::Set) -> anyhow::Result<Vec<String>>, told: impl Fn(anyhow::Error) -> String, not_fetched: &str) -> Result<Vec<String>, String> {
-    let mut lines = Vec::new();
+    let (mut lines, mut failed, mut got) = (Vec::new(), Vec::new(), false);
     for &set in sets {
         match install(set) {
-            Ok(mut done) => lines.append(&mut done),
+            Ok(mut done) => {
+                got = true;
+                lines.append(&mut done);
+            }
             Err(e) if set == deps::Set::Agility => {
                 return Err(format!("{}{}", lines.iter().map(|l| format!("{l}\n")).collect::<String>(), told(e)));
             }
-            Err(e) => lines.push(format!("{not_fetched} {}", told(e))),
+            Err(e) => {
+                let said = told(e);
+                lines.push(format!("{not_fetched} {said}"));
+                failed.push(said);
+            }
         }
+    }
+    if !got && !failed.is_empty() {
+        return Err(failed.join("\n"));
     }
     Ok(lines)
 }
@@ -4039,6 +4050,13 @@ mod tests {
             if set == Agility { Err(anyhow::anyhow!("no SDK")) } else { Ok(Vec::new()) }
         }, told, "not fetched:").unwrap_err();
         assert_eq!((asked, err.as_str()), (vec![Agility], "no SDK"));
+        // One file asked (a Status row's Get, SDL, Streamline...), or every one failing: an error, never
+        // "downloaded and checked" of nothing.
+        assert_eq!(fetch_sets(&[Xess], fails(Xess), told, "not fetched:"), Err("Xess broke".to_owned()));
+        let none = fetch_sets(&[Fsr, Xess], |set| Err(anyhow::anyhow!("{set:?} broke")), told, "not fetched:");
+        assert_eq!(none, Err("Fsr broke\nXess broke".to_owned()));
+        // One fetched and one failing: a good end, the failure said among the lines.
+        assert_eq!(fetch_sets(&[Fsr, Xess], fails(Xess), told, "not fetched:"), Ok(vec!["Fsr done".to_owned(), "not fetched: Xess broke".to_owned()]));
     }
 
     /// A launcher folder of its own in the temp folder: `bin\clancy.exe` (an empty file, never
