@@ -1241,6 +1241,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         placed_unmapped = { let [gone, ..] = crate::resource::placed_released(); gone },
         placed_waiting = { let [_, waiting, _] = crate::resource::placed_released(); waiting },
         placed_released = { let [.., released] = crate::resource::placed_released(); released },
+        placed_slots_unmade = crate::resource::placed_slots_unmade(),
         "card memory summary"
     );
 }
