@@ -14,7 +14,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{cachesize, caps, modstore, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
+use crate::{bench, cachesize, caps, modstore, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
 
 mod brand;
 mod theme;
@@ -24,6 +24,7 @@ mod page_game;
 mod page_display;
 mod page_quality;
 mod page_performance;
+mod page_bench;
 mod page_controls;
 mod page_options;
 mod page_saves;
@@ -363,6 +364,8 @@ pub struct App {
     /// few seconds old, as the game may have crashed since the page was first shown (#1163: the
     /// report of a crash of the day before was opened with five newer ones in the log).
     last_crash: Option<(std::time::Instant, Option<services::Crash>)>,
+    /// The Performance page's benchmark: a run under way, and the last one's outcome.
+    bench: page_bench::BenchView,
     /// The supporters' running line of the side bar (empty: none to show), and the list being
     /// fetched (on a thread of its own, once, beside the update check).
     donors: (Vec<donors::Donor>, Option<Receiver<Vec<donors::Donor>>>),
@@ -795,6 +798,7 @@ impl App {
             running: (None, Vec::new()),
             tdr: (None, None),
             last_crash: None,
+            bench: page_bench::BenchView::default(),
             donors: (Vec::new(), None),
             preparing: None,
             prep: PrepView::default(),
@@ -844,6 +848,10 @@ impl App {
     }
 
     /// Whether this folder's `clancy.exe` has `name` (version 1 or newer); not while it has not said.
+    pub(super) fn has_cap_at(&self, name: &str, version: u32) -> bool {
+        self.caps.as_ref().is_some_and(|c| c.has(name, version))
+    }
+
     pub(super) fn has_cap(&self, name: &str) -> bool {
         self.caps.as_ref().is_some_and(|c| c.has(name, 1))
     }
@@ -2042,6 +2050,8 @@ impl App {
                     .collect()
             }
             "frame_rate" => ["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
+            "bench_scene" => vec![("default".into(), t("v_scene_default")), ("save".into(), t("v_scene_save"))],
+            "bench_target" => bench::TARGETS.iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))).collect(),
             "upscaler" => {
                 let mut v = Vec::new();
                 if self.has_nvidia {
@@ -2176,6 +2186,11 @@ impl App {
     /// on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         let Some(layer) = self.root.layer.clone() else { return };
+        // A benchmark runs the game: nothing else starts until it ends.
+        if self.benchmarking() {
+            self.say(self.t("m_bench_running"), Kind::Warning);
+            return;
+        }
         // Clancy's keys being written: the game reads the file as it starts.
         if self.keys.write.is_some() {
             return;
@@ -2375,6 +2390,10 @@ impl App {
     /// Performance's and Home's Prepare: the game started only to make the shaders earlier games used
     /// ([`play::prepare`]), when there is a list of them and the game is not running.
     fn prepare_shaders(&mut self) {
+        if self.benchmarking() {
+            self.say(self.t("m_bench_running"), Kind::Warning);
+            return;
+        }
         self.begin_prepare(false);
     }
 
@@ -2382,6 +2401,11 @@ impl App {
     /// game started once it has ended): never with this folder's game open, nor without a list of
     /// pipelines. Whether it started.
     fn begin_prepare(&mut self, then_play: bool) -> bool {
+        // A benchmark runs the game (or fetches its scene): nothing else starts until it ends.
+        if self.benchmarking() {
+            self.say(self.t("m_bench_running"), Kind::Warning);
+            return false;
+        }
         // A PLAY waiting for DLSS INT8's files is given up: this runs the game instead.
         self.int8_wait = false;
         if self.preparing.is_some() {
@@ -2851,6 +2875,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_bench();
         // The shader caches' sizes, measured once (again after a cleanup); with old pipeline
         // folders past 3 GB, their removal is offered once a session.
         if self.cache_sizes.is_none()

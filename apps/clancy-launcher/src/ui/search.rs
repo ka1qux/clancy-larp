@@ -54,6 +54,12 @@ enum Need {
     DlssInt8,
     /// DLSS INT8's mode and frame generation: offered (RTX 20 and 30) and turned on.
     DlssInt8On,
+    /// The benchmark: clancy.exe has it.
+    Bench,
+    /// The benchmark's default scene: clancy.exe takes `--scene`.
+    BenchScene,
+    /// The automatic configuration after the benchmark: clancy.exe has it.
+    Autoconfig,
 }
 
 /// A row of a page: where it is (the page and the heading above it, a text key, none before the
@@ -101,6 +107,7 @@ const SECTIONS: &[(usize, &str, Need)] = &[
     (GRAPHICS, "grp_memory", Need::Always),
     (GRAPHICS, "grp_ultra", Need::Always),
     (GRAPHICS, "grp_rt", Need::Always),
+    (PERFORMANCE, "grp_bench", Need::Bench),
     (PERFORMANCE, "grp_cache", Need::Always),
     (PERFORMANCE, "grp_pipelines", Need::Always),
     (PERFORMANCE, "grp_cpu", Need::Always),
@@ -201,6 +208,9 @@ const ROWS: &[Row] = &[
     row(SUPPORT, "grp_files", "t_zip", "t_zip_note"),
     row(SAVES, "grp_saves", "t_saves", "t_saves_note"),
     row_if(SAVES, "grp_saves", "csave", "csave_note", Need::SaveImport),
+    row_if(PERFORMANCE, "grp_bench", "bench_scene", "bench_scene_note", Need::BenchScene).sets("bench_scene"),
+    row_if(PERFORMANCE, "grp_bench", "bench_target", "bench_target_note", Need::Autoconfig).sets("bench_target"),
+    row_if(PERFORMANCE, "grp_bench", "t_bench", "t_bench_note", Need::Bench),
     row(PERFORMANCE, "grp_cache", "t_cache", "t_cache_note"),
     row(PERFORMANCE, "grp_cache", "t_prepare", "t_prepare_note"),
     row(PERFORMANCE, "grp_cache", "prepare_auto", "prepare_auto_note").sets("prepare_auto"),
@@ -563,6 +573,10 @@ impl App {
             // As the Mods page draws DLSS INT8.
             Need::DlssInt8 => self.int8_offer() != dlssint8::Offer::Hidden,
             Need::DlssInt8On => self.int8_offer() == dlssint8::Offer::Here && self.s.on(dlssint8::KEY),
+            // As the Performance page draws the benchmark.
+            Need::Bench => self.has_cap(caps::BENCHMARK),
+            Need::BenchScene => self.has_cap_at(caps::BENCHMARK, 2),
+            Need::Autoconfig => self.has_cap(caps::BENCHMARK) && self.has_cap(caps::AUTOCONFIG),
         }
     }
 
@@ -623,7 +637,7 @@ impl App {
         if let Some((lang, Some(cat))) = &self.opts.cat
             && *lang == self.lang
         {
-            let managed = options::managed(&self.s);
+            let managed = self.f10_hidden();
             let mut any = [false; 2];
             for (n, tab) in cat.tabs.iter().enumerate() {
                 let controls = tab.id == CONTROLS_TAB;
@@ -1275,6 +1289,13 @@ mod tests {
         let crouch = row_of(&app.search_items(), "Crouch").clone();
         assert_eq!(crouch.section, app.t("grp_clancy_keys"));
         assert!(rank(&app.search_items(), "take cover", 8).iter().any(|&i| app.search_items()[i].title == "Crouch"));
+        pages_match_the_index(&mut app, &ctx);
+        // The benchmark: its run alone with version 1, its scene with 2, its target with autoconfig.
+        app.caps = Some(crate::caps::Caps::parse("benchmark\t1\n"));
+        assert!(has(&app, PERFORMANCE, app.t("t_bench")) && !has(&app, PERFORMANCE, app.t("bench_scene")) && !has(&app, PERFORMANCE, app.t("bench_target")));
+        pages_match_the_index(&mut app, &ctx);
+        app.caps = Some(crate::caps::Caps::parse("benchmark\t2\nautoconfig\t1\n"));
+        assert!(has(&app, PERFORMANCE, app.t("bench_scene")) && has(&app, PERFORMANCE, app.t("bench_target")));
         pages_match_the_index(&mut app, &ctx);
         let _ = std::fs::remove_dir_all(&dir);
     }

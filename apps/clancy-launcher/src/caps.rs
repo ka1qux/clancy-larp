@@ -23,6 +23,12 @@ pub const PRELOAD_PROGRESS: &str = "preload_progress";
 /// [`crate::saveimport`].
 pub const SAVE_IMPORT: &str = "save_import";
 
+/// `clancy.exe benchmark` (the Performance page's run, its result and code to share); version 2:
+/// `--scene`, the default scene ([`crate::bench`]).
+pub const BENCHMARK: &str = "benchmark";
+/// `clancy.exe autoconfig`: a proposal of options for a target frame rate, from a benchmark's result.
+pub const AUTOCONFIG: &str = "autoconfig";
+
 /// The features of a `clancy.exe` and the version of each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Caps {
