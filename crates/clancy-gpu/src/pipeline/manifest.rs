@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 293] = [
+const RUNTIME_ONLY: [&str; 295] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -332,6 +332,8 @@ const RUNTIME_ONLY: [&str; 293] = [
     // frame reset (`crate::cardmem`): where a copy lies, not how a pipeline
     // is made.
     "CLANCY_PLACE_AT_RESET",
+    "CLANCY_MEM_RECOVER",
+    "CLANCY_CARD_BUDGET_FOR",
     // Whether Windows' commit headroom counts the page files' growth
     // (`crate::pagefile`): which pipelines are kept, not how one is made.
     "CLANCY_COMMIT_GROWTH",

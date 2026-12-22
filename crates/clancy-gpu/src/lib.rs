@@ -67,6 +67,7 @@ mod heaps;
 mod hitch;
 mod sparse;
 pub mod cardmem;
+mod memrecover;
 mod cardheld;
 mod hostmem;
 mod lowram;

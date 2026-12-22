@@ -408,7 +408,15 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     small_margin();
-    let asked = ASKED.load(Relaxed);
+    static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let named = ASKED.load(Relaxed);
+    let asked = named_now(named, *FIRST.get_or_init(Instant::now), named_for());
+    if asked != named {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("card memory: the named budget of {} MB is lifted (CLANCY_CARD_BUDGET_FOR)", named >> 20);
+        });
+    }
     // What the card really holds of ours, where the system counts more (`CLANCY_CARD_RESIDENT`,
     // read on a thread of its own): the budget goes by the lower of the two.
     crate::cardheld::start();
@@ -1465,8 +1473,14 @@ fn pressure_figures(f: Option<Figures>, amd: bool) -> Option<Figures> {
 /// after, in a player's report). What is placed over the grace is counted against
 /// that line from the reset on, so it holds the use the reset left under the
 /// target. `CLANCY_PLACE_AT_RESET=0` keeps the four fifths throughout.
+///
+/// With `CLANCY_MEM_RECOVER` on (the default), an AMD driver's budget of 0
+/// is no figures here too ([`place_figures`]): read as a card past its budget
+/// it sent every copy made then to the PC's memory; and the copies placed
+/// there for want of room go back once the card is calm (`crate::memrecover`).
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
+    let amd = clancy_shader::emit::host_is_amd_now();
+    let Some(f) = place_figures(figures(), amd, crate::memrecover::on()) else { return true };
     if let Some(at_reset) = after_reset() {
         let (used, limit) = grace_line(f, at_reset);
         let may = reserve_placement(&PLACED_SINCE_RESET, used, limit, bytes);
@@ -1476,6 +1490,60 @@ pub(crate) fn may_place(bytes: u64) -> bool {
         return may;
     }
     reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+}
+
+/// The figures [`may_place`] goes by: as the streaming pressure's
+/// ([`pressure_figures`]) with `recover` (`CLANCY_MEM_RECOVER`), else as the
+/// system gave them.
+fn place_figures(f: Option<Figures>, amd: bool, recover: bool) -> Option<Figures> {
+    if recover { pressure_figures(f, amd) } else { f }
+}
+
+/// The figures the recovery of copies goes by (`crate::memrecover`): as the
+/// streaming pressure's ([`pressure_figures`]).
+pub(crate) fn recover_figures() -> Option<Figures> {
+    pressure_figures(figures(), clancy_shader::emit::host_is_amd_now())
+}
+
+/// Whether a copy of `bytes` let go now would be made again on the card by
+/// [`may_place`]'s rule (four fifths of the budget, with what was placed
+/// since the look), without counting it: no in a frame reset's grace, with no
+/// figures, or with an AMD driver's budget of 0 (the recovery waits for real
+/// figures).
+pub(crate) fn room_to_place(bytes: u64) -> bool {
+    if after_reset().is_some() {
+        return false;
+    }
+    let Some(f) = recover_figures() else { return false };
+    room_under(f, PLACED_SINCE.load(Relaxed), bytes)
+}
+
+/// Whether `bytes` more, with `placed` since the look, keep the use of `f`
+/// under four fifths of its budget.
+fn room_under(f: Figures, placed: u64, bytes: u64) -> bool {
+    stays_under(f.budget / 10 * 8, [f.used, placed, bytes, 0])
+}
+
+/// `CLANCY_CARD_BUDGET_FOR` (a test of the recovery): a number of seconds
+/// after which the budget the launch named (`--card-budget`, [`ask`]) is
+/// lifted, counted from the first look; the system's holds from then on.
+/// Unset or `0`: the named budget holds the whole run. Read once.
+fn named_for() -> Option<Duration> {
+    static FOR: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *FOR.get_or_init(|| {
+        let secs = std::env::var("CLANCY_CARD_BUDGET_FOR").ok()?.trim().parse::<u64>().ok().filter(|&s| s > 0)?;
+        tracing::info!("card memory: a named card budget is lifted {secs} s after the first look (CLANCY_CARD_BUDGET_FOR)");
+        Some(Duration::from_secs(secs))
+    })
+}
+
+/// The named budget `asked` at a look: 0 (the system's) once
+/// [`named_for`]'s seconds have passed since `first`.
+fn named_now(asked: u64, first: Instant, lift: Option<Duration>) -> u64 {
+    match lift {
+        Some(lift) if asked != 0 && first.elapsed() >= lift => 0,
+        _ => asked,
+    }
 }
 
 /// How long [`may_place`] goes by the use at a frame reset ([`frame_reset`]).
@@ -2169,6 +2237,32 @@ mod placement_budget_tests {
         let real = Figures { budget: 3 << 30, system: 3 << 30, ..zero };
         assert!(pressure_figures(Some(real), true).is_some_and(|f| f.used > f.target()));
         assert!(pressure_figures(None, true).is_none());
+    }
+
+    #[test]
+    fn a_zero_budget_places_copies_on_amd_cards_with_the_recovery_on_only() {
+        let zero = Figures { budget: 0, system: 0, used: 4 << 30 };
+        // On: no figures, so the copy may be on the card.
+        assert!(place_figures(Some(zero), true, true).is_none());
+        // Off, or another card: as the system gave them (no room: the PC's memory).
+        let off = place_figures(Some(zero), true, false).unwrap();
+        assert!(!room_under(off, 0, 1));
+        assert!(place_figures(Some(zero), false, true).is_some());
+        let real = Figures { budget: 10 << 30, system: 10 << 30, used: 7 << 30 };
+        assert!(place_figures(Some(real), true, true).is_some_and(|f| room_under(f, 0, 1 << 30)));
+        assert!(!room_under(real, 1 << 20, 1 << 30));
+        assert!(!room_under(real, 0, u64::MAX));
+    }
+
+    #[test]
+    fn a_named_budget_is_lifted_only_after_its_seconds() {
+        let first = Instant::now();
+        let named = 10 << 30;
+        assert_eq!(named_now(named, first, None), named);
+        assert_eq!(named_now(named, first, Some(Duration::from_secs(3600))), named);
+        assert_eq!(named_now(named, first, Some(Duration::ZERO)), 0);
+        // No named budget: nothing to lift.
+        assert_eq!(named_now(0, first, Some(Duration::ZERO)), 0);
     }
 
     #[test]

@@ -160,6 +160,11 @@ pub(crate) struct Shadow {
     /// out in while this lives (`crate::poolheap::PoolToken`). After `buffer`, so it goes
     /// after it; never for a copy in a heap shared with other copies (`crate::ownedslab`).
     pool_token: Option<crate::poolheap::PoolToken>,
+    /// Made in the PC's memory for want of room on the card
+    /// (`crate::cardmem::may_place`, or the host's RAM floor for a title
+    /// buffer's): counted alive ([`AWAY_ALIVE`]), and let go to be made again
+    /// on the card once the card is calm (`crate::memrecover`, [`recover`]).
+    away: bool,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -312,36 +317,39 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+/// host has what it takes (`Host::card_ready`); or why not: `Err(true)` for want of room (the card's, by
+/// the layer's budget, or the PC's RAM floor), which the recovery undoes
+/// once the card is calm (`crate::memrecover`); `Err(false)` for any other
+/// reason, which holds.
+fn card_or_away(size: u64) -> Result<ID3D12Resource, bool> {
     let (least, most) = (CARD_LEAST, CARD_MOST);
     if size < least || size >= 1 << 30 {
-        return None;
+        return Err(false);
     }
-    let host = host()?;
+    let host = host().ok_or(false)?;
     if !host.card_ready() {
-        return None;
+        return Err(false);
     }
     // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
     // copy is not made either: the copy stays on the host. Uploads that
     // return host memory are never gated on this.
     if !crate::host::host_ram_ok() {
-        return None;
+        return Err(true);
     }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
-        return None;
+        return Err(true);
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
+        return Err(false);
     }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
-    buffer
+    buffer.ok_or(false)
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -426,16 +434,18 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 }
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
-/// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    let host = host()?;
+/// window, if it is to be there ([`WINDOW_MAPPED_MOST`]); or why not, as
+/// [`card_or_away`]'s: `Err(true)` for want of room on the card by the
+/// layer's budget.
+fn window_mapped_for(size: u64) -> Result<(ID3D12Resource, *mut u8), bool> {
+    let host = host().ok_or(false)?;
     let room = crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
-        return None;
+        return Err(!room);
     }
     let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
     if made.is_none() {
@@ -443,7 +453,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
-    made
+    made.ok_or(false)
 }
 
 /// Buffer objects' and taken buffers' copies in card memory the CPU maps
@@ -1640,6 +1650,10 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if self.away {
+            AWAY_ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+            AWAY_ALIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        }
         let window = self.window;
         if self.mapped {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
@@ -1814,6 +1828,139 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// Title buffers' copies made in the PC's memory for want of room
+/// ([`Shadow::away`]), with their key in the table, for [`recover`]. The
+/// lock is taken under the table's and never the other way round.
+static AWAY_BUFFERS: Mutex<std::collections::VecDeque<((u64, usize), std::sync::Weak<Shadow>)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// Copies made in the PC's memory for want of room alive ([`Shadow::away`]),
+/// and their bytes.
+static AWAY_ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`AWAY_ALIVE`]: copies made in the PC's memory for want of room alive, and their bytes.
+pub(crate) fn away_alive() -> (u64, u64) {
+    (AWAY_ALIVE[0].load(Ordering::Relaxed), AWAY_ALIVE[1].load(Ordering::Relaxed))
+}
+
+/// The most entries of [`AWAY_BUFFERS`] one [`recover`] looks at.
+const RECOVER_LOOKS: usize = 256;
+
+impl Shadow {
+    /// Made in the PC's memory for want of room ([`Shadow::away`]): counted.
+    fn set_away(&mut self) {
+        self.away = true;
+        AWAY_ALIVE[0].fetch_add(1, Ordering::Relaxed);
+        AWAY_ALIVE[1].fetch_add(self.len, Ordering::Relaxed);
+        use crate::memrecover::{AWAY, AWAY_BYTES, COUNT};
+        COUNT[AWAY].fetch_add(1, Ordering::Relaxed);
+        COUNT[AWAY_BYTES].fetch_add(self.len, Ordering::Relaxed);
+    }
+
+    /// Whether a copy made in the PC's memory for want of room may be let go
+    /// now, under its table's write lock, `holders` holding it beside the
+    /// table: held by nothing else (no list not yet reset, no memo, no pass
+    /// over the heap, no numbering of `crate::memory`, no submission
+    /// comparing it), its host buffer by nothing else (no view slot), and no
+    /// range shaders may still be writing: [`let_go_idle`]'s condition.
+    fn may_go_back(self: &Arc<Shadow>, holders: usize) -> bool {
+        self.away
+            && !self.owned
+            && Arc::strong_count(self) == 1 + holders
+            && crate::host::references(&self.buffer) == 1
+            && self.pending.try_lock().is_ok_and(|p| p.list.is_empty() && p.set.is_empty())
+    }
+}
+
+/// The recovery's step (`crate::memrecover`): lets go of copies made in the
+/// PC's memory for want of room that nothing but their table holds, while
+/// the card has room for each by `crate::cardmem::may_place`'s rule, up to
+/// `left` bytes (the first whatever its size): each is made again at the
+/// next read of its memory, on the card, as at a first use. Title buffers'
+/// first, then windows outside buffers (those idle for four frames, as
+/// [`let_go_idle`] has them). Returns the bytes let go.
+pub(crate) fn recover(left: u64) -> u64 {
+    use crate::memrecover::{BACK_ALL, BACK_BUFFERS, BACK_BYTES, BACK_WINDOWS, COUNT, takes};
+    let mut spent = 0u64;
+    let room = |spent: u64, bytes: u64| takes(left, spent, bytes) && crate::cardmem::room_to_place(spent + bytes);
+    // Title buffers': looked at in turn, at most [`RECOVER_LOOKS`] a step.
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    if crate::host::host_ram_ok() {
+        let picked: Vec<((u64, usize), std::sync::Weak<Shadow>, u64)> = {
+            let mut away = AWAY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut picked = Vec::new();
+            let mut planned = 0u64;
+            for _ in 0..away.len().min(RECOVER_LOOKS) {
+                let Some((key, weak)) = away.pop_front() else { break };
+                let Some(copy) = weak.upgrade() else { continue };
+                let size = copy.len.next_multiple_of(1 << 16);
+                let fits = CARD_BYTES[0].load(Ordering::Relaxed) + planned + size <= CARD_MOST;
+                // Held by this look too.
+                if fits && copy.may_go_back(1) && room(spent + planned, size) {
+                    planned += size;
+                    picked.push((key, weak, size));
+                } else {
+                    away.push_back((key, weak));
+                }
+            }
+            picked
+        };
+        if !picked.is_empty() {
+            let mut map = buffers_mut();
+            for (key, weak, size) in picked {
+                let entry = map.get_mut(&key).filter(|e| {
+                    e.shadow.as_ref().is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), weak.as_ptr()) && s.may_go_back(0))
+                });
+                let Some(entry) = entry else { continue };
+                if let Some(copy) = entry.shadow.take() {
+                    // Another copy answers for its range from the next ask on
+                    // (told under the lock, as every change is).
+                    crate::descriptor::stage::changed(key.0, entry.end);
+                    spent += size;
+                    COUNT[BACK_BUFFERS].fetch_add(1, Ordering::Relaxed);
+                    gone.push(copy);
+                }
+            }
+        }
+    }
+    for copy in gone {
+        COUNT[BACK_BYTES].fetch_add(copy.len, Ordering::Relaxed);
+        COUNT[BACK_ALL].fetch_add(1, Ordering::Relaxed);
+        retire_copy(copy);
+    }
+    // Windows outside buffers'.
+    const IDLE_FRAMES: u64 = 4;
+    let windows: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut keys = Vec::new();
+        for (key, s) in map.iter() {
+            if !s.away || s.mapped || s.card.is_some() {
+                continue;
+            }
+            if !takes(left, spent, s.len) {
+                break;
+            }
+            let fits = MAPPED[0].load(Ordering::Relaxed) + s.len <= WINDOW_MAPPED_MOST;
+            if fits
+                && s.may_go_back(0)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, IDLE_FRAMES)
+                && crate::cardmem::room_to_place(spent + s.len)
+            {
+                spent += s.len;
+                keys.push(*key);
+            }
+        }
+        keys.into_iter().filter_map(|key| map.remove(&key)).collect()
+    };
+    for window in windows {
+        COUNT[BACK_WINDOWS].fetch_add(1, Ordering::Relaxed);
+        COUNT[BACK_BYTES].fetch_add(window.len, Ordering::Relaxed);
+        COUNT[BACK_ALL].fetch_add(1, Ordering::Relaxed);
+        crate::host::retire_release(window.len as usize, window);
+    }
+    spent
+}
+
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
 /// address), its bytes, the holders of the `Arc` and the references on its
 /// host buffer, each copy once: how many there are and their bytes; those
@@ -1875,6 +2022,9 @@ pub(crate) fn memory_line() {
         started.saturating_sub(finished),
         waiting,
     );
+    if let Some(line) = crate::memrecover::line() {
+        tracing::info!("  {line}");
+    }
     if upload_mapped() {
         tracing::info!(
             "  buffer objects' and taken buffers' copies written by the CPU in the card's memory (CLANCY_BUFOBJ_MAPPED): \
@@ -2188,6 +2338,7 @@ impl Shadow {
             sums: Mutex::default(),
             written_counted: 0,
             pool_token: None,
+            away: false,
         }
     }
 
@@ -5377,6 +5528,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if copy.card.is_some() {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
+            // A copy in the PC's memory for want of room: listed for the
+            // recovery (`crate::memrecover`). The list's lock is taken under
+            // the table's and never the other way round.
+            if copy.away {
+                AWAY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push_back((key, Arc::downgrade(&copy)));
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             match (sends, mapped_first) {
@@ -5452,7 +5609,8 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
-    let (buffer, card) = match card_for(size) {
+    let mut away = false;
+    let (buffer, card) = match card_or_away(size).map_err(|room| away = room).ok() {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
@@ -5475,6 +5633,9 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         tracing::trace!(start = format_args!("{start:#x}"), len, "host copy: a buffer's made");
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    if away {
+        shadow.set_away();
+    }
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
@@ -5695,10 +5856,11 @@ fn made_window(
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mapped = window_mapped_for(len);
-    let is_mapped = mapped.is_some();
+    let is_mapped = mapped.is_ok();
+    let away = mapped.as_ref().is_err_and(|&away| away);
     let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+        Ok(made) => made,
+        Err(_) => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
     };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // SAFETY: a live buffer.
@@ -5715,6 +5877,9 @@ fn made_window(
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
+    if away {
+        shadow.set_away();
+    }
     Some(Arc::new(shadow))
 }
 

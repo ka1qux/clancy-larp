@@ -898,6 +898,9 @@ fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
     crate::descriptor::stage::sweep();
+    // Once a frame: copies placed in the PC's memory for want of room go back
+    // to the card once it is calm (`crate::memrecover`).
+    crate::memrecover::tick();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
