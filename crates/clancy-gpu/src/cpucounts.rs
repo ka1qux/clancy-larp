@@ -28,8 +28,9 @@
 //! - `submit_ms`, `submits`, `submit_calls`, `submit_merged`: the host submissions sent ahead
 //!   (`crate::host` `Host::submit`): their time on the submitting thread from after the waits
 //!   for flights before them to their lists sent, the waits for flights inside left out; how
-//!   many; their `ExecuteCommandLists` calls of the title's lists; and the value writes that
-//!   ended no call (`CLANCY_SUBMIT_MERGE`).
+//!   many; their `ExecuteCommandLists` calls of the title's lists (the compare list's own call
+//!   left out, none for a submission with no lists); and the calls `CLANCY_SUBMIT_MERGE` saved
+//!   (a write it joined at the submission's last list saves none).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

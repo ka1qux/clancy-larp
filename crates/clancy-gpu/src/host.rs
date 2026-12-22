@@ -13216,10 +13216,8 @@ impl Host {
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
-        let mut ends: Vec<usize> = Vec::new();
-        let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut groups = Groups::with_capacity(runs.len());
         let merge = late && crate::perf_flags::submit_merge();
-        let mut merged = 0u64;
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -13297,14 +13295,9 @@ impl Host {
             // With `CLANCY_SUBMIT_MERGE`, only where a wait of the other
             // host queue has named what it writes there
             // (`crate::list::write_end_mergeable`).
-            groups_of.push(ends.len());
-            if late && list.ends_at_write() {
-                if merge && crate::list::write_end_mergeable(&list.deferred().writes, queue) {
-                    merged += 1;
-                } else {
-                    ends.push(lists.len());
-                }
-            }
+            groups.run(lists.len(), late && list.ends_at_write(), || {
+                merge && crate::list::write_end_mergeable(&list.deferred().writes, queue)
+            });
         }
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
@@ -13476,22 +13469,14 @@ impl Host {
                     self.behind_fetch();
                     order
                 });
-                // The compare list in a call of its own (see `check_at`).
-                if let Some(at) = check_at
-                    && at > 0
-                    && !ends.contains(&at)
-                {
-                    ends.push(at);
-                    ends.sort_unstable();
-                }
-                // A group that would end with the submission's last list
-                // is the submission itself.
-                ends.retain(|&end| end < lists.len());
+                // The compare list in a call of its own (see `check_at`); no
+                // end at the last list.
+                groups.close(lists.len(), check_at);
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &groups.ends)
             });
             self.card_sent(queue);
             // Measuring aid (`CLANCY_CPU_COUNTS`): the submission's time on
@@ -13501,8 +13486,8 @@ impl Host {
                 use crate::cpucounts::{N, add};
                 add(N::SubmitNs, counted.map_or(0, |c| c.elapsed().saturating_sub(settled).as_nanos() as u64));
                 add(N::Submits, 1);
-                add(N::SubmitCalls, ends.len() as u64 + 1);
-                add(N::SubmitMerged, merged);
+                add(N::SubmitCalls, groups.calls(lists.len(), check_at) as u64);
+                add(N::SubmitMerged, groups.saved(lists.len(), check_at) as u64);
             }
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
@@ -13512,7 +13497,7 @@ impl Host {
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
-            for (&list, &group) in runs.iter().zip(&groups_of) {
+            for (&list, &group) in runs.iter().zip(&groups.of) {
                 for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                     let range = (*address, *address + *len);
                     match closed
@@ -22615,3 +22600,164 @@ mod retired_lock_order_tests {
         assert!(counts.iter().all(|c| c.load(Ordering::SeqCst) == 1));
     }
 }
+
+/// Where the `ExecuteCommandLists` calls of a submission's lists end
+/// ([`Host::send_groups`]): places in its lists, rising, each below their
+/// count once [`Groups::close`]d; per run, the call its list is in (its
+/// writes count from the signal behind that call, or from the submission's
+/// fence after the last); and the ends `CLANCY_SUBMIT_MERGE` left out.
+#[derive(Debug, Default)]
+struct Groups {
+    ends: Vec<usize>,
+    of: Vec<usize>,
+    merged: Vec<usize>,
+}
+
+impl Groups {
+    fn with_capacity(runs: usize) -> Groups {
+        Groups { ends: Vec::new(), of: Vec::with_capacity(runs), merged: Vec::new() }
+    }
+
+    /// A run whose lists end at place `at`: where `ends_at_write` (its list
+    /// ends at a value write a queue may wait for), the call ends there
+    /// unless `merged` says the write may share it with what follows.
+    fn run(&mut self, at: usize, ends_at_write: bool, merged: impl FnOnce() -> bool) {
+        self.of.push(self.ends.len());
+        if ends_at_write {
+            if merged() { self.merged.push(at) } else { self.ends.push(at) }
+        }
+    }
+
+    /// The submission's `len` lists made: the compare list at `check_at`
+    /// in a call of its own, and no end at the last list (a call that ends
+    /// there is the submission's own).
+    fn close(&mut self, len: usize, check_at: Option<usize>) {
+        if let Some(at) = check_at
+            && at > 0
+            && !self.ends.contains(&at)
+        {
+            self.ends.push(at);
+            self.ends.sort_unstable();
+        }
+        self.ends.retain(|&end| end < len);
+    }
+
+    /// The calls with lists in them that `ends` cut `len` lists into (an
+    /// end repeated, or at 0, makes a call with none: only its signal).
+    fn calls_with(ends: impl Iterator<Item = usize>, len: usize) -> usize {
+        let mut calls = 0;
+        let mut start = 0;
+        for end in ends.chain([len]) {
+            if end > start {
+                calls += 1;
+                start = end;
+            }
+        }
+        calls
+    }
+
+    /// Of a closed submission of `len` lists, its calls with the title's
+    /// lists (the compare list's own call left out; none where it has no
+    /// lists).
+    fn calls(&self, len: usize, check_at: Option<usize>) -> usize {
+        Self::calls_with(self.ends.iter().copied(), len).saturating_sub(usize::from(check_at.is_some()))
+    }
+
+    /// The calls the ends left out saved: those of the submission had they
+    /// ended calls, less those it has.
+    fn saved(&self, len: usize, check_at: Option<usize>) -> usize {
+        if self.merged.is_empty() {
+            return 0;
+        }
+        let mut all: Vec<usize> = self.ends.iter().chain(&self.merged).copied().filter(|&e| e < len).collect();
+        all.sort_unstable();
+        let had = Self::calls_with(all.into_iter(), len).saturating_sub(usize::from(check_at.is_some()));
+        had.saturating_sub(self.calls(len, check_at))
+    }
+}
+
+#[cfg(test)]
+mod groups_tests {
+    use super::Groups;
+
+    /// Runs as (where their lists end, whether at a write, whether merged).
+    fn made(runs: &[(usize, bool, bool)], len: usize, check_at: Option<usize>) -> Groups {
+        let mut g = Groups::with_capacity(runs.len());
+        for &(at, write, merged) in runs {
+            g.run(at, write, || merged);
+        }
+        g.close(len, check_at);
+        g
+    }
+
+    /// The mark a run's writes count from, as the submission takes it.
+    fn mark(g: &Groups, run: usize, marks: &[u64], fence: u64) -> u64 {
+        marks.get(g.of[run]).copied().unwrap_or(fence)
+    }
+
+    #[test]
+    fn without_the_switch_each_write_ends_its_call() {
+        // Four runs of two lists each (a prelude and the title's), the
+        // second and third ending at waited writes; the compare list last.
+        let g = made(&[(2, false, false), (4, true, false), (6, true, false), (8, false, false)], 9, Some(8));
+        assert_eq!(g.ends, [4, 6, 8]);
+        assert_eq!(g.of, [0, 0, 1, 2]);
+        // Calls: [0,4) [4,6) [6,8) and the compare list's [8,9), left out.
+        assert_eq!(g.calls(9, Some(8)), 3);
+        assert_eq!(g.saved(9, Some(8)), 0);
+        // The marks the signals behind the calls gave: each write its own.
+        let marks = [11, 12, 13];
+        assert_eq!([1, 2, 3].map(|r| mark(&g, r, &marks, 14)), [11, 12, 13]);
+    }
+
+    #[test]
+    fn a_merged_write_counts_from_the_next_signal() {
+        // The second run's write is waited for by its own queue only.
+        let g = made(&[(2, false, false), (4, true, true), (6, true, false), (8, false, false)], 9, Some(8));
+        assert_eq!(g.ends, [6, 8]);
+        assert_eq!(g.of, [0, 0, 0, 1]);
+        assert_eq!(g.calls(9, Some(8)), 2);
+        assert_eq!(g.saved(9, Some(8)), 1);
+        // Its write counts from the signal behind the third run's list,
+        // never from an earlier one.
+        let marks = [12, 13];
+        assert_eq!(mark(&g, 1, &marks, 14), 12);
+        assert_eq!(mark(&g, 2, &marks, 14), 12);
+        // A write the other queue waits for keeps its own end.
+        assert!(g.ends.contains(&6));
+    }
+
+    #[test]
+    fn a_merged_write_at_the_end_saves_nothing() {
+        // The last list ends at the write: its end was never a call's.
+        let g = made(&[(2, false, false), (4, true, true)], 4, None);
+        assert!(g.ends.is_empty());
+        assert_eq!(g.calls(4, None), 1);
+        assert_eq!(g.saved(4, None), 0);
+        // Its write counts from the submission's fence.
+        assert_eq!(mark(&g, 1, &[], 20), 20);
+        // The same at the end with the compare list behind it: that end
+        // was the compare list's own.
+        let g = made(&[(2, true, true)], 3, Some(2));
+        assert_eq!(g.ends, [2]);
+        assert_eq!((g.calls(3, Some(2)), g.saved(3, Some(2))), (1, 0));
+    }
+
+    #[test]
+    fn empty_calls_are_not_counted() {
+        // Nothing sent: only the signal.
+        let g = made(&[], 0, None);
+        assert_eq!(g.calls(0, None), 0);
+        // Only the compare list.
+        let g = made(&[], 1, Some(0));
+        assert_eq!(g.calls(1, Some(0)), 0);
+        // A run whose list was left out repeats the end before it: one
+        // call with lists, and no saving where the repeat was merged.
+        let g = made(&[(2, true, false), (2, true, false), (4, false, false)], 4, None);
+        assert_eq!(g.ends, [2, 2]);
+        assert_eq!(g.calls(4, None), 2);
+        let g = made(&[(2, true, false), (2, true, true), (4, false, false)], 4, None);
+        assert_eq!(g.saved(4, None), 0);
+    }
+}
+
