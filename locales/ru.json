@@ -813,6 +813,7 @@
         "status.fsr_ray_regen_upscaler": "Используется, только когда апскейлер — FSR.",
         "status.fsr_ray_regen_waiting": "Последний кадр оставлен без изменений: не хватило входных данных игры (прохода G-буфера или камеры).",
         "status.fsr_version_answers": "FSR {0} активен.",
+        "status.hud_follows_menus": "HUD следует за меню к краям экрана; выключите «Меню для сверхшироких экранов», чтобы использовать это.",
         "status.not_readied": "не готово",
         "status.not_there": "Не найдено: {0}.",
         "status.reflex_next_frame": "Передано драйверу на следующем кадре.",

@@ -814,6 +814,7 @@
         "status.fsr_ray_regen_upscaler": "Wird nur verwendet, wenn FSR der Upscaler ist.",
         "status.fsr_ray_regen_waiting": "Das letzte Bild blieb unverändert: Eine Eingabe des Spiels (G-Buffer-Pass oder Kamera) fehlte.",
         "status.fsr_version_answers": "FSR {0} aktiv.",
+        "status.hud_follows_menus": "Das HUD folgt den Menüs bis an die Bildschirmränder; schalte Ultrawide-Menüs aus, um dies zu nutzen.",
         "status.not_readied": "nicht bereit",
         "status.not_there": "Nicht verfügbar: {0}.",
         "status.reflex_next_frame": "Wird beim nächsten Frame an den Treiber übergeben.",

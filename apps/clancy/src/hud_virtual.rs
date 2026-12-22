@@ -47,6 +47,10 @@ fn requested_stage() -> Option<((u32, u32), (u32, u32))> {
 /// Request the reset only from the render thread, before its first test at
 /// frame end, just like a change of upscaler.
 pub fn frame_begins() {
+    // Only the experimental virtual HUD changes its stage while the title runs.
+    if !clancy_hle::modules::d3d12x::virtual_hud() {
+        return;
+    }
     let request = RESET_REQUEST.load(Ordering::Acquire);
     let Some(address) = stage_address() else { return };
     let Some((stage, _)) = requested_stage() else { return };
@@ -64,6 +68,9 @@ pub fn frame_begins() {
 /// Take a pending HUD size in the first reset callback, before the next
 /// callback recreates the UI pool and its surfaces.
 pub fn resetting() {
+    if !clancy_hle::modules::d3d12x::virtual_hud() {
+        return;
+    }
     let base = TITLE_BASE.load(Ordering::Acquire);
     let Some(address) = stage_address() else { return };
     let Some((stage, output)) = requested_stage() else { return };

@@ -1272,6 +1272,7 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
         "upscaler_mode" => !upscaler_on(s),
         "fsr4_model" => clancy_gpu::fsr::fsr4_model_unused().is_some(),
         "fsr_ray_regen" => clancy_gpu::rayregen::dimmed(),
+        "hud_placement" | "hud_scale" => clancy_gpu::hud_layout::hud_rows_unused().is_some(),
         _ => false,
     }
 }
@@ -2583,6 +2584,19 @@ pub(super) mod tests {
         act_on(&mut s, BACK);
         act_on(&mut s, RESET);
         assert_eq!(s.opts[o].wanted, None);
+    }
+
+    /// With the menus' wide stage the title lays the HUD out with them: the HUD placement and
+    /// HUD scale rows are dimmed and say why (switch the ultrawide menus off to use them).
+    #[test]
+    fn the_hud_rows_are_dim_and_say_why_with_the_menus_wide_stage() {
+        let s = a_state();
+        clancy_gpu::hud_layout::set_wide_stage((5160, 2160));
+        for key in ["hud_placement", "hud_scale"] {
+            let opt = s.opts.iter().find(|o| o.def.key == key).expect(key);
+            assert!(unused(&s, opt), "{}", opt.def.key);
+            assert_eq!(super::super::ours_status(opt.def.target), t("status.hud_follows_menus"));
+        }
     }
 
     /// The HDR calibration's row: in a run that does not present HDR10 (a test's), Enter or a

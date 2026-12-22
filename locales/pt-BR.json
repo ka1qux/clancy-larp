@@ -810,6 +810,7 @@
         "status.fsr_ray_regen_upscaler": "Usado só quando o FSR é o upscaler.",
         "status.fsr_ray_regen_waiting": "O último quadro ficou como estava: faltou uma entrada do jogo (passo do G-buffer ou câmera).",
         "status.fsr_version_answers": "FSR {0} responde.",
+        "status.hud_follows_menus": "O HUD acompanha os menus até as bordas da tela; desligue Menus ultrawide para usar isto.",
         "status.not_readied": "não preparado",
         "status.not_there": "Ausente: {0}.",
         "status.reflex_next_frame": "Será entregue ao driver no próximo quadro do jogo.",

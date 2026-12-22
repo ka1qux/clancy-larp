@@ -765,7 +765,7 @@ fn ours_status(target: Target) -> String {
         Target::Fsr4Model => clancy_gpu::fsr::fsr4_model_status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
-        Target::HudPlacement | Target::HudScale => String::new(),
+        Target::HudPlacement | Target::HudScale => clancy_gpu::hud_layout::hud_rows_status(),
         Target::UltrawideMenus => clancy_gpu::hud_layout::wide_menus_status(),
         Target::FrameGenerator => {
             let said = clancy_gpu::dlssfg::status();

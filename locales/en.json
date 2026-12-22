@@ -811,6 +811,7 @@
         "status.fsr_ray_regen_upscaler": "Only used while FSR is the upscaler.",
         "status.fsr_ray_regen_waiting": "The last frame was left as it was: an input of the game's (G-buffer pass or camera) was missing.",
         "status.fsr_version_answers": "FSR {0} answers.",
+        "status.hud_follows_menus": "The HUD follows the menus to the screen edges; switch Ultrawide menus off to use this.",
         "status.not_readied": "not readied",
         "status.not_there": "Not there: {0}.",
         "status.reflex_next_frame": "Given to the driver at the title's next frame.",

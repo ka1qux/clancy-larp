@@ -810,6 +810,7 @@
         "status.fsr_ray_regen_upscaler": "Używane tylko wtedy, gdy skalerem jest FSR.",
         "status.fsr_ray_regen_waiting": "Ostatnia klatka pozostała bez zmian: brakowało danych wejściowych gry (przebiegu G-buffera lub kamery).",
         "status.fsr_version_answers": "FSR {0} aktywny.",
+        "status.hud_follows_menus": "HUD podąża za menu do krawędzi ekranu; wyłącz Menu ultrawide, aby tego użyć.",
         "status.not_readied": "nieprzygotowane",
         "status.not_there": "Niedostępne: {0}.",
         "status.reflex_next_frame": "Zostanie przekazane sterownikowi przy następnej klatce gry.",

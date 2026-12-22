@@ -68,14 +68,38 @@ pub fn wide_menus_asked() -> bool {
 /// The stage the title lays its interface out on for the menus to reach the
 /// screen edges: the output's own shape, 2160 high (the height the interface
 /// is made for, so text and buttons keep their 4K size), e.g. 5160x2160 on
-/// 3440x1440 and 7680x2160 on 5120x1440. `None` on an output not wider than
-/// 16:9, which keeps the title's 3840x2160 stage: nothing changes there.
+/// 3440x1440 and 7680x2160 on 5120x1440. `None` on an output narrower than
+/// [`WIDE_MENUS_FROM`] (37:20, 1.85:1), which keeps the title's 3840x2160
+/// stage: 16:9, 16:10, and the screens a hair wider than 16:9 (1366x768,
+/// 1.779:1, gave a stage of 3842 pixels and a HUD of other rows for nothing).
 pub fn wide_menus_stage(output: (u32, u32)) -> Option<(u32, u32)> {
     let (width, height) = output;
-    if height == 0 || u64::from(width) * 9 <= u64::from(height) * 16 {
+    let (w, h) = WIDE_MENUS_FROM;
+    if height == 0 || u64::from(width) * u64::from(h) < u64::from(height) * u64::from(w) {
         return None;
     }
     virtual_size(output, true, 1.0)
+}
+
+/// The least shape, width to height, the menus are spread at: 1.85:1, past
+/// every 16:9 size rounded to whole pixels and below 2560x1080 (2.37:1).
+pub const WIDE_MENUS_FROM: (u32, u32) = (37, 20);
+
+/// Why the HUD placement and HUD scale rows do nothing in this run: the
+/// locale key of the reason, while the menus' wide stage lays the HUD out
+/// with them (under the experimental virtual HUD the rows choose its stage
+/// and act).
+pub fn hud_rows_unused() -> Option<&'static str> {
+    hud_rows_unused_why(wide_stage().is_some())
+}
+
+fn hud_rows_unused_why(wide: bool) -> Option<&'static str> {
+    wide.then_some("status.hud_follows_menus")
+}
+
+/// The HUD rows' line in the menu: the reason they do nothing, if so.
+pub fn hud_rows_status() -> String {
+    hud_rows_unused().map(|key| clancy_core::i18n::text(key).to_owned()).unwrap_or_default()
 }
 
 /// The wide stage is in the title for this run (`apps/clancy` after its
@@ -205,7 +229,29 @@ fn viewport_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{viewport_rect, virtual_hud_said, virtual_size, wide_menus_stage};
+    use super::{hud_rows_unused_why, viewport_rect, virtual_hud_said, virtual_size, wide_menus_stage};
+
+    /// Screens a hair wider than 16:9 (1366x768, 1360x768) keep the title's
+    /// stage; 2560x1080 (21:9) and the rest past 1.85:1 get the wide one.
+    #[test]
+    fn only_screens_from_1_85_to_1_get_the_wide_stage() {
+        assert_eq!(wide_menus_stage((1366, 768)), None);
+        assert_eq!(wide_menus_stage((1360, 768)), None);
+        assert_eq!(wide_menus_stage((1920, 1080)), None);
+        assert_eq!(wide_menus_stage((1920, 1200)), None);
+        assert_eq!(wide_menus_stage((2560, 1080)), Some((5120, 2160)));
+        // At the line: 1.85:1 itself is wide, a pixel less is not.
+        assert_eq!(wide_menus_stage((1998, 1080)), Some((3996, 2160)));
+        assert_eq!(wide_menus_stage((1997, 1080)), None);
+    }
+
+    /// The HUD rows say why they do nothing only while the wide stage is in.
+    #[test]
+    fn the_hud_rows_say_why_with_the_wide_stage() {
+        assert_eq!(hud_rows_unused_why(true), Some("status.hud_follows_menus"));
+        assert_eq!(hud_rows_unused_why(false), None);
+        assert!(clancy_core::i18n::lookup("status.hud_follows_menus").is_some());
+    }
 
     /// 21:9 and 32:9: the interface is laid out on a stage of the output's
     /// shape, 2160 high, so the menus reach the screen edges at the size

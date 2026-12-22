@@ -813,6 +813,7 @@
         "status.fsr_ray_regen_upscaler": "僅在使用 FSR 超解析度時有效。",
         "status.fsr_ray_regen_waiting": "上一幀維持原樣：缺少遊戲的輸入（G-buffer 階段或攝影機）。",
         "status.fsr_version_answers": "FSR {0} 運作中。",
+        "status.hud_follows_menus": "HUD 會隨選單一起移到螢幕邊緣；關閉「超寬螢幕選單」即可使用此項。",
         "status.not_readied": "尚未就緒",
         "status.not_there": "不可用：{0}。",
         "status.reflex_next_frame": "將在遊戲下一幀提交給驅動程式。",

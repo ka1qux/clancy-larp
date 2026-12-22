@@ -812,6 +812,7 @@
         "status.fsr_ray_regen_upscaler": "Solo se usa cuando FSR es el escalador.",
         "status.fsr_ray_regen_waiting": "El último fotograma quedó como estaba: faltaba una entrada del juego (pase del G-buffer o cámara).",
         "status.fsr_version_answers": "FSR {0} responde.",
+        "status.hud_follows_menus": "El HUD sigue a los menús hasta los bordes de la pantalla; desactiva Menús ultrapanorámicos para usar esto.",
         "status.not_readied": "no preparado",
         "status.not_there": "No está: {0}.",
         "status.reflex_next_frame": "Se da al controlador en el próximo fotograma del juego.",

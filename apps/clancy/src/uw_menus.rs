@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// The stage for this run when the menus are to reach the screen edges: the
-/// option on, an output wider than 16:9, build 1.0.2.1 and the Series X
+/// option on, an output of 1.85:1 or wider, build 1.0.2.1 and the Series X
 /// profile (Series S lays its interface out on a plane of its own).
 pub fn stage(hash: &str, series_s: bool, output: (u32, u32)) -> Option<(u32, u32)> {
     let stage = clancy_hle::modules::d3d12x::wide_menus_stage(output)?;

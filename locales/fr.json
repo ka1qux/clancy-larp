@@ -814,6 +814,7 @@
         "status.fsr_ray_regen_upscaler": "Utilisé seulement quand FSR est l'upscaler.",
         "status.fsr_ray_regen_waiting": "La dernière image est restée telle quelle : une entrée du jeu (passe du G-buffer ou caméra) manquait.",
         "status.fsr_version_answers": "FSR {0} actif.",
+        "status.hud_follows_menus": "Le HUD suit les menus jusqu'aux bords de l'écran ; désactivez Menus ultra-larges pour utiliser ceci.",
         "status.not_readied": "non prêt",
         "status.not_there": "Indisponible : {0}.",
         "status.reflex_next_frame": "Transmis au pilote à la prochaine image.",

@@ -811,6 +811,7 @@
         "status.fsr_ray_regen_upscaler": "Yalnızca ölçekleyici FSR iken kullanılır.",
         "status.fsr_ray_regen_waiting": "Son kare olduğu gibi bırakıldı: oyunun bir girdisi (G-buffer geçişi ya da kamera) eksikti.",
         "status.fsr_version_answers": "FSR {0} etkin.",
+        "status.hud_follows_menus": "HUD, menülerle birlikte ekran kenarlarına gider; bunu kullanmak için Ultra geniş menüler'i kapatın.",
         "status.not_readied": "hazır değil",
         "status.not_there": "Kullanılamıyor: {0}.",
         "status.reflex_next_frame": "Sonraki karede sürücüye iletilecek.",
