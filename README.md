@@ -185,7 +185,7 @@ repository.
 - **Recommended settings** (Home page): the launcher reads the graphics card's
   memory, the screen, the RAM and the processor and suggests the output
   resolution, the upscaler mode and its sharpening, the frame-rate cap, the
-  texture detail, the pedestrian and traffic density and motion blur off (and,
+  texture detail, the pedestrian and traffic density (and,
   on cards of 12 GB or more, anisotropic filtering 16x and, on AMD's, the
   sharper distant textures); nothing changes unless you accept. A new
   folder asks once, at its first open. **Graphics > Profile** sets the whole

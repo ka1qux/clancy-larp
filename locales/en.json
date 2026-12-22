@@ -749,7 +749,7 @@
         "setting.vehicle_lod_bias.label": "Vehicle detail bias",
         "setting.vehicle_texture_limit.about": "Highest texture quality of vehicles.",
         "setting.vehicle_texture_limit.label": "Vehicle texture limit",
-        "setting.vignette.about": "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+        "setting.vignette.about": "The darkened corners and edges of the picture, also when aiming or moving fast. Drawn as the title does by default; off removes them. Game build 1.0.2.1 only.",
         "setting.vignette.label": "Vignette",
         "setting.volumetrics_lighting_quality.about": "Quality of the lighting of volumetric effects.",
         "setting.volumetrics_lighting_quality.label": "Volumetric lighting quality",

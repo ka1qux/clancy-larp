@@ -857,6 +857,7 @@ impl App {
         root.with_data(s.get("data_dir"));
         play::turn_weather_on_once(&mut s, root.layer.as_ref(), &root.ini());
         play::distances_back_once(&mut s, root.layer.as_ref(), &root.ini());
+        play::effects_back_once(&mut s, root.layer.as_ref(), &root.ini());
         play::store_on_once(&mut s, &root.ini());
         let lang = Self::lang_of(lang_arg.as_deref().unwrap_or(s.get("ui_language")));
         let last = s.get("last_tab");
@@ -5056,11 +5057,10 @@ mod tests {
     fn the_options_the_ps5_pro_wrote_go_back_to_default_on_a_card_under_10_gb_only() {
         let ps5: String = system::PS5_PRO.iter().map(|(k, v)| format!("{k} = {v}\r\n")).collect();
         let (dir, mut app, settings) = folder_with_options("reco-ps5-pro", &ps5);
-        // What stays: the lowest levels (and motion blur off), the `medium`s, the 2 of the
-        // vehicles in high detail and of the sun's screen-space shadows (their scales go to 8 and
-        // 3), and what is not a picture's level (the frame's pace, the game's own features).
+        // What stays: the lowest levels, the `medium`s, the 2 of the vehicles in high detail and of
+        // the sun's screen-space shadows (their scales go to 8 and 3), and what is not a picture's
+        // level (the frame's pace, the game's own features).
         let stay = [
-            "motion_blur",
             "rt_directional_shadows",
             "local_shadow_quality",
             "shadow_soft_shadows",

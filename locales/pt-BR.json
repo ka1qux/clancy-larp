@@ -748,7 +748,7 @@
         "setting.vehicle_lod_bias.label": "Viés de detalhe de veículos",
         "setting.vehicle_texture_limit.about": "Qualidade máxima de textura de veículos.",
         "setting.vehicle_texture_limit.label": "Limite de textura de veículos",
-        "setting.vignette.about": "Os cantos e as bordas escurecidos da imagem, inclusive ao mirar ou andar rápido. Desligado os remove. Somente versão 1.0.2.1.",
+        "setting.vignette.about": "Os cantos e as bordas escurecidos da imagem, inclusive ao mirar ou andar rápido. Por padrão, desenhados como no jogo; Desligado os remove. Somente versão 1.0.2.1.",
         "setting.vignette.label": "Vinheta",
         "setting.volumetrics_lighting_quality.about": "Qualidade da iluminação de efeitos volumétricos.",
         "setting.volumetrics_lighting_quality.label": "Qualidade de luz volumétrica",

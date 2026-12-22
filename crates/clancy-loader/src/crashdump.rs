@@ -243,12 +243,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("crash.dmp");
         super::prepare(&path);
-        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        // 16-byte aligned, as RtlCaptureContext stores the XMM registers
+        // (windows-sys's CONTEXT is aligned to 8 only: a test whose frame
+        // put it at 8 mod 16 faulted there).
+        let mut aligned = crate::crash::Aligned16(unsafe { std::mem::zeroed::<CONTEXT>() });
+        let context = &mut aligned.0;
         // SAFETY: fills a context of this thread.
-        unsafe { RtlCaptureContext(&mut context) };
+        unsafe { RtlCaptureContext(context) };
         let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
         record.ExceptionCode = 0xe000_0001_u32 as i32;
-        let pointers = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context };
+        let pointers = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: context };
         // SAFETY: an exception record and context of this thread, live for the call.
         unsafe { super::dump(&pointers, &path) };
         let size = std::fs::metadata(&path).map(|m| m.len());
