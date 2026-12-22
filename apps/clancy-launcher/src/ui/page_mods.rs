@@ -323,16 +323,7 @@ impl App {
         } else if on && !st.foreign.is_empty() {
             self.say(fmt(self.t("m_int8_foreign"), &[&st.foreign.join(", "), &dir]), Kind::Warning);
         } else if on {
-            let mb = dlssint8::SIZE.div_ceil(1_000_000).to_string();
-            // NVIDIA Streamline comes with it where its frame generation is asked for and it is not here.
-            let streamline = if dlssint8::needs_streamline(&self.s, Some(layer)) {
-                let gap = if self.chinese() { "" } else { " " };
-                format!("{gap}{}", self.t("m_int8_get_sl"))
-            } else {
-                String::new()
-            };
-            let ask = fmt(self.t("m_int8_get"), &[dlssint8::VERSION, dlssint8::author(), &mb, dlssint8::URL, &dir, &streamline]);
-            self.ask_detail(ask, self.t("m_int8_av"), Kind::Question, Then::DlssInt8);
+            self.int8_on();
         } else {
             // Off at once; its files are taken out on a thread of their own (they are read first).
             self.s.set(dlssint8::KEY, "off");

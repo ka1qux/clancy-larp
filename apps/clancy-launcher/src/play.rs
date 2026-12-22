@@ -1151,12 +1151,13 @@ fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         set(&mut e, "CLANCY_PIPELINES_ALL", "1".into());
     }
     // The process above the desktop's other programs, and its presenting thread in Windows'
-    // Games task (Advanced; off until measured).
+    // Games task (Advanced). The Games task is the layer's own default (2.0): on, nothing is said;
+    // off is said (`0`), else its default would hold.
     if s.on("priority") {
         set(&mut e, "CLANCY_PRIORITY", "above_normal".into());
     }
-    if s.on("mmcss") {
-        set(&mut e, "CLANCY_MMCSS", "1".into());
+    if !s.on("mmcss") {
+        set(&mut e, "CLANCY_MMCSS", "0".into());
     }
     if s.get("pipeline_wait") != "off" {
         set(&mut e, "CLANCY_PIPELINE_WAIT_MS", s.get("pipeline_wait").into());
@@ -2311,19 +2312,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The priority is asked for when turned on; the Games task (MMCSS), the layer's own default
+    /// since 2.0, is said only when turned off (`0`: unsaid, the layer's default would hold).
     #[test]
-    fn priority_and_the_games_task_are_asked_for_only_when_turned_on() {
+    fn priority_is_asked_for_when_on_and_the_games_task_is_turned_off_when_off() {
         let d = scratch("priority");
         let mut s = Settings::default();
+        assert!(s.on("mmcss"), "on by default, as the layer's");
+        let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
+        assert!(!e.iter().any(|(n, _)| n == "CLANCY_MMCSS"), "on: the layer's own, nothing said");
         s.set("priority", "off");
         s.set("mmcss", "off");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
-        assert!(!e.iter().any(|(n, _)| n == "CLANCY_PRIORITY" || n == "CLANCY_MMCSS"));
+        assert!(!e.iter().any(|(n, _)| n == "CLANCY_PRIORITY"));
+        assert!(e.iter().any(|(n, v)| n == "CLANCY_MMCSS" && v == "0"), "off: said, {e:?}");
         s.set("priority", "on");
         s.set("mmcss", "on");
         let e = environment(&s, &layer_in(&d, false, false), true, "20260101-000000");
         assert!(e.iter().any(|(n, v)| n == "CLANCY_PRIORITY" && v == "above_normal"));
-        assert!(e.iter().any(|(n, v)| n == "CLANCY_MMCSS" && v == "1"));
+        assert!(!e.iter().any(|(n, _)| n == "CLANCY_MMCSS"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2361,10 +2368,11 @@ mod tests {
         // The commands the launcher asks of clancy.exe get the same environment.
         s.set("shader_threads", "6");
         assert!(helper_environment(&s, &layer).iter().any(|(n, v)| n == "CLANCY_SHADER_THREADS" && v == "6"));
-        // But not what only a running game takes: the metrics file, the priority, the Games task.
+        // But not what only a running game takes: the metrics file, the priority, the Games task
+        // (said when turned off).
         s.set("metrics", "on");
         s.set("priority", "on");
-        s.set("mmcss", "on");
+        s.set("mmcss", "off");
         s.set("extra", "CLANCY_METRICS=x.csv");
         let game = environment(&s, &layer, true, "20260101-000000");
         assert!(["CLANCY_METRICS", "CLANCY_PRIORITY", "CLANCY_MMCSS"].iter().all(|k| game.iter().any(|(n, _)| n == k)));
