@@ -51,14 +51,12 @@ pub(super) mod ui_colors {
     /// The window under a dialog: black at 59%.
     pub const BACKDROP: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 150);
     /// The 1 point of light on PLAY's top edge: WHITE at 28% over its red.
-    pub const PLAY_GLOW: Color32 = Color32::from_rgba_premultiplied(71, 70, 67, 71);
     pub const NAV_HOVER: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
     pub const NAV_SEL: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x20);
     pub const NAV_TEXT: Color32 = Color32::from_rgb(0xBD, 0xB6, 0xAC);
     pub const BANNER_TEXT: Color32 = Color32::from_rgb(0xD8, 0xD1, 0xC6);
     /// Home's block: charcoal at its right going into deep red at its left.
-    pub const HERO_RED: Color32 = Color32::from_rgb(0x34, 0x10, 0x14);
-    pub const HERO_DARK: Color32 = Color32::from_rgb(0x1A, 0x18, 0x1B);
+    pub const HERO: Color32 = Color32::from_rgb(0x26, 0x14, 0x18);
     /// Discord's own blue (its button's glyph and edge under the pointer).
     pub const DISCORD: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
     /// The words on a medal (dark on gold, silver and bronze).

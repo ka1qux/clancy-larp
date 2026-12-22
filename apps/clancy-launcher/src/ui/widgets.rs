@@ -576,9 +576,11 @@ pub(super) fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -
     let track = if !enabled {
         c::FIELD_OFF
     } else if hover {
-        c::FIELD_HOVER.lerp_to_gamma(c::ACCENT_HOVER, t)
+        // On, the chosen paper (as a picked segment), not the red: red is for PLAY and the one main
+        // button of a page.
+        c::FIELD_HOVER.lerp_to_gamma(c::WHITE, t)
     } else {
-        c::FIELD.lerp_to_gamma(c::ACCENT, t)
+        c::FIELD.lerp_to_gamma(c::CHOSEN, t)
     };
     p.rect_filled(sw, CornerRadius::same(12), track);
     // Off, the track's edge, as a field's.
@@ -587,7 +589,7 @@ pub(super) fn toggle(ui: &mut egui::Ui, value: &mut bool, on: &str, off: &str) -
     }
     let d = 18.0;
     let x = egui::lerp(sw.left() + 3.0 + d / 2.0..=sw.right() - 3.0 - d / 2.0, t);
-    let knob = if enabled { c::SUB.lerp_to_gamma(c::WHITE, t) } else { c::DIM };
+    let knob = if enabled { c::SUB.lerp_to_gamma(c::CHOSEN_TEXT, t) } else { c::DIM };
     p.circle_filled(pos2(x, sw.center().y), d / 2.0, knob);
     if resp.has_focus() {
         focus_ring(ui, sw, 12);

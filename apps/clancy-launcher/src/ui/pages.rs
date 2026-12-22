@@ -6,6 +6,7 @@ use super::*;
 impl App {
     pub(super) fn page_home(&mut self, ui: &mut egui::Ui) {
         self.hero(ui);
+        self.update_strip(ui);
         ui.add_space(6.0);
         if let Some(hw) = self.hw.as_ref().filter(|h| h.unsupported) {
             banner(ui, &fmt(self.t(hw.unsupported_key()), &[&hw.gpu, &hw.refusal_detail()]), true);
@@ -31,15 +32,8 @@ impl App {
             let ok = self.ok();
             let title = if ok { self.t("hero_ready") } else { self.t("hero_missing") };
             ui.label(RichText::new(title.to_uppercase()).font(cond(24.0)).color(c::TEXT));
-            match self.check.release() {
-                // A new version: said here once, its buttons with the block's own below.
-                Some(r) => {
-                    ui.label(RichText::new(fmt(self.t("upd_banner"), &[&r.version_text()])).font(desc()).color(c::ACCENT_TEXT));
-                }
-                None => {
-                    ui.label(RichText::new(fmt(self.t("hero_sub"), &[&self.root.version])).font(desc()).color(c::SUB));
-                }
-            }
+            // A new version is said in its own strip under the block.
+            ui.label(RichText::new(fmt(self.t("hero_sub"), &[&self.root.version])).font(desc()).color(c::SUB));
             ui.add_space(14.0);
             if !ok {
                 if let Some(f) = self.hero_missing(ui) {
@@ -64,39 +58,19 @@ impl App {
             }
             ui.add_space(4.0);
             let busy = self.preparing.is_some() || self.task.is_some();
-            // What this folder lacks of the DLLs, at once (the one download a new folder needs).
+            // What this folder lacks of the DLLs, at once (the one download a new folder needs): the
+            // block's one button. The shaders' preparation only where it is due (else on Performance).
             let sets = self.missing_sets();
-            // The update is the block's red button where nothing else is missing.
-            let first = sets.is_empty();
-            ui.horizontal(|ui| {
-                if !sets.is_empty()
-                    && self.root.layer.is_some()
-                    && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("hero_get"), true, 0.0, CTL_H)).inner.on_hover_text(self.t("hero_get_tip")).clicked()
-                {
-                    self.start_task(Work::Deps(sets));
-                }
-                // The one thing to do here besides playing: the rest of it is on Performance.
-                let tip = if self.more_of("t_prepare_note").is_empty() { self.t("t_prepare_note") } else { self.more_of("t_prepare_note") };
-                if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("t_prepare"), false, 0.0, CTL_H)).inner.on_hover_text(tip).clicked() {
-                    self.prepare_shaders();
-                }
-            });
-            // A new version: updated from here (Settings has the other versions), its notes beside, on
-            // a line of their own (four buttons on one do not fit in every language).
-            if let Some(r) = self.check.release() {
-                let mut label = fmt(self.t("b_update"), &[&r.version_text()]);
-                if r.is_test() {
-                    label = format!("{label} ({})", self.t("upd_tests"));
-                }
-                let url = r.notes_url();
-                ui.add_space(SP_XS);
+            let get = !sets.is_empty() && self.root.layer.is_some();
+            let prepare = ok && self.prepare_waits();
+            if get || prepare {
                 ui.horizontal(|ui| {
-                    let update = ui.add_enabled_ui(!busy, |ui| button(ui, &label, first, 0.0, CTL_H)).inner.on_hover_text(self.t("home_upd_note"));
-                    if update.clicked() {
-                        self.on_update();
+                    if get && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("hero_get"), true, 0.0, CTL_H)).inner.on_hover_text(self.t("hero_get_tip")).clicked() {
+                        self.start_task(Work::Deps(sets));
                     }
-                    if button(ui, self.t("b_notes"), false, 0.0, CTL_H).clicked() {
-                        paths::open(&url);
+                    let tip = if self.more_of("t_prepare_note").is_empty() { self.t("t_prepare_note") } else { self.more_of("t_prepare_note") };
+                    if prepare && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("t_prepare"), !get, 0.0, CTL_H)).inner.on_hover_text(tip).clicked() {
+                        self.prepare_shaders();
                     }
                 });
             }
@@ -108,16 +82,8 @@ impl App {
         }
         // Behind what was laid out: the block and the mark.
         let rect = Rect::from_min_max(pos2(ui.min_rect().left(), top), pos2(ui.min_rect().left() + width, inner.response.rect.bottom()));
-        let mut shapes = Vec::new();
-        let mut mesh = egui::Mesh::default();
-        let (left, right) = (c::HERO_RED, c::HERO_DARK);
-        mesh.colored_vertex(rect.left_top(), left);
-        mesh.colored_vertex(rect.right_top(), right);
-        mesh.colored_vertex(rect.right_bottom(), right);
-        mesh.colored_vertex(rect.left_bottom(), left);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        shapes.push(egui::Shape::mesh(mesh));
+        // One flat colour (no gradient), the red bar at its left.
+        let mut shapes = vec![egui::Shape::rect_filled(rect, 0.0, c::HERO)];
         let mark = Rect::from_center_size(pos2(rect.right() - 90.0, rect.center().y), vec2(150.0, 176.0));
         shapes.extend(super::brand::mark_shapes(mark).into_iter().map(|mut shape| {
             if let egui::Shape::Path(path) = &mut shape {
@@ -131,26 +97,29 @@ impl App {
     }
 
     /// The block's answer to "what is missing?": the first three of the status's problems
-    /// (what stops the game first), each with its fix; the fix clicked.
+    /// (what stops the game first), each with its fix where the block's own button is not it (the
+    /// files it fetches); their words whole, on two lines where they need it. The fix clicked.
     fn hero_missing(&mut self, ui: &mut egui::Ui) -> Option<Fix> {
         let rows = hero_rows(self.status_rows());
         let busy = self.task.is_some();
+        let fetched = !self.missing_sets().is_empty() && self.root.layer.is_some();
         let mut clicked = None;
         for row in &rows {
+            let fix = row.fix.filter(|f| !(fetched && matches!(f, Fix::Get(_))));
             egui::Sides::new().shrink_left().spacing(SP_MD).show(
                 ui,
                 |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(10.0, CTL_H_SM), Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.5, row.dot.color());
                         ui.label(RichText::new(self.t(row.key)).font(body()).color(c::TEXT));
                         if !row.value.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&row.value).font(desc()).color(c::SUB)).truncate());
+                            ui.add(egui::Label::new(RichText::new(&row.value).font(desc()).color(c::SUB)).wrap());
                         }
                     });
                 },
                 |ui| {
-                    if let Some(f) = row.fix {
+                    if let Some(f) = fix {
                         let label = self.fix_label(f);
                         if ui.add_enabled_ui(!busy || f == Fix::Browse, |ui| button(ui, label, false, 0.0, CTL_H_SM)).inner.clicked() {
                             clicked = Some(f);
@@ -195,6 +164,42 @@ impl App {
         }
         ui.label(job);
         ui.add_space(10.0);
+    }
+
+    /// A new version, under Home's block: said in its own strip, its notes and its update at the right
+    /// (the update the strip's red button only where nothing is missing; Settings has the other versions).
+    fn update_strip(&mut self, ui: &mut egui::Ui) {
+        let Some(r) = self.check.release() else { return };
+        let mut label = fmt(self.t("b_update"), &[&r.version_text()]);
+        if r.is_test() {
+            label = format!("{label} ({})", self.t("upd_tests"));
+        }
+        let (url, said) = (r.notes_url(), fmt(self.t("home_upd"), &[&r.version_text()]));
+        let busy = self.preparing.is_some() || self.task.is_some();
+        let first = self.ok();
+        egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_MD)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Sides::new().shrink_left().spacing(SP_MD).show(
+                ui,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, CTL_H_SM), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.5, c::ACCENT);
+                        ui.add(egui::Label::new(RichText::new(&said).font(body()).color(c::TEXT)).wrap());
+                    });
+                },
+                |ui| {
+                    // Right to left: the update rightmost.
+                    if ui.add_enabled_ui(!busy, |ui| button(ui, &label, first, 0.0, CTL_H_SM)).inner.on_hover_text(self.t("home_upd_note")).clicked() {
+                        self.on_update();
+                    }
+                    if button(ui, self.t("b_notes"), false, 0.0, CTL_H_SM).clicked() {
+                        paths::open(&url);
+                    }
+                },
+            );
+        });
+        ui.add_space(8.0);
     }
 
     pub(super) fn page_graphics(&mut self, ui: &mut egui::Ui) {

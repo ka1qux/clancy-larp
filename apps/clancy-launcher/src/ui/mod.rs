@@ -418,8 +418,6 @@ pub struct App {
     status_scroll: bool,
     /// The frame rate's "Other" chosen: its number field shown, whatever the number.
     rate_other: bool,
-    /// Windows shows animations: the supporters' list may move.
-    motion: bool,
     /// The page and the sub-tab of this visit, and the notes shown in a box on it because it is their
     /// first (kept in `notes_seen` at once, still boxed until the page is left).
     visit: ((usize, usize), Vec<&'static str>),
@@ -759,7 +757,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(system::hardware(layer.as_ref()));
         });
-        let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg(), system::animations_on());
+        let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg());
         app.take_f10_changes();
         app.load_caps();
         app.load_shader_key();
@@ -787,7 +785,7 @@ impl App {
     }
 
     /// The window's state for `root`, the hardware coming from `hw_rx`.
-    fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool, motion: bool) -> App {
+    fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool) -> App {
         let mut s = Settings::load(&root.ini());
         root.with_data(s.get("data_dir"));
         play::turn_weather_on_once(&mut s, root.layer.as_ref(), &root.ini());
@@ -843,7 +841,6 @@ impl App {
             status_open: false,
             status_scroll: false,
             rate_other: false,
-            motion,
             visit: ((page, 0), Vec::new()),
             search: Search::default(),
             changed: ChangedView::default(),
@@ -3710,7 +3707,7 @@ mod tests {
         std::fs::File::create(game.join(paths::GAME_EXE)).unwrap().set_len(2 << 20).unwrap();
         std::fs::write(game.join("appdata0.rpf"), b"RPF").unwrap();
         // No hardware thread (it would run clancy.exe), no NVIDIA, no animations.
-        let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false, false, false);
+        let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false, false);
         app.s.set("game_dir", game.display().to_string());
         // The tests' game has no MicrosoftGame.config: its word on the weather fix is a test's own.
         app.weather_said = true;

@@ -304,7 +304,7 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(self.t(if vise { "mcat_unlisted_short" } else { "mcat_incompatible_short" })).color(c::SUB)).wrap());
                 } else {
                     // Off with the game open (its files in use), saying so.
-                    let r = ui.add_enabled_ui(!busy && !game_open, |ui| button(ui, self.t("b_install"), e.verified, 120.0, 30.0));
+                    let r = ui.add_enabled_ui(!busy && !game_open, |ui| button(ui, self.t("b_install"), false, 120.0, 30.0));
                     let r = if game_open { r.inner.on_disabled_hover_text(self.t("mcat_close_game")) } else { r.inner };
                     if r.clicked() {
                         ask = Some((*e).clone());
