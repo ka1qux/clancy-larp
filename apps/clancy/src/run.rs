@@ -660,6 +660,7 @@ fn dlss(hash: &str, image: &clancy_loader::LoadedImage) -> Result<()> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", clancy_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", clancy_hle::fsr::prepare(ditto)),
+        (dlss::XESS, "XeSS", clancy_hle::xess::prepare()),
     ] {
         match prepared {
             Ok(line) => {
