@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 275] = [
+const RUNTIME_ONLY: [&str; 277] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -211,6 +211,9 @@ const RUNTIME_ONLY: [&str; 275] = [
     // How much is kept for speed while Windows' commit headroom is low
     // (`crate::lowram`): what is kept, not how a pipeline is made.
     "CLANCY_COMMIT_PRESSURE",
+    // A creation refused for want of memory tried once more after letting go
+    // of what is kept (`crate::oomretry`): what is kept, not how a pipeline is made.
+    "CLANCY_OOM_RETRY",
     // How the medium performance panel is drawn (`crate::overlay::perf`): the
     // panel only.
     "CLANCY_PERF_OVERLAY_STYLE",
@@ -620,6 +623,9 @@ const RUNTIME_ONLY: [&str; 275] = [
     // AMD's denoiser before FSR (`crate::rayregen`): its prepass and its context are the layer's.
     "CLANCY_FSR_RAY_REGEN",
     "CLANCY_DLSS_RR_SHARPEN",
+    // When the idle DLSS super resolution goes under ray reconstruction
+    // (`crate::dlss`): a feature of NGX's, not a pipeline of the title's.
+    "CLANCY_DLSS_SR_BACKOFF",
     "CLANCY_DLSS_STABILISE",
     "CLANCY_XESS_JITTER",
     "CLANCY_SHARPENING",
