@@ -12,6 +12,7 @@
 pub mod config;
 pub mod exitcode;
 pub mod i18n;
+pub mod lockboost;
 pub mod logging;
 pub mod out;
 pub mod pad;
