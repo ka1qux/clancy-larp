@@ -218,3 +218,13 @@ fn a_loop_where_the_group_meets_does_not_read_the_flag() {
         v.validate(&mut copy).expect("DXIL validation failed");
     }
 }
+
+/// The lane-pairs form (two console lanes a host thread) never has the flag: the two would share
+/// it. That form keeps its translation of before.
+#[test]
+fn the_lane_pairs_form_has_no_flag() {
+    super::TEST_LOOP_STUCK.set(Some(true));
+    assert!(lower::stuck_flag_on());
+    assert!(!lower::with_lane_pairs(lower::stuck_flag_on));
+    super::TEST_LOOP_STUCK.set(None);
+}

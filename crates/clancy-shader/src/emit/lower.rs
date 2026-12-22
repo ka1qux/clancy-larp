@@ -3577,6 +3577,14 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// ([`super::shader::Shader::pair_lanes`]): a host wave of 32 then is a whole console wave.
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
+/// `CLANCY_LOOP_STUCK` ([`super::loop_stuck`]) for this lowering: not in the lane-pairs form
+/// ([`with_lane_pairs`]), whose two console lanes a host thread would share the flag; that form
+/// is chosen for a program whose group meets in a loop each lane leaves on its own, which keeps
+/// its form of before.
+pub(super) fn stuck_flag_on() -> bool {
+    super::loop_stuck() && !LANE_PAIRS.get()
+}
+
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     crate::setting::with(&LANE_PAIRS, true, f)
 }
@@ -17600,7 +17608,7 @@ impl<'a> Lower<'a> {
                 // (`CLANCY_LOOP_EXIT`: a latch of its own behind this branch is counted here,
                 // and the limit leaves through the branch's other side, the loop's exit)
                 let cond = if let Some(h) = self.folded_latch(b, taken, not_taken)
-                    && super::loop_stuck()
+                    && stuck_flag_on()
                 {
                     // (`cond` stays in the loop; a lane stopped here, or by an earlier limit,
                     // leaves, `halt_folded`)
@@ -17616,7 +17624,7 @@ impl<'a> Lower<'a> {
                     self.latch_next.insert(taken, next);
                     self.s.m.select(self.cur, halt, no, cond)
                 } else if let Some(h) = self.folded_latch(b, not_taken, taken)
-                    && super::loop_stuck()
+                    && stuck_flag_on()
                 {
                     // (`cond` leaves the loop)
                     let (over, next) = self.count_ahead(h, pred::IUGE);
