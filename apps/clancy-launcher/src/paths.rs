@@ -748,6 +748,11 @@ pub fn pick_file(title: &str, start: &str, name: &str, save: bool) -> Option<Pat
     file_dialog(title, start, name, save, "INI (*.ini)\0*.ini\0*.*\0*.*\0\0")
 }
 
+/// [`pick_file`] to open NVIDIA's `nvngx_dlssnr.dll` (neural rendering): that name listed first.
+pub fn pick_nvidia_file(title: &str) -> Option<PathBuf> {
+    file_dialog(title, "", "", false, "nvngx_dlssnr.dll\0nvngx_dlssnr.dll\0DLL (*.dll)\0*.dll\0\0")
+}
+
 /// [`pick_file`] to open a file of any kind: all of them listed.
 pub fn pick_any_file(title: &str) -> Option<PathBuf> {
     file_dialog(title, "", "", false, "*.*\0*.*\0\0")

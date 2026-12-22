@@ -14,7 +14,7 @@ use crate::settings::Settings;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{bench, cachesize, caps, pagefile, modstore, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
+use crate::{bench, cachesize, caps, pagefile, modstore, neural, clean, controls, keymap, nativekeys, deps, dlssint8, donors, mods, optiscaler, options, play, preload, saveimport, services, transfer};
 
 mod brand;
 mod theme;
@@ -157,6 +157,11 @@ enum Work {
     ModInstall(Vec<modstore::Entry>),
     /// Mods of the catalogue taken out (their ids: VISE with the mods on it).
     ModRemove(Vec<String>),
+    /// Neural rendering made ready ([`neural::prepare`]): its runtime, then its model from NVIDIA's
+    /// file picked by the player, or found in the games here.
+    Neural(Option<PathBuf>),
+    /// Neural rendering's files taken out (`bin\nr`).
+    NeuralRemove,
 }
 
 struct Task {
@@ -181,6 +186,14 @@ enum Then {
     ModInstall(Vec<modstore::Entry>),
     /// Mods of the catalogue taken out, the player having been told which (VISE and those on it).
     ModRemove(Vec<String>),
+    /// Neural rendering made ready, the player having been told what it is (NVIDIA's file picked).
+    Neural(Option<PathBuf>),
+    /// Neural rendering's files taken out.
+    NeuralRemove,
+    /// NVIDIA's file picked by the player (none was found in the games here).
+    NeuralPick,
+    /// Neural rendering's row turned back off (its question declined).
+    NeuralOff,
     /// The title's data copied from the folder used before into the one chosen for it, which
     /// has none (the Saves page's data folder).
     CopyData(PathBuf, PathBuf),
@@ -375,6 +388,11 @@ pub struct App {
     mods_view: Option<ModsView>,
     /// The page file's Administrator run (`reg.exe`), how it ended.
     pagefile_rx: Option<Receiver<pagefile::Outcome>>,
+    /// Neural rendering's files here (read on a thread), that read under way, and its row to be turned
+    /// back off (its question declined).
+    neural: (Option<neural::State>, Option<Receiver<neural::State>>, bool),
+    /// NVIDIA's file being picked by the player.
+    neural_pick_rx: Option<Receiver<Option<PathBuf>>>,
     /// The Mods page's catalogue of the community's mods.
     mcat: page_modstore::ModStoreView,
     /// The Mods page was opened this session (its first opening chose its sub-tab).
@@ -829,6 +847,8 @@ impl App {
             rtss: (None, false),
             mods_view: None,
             pagefile_rx: None,
+            neural: (None, None, false),
+            neural_pick_rx: None,
             mcat: page_modstore::ModStoreView::default(),
             mods_opened: false,
             opts: OptionsView::default(),
@@ -948,7 +968,63 @@ impl App {
 
     /// A folder or a file dialog is open (on a thread of its own): only one at a time.
     fn picking(&self) -> bool {
-        self.folder_rx.is_some() || self.settings_rx.is_some()
+        self.folder_rx.is_some() || self.settings_rx.is_some() || self.neural_pick_rx.is_some()
+    }
+
+    /// Neural rendering's files here, read on a thread where not yet (and again after its work).
+    pub(super) fn neural_state(&mut self) -> Option<neural::State> {
+        if let Some(rx) = &self.neural.1
+            && let Ok(s) = rx.try_recv()
+        {
+            self.neural.0 = Some(s);
+            self.neural.1 = None;
+        }
+        if self.neural.0.is_none() && self.neural.1.is_none() && self.task.is_none() {
+            let bin = self.root.layer.as_ref().map(|l| l.bin.clone())?;
+            if cfg!(test) {
+                self.neural.0 = Some(neural::state(&bin));
+            } else {
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(neural::state(&bin));
+                });
+                self.neural.1 = Some(rx);
+            }
+        }
+        self.neural.0
+    }
+
+    /// NVIDIA's file picked by the player (a thread of its own), then made ready from it.
+    fn pick_nvidia_file(&mut self) {
+        if self.picking() {
+            return;
+        }
+        let title = self.t("nr_pick_title").to_owned();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(paths::pick_nvidia_file(&title));
+        });
+        self.neural_pick_rx = Some(rx);
+    }
+
+    fn poll_neural_pick(&mut self) {
+        let Some(rx) = &self.neural_pick_rx else { return };
+        let Ok(picked) = rx.try_recv() else { return };
+        self.neural_pick_rx = None;
+        if let Some(path) = picked {
+            self.start_task(Work::Neural(Some(path)));
+        }
+    }
+
+    /// Neural rendering's question before anything is fetched: what it is, whose, what it costs; its
+    /// yes "Download and prepare", its no turns the row back off; Enter is not its yes.
+    pub(super) fn ask_neural(&mut self) {
+        let labels = (self.t("b_nr_prepare"), self.t("b_cancel"));
+        self.ask_careful(self.t("m_nr_ask"), "", Kind::Question, Then::Neural(None));
+        if let Some(d) = self.dialogs.back_mut() {
+            d.no = Then::NeuralOff;
+            d.labels = Some(labels);
+        }
     }
 
     /// The DLLs this folder is offered at once ([`deps_bundle`]).
@@ -1324,6 +1400,10 @@ impl App {
             Then::ConsoleSave(from) => self.console_save(from, true),
             Then::ModInstall(entries) => self.mod_work(Work::ModInstall(entries)),
             Then::ModRemove(ids) => self.mod_work(Work::ModRemove(ids)),
+            Then::Neural(dll) => self.start_task(Work::Neural(dll)),
+            Then::NeuralRemove => self.start_task(Work::NeuralRemove),
+            Then::NeuralPick => self.pick_nvidia_file(),
+            Then::NeuralOff => self.neural.2 = true,
             Then::CopyData(from, to) => self.copy_data(&from, &to),
             Then::Report(crash, when) => self.report(&crash, &when),
             Then::Reco(changes, game) => {
@@ -2994,6 +3074,22 @@ impl App {
                     let _ = tx.send(Ok(files));
                 });
             }
+            Work::Neural(dll) => {
+                let dll = dll.clone();
+                std::thread::spawn(move || {
+                    let say = |s: String| {
+                        if let Ok(mut words) = p.lock() {
+                            *words = s;
+                        }
+                    };
+                    let _ = tx.send(neural::prepare(&layer.bin, dll.as_deref(), &say));
+                });
+            }
+            Work::NeuralRemove => {
+                std::thread::spawn(move || {
+                    let _ = tx.send(neural::remove(&layer.bin).map(|()| Vec::new()).map_err(|e| format!("{e:#}")));
+                });
+            }
             Work::ConsoleSave(from, bring) => {
                 let (from, bring) = (from.clone(), *bring);
                 let env = play::helper_environment(&self.s, &layer);
@@ -3015,6 +3111,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_pagefile();
+        self.poll_neural_pick();
         self.poll_bench();
         // The shader caches' sizes, measured once (again after a cleanup); with old pipeline
         // folders past 3 GB, their removal is offered once a session.
@@ -3275,6 +3372,29 @@ impl App {
                     self.console_save_said(from, brought, answer);
                 }
                 (Some(w @ (Work::ModInstall(_) | Work::ModRemove(_))), result) => self.mod_work_done(&w, result),
+                (Some(Work::Neural(_)), result) => {
+                    self.neural.0 = None;
+                    match result {
+                        Ok(_) => self.say(self.t("m_nr_ready"), Kind::Info),
+                        // None found here, or the one picked not NVIDIA's: the player may pick one.
+                        Err(e) if e == neural::NO_FILE || e == neural::BAD_FILE => {
+                            let labels = (self.t("b_nr_pick"), self.t("b_later"));
+                            let words = self.t(if e == neural::NO_FILE { "m_nr_no_file" } else { "m_nr_bad_file" });
+                            self.ask(words, Kind::Warning, Then::NeuralPick);
+                            if let Some(d) = self.dialogs.back_mut() {
+                                d.labels = Some(labels);
+                            }
+                        }
+                        Err(e) => self.say(fmt(self.t("m_nr_failed"), &[&e]), Kind::Warning),
+                    }
+                }
+                (Some(Work::NeuralRemove), result) => {
+                    self.neural.0 = None;
+                    match result {
+                        Ok(_) => self.say(self.t("m_nr_removed"), Kind::Info),
+                        Err(e) => self.say(fmt(self.t("m_nr_failed"), &[&e]), Kind::Warning),
+                    }
+                }
                 (Some(Work::Deps(_)), Ok(lines)) => {
                     self.say(fmt(self.t("m_deps_done"), &[&lines.join("
 ")]), Kind::Info);

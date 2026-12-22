@@ -25,6 +25,7 @@ mod json;
 mod keymap;
 mod mods;
 mod modstore;
+mod neural;
 mod nativekeys;
 mod optiscaler;
 mod options;
