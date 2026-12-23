@@ -15,7 +15,7 @@ pub(super) const NEURAL: &str = "neural_rendering";
 /// Whether an option of F10 is a row of the game options (not one the launcher's own pages choose,
 /// `managed`, nor the distances and the crowd, which Graphics draws as rows of their own).
 pub(super) fn shown_in_f10(managed: &[&str], o: &options::Opt) -> bool {
-    !managed.contains(&o.key.as_str()) && !options::DISTANCES.contains(&o.key.as_str()) && !options::POPULATION.contains(&o.key.as_str()) && o.key != options::GI_AFTER_ULTRA
+    !managed.contains(&o.key.as_str()) && !options::DISTANCES.contains(&o.key.as_str()) && !options::POPULATION.contains(&o.key.as_str()) && o.key != options::GI_AFTER_ULTRA && o.key != options::FSR4_MODEL
 }
 
 impl App {
@@ -296,6 +296,34 @@ impl App {
         self.option_row(ui, &files, opt, Some(self.t("gi_after_ultra")), Some(note));
     }
 
+    /// Whether Graphics has the row of FSR 4's model: on an AMD card (FSR 4 runs on no other).
+    pub(super) fn has_fsr4_row(&self) -> bool {
+        !self.has_nvidia && self.hw.as_ref().is_some_and(|h| system::amd(&h.gpu))
+    }
+
+    /// FSR 4's model (Lite, INT8), under FSR's version: F10's row, with the launcher's title and
+    /// note; off, saying why, where FSR 4 does not run. Nothing without FSR's files, nor where this
+    /// clancy.exe's catalogue has no such row.
+    pub(super) fn fsr4_model(&mut self, ui: &mut egui::Ui) {
+        if !self.has_fsr4_row() || !play::has_fsr(self.root.layer.as_ref()) {
+            return;
+        }
+        let Ok((cat, files)) = self.options_ready(ui) else { return };
+        let Some(opt) = cat.tabs.iter().flat_map(|t| &t.sections).flat_map(|s| &s.opts).find(|o| o.key == options::FSR4_MODEL) else { return };
+        let upscaler = self.s.get("upscaler");
+        let off = if !self.hw.as_ref().is_some_and(|h| system::fsr4(&h.gpu)) {
+            Some("fsr4_model_card")
+        } else if upscaler == "game taa" || upscaler.starts_with("xess ") {
+            Some("why_fsr_only")
+        } else if self.s.get("fsr_version") != "newest" {
+            Some("why_fsr4_only")
+        } else {
+            None
+        };
+        let note = off.map_or_else(|| (self.t("fsr4_model_note"), self.more_of("fsr4_model_note")), |why| (self.t(why), ""));
+        ui.add_enabled_ui(off.is_none(), |ui| self.option_row(ui, &files, opt, Some(self.t("fsr4_model")), Some(note)));
+    }
+
     /// Graphics' distance sliders: the game's own options, live while it runs.
     pub(super) fn distances(&mut self, ui: &mut egui::Ui) {
         let Ok((cat, files)) = self.options_ready(ui) else { return };
@@ -437,6 +465,56 @@ mod tests {
         let game = PathBuf::from(app.s.get("game_dir"));
         std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
         app.opts.cat = Some((app.lang, Some(options::parse(CATALOG).expect("a catalogue"))));
+    }
+
+    /// FSR 4 Lite is on Graphics, under FSR's version, on AMD cards alone: written to F10's file when
+    /// picked, off with its reason where FSR 4 does not run, and not twice among F10's rows.
+    #[test]
+    fn fsr_4_lite_is_offered_under_fsrs_version_on_amd_cards() {
+        let (dir, mut app) = folder("fsr4-lite");
+        with_catalog(&mut app);
+        let catalog = CATALOG.to_owned()
+            + "option\tsettings\timage\tfsr4_model\tstart\tdefault\tFSR 4 model\tWhich model.\n\
+               value\tdefault\tTitle\n\
+               value\tint8\tINT8\n\
+               value\tlite\tLite\n";
+        let cat = options::parse(&catalog).expect("a catalogue");
+        assert!(cat.tabs[0].sections[0].opts.iter().filter(|o| o.key == options::FSR4_MODEL).all(|o| !shown_in_f10(&[], o)));
+        app.opts.cat = Some((app.lang, Some(cat)));
+        let fsr = app.root.layer.as_ref().unwrap().bin.join("fsr");
+        std::fs::create_dir_all(&fsr).unwrap();
+        for f in ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll"] {
+            std::fs::write(fsr.join(f), b"x").unwrap();
+        }
+        app.has_nvidia = false;
+        app.s.set("upscaler", "fsr quality");
+        let ctx = context();
+        let said = |app: &mut App, gpu: &str| {
+            app.hw = Some(super::super::tests::card(gpu, 16.0, 2560, 1440));
+            settled(app, &ctx, |app, ui| app.fsr4_model(ui)).0.into_iter().map(|(t, _)| t).collect::<Vec<_>>().join("\n")
+        };
+        let shown = said(&mut app, "AMD Radeon RX 7800 XT");
+        assert!(shown.contains(app.t("fsr4_model")) && shown.contains(app.t("fsr4_model_note")), "{shown}");
+        assert!(said(&mut app, "AMD Radeon RX 5700 XT").contains(app.t("fsr4_model_card")));
+        app.s.set("fsr_version", "3.1");
+        assert!(said(&mut app, "AMD Radeon RX 7800 XT").contains(app.t("why_fsr4_only")));
+        app.s.set("upscaler", "game taa");
+        assert!(said(&mut app, "AMD Radeon RX 7800 XT").contains(app.t("why_fsr_only")));
+        assert_eq!(said(&mut app, "Intel(R) Arc(TM) B580 Graphics"), "");
+        app.has_nvidia = true;
+        assert_eq!(said(&mut app, "NVIDIA GeForce RTX 4070"), "");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fsr_4_runs_on_rx_6000_7000_and_9000() {
+        for yes in ["AMD Radeon RX 6600", "AMD Radeon RX 6900 XT", "AMD Radeon RX 7800 XT", "AMD Radeon RX 9070 XT"] {
+            assert!(system::fsr4(yes), "{yes}");
+        }
+        for no in ["AMD Radeon RX 5700 XT", "AMD Radeon RX 580", "Radeon RX 640", "AMD Radeon 780M Graphics", "NVIDIA GeForce RTX 4070", "Intel(R) Arc(TM) B580 Graphics"] {
+            assert!(!system::fsr4(no), "{no}");
+        }
     }
 
     fn context() -> egui::Context {

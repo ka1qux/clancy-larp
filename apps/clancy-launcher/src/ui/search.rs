@@ -240,7 +240,8 @@ const ROWS: &[Row] = &[
 
 /// The options of F10's catalogue that Graphics shows as its own rows, with a title and a note of
 /// the launcher's (as `distances` draws them): the option's key, its heading, its title and note.
-const WIDE: [(&str, &str, &str, &str); 6] = [
+const WIDE: [(&str, &str, &str, &str); 7] = [
+    ("fsr4_model", "grp_aa", "fsr4_model", "fsr4_model_note"),
     ("object_detail_distance", "grp_distance", "dist_render", "dist_render_note"),
     ("grass_lod", "grp_distance", "dist_grass", "dist_grass_note"),
     ("texture_distance_all", "grp_distance", "dist_textures", "dist_textures_note"),
@@ -671,6 +672,9 @@ impl App {
             let mut heads: Vec<&str> = Vec::new();
             for (key, section, title, note) in WIDE {
                 let Some(opt) = all.iter().find(|o| o.key == key) else { continue };
+                if key == options::FSR4_MODEL && !self.has_fsr4_row() {
+                    continue;
+                }
                 let head = self.t(section);
                 // A heading of its own only where the page's index has none (the ultra quality's has).
                 if !heads.contains(&section) && !SECTIONS.iter().any(|s| s.0 == GRAPHICS && s.1 == section) {

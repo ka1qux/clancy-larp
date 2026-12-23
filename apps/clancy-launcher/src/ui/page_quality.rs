@@ -238,6 +238,7 @@ impl App {
         // FSR's version: not on an NVIDIA card, where FSR is never used.
         if !self.has_nvidia {
             self.picker_card_off(ui, "fsr_version", "fsr_version", "fsr_version_note", fsr_off);
+            self.fsr4_model(ui);
         }
         // The DLSS upscaler's version, where DLSS is here and asked for; an older one is fetched
         // when picked.

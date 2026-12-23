@@ -384,6 +384,10 @@ pub const POPULATION: [&str; 2] = ["crowd_density", "traffic_density"];
 /// page under the ultra quality, not among F10's rows.
 pub const GI_AFTER_ULTRA: &str = "gi_after_ultra";
 
+/// Which FSR 4 model AMD's library runs (its own pick, INT8, Lite): shown on the Graphics page under
+/// FSR's version, not among F10's rows, where players did not find FSR 4 Lite.
+pub const FSR4_MODEL: &str = "fsr4_model";
+
 pub fn managed(s: &Settings) -> Vec<&'static str> {
     let mut keys = vec![
         // settings.ini, at each Play.

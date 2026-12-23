@@ -301,6 +301,18 @@ pub fn rdna4(gpu: &str) -> bool {
     (g.contains("AMD") || g.contains("RADEON")) && (four_digits_after("RX 9") || four_digits_after("PRO R9"))
 }
 
+/// Whether AMD's library runs FSR 4 on a card, by its name: a Radeon RX 6000, RX 7000 or RX 9000.
+pub fn fsr4(gpu: &str) -> bool {
+    let g = gpu.to_ascii_uppercase();
+    let series = |mark: &str| {
+        g.match_indices(mark).any(|(at, _)| {
+            let rest = &g.as_bytes()[at + mark.len()..];
+            rest.len() >= 3 && rest[..3].iter().all(u8::is_ascii_digit) && rest.get(3).is_none_or(|b| !b.is_ascii_digit())
+        })
+    };
+    rdna4(gpu) || (amd(gpu) && (series("RX 6") || series("RX 7")))
+}
+
 /// Whether a card is AMD's, by its name.
 pub fn amd(gpu: &str) -> bool {
     let g = gpu.to_ascii_uppercase();
