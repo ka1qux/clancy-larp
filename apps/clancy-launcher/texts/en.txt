@@ -501,6 +501,7 @@ m_nr_ask = Neural rendering (experimental). Runs NVIDIA's DLSS 5 neural network 
 m_nr_bad_file = That file is not an nvngx_dlssnr.dll 310.9.16 or 310.8.0 signed by NVIDIA; it was not used.
 m_nr_failed = Neural rendering could not be prepared: {0}
 m_nr_no_file = No nvngx_dlssnr.dll 310.9.16 or 310.8.0 signed by NVIDIA was found in your games. Pick the file, or leave the option off.
+m_nr_no_source = The runtime's source is not available at the moment. Neural rendering is unavailable in this version.
 m_nr_ready = Neural rendering is ready. It is used the next time the game starts with FSR.
 m_nr_remove = Remove neural rendering's files (its runtime and the model made here)? NVIDIA's file of your games is not touched.
 m_nr_removed = Neural rendering's files were removed.

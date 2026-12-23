@@ -501,6 +501,7 @@ m_nr_ask = Nöral işleme (deneysel). NVIDIA'nın DLSS 5 sinir ağını AMD kart
 m_nr_bad_file = Bu dosya NVIDIA imzalı bir nvngx_dlssnr.dll 310.9.16 veya 310.8.0 değil; kullanılmadı.
 m_nr_failed = Nöral işleme hazırlanamadı: {0}
 m_nr_no_file = Oyunlarında NVIDIA imzalı bir nvngx_dlssnr.dll 310.9.16 veya 310.8.0 bulunamadı. Dosyayı seç veya seçeneği kapalı bırak.
+m_nr_no_source = Çalışma zamanının kaynağı şu anda kullanılamıyor. Nöral işleme bu sürümde kullanılamaz.
 m_nr_ready = Nöral işleme hazır. Oyun bir sonraki sefer FSR ile açıldığında kullanılır.
 m_nr_remove = Nöral işleme dosyaları (çalışma ortamı ve burada yapılan model) kaldırılsın mı? Oyunlarındaki NVIDIA dosyasına dokunulmaz.
 m_nr_removed = Nöral işleme dosyaları kaldırıldı.

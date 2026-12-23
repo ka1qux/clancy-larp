@@ -42,6 +42,20 @@ pub const NVIDIA_FILE: &str = "nvngx_dlssnr.dll";
 /// the file picked is not one taken.
 pub const NO_FILE: &str = "\u{1}neural: no NVIDIA file";
 pub const BAD_FILE: &str = "\u{1}neural: not NVIDIA's file";
+/// What a task says when the runtime's archive could not be fetched (an address gone, refused, no
+/// network): the player is told only that its source is not available, the details go to the log.
+pub const NO_SOURCE: &str = "\u{1}neural: the runtime's source is not available";
+
+/// The fetch of the runtime's archive that failed, as the context of its error (found again with
+/// `downcast_ref`).
+#[derive(Debug)]
+struct SourceGone;
+
+impl std::fmt::Display for SourceGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the runtime's archive could not be fetched")
+    }
+}
 /// How deep a game's folder is looked into, and how many folders at most in all.
 const DEPTH: usize = 6;
 const MOST_FOLDERS: usize = 400_000;
@@ -139,10 +153,11 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Downloads the pinned archive and installs the runtime into `bin\nr` (by way of `bin\nr.new` and a
-/// rename; model files of before kept). The lines of what was done. Nothing is installed unless the
-/// archive's SHA-256, the library's and two kernels' check.
-pub fn install_runtime(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> {
+/// Downloads the pinned archive from `url` ([`URL`]; the tests' own) and installs the runtime into
+/// `bin\nr` (by way of `bin\nr.new` and a rename; model files of before kept). The lines of what was
+/// done. Nothing is installed unless the archive's SHA-256, the library's and two kernels' check.
+/// The fetch failing is a [`SourceGone`].
+fn install_runtime(bin: &Path, url: &str, say: &dyn Fn(String)) -> Result<Vec<String>> {
     let nr = bin.join(FOLDER);
     if std::fs::symlink_metadata(&nr).is_ok() && !plain(&nr) {
         bail!("{} is a link: nothing was installed", nr.display());
@@ -152,7 +167,7 @@ pub fn install_runtime(bin: &Path, say: &dyn Fn(String)) -> Result<Vec<String>> 
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
     let result = (|| -> Result<Vec<String>> {
         let zip = work.join("nr.zip");
-        crate::deps::save_checked_at_most(URL, &zip, ZIP_SHA, ZIP_SIZE, say)?;
+        crate::deps::save_checked_at_most(url, &zip, ZIP_SHA, ZIP_SIZE, say).context(SourceGone)?;
         say("Neural rendering: checking".to_owned());
         let bytes = std::fs::read(&zip)?;
         // About 2,900 files (its kernels); a link in it refuses the whole archive.
@@ -361,15 +376,32 @@ pub fn make_model(bin: &Path, dll: &Path) -> Result<Vec<String>> {
 
 /// What the window's button does, on a thread: the runtime where it is not here, then the model
 /// from `dll` (the player's pick) or from the file found in the games here. [`NO_FILE`] where
-/// none was found.
-pub fn prepare(bin: &Path, dll: Option<&Path>, say: &dyn Fn(String)) -> std::result::Result<Vec<String>, String> {
+/// none was found, [`NO_SOURCE`] where the runtime could not be fetched. Every failure is a line
+/// given to `log` (`logs\launcher.log`), with its details: the address, the answer, the error.
+pub fn prepare(bin: &Path, dll: Option<&Path>, say: &dyn Fn(String), log: &dyn Fn(&str)) -> std::result::Result<Vec<String>, String> {
+    prepare_from(bin, dll, URL, say, log)
+}
+
+/// [`prepare`] with the runtime fetched from `url`.
+fn prepare_from(bin: &Path, dll: Option<&Path>, url: &str, say: &dyn Fn(String), log: &dyn Fn(&str)) -> std::result::Result<Vec<String>, String> {
+    prepared(bin, dll, url, say).map_err(|(shown, detail)| {
+        log(&format!("neural rendering was not prepared: {detail}"));
+        shown
+    })
+}
+
+/// [`prepare_from`]'s work; a failure is what the player is shown and what the log is given.
+fn prepared(bin: &Path, dll: Option<&Path>, url: &str, say: &dyn Fn(String)) -> std::result::Result<Vec<String>, (String, String)> {
     // The file picked checked first: not NVIDIA's, nothing is downloaded for it.
-    if dll.is_some_and(|d| !nvidia_file_ok(d)) {
-        return Err(BAD_FILE.to_owned());
+    if let Some(d) = dll.filter(|d| !nvidia_file_ok(d)) {
+        return Err((BAD_FILE.to_owned(), format!("{} is not NVIDIA's file of a version taken", d.display())));
     }
     let mut lines = Vec::new();
     if !state(bin).runtime {
-        lines.extend(install_runtime(bin, say).map_err(|e| format!("{e:#}"))?);
+        lines.extend(install_runtime(bin, url, say).map_err(|e| {
+            let shown = if e.downcast_ref::<SourceGone>().is_some() { NO_SOURCE.to_owned() } else { format!("{e:#}") };
+            (shown, format!("{e:#}"))
+        })?);
     }
     if dll.is_none() && state(bin).model {
         return Ok(lines);
@@ -378,12 +410,12 @@ pub fn prepare(bin: &Path, dll: Option<&Path>, say: &dyn Fn(String)) -> std::res
     let dll = match dll {
         Some(d) => d,
         None => {
-            found = find_nvidia_file(&game_folders(), say).ok_or_else(|| NO_FILE.to_owned())?;
+            found = find_nvidia_file(&game_folders(), say).ok_or_else(|| (NO_FILE.to_owned(), "no NVIDIA file of a version taken was found in the games here".to_owned()))?;
             &found
         }
     };
     say("Neural rendering: making the model".to_owned());
-    lines.extend(make_model(bin, dll).map_err(|e| format!("{e:#}"))?);
+    lines.extend(make_model(bin, dll).map_err(|e| (format!("{e:#}"), format!("{e:#}")))?);
     Ok(lines)
 }
 
@@ -451,8 +483,26 @@ mod tests {
         let picked = d.join(NVIDIA_FILE);
         std::fs::write(&picked, b"MZ not nvidia's").unwrap();
         let said = std::cell::RefCell::new(Vec::new());
-        assert_eq!(prepare(&bin, Some(&picked), &|s| said.borrow_mut().push(s)), Err(BAD_FILE.to_owned()));
+        let logged = std::cell::RefCell::new(Vec::new());
+        assert_eq!(prepare(&bin, Some(&picked), &|s| said.borrow_mut().push(s), &|s| logged.borrow_mut().push(s.to_owned())), Err(BAD_FILE.to_owned()));
         assert!(said.borrow().is_empty(), "nothing downloaded: {:?}", said.borrow());
+        assert!(!bin.join(FOLDER).exists());
+        assert!(matches!(&logged.borrow()[..], [l] if l.contains(&picked.display().to_string())), "{:?}", logged.borrow());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The runtime's address not answering: the player is told only that its source is not
+    /// available (no address, no project), and the log has the address and the error.
+    #[test]
+    fn a_runtime_that_cannot_be_fetched_says_only_its_source_is_not_available() {
+        let d = std::env::temp_dir().join(format!("clancy-nr-gone-{}", std::process::id()));
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let url = "https://127.0.0.1:1/gone/nr.zip";
+        let logged = std::cell::RefCell::new(Vec::new());
+        let got = prepare_from(&bin, None, url, &|_| {}, &|s| logged.borrow_mut().push(s.to_owned()));
+        assert_eq!(got, Err(NO_SOURCE.to_owned()));
+        assert!(matches!(&logged.borrow()[..], [l] if l.contains(url) && l.contains("could not be fetched")), "{:?}", logged.borrow());
         assert!(!bin.join(FOLDER).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -492,7 +542,7 @@ mod tests {
         }
         let bin = std::env::temp_dir().join(format!("clancy-nr-fetch-{}", std::process::id()));
         std::fs::create_dir_all(&bin).unwrap();
-        let lines = install_runtime(&bin, &|_| {}).unwrap();
+        let lines = install_runtime(&bin, URL, &|_| {}).unwrap();
         assert!(!lines.is_empty());
         let s = state(&bin);
         assert!(s.runtime && !s.model && s.any, "{s:?}");

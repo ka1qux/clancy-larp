@@ -501,6 +501,7 @@ m_nr_ask = Renderowanie neuronowe (eksperymentalne). Uruchamia sieć neuronową 
 m_nr_bad_file = Ten plik nie jest podpisanym przez NVIDIĘ nvngx_dlssnr.dll 310.9.16 ani 310.8.0; nie został użyty.
 m_nr_failed = Nie udało się przygotować renderowania neuronowego: {0}
 m_nr_no_file = W twoich grach nie znaleziono podpisanego przez NVIDIĘ nvngx_dlssnr.dll 310.9.16 ani 310.8.0. Wskaż plik albo zostaw opcję wyłączoną.
+m_nr_no_source = Źródło środowiska uruchomieniowego jest w tej chwili niedostępne. Renderowanie neuronowe jest niedostępne w tej wersji.
 m_nr_ready = Renderowanie neuronowe jest gotowe. Zadziała przy następnym uruchomieniu gry z FSR.
 m_nr_remove = Usunąć pliki renderowania neuronowego (środowisko i model utworzony tutaj)? Plik NVIDII z twoich gier nie zostanie ruszony.
 m_nr_removed = Pliki renderowania neuronowego zostały usunięte.

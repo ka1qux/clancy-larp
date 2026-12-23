@@ -501,6 +501,7 @@ m_nr_ask = 神經渲染（實驗性）。在你的 AMD 顯示卡上執行 NVIDIA
 m_nr_bad_file = 該檔案不是 NVIDIA 簽署的 nvngx_dlssnr.dll 310.9.16 或 310.8.0，未被使用。
 m_nr_failed = 無法準備神經渲染：{0}
 m_nr_no_file = 在你的遊戲中找不到 NVIDIA 簽署的 nvngx_dlssnr.dll 310.9.16 或 310.8.0。請選擇該檔案，或保持此選項關閉。
+m_nr_no_source = 執行階段的來源目前無法使用。此版本中無法使用神經渲染。
 m_nr_ready = 神經渲染已就緒。下次遊戲以 FSR 啟動時生效。
 m_nr_remove = 移除神經渲染的檔案（執行環境和在此產生的模型）嗎？你遊戲中的 NVIDIA 檔案不會被更動。
 m_nr_removed = 神經渲染的檔案已移除。
