@@ -1813,7 +1813,7 @@ pub unsafe fn applying(block: *mut u8) {
         if o.def.key == "frame_rate" {
             // The cap the block takes: the frame clock follows it (120 and
             // 240 need a faster clock than the 60 Hz the title asks for).
-            clancy_gpu::frame::setting_rate(effective.unwrap_or(was) as u32);
+            clancy_gpu::frame::setting_rate(effective.unwrap_or(was) as u32, effective.is_some());
         }
         if o.def.key == "texture_upgrades_a_frame" {
             // What the block takes, for the minute's streaming figures.
@@ -1986,7 +1986,7 @@ unsafe fn hand_over(manager: usize) {
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
             if o.def.key == "frame_rate" {
-                cap = Some(v as u32);
+                cap = Some((v as u32, pick.is_some() || o.env.is_some()));
             }
         }
     }
@@ -1995,11 +1995,11 @@ unsafe fn hand_over(manager: usize) {
     if given.is_empty() {
         return;
     }
-    if let Some(rate) = cap {
+    if let Some((rate, chosen)) = cap {
         // The clock follows the cap at once, before the title's apply: the title's own requests
         // for its interval after a change in the world came out as 33.3 ms (the cap of 30 it had)
         // and the game stayed at 30.
-        clancy_gpu::frame::setting_rate_changed(rate);
+        clancy_gpu::frame::setting_rate_changed(rate, chosen);
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
