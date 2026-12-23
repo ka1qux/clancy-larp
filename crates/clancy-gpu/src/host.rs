@@ -16583,6 +16583,21 @@ impl Drop for CountedCardWait {
     }
 }
 
+/// `CLANCY_CARD_STALL_REMOVE` (off; for diagnosis): a wait for the card ([`wait_card`]) that lasts
+/// 10 s has its device removed by us, so that the removal's report (`CLANCY_D3D12_DRED`) can name the
+/// operation the card stood in. The run ends with it, also where the card was only slow.
+fn stall_remove(host: &Host) {
+    if !clancy_core::switch::on("CLANCY_CARD_STALL_REMOVE") {
+        return;
+    }
+    tracing::warn!("card wait: the device is removed on request, for its report (CLANCY_CARD_STALL_REMOVE)");
+    match host.device.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device5>() {
+        // SAFETY: a live device; the wait finds it removed and ends the run with the report.
+        Ok(device) => unsafe { device.RemoveDevice() },
+        Err(error) => tracing::warn!(%error, "card wait: this device cannot be removed on request"),
+    }
+}
+
 /// Waits for `event`, which the card sets at a fence value. Polls in 1-second
 /// slices so both release and diagnostics builds detect GPU device removal
 /// promptly and never hang indefinitely on `INFINITE`. A wait longer than 10 s
@@ -16631,14 +16646,24 @@ fn wait_card(event: HANDLE, what: &'static str) {
                             // SAFETY: plain queries.
                             let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                             let sent = [host.signalled[0].load(Ordering::Acquire), host.signalled[1].load(Ordering::Acquire)];
+                            // SAFETY: as above.
+                            let (copy_done, tiles_done) =
+                                unsafe { (host.copy_fence.GetCompletedValue(), host.tiles_fence.GetCompletedValue()) };
+                            // A queue whose fence stands behind what it signalled, with every other
+                            // queue it waits for done, is one the card itself stopped on.
                             tracing::warn!(
                                 what,
                                 graphics_done = done[0],
                                 compute_done = done[1],
                                 graphics_signalled = sent[0],
                                 compute_signalled = sent[1],
+                                copy_done,
+                                copy_signalled = host.copy_sent.load(Ordering::Acquire),
+                                tiles_done,
+                                tiles_signalled = host.tiles_sent.load(Ordering::Acquire),
                                 "card wait: not ended after 10 s"
                             );
+                            stall_remove(host);
                         }
                         None => tracing::warn!(what, "card wait: not ended after 10 s"),
                     }
