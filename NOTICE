@@ -1420,15 +1420,23 @@ THIRD_PARTY_NOTICES.txt, installed beside it, lists them.
 Fetched by the launcher on the player's computer when neural rendering is
 chosen on an AMD RX 7000 or RX 9000 card, not in Clancy's zip nor in this
 repository, and loaded by CLANCY_NEURAL_RENDERING only at its pinned SHA-256:
-the neural rendering library of vodka-rdna (https://github.com/VGLALALA/
-vodka-rdna, release v1.4.2, vodka-nr-win64.zip, by VGLALALA,
-GPL-3.0-or-later; its source is native/nr of that tree; installed as
-bin\nr\neural_amd.dll, which is that release's nr\vodka_nr.dll renamed), built over
-DLSSNR-AMD (https://gitlab.com/mochizuki0323/DLSSNR-AMD, by mochizuki0323,
-MIT) and the components its licences folder lists. The network it runs is
-NVIDIA's: no part of it is in that release or here; the launcher makes the
+the neural rendering library of vodka-rdna (by VGLALALA, GPL-3.0-or-later,
+its build of release v1.4.2, vodka-nr-win64.zip; its source is native/nr of
+that tree), built over DLSSNR-AMD (https://gitlab.com/mochizuki0323/
+DLSSNR-AMD, "Copyright (c) 2026 mochizuki0323", MIT, commit 94190508) and the
+components its licences folder lists. Since its own release is no longer
+available, the same archive, byte for byte (SHA-256
+80d6c7e83be50c2e1344a1a900407667e34902fa1b38af4e2b0b23e7fe3428a8), is an asset
+of Clancy's release v2.0.0 as clancy-nr-runtime-2.0.0.zip, with its
+corresponding source beside it as clancy-nr-runtime-2.0.0-source.zip (that
+library's source, DLSSNR-AMD's at that commit, and their licences); it is
+installed as bin\nr\neural_amd.dll, which is that archive's nr\vodka_nr.dll
+renamed, with its kernels and its licences folder. The network it runs is
+NVIDIA's: no part of it is in that archive or here; the launcher makes the
 model on the player's computer from the player's own copy of NVIDIA's
-nvngx_dlssnr.dll, which remains NVIDIA's property under NVIDIA's terms.
+nvngx_dlssnr.dll (one signed by NVIDIA, or a copy whose model is checked
+whole against the tested one's SHA-256), which remains NVIDIA's property
+under NVIDIA's terms.
 
 Fetched by the launcher on the player's computer when the benchmark runs, not
 in Clancy's zip nor in this repository: the benchmark's scene

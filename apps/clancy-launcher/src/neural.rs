@@ -14,9 +14,9 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
-/// The release's archive (its authors' address; credited in NOTICE). Nothing in it is signed: only
-/// its SHA-256 is trusted.
-pub const URL: &str = "https://github.com/VGLALALA/vodka-rdna/releases/download/v1.4.2/vodka-nr-win64.zip";
+/// The runtime's archive, an asset of our own release (its authors credited in NOTICE; its source
+/// beside it). Nothing in it is signed: only its SHA-256 is trusted.
+pub const URL: &str = "https://github.com/ka1qux/clancy-larp/releases/download/v2.0.0/clancy-nr-runtime-2.0.0.zip";
 pub const ZIP_SIZE: u64 = 119_200_796;
 pub const ZIP_SHA: &str = "80D6C7E83BE50C2E1344A1A900407667E34902FA1B38AF4E2B0B23E7FE3428A8";
 /// The runtime library, as the runtime loads it (`clancy_gpu::nrnet::{LIBRARY, LIBRARY_SHA256}`).
@@ -241,6 +241,20 @@ pub fn nvidia_file_ok(path: &Path) -> bool {
         && clancy_net::signer(path).is_ok_and(|s| s.contains("NVIDIA Corporation"))
 }
 
+/// Whether `path` is a file of that name taken by what it holds: not [`nvidia_file_ok`] (another SHA-256,
+/// or no valid signature), and the model it makes is the tested one, entry by entry and whole
+/// (`clancy_nrmodel::models_by_content`). Read, never loaded; about 1 GB of memory for a moment.
+pub fn model_file_ok(path: &Path) -> bool {
+    plain(path)
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() < 1 << 30)
+        && std::fs::read(path).is_ok_and(|d| clancy_nrmodel::models_by_content(&d).is_ok_and(|m| !m.is_empty()))
+}
+
+/// Whether `path` is taken: [`nvidia_file_ok`], else [`model_file_ok`].
+pub fn file_taken(path: &Path) -> bool {
+    nvidia_file_ok(path) || model_file_ok(path)
+}
+
 /// Whether `path`'s file is 310.9.16 (both networks), else 310.8.0.
 fn newest(path: &Path) -> bool {
     clancy_net::sha256_file(path).is_ok_and(|s| s.eq_ignore_ascii_case(clancy_nrmodel::DLL_310_9_16_SHA256))
@@ -328,8 +342,19 @@ pub fn json_string(text: &str, key: &str) -> Option<String> {
 }
 
 /// NVIDIA's file in `roots` ([`DEPTH`] folders down each, links and junctions not followed): the
-/// first of 310.9.16 taken, else the first of 310.8.0; each checked ([`nvidia_file_ok`]).
+/// first of 310.9.16 taken, else the first of 310.8.0; each checked ([`nvidia_file_ok`]). Where none
+/// is, the first of the others of that name ([`MOST_UNSIGNED`] at most) whose model is the tested one
+/// ([`model_file_ok`]).
 pub fn find_nvidia_file(roots: &[PathBuf], say: &dyn Fn(String)) -> Option<PathBuf> {
+    let mut others = Vec::new();
+    let found = find_signed(roots, say, &mut others);
+    found.or_else(|| others.into_iter().find(|p| model_file_ok(p)))
+}
+
+/// How many files of that name not signed are read for their model, at most.
+const MOST_UNSIGNED: usize = 4;
+
+fn find_signed(roots: &[PathBuf], say: &dyn Fn(String), others: &mut Vec<PathBuf>) -> Option<PathBuf> {
     let mut seen = 0usize;
     let mut older = None;
     for root in roots {
@@ -348,7 +373,13 @@ pub fn find_nvidia_file(roots: &[PathBuf], say: &dyn Fn(String)) -> Option<PathB
                     if depth < DEPTH {
                         stack.push((path, depth + 1));
                     }
-                } else if kind.is_file() && e.file_name().to_string_lossy().eq_ignore_ascii_case(NVIDIA_FILE) && nvidia_file_ok(&path) {
+                } else if kind.is_file() && e.file_name().to_string_lossy().eq_ignore_ascii_case(NVIDIA_FILE) {
+                    if !nvidia_file_ok(&path) {
+                        if others.len() < MOST_UNSIGNED {
+                            others.push(path);
+                        }
+                        continue;
+                    }
                     if newest(&path) {
                         return Some(path);
                     }
@@ -362,15 +393,23 @@ pub fn find_nvidia_file(roots: &[PathBuf], say: &dyn Fn(String)) -> Option<PathB
 
 /// The model made in `bin\nr\dlssnr-amd` from NVIDIA's file at `dll` (checked first), by our reader;
 /// the lines of what was done.
+/// A file signed by NVIDIA of a pinned SHA-256 is read as before; any other is taken only when the
+/// model it makes is the tested one, whole (`clancy_nrmodel::make_models_by_content`).
 pub fn make_model(bin: &Path, dll: &Path) -> Result<Vec<String>> {
-    if !nvidia_file_ok(dll) {
-        bail!("{} is not {NVIDIA_FILE} 310.9.16 or 310.8.0 signed by NVIDIA: not used", dll.display());
+    let signed = nvidia_file_ok(dll);
+    if !signed && !(plain(dll) && dll.is_file()) {
+        bail!("{} is not {NVIDIA_FILE}: not used", dll.display());
     }
     let out = bin.join(FOLDER).join(KERNELS);
     if !plain(&bin.join(FOLDER)) || !out.is_dir() || !plain(&out) {
         bail!("{} is not here: the runtime first", out.display());
     }
-    let made = clancy_nrmodel::make_models(dll, &out).map_err(|e| anyhow!("{e}"))?;
+    let made = if signed {
+        clancy_nrmodel::make_models(dll, &out)
+    } else {
+        clancy_nrmodel::make_models_by_content(dll, &out)
+    }
+    .map_err(|e| anyhow!("{} is not {NVIDIA_FILE} 310.9.16 or 310.8.0 signed by NVIDIA, nor a copy holding the tested model: {e}", dll.display()))?;
     Ok(made.iter().map(|p| format!("Neural rendering: the model {} made from {}", p.display(), dll.display())).collect())
 }
 
@@ -393,8 +432,8 @@ fn prepare_from(bin: &Path, dll: Option<&Path>, url: &str, say: &dyn Fn(String),
 /// [`prepare_from`]'s work; a failure is what the player is shown and what the log is given.
 fn prepared(bin: &Path, dll: Option<&Path>, url: &str, say: &dyn Fn(String)) -> std::result::Result<Vec<String>, (String, String)> {
     // The file picked checked first: not NVIDIA's, nothing is downloaded for it.
-    if let Some(d) = dll.filter(|d| !nvidia_file_ok(d)) {
-        return Err((BAD_FILE.to_owned(), format!("{} is not NVIDIA's file of a version taken", d.display())));
+    if let Some(d) = dll.filter(|d| !file_taken(d)) {
+        return Err((BAD_FILE.to_owned(), format!("{} is not NVIDIA's file of a version taken, nor a copy holding the tested model", d.display())));
     }
     let mut lines = Vec::new();
     if !state(bin).runtime {
@@ -529,6 +568,43 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         assert!(make_model(&bin, &game.join(NVIDIA_FILE)).is_err());
         assert_eq!(state(&bin), State::default());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file of that name with no signature is taken only for its model: a PE of no weights, a cut
+    /// one, or none at all is not, and no model is made from it.
+    #[test]
+    fn an_unsigned_file_is_taken_only_for_the_tested_model() {
+        let d = std::env::temp_dir().join(format!("clancy-nr-unsigned-{}", std::process::id()));
+        let nr = d.join("bin").join(FOLDER).join(KERNELS);
+        std::fs::create_dir_all(&nr).unwrap();
+        let f = d.join(NVIDIA_FILE);
+        let mut pe = vec![0u8; 0x400];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c] = 0x80;
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        for bytes in [&pe[..], &pe[..0x82], b"", b"PK\x03\x04"] {
+            std::fs::write(&f, bytes).unwrap();
+            assert!(!model_file_ok(&f) && !file_taken(&f));
+            assert!(make_model(&d.join("bin"), &f).is_err());
+        }
+        assert!(!model_file_ok(&d.join("missing.dll")));
+        assert!(std::fs::read_dir(&nr).unwrap().next().is_none(), "no model written");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// With a copy of NVIDIA's file not signed (`CLANCY_TEST_DLSSNR_COPY=<path>`): taken for its
+    /// model, which is made.
+    #[test]
+    #[ignore = "needs a copy of nvngx_dlssnr.dll in CLANCY_TEST_DLSSNR_COPY"]
+    fn an_unsigned_copy_holding_the_tested_model_is_taken() {
+        let f = PathBuf::from(std::env::var_os("CLANCY_TEST_DLSSNR_COPY").expect("CLANCY_TEST_DLSSNR_COPY"));
+        assert!(!nvidia_file_ok(&f) && model_file_ok(&f) && file_taken(&f));
+        let d = std::env::temp_dir().join(format!("clancy-nr-copy-{}", std::process::id()));
+        std::fs::create_dir_all(d.join(FOLDER).join(KERNELS)).unwrap();
+        let lines = make_model(&d, &f).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(model_ok(&d.join(FOLDER).join(KERNELS).join("CC_SILVER_AARDWOLD.bin")));
         let _ = std::fs::remove_dir_all(&d);
     }
 
