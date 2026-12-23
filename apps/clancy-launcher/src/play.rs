@@ -240,10 +240,9 @@ fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values
     // only ([`resolution_variable`]), the file left at the game's own.
     let res = resolution_of(s.get("resolution"), s.get("monitor")).filter(|r| RES_SIZES.contains(&r.as_str()));
     file.push(("resolution", res.unwrap_or_else(|| "default".into())));
-    // The menu's own steps go to the file (F10 can change them); any other rate is a variable, and
-    // the default is the game's own (30, 2.0).
-    let rate = chosen_rate(s.get("frame_rate"));
-    file.push(("frame_rate", rate.filter(|r| RATE_STEPS.contains(r)).map_or_else(|| "default".into(), |r| r.to_string())));
+    // The menu's own steps go to the file (F10 can change them); any other rate is a variable.
+    let rate = frame_rate(s.get("frame_rate"));
+    file.push(("frame_rate", if RATE_STEPS.contains(&rate) { rate.to_string() } else { "default".into() }));
     // A DLSS choice with no DLSS here (the DLL not fetched, or another card now): the same mode by FSR.
     let series_s = s.get("console") == "series-s";
     let mut up = upscaler_for_console(s.get("upscaler"), series_s, series_s && native_stopped_as_series_s(layer));
@@ -797,9 +796,9 @@ pub fn effects_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) {
     let _ = s.save(ini);
 }
 
-/// Once, for settings from before the default of 30 (2.0, the owner's; `launcher.ini` with no
-/// `rate_version`): a cap of 60, the launcher's default until then and so not known to be the
-/// player's, is put back to the game's own (`default`, 30) and said in `logs\launcher.log`. Not where
+/// Once, for settings from before the launcher's default of 30 (2.0, the owner's; `launcher.ini` with
+/// no `rate_version`): a cap of 60, the launcher's default until then and so not known to be the
+/// player's, becomes 30 and is said in `logs\launcher.log`. Not where
 /// F10 changed the cap in the title's `settings.ini` since the last Play: that one is the player's.
 /// `true` when it was put back (Home says so once). Saved to `ini`; without `clancy.exe`, tried again at
 /// the next start.
@@ -817,8 +816,8 @@ pub fn rate_back_once(s: &mut Settings, layer: Option<&Layer>, ini: &Path) -> bo
     });
     let back = s.get("frame_rate").trim() == "60" && !f10;
     if back {
-        s.set("frame_rate", "default");
-        launcher_log(&l.home, "the frame rate cap of 60, the default before 2.0, put back to the game's own (30)");
+        s.set("frame_rate", DEFAULT_RATE.to_string());
+        launcher_log(&l.home, "the frame rate cap of 60, the launcher's default before 2.0, set to 30");
     }
     s.set("rate_version", RATE_VERSION);
     let _ = s.save(ini);
@@ -1062,12 +1061,13 @@ const RATE_STEPS: [u32; 5] = [30, 40, 60, 120, 240];
 /// The frame-rate caps the launcher offers: any whole number between.
 pub const RATE_RANGE: std::ops::RangeInclusive<u32> = 15..=240;
 
-/// The game's own frame-rate cap (`default`, and the launcher's default): 30 since 2.0 (the owner's),
-/// frame generation multiplying it on the screen.
+/// The launcher's frame-rate cap where none is chosen (a new folder, and the value for `default` or
+/// anything out of [`RATE_RANGE`]): 30 since 2.0 (the owner's), written as 30, frame generation
+/// multiplying it on the screen.
 pub const DEFAULT_RATE: u32 = 30;
 
-/// The frame-rate cap a settings value asks for, within [`RATE_RANGE`]; `None` for the game's own
-/// (`default`, or anything else).
+/// The frame-rate cap a settings value asks for, within [`RATE_RANGE`]; `None` for anything else
+/// (`default` among them).
 pub fn chosen_rate(value: &str) -> Option<u32> {
     value.trim().parse::<u32>().ok().filter(|r| RATE_RANGE.contains(r))
 }
@@ -1240,7 +1240,8 @@ fn environment_for(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         set(&mut e, "CLANCY_RT_OMM", "0".into());
     }
     // A cap between the menu's steps (45, 50, 75...): the variable takes any whole number.
-    if let Some(rate) = chosen_rate(s.get("frame_rate")).filter(|r| !RATE_STEPS.contains(r)) {
+    let rate = frame_rate(s.get("frame_rate"));
+    if !RATE_STEPS.contains(&rate) {
         set(&mut e, "CLANCY_FRAME_RATE", rate.to_string());
     }
     // Nintendo and other pads through SDL3 (its own folder, so that it is read only when asked
@@ -1873,11 +1874,14 @@ mod tests {
         assert_eq!(frame_rate("x"), DEFAULT_RATE);
         assert_eq!((frame_rate("default"), chosen_rate("default"), chosen_rate("30")), (30, None, Some(30)));
         let mut s = Settings::default();
-        // The default (30 since 2.0) is the game's own; a 30 chosen is written as 30.
-        assert_eq!(s.get("frame_rate"), "default");
-        assert!(menu_choices(&s, None).0.contains(&("frame_rate", "default".to_owned())));
-        s.set("frame_rate", "30");
+        // A new folder: 30 (2.0), written as 30; a `default` from elsewhere is 30 as well.
+        assert_eq!(s.get("frame_rate"), "30");
         assert!(menu_choices(&s, None).0.contains(&("frame_rate", "30".to_owned())));
+        s.set("frame_rate", "default");
+        assert!(menu_choices(&s, None).0.contains(&("frame_rate", "30".to_owned())));
+        // A cap the player chose stays as chosen.
+        s.set("frame_rate", "120");
+        assert!(menu_choices(&s, None).0.contains(&("frame_rate", "120".to_owned())));
         s.set("frame_rate", "45");
         assert!(menu_choices(&s, None).0.contains(&("frame_rate", "default".to_owned())));
         s.set("frame_rate", "40");
@@ -2345,7 +2349,7 @@ mod tests {
             let mut s = Settings::parse(&format!("game_dir = {}\r\nframe_rate = {rate}\r\n", game.display()));
             assert!(s.get("rate_version").is_empty());
             assert_eq!(rate_back_once(&mut s, Some(&layer), &ini), back, "{rate} {file}");
-            assert_eq!(s.get("frame_rate"), if back { "default" } else { rate }, "{rate} {file}");
+            assert_eq!(s.get("frame_rate"), if back { "30" } else { rate }, "{rate} {file}");
             assert_eq!(s.get("rate_version"), crate::settings::RATE_VERSION);
             assert_eq!(log().contains("frame rate cap of 60"), back);
             assert_eq!(Settings::load(&ini).get("frame_rate"), s.get("frame_rate"), "saved");
@@ -2360,10 +2364,10 @@ mod tests {
         assert_eq!((s.get("frame_rate"), s.get("rate_version")), ("60", ""));
         // No title id yet (no game folder): the launcher's own 60 goes back all the same.
         assert!(rate_back_once(&mut s, Some(&layer), &ini));
-        assert_eq!(s.get("frame_rate"), "default");
-        // A new install: the default, and the version.
+        assert_eq!(s.get("frame_rate"), "30");
+        // A new install: 30, and the version.
         let new = Settings::default();
-        assert_eq!((new.get("frame_rate"), new.get("rate_version")), ("default", crate::settings::RATE_VERSION));
+        assert_eq!((new.get("frame_rate"), new.get("rate_version")), ("30", crate::settings::RATE_VERSION));
         let _ = std::fs::remove_dir_all(&d);
     }
 

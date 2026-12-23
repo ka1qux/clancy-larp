@@ -52,7 +52,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("monitor", "primary"),
     ("resolution", "default"),
     ("screen_size", "on"),
-    ("frame_rate", "default"),
+    ("frame_rate", "30"),
     ("vsync", "off"),
     ("frame_pacing", "on"),
     ("hdr", "off"),

@@ -703,7 +703,7 @@ mod tests {
         // Back to default on the first row (the frame rate, drawn before V-Sync).
         let at = nth(&said, app.t("chg_back"), 0).center();
         click(&mut app, &ctx, at);
-        assert_eq!(app.s.get("frame_rate"), "default");
+        assert_eq!(app.s.get("frame_rate"), "30");
         assert!(app.s.on("vsync") && app.changed.open);
         let said2 = frame(&mut app, &ctx, Vec::new());
         assert!(has(&said2, &fmt(app.t("chg_title"), &["1"])) && !has(&said2, app.t("rate")));
