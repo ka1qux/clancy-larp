@@ -55,7 +55,7 @@ fn synthetic_dll(resource: &str, data: &[u8]) -> Vec<u8> {
     }
     tree.truncate(name_at as usize);
     tree.extend_from_slice(&name);
-    while tree.len() % 16 != 0 {
+    while !tree.len().is_multiple_of(16) {
         tree.push(0);
     }
     let data_at = tree.len();
@@ -375,4 +375,76 @@ fn a_tree_of_shared_directories_is_bounded() {
     let err = pe.resources("WEIGHTS_HT").unwrap_err();
     assert!(err.to_string().contains("too many entries"), "{err}");
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+/// Every cut of a good DLL, and every one of its header bytes changed: an error, never a panic, and
+/// nothing taken by content.
+#[test]
+fn a_truncated_or_damaged_pe_is_refused_without_a_panic() {
+    let want = expected();
+    let tables = test_tables(leaked(want.iter().map(|(n, d)| (*n, sha256_hex(d))).collect()));
+    let good = dll();
+    assert!(build_with(&good, Network::SilverAardwold, &tables).is_ok());
+    for len in (0..good.len()).step_by(7).chain([1, 2, 63, 64, 0x3c, 0x40, good.len() - 1]) {
+        assert!(build_with(&good[..len], Network::SilverAardwold, &tables).is_err(), "cut at {len}");
+        assert!(models_by_content(&good[..len]).is_err(), "cut at {len}");
+    }
+    for at in 0..0x400.min(good.len()) {
+        for v in [0x00, 0xff, 0x7f, 0x80] {
+            let mut bad = good.clone();
+            bad[at] = v;
+            let _ = build_with(&bad, Network::SilverAardwold, &tables);
+            assert!(models_by_content(&bad).is_err(), "byte {at:#x} = {v:#x}");
+        }
+    }
+}
+
+/// Headers whose fields point anywhere (past the end, at themselves, at the largest values): refused.
+#[test]
+fn a_pe_whose_fields_point_anywhere_is_refused() {
+    let mut mz = vec![0u8; 0x200];
+    mz[0..2].copy_from_slice(b"MZ");
+    for lfanew in [0u32, 0x3c, 0x1fc, 0x200, u32::MAX, 0x8000_0000] {
+        let mut d = mz.clone();
+        d[0x3c..0x40].copy_from_slice(&lfanew.to_le_bytes());
+        if (lfanew as usize) + 4 <= d.len() {
+            d[lfanew as usize..lfanew as usize + 4].copy_from_slice(b"PE\0\0");
+        }
+        assert!(models_by_content(&d).is_err(), "e_lfanew {lfanew:#x}");
+    }
+    assert!(models_by_content(b"").is_err());
+    assert!(models_by_content(b"MZ").is_err());
+    assert!(models_by_content(b"PK\x03\x04zip").unwrap_err().to_string().contains("zip"));
+    assert!(models_by_content(&vec![0xffu8; 1 << 16]).is_err());
+}
+
+/// A DLL whose weights are not the tested model's: no model by content, and no file written.
+#[test]
+fn another_dll_makes_no_model_by_content() {
+    let dir = std::env::temp_dir().join(format!("clancy-nrmodel-content-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nvngx_dlssnr.dll");
+    std::fs::write(&path, dll()).unwrap();
+    assert!(make_models_by_content(&path, &dir).is_err());
+    assert!(make_models_by_content(&path, &dir.join("nowhere")).is_err());
+    assert!(!dir.join("CC_SILVER_AARDWOLD.bin").exists() && !dir.join("CC_SILVER_AARDWOLD.bin.tmp").exists());
+    assert_eq!(Network::SilverAardwold.model_sha256(), Some(MODEL_SILVER_AARDWOLD_SHA256));
+    assert_eq!(Network::SmallFp8.model_sha256(), None);
+    assert_eq!(MODEL_SILVER_AARDWOLD_SHA256.len(), 64);
+    assert!(MODEL_SILVER_AARDWOLD_SHA256.bytes().all(|c| c.is_ascii_hexdigit()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With a copy of `nvngx_dlssnr.dll` whose own SHA-256 is not pinned (`CLANCY_TEST_DLSSNR_COPY=<path>`):
+/// the model made by content is the tested one.
+#[test]
+#[ignore = "needs a copy of nvngx_dlssnr.dll in CLANCY_TEST_DLSSNR_COPY"]
+fn a_changed_copy_makes_the_tested_model_by_content() {
+    let dll = std::path::PathBuf::from(std::env::var_os("CLANCY_TEST_DLSSNR_COPY").expect("CLANCY_TEST_DLSSNR_COPY"));
+    let data = std::fs::read(&dll).unwrap();
+    let file = build(&data, Network::SilverAardwold).expect("every entry checks");
+    eprintln!("CC_SILVER_AARDWOLD.bin: {} bytes, SHA-256 {}", file.len(), sha256_hex(&file));
+    let made = models_by_content(&data).expect("the tested model");
+    assert_eq!(made.len(), 1);
+    assert!(is_model_file(&made[0].1));
 }

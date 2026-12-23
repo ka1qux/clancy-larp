@@ -26,6 +26,9 @@ mod small;
 pub const DLL_310_9_16_SHA256: &str = "2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f";
 /// SHA-256 of `nvngx_dlssnr.dll` 310.8.0 (`CC_SILVER_AARDWOLD` only).
 pub const DLL_310_8_0_SHA256: &str = "e16bcf15e16e13f527491cdf7845b2fe6521a738d8f7c9c721866a8496e1fc8e";
+/// SHA-256 of the whole `CC_SILVER_AARDWOLD.bin` made from NVIDIA's own DLL (310.9.16 and 310.8.0
+/// hold the same network): the file the runtime was tested with, byte for byte.
+pub const MODEL_SILVER_AARDWOLD_SHA256: &str = "2b41c888cf4155b8958c665ba64018ab0bd25c85fc71a2b6db86d0d04d1f7fbd";
 /// The largest input read: a wrong file must not exhaust memory (310.8.0 is about 110 MB).
 const LARGEST_INPUT: u64 = 1 << 30;
 
@@ -97,6 +100,15 @@ impl Network {
         match self {
             Network::SilverAardwold => "CC_SILVER_AARDWOLD.bin",
             Network::SmallFp8 => "CC_SMALL_FP8.bin",
+        }
+    }
+
+    /// The SHA-256 of the whole model file, where one is pinned: only those networks are made from a
+    /// DLL whose own SHA-256 is not pinned ([`make_models_by_content`]).
+    pub fn model_sha256(self) -> Option<&'static str> {
+        match self {
+            Network::SilverAardwold => Some(MODEL_SILVER_AARDWOLD_SHA256),
+            Network::SmallFp8 => None,
         }
     }
 
@@ -981,11 +993,7 @@ pub(crate) fn build(dll: &[u8], network: Network) -> Result<Vec<u8>> {
 
 /// The version of the DLL at `path`, by its SHA-256, and its bytes.
 pub fn read_dll(path: &Path) -> Result<(DllVersion, Vec<u8>)> {
-    let size = std::fs::metadata(path).map_err(|e| Error(format!("{}: {e}", path.display())))?.len();
-    if size > LARGEST_INPUT {
-        return fail(format!("{} is over 1 GiB: not nvngx_dlssnr.dll", path.display()));
-    }
-    let data = std::fs::read(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    let data = read_bounded(path)?;
     let sha = sha256_hex(&data);
     match DllVersion::of_sha256(&sha) {
         Some(v) => Ok((v, data)),
@@ -1001,12 +1009,62 @@ pub fn make_models(dll: &Path, out: &Path) -> Result<Vec<PathBuf>> {
         return fail(format!("no such output folder: {}", out.display()));
     }
     let (version, data) = read_dll(dll)?;
+    let files = version.networks().iter().map(|&network| Ok((network, build(&data, network)?))).collect::<Result<Vec<_>>>()?;
+    write_models(out, &files)
+}
+
+/// The bytes of the file at `path`, refused past [`LARGEST_INPUT`] before anything is read.
+fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    let size = std::fs::metadata(path).map_err(|e| Error(format!("{}: {e}", path.display())))?.len();
+    if size > LARGEST_INPUT {
+        return fail(format!("{} is over 1 GiB: not nvngx_dlssnr.dll", path.display()));
+    }
+    std::fs::read(path).map_err(|e| Error(format!("{}: {e}", path.display())))
+}
+
+/// The models of `data`, a DLL whose own SHA-256 is not one pinned (a copy whose code was changed,
+/// or whose signature does not hold): each network that has a pinned model SHA-256
+/// ([`Network::model_sha256`]), built and checked entry by entry, then whole against that SHA-256.
+/// `CC_SILVER_AARDWOLD` must be among them, or nothing is taken.
+pub fn models_by_content(data: &[u8]) -> Result<Vec<(Network, Vec<u8>)>> {
+    if data.starts_with(b"PK\x03\x04") {
+        return fail("this is a zip: extract nvngx_dlssnr.dll from it first");
+    }
+    let mut files = Vec::new();
+    for network in [Network::SilverAardwold, Network::SmallFp8] {
+        let Some(want) = network.model_sha256() else { continue };
+        match build(data, network) {
+            Ok(file) => {
+                let sha = sha256_hex(&file);
+                if !sha.eq_ignore_ascii_case(want) {
+                    return fail(format!("{}: SHA-256 {sha}, not the tested model's", network.file_name()));
+                }
+                files.push((network, file));
+            }
+            Err(e) if network == Network::SilverAardwold => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(files)
+}
+
+/// [`models_by_content`] of the DLL at `dll`, written to `out` (which must exist) as
+/// [`make_models`] writes them. The files made.
+pub fn make_models_by_content(dll: &Path, out: &Path) -> Result<Vec<PathBuf>> {
+    if !out.is_dir() {
+        return fail(format!("no such output folder: {}", out.display()));
+    }
+    let data = read_bounded(dll)?;
+    write_models(out, &models_by_content(&data)?)
+}
+
+/// Each file to `<name>.tmp` in `out`, renamed when whole.
+fn write_models(out: &Path, files: &[(Network, Vec<u8>)]) -> Result<Vec<PathBuf>> {
     let mut made = Vec::new();
-    for &network in version.networks() {
-        let file = build(&data, network)?;
+    for (network, file) in files {
         let path = out.join(network.file_name());
         let tmp = out.join(format!("{}.tmp", network.file_name()));
-        let written = std::fs::write(&tmp, &file).and_then(|()| std::fs::rename(&tmp, &path));
+        let written = std::fs::write(&tmp, file).and_then(|()| std::fs::rename(&tmp, &path));
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
             return fail(format!("{}: {e}", path.display()));
