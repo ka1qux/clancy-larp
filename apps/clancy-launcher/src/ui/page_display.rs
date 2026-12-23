@@ -12,8 +12,8 @@ impl App {
         self.picker_card(ui, "resolution", "resolution", "resolution_note", true);
         self.toggle_card(ui, "screen_size", "screen", "screen_note", true);
         head(ui, self.t("grp_frame"), false);
-        // The cap: the default (30, the game's own since 2.0: `default` kept, the game's to say), 60, or
-        // Other, any whole number typed, dragged or stepped one by one.
+        // The cap: the launcher's default (30 since 2.0, written as 30), 60, or Other, any whole number
+        // typed, dragged or stepped one by one.
         let mut rate = play::frame_rate(self.s.get("frame_rate"));
         let before = rate;
         let other = self.rate_other || !RATE_CHOICES.contains(&rate);
@@ -44,13 +44,9 @@ impl App {
                 cost.as_ref()?.at("frame_rate", &now.to_string())
             });
         });
-        // Written only when changed: the default stays `default` (a 30 typed as Other stays 30).
+        // Written only when changed.
         match picked {
             Some(2) => self.rate_other = true,
-            Some(0) => {
-                self.rate_other = false;
-                self.s.set("frame_rate", "default");
-            }
             Some(i) => {
                 self.rate_other = false;
                 self.s.set("frame_rate", RATE_CHOICES[i].to_string());

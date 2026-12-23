@@ -109,6 +109,20 @@ pub fn curated() -> &'static [Curated] {
     LIST.get_or_init(|| read_curated(CURATED))
 }
 
+/// Whether the mod `id` runs by the ViceHook script engine (it ships the engine's library, or needs
+/// a mod that does, as VISE and Kerosene and those on them): its cost is said on its card.
+pub fn runs_scripts(id: &str) -> bool {
+    let mut at = curated_of(id);
+    for _ in 0..8 {
+        let Some(c) = at else { return false };
+        if c.files.iter().any(|(f, _)| f.rsplit(['/', '\\']).next().is_some_and(|n| n.eq_ignore_ascii_case(crate::mods::SCRIPT_ENGINE))) {
+            return true;
+        }
+        at = c.needs.as_deref().and_then(curated_of);
+    }
+    false
+}
+
 pub fn curated_of(id: &str) -> Option<&'static Curated> {
     curated().iter().find(|c| c.id == id)
 }
@@ -1270,6 +1284,10 @@ mod tests {
             assert_eq!(curated_of(id).unwrap().needs.as_deref(), Some("vise"), "{id}");
         }
         let verified = |id: &str| curated_of(id).is_some_and(|c| !c.unverified);
+        for id in ["vise", "kerosene", "no-honor", "leonida-map-tracker"] {
+            assert!(runs_scripts(id), "{id}");
+        }
+        assert!(!runs_scripts("vice-patch") && !runs_scripts("not-there"));
         assert!(verified("vise") && verified("no-honor") && !verified("gta-6-custom-radio-station") && !verified("extendedshops"));
         assert!(curated_of("modmee-character-editor").unwrap().cfg.contains(&("vise/plugins/modmee.ini".to_owned(), "editor_key=END".to_owned())));
         assert_eq!(curated().iter().map(|c| c.files.len()).sum::<usize>(), 503);

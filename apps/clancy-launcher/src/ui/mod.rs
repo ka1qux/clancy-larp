@@ -876,6 +876,8 @@ struct ModsView {
     list: Vec<mods::Mod>,
     /// The mods the last game's `play.log` says did not load.
     failures: Vec<mods::Failure>,
+    /// The files each mod of the catalogue put at the top of the mods folder (paths).
+    installed: Vec<Vec<PathBuf>>,
     /// OptiScaler in `bin`, as the launcher installed it.
     opti: optiscaler::State,
     /// The DLSS INT8 package beside `clancy.exe`.
@@ -2500,8 +2502,8 @@ impl App {
                     }))
                     .collect()
             }
-            "frame_rate" => std::iter::once(("default".to_owned(), t("v_rate_default")))
-                .chain(["30", "40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))))
+            "frame_rate" => std::iter::once(("30".to_owned(), t("v_rate_default")))
+                .chain(["40", "60"].iter().map(|v| ((*v).to_owned(), format!("{v} FPS"))))
                 .collect(),
             "bench_scene" => vec![("default".into(), t("v_scene_default")), ("save".into(), t("v_scene_save"))],
             "upscaler" => {
@@ -4247,11 +4249,14 @@ mod tests {
         assert!(same_choice("frame_rate", "default", "30") && same_choice("frame_rate", "30", "default"));
         assert!(!same_choice("frame_rate", "60", "default") && !same_choice("console", "default", "30"));
         let mut s = Settings::default();
+        assert_eq!(s.get("frame_rate"), "30");
         assert_eq!(page_bench::bench_target(&s), 30);
         s.set("frame_rate", "45");
         assert_eq!(page_bench::bench_target(&s), 45);
         s.set("frame_rate", "60");
         assert_eq!(page_bench::bench_target(&s), 60);
+        s.set("frame_rate", "120");
+        assert_eq!(page_bench::bench_target(&s), 120);
     }
 
     /// A frame of `ctx` with `events`, a text field drawn (put in the keyboard's focus at

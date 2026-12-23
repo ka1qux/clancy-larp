@@ -124,7 +124,7 @@ impl App {
             return self.t(if value == "on" { "on" } else { "off" }).to_owned();
         }
         match key {
-            "frame_rate" if play::chosen_rate(value).is_none() => self.t("v_rate_default").to_owned(),
+            "frame_rate" if play::frame_rate(value) == play::DEFAULT_RATE => self.t("v_rate_default").to_owned(),
             "frame_rate" => format!("{value} FPS"),
             "exposure" => {
                 let v: f64 = value.parse().unwrap_or(0.0);
@@ -815,10 +815,13 @@ mod tests {
         import(&mut app, "quality_ultra = off\n");
         let now = std::fs::read_to_string(&f.settings).unwrap();
         assert!(now.contains("water_quality = default") && now.contains("tree_quality = medium"), "{now}");
-        // The frame rate typed as Other is no longer Other once it is a choice again.
-        app.rate_other = true;
-        import(&mut app, "frame_rate = 30\n");
-        assert!(!app.rate_other && app.s.get("frame_rate") == "30");
+        // The frame rate typed as Other is no longer Other once it is a choice again (30, 60).
+        for (other, choice) in [("45", "30"), ("75", "60")] {
+            app.s.set("frame_rate", other);
+            app.rate_other = true;
+            import(&mut app, &format!("frame_rate = {choice}\n"));
+            assert!(!app.rate_other && app.s.get("frame_rate") == choice, "{choice}");
+        }
         // Nothing an import does starts a download or an install.
         assert!(app.queued.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
