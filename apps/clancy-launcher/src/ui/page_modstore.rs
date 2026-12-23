@@ -296,7 +296,14 @@ impl App {
             } else {
                 modstore::NOTES.iter().find(|(id, _)| *id == e.id).map(|(_, key)| self.t(key))
             };
-            let row = Row { title: &e.name, badge: Some(self.badge(e)), meta: meta.join(" · "), repo: Some(&e.repo), desc: e.description.clone(), chips, reason };
+            // The script engine's cost, on its own and on those that need it.
+            let scripts = modstore::runs_scripts(&e.id) || modstore::needs(e, &list).iter().any(|id| modstore::runs_scripts(id));
+            let reason = match (reason, scripts) {
+                (Some(r), true) => Some(format!("{r}\n{}", self.t("mod_script_cost"))),
+                (None, true) => Some(self.t("mod_script_cost").to_owned()),
+                (r, false) => r.map(str::to_owned),
+            };
+            let row = Row { title: &e.name, badge: Some(self.badge(e)), meta: meta.join(" · "), repo: Some(&e.repo), desc: e.description.clone(), chips, reason: reason.as_deref() };
             store_row(ui, &row, self.t("b_mod_page"), |ui| {
                 if e.redundant {
                     ui.add(egui::Label::new(RichText::new(self.t("mcat_redundant_short")).color(c::SUB)).wrap());

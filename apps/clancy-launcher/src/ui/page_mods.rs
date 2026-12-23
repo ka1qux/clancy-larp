@@ -41,7 +41,12 @@ impl App {
         let dirs = mods::dirs(layer);
         let list = mods::list(&dirs);
         let log = std::fs::read(layer.home.join("logs").join("play.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        let v = ModsView { failures: mods::failures(&log), dirs, list, opti: optiscaler::state(&layer.bin), int8: dlssint8::state(&layer.bin) };
+        let main = mods::main_dir(layer);
+        let installed = modstore::installed(&layer.home)
+            .into_iter()
+            .map(|r| r.files.into_iter().filter(|(f, _)| !f.contains('/')).map(|(f, _)| main.join(f)).collect())
+            .collect();
+        let v = ModsView { failures: mods::failures(&log), dirs, list, installed, opti: optiscaler::state(&layer.bin), int8: dlssint8::state(&layer.bin) };
         self.mods_view = Some(v.clone());
         v
     }
@@ -99,8 +104,15 @@ impl App {
             } else if let Some(f) = mods::failure_of(m, &view.failures) {
                 note = format!("{note}\n{}", fmt(self.t("mod_failed"), &[&f.code.to_string()]));
             }
+            if m.runs_scripts() {
+                note = format!("{note}\n{}", self.t("mod_script_cost"));
+            }
+            // A library of another mod: it goes on and off with that one (and, off, fails it).
+            if let Some(by) = mods::used_by(&view.list, m) {
+                note = format!("{note}\n{}", fmt(self.t(if m.on { "mod_used_by" } else { "mod_used_by_off" }), &[&by.name]));
+            }
             let mut on = m.on;
-            card(ui, &m.name, &note, true, |ui| {
+            card(ui, &m.shown(), &note, true, |ui| {
                 if toggle(ui, &mut on, on_word, off_word) {
                     flip = Some((i, on));
                 }
@@ -120,8 +132,15 @@ impl App {
         {
             if self.game_running_here() {
                 self.say(self.t("m_close_game"), Kind::Warning);
-            } else if let Err(e) = mods::set_on(m, on) {
-                self.say(fmt(self.t("m_mod_rename"), &[&m.path().display().to_string(), &e.to_string()]), Kind::Warning);
+            } else {
+                match mods::turned_with(&view.list, i, on, &view.installed) {
+                    Err(by) => self.say(fmt(self.t("mod_kept_for"), &[&m.name, &by]), Kind::Warning),
+                    Ok(all) => {
+                        if let Err((path, e)) = mods::set_all_on(&view.list, &all, on) {
+                            self.say(fmt(self.t("m_mod_rename"), &[&path.display().to_string(), &e.to_string()]), Kind::Warning);
+                        }
+                    }
+                }
             }
             self.mods_view = None;
         }

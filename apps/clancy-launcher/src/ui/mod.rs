@@ -876,6 +876,8 @@ struct ModsView {
     list: Vec<mods::Mod>,
     /// The mods the last game's `play.log` says did not load.
     failures: Vec<mods::Failure>,
+    /// The files each mod of the catalogue put at the top of the mods folder (paths).
+    installed: Vec<Vec<PathBuf>>,
     /// OptiScaler in `bin`, as the launcher installed it.
     opti: optiscaler::State,
     /// The DLSS INT8 package beside `clancy.exe`.

@@ -2,7 +2,11 @@
 //! `.asi` in `<clancy-root>\mods`, `<exe-dir>\mods` and `%LOCALAPPDATA%\clancy\mods`, the first
 //! of two with the same file name, none with `CLANCY_NO_MODS=1`. Its loader takes a file by its
 //! last extension only, so a mod is turned off here by renaming it to `<name>.off` (`x.asi.off`)
-//! and back on by taking that away; the loader is not changed for it.
+//! and back on by taking that away; the loader is not changed for it. VISE is no mod of the
+//! loader's: `clancy.exe` starts `<mods>\vise\vise_core.dll` itself (`apps/clancy/src/script_host.rs`,
+//! the first folder that has one), and a `vise_core.dll.off` there is not started; it is listed
+//! here as one more ([`Mod::script_host`]). A library at a folder's top that another mod there
+//! needs (its imports, or installed with it from the catalogue) goes on and off with that mod.
 
 use std::path::{Path, PathBuf};
 
@@ -56,6 +60,10 @@ pub struct Mod {
     pub modified: Option<i64>,
     /// On, but not loaded: a mod of the same name in this folder (`Some`) comes first.
     pub shadowed_by: Option<PathBuf>,
+    /// VISE, `<mods>\vise\vise_core.dll` (`dir` its `vise` folder), started by `clancy.exe` itself.
+    pub script_host: bool,
+    /// The libraries it imports by name, in lower case (its PE import tables, read from the file).
+    pub imports: Vec<String>,
 }
 
 impl Mod {
@@ -63,6 +71,135 @@ impl Mod {
     pub fn path(&self) -> PathBuf {
         self.dir.join(if self.on { self.name.clone() } else { format!("{}{OFF}", self.name) })
     }
+
+    /// The name it is shown by: VISE for [`Mod::script_host`], else its file's.
+    pub fn shown(&self) -> String {
+        if self.script_host { "VISE".to_owned() } else { self.name.clone() }
+    }
+
+    /// Whether it runs by the ViceHook script engine, which may cost small stutters while on: VISE,
+    /// the engine's own library, and a mod that imports it.
+    pub fn runs_scripts(&self) -> bool {
+        self.script_host || self.name.eq_ignore_ascii_case(SCRIPT_ENGINE) || self.imports_name(SCRIPT_ENGINE)
+    }
+
+    /// Whether it imports a library of `name` (case ignored).
+    fn imports_name(&self, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        self.imports.contains(&name)
+    }
+}
+
+/// The script engine's library that VISE and the mods on it run by.
+pub const SCRIPT_ENGINE: &str = "ViceHook.dll";
+
+/// VISE's folder in a mods folder, and its library (`apps/clancy/src/script_host.rs`).
+const VISE_DIR: &str = "vise";
+const VISE_CORE: &str = "vise_core.dll";
+
+/// The most of a PE file's headers read (with its section table).
+const HEADERS_MOST: usize = 64 << 10;
+
+/// The libraries a PE file imports by name, in lower case (its import table and its delay-load
+/// table), `read(offset, len)` giving at most `len` of its bytes there (fewer at its end, `None`
+/// past it). Only its headers, its descriptors and their names are read. Empty for anything that
+/// is not one.
+pub fn imports_with(read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> Vec<String> {
+    fn le(b: &[u8], o: usize, n: usize) -> Option<u64> {
+        let s = b.get(o..o.checked_add(n)?)?;
+        Some(s.iter().rev().fold(0u64, |v, &x| (v << 8) | u64::from(x)))
+    }
+    let mut out = Vec::new();
+    let Some(mut head) = read(0, 4096) else { return out };
+    if head.get(..2) != Some(b"MZ") {
+        return out;
+    }
+    let Some(pe) = le(&head, 0x3c, 4).map(|v| v as usize) else { return out };
+    let coff = pe + 4;
+    let opt = coff + 20;
+    let Some(sections) = le(&head, coff + 2, 2).map(|v| (v as usize).min(96)) else { return out };
+    let Some(opt_size) = le(&head, coff + 16, 2).map(|v| v as usize) else { return out };
+    let table = opt + opt_size;
+    let end = table + sections * 40;
+    if end > head.len() && end <= HEADERS_MOST {
+        let Some(more) = read(0, end) else { return out };
+        head = more;
+    }
+    if head.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return out;
+    }
+    // PE32 or PE32+: where the data directories are, how many there are, and the image's base.
+    let (dirs_at, count, base) = match le(&head, opt, 2) {
+        Some(0x10b) => (opt + 96, le(&head, opt + 92, 4), le(&head, opt + 28, 4)),
+        Some(0x20b) => (opt + 112, le(&head, opt + 108, 4), le(&head, opt + 24, 8)),
+        _ => return out,
+    };
+    let (Some(count), Some(base)) = (count, base) else { return out };
+    // The file offset of an address in the image, by the section that holds it.
+    let at = |rva: u64| {
+        (0..sections).find_map(|i| {
+            let s = table + i * 40;
+            let (size, va, raw_size, raw) = (le(&head, s + 8, 4)?, le(&head, s + 12, 4)?, le(&head, s + 16, 4)?, le(&head, s + 20, 4)?);
+            let off = rva.checked_sub(va)?;
+            (off < size.max(raw_size) && off < raw_size).then_some((raw + off) as usize)
+        })
+    };
+    let name_at = |rva: u64| {
+        let bytes = read(at(rva)?, 260)?;
+        let end = bytes.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&bytes[..end]).ok().filter(|n| !n.is_empty()).map(str::to_ascii_lowercase)
+    };
+    // The import table (descriptors of 20 bytes, the name at 12) and the delay-load one (32, the
+    // name at 4; its first bit 0 in its attributes for the old kind, whose addresses are the
+    // image's, the base on them).
+    for (index, step, name, delayed) in [(1usize, 20usize, 12usize, false), (13, 32, 4, true)] {
+        if index as u64 >= count {
+            continue;
+        }
+        let Some(rva) = le(&head, dirs_at + index * 8, 4).filter(|&r| r != 0) else { continue };
+        let Some(first) = at(rva) else { continue };
+        for n in 0..4096 {
+            let Some(desc) = read(first + n * step, step).filter(|d| d.len() == step) else { break };
+            if desc.iter().all(|&b| b == 0) {
+                break;
+            }
+            let Some(mut lib) = le(&desc, name, 4) else { break };
+            if delayed && le(&desc, 0, 4).is_some_and(|a| a & 1 == 0) {
+                let Some(r) = lib.checked_sub(base) else { continue };
+                lib = r;
+            }
+            if let Some(lib) = name_at(lib)
+                && !out.contains(&lib)
+            {
+                out.push(lib);
+            }
+        }
+    }
+    out
+}
+
+/// [`imports_with`] of a file's bytes.
+#[cfg(test)]
+fn imports_of(bytes: &[u8]) -> Vec<String> {
+    imports_with(|o, n| bytes.get(o..).map(|r| r[..n.min(r.len())].to_vec()))
+}
+
+/// The imports of the file at `path` ([`imports_with`]), read where they are; none for one not read.
+fn imports_in(path: &Path) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(f) = std::fs::File::open(path) else { return Vec::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let f = std::cell::RefCell::new(f);
+    imports_with(|o, n| {
+        if o as u64 >= len {
+            return None;
+        }
+        let mut f = f.borrow_mut();
+        f.seek(SeekFrom::Start(o as u64)).ok()?;
+        let mut b = Vec::with_capacity(n);
+        f.by_ref().take(n as u64).read_to_end(&mut b).ok()?;
+        Some(b)
+    })
 }
 
 /// The mods of `dirs`, in the loader's order (folder by folder, each by name); turned-off ones
@@ -84,21 +221,112 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Mod> {
                     return None;
                 }
                 let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
-                Some(Mod { dir: dir.clone(), name, on, size: meta.len(), modified, shadowed_by: None })
+                let imports = imports_in(&e.path());
+                Some(Mod { dir: dir.clone(), name, on, size: meta.len(), modified, shadowed_by: None, script_host: false, imports })
             })
             .collect();
         // The loader sorts each folder's paths: by name, as Rust orders them.
         found.sort_by_key(Mod::path);
         mods.append(&mut found);
+        // VISE after the folder's own: on as `vise_core.dll`, off as `vise_core.dll.off`.
+        let vise = dir.join(VISE_DIR);
+        for (file, on) in [(VISE_CORE.to_owned(), true), (format!("{VISE_CORE}{OFF}"), false)] {
+            let Ok(meta) = std::fs::metadata(vise.join(&file)) else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+            mods.push(Mod { dir: vise.clone(), name: VISE_CORE.to_owned(), on, size: meta.len(), modified, shadowed_by: None, script_host: true, imports: Vec::new() });
+        }
     }
     for i in 0..mods.len() {
         if !mods[i].on {
             continue;
         }
-        let first = mods[..i].iter().find(|m| m.on && m.name.eq_ignore_ascii_case(&mods[i].name)).map(|m| m.dir.clone());
+        // VISE: the first folder's that is on is started; a mod: the first of its name is loaded.
+        let first = mods[..i]
+            .iter()
+            .find(|m| m.on && m.script_host == mods[i].script_host && m.name.eq_ignore_ascii_case(&mods[i].name))
+            .map(|m| if m.script_host { m.dir.parent().unwrap_or(&m.dir).to_path_buf() } else { m.dir.clone() });
         mods[i].shadowed_by = first;
     }
     mods
+}
+
+/// What turning `list[i]` on or off turns with it, `i` among them (indices into `list`), where
+/// `installed` holds the files each mod of the catalogue put at a folder's top (paths). VISE goes
+/// alone. A mod off takes along what was installed with it, and a mod on takes that and the
+/// libraries it imports from its folder that are off, those before it. Nothing goes off that a mod
+/// staying on needs (imports, or was installed with): `Err` names that mod where it is `list[i]`
+/// itself.
+pub fn turned_with(list: &[Mod], i: usize, on: bool, installed: &[Vec<PathBuf>]) -> Result<Vec<usize>, String> {
+    let Some(m) = list.get(i) else { return Ok(Vec::new()) };
+    if m.script_host {
+        return Ok(vec![i]);
+    }
+    let same = |a: &Path, b: &Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+    let at = |p: &Path| list.iter().position(|o| !o.script_host && same(&o.dir.join(&o.name), p));
+    let mine = |j: usize| list[j].dir.join(&list[j].name);
+    // The catalogue's mods `j` was installed with: their files.
+    let groups_of = |j: usize| installed.iter().filter(move |g| g.iter().any(|p| same(p, &mine(j))));
+    // A library that a mod on imports goes with that mod, not by its own switch.
+    if !on && let Some(by) = list.iter().enumerate().find(|&(k, o)| k != i && o.on && !o.script_host && o.dir == m.dir && o.imports_name(&m.name)) {
+        return Err(by.1.name.clone());
+    }
+    let mut set = vec![i];
+    for g in groups_of(i) {
+        for p in g {
+            if let Some(j) = at(p)
+                && !set.contains(&j)
+            {
+                set.push(j);
+            }
+        }
+    }
+    if on {
+        let mut k = 0;
+        while k < set.len() {
+            let from = &list[set[k]];
+            for (j, o) in list.iter().enumerate() {
+                if !o.on && !o.script_host && o.dir == from.dir && from.imports_name(&o.name) && !set.contains(&j) {
+                    set.push(j);
+                }
+            }
+            k += 1;
+        }
+        // Its libraries first, so that no mod is on without them.
+        return Ok(set.into_iter().rev().filter(|&j| list[j].on != on).collect());
+    }
+    // Off: one that a mod staying on (not in the set) needs stays on: it imports it, or another of
+    // the catalogue's mods than those going off was installed with both.
+    let has = |g: &[PathBuf], j: usize| g.iter().any(|p| same(p, &mine(j)));
+    let staying = |k: usize, j: usize| installed.iter().any(|g| !has(g, i) && has(g, k) && has(g, j));
+    let needed_by = |j: usize, set: &[usize]| {
+        list.iter().enumerate().find(|&(k, o)| {
+            o.on && !o.script_host && !set.contains(&k) && o.dir == list[j].dir && (o.imports_name(&list[j].name) || staying(k, j))
+        })
+    };
+    loop {
+        let keep: Vec<usize> = set.iter().copied().filter(|&j| needed_by(j, &set).is_some()).collect();
+        if keep.is_empty() {
+            break;
+        }
+        if keep.contains(&i) {
+            let (_, by) = needed_by(i, &set).unwrap_or((i, m));
+            return Err(by.name.clone());
+        }
+        set.retain(|j| !keep.contains(j));
+    }
+    Ok(set.into_iter().filter(|&j| list[j].on != on).collect())
+}
+
+/// The mod of `list` that is on and imports `m` from its folder (`m` a library of it): with `m`
+/// off, the loader fails that mod (Windows error 126).
+pub fn used_by<'a>(list: &'a [Mod], m: &Mod) -> Option<&'a Mod> {
+    if m.script_host {
+        return None;
+    }
+    list.iter().find(|o| o.on && !o.script_host && o.dir == m.dir && o.name != m.name && o.imports_name(&m.name))
 }
 
 /// Turns `m` on or off: renamed to its name, or to its name with `.off`. A file already there
@@ -113,6 +341,21 @@ pub fn set_on(m: &Mod, on: bool) -> std::io::Result<()> {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is already there", to.display())));
     }
     std::fs::rename(&from, &to)
+}
+
+/// Turns `list[j]` for each `j` of `which` on or off ([`set_on`]), in that order; where one fails,
+/// those done are put back as they were and its file and error are given.
+pub fn set_all_on(list: &[Mod], which: &[usize], on: bool) -> Result<(), (PathBuf, std::io::Error)> {
+    let picked: Vec<&Mod> = which.iter().filter_map(|&j| list.get(j)).collect();
+    for (n, m) in picked.iter().enumerate() {
+        if let Err(e) = set_on(m, on) {
+            for done in picked[..n].iter().rev() {
+                let _ = set_on(&Mod { on, ..(*done).clone() }, done.on);
+            }
+            return Err((m.path(), e));
+        }
+    }
+    Ok(())
 }
 
 /// A mod that did not load in a game, as `play.log` says.
@@ -266,6 +509,161 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A PE32+ file that imports `libs` (and delay-loads `delayed`), as a mod's.
+    /// A PE32+ file that imports `libs` and delay-loads `delayed` (of the old kind, by the image's
+    /// addresses, with `old`), as a mod's.
+    fn pe_of(libs: &[&str], delayed: &[&str], old: bool) -> Vec<u8> {
+        let mut b = vec![0u8; 0x400];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+        b[64..68].copy_from_slice(b"PE\0\0");
+        let coff = 68;
+        b[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+        b[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        b[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+        let opt = coff + 20;
+        b[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        let put = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // The image at 0x400000, with its 16 directories.
+        b[opt + 24..opt + 32].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        put(&mut b, opt + 108, 16);
+        // One section: at 0x1000 in the image, 0x200 in the file.
+        let s = opt + 240;
+        put(&mut b, s + 8, 0x200);
+        put(&mut b, s + 12, 0x1000);
+        put(&mut b, s + 16, 0x200);
+        put(&mut b, s + 20, 0x200);
+        // Descriptors at 0x1000 (20 bytes each, then an empty one), delay ones at 0x1080 (32), names from 0x1100.
+        put(&mut b, opt + 112 + 8, 0x1000);
+        if !delayed.is_empty() {
+            put(&mut b, opt + 112 + 13 * 8, 0x1080);
+        }
+        let mut name = 0x1100usize;
+        for (base, step, field, list) in [(0x1000usize, 20usize, 12usize, libs), (0x1080, 32, 4, delayed)] {
+            for (n, lib) in list.iter().enumerate() {
+                let d = base - 0x1000 + 0x200 + n * step;
+                let delayed = step == 32;
+                if delayed && !old {
+                    put(&mut b, d, 1);
+                }
+                put(&mut b, d + field, if delayed && old { 0x40_0000 + name as u32 } else { name as u32 });
+                let at = name - 0x1000 + 0x200;
+                b[at..at + lib.len()].copy_from_slice(lib.as_bytes());
+                name += lib.len() + 1;
+            }
+        }
+        b
+    }
+
+    fn pe(libs: &[&str], delayed: &[&str]) -> Vec<u8> {
+        pe_of(libs, delayed, false)
+    }
+
+    #[test]
+    fn a_pe_files_imports_are_read_and_anything_else_has_none() {
+        // The old delay-load kind, by the image's addresses.
+        assert_eq!(imports_of(&pe_of(&["a.dll"], &["b.dll"], true)), ["a.dll", "b.dll"]);
+        // No 14th directory: no delay-load table read.
+        let mut few = pe(&["a.dll"], &["b.dll"]);
+        few[88 + 108..88 + 112].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(imports_of(&few), ["a.dll"]);
+        // Read from the file where they are, as the list does.
+        let d = scratch("pe");
+        std::fs::write(d.join("k.asi"), pe(&["ViceHook.dll"], &["x.dll"])).unwrap();
+        assert_eq!(imports_in(&d.join("k.asi")), ["vicehook.dll", "x.dll"]);
+        assert!(imports_in(&d.join("none.asi")).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(imports_of(&pe(&["ViceHook.dll", "KERNEL32.dll"], &["sdl3.dll"])), ["vicehook.dll", "kernel32.dll", "sdl3.dll"]);
+        assert!(imports_of(b"MZ not one").is_empty() && imports_of(b"").is_empty() && imports_of(&[0u8; 4096]).is_empty());
+        let mut cut = pe(&["a.dll"], &[]);
+        cut.truncate(0x150);
+        assert!(imports_of(&cut).is_empty());
+    }
+
+    #[test]
+    fn vise_off_leaves_kerosene_and_its_vicehook_on() {
+        // As the owner's folder: Kerosene.asi imports the ViceHook.dll beside it; VISE in mods\vise
+        // with a ViceHook.dll of its own; another mod alone.
+        let d = scratch("vise");
+        let main = d.join("mods");
+        std::fs::create_dir_all(main.join("vise")).unwrap();
+        std::fs::create_dir_all(main.join("Kerosene")).unwrap();
+        std::fs::write(main.join("Kerosene.asi"), pe(&["ViceHook.dll", "KERNEL32.dll"], &[])).unwrap();
+        std::fs::write(main.join("ViceHook.dll"), pe(&["KERNEL32.dll"], &[])).unwrap();
+        std::fs::write(main.join("Other.asi"), pe(&["KERNEL32.dll"], &[])).unwrap();
+        std::fs::write(main.join("vise").join("vise_core.dll"), b"core").unwrap();
+        std::fs::write(main.join("vise").join("ViceHook.dll"), b"vise's own").unwrap();
+        let dirs = [main.clone()];
+        let shown = |l: &[Mod]| l.iter().map(|m| (m.shown(), m.on)).collect::<Vec<_>>();
+        let list = list(&dirs);
+        assert_eq!(shown(&list), [("Kerosene.asi".to_owned(), true), ("Other.asi".to_owned(), true), ("ViceHook.dll".to_owned(), true), ("VISE".to_owned(), true)]);
+        let vise = list.iter().position(|m| m.script_host).unwrap();
+        assert_eq!(list[vise].path(), main.join("vise").join("vise_core.dll"));
+        // VISE off: its own file only, renamed as clancy.exe's script host skips it.
+        for installed in [Vec::new(), vec![vec![main.join("Kerosene.asi"), main.join("ViceHook.dll")]]] {
+            assert_eq!(turned_with(&list, vise, false, &installed), Ok(vec![vise]));
+        }
+        set_on(&list[vise], false).unwrap();
+        assert!(main.join("vise").join("vise_core.dll.off").is_file() && !main.join("vise").join("vise_core.dll").exists());
+        assert!(main.join("Kerosene.asi").is_file() && main.join("ViceHook.dll").is_file() && main.join("vise").join("ViceHook.dll").is_file());
+        let list = super::list(&dirs);
+        assert_eq!(shown(&list), [("Kerosene.asi".to_owned(), true), ("Other.asi".to_owned(), true), ("ViceHook.dll".to_owned(), true), ("VISE".to_owned(), false)]);
+        // Kerosene's library by its own switch: kept, Kerosene named (installed by hand or from the catalogue).
+        let hook = list.iter().position(|m| m.name == "ViceHook.dll").unwrap();
+        let kero = list.iter().position(|m| m.name == "Kerosene.asi").unwrap();
+        let catalogue = vec![vec![main.join("Kerosene.asi"), main.join("ViceHook.dll")]];
+        for installed in [Vec::new(), catalogue.clone()] {
+            assert_eq!(turned_with(&list, hook, false, &installed), Err("Kerosene.asi".into()));
+        }
+        assert_eq!(used_by(&list, &list[hook]).map(|m| m.name.as_str()), Some("Kerosene.asi"));
+        // The script engine's cost on VISE, its library and the mod on it; not on another.
+        let costs: Vec<(String, bool)> = list.iter().map(|m| (m.shown(), m.runs_scripts())).collect();
+        assert_eq!(costs, [("Kerosene.asi".to_owned(), true), ("Other.asi".to_owned(), false), ("ViceHook.dll".to_owned(), true), ("VISE".to_owned(), true)]);
+        assert!(used_by(&list, &list[kero]).is_none());
+        // Kerosene off: from the catalogue, its library with it; by hand, it alone.
+        assert_eq!(turned_with(&list, kero, false, &catalogue), Ok(vec![kero, hook]));
+        assert_eq!(turned_with(&list, kero, false, &[]), Ok(vec![kero]));
+        // Another mod installed with the same library and staying on keeps it.
+        let both = vec![catalogue[0].clone(), vec![main.join("Other.asi"), main.join("ViceHook.dll")]];
+        assert_eq!(turned_with(&list, kero, false, &both), Ok(vec![kero]));
+        // On again: the library that was turned off (by an older launcher) comes back with it.
+        set_on(&list[hook], false).unwrap();
+        set_on(&list[kero], false).unwrap();
+        let list = super::list(&dirs);
+        let (hook, kero) = (list.iter().position(|m| m.name == "ViceHook.dll").unwrap(), list.iter().position(|m| m.name == "Kerosene.asi").unwrap());
+        assert_eq!(turned_with(&list, kero, true, &[]), Ok(vec![hook, kero]));
+        // Where one cannot be renamed (its `.off` taken by another file): those done put back.
+        std::fs::write(main.join("Kerosene.asi"), b"in the way").unwrap();
+        assert!(set_all_on(&list, &[hook, kero], true).is_err());
+        assert!(main.join("ViceHook.dll.off").is_file() && !main.join("ViceHook.dll").exists());
+        std::fs::remove_file(main.join("Kerosene.asi")).unwrap();
+        // The owner's case: Kerosene on, its library off by the old switch: said on the library.
+        set_on(&list[kero], true).unwrap();
+        let list = super::list(&dirs);
+        let hook = list.iter().position(|m| m.name == "ViceHook.dll").unwrap();
+        assert!(!list[hook].on && used_by(&list, &list[hook]).is_some_and(|m| m.name == "Kerosene.asi"));
+        assert_eq!(turned_with(&list, hook, true, &[]), Ok(vec![hook]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn vise_is_started_from_the_first_folder_where_it_is_on() {
+        let d = scratch("vise-first");
+        let (a, b) = (d.join("root"), d.join("bin"));
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir.join("vise")).unwrap();
+        }
+        std::fs::write(a.join("vise").join("vise_core.dll.off"), b"x").unwrap();
+        std::fs::write(b.join("vise").join("vise_core.dll"), b"x").unwrap();
+        std::fs::create_dir_all(d.join("c").join("vise").join("vise_core.dll")).unwrap();
+        let l = list(&[a.clone(), b.clone(), d.join("c")]);
+        assert_eq!(l.iter().map(|m| (m.on, m.shadowed_by.is_some())).collect::<Vec<_>>(), [(false, false), (true, false)], "a folder named so is no file");
+        std::fs::rename(a.join("vise").join("vise_core.dll.off"), a.join("vise").join("vise_core.dll")).unwrap();
+        let l = list(&[a.clone(), b.clone()]);
+        assert_eq!(l[1].shadowed_by.as_deref(), Some(a.as_path()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn failures_are_read_from_the_loaders_lines() {
         let log = "2026-12-11T10:00:00.000000Z  INFO clancy::mods: mod loaded mod_name=good path=C:\\C\\mods\\good.asi\n\
@@ -282,7 +680,7 @@ mod tests {
                 Failure { path: Some(PathBuf::from(r"D:\m\colour.asi")), stem: "colour".into(), code: 5 },
             ]
         );
-        let m = |dir: &str, name: &str| Mod { dir: PathBuf::from(dir), name: name.into(), on: true, size: 1, modified: None, shadowed_by: None };
+        let m = |dir: &str, name: &str| Mod { dir: PathBuf::from(dir), name: name.into(), on: true, size: 1, modified: None, shadowed_by: None, script_host: false, imports: Vec::new() };
         assert_eq!(failure_of(&m(r"C:\My Games\C\mods", "Bad One.dll"), &f).map(|f| f.code), Some(193));
         assert_eq!(failure_of(&m(r"C:\elsewhere", "bad one.dll"), &f), None, "another file of the name");
         assert_eq!(failure_of(&m(r"C:\x", "other.asi"), &f).map(|f| f.code), Some(126), "by name where no path is given");
