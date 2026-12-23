@@ -3357,7 +3357,8 @@ impl App {
                             *words = s;
                         }
                     };
-                    let _ = tx.send(neural::prepare(&layer.bin, dll.as_deref(), &say));
+                    let log = |s: &str| play::launcher_log(&layer.home, s);
+                    let _ = tx.send(neural::prepare(&layer.bin, dll.as_deref(), &say, &log));
                 });
             }
             Work::NeuralRemove => {
@@ -3668,6 +3669,8 @@ impl App {
                                 d.labels = Some(labels);
                             }
                         }
+                        // The runtime's source gone: no address nor project shown (they are in the log).
+                        Err(e) if e == neural::NO_SOURCE => self.say(self.t("m_nr_no_source"), Kind::Warning),
                         Err(e) => self.say(fmt(self.t("m_nr_failed"), &[&e]), Kind::Warning),
                     }
                 }

@@ -501,6 +501,7 @@ m_nr_ask = Neuronales Rendering (experimentell). Führt das neuronale Netz von N
 m_nr_bad_file = Diese Datei ist keine von NVIDIA signierte nvngx_dlssnr.dll 310.9.16 oder 310.8.0; sie wurde nicht verwendet.
 m_nr_failed = Das neuronale Rendering konnte nicht vorbereitet werden: {0}
 m_nr_no_file = In deinen Spielen wurde keine von NVIDIA signierte nvngx_dlssnr.dll 310.9.16 oder 310.8.0 gefunden. Wähle die Datei oder lass die Option aus.
+m_nr_no_source = Die Quelle der Laufzeit ist derzeit nicht verfügbar. Neuronales Rendering ist in dieser Version nicht verfügbar.
 m_nr_ready = Das neuronale Rendering ist bereit. Es wird beim nächsten Spielstart mit FSR verwendet.
 m_nr_remove = Die Dateien des neuronalen Renderings entfernen (die Laufzeit und das hier erstellte Modell)? NVIDIAs Datei deiner Spiele wird nicht angefasst.
 m_nr_removed = Die Dateien des neuronalen Renderings wurden entfernt.
