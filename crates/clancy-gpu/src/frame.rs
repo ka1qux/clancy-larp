@@ -231,8 +231,8 @@ static REQUESTED_US: AtomicU64 = AtomicU64::new(0);
 /// menu's or `settings.ini`'s `frame_rate`), 0 before any.
 static SETTING_RATE: AtomicU32 = AtomicU32::new(0);
 
-/// When the settings' cap last changed while the title ran (the F10 menu's change; not the first
-/// apply), for [`CHANGE_WINDOW`].
+/// When the F10 menu last changed the settings' cap while the title ran
+/// ([`setting_rate_changed`]), for [`CHANGE_WINDOW`].
 static CHANGED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// How long after a change of the cap what the title asks for is taken as asked for the new cap.
@@ -289,13 +289,8 @@ fn start_clock(interval: Duration) {
 /// clock whatever its cap, so a cap of 120 or 240 takes effect here: the
 /// clock is set again from the interval the title asked for.
 pub fn setting_rate(rate: u32) {
-    let before = SETTING_RATE.swap(rate, Ordering::Relaxed);
-    if before == rate {
+    if SETTING_RATE.swap(rate, Ordering::Relaxed) == rate {
         return;
-    }
-    if before != 0 {
-        // A change while the title runs, not its first apply.
-        *CHANGED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
     let requested = REQUESTED_US.load(Ordering::Relaxed);
     if requested == 0 {
@@ -307,6 +302,17 @@ pub fn setting_rate(rate: u32) {
         tracing::info!(rate, ?interval, ?selected, "frame interval: the settings' frame-rate cap changed");
         start_clock(selected);
     }
+}
+
+/// The F10 menu's change of the frame-rate cap while the game runs, handed to the title's settings
+/// manager: as [`setting_rate`], and for [`CHANGE_WINDOW`] the title's requests for its interval
+/// are taken as asked for this cap. (The title's own applies, the start's first among them, are
+/// no such change: what they ask for is kept as it always was.)
+pub fn setting_rate_changed(rate: u32) {
+    if SETTING_RATE.load(Ordering::Relaxed) != rate {
+        *CHANGED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+    setting_rate(rate);
 }
 
 /// The frame-rate cap the clock runs at now, in frames a second (the title's interval, or the
@@ -584,7 +590,7 @@ mod tests {
         asks(33_333);
         at(30.0);
         // In the world, F10 to 120: the clock follows at once ...
-        setting_rate(120);
+        setting_rate_changed(120);
         at(120.0);
         // ... the title asks for its interval again, the old 33.3 ms (or a 60 Hz clock) ...
         asks(33_333);
@@ -593,7 +599,7 @@ mod tests {
         at(120.0);
         // ... and the cap goes on to 60, 240 and back to 30.
         for (rate, fps) in [(60, 60.0), (240, 240.0), (40, 40.0), (30, 30.0)] {
-            setting_rate(rate);
+            setting_rate_changed(rate);
             at(fps);
             asks(33_333);
             at(fps);
@@ -603,10 +609,21 @@ mod tests {
         setting_rate(120);
         asks(16_667);
         at(120.0);
-        setting_rate(30);
+        setting_rate_changed(30);
         at(30.0);
         asks(16_667);
         at(30.0);
+
+        // The title's own apply of another cap is no F10 change: its 30 Hz request is kept, as it
+        // always was (the clock follows a cap at 31 and over only over a 60 Hz request).
+        reset();
+        setting_rate(30);
+        asks(33_333);
+        setting_rate(120);
+        asks(33_333);
+        at(30.0);
+        asks(16_667);
+        at(120.0);
 
         // Reopened with 120 in the settings (what F10 wrote): the title's apply puts it in first,
         // then asks for its 60 Hz clock.

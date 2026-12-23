@@ -1995,6 +1995,12 @@ unsafe fn hand_over(manager: usize) {
     if given.is_empty() {
         return;
     }
+    if let Some(rate) = cap {
+        // The clock follows the cap at once, before the title's apply: the title's own requests
+        // for its interval after a change in the world came out as 33.3 ms (the cap of 30 it had)
+        // and the game stayed at 30.
+        clancy_gpu::frame::setting_rate_changed(rate);
+    }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
     // not keep it.
@@ -2006,11 +2012,6 @@ unsafe fn hand_over(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
-    if let Some(rate) = cap {
-        // The clock follows the cap at once: the title's own requests for its interval after a
-        // change in the world came out as 33.3 ms (the cap of 30 it had) and the game stayed at 30.
-        clancy_gpu::frame::setting_rate(rate);
-    }
     if let Some(v) = raised {
         texture_distance_said(v);
     }
@@ -2419,7 +2420,7 @@ mod tests {
             assert_eq!(apply(start, 30.0), Some(value), "{text}: the next start's apply");
         }
 
-        // The way back: F10 to default is the layer's 30, not the title's saved value.
+        // The way back: F10 to default is the title's own value (60 here), as it was.
         // SAFETY: our manager's current block, BLOCK_SIZE bytes from +16.
         unsafe { put((at + 16) as *mut u8, cap.target, 120.0) };
         let opt = Opt { def: cap, wanted: Some(choice("120")), running: Some(choice("120")), queued: None, title: Some(60.0), env: None };
@@ -2431,7 +2432,7 @@ mod tests {
         }
         // SAFETY: our manager, laid out as `m` says.
         unsafe { asking(at) };
-        assert_eq!(CAP_GIVEN.load(Ordering::Relaxed), 30, "default is 30, not the title's 60");
+        assert_eq!(CAP_GIVEN.load(Ordering::Relaxed), 60, "default is the title's own value");
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:
