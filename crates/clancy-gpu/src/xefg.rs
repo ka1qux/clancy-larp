@@ -211,6 +211,11 @@ pub(crate) fn files_there() -> bool {
     folder().is_some_and(|d| d.join("libxess_fg.dll").is_file() && d.join("libxell.dll").is_file())
 }
 
+/// The frames XeSS generated to each of the title's when it last generated any (0: paused or off since).
+pub(crate) fn generated_each() -> u32 {
+    SHOWN_EACH.load(Relaxed).saturating_sub(1)
+}
+
 /// XeSS frame generation is asked for in this run.
 pub(crate) fn on() -> bool {
     asked() > 0

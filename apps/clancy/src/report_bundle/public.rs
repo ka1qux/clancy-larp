@@ -418,6 +418,7 @@ pub(crate) const MEMORY_FAULT_NOTE: &str = "Possibly a memory (RAM) fault: near 
 /// again and again is given once, with how many times.
 pub(crate) fn log(problems: &[Problem], most: usize) -> Vec<String> {
     let mut picked: Vec<(&str, String, usize)> = Vec::new();
+    let hitch = |said: &str| said.contains(": hitch: ");
     for p in problems {
         let said = if p.level.is_empty() {
             exception(&p.text).or_else(|| message(p.text.trim_start_matches("clancy:"))).map(|t| format!("clancy: {t}"))
@@ -427,13 +428,20 @@ pub(crate) fn log(problems: &[Problem], most: usize) -> Vec<String> {
             ours.then(|| format!("{} {target}: {}", p.level, message(text).unwrap_or_else(|| "(in the zip)".into())))
         };
         let Some(said) = said else { continue };
-        match picked.last_mut() {
-            Some((clock, last, n)) if *last == said => {
-                *clock = &p.clock;
-                *n += 1;
-            }
-            _ => picked.push((&p.clock, said, 1)),
+        // The long frames are one line, the last of them, with their count: a
+        // game that stutters has one a second, no two alike, and the errors
+        // before them would be left out.
+        if hitch(&said) {
+            let before = picked.iter().position(|(_, s, _)| hitch(s)).map_or(0, |at| picked.remove(at).2);
+            picked.push((&p.clock, said, before + 1));
+            continue;
         }
+        // Beside the last that is no long frame: those come between any two.
+        let times = match picked.iter().rposition(|(_, s, _)| !hitch(s)) {
+            Some(at) if picked[at].1 == said => picked.remove(at).2 + 1,
+            _ => 1,
+        };
+        picked.push((&p.clock, said, times));
     }
     let skip = picked.len().saturating_sub(most);
     let line = |(clock, said, n): (&str, String, usize)| {
@@ -577,5 +585,28 @@ mod tests {
                 "clancy: host GPU device removed after 1 submissions sent ahead of 2 lists",
             ]
         );
+    }
+
+    #[test]
+    fn many_long_frames_leave_the_errors_in() {
+        let p = |clock: String, text: String| Problem { clock, level: "WARN".into(), text };
+        let mut all = vec![p("23:10:00".into(), "clancy_gpu::host: host buffers: no shared buffer".into())];
+        all.extend((10..40).map(|n| {
+            let text = format!("clancy_gpu::hitch: hitch: a frame of 1{n} ms where the 30 before ran at 36.4 ms (median); the card's memory 88{n} of 10524 MB; Ana");
+            p(format!("23:11:{n}"), text)
+        }));
+        assert_eq!(
+            log(&all, 24),
+            [
+                "23:10:00 WARN clancy_gpu::host: host buffers: no shared buffer",
+                "23:11:39 WARN clancy_gpu::hitch: hitch: a frame of 139 ms where the 30 before ran at 36.4 ms (median); the card's memory 8839 of 10524 MB (x30)",
+            ]
+        );
+        // An error that comes back between them is still one line.
+        let error = all.remove(0);
+        let mixed: Vec<Problem> = all.into_iter().flat_map(|h| [p(error.clock.clone(), error.text.clone()), h]).collect();
+        let lines = log(&mixed, 24);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with("no shared buffer (x30)"), "{lines:?}");
     }
 }

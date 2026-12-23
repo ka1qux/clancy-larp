@@ -170,6 +170,16 @@ pub fn storage_held(d: Duration) {
     HELD_US.fetch_add(d.as_micros() as u64, Relaxed);
 }
 
+/// The storage requests waiting for a worker now.
+pub(crate) fn storage_waiting_now() -> u64 {
+    WAITING.load(Relaxed)
+}
+
+/// The storage requests ended since the start, and the bytes read from files for them.
+pub(crate) fn storage_ended() -> [u64; 2] {
+    [STORAGE[DONE].load(Relaxed), STORAGE[FILE_BYTES].load(Relaxed)]
+}
+
 /// The storage workers were raised for a late request.
 pub fn storage_raised() {
     RAISED.fetch_add(1, Relaxed);
