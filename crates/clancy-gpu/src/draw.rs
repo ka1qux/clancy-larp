@@ -1977,6 +1977,8 @@ struct Picks<T = crate::shadow::Shadow> {
     /// Slots named since the last pass that nobody has looked at yet, in order, each once
     /// ([`Picks::name_slots`]): what [`ahead`] has not come to is the pass's to look at.
     pending: Vec<u32>,
+    /// Slots [`ahead`] named and leaves to the pass ([`ahead::may_look`]).
+    left: std::collections::HashSet<u32>,
     slots: crate::host::FastMap<u32, Picked<T>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
@@ -2005,6 +2007,7 @@ impl<T> Default for Picks<T> {
             #[cfg(feature = "diagnostics")]
             cursor: 0,
             pending: Vec::new(),
+            left: Default::default(),
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
@@ -2131,9 +2134,17 @@ fn look_at(
         return None;
     }
     let handle = heap.handle(index);
-    let view = handle.and_then(|handle| {
-        crate::descriptor::host::HostHeap::looking_at(index, || host.mirror(index, handle, true))
-    });
+    let look = || {
+        let handle = handle?;
+        crate::descriptor::host::HostHeap::looking_at(index, || host.mirror(index, handle, true))?;
+        Some(crate::descriptor::view_memory(handle))
+    };
+    // Making its copy can take milliseconds, in which the title may release the buffer: its view
+    // has ended then (no memory), and the slot is made again without it.
+    let view = match look() {
+        Some(None) => look(),
+        looked => looked,
+    };
     // (Freed and held since the check above: the making left it as it was.)
     if view.is_none() && host.buffer_slot_held(index) {
         return None;
@@ -2141,7 +2152,7 @@ fn look_at(
     let now = match (&view, handle) {
         // The copy the slot shows (`buffer_copy`), not the one
         // the view's range alone would find.
-        (Some(view), Some(handle)) => crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+        (Some(Some((Some(range), extent))), Some(handle)) => crate::descriptor::host::buffer_copy_of(*range, *extent).map(|(found, watch)| {
             let copy = found.map(|((shadow, address, len), _)| {
                 #[cfg(feature = "diagnostics")]
                 if host.shows(index, &shadow.buffer) == Some(false) {
@@ -2163,13 +2174,41 @@ fn look_at(
 /// aiming). The thread looks at them as they are written, a few at a time, so the pass finds
 /// few left. It names and looks exactly as the pass does, under the same lock; refreshing the
 /// copies is left to the pass, whose list they are for.
+///
+/// `CLANCY_HEAP_FIRST_AHEAD`: the same thread from the making of the host heap until the first
+/// pass is done, whichever way the switch above is. The first pass is the one that enters the
+/// world: it made a copy of every buffer the title had loaded, 0.5 s in which seven recording
+/// threads stood at its lock (four runs). The buffers are there while the title loads: with it
+/// that frame took 402 to 411 ms in six runs, without it 1,006 to 1,021 in three. On unless
+/// turned off.
 pub(crate) mod ahead {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// Looks under one hold of the lock: the pass waits for no more than these.
     const AT_ONCE: usize = 64;
+    /// And no more time than this, a look that began before it aside: one that makes a copy
+    /// takes milliseconds.
+    const HOLD: std::time::Duration = std::time::Duration::from_millis(2);
     /// Between two looks round when the last found nothing to do.
     const PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
+    /// Recording threads that wait for the picks' lock: this thread lets them have it (the
+    /// lock itself favours the thread that asks again at once).
+    pub(super) static WAITING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Whether the slot at `handle` may be looked at ahead of the pass: one that shows nothing,
+    /// or a view of a buffer the title has, outside its alias pool and a graphics heap not fed yet. The pool's host heap is
+    /// laid out at the first copy asked for in it, of the members there are by then, and may
+    /// wait for the card. Textures are made at their use.
+    pub(super) fn may_look(handle: Option<u64>) -> bool {
+        let Some((_, extent)) = handle.and_then(crate::descriptor::view_memory) else { return true };
+        let Some((at, len)) = extent else { return false };
+        let (from, to) = (at as usize, at.saturating_add(len) as usize);
+        // (The graphics heap is fed over the title buffer registered at the first ask, once a run.)
+        (crate::heapfeed::made() || !crate::regions::in_graphics_heap(from, to.max(from + 1)))
+            && crate::regions::pool_range_of(from).is_none()
+            && crate::shadow::in_title_buffer(at, len)
+    }
 
     /// Slots looked at ahead, for the frame line.
     pub(crate) static LOOKED: AtomicU64 = AtomicU64::new(0);
@@ -2185,14 +2224,60 @@ pub(crate) mod ahead {
         })
     }
 
-    /// Starts the thread, once, at the first pass.
-    pub(super) fn start() {
+    /// Whether the thread looks before the first pass too.
+    fn first_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = clancy_core::switch::on_by_default("CLANCY_HEAP_FIRST_AHEAD");
+            if on {
+                tracing::info!("perf: the heap's buffer views looked at while the title loads (CLANCY_HEAP_FIRST_AHEAD)");
+            }
+            on
+        })
+    }
+
+    /// Whether a pass has been over a heap ([`passed`]).
+    static PASSED: AtomicBool = AtomicBool::new(false);
+
+    /// Whether the thread has work: before the first pass and after it.
+    fn wanted(passed: bool, first: bool, always: bool) -> bool {
+        always || (first && !passed)
+    }
+
+    /// A host heap was made: the thread starts, where it looks before the first pass.
+    pub(crate) fn heap_made() {
+        if first_on() {
+            start();
+        }
+    }
+
+    /// A pass is done.
+    pub(super) fn passed() {
+        if !PASSED.swap(true, Ordering::AcqRel) && first_on() {
+            tracing::info!(looked = LOOKED.load(Ordering::Relaxed), "the heap's first pass is done: buffer views looked at ahead of it");
+        }
+        if on() {
+            start();
+        }
+    }
+
+    /// Starts the thread, once.
+    fn start() {
         static THREAD: std::sync::Once = std::sync::Once::new();
         THREAD.call_once(|| {
             let _ = std::thread::Builder::new().name("clancy-heap-ahead".into()).spawn(|| {
-                crate::list::raise_recording_thread();
-                loop {
-                    if !round() {
+                // (While the title loads it has no frame to hold up.)
+                if on() {
+                    crate::list::raise_recording_thread();
+                }
+                while wanted(PASSED.load(Ordering::Acquire), first_on(), on()) {
+                    // Our own program for indirect executions, else compiled by the first
+                    // of them while others wait. (It is made for the output size.)
+                    static CLAMP: std::sync::Once = std::sync::Once::new();
+                    if first_on() && clancy_core::OUTPUT_SIZE.get().is_some() {
+                        CLAMP.call_once(|| _ = crate::indirect::own_pipeline());
+                    }
+                    if WAITING.load(Ordering::Acquire) > 0 || !round() {
                         std::thread::sleep(PAUSE);
                     }
                 }
@@ -2200,33 +2285,64 @@ pub(crate) mod ahead {
         });
     }
 
-    /// One hold of the lock for each heap a pass has been over; whether any had more to do.
+    /// One hold of the lock for each heap (before a pass has been over it, only where asked);
+    /// whether any had more to do.
     fn round() -> bool {
         let mut more = false;
-        crate::descriptor::each_shader_heap(|heap, host| {
-            // (Tried, not waited for: a pass is under way or a heap goes; and a wait here, with the
-            // list of heaps held, could stand against a thread that has this lock and asks for that.)
-            let Ok(mut kept) = super::HEAP_PICKS.try_lock() else { return };
-            let Some(picks) = kept.as_mut().and_then(|k| k.get_mut(&(std::ptr::from_ref(host) as usize))) else { return };
-            // (the first pass, over every slot, is the recording thread's)
-            if picks.passes == 0 {
+        // (Tried, not waited for: a pass is under way or a heap goes; and a wait here, with the
+        // list of heaps held, could stand against a thread that has this lock and asks for that.)
+        let lock = || match super::HEAP_PICKS.try_lock() {
+            Ok(kept) => Some(kept),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        crate::descriptor::each_shader_heap(lock, |kept, heap, host| {
+            if heap.samplers() {
                 return;
             }
-            let (_, why) = picks.name_slots(host);
-            for (count, n) in super::HEAP_PASS_WHY.iter().zip(why) {
-                count.fetch_add(n, Ordering::Relaxed);
+            let at = std::ptr::from_ref(host) as usize;
+            if first_on() {
+                kept.get_or_insert_with(Default::default).entry(at).or_default();
             }
-            let from = picks.pending.len().saturating_sub(AT_ONCE);
-            let slots = picks.pending.split_off(from);
-            for &index in &slots {
+            let Some(picks) = kept.as_mut().and_then(|k| k.get_mut(&at)) else { return };
+            // (The events' logs are read again once these are done: a look shows what is there
+            // now, and what changes after it is named then.)
+            if picks.pending.is_empty() {
+                let (_, why) = picks.name_slots(host);
+                for (count, n) in super::HEAP_PASS_WHY.iter().zip(why) {
+                    count.fetch_add(n, Ordering::Relaxed);
+                }
+            }
+            let began = std::time::Instant::now();
+            for _ in 0..AT_ONCE {
+                let Some(index) = picks.pending.pop() else { break };
+                if !may_look(heap.handle(index)) {
+                    picks.left.insert(index);
+                    continue;
+                }
                 if let Some((_, now)) = super::look_at(heap, host, index) {
                     picks.update(index, now);
                 }
+                LOOKED.fetch_add(1, Ordering::Relaxed);
+                if began.elapsed() >= HOLD || WAITING.load(Ordering::Acquire) > 0 {
+                    break;
+                }
             }
-            LOOKED.fetch_add(slots.len() as u64, Ordering::Relaxed);
             more |= !picks.pending.is_empty();
         });
         more
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_first_look_ends_with_the_first_pass() {
+            use super::wanted;
+            assert!(wanted(false, true, false));
+            assert!(!wanted(true, true, false), "the passes after it are the recording threads'");
+            assert!(wanted(true, true, true) && wanted(true, false, true));
+            assert!(!wanted(false, false, false));
+        }
     }
 }
 
@@ -2241,12 +2357,22 @@ fn forget_heap_at(host_ptr: usize) {
     // Take the entry out under the lock and drop it after: a large view
     // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s,
     // and every recording thread passes through this mutex.
-    let gone = HEAP_PICKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|kept| kept.remove(&host_ptr));
+    let gone = picks_first().as_mut().and_then(|kept| kept.remove(&host_ptr));
     drop(gone);
+}
+
+/// [`HEAP_PICKS`]' lock, before the thread of [`ahead`] takes it again.
+fn picks_first() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<usize, Picks>>> {
+    ahead::WAITING.fetch_add(1, Ordering::AcqRel);
+    let kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    ahead::WAITING.fetch_sub(1, Ordering::AcqRel);
+    kept
+}
+
+/// Returns once no look ahead of the pass is under way ([`ahead`]): one that begins later finds
+/// no heap that has left the list of heaps.
+pub(crate) fn looks_over() {
+    drop(picks_first());
 }
 
 impl<T> Picks<T> {
@@ -4873,11 +4999,13 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = picks_first();
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
+        let left = std::mem::take(&mut picks.left);
+        picks.pending.extend(left);
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut, unused_variables))]
         let (all, mut why) = picks.name_slots(host);
         #[cfg(feature = "diagnostics")]
@@ -5004,9 +5132,7 @@ impl State {
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         pass.finish();
-        if ahead::on() {
-            ahead::start();
-        }
+        ahead::passed();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);

@@ -2779,11 +2779,19 @@ pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64,
 pub(crate) fn buffer_copy_watched(
     view: &View,
 ) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
-    let (address, len) = buffer_range(view)?;
+    buffer_copy_of(buffer_range(view)?, buffer_extent(view))
+}
+
+/// [`buffer_copy_watched`] of a view by the memory it reads and the buffer it is of
+/// (`super::view_memory`).
+#[allow(clippy::type_complexity)]
+pub(crate) fn buffer_copy_of(
+    (address, len): (u64, u64),
+    extent: Option<(u64, u64)>,
+) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
     if len == 0 {
         return None;
     }
-    let extent = buffer_extent(view);
     let end = address.saturating_add(len);
     let watch = extent.map_or((address, end), |(base, width)| {
         (base.min(address), base.saturating_add(width.max(1)).max(end))

@@ -5293,6 +5293,12 @@ fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
     map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
 }
 
+/// Whether a registered title buffer holds `[address, address + len)`. (A copy asked for where
+/// none does is a window of 4 MiB, kept until it is idle.)
+pub(crate) fn in_title_buffer(address: u64, len: u64) -> bool {
+    holding(&buffers(), address, address.saturating_add(len.max(1))).is_some()
+}
+
 /// The outermost registered title buffer of the graphics heap that holds
 /// the buffer `key`, as `[start, end)`: the heap's own title buffer (the
 /// title's resource over its transient pool, frame heaps and pools), inside

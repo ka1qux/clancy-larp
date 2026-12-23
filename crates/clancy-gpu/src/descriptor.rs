@@ -95,7 +95,7 @@ impl Heap {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
-        self.host
+        let made = self.host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
@@ -104,7 +104,11 @@ impl Heap {
                 }
                 Some(h)
             })
-            .as_ref()
+            .as_ref();
+        if made.is_some() && !self.samplers() {
+            crate::draw::ahead::heap_made();
+        }
+        made
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -396,14 +400,20 @@ pub(crate) fn unmake_showing(shown: &std::collections::HashSet<usize>) -> u32 {
     unmake_in_heaps(shown)[0]
 }
 
-/// `f` on every shader heap of the title that has a host heap; none of them is dropped meanwhile.
-pub(crate) fn each_shader_heap(mut f: impl FnMut(&Heap, &host::HostHeap)) {
+/// `f` on every shader heap of the title that has a host heap, under the lock `lock` takes (nothing where it
+/// gives none), with the list of heaps let go: `f` may wait for a submission, and one looks through the list
+/// while a new heap waits to enter it. `lock` is the lock of `crate::draw`'s picks: a heap leaves the list,
+/// then takes that lock, then goes, so the ones found here stay until `lock`'s guard is dropped.
+pub(crate) fn each_shader_heap<G>(lock: impl FnOnce() -> Option<G>, mut f: impl FnMut(&mut G, &Heap, &host::HostHeap)) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(_, _, heap) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped, under the write lock this read holds off).
+    let Some(mut guard) = lock() else { return };
+    let found: Vec<usize> = heaps.iter().map(|&(_, _, heap)| heap).collect();
+    drop(heaps);
+    for heap in found {
+        // SAFETY: registered when the lock was held already, so live until it is let go (above).
         let heap = unsafe { &*(heap as *const Heap) };
         if let Some(Some(host)) = heap.host.get() {
-            f(heap, host);
+            f(&mut guard, heap, host);
         }
     }
 }
@@ -423,12 +433,26 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        let mut listed = false;
+        shader_heaps_change(|heaps| {
+            heaps.retain(|&(_, _, h)| {
+                listed |= h == at;
+                h != at
+            })
+        });
         // Both caches are keyed by the HostHeap's address, which a later
-        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        // Box<Heap> may reuse. Drop them before this heap's fields go, and
+        // before the host heap is moved from that address. The first takes
+        // the lock [`each_shader_heap`] looks at heaps under: a look
+        // that found this one is over after it.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        } else if listed {
+            // (One with no host heap was found by the look all the same.)
+            crate::draw::looks_over();
+        }
         if let Some(Some(host)) = self.host.take() {
-            crate::draw::forget_heap(&host);
-            crate::memory::forget_heap(&host);
             // The host heap and what its slots show go once the submissions running have
             // finished: one may have it bound.
             crate::host::retire(host);
@@ -1592,6 +1616,36 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
         _ => None,
+    }
+}
+
+/// Of the view recorded at `handle`, if one is and its resource is alive: the title memory it reads
+/// and the buffer it is of (`host::buffer_range`, `host::buffer_extent`). A view of a buffer object
+/// is asked under the views' lock: a release ends the object's views under it before the object is
+/// freed ([`forget`]), so the object read here is there.
+#[allow(clippy::type_complexity)]
+pub(crate) fn view_memory(handle: u64) -> Option<(Option<(u64, u64)>, Option<(u64, u64)>)> {
+    let of = |view: &View| (host::buffer_range(view), host::buffer_extent(view));
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG {
+        return None;
+    }
+    if generation >> KIND_SHIFT != 0 {
+        return view_at(i, generation).map(|view| of(&view));
+    }
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let (view, _) = views.list.get(i as usize).filter(|(_, current)| *current == generation)?;
+    match view {
+        View::Shader(..) | View::Unordered(..) => Some(of(view)),
+        // (Of memory, not of an object: asked without the lock, which its answer may not wait under.)
+        other => {
+            let view = other.clone();
+            drop(views);
+            Some(of(&view))
+        }
     }
 }
 
