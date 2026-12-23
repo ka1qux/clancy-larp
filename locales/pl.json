@@ -561,7 +561,7 @@
         "setting.frame_generation.label": "Generowanie klatek",
         "setting.frame_generator.about": "Co generuje klatki między klatkami gry: generowanie klatek NVIDIA DLSS, AMD FSR, MVFG, własne generowanie warstwy (dowolna karta, do 6x) lub DittoSR (frame_gen=1 w jego pliku ini). Każde działa z każdym skalerem.",
         "setting.frame_generator.label": "Generator klatek",
-        "setting.frame_rate.about": "Docelowa liczba klatek na sekundę gry: ustala żądany interwał klatki i najmniejszy krok zegara gry. Domyślnie 30; generowanie klatek pokazuje dodatkowe obrazy ponad nimi.",
+        "setting.frame_rate.about": "Docelowa liczba klatek na sekundę gry: ustala żądany interwał klatki i najmniejszy krok zegara gry.",
         "setting.frame_rate.label": "Limit klatek",
         "setting.fsr4_model.about": "Eksperymentalne: który z modeli FSR 4 z biblioteki AMD skaluje obraz. Ustawienie domyślne zostawia wybór AMD dla danej karty i niczego nie zmienia. Lite, INT8 dla RX 6000 i INT8 zajmują kartę przez różny czas. Nie sprawdzono ich na karcie RX 6000, a obrazów nie porównano obok siebie. Karty AMD RX 6000, RX 7000 i RX 9000, gdy działa FSR 4.",
         "setting.fsr4_model.label": "Model FSR 4 (eksperymentalne)",

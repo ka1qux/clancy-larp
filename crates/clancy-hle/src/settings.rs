@@ -69,26 +69,12 @@ struct Opt {
 }
 
 impl Opt {
-    /// The number this run writes, if any: the variable's, the file's or menu's value, else the
-    /// layer's default for a field of the title's that has one ([`Self::default_number`]).
+    /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
-            .or_else(|| self.default_number())
-    }
-
-    /// The number the layer puts in the title's block where nothing chose a value, for a field of
-    /// the title's whose default is the layer's (`Target::layer_default`: the frame-rate cap, 30).
-    /// `None` for the others: left at default they keep the title's own value, and the layer's
-    /// own options take no number from the block.
-    fn default_number(&self) -> Option<f64> {
-        if !self.def.target.in_block() {
-            return None;
-        }
-        let text = self.def.target.layer_default()?;
-        self.def.choices.iter().find(|c| c.text == text).map(|c| c.value)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -1408,10 +1394,7 @@ pub fn load(path: PathBuf) {
         "settings       {}: {}{}",
         path.display(),
         if set.is_empty() {
-            format!(
-                "every option at default (the title's own values; the frame-rate cap is {})",
-                clancy_game::settings::DEFAULT_FRAME_RATE
-            )
+            "every option at default (the title's own values)".to_owned()
         } else {
             format!(
                 "{} of {} options set: {}",
@@ -1997,7 +1980,7 @@ unsafe fn hand_over(manager: usize) {
             lod_want(o.written());
         }
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or_else(|| o.default_number()).or(o.title)
+            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -2012,6 +1995,12 @@ unsafe fn hand_over(manager: usize) {
     if given.is_empty() {
         return;
     }
+    if let Some(rate) = cap {
+        // The clock follows the cap at once, before the title's apply: the title's own requests
+        // for its interval after a change in the world came out as 33.3 ms (the cap of 30 it had)
+        // and the game stayed at 30.
+        clancy_gpu::frame::setting_rate_changed(rate);
+    }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
     // not keep it.
@@ -2023,11 +2012,6 @@ unsafe fn hand_over(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
-    if let Some(rate) = cap {
-        // The clock follows the cap at once: the title's own requests for its interval after a
-        // change in the world came out as 33.3 ms (the cap of 30 it had) and the game stayed at 30.
-        clancy_gpu::frame::setting_rate(rate);
-    }
     if let Some(v) = raised {
         texture_distance_said(v);
     }
@@ -2436,7 +2420,7 @@ mod tests {
             assert_eq!(apply(start, 30.0), Some(value), "{text}: the next start's apply");
         }
 
-        // The way back: F10 to default is the layer's 30, not the title's saved value.
+        // The way back: F10 to default is the title's own value (60 here), as it was.
         // SAFETY: our manager's current block, BLOCK_SIZE bytes from +16.
         unsafe { put((at + 16) as *mut u8, cap.target, 120.0) };
         let opt = Opt { def: cap, wanted: Some(choice("120")), running: Some(choice("120")), queued: None, title: Some(60.0), env: None };
@@ -2448,7 +2432,7 @@ mod tests {
         }
         // SAFETY: our manager, laid out as `m` says.
         unsafe { asking(at) };
-        assert_eq!(CAP_GIVEN.load(Ordering::Relaxed), 30, "default is 30, not the title's 60");
+        assert_eq!(CAP_GIVEN.load(Ordering::Relaxed), 60, "default is the title's own value");
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:
@@ -2499,68 +2483,6 @@ mod tests {
         assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
-        }
-    }
-
-    /// The title's first [`applying`] of a block holding a frame-rate cap of its own (its saved
-    /// settings: 60, say): with `frame_rate` at default the layer's 30 goes in over it (the
-    /// title's value is read first, for the log and the launcher); a value chosen is written
-    /// as chosen, and a variable's wins over both.
-    #[test]
-    fn the_frame_rate_cap_at_default_is_the_layers_30_over_the_titles_own() {
-        let _held = test_globals();
-        let cap = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("setting exists");
-        assert_eq!(cap.target.layer_default(), Some("30"));
-        // With the cap at `pick` and the variable `env`: the block's cap after the apply, and
-        // the title's value as read.
-        let apply = |pick: Pick, env: Option<(String, f64)>, title: f64| {
-            *state() = Some(State {
-                path: PathBuf::new(),
-                file: file::File::parse(""),
-                opts: vec![Opt { def: cap, wanted: pick, running: pick, queued: None, title: None, env }],
-                menu: menu::Menu::default(),
-                manager: None,
-                live: false,
-                applied: false,
-            });
-            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
-            let block = copy.as_mut_ptr().cast::<u8>();
-            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
-            let after = unsafe {
-                put(block, cap.target, title);
-                applying(block);
-                get(block, cap.target)
-            };
-            let read = state().take().and_then(|s| s.opts[0].title);
-            (after, read)
-        };
-        // Whatever the title's saved settings hold, at default it is 30.
-        for title in [30.0, 40.0, 60.0, 120.0] {
-            assert_eq!(apply(None, None, title), (Some(30.0), Some(title)), "the title's {title}");
-        }
-        // Chosen: each value of the option as it is.
-        for (i, c) in cap.choices.iter().enumerate() {
-            assert_eq!(apply(Some(i), None, 60.0), (Some(c.value), Some(60.0)), "frame_rate {}", c.text);
-        }
-        // A variable wins over the file's value and over the default.
-        assert_eq!(apply(None, Some(("75".to_owned(), 75.0)), 60.0), (Some(75.0), Some(60.0)));
-        assert_eq!(apply(Some(0), Some(("75".to_owned(), 75.0)), 60.0), (Some(75.0), Some(60.0)));
-    }
-
-    /// The default of the cap is told as the layer's own, in the log, the menu and the file's
-    /// comments: `default (30)`, not the title's value.
-    #[test]
-    fn the_frame_rate_cap_default_is_named_as_30() {
-        let cap = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("setting exists");
-        let opt = Opt { def: cap, wanted: None, running: None, queued: None, title: Some(60.0), env: None };
-        assert_eq!(opt.text(None), "default (30)");
-        assert_eq!(opt.written(), Some(30.0));
-        assert_eq!(opt.default_number(), Some(30.0));
-        // No other field of the title's, nor an option of the layer's, takes a number at default.
-        for def in SETTINGS.iter().filter(|s| s.key != "frame_rate") {
-            let other = Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
-            assert_eq!(other.default_number(), None, "{}", def.key);
-            assert_eq!(other.written(), None, "{}", def.key);
         }
     }
 

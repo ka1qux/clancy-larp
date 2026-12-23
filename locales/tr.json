@@ -562,7 +562,7 @@
         "setting.frame_generation.label": "Kare üretimi",
         "setting.frame_generator.about": "Ara kare üreteci: NVIDIA DLSS veya AMD FSR. Her iki ölçekleyiciyle de çalışır.",
         "setting.frame_generator.label": "Kare üreteci",
-        "setting.frame_rate.about": "Oyunun hedeflediği saniyedeki kare sayısı: kare aralığını ve saat adımını belirler. Varsayılan 30'dur; kare üretimi bunların üzerine daha fazla görüntü gösterir.",
+        "setting.frame_rate.about": "Oyunun hedeflediği saniyedeki kare sayısı: kare aralığını ve saat adımını belirler.",
         "setting.frame_rate.label": "FPS sınırı",
         "setting.fsr4_model.about": "Deneysel: görüntüyü AMD kitaplığındaki FSR 4 modellerinden hangisinin ölçekleyeceği. Varsayılan, AMD'nin kart için kendi seçimini korur ve hiçbir şeyi değiştirmez. Lite, RX 6000 için INT8 ve INT8 ekran kartından farklı süreler alır. Bir RX 6000 kartta denenmediler ve görüntüleri yan yana karşılaştırılmadı. FSR 4 çalışırken AMD RX 6000, RX 7000 ve RX 9000 kartlar.",
         "setting.fsr4_model.label": "FSR 4 modeli (deneysel)",

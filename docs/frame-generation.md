@@ -20,8 +20,6 @@ XeSS is chosen in the launcher (Quality → Frame generation) or in F10 → **Fr
 
 DLSS frame generation does not start on RTX 20/30 cards: NVIDIA's DLSS-G needs an RTX 40 or newer. With no generator named, there is no frame generation there (clancy never uses FSR on an NVIDIA card by itself); MVFG or XeSS can be picked.
 
-The frame-rate cap (30 by default since 2.0; raise it in the launcher, in F10, with `frame_rate` in `settings.ini` or with `CLANCY_FRAME_RATE`) counts the game's own frames. Frame generation shows its pictures between them, on top of the cap: at the default 30, 2x shows about 60 pictures a second and 4x about 120. A higher cap makes more of the game's own frames, which generated ones cannot do (see the last item of *Known issues*).
-
 ## 2. RTX 20/30: OptiScaler + MFG Unlocker (2x–6x)
 
 How it works: clancy gives DLSS frame generation's inputs (depth, motion vectors, camera) to NVIDIA Streamline. OptiScaler answers in DLSS-G's place and makes the frames with Intel's XeSS frame generation (XeFG), which runs on any DirectX 12 card. MFG Unlocker raises XeFG from 2x to multi-frame on non-Intel cards.

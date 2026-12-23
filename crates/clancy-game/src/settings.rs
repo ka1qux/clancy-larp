@@ -139,11 +139,9 @@ pub enum Target {
 impl Target {
     /// The text of what the layer does with one of its own options left
     /// at default; `None` for a field of the title's, whose default is the
-    /// title's value. The one field of the title's with a default of the
-    /// layer's is the frame-rate cap ([`DEFAULT_FRAME_RATE`]).
+    /// title's value.
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
-            Target::Field { at: FRAME_RATE_AT, kind: Kind::U32 } => Some("30"),
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::DlssRr => Some("off"),
@@ -225,15 +223,6 @@ impl Target {
         }
     }
 }
-
-/// Where the title's settings block keeps the frame-rate cap (`frame_rate`).
-const FRAME_RATE_AT: usize = 0x660;
-
-/// The frame-rate cap, in frames a second of the title's own, that `frame_rate` takes where
-/// nobody chose one (the file's `default`, no `CLANCY_FRAME_RATE`): 30 since 2.0, whatever the
-/// title's saved settings hold. A player raises it in the launcher, in F10 or in `settings.ini`.
-/// Frame generation multiplies the pictures shown on top of it (30 at 4x shows about 120).
-pub const DEFAULT_FRAME_RATE: u32 = 30;
 
 /// The gameplay views that each have a field of view of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,11 +497,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. The default is 30; frame generation shows more pictures on top of these.",
+        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply.
-        target: field(FRAME_RATE_AT, Kind::U32),
+        target: field(0x660, Kind::U32),
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c("240", 240.0)],
         when: When::Now,
         env: Some("CLANCY_FRAME_RATE"),
@@ -1337,26 +1326,5 @@ mod ultrawide_menus_tests {
         // The layer's own, on unless asked off (it only acts past 16:9).
         assert!(!s.target.in_block());
         assert_eq!(s.target.layer_default(), Some("on"));
-    }
-}
-
-#[cfg(test)]
-mod frame_rate_tests {
-    use super::{DEFAULT_FRAME_RATE, SETTINGS, Target};
-
-    #[test]
-    fn the_frame_rate_cap_is_a_field_of_the_title_with_a_default_of_the_layers_of_30() {
-        let s = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate is no option");
-        assert_eq!(s.env, Some("CLANCY_FRAME_RATE"));
-        // Still a field of the title's block (the layer writes the number there) ...
-        assert!(s.target.in_block());
-        // ... whose default the layer names, and is a value the file takes.
-        let text = s.target.layer_default().expect("the cap has a default of the layer's");
-        assert_eq!(text, DEFAULT_FRAME_RATE.to_string());
-        assert!(s.choices.iter().any(|c| c.text == text && c.value == f64::from(DEFAULT_FRAME_RATE)));
-        // No other field of the title's has one: they are the title's own.
-        for other in SETTINGS.iter().filter(|o| o.key != "frame_rate" && matches!(o.target, Target::Field { .. } | Target::OutputSize { .. })) {
-            assert_eq!(other.target.layer_default(), None, "{}", other.key);
-        }
     }
 }

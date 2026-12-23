@@ -565,7 +565,7 @@
         "setting.frame_generation.label": "帧生成",
         "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成或 AMD FSR。两者可与任意超分搭配。",
         "setting.frame_generator.label": "帧生成器",
-        "setting.frame_rate.about": "游戏目标每秒帧数：决定请求的帧间隔与游戏时钟最小步长。默认值为 30；帧生成会在这些帧之外另外显示画面。",
+        "setting.frame_rate.about": "游戏目标每秒帧数：决定请求的帧间隔与游戏时钟最小步长。",
         "setting.frame_rate.label": "帧率上限",
         "setting.fsr4_model.about": "实验性：由 AMD 库中的哪个 FSR 4 模型放大画面。默认保留 AMD 为该显卡选择的模型，不做任何改变。Lite、适用于 RX 6000 的 INT8 和 INT8 占用的显卡时间不同。尚未在 RX 6000 显卡上测试，也没有并排比较过画面。适用于 FSR 4 运行时的 AMD RX 6000、RX 7000 和 RX 9000 显卡。",
         "setting.fsr4_model.label": "FSR 4 模型（实验性）",

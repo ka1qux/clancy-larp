@@ -205,10 +205,7 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${CLANCY_SHADER_REPLACE:-}" ]]; then
   CLANCY_SHADER_REPLACE="$(clancy_to_wine_path "$SHADER_REPLACE_DIR")"
 fi
 
-# The frame-rate cap is 30 unless chosen (2.0): only a value the user set is passed on.
-if [[ -n "${CLANCY_FRAME_RATE:-}" ]]; then
-  export CLANCY_FRAME_RATE
-fi
+export CLANCY_FRAME_RATE="${CLANCY_FRAME_RATE:-60}"
 # Leave CLANCY_PRELOAD_THREADS unset unless the user chose one so clancy's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
 export CLANCY_DSTORAGE_WORKERS="${CLANCY_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"

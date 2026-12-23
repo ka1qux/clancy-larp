@@ -565,7 +565,7 @@
         "setting.frame_generation.label": "Frame-Generierung",
         "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler.",
         "setting.frame_generator.label": "Frame-Generator",
-        "setting.frame_rate.about": "Angestrebte Bilder pro Sekunde: setzt das Frame-Intervall und den kleinsten Spielzeitschritt. Standard ist 30; die Frame-Generierung zeigt zusätzliche Bilder darüber.",
+        "setting.frame_rate.about": "Angestrebte Bilder pro Sekunde: setzt das Frame-Intervall und den kleinsten Spielzeitschritt.",
         "setting.frame_rate.label": "FPS-Limit",
         "setting.fsr4_model.about": "Experimentell: welches der FSR-4-Modelle in AMDs Bibliothek das Bild hochskaliert. Der Standard behält AMDs eigene Wahl für die Karte und ändert nichts. Lite, INT8 für RX 6000 und INT8 brauchen unterschiedlich viel Grafikkartenzeit. Auf einer RX 6000 wurden sie nicht getestet, und die Bilder wurden nicht nebeneinander verglichen. AMD-Karten RX 6000, RX 7000 und RX 9000, während FSR 4 läuft.",
         "setting.fsr4_model.label": "FSR-4-Modell (experimentell)",
