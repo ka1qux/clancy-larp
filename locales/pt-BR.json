@@ -561,7 +561,7 @@
         "setting.frame_generation.label": "Geração de quadros",
         "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS ou AMD FSR. Ambas funcionam com qualquer upscaler.",
         "setting.frame_generator.label": "Gerador de quadros",
-        "setting.frame_rate.about": "Quadros por segundo que o jogo pretende atingir: o intervalo de quadros solicitado e o menor incremento do relógio do jogo. O padrão é 30; a geração de quadros mostra mais imagens por cima desses.",
+        "setting.frame_rate.about": "Quadros por segundo que o jogo pretende atingir: o intervalo de quadros solicitado e o menor incremento do relógio do jogo.",
         "setting.frame_rate.label": "Limite de taxa de quadros",
         "setting.fsr4_model.about": "Experimental: qual dos modelos do FSR 4 na biblioteca da AMD amplia a imagem. O padrão mantém a escolha da AMD para a placa e não muda nada. Lite, INT8 para RX 6000 e INT8 gastam tempos diferentes da placa. Não foram testados numa RX 6000, e as imagens não foram comparadas lado a lado. Placas AMD RX 6000, RX 7000 e RX 9000, com o FSR 4 em uso.",
         "setting.fsr4_model.label": "Modelo do FSR 4 (experimental)",

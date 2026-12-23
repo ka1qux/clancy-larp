@@ -205,9 +205,7 @@ pub(crate) fn judge(kind: Kind, s: &Sample) -> Judged {
                 let target = crate::cardmem::Figures { budget: v.budget, system: v.system, used: v.used }.target();
                 let past = v.used.saturating_sub(v.budget) >= (v.budget / 10).max(768 * MIB);
                 let thinned = v.pressure.is_none_or(|p| p >= crate::cardmem::MOST_PRESSURE);
-                // Frames held by the cap are not slow: with a cap of 30 (the default since 2.0) a
-                // game at its cap reads a little under 30.
-                let slow = s.fps.is_some_and(|f| f < VRAM_SLOW_FPS && !at_cap(f, s.cap_fps));
+                let slow = s.fps.is_some_and(|f| f < VRAM_SLOW_FPS);
                 if past && thinned && slow {
                     Over
                 } else if v.used < target || s.fps.is_some_and(|f| f >= VRAM_SLOW_FPS + 5.0) {
@@ -1089,21 +1087,6 @@ mod tests {
         // A second under the mark starts the count again.
         let broken = (0..60).map(|i| if i == 6 { vram(7800, 7900) } else { vram(8800, 7900) });
         assert_eq!(shows(Kind::VramFull, broken), vec![37]);
-    }
-
-    /// With the default cap of 30 a game at its cap reads a little under 30: that is no slow
-    /// frame rate, so the card's memory past its budget shows nothing then; below the cap it does.
-    #[test]
-    fn at_a_cap_of_30_the_frames_are_not_slow() {
-        let at = |fps: f32, cap: Option<f32>| Sample { fps: Some(fps), cap_fps: cap, ..vram(8800, 7900) };
-        let shown = |s: Sample| shows(Kind::VramFull, std::iter::repeat_n(s, 120));
-        // 29.8 fps with the cap at 30: held by the cap.
-        assert_eq!(shown(at(29.8, Some(30.0))), Vec::<u32>::new());
-        // 25 fps under a cap of 30, or 29.8 with no cap known: slow, as before.
-        assert_eq!(shown(at(25.0, Some(30.0))), vec![30]);
-        assert_eq!(shown(at(29.8, None)), vec![30]);
-        // A cap of 60 does not hold a game at 29.8.
-        assert_eq!(shown(at(29.8, Some(60.0))), vec![30]);
     }
 
     #[test]

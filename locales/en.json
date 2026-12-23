@@ -562,7 +562,7 @@
         "setting.frame_generation.label": "Frame generation",
         "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
         "setting.frame_generator.label": "Frame generator",
-        "setting.frame_rate.about": "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. The default is 30; frame generation shows more pictures on top of these.",
+        "setting.frame_rate.about": "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
         "setting.frame_rate.label": "Frame-rate cap",
         "setting.fsr4_model.about": "Experimental: which of the FSR 4 models in AMD's library upscales the picture. The default leaves AMD's own pick for the card and changes nothing. Lite, INT8 for RX 6000 and INT8 take different card time. They were not tried on an RX 6000 card, and their pictures were not compared side by side. AMD RX 6000, RX 7000 and RX 9000 cards, while FSR 4 runs.",
         "setting.fsr4_model.label": "FSR 4 model (experimental)",
