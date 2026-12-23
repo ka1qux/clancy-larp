@@ -392,9 +392,9 @@ fn parse_weights(data: &[u8]) -> Result<Vec<Record<'_>>> {
 
 /// Checks the section tables of the CUDA ELF images in the DLL (a damaged DLL stops here).
 ///
-/// In a real DLL each section header and each section name has bytes of its own, so all of them
-/// together are never larger than the file. A forged one can point many ELF headers at the same
-/// table, or many sections at the same name: past the file's size in bytes read, it is refused.
+/// In a real DLL the section headers have bytes of their own and the names share at most their
+/// endings, so together they stay far below the file. A forged one can point many headers at one
+/// table, or many sections at one name: past the file's size in bytes read, it is refused.
 fn check_cuda_elfs(data: &[u8]) -> Result<()> {
     let n = data.len() as u64;
     let mut budget = n;
