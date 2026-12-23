@@ -66,7 +66,7 @@ card. Where the code came from is in [NOTICE](NOTICE).
 |---|---|---|
 | Windows | 10 or 11, x64 | Windows 11 |
 | CPU | 64-bit x86 (the release build targets plain x86-64) | Intel Core i5-13600KF |
-| Graphics | DirectX 12 Ultimate (mesh shaders, DXR 1.1 ray tracing, enhanced barriers): AMD Radeon RX 6000 or newer, NVIDIA GeForce RTX 20 or newer, Intel Arc; 8 GB of memory or more. NVIDIA GeForce GTX cards (all of them, GTX 16 included) are not supported. Older cards (RX 400/500/5000) cannot run the game | AMD Radeon RX 7800 XT, 16 GB |
+| Graphics | DirectX 12 Ultimate (mesh shaders, DXR 1.1 ray tracing, enhanced barriers): AMD Radeon RX 6000 or newer, NVIDIA GeForce RTX 20 or newer, Intel Arc (the Arc A750 and A770 do not start with driver 32.0.101.9261: it does not report a shader feature the game needs, `SV_Barycentrics`); 8 GB of memory or more. NVIDIA GeForce GTX cards (all of them, GTX 16 included) are not supported. Older cards (RX 400/500/5000) cannot run the game | AMD Radeon RX 7800 XT, 16 GB |
 | Memory | 32 GB recommended, and RAM and page file together at least 40 GB (the process commits 24-30 GB in a long session; since 1.7.3 the launcher does not start the game with less, and shows how to set the page file, with the sizes to type) | 32 GB |
 | Disk | Room for the game plus ~2 GB of shader cache | NVMe SSD, 512 GB (game and cache on the same drive) |
 | Game | Your own copy of the Xbox Series title (the folder with `game_scarlett_master.exe`) | As the minimum |
@@ -92,7 +92,7 @@ wait the first time the game starts.
 
 **Before you start, you need:**
 - Windows 10 or 11 (64-bit) and a **DirectX 12 Ultimate** graphics card with 8 GB or more:
-  AMD RX 6000 or newer, NVIDIA RTX 20 or newer, or Intel Arc. NVIDIA GeForce GTX cards
+  AMD RX 6000 or newer, NVIDIA RTX 20 or newer, or Intel Arc (the Arc A750 and A770 do not start with driver 32.0.101.9261: it does not report a shader feature the game needs, `SV_Barycentrics`). NVIDIA GeForce GTX cards
   (GTX 16 included) are not supported. Older cards (RX 400/500/5000) cannot run the game:
   it uses mesh shaders.
 - **Your own copy of the game**: the folder that has `game_scarlett_master.exe`
