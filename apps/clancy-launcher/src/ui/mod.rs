@@ -2573,9 +2573,12 @@ impl App {
                 if play::has_xess(self.root.layer.as_ref()) {
                     // 2x to 4x on every card: off Intel's own the layer makes 3x and 4x
                     // (`CLANCY_XESS_FG_UNLOCK`; where it cannot, the run stays at 2x and F10 says so).
+                    // An older clancy.exe has 2x alone; until it has said, all are offered, so
+                    // that a page drawn meanwhile keeps the one chosen.
+                    let most = if self.caps.is_none() || self.has_cap(caps::XESS_MFG) { 4 } else { 2 };
                     // The recommended frame generation but on RTX 40 and 50 cards (the user, 1.7.1-1.7.2).
                     let note = if dlss_first { String::new() } else { format!(" ({})", t("v_recommended")) };
-                    for n in 2..=4 {
+                    for n in 2..=most {
                         v.push((format!("xess {n}x"), format!("Intel XeSS {n}×{note}")));
                     }
                 }
@@ -4930,8 +4933,16 @@ mod tests {
         for (gpu, nvidia) in [("AMD Radeon RX 7800 XT", false), ("NVIDIA GeForce RTX 3060", true), ("NVIDIA GeForce RTX 4070", true), ("Intel(R) Arc(TM) B580 Graphics", false)] {
             app.hw = Some(card(gpu, 12.0, 2560, 1440));
             app.has_nvidia = nvidia;
-            assert_eq!(offered(&app), ["xess 2x", "xess 3x", "xess 4x"], "{gpu}");
+            for said in [None, Some(caps::Caps::parse("xess_mfg\t1\n"))] {
+                app.caps = said;
+                assert_eq!(offered(&app), ["xess 2x", "xess 3x", "xess 4x"], "{gpu}");
+            }
+            app.caps = Some(caps::Caps::parse("xess_sr\t1\n"));
+            assert_eq!(offered(&app), ["xess 2x"], "{gpu}, an older clancy.exe");
         }
+        app.caps = Some(caps::Caps::parse("xess_mfg\t1\n"));
+        app.hw = Some(card("AMD Radeon RX 7800 XT", 16.0, 2560, 1440));
+        app.has_nvidia = false;
         app.s.set("upscaler", "fsr quality");
         app.s.set("frame_generation", "xess 4x");
         let ctx = egui::Context::default();
