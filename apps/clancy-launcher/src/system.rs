@@ -313,17 +313,6 @@ pub fn has_nvidia() -> bool {
         || adapters().iter().any(|(n, p, _)| n.to_ascii_uppercase().contains("NVIDIA") || p.to_ascii_uppercase().contains("NVIDIA"))
 }
 
-/// Whether Intel's multi-frame generation (XeSS 3x and 4x) can run here: Intel offers it on its
-/// own cards only (an AMD or NVIDIA card gets 2x from the same library). An Intel Arc card, or
-/// only Intel graphics (a Core Ultra's); an Intel chip's graphics beside another maker's card do
-/// not count, the game runs on the other card.
-pub fn has_intel_mfg() -> bool {
-    let list = adapters();
-    let intel = |n: &str, p: &str| n.to_ascii_uppercase().contains("INTEL") || p.to_ascii_uppercase().contains("INTEL");
-    list.iter().any(|(n, _, _)| n.to_ascii_uppercase().contains("ARC"))
-        || (!list.is_empty() && list.iter().all(|(n, p, _)| intel(n, p)))
-}
-
 /// The RAM in bytes, and the commit limit (RAM and page files) in bytes.
 pub fn memory() -> (u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

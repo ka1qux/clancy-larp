@@ -358,7 +358,6 @@ pub struct App {
     s: Settings,
     saved: Settings,
     has_nvidia: bool,
-    has_intel_mfg: bool,
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
     page: usize,
@@ -891,7 +890,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(system::hardware(layer.as_ref()));
         });
-        let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia(), system::has_intel_mfg());
+        let mut app = App::with(root, lang_arg, page_arg, Some(rx), system::has_nvidia());
         app.take_f10_changes();
         app.load_caps();
         app.load_shader_key();
@@ -919,7 +918,7 @@ impl App {
     }
 
     /// The window's state for `root`, the hardware coming from `hw_rx`.
-    fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool, has_intel_mfg: bool) -> App {
+    fn with(mut root: Root, lang_arg: Option<String>, page_arg: Option<usize>, hw_rx: Option<Receiver<Hardware>>, has_nvidia: bool) -> App {
         let mut s = Settings::load(&root.ini());
         root.with_data(s.get("data_dir"));
         play::weather_version_once(&mut s, root.layer.as_ref(), &root.ini());
@@ -937,7 +936,6 @@ impl App {
             s,
             lang,
             has_nvidia,
-            has_intel_mfg,
             hw: None,
             hw_rx,
             page,
@@ -2573,11 +2571,11 @@ impl App {
                     }
                 }
                 if play::has_xess(self.root.layer.as_ref()) {
-                    // 3x and 4x are Intel's on its own cards only; elsewhere the library gives 2x.
-                    let most: &[&str] = if self.has_intel_mfg { &["2", "3", "4"] } else { &["2"] };
+                    // 2x to 4x on every card: off Intel's own the layer makes 3x and 4x
+                    // (`CLANCY_XESS_FG_UNLOCK`; where it cannot, the run stays at 2x and F10 says so).
                     // The recommended frame generation but on RTX 40 and 50 cards (the user, 1.7.1-1.7.2).
                     let note = if dlss_first { String::new() } else { format!(" ({})", t("v_recommended")) };
-                    for &n in most {
+                    for n in 2..=4 {
                         v.push((format!("xess {n}x"), format!("Intel XeSS {n}×{note}")));
                     }
                 }
@@ -4374,7 +4372,7 @@ mod tests {
         std::fs::File::create(game.join(paths::GAME_EXE)).unwrap().set_len(2 << 20).unwrap();
         std::fs::write(game.join("appdata0.rpf"), b"RPF").unwrap();
         // No hardware thread (it would run clancy.exe), no NVIDIA, no animations.
-        let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false, false);
+        let mut app = App::with(Root::at(&dir), Some("en".into()), Some(1), None, false);
         app.s.set("game_dir", game.display().to_string());
         // The tests' game has no MicrosoftGame.config: its word on the weather fix is a test's own.
         app.weather_said = true;
@@ -4915,6 +4913,42 @@ mod tests {
             app.hw = Some(card(gpu, 12.0, 2560, 1440));
             assert_eq!(app.runtime_fallback(), want, "{gpu}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Intel's frame generation is offered at 2x, 3x and 4x whatever the card, once its two files
+    /// are here, and a multiplier chosen stays chosen.
+    #[test]
+    fn xess_frame_generation_goes_to_4x_on_every_card() {
+        let (dir, mut app) = folder("xess-fg-most");
+        let offered = |app: &App| app.choices("frame_generation").0.into_iter().filter(|v| v.starts_with("xess ")).collect::<Vec<_>>();
+        assert!(offered(&app).is_empty(), "not without Intel's files");
+        let xess = app.root.layer.as_ref().unwrap().bin.join("xess");
+        std::fs::create_dir_all(&xess).unwrap();
+        std::fs::write(xess.join("libxess_fg.dll"), b"x").unwrap();
+        std::fs::write(xess.join("libxell.dll"), b"x").unwrap();
+        for (gpu, nvidia) in [("AMD Radeon RX 7800 XT", false), ("NVIDIA GeForce RTX 3060", true), ("NVIDIA GeForce RTX 4070", true), ("Intel(R) Arc(TM) B580 Graphics", false)] {
+            app.hw = Some(card(gpu, 12.0, 2560, 1440));
+            app.has_nvidia = nvidia;
+            assert_eq!(offered(&app), ["xess 2x", "xess 3x", "xess 4x"], "{gpu}");
+        }
+        app.s.set("upscaler", "fsr quality");
+        app.s.set("frame_generation", "xess 4x");
+        let ctx = egui::Context::default();
+        super::theme::fonts(&ctx, false);
+        super::theme::style(&ctx);
+        let draw = |app: &mut App| {
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| app.upscaling(ui));
+                });
+                out.textures_delta.clear();
+            }
+        };
+        draw(&mut app);
+        assert_eq!(app.s.get("frame_generation"), "xess 4x");
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
