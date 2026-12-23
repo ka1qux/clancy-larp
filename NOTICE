@@ -1400,6 +1400,24 @@ VI-Ultrawide named above (read, not linked: its ideas rewritten), reads:
   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
   DEALINGS IN THE SOFTWARE.
 
+- Storage, streamed memory and pipelines, in 2.1, all GPL-3.0-or-later:
+  VODKA (by skuza), commit 24c529af: the
+  staging buffer by the PC's memory and small plain reads left out of it,
+  there after vodka-rdna #80 (by ddxsuperman) and Revive #107; commits
+  8c992593 and e06be485: the real-time queues in the order of their Submits,
+  with what the title polls first (crates/clancy-hle/src/modules/dstorage.rs).
+  GimzzyLarp (by Hamza), commit 9655592, after VODKA #4232 by v8816: slots of
+  a shared small page that a storage read still writes are not handed out
+  (crates/clancy-gpu/src/pager.rs). larp, commit 571e99141 by vanya890: a heap
+  of small copies is made with no lock held (crates/clancy-gpu/src/copyheaps.rs);
+  commit efe56e790: a storage read without memory fails alone. Written anew
+  for Clancy.
+- The hang of RDNA 3 cards in the cables' draws and that conservative
+  rasterization brings it on: found by DominickDuh (VIctory Bogdy issue 303),
+  with the switch by hombagay and the default for those cards by CJWLai-poem
+  (Theseus Studio), seen in larp commit da72b5c54 by gamingwithhomie. Clancy's
+  code (crates/clancy-gpu/src/pipeline/host.rs) is its own, in 2.1.
+
 Fetched by the launcher on the player's computer, not in Clancy's zip:
 truekeys (https://github.com/FiveNine/truekeys), by FiveNine, GPL-3.0, for the
 native keyboard and mouse controls (its release's files and licences are kept

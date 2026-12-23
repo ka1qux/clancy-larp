@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 309] = [
+const RUNTIME_ONLY: [&str; 311] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -154,6 +154,9 @@ const RUNTIME_ONLY: [&str; 309] = [
     // (`GraphicsState::host_changes`), so switching keeps the list of pipelines kept between runs
     // and makes those pipelines anew when it is read, not a blob made under the other value.
     "CLANCY_D16_BIAS",
+    // As the depth bias: a mesh pipeline it changes has a blob name of its own, made at its first
+    // draw in the run after the switch.
+    "CLANCY_MESH_CONSERVATIVE",
     "CLANCY_SECOND_LOD_BIAS",
     // The least anisotropy of the title's sampler descriptors: no pipeline holds them.
     "CLANCY_ANISOTROPY",
@@ -484,6 +487,7 @@ const RUNTIME_ONLY: [&str; 309] = [
     "CLANCY_DSTORAGE_FILE_READS",
     "CLANCY_DSTORAGE_CATCH_UP",
     "CLANCY_DSTORAGE_LATE_BOOST",
+    "CLANCY_DSTORAGE_IN_ORDER",
     "CLANCY_DSTORAGE_URGENT",
     "CLANCY_DSTORAGE_HELPERS",
     // The decoded-result store's size and its check (`clancy_hle` dstorage

@@ -32,9 +32,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clancy_formats::bcpack::{self, Tables};
 use clancy_formats::bcpack_fast;
@@ -189,9 +189,11 @@ extern "system" fn create_status_array(
         "dstorage: status array"
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let hints = if catchup::policy().in_order { capacity } else { 0 };
+    let polled = (0..hints).map(|_| AtomicU64::new(0)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray { entries, polled },
     );
     put(out, array)
 }
@@ -261,9 +263,25 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// The least staging buffer for a PC with this much memory: with the
+/// console's 32 MiB a few large requests held back every other one while most
+/// workers slept. The console's on a PC of little or unknown memory.
+fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(20..) => 96 << 20,
+        Some(14..) => 64 << 20,
+        _ => STAGING,
+    }
+}
+
+/// The staging buffer where the title asked for `size`.
+fn staging_for(size: u64) -> u64 {
+    staging_override().unwrap_or_else(|| size.max(staging_floor(total_ram_gib())))
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = staging_for(u64::from(size));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -526,6 +544,16 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// When the title first found each pending entry pending, from
+    /// [`poll_clock`]; 0 before. Only a hint for the order of the requests
+    /// ([`Lanes::polled`]): empty where it is not asked for.
+    polled: Box<[AtomicU64]>,
+}
+
+/// Microseconds since the first call, from 1.
+fn poll_clock() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    1 + START.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -534,11 +562,17 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    let result = entries
+    let state = &unsafe { &*this }.state;
+    let result = state
+        .entries
         .get(index as usize)
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
     if result == E_PENDING {
+        if let Some(polled) = state.polled.get(index as usize)
+            && polled.load(Ordering::Relaxed) == 0
+        {
+            polled.store(poll_clock(), Ordering::Relaxed);
+        }
         // The title waits: late requests' workers are looked at.
         catchup::look();
         if catchup::call_for_help()
@@ -603,6 +637,14 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+/// A plain file read up to this holds no staging: each worker has one bounce
+/// buffer of it at most, kept from one request to the next ([`kept`]).
+const PLAIN_FREE: u32 = 8 << 20;
+/// The class of the title's streaming queues, all real-time.
+const REALTIME: usize = 3;
+/// Starts in a row out of the real-time class's order ([`Lanes::polled`]) at
+/// most, so that its oldest read always moves.
+const MOST_AHEAD: usize = 3;
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -632,6 +674,14 @@ struct Lanes {
     lane_now: [u64; PRIORITY_CLASSES],
     /// Submitted reads no worker has taken, over every lane.
     waiting: usize,
+    /// Since when requests wait for staging space alone, no worker having
+    /// started one since.
+    held_since: Option<Instant>,
+    /// The real-time class in the order of its Submits
+    /// (`CLANCY_DSTORAGE_IN_ORDER`, [`Lanes::polled`]), and the starts out of
+    /// that order in a row.
+    in_order: bool,
+    ahead_of_order: usize,
     /// The least bytes to a status entry go first (`CLANCY_DSTORAGE_URGENT`,
     /// [`catchup`]), and the reads started so in each class: each class's
     /// every [`catchup::OLDEST_EVERY`]th takes its oldest read.
@@ -702,8 +752,8 @@ fn total_ram_gib() -> Option<u64> {
 ///
 /// Unset `CLANCY_DSTORAGE_WORKERS` shares system RAM with concurrent host
 /// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
-/// default, plus per-worker decode allocations and thread stacks). Bounding
+/// capped by the same tiers) and DirectStorage staging ([`staging_floor`],
+/// plus per-worker decode allocations and thread stacks). Bounding
 /// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
 /// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
@@ -774,14 +824,17 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_for(STAGING),
                     starved: false,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
                     waiting: 0,
+                    held_since: None,
                     urgent: catchup::policy().urgent,
+                    in_order: catchup::policy().in_order,
+                    ahead_of_order: 0,
                     turns: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
@@ -1021,7 +1074,10 @@ impl Lanes {
 
     /// The reads waiting have changed: said to the counts and to the look for
     /// late requests.
-    fn waiting_changed(&self) {
+    fn waiting_changed(&mut self) {
+        if self.waiting == 0 {
+            self.held_since = None;
+        }
         clancy_gpu::streamwait::storage_waiting(self.waiting);
         if catchup::policy() != catchup::Policy::default() {
             catchup::waits(self.oldest_waiting().map(Stamp::at));
@@ -1032,9 +1088,10 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
-    /// smaller front requests from other lanes to bypass, then pauses bypasses
-    /// until in-flight staging drains enough for the blocked winner (or
-    /// `staged == 0` for oversized requests).
+    /// smaller front requests from other lanes to bypass; after those the
+    /// next staging is the blocked winner's, whoever would win meanwhile,
+    /// and only requests that hold none go by until in-flight staging drains
+    /// enough for it (or `staged == 0` for oversized requests).
     fn start(&mut self) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
@@ -1055,13 +1112,16 @@ impl Lanes {
         let oldest = |class: usize| turns[class] % catchup::OLDEST_EVERY == catchup::OLDEST_EVERY - 1;
         // Within a class: the lane that has started the fewest bytes; on
         // request, the one nearest its next status entry, or the oldest read.
+        let in_order = self.in_order;
         let order = |l: &Lane| match (urgent, oldest(l.class)) {
+            _ if in_order && l.class == REALTIME => 0,
             (false, _) => l.clock,
             (true, false) => l.bytes_to_status(),
             (true, true) => 0,
         };
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, order(l), seq);
-        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        // What holds no staging never waits for any.
+        let fits = |bytes: u64| bytes == 0 || staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
             .lanes
@@ -1071,58 +1131,76 @@ impl Lanes {
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
+        // A read passed as often as it may be is the winner until it starts:
+        // what goes by holding no staging moves the clocks and turns, and
+        // another winner's staging would keep it waiting for ever.
+        let passed = self.blocked.filter(|b| b.bypasses >= MAX_HOL_BYPASS);
+        let (winner_id, winner_seq, winner_staging) = passed
+            .and_then(|b| Some((b.lane, b.seq, staging_bytes(&self.lanes.get(&b.lane)?.reads.front()?.1))))
+            .unwrap_or((winner_id, winner_seq, winner_staging));
 
         let id = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
-            winner_id
+            // What the title asks after goes before the oldest, not for ever.
+            let ahead = (in_order && passed.is_none() && self.ahead_of_order < MOST_AHEAD).then(|| self.polled(winner_id, fits)).flatten();
+            // Another class's turn says nothing of this one's order.
+            if self.lanes.get(&winner_id).is_some_and(|l| l.class == REALTIME) {
+                self.ahead_of_order = if ahead.is_some() { self.ahead_of_order + 1 } else { 0 };
+            }
+            ahead.unwrap_or(winner_id)
         } else {
-            // Preserve accumulated bypasses if another blocked leader takes
-            // over while `staged > 0` so alternating leaders cannot starve.
+            // Only an older read takes the place of one blocked already, with
+            // its count: a newer one's start would clear it, and the older
+            // would be counted from nothing each time.
             let bypasses = self.blocked.map_or(0, |b| b.bypasses);
-            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+            if self.blocked.is_none_or(|b| winner_seq < b.seq) {
                 self.blocked = Some(BlockedWinner {
                     lane: winner_id,
                     seq: winner_seq,
                     bypasses,
                 });
             }
-            if bypasses >= MAX_HOL_BYPASS {
-                self.starved = true;
-                stats::refused();
-                return None;
-            }
+            // Past the bound only what holds no staging goes by: it keeps the
+            // winner waiting no longer.
+            let capped = bypasses >= MAX_HOL_BYPASS;
             let Some(bypass_id) = self
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
                     let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    let bytes = staging_bytes(req);
+                    (if capped { bytes == 0 } else { fits(bytes) }).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
             else {
-                self.starved = true;
-                stats::refused();
+                self.no_staging();
                 return None;
             };
-            if let Some(blocked) = &mut self.blocked {
-                blocked.bypasses += 1;
-            }
             bypass_id
         };
+        let winner_clock = self.lanes.get(&winner_id).filter(|l| in_order && l.class == REALTIME).map(|l| l.clock);
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
+        if let Some(since) = self.held_since.take() {
+            clancy_gpu::streamwait::storage_held(since.elapsed());
+        }
         let staging = staging_bytes(&request);
+        // Every start that takes staging puts a blocked read off, one that won
+        // its own turn too.
+        if let Some(blocked) = self.blocked.as_mut().filter(|b| staging > 0 && b.seq != seq) {
+            blocked.bypasses += 1;
+        }
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = cost_bytes(&request);
         lane.batch_started(size);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
+        self.lane_now[class] = winner_clock.filter(|_| class == REALTIME).unwrap_or(lane.clock);
         lane.clock += size;
         self.waiting -= 1;
         self.turns[class] += 1;
@@ -1135,6 +1213,35 @@ impl Lanes {
             staging,
             queued,
         })
+    }
+
+    /// A worker found requests and no staging space for any it may start.
+    fn no_staging(&mut self) {
+        self.starved = true;
+        self.held_since.get_or_insert_with(Instant::now);
+        stats::refused();
+    }
+
+    /// The real-time queue the title asks after, other than `winner`, the
+    /// oldest one's: its next read is before a status entry the title has
+    /// found pending, and fits. The title keeps a queue for each slot of its
+    /// streaming ring and takes the slots in their order, so only the oldest
+    /// slot's entry is asked after; any other one that is asked after is a
+    /// read a thread of the title waits for now. The earliest asked first.
+    fn polled(&self, winner: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        if self.lanes.get(&winner)?.class != REALTIME {
+            return None;
+        }
+        self.lanes
+            .iter()
+            .filter(|&(&id, l)| id != winner && l.class == REALTIME)
+            .filter_map(|(&id, l)| {
+                let (seq, request, ..) = l.reads.front()?;
+                let (entry, status) = l.statuses.front()?;
+                (seq < entry && fits(staging_bytes(request))).then_some((status.polled()?, *seq, id))
+            })
+            .min()
+            .map(|(.., id)| id)
     }
 
     fn release_staging(&mut self, job: &mut Job) {
@@ -1267,10 +1374,12 @@ fn cost_bytes(request: &Request) -> u64 {
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Plain file reads have a bounce buffer too;
-/// zlib before BCPack also holds the inflated source alongside the input.
+/// the file and the destination. A plain file read has a bounce buffer too,
+/// counted over [`PLAIN_FREE`]; zlib before BCPack also holds the inflated
+/// source alongside the input.
 fn staging_bytes(request: &Request) -> u64 {
-    let file = request.options & MEMORY_SOURCE == 0;
+    let plain = request.options & (ZLIB | BCPACK) == 0 && request.source_size <= PLAIN_FREE;
+    let file = request.options & MEMORY_SOURCE == 0 && !plain;
     let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
     u64::from(file) * u64::from(request.source_size)
         + u64::from(two_stages) * u64::from(request.intermediate_size)
@@ -1468,6 +1577,13 @@ impl Status {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
+
+    /// When the title first found it pending; `None` before.
+    fn polled(&self) -> Option<u64> {
+        // SAFETY: as in `entry`.
+        let at = unsafe { &*self.array }.state.polled.get(self.index as usize)?.load(Ordering::Relaxed);
+        (at != 0).then_some(at)
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -1483,13 +1599,16 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    let Some(entry) = state.entries.get(index as usize) else {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
+    if let Some(polled) = state.polled.get(index as usize) {
+        polled.store(0, Ordering::Relaxed);
+    }
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(
@@ -1601,6 +1720,9 @@ fn failure_hint(hr: HRESULT) -> Option<&'static str> {
     match hr {
         INVALID_DATA => Some(
             "the compressed source was rejected as invalid; if this repeats for one title, verify its game files",
+        ),
+        E_OUTOFMEMORY => Some(
+            "the PC had no memory left for the read; close other programs or make the page file larger",
         ),
         END_OF_FILE => Some(
             "the requested range extends past the source length; check the request offset and file size",
@@ -1778,7 +1900,12 @@ fn execute_once(request: &Request, into: Option<&Destination>) -> Result<Served,
             }
             if let Some((_, from)) = &miss {
                 let ns = u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                decoded = Some((out[..n].to_vec(), ns));
+                // Without memory for the copy it is only not kept.
+                let mut copy = Vec::new();
+                if copy.try_reserve_exact(n).is_ok() {
+                    copy.extend_from_slice(&out[..n]);
+                    decoded = Some((copy, ns));
+                }
             }
             Ok(n)
         })
@@ -1819,7 +1946,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = kept::take(request.intermediate_size as usize);
+        let mut packed = take_waiting(request.intermediate_size as usize).map_err(|hr| fail(request, hr, "memory for the inflated source"))?;
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
         if let Cow::Owned(source) = source {
@@ -1945,6 +2072,23 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     }
 }
 
+/// [`kept::take`], tried again as a read short of memory is: the title stops at
+/// a failed request.
+fn take_waiting(len: usize) -> Result<Vec<u8>, HRESULT> {
+    for (tries, &wait) in AGAIN.iter().enumerate() {
+        match kept::take(len) {
+            Err(_) => {
+                if tries == 0 {
+                    tracing::warn!(len, "dstorage: no memory for a read's decoded bytes; tried again for a few seconds");
+                }
+                std::thread::sleep(wait);
+            }
+            taken => return taken,
+        }
+    }
+    kept::take(len)
+}
+
 /// One try of [`read_file_bytes`].
 fn read_file_once(request: &Request) -> Result<Vec<u8>, HRESULT> {
     let size = request.source_size as usize;
@@ -1962,7 +2106,7 @@ fn read_file_once(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
-    let mut bytes = kept::take(size);
+    let mut bytes = kept::take(size)?;
     read_into(request, &mut bytes)?;
     Ok(bytes)
 }
@@ -1984,7 +2128,8 @@ mod kept {
     }
 
     /// A buffer of `len` bytes: the least kept one large enough, else a new one.
-    pub(super) fn take(len: usize) -> Vec<u8> {
+    /// Without memory for it the request fails, not the process.
+    pub(super) fn take(len: usize) -> Result<Vec<u8>, super::HRESULT> {
         let found = if len <= MOST {
             BUFFERS.with_borrow_mut(|kept| {
                 let at = kept
@@ -2002,10 +2147,26 @@ mod kept {
             Some(mut buffer) => {
                 // Shorter keeps its bytes; longer is zeroed past what it had.
                 buffer.resize(len, 0);
-                buffer
+                Ok(buffer)
             }
-            None => vec![0; len],
+            None => zeroed(len),
         }
+    }
+
+    /// A new buffer of `len` zeros, or the error of a request without memory.
+    fn zeroed(len: usize) -> Result<Vec<u8>, super::HRESULT> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| super::E_OUTOFMEMORY)?;
+        // SAFETY: a layout of a size over 0.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        if at.is_null() {
+            return Err(super::E_OUTOFMEMORY);
+        }
+        // SAFETY: `len` zeroed bytes of the global allocator, with a byte
+        // array's layout, owned by nothing else.
+        Ok(unsafe { Vec::from_raw_parts(at, len, len) })
     }
 
     /// `buffer` is done with: kept for the thread's next [`take`] where there is room.
@@ -2039,25 +2200,30 @@ mod kept {
         use super::{KEPT, MOST, give, take};
 
         #[test]
+        fn a_buffer_there_is_no_memory_for_fails_the_request_alone() {
+            assert_eq!(take(isize::MAX as usize), Err(super::super::E_OUTOFMEMORY));
+        }
+
+        #[test]
         fn a_buffer_is_kept_for_the_threads_next_request() {
             std::thread::spawn(|| {
-                let mut a = take(4096);
+                let mut a = take(4096).unwrap();
                 assert_eq!(a.len(), 4096);
                 a.fill(7);
                 let at = a.as_ptr();
                 give(a);
                 // Smaller: the same memory, an earlier request's bytes.
-                let b = take(1000);
+                let b = take(1000).unwrap();
                 assert_eq!((b.len(), b.as_ptr()), (1000, at));
                 assert!(b.iter().all(|&x| x == 7));
                 give(b);
                 // Larger than its length now, within its capacity: zeros past what it had.
-                let c = take(4096);
+                let c = take(4096).unwrap();
                 assert_eq!(c.as_ptr(), at);
                 assert!(c[..1000].iter().all(|&x| x == 7) && c[1000..].iter().all(|&x| x == 0));
                 give(c);
                 // Larger than any kept: a new one, zeroed.
-                let d = take(8192);
+                let d = take(8192).unwrap();
                 assert!(d.iter().all(|&x| x == 0));
                 // Over the most: never kept.
                 give(vec![0; MOST + 1]);
@@ -2301,18 +2467,26 @@ mod queue_tests {
     }
 
     #[test]
-    fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
+    fn the_staging_gate_charges_large_plain_files_and_the_overlapping_decode_buffers() {
         let base = Request {
             options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 64 << 20,
             source: std::ptr::null(), offset: 0, source_size: 8 << 20, intermediate_size: 24 << 20,
             tag: 0, name: std::ptr::null(),
         };
         let size = |options| staging_bytes(&Request { options, ..base });
-        assert_eq!(size(0) * 4, STAGING);
+        assert_eq!(size(0), 0);
+        assert_eq!(staging_bytes(&Request { source_size: (8 << 20) + 1, ..base }), (8 << 20) + 1);
         assert_eq!(size(MEMORY_SOURCE), 0);
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
+
+    #[test]
+    fn the_staging_buffer_grows_with_the_pcs_memory_from_the_consoles() {
+        for (ram, mib) in [(None, 32), (Some(7), 32), (Some(13), 32), (Some(14), 64), (Some(19), 64), (Some(20), 96), (Some(127), 96)] {
+            assert_eq!(staging_floor(ram), mib << 20, "{ram:?}");
+        }
     }
 
     #[test]
@@ -2579,7 +2753,10 @@ mod queue_tests {
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
             waiting: 0,
+            held_since: None,
             urgent: false,
+            in_order: false,
+            ahead_of_order: 0,
             turns: [0; PRIORITY_CLASSES],
         }
     }
@@ -2699,7 +2876,7 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
+            .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
     }
 
@@ -2873,6 +3050,190 @@ mod queue_tests {
         let realtime = lanes.start().expect("real-time request starts next");
         assert_eq!(realtime.lane, 3);
         lanes.finish(&realtime, Ok(()));
+    }
+
+    #[test]
+    fn the_real_time_class_goes_in_order_and_what_the_title_asks_after_first() {
+        let array = status_array_for_test(3);
+        // The array of a run with the order on.
+        // SAFETY: ours alone, made just above.
+        unsafe { &mut *array }.state.polled = (0..3).map(|_| AtomicU64::new(0)).collect();
+        let mut lanes = test_lanes(1 << 30);
+        (lanes.urgent, lanes.in_order) = (true, true);
+        // Two slots of the ring, the first the larger, and a read of its own.
+        for (id, reads) in [(1, 6), (2, 1), (3, 5)] {
+            lanes.lanes.insert(id, Lane::new(2, 100));
+            let lane = lanes.lanes.get_mut(&id).unwrap();
+            lane.unsubmitted.extend((0..reads).map(|_| Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None)));
+            lane.unsubmitted.push(test_status(array, id as u32 - 1));
+            lanes.submit(id);
+        }
+        let mut next = || {
+            let job = lanes.start().unwrap();
+            lanes.finish(&job, Ok(()));
+            job.lane
+        };
+        // In order, though the second slot needs fewer bytes.
+        assert_eq!([next(), next()], [1, 1]);
+        // The title finds the third's entry pending: three starts, then one of the oldest.
+        assert_eq!(status_result(array, 2), E_PENDING);
+        assert_eq!((0..10).map(|_| next()).collect::<Vec<_>>(), [3, 3, 3, 1, 3, 3, 1, 1, 1, 2]);
+        assert!(lanes.start().is_none() && !lanes.starved && lanes.held_since.is_none());
+        release(array);
+    }
+
+    #[test]
+    fn reads_that_hold_no_staging_pass_a_blocked_one_without_end() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 64));
+        lanes.lanes.insert(2, Lane::new(0, 64));
+        push_read(&mut lanes, 1, 10 << 20);
+        let hold = lanes.start().unwrap();
+        push_read(&mut lanes, 1, 12 << 20);
+        // Plain reads of up to 8 MiB: more than may pass while holding some.
+        for _ in 0..3 * MAX_HOL_BYPASS {
+            let plain = Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None);
+            lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(plain);
+        }
+        lanes.submit(2);
+        for _ in 0..3 * MAX_HOL_BYPASS {
+            let job = lanes.start().expect("holds nothing");
+            assert_eq!((job.lane, job.staging), (2, 0));
+            lanes.finish(&job, Ok(()));
+        }
+        assert!(lanes.start().is_none() && lanes.starved);
+        // They cost the blocked read none of its turns.
+        assert_eq!(lanes.blocked.map(|b| b.bypasses), Some(0));
+        lanes.finish(&hold, Ok(()));
+        let large = lanes.start().unwrap();
+        assert_eq!(large.lane, 1);
+        // Nor do they wait for an oversized one.
+        lanes.finish(&large, Ok(()));
+        push_read(&mut lanes, 1, 20 << 20);
+        let oversized = lanes.start().unwrap();
+        lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None));
+        lanes.submit(2);
+        let plain = lanes.start().expect("holds nothing");
+        lanes.finish(&plain, Ok(()));
+        lanes.finish(&oversized, Ok(()));
+        assert_eq!(lanes.staged, 0);
+    }
+
+    #[test]
+    fn a_blocked_read_starts_whatever_goes_by() {
+        // The small ones' size (MiB), the workers, and plain reads or none: the
+        // small ones of the last two fill the staging until one of them waits
+        // for it too.
+        for (size, workers, plain) in [(6, 4, 2000), (6, 6, 0), (10, 4, 0)] {
+            a_blocked_read_starts(size, workers, plain);
+        }
+    }
+
+    fn a_blocked_read_starts(size: u32, workers: usize, plain: usize) {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.urgent = true;
+        for id in 1..=3 {
+            lanes.lanes.insert(id, Lane::new(1, 10_000));
+        }
+        // The oldest: it wins on the oldest read's turn only (one in four),
+        // where a plain read, older than the small ones, goes by it.
+        push_read(&mut lanes, 1, 24 << 20);
+        for _ in 0..plain {
+            let plain = Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None);
+            lanes.lanes.get_mut(&3).unwrap().unsubmitted.push(plain);
+        }
+        lanes.submit(3);
+        // On the other turns the small batches win, holding staging.
+        let small = |lanes: &mut Lanes| {
+            let lane = lanes.lanes.get_mut(&2).unwrap();
+            lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(size << 20, ZLIB)), None));
+            lane.unsubmitted.push(test_status(array, 0));
+            lanes.submit(2);
+        };
+        for _ in 0..8 {
+            small(&mut lanes);
+        }
+        let mut running = std::collections::VecDeque::new();
+        let (mut started, mut blocked) = (None, false);
+        for step in 0..1000 {
+            while running.len() < workers {
+                let Some(job) = lanes.start() else { break };
+                match job.lane {
+                    1 => started = Some(step),
+                    2 => small(&mut lanes),
+                    _ => {}
+                }
+                blocked |= lanes.blocked.is_some_and(|b| b.lane == 1);
+                running.push_back(job);
+            }
+            if started.is_some() {
+                break;
+            }
+            lanes.finish(&running.pop_front().unwrap(), Ok(()));
+        }
+        assert!(blocked, "it had to wait for staging");
+        assert!(started.is_some_and(|step| step < 60), "{size} MiB, {workers} workers: {started:?}");
+        for job in running {
+            lanes.finish(&job, Ok(()));
+        }
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        release(array);
+    }
+
+    #[test]
+    fn another_classs_turn_does_not_let_the_oldest_real_time_read_wait_longer() {
+        let array = status_array_for_test(2);
+        // SAFETY: ours alone, made just above.
+        unsafe { &mut *array }.state.polled = (0..2).map(|_| AtomicU64::new(0)).collect();
+        let mut lanes = test_lanes(1 << 30);
+        lanes.in_order = true;
+        for (id, reads) in [(1, 20), (2, 20)] {
+            lanes.lanes.insert(id, Lane::new(2, 100));
+            let lane = lanes.lanes.get_mut(&id).unwrap();
+            lane.unsubmitted.extend((0..reads).map(|_| Command::Read(QueuedRequest::new(test_req(1 << 20, 0)), None)));
+            lane.unsubmitted.push(test_status(array, id as u32 - 1));
+            lanes.submit(id);
+        }
+        assert_eq!(status_result(array, 1), E_PENDING);
+        lanes.lanes.insert(3, Lane::new(1, 100));
+        let mut real_time = Vec::new();
+        for _ in 0..8 {
+            // A small read of the class below wins every second start.
+            push_read(&mut lanes, 3, 1);
+            lanes.clock[2] = 0;
+            let other = lanes.start().unwrap();
+            assert_eq!(other.lane, 3);
+            lanes.finish(&other, Ok(()));
+            let job = lanes.start().unwrap();
+            lanes.finish(&job, Ok(()));
+            real_time.push(job.lane);
+        }
+        assert_eq!(real_time, [2, 2, 2, 1, 2, 2, 2, 1]);
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        release(array);
+    }
+
+    #[test]
+    fn a_wait_for_staging_space_lasts_until_the_next_start() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(2, 8));
+        push_read(&mut lanes, 1, 10 << 20);
+        push_read(&mut lanes, 1, 10 << 20);
+        let first = lanes.start().unwrap();
+        assert!(lanes.start().is_none());
+        let since = lanes.held_since.unwrap();
+        // Another worker that finds nothing changes nothing.
+        assert!(lanes.start().is_none());
+        assert_eq!(lanes.held_since, Some(since));
+        lanes.finish(&first, Ok(()));
+        let second = lanes.start().unwrap();
+        assert_eq!(lanes.held_since, None);
+        lanes.finish(&second, Ok(()));
     }
 
     #[test]

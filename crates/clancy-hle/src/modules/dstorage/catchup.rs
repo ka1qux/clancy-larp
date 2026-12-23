@@ -62,6 +62,7 @@ pub(super) struct Policy {
     pub(super) catch_up: bool,
     pub(super) boost: bool,
     pub(super) urgent: bool,
+    pub(super) in_order: bool,
     pub(super) helpers: usize,
 }
 
@@ -96,6 +97,7 @@ pub(super) fn policy() -> Policy {
             catch_up: clancy_core::switch::on_by_default("CLANCY_DSTORAGE_CATCH_UP"),
             boost: clancy_core::switch::on_by_default("CLANCY_DSTORAGE_LATE_BOOST"),
             urgent: clancy_core::switch::on_by_default("CLANCY_DSTORAGE_URGENT"),
+            in_order: clancy_core::switch::on("CLANCY_DSTORAGE_IN_ORDER"),
             helpers: helpers_for(std::env::var("CLANCY_DSTORAGE_HELPERS").ok().as_deref()),
         };
         if policy != Policy::default() {
@@ -103,8 +105,10 @@ pub(super) fn policy() -> Policy {
                 catch_up = policy.catch_up,
                 late_boost = policy.boost,
                 urgent = policy.urgent,
+                in_order = policy.in_order,
                 helpers = policy.helpers,
                 "dstorage: late requests (CLANCY_DSTORAGE_CATCH_UP, CLANCY_DSTORAGE_LATE_BOOST, CLANCY_DSTORAGE_URGENT, \
+                 CLANCY_DSTORAGE_IN_ORDER, \
                  CLANCY_DSTORAGE_HELPERS)"
             );
         }

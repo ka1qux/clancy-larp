@@ -786,6 +786,12 @@ impl Wanted<'_> {
                 return (Vec::new(), None);
             };
             if record.len() < need {
+                // Without memory for it, a miss: the title's own file is read.
+                let more = need - record.len();
+                if record.try_reserve_exact(more).is_err() {
+                    reader.return_scratch(record);
+                    return (Vec::new(), None);
+                }
                 record.resize(need, 0);
             }
             let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
@@ -825,7 +831,15 @@ impl Wanted<'_> {
             DROPPED.fetch_add(1, Relaxed);
             return None;
         }
-        Some(Kept(bytes.to_vec()))
+        // Without memory for the copy it is only not stored.
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(bytes.len()).is_err() {
+            PENDING.fetch_sub(n, Relaxed);
+            DROPPED.fetch_add(1, Relaxed);
+            return None;
+        }
+        copy.extend_from_slice(bytes);
+        Some(Kept(copy))
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to

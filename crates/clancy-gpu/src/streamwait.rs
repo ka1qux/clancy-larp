@@ -159,6 +159,17 @@ pub fn storage_waiting(n: usize) {
     MOST_WAITING.fetch_max(n as u64, Relaxed);
 }
 
+/// Times requests waited for staging space alone, and how long (us).
+static HELD: AtomicU64 = AtomicU64::new(0);
+static HELD_US: AtomicU64 = AtomicU64::new(0);
+
+/// Requests waited `d` for staging space (`clancy_hle` dstorage) while a
+/// worker had nothing to do.
+pub fn storage_held(d: Duration) {
+    HELD.fetch_add(1, Relaxed);
+    HELD_US.fetch_add(d.as_micros() as u64, Relaxed);
+}
+
 /// The storage workers were raised for a late request.
 pub fn storage_raised() {
     RAISED.fetch_add(1, Relaxed);
@@ -269,6 +280,9 @@ struct Counts {
     frames: u64,
     at_cap: u64,
     raised: u64,
+    /// Waits for staging space, and their time.
+    held: u64,
+    held_us: u64,
     /// Hand-outs of the streamed pool refused for its budget.
     refused: u64,
 }
@@ -284,6 +298,8 @@ impl Counts {
         frames: 0,
         at_cap: 0,
         raised: 0,
+        held: 0,
+        held_us: 0,
         refused: 0,
     };
 
@@ -298,6 +314,8 @@ impl Counts {
             frames: FRAMES.load(Relaxed),
             at_cap: FRAMES_AT_CAP.load(Relaxed),
             raised: RAISED.load(Relaxed),
+            held: HELD.load(Relaxed),
+            held_us: HELD_US.load(Relaxed),
             refused: crate::pager::pool_now().map_or(0, |p| p.2),
         }
     }
@@ -315,6 +333,8 @@ impl Counts {
             frames: d(self.frames, before.frames),
             at_cap: d(self.at_cap, before.at_cap),
             raised: d(self.raised, before.raised),
+            held: d(self.held, before.held),
+            held_us: d(self.held_us, before.held_us),
             refused: d(self.refused, before.refused),
         }
     }
@@ -363,10 +383,15 @@ fn text(c: &Counts, secs: f64, most_waiting: u64, most_a_frame: u64, cap: Option
     let busy: u64 = [READ_NS, INFLATE_NS, UNPACK_NS, WRITE_NS, LAND_NS].iter().map(|&i| c.storage[i]).sum();
     let cap = cap.map_or_else(|| "not read".to_owned(), |v| v.to_string());
     let raised = if c.raised > 0 { format!(", raised for late requests {} times", c.raised) } else { String::new() };
+    let held = if c.held > 0 {
+        format!(", held for staging space {} times, {:.0} ms", c.held, c.held_us as f64 / 1e3)
+    } else {
+        String::new()
+    };
     format!(
         "streaming waits: {} storage requests, from submit to done 50% {:.1} ms, 95% {:.1}, 99% {:.1}; mean ms each: in \
          the queue {:.1}, read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2}, landing {:.2}; {mb:.0} MB read, workers \
-         busy on average {:.2}, most waiting at once {most_waiting}{raised}; finer mip sets: {} asked for, {} in, {} let go \
+         busy on average {:.2}, most waiting at once {most_waiting}{raised}{held}; finer mip sets: {} asked for, {} in, {} let go \
          before; below the mips asked for 50% {:.0} ms, 95% {:.0}, 99% {:.0}, {} over {:.2} s and {} over {:.2} s, {:.1} \
          texture-seconds in all; waiting now {} ({} late); frames that asked for the title's cap of {cap} or more {} of {}, \
          most in a frame {most_a_frame}{}",
@@ -550,9 +575,9 @@ mod tests {
         assert!(t.contains("workers busy on average 0.20, most waiting at once 77; finer mip sets: 12 asked for, 10 in, 1 let go"), "{t}");
         assert!(t.contains("10 over 0.26 s and 1 over 1.05 s, 4.7 texture-seconds in all; waiting now 1 (0 late)"), "{t}");
         assert!(t.ends_with("the title's cap of 5 or more 300 of 1200, most in a frame 9"), "{t}");
-        c.raised = 2;
+        (c.raised, c.held, c.held_us) = (2, 5, 412_300);
         let t = text(&c, 60.0, 77, 9, None, [0, 0], None);
-        assert!(t.contains("at once 77, raised for late requests 2 times;") && t.contains("cap of not read"), "{t}");
+        assert!(t.contains("at once 77, raised for late requests 2 times, held for staging space 5 times, 412 ms;") && t.contains("cap of not read"), "{t}");
         c.refused = 4_000_000;
         let pool = Pool { used: 3975, budget: 3977, room: None };
         assert!(text(&c, 60.0, 0, 0, None, [0, 0], Some(pool)).ends_with("; streamed pool 3975 of 3977 MB, 4000000 hand-outs refused for its budget"));

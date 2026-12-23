@@ -25,11 +25,11 @@
 //! (`crate::cardmem::pack_copies`); elsewhere every copy is made committed
 //! as before. A copy that cannot be placed is made committed too.
 //!
-//! Lock order: [`FILLING`] is taken with no lock of `crate::shadow`'s held,
-//! and under it only the host device is called, to make a heap.
+//! Lock order: a [`Shelf`]'s lock is taken with no lock of `crate::shadow`'s
+//! held, and nothing is called under it; a heap is made with it let go.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
 
@@ -76,15 +76,73 @@ fn packed(size: u64) -> bool {
 const _: () = assert!(MOST.is_multiple_of(STEP));
 
 /// The heap being filled.
-struct Filling {
-    heap: ID3D12Heap,
+struct Filling<H> {
+    heap: H,
     cutter: Cutter,
 }
 
-static FILLING: Mutex<Option<Filling>> = Mutex::new(None);
+/// A heap being filled, and whether a thread makes the next one. The lock is
+/// never held in a call to the host: a heap's creation there may take tens of
+/// ms, and held it kept out every copy that had room.
+struct Shelf<H> {
+    state: Mutex<(Option<Filling<H>>, bool)>,
+    made: Condvar,
+}
+
+impl<H: Clone> Shelf<H> {
+    const fn new() -> Self {
+        Shelf { state: Mutex::new((None, false)), made: Condvar::new() }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, (Option<Filling<H>>, bool)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A place for `size` bytes in the heap being filled, or in a new one from
+    /// `new_heap` where it has no room. One thread makes a heap at a time;
+    /// another without room waits for it and looks again.
+    fn place(&self, size: u64, new_heap: impl FnOnce() -> Option<H>) -> Option<(H, u64)> {
+        /// Lets the next maker in, however this one ends.
+        struct Turn<'a, H: Clone>(&'a Shelf<H>);
+        impl<H: Clone> Drop for Turn<'_, H> {
+            fn drop(&mut self) {
+                self.0.state().1 = false;
+                self.0.made.notify_all();
+            }
+        }
+        if !packed(size) {
+            return None;
+        }
+        let mut state = self.state();
+        loop {
+            if let Some(f) = state.0.as_mut()
+                && let Some(offset) = f.cutter.cut(size)
+            {
+                return Some((f.heap.clone(), offset));
+            }
+            if !state.1 {
+                break;
+            }
+            state = self.made.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.1 = true;
+        drop(state);
+        let turn = Turn(self);
+        let heap = new_heap()?;
+        let mut cutter = Cutter::default();
+        let offset = cutter.cut(size)?;
+        let old = self.state().0.replace(Filling { heap: heap.clone(), cutter });
+        drop(turn);
+        // Perhaps the heap's last reference: released with no lock held.
+        drop(old);
+        Some((heap, offset))
+    }
+}
+
+static FILLING: Shelf<ID3D12Heap> = Shelf::new();
 
 /// The heap being filled of card memory the CPU maps ([`mapped_buffer`]).
-static FILLING_MAPPED: Mutex<Option<Filling>> = Mutex::new(None);
+static FILLING_MAPPED: Shelf<ID3D12Heap> = Shelf::new();
 
 /// Copies placed in heaps here, heaps made, and copies made committed for a
 /// place refused.
@@ -95,32 +153,12 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 /// A place for a copy of `size` bytes: a heap and the offset in it. A new
 /// heap where the one being filled has no room.
 fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
-    place_in(&FILLING, size, || {
+    FILLING.place(size, || {
         let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
         crate::host::name(&heap, || "small host copies, a heap of them".to_owned());
         said_first_heap();
         Some(heap)
     })
-}
-
-/// A place for a copy of `size` bytes in the heap `filling` is filling, or
-/// in a new one from `new_heap` where it has no room.
-fn place_in(
-    filling: &Mutex<Option<Filling>>,
-    size: u64,
-    new_heap: impl FnOnce() -> Option<ID3D12Heap>,
-) -> Option<(ID3D12Heap, u64)> {
-    let mut filling = filling.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(f) = filling.as_mut()
-        && let Some(offset) = f.cutter.cut(size)
-    {
-        return Some((f.heap.clone(), offset));
-    }
-    let heap = new_heap()?;
-    let mut cutter = Cutter::default();
-    let offset = cutter.cut(size)?;
-    *filling = Some(Filling { heap: heap.clone(), cutter });
-    Some((heap, offset))
 }
 
 /// The first heap of copies made: said once.
@@ -151,7 +189,7 @@ pub(crate) fn mapped_buffer(
     if !packed(size) {
         return None;
     }
-    let placed = place_in(&FILLING_MAPPED, size, || {
+    let placed = FILLING_MAPPED.place(size, || {
         let heap = crate::host::host()?.mapped_buffer_heap(Pool::Copies, SLAB)?;
         crate::host::name(&heap, || "small host copies the CPU writes, a heap of them in card memory it maps".to_owned());
         Some(heap)
@@ -209,7 +247,7 @@ fn hold(buffer: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cutter, MOST, SLAB, packed};
+    use super::{Cutter, MOST, SLAB, Shelf, packed};
 
     const K64: u64 = 64 << 10;
 
@@ -262,5 +300,48 @@ mod tests {
             assert_eq!(c.cut(size), None, "{size:#x}");
             assert_eq!(c.cut(K64), Some(K64), "a refused size leaves the heap as it was");
         }
+    }
+
+    #[test]
+    fn a_copy_with_room_does_not_wait_for_a_heap_being_made() {
+        use std::sync::mpsc::channel;
+        let shelf = Shelf::<u32>::new();
+        assert_eq!(shelf.place(K64, || Some(1)), Some((1, 0)));
+        let (began, making) = channel();
+        let (go, wait) = channel::<()>();
+        std::thread::scope(|s| {
+            let shelf = &shelf;
+            // Fills the rest but one step, then asks for more than is left.
+            let steps = SLAB / K64;
+            for i in 1..steps - 1 {
+                assert_eq!(shelf.place(K64, || None), Some((1, i * K64)));
+            }
+            let maker = s.spawn(move || {
+                shelf.place(2 * K64, || {
+                    began.send(()).unwrap();
+                    // Were the shelf held meanwhile, the take below would wait this out and get another place.
+                    let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+                    Some(2)
+                })
+            });
+            making.recv().unwrap();
+            // The step left is taken while the other thread makes its heap.
+            assert_eq!(shelf.place(K64, || None), Some((1, SLAB - K64)));
+            // One without room waits, and takes from the heap made.
+            let waiter = s.spawn(move || shelf.place(K64, || Some(3)));
+            // The maker may be done already where the take above waited it out.
+            let _ = go.send(());
+            assert_eq!(maker.join().unwrap(), Some((2, 0)));
+            assert_eq!(waiter.join().unwrap(), Some((2, 2 * K64)));
+        });
+    }
+
+    #[test]
+    fn a_heap_refused_lets_the_next_one_be_made() {
+        let shelf = Shelf::<u32>::new();
+        assert_eq!(shelf.place(K64, || None), None);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shelf.place(K64, || panic!("a test's")))).is_err());
+        assert_eq!(shelf.place(MOST + 1, || Some(1)), None);
+        assert_eq!(shelf.place(K64, || Some(4)), Some((4, 0)));
     }
 }
