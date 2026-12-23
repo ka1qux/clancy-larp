@@ -443,7 +443,7 @@ enum Command {
     /// costs, without writing them (`key<TAB>value` lines, a `set` line a change).
     Autoconfig {
         /// The frame rate to reach (the title's own frames; frame generation never counts).
-        /// Without it: the frame-rate cap the run had (30 where it was left at default).
+        /// Without it: the frame-rate cap the run had (60 where it was left at default).
         #[arg(long, value_parser = clap::value_parser!(u32).range(10..=240))]
         target_fps: Option<u32>,
         /// The benchmark's result file.
