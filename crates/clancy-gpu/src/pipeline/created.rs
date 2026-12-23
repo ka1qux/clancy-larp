@@ -975,12 +975,16 @@ const SMALL_CARD_UNDER: u64 = 10 << 30;
 const TINY_CARD_UNDER: u64 = 7 << 30;
 
 /// `CLANCY_SMALL_CARD_PIPELINES`: fewer drawn pipelines kept on a small
-/// card ([`small_card_drawn_cap`]). On by default since 2.0 (it does nothing
-/// on a card of 10 GB or more); `0` keeps the usual cap on every card.
+/// card ([`small_card_drawn_cap`]). Off unless set to `1` (on by default in
+/// 2.0.0 only): the pipelines left out are the ones first drawn longest ago,
+/// many of which the world's entry asks for, and AMD's driver seems to
+/// compile some again as they are loaded from their blobs. A player's RX 7600
+/// froze for 0.3 to 2.7 s at a time in play, and twice for some 80 s entering
+/// the world, on such pipelines.
 fn small_card_pipelines_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = clancy_core::switch::on_by_default("CLANCY_SMALL_CARD_PIPELINES");
+        let on = clancy_core::switch::on("CLANCY_SMALL_CARD_PIPELINES");
         tracing::info!(on, "pipelines: fewer drawn pipelines kept on a card under 10 GB (CLANCY_SMALL_CARD_PIPELINES)");
         on
     })
