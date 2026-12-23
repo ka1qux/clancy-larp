@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 311] = [
+const RUNTIME_ONLY: [&str; 312] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -711,6 +711,8 @@ const RUNTIME_ONLY: [&str; 311] = [
     // On a small card, freed copy ranges placed again and geometry in 2 MB chunks (`crate::cardmem`):
     // memory.
     "CLANCY_SMALL_CARD_PACK",
+    // Which pipelines are kept ready, by the list carried here (`super::created`): memory.
+    "CLANCY_KNOWN_DRAWN",
     // Fewer drawn pipelines kept on a small card (`super::created`): memory.
     "CLANCY_SMALL_CARD_PIPELINES",
     // The budget by what the card really holds of ours (`crate::cardheld`): memory.

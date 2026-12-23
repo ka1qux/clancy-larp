@@ -186,12 +186,94 @@ fn drawn_restart_keeps_a_full_key_without_a_newline_but_drops_a_short_tail() {
         fs::write(&path, format!("{a}\r\n{}", &b[..len])).unwrap();
         save_draws(dir, &mut None, &[&c, &b]);
         let expected = if len == 32 {
-            format!("{a}\r\n{b}\n{c}\n")
+            // Drawn again in this run: listed again, as last used.
+            format!("{a}\r\n{b}\n{c}\n{b}\n")
         } else {
             format!("{a}\r\n{c}\n{b}\n")
         };
         assert_eq!(fs::read_to_string(&path).unwrap(), expected, "tail of {len} bytes");
     }
+}
+
+#[test]
+fn a_pipeline_drawn_in_every_run_outlives_the_cap_and_the_list_stays_short() {
+    let scratch = TestDir::new();
+    let dir = &scratch.0;
+    let path = dir.join(DRAWN_FILE);
+    let key = |n: u32| format!("{n:032x}");
+    let lines = || fs::read_to_string(&path).map_or(0, |text| text.lines().count());
+    let entry: Vec<String> = (1..=10).map(key).collect();
+    let mut shorter = 0;
+    // Every run enters the world with the same ten, then draws one of its own.
+    for run in 0..60 {
+        let own = key(100 + run);
+        let before = lines();
+        let mut disk = None;
+        save_draws(dir, &mut disk, &entry.iter().map(String::as_str).collect::<Vec<_>>());
+        if lines() < before + entry.len() {
+            shorter += 1;
+        }
+        // A second save of the run repeats nothing it wrote.
+        let written = lines();
+        save_draws(dir, &mut disk, &[&entry[0], &own]);
+        assert_eq!(lines(), written + 1);
+        let bytes = fs::read(&path).unwrap();
+        let (keys, whole) = drawn_index(&bytes);
+        assert_eq!(whole, bytes.len());
+        assert_eq!(keys.len() as u32, 10 + run + 1, "no key is lost");
+        assert!(lines() <= 2 * keys.len() + entry.len(), "run {run}: {} lines", lines());
+        let kept = latest_drawn(&bytes, 11);
+        assert!(entry.iter().all(|k| kept.contains(k)) && kept.contains(&own), "run {run}");
+    }
+    assert!(shorter >= 2, "the repeats were taken out {shorter} times");
+    assert_eq!(fs::read_dir(dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "tmp")).count(), 0);
+}
+
+#[test]
+fn the_drawn_list_is_made_shorter_in_place_or_left_as_it_was() {
+    let scratch = TestDir::new();
+    let dir = &scratch.0;
+    let path = dir.join(DRAWN_FILE);
+    let [a, b, c] = ["a", "b", "c"].map(|k| k.repeat(32));
+    // No list, and one without enough repeats: nothing is made or changed.
+    compact_drawn(&path).unwrap();
+    assert!(!path.exists());
+    fs::write(&path, format!("{a}\n{b}\n{a}\n")).unwrap();
+    compact_drawn(&path).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{a}\n{b}\n{a}\n"));
+    // Repeats, CRLF ends and a torn last key, while a reader holds the file.
+    let repeated = format!("{a}\r\n{b}\r\n{a}\n{b}\n{a}\n{}", &c[..9]);
+    fs::write(&path, &repeated).unwrap();
+    let reader = File::open(&path).unwrap();
+    compact_drawn(&path).unwrap();
+    drop(reader);
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{b}\n{a}\n"));
+    // The run's save after it, a torn write, and the retry with the same index.
+    fs::write(&path, &repeated).unwrap();
+    let mut disk = None;
+    save_draws(dir, &mut disk, &[&b]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{b}\n{a}\n{b}\n"));
+    OpenOptions::new().append(true).open(&path).unwrap().write_all(&c.as_bytes()[..13]).unwrap();
+    save_draws(dir, &mut disk, &[&b, &c]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{b}\n{a}\n{b}\n{c}\n"));
+}
+
+#[test]
+#[cfg(windows)]
+fn a_drawn_list_that_cannot_be_replaced_is_still_appended_to() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let scratch = TestDir::new();
+    let dir = &scratch.0;
+    let path = dir.join(DRAWN_FILE);
+    let [a, b] = ["a", "b"].map(|k| k.repeat(32));
+    fs::write(&path, format!("{a}\n{a}\n{a}\n")).unwrap();
+    // A program that lets others read and write but not delete or replace the file.
+    let holder = OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+    assert!(compact_drawn(&path).is_err());
+    save_draws(dir, &mut None, &[&b]);
+    drop(holder);
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{a}\n{a}\n{a}\n{b}\n"));
+    assert_eq!(fs::read_dir(dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "tmp")).count(), 0);
 }
 
 #[test]

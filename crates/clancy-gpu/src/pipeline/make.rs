@@ -862,6 +862,10 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+
+/// The commit headroom was under [`DRAWN_RESUME_COMMIT_HEADROOM_BYTES`] at its
+/// last look: no more of the known drawn pipelines are kept ([`known_list`]).
+static KNOWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 /// Set when the commit guard pauses retention ([`refresh_drawn_commit_guard`]),
 /// and again at each of the progress thread's 30-second samples that finds
@@ -935,13 +939,28 @@ fn retain_built_graphics(
     !low.load(Ordering::Relaxed)
 }
 
+/// Takes a look at the commit headroom for the known drawn pipelines
+/// ([`KNOWN_COMMIT_LOW`]): the guesses stop before what the player's own runs
+/// drew, and go on once there is room.
+fn note_known_commit(headroom: u64) {
+    let low = headroom < DRAWN_RESUME_COMMIT_HEADROOM_BYTES;
+    if KNOWN_COMMIT_LOW.swap(low, Ordering::Relaxed) != low {
+        tracing::info!(
+            headroom_mib = headroom >> 20,
+            kept = !low,
+            "pipelines: the ones known to be drawn, not drawn here yet, are kept only with {} GiB of Windows commit headroom",
+            DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 30
+        );
+    }
+}
+
 fn refresh_drawn_commit_guard() {
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
+    let Some(commit) = SystemCommit::sample() else { return };
+    note_known_commit(commit.headroom());
+    if drawn_commit_headroom_low(commit.headroom()) {
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
         CODE_RELEASE_ASKED.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
@@ -980,6 +999,25 @@ fn drawn_list() -> &'static HashSet<String> {
             "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (CLANCY_KEEP_DRAWN_PIPELINES=0 to disable)"
         );
         drawn
+    })
+}
+
+/// The keys of the graphics pipelines the title is known to draw and the
+/// player's own list ([`drawn_list`]) does not have yet, read once: kept once
+/// made as those are, under lower limits ([`keep_drawn_pipeline`]), and no
+/// part of a `drawn` hold ([`hold_drawn`]).
+fn known_list() -> &'static HashSet<String> {
+    static KNOWN: OnceLock<HashSet<String>> = OnceLock::new();
+    KNOWN.get_or_init(|| {
+        if !keep_drawn_pipelines_enabled() {
+            return HashSet::new();
+        }
+        let known = super::created::known_drawn(drawn_list());
+        tracing::info!(
+            count = known.len(),
+            "pipelines: ones the title is known to draw, not drawn here yet, are kept resident too (CLANCY_KNOWN_DRAWN=0 to disable)"
+        );
+        known
     })
 }
 
@@ -1160,7 +1198,39 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key) && !drawn_card_full()
+    keep_drawn_pipelines_enabled()
+        && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+        && if drawn_before(key) {
+            !drawn_card_full()
+        } else {
+            known_list().contains(key) && !KNOWN_COMMIT_LOW.load(Ordering::Relaxed) && !known_card_full()
+        }
+}
+
+/// The card's use, in tenths of its budget, past which the known drawn
+/// pipelines ([`known_list`]) are no longer kept in the hold: under
+/// [`DRAWN_CARD_TENTHS`], so that guesses never take the room of what the
+/// player's own runs drew, whichever is made first.
+const KNOWN_CARD_TENTHS: u64 = 4;
+
+/// [`drawn_card_full`] for the known drawn pipelines ([`KNOWN_CARD_TENTHS`]).
+fn known_card_full() -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !on_worker() || !holding_input() {
+        return false;
+    }
+    let card = crate::cardmem::figures().map(|f| (f.budget, f.used));
+    let full = !card_under(card, KNOWN_CARD_TENTHS);
+    if full && !SAID.swap(true, Ordering::Relaxed) {
+        let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+        tracing::info!(
+            card_used_mb = used_mb,
+            card_budget_mb = budget_mb,
+            "pipelines: the card's memory reached the known drawn pipelines' ceiling in the hold; the rest of them are \
+             made at their first draw"
+        );
+    }
+    full
 }
 
 /// The card's use, in tenths of its budget, past which the drawn pipelines
@@ -1182,7 +1252,12 @@ static DRAWN_CARD_STOPPED: AtomicBool = AtomicBool::new(false);
 /// Whether the card's `(budget, used)` leaves room to keep another drawn
 /// pipeline ([`DRAWN_CARD_TENTHS`]). With no figures, it does.
 fn card_allows_drawn(card: Option<(u64, u64)>) -> bool {
-    card.is_none_or(|(budget, used)| used <= budget / 10 * DRAWN_CARD_TENTHS)
+    card_under(card, DRAWN_CARD_TENTHS)
+}
+
+/// Whether the card's `(budget, used)` is within `tenths` of the budget.
+fn card_under(card: Option<(u64, u64)>, tenths: u64) -> bool {
+    card.is_none_or(|(budget, used)| used <= budget / 10 * tenths)
 }
 
 /// Whether the card is past [`DRAWN_CARD_TENTHS`] of its budget while the
@@ -2833,6 +2908,7 @@ fn progress() {
             {
                 last_commit_sample = Instant::now();
                 if let Some(commit) = SystemCommit::sample() {
+                    note_known_commit(commit.headroom());
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
                         if low && !commit_warning_active {
@@ -5698,6 +5774,14 @@ mod tests {
     }
 
     #[test]
+    fn the_known_pipelines_go_on_once_the_commit_headroom_is_back() {
+        note_known_commit(DRAWN_RESUME_COMMIT_HEADROOM_BYTES - 1);
+        assert!(KNOWN_COMMIT_LOW.load(Ordering::Relaxed));
+        note_known_commit(DRAWN_RESUME_COMMIT_HEADROOM_BYTES);
+        assert!(!KNOWN_COMMIT_LOW.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn drawn_pipelines_are_kept_up_to_six_tenths_of_the_card_budget() {
         const GIB: u64 = 1 << 30;
         // An 8 GB card's budget, as the system gives it.
@@ -5707,6 +5791,10 @@ mod tests {
         assert!(card_allows_drawn(Some((budget, ceiling))));
         assert!(!card_allows_drawn(Some((budget, ceiling + 1))));
         assert!(!card_allows_drawn(Some((budget, budget))));
+        // The known ones stop with a fifth of the budget left to the player's own.
+        assert!(card_under(Some((budget, budget / 10 * 4)), KNOWN_CARD_TENTHS));
+        assert!(!card_under(Some((budget, budget / 10 * 4 + 1)), KNOWN_CARD_TENTHS));
+        assert_eq!(ceiling - budget / 10 * KNOWN_CARD_TENTHS, budget / 10 * 2);
         // The world's copies keep a fifth of the budget under their own line.
         assert_eq!(budget / 10 * 8 - ceiling, budget / 10 * 2);
         assert!(card_allows_drawn(None), "no figures: the commit guard alone decides");

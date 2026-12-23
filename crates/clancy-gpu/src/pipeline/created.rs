@@ -32,7 +32,8 @@
 //! [`DRAWN_FILE`]: the keys of the graphics pipelines a draw asked for
 //! ([`note_drawn`], `CLANCY_KEEP_DRAWN_PIPELINES`). [`DISPATCHED_FILE`]: the
 //! keys of the compute pipelines a dispatch asked for ([`note_dispatched`]). A
-//! run appends what the files lack; creations are told apart by the key a
+//! run appends what the files lack, and to the drawn list every key it draws
+//! ([`DRAWN_FILE`]); creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
 //! aside ([`note`]); the files are read and written by whoever saves
@@ -62,7 +63,12 @@ const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
-/// The keys of the graphics pipelines a draw actually used, a line each.
+/// The keys of the graphics pipelines a draw actually used, a line each, in
+/// the order of the last run that drew them, and of their first draw in that
+/// run: a run appends each key it draws once, listed before or not
+/// ([`Disk::append_drawn`]), so a key's last line is what counts
+/// ([`latest_drawn`]). The repeats are taken out once they are as many
+/// as the keys ([`compact_drawn`]).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
 /// The keys of the compute pipelines a dispatch asked for, a line each
 /// ([`note_dispatched`]): a `drawn` hold makes those first
@@ -256,12 +262,16 @@ struct Disk {
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
+    /// The drawn list's keys from [`Disk::drawn_from`] on: those this run
+    /// wrote (and another instance since, if any).
     drawn: HashSet<String>,
     /// The compute pipelines a dispatch of some run asked for.
     dispatched: HashSet<String>,
     /// The drawn list's bytes of whole keys as last indexed ([`Disk::append_drawn`]);
     /// 0 before its first save, which indexes the file again.
     drawn_whole: u64,
+    /// Where this run's keys begin in the drawn list; `None` before its first save.
+    drawn_from: Option<u64>,
     /// Seeded ([`Disk::seeded`]) and not yet checked against the files by
     /// a save ([`Disk::still_seeded`]): the content fingerprints as the seed read them.
     seed: Option<SeedFingerprints>,
@@ -373,6 +383,7 @@ impl Disk {
             drawn: HashSet::new(),
             dispatched: read_key_file(dir, DISPATCHED_FILE),
             drawn_whole: 0,
+            drawn_from: None,
             seed: None,
         })
     }
@@ -389,13 +400,21 @@ impl Disk {
             && seed.shaders.matches_at(&dir.join(SHADERS_FILE), self.shaders_whole)
     }
 
+    /// Appends the `pending` keys this run has not written yet, whether or not
+    /// an earlier run listed them ([`DRAWN_FILE`]'s order).
     fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
+        if self.drawn_from.is_none()
+            && let Err(error) = compact_drawn(path)
+        {
+            // The list only stays longer than it needs to be.
+            tracing::debug!(%error, "pipelines: the drawn list's repeats are not taken out");
+        }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         // A failed write can leave whole keys before a torn one. Re-index on the
         // first nonempty file or a changed length. Normal saves reuse the index.
         if file.metadata()?.len() != self.drawn_whole {
             let bytes = std::fs::read(path)?;
-            let (keys, whole) = drawn_index(&bytes);
+            let whole = drawn_index(&bytes).1;
             let mut end = whole as u64;
             if whole != bytes.len() {
                 // Windows append handles cannot truncate. Refuse to trim a file
@@ -409,9 +428,11 @@ impl Disk {
                 file.write_all(b"\n")?;
                 end += 1;
             }
-            self.drawn = keys;
+            let from = self.drawn_from.map_or(whole, |from| (from as usize).min(whole));
+            self.drawn = drawn_index(&bytes[from..whole]).0;
             self.drawn_whole = end;
         }
+        self.drawn_from.get_or_insert(self.drawn_whole);
         pending.retain(|key| !self.drawn.contains(key));
         let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
         file.write_all(batch.as_bytes())?;
@@ -448,6 +469,7 @@ impl Disk {
             // and repairs a torn drawn file then (#1313).
             drawn: HashSet::new(),
             drawn_whole: 0,
+            drawn_from: None,
             seed: Some(fingerprints),
         })
     }
@@ -921,8 +943,8 @@ fn card_memory() -> Option<u64> {
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for: the
-/// last [`DRAWN_CAP`] of the list, the ones first drawn most recently (the
-/// file is appended to in the order pipelines were first drawn).
+/// last [`DRAWN_CAP`] of the list, those of the most recent runs
+/// ([`DRAWN_FILE`]).
 pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
@@ -936,11 +958,57 @@ pub(crate) fn drawn() -> HashSet<String> {
                 tracing::info!(
                     kept = latest.len(),
                     cap,
-                    "pipelines: the drawn list is longer than its cap; the pipelines first drawn longest ago are not kept resident (CLANCY_DRAWN_CAP)"
+                    "pipelines: the drawn list is longer than its cap; the pipelines the most recent runs did not draw are not kept resident (CLANCY_DRAWN_CAP)"
                 );
             }
             latest
         })
+}
+
+/// Of [`KNOWN_DRAWN`], those not in the player's `own` list that are kept
+/// too, up to [`known_cap`] with it (`CLANCY_KNOWN_DRAWN`, on by default).
+pub(crate) fn known_drawn(own: &HashSet<String>) -> HashSet<String> {
+    if super::blobs::dir().is_none() || !clancy_core::switch::on_by_default("CLANCY_KNOWN_DRAWN") {
+        return HashSet::new();
+    }
+    let value = std::env::var("CLANCY_DRAWN_CAP").ok();
+    let (card, ram) = (card_memory(), super::total_ram_gib());
+    let cap = small_card_drawn_cap(drawn_cap(value.as_deref(), ram, card), value.as_deref(), small_card_pipelines_asked(), card);
+    known_besides(own, KNOWN_DRAWN, known_cap(cap, card, ram))
+}
+
+/// Graphics pipelines the title draws, by their keys, a line each: the drawn
+/// lists of play on seven installs merged, the ones most of them drew first. A
+/// key is of the title's own programs and state, so it is the same on every PC
+/// and card. Without them a new install learnt each one by its first draw,
+/// which waited for it: a frame of 50 to 300 ms each time.
+/// Only names: what is not in the title's build, or never created, does nothing.
+const KNOWN_DRAWN: &str = include_str!("known-drawn.txt");
+
+/// The most drawn pipelines with [`KNOWN_DRAWN`]'s added, for the run's `cap`:
+/// on a card under [`CARD_UNCAPPED_FROM`], or of unknown memory, no more than
+/// the fewer ones a small card keeps, so that a guess never fills a card short
+/// of memory; on a PC of under [`KNOWN_RAM_GIB`], or of unknown memory, as on
+/// the smallest cards. The player's own list is not cut by it.
+fn known_cap(cap: usize, card_bytes: Option<u64>, ram_gib: Option<u64>) -> usize {
+    if ram_gib.is_none_or(|gib| gib < KNOWN_RAM_GIB) {
+        return cap.min(TINY_CARD_DRAWN_CAP);
+    }
+    match card_bytes {
+        Some(bytes) if bytes >= CARD_UNCAPPED_FROM => cap,
+        Some(bytes) if bytes >= TINY_CARD_UNDER => cap.min(SMALL_CARD_DRAWN_CAP),
+        _ => cap.min(TINY_CARD_DRAWN_CAP),
+    }
+}
+
+/// The PC's memory, in whole GiB as reported (one sold with 16 GB reports 15),
+/// from which [`known_cap`] goes by the card alone.
+const KNOWN_RAM_GIB: u64 = 15;
+
+/// The keys of `known` not in `own`, in their order, while the two together
+/// are under `cap`.
+fn known_besides(own: &HashSet<String>, known: &str, cap: usize) -> HashSet<String> {
+    known.lines().filter(|key| !own.contains(*key)).take(cap.saturating_sub(own.len())).map(str::to_owned).collect()
 }
 
 /// `CLANCY_DRAWN_CAP`: 0 no cap, a number that cap; unset or not a number,
@@ -976,11 +1044,11 @@ const TINY_CARD_UNDER: u64 = 7 << 30;
 
 /// `CLANCY_SMALL_CARD_PIPELINES`: fewer drawn pipelines kept on a small
 /// card ([`small_card_drawn_cap`]). Off unless set to `1` (on by default in
-/// 2.0.0 only): the pipelines left out are the ones first drawn longest ago,
-/// many of which the world's entry asks for, and AMD's driver seems to
-/// compile some again as they are loaded from their blobs. A player's RX 7600
-/// froze for 0.3 to 2.7 s at a time in play, and twice for some 80 s entering
-/// the world, on such pipelines.
+/// 2.0.0 only): a pipeline left out is loaded at its first draw, and AMD's
+/// driver seems to compile some again as they are loaded from their blobs. In
+/// 2.0.0, where the list was in the order of first use and the ones left out
+/// were many of those the world's entry asks for, a player's RX 7600 froze for
+/// 0.3 to 2.7 s at a time in play, and twice for some 80 s entering the world.
 fn small_card_pipelines_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1021,6 +1089,56 @@ fn latest_drawn(bytes: &[u8], cap: usize) -> HashSet<String> {
         }
     }
     latest
+}
+
+/// Takes the repeats out of the drawn list at `path` once they are as many as
+/// its keys, each key left where it was last. By a file beside it renamed over
+/// it, so a kill leaves one or the other. Left alone if it is seen to have
+/// grown meanwhile (another instance sharing the cache folder); what one
+/// appends between that look and the rename is lost from the order.
+fn compact_drawn(path: &Path) -> io::Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Some(compacted) = without_repeats(&bytes) else { return Ok(()) };
+    let beside = path.with_extension(format!("{}.tmp", std::process::id()));
+    let replaced = File::create(&beside)
+        .and_then(|mut file| {
+            file.write_all(compacted.as_bytes())?;
+            file.sync_data()
+        })
+        .and_then(|()| {
+            if std::fs::metadata(path)?.len() != bytes.len() as u64 {
+                return Err(io::Error::other("the drawn list changed while it was read"));
+            }
+            std::fs::rename(&beside, path)
+        });
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    replaced
+}
+
+/// The drawn list's `bytes` with each key once, where it was last; `None`
+/// while the repeats are fewer than the keys. A line that is not text goes, as
+/// no reader takes it.
+fn without_repeats(bytes: &[u8]) -> Option<String> {
+    let whole = drawn_index(bytes).1;
+    let lines: Vec<&str> = bytes[..whole]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut last: Vec<&str> = lines.iter().rev().copied().filter(|key| seen.insert(*key)).collect();
+    if last.is_empty() || lines.len() < 2 * last.len() {
+        return None;
+    }
+    last.reverse();
+    Some(last.iter().map(|key| format!("{key}\n")).collect())
 }
 
 /// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
@@ -1638,6 +1756,49 @@ mod tests {
         assert!(latest_drawn(b"", 10).is_empty());
         // A torn last key is not one of them.
         assert_eq!(latest_drawn(b"aaa\nbb", 10), HashSet::from(["aaa".to_owned()]));
+    }
+
+    #[test]
+    fn the_drawn_lists_repeats_are_taken_out_once_as_many_as_its_keys() {
+        assert_eq!(without_repeats(b""), None);
+        assert_eq!(without_repeats(b"aaa\nbbb\n"), None);
+        assert_eq!(without_repeats(b"aaa\nbbb\nccc\naaa\nbbb\n"), None);
+        // Each stays where it was last, so the order is that of the last use.
+        assert_eq!(without_repeats(b"aaa\nbbb\nccc\naaa\r\nccc\naaa\n").as_deref(), Some("bbb\nccc\naaa\n"));
+        // A line that is not text and a torn last key go.
+        assert_eq!(without_repeats(b"aaa\nbbb\n\xff\xff\naaa\nbbb\nab").as_deref(), Some("aaa\nbbb\n"));
+    }
+
+    #[test]
+    fn the_known_drawn_pipelines_fill_what_the_players_own_leave() {
+        // The file: whole keys, none twice, the case of the lists.
+        assert!(KNOWN_DRAWN.lines().all(|k| k.len() == 32 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))));
+        let all = known_besides(&HashSet::new(), KNOWN_DRAWN, usize::MAX);
+        assert_eq!(all.len(), KNOWN_DRAWN.lines().count());
+        assert!((2000..DRAWN_CAP).contains(&all.len()));
+        // In the file's order up to the cap, one listed already counted once.
+        let key = |n: u32| format!("{n:032x}");
+        let known: String = (1..=4).map(|n| key(n) + "\n").collect();
+        let own = HashSet::from([key(9), key(2)]);
+        assert_eq!(known_besides(&own, &known, 4), HashSet::from([key(1), key(3)]));
+        // No room past the player's own.
+        assert!(known_besides(&own, &known, 1).is_empty());
+    }
+
+    #[test]
+    fn the_known_drawn_pipelines_never_fill_a_small_card() {
+        const GIB: u64 = 1 << 30;
+        let ram = Some(31);
+        assert_eq!(known_cap(usize::MAX, Some(16 * GIB), ram), usize::MAX);
+        assert_eq!(known_cap(DRAWN_CAP, Some(12 * GIB), ram), DRAWN_CAP);
+        assert_eq!(known_cap(DRAWN_CAP, Some(10 * GIB), ram), SMALL_CARD_DRAWN_CAP);
+        assert_eq!(known_cap(DRAWN_CAP, Some(8 * GIB - 1), Some(15)), SMALL_CARD_DRAWN_CAP);
+        assert_eq!(known_cap(DRAWN_CAP, Some(6 * GIB), ram), TINY_CARD_DRAWN_CAP);
+        assert_eq!(known_cap(DRAWN_CAP, None, ram), TINY_CARD_DRAWN_CAP);
+        assert_eq!(known_cap(300, Some(8 * GIB), ram), 300);
+        // A PC short of memory, whatever its card.
+        assert_eq!(known_cap(usize::MAX, Some(16 * GIB), Some(11)), TINY_CARD_DRAWN_CAP);
+        assert_eq!(known_cap(DRAWN_CAP, Some(16 * GIB), None), TINY_CARD_DRAWN_CAP);
     }
 
     #[test]
