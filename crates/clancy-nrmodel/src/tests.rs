@@ -458,6 +458,36 @@ fn forged_cuda_elf_sections_that_share_a_name_are_bounded() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
+#[test]
+fn a_tree_whose_entries_share_one_long_name_is_bounded() {
+    // 60,000 entries all naming one name of 60,000 characters: 3.6 billion characters in 600 KB.
+    const N: u16 = 60_000;
+    let leaf = 16 + 8 * usize::from(N);
+    let name = leaf + 16;
+    let mut tree = vec![0u8; name + 2 + 2 * usize::from(N)];
+    tree[12..14].copy_from_slice(&N.to_le_bytes());
+    for i in 0..usize::from(N) {
+        let e = 16 + 8 * i;
+        tree[e..e + 4].copy_from_slice(&(0x8000_0000 | name as u32).to_le_bytes());
+        tree[e + 4..e + 8].copy_from_slice(&(leaf as u32).to_le_bytes());
+    }
+    tree[leaf..leaf + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+    tree[name..name + 2].copy_from_slice(&N.to_le_bytes());
+    let len = tree.len() as u64;
+    let pe = Pe { data: &tree, sections: vec![Section { rva: 0x1000, file_offset: 0, file_size: len }], resource_rva: 0x1000, resource_size: len };
+    let err = pe.resources("WEIGHTS_HT").unwrap_err();
+    assert!(err.to_string().contains("too many entries"), "{err}");
+}
+
+#[test]
+fn a_map_of_too_many_weight_records_is_refused() {
+    let names: Vec<String> = (0..=MOST_RECORDS).map(|i| format!("r{i}")).collect();
+    let most: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), vec![1u8])).collect();
+    assert_eq!(parse_weights(&weight_map(&most[..MOST_RECORDS])).unwrap().len(), MOST_RECORDS);
+    let err = parse_weights(&weight_map(&most)).err().unwrap();
+    assert!(err.to_string().contains("too many weight records"), "{err}");
+}
+
 /// Every cut of a good DLL, and every one of its header bytes changed: an error, never a panic, and
 /// nothing taken by content.
 #[test]

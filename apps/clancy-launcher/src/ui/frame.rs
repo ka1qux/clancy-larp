@@ -78,6 +78,11 @@ impl App {
     pub(super) fn picker_card_off(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, off: Off) -> bool {
         let (values, labels) = self.choices(key);
         let mut cur = self.s.get(key).to_owned();
+        // Intel's 3x or 4x with a clancy.exe that makes 2x alone: 2x, not off.
+        if cur.starts_with("xess ") && !values.contains(&cur) && values.iter().any(|v| v == "xess 2x") {
+            "xess 2x".clone_into(&mut cur);
+            self.s.set(key, cur.as_str());
+        }
         let mut changed = false;
         // Steps of one number (sensitivity, a budget, sharpening) are a slider.
         let steps = slider_steps(&values);

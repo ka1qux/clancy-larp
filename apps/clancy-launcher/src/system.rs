@@ -564,6 +564,11 @@ fn maker(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether a card is Intel's, by its name.
+pub fn intel(gpu: &str) -> bool {
+    maker(gpu) == Some("Intel")
+}
+
 /// Windows' own name for the card when the layer's `name` is no card the registry lists and
 /// its maker is not among them (a name another program put in place: OptiScaler's spoofing);
 /// the listed card with the most memory, Microsoft's software adapter aside.

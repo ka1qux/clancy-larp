@@ -214,6 +214,9 @@ pub struct LogVersions {
     pub fsr: Option<String>,
     pub fsr_frame_generation: Option<String>,
     pub xess_frame_generation: Option<String>,
+    /// The multiplier Intel's was last said to run at, which may be under the one asked for (turned
+    /// off from the menu, the log does not say).
+    pub xess_multiplier: Option<String>,
     /// Intel's upscaler, where the run asked for it.
     pub xess: Option<XessSeen>,
 }
@@ -280,6 +283,9 @@ pub fn log_versions(log: &str) -> LogVersions {
             found.fsr_frame_generation = field(&line, "version").or(found.fsr_frame_generation);
         } else if line.contains("XeSS frame generation: its swap chain presents") {
             found.xess_frame_generation = field(&line, "version").or(found.xess_frame_generation);
+            found.xess_multiplier = field(&line, "multiplier").or(found.xess_multiplier);
+        } else if line.contains("XeSS frame generation: another multiplier from the menu") {
+            found.xess_multiplier = field(&line, "multiplier").or(found.xess_multiplier);
         } else if line.contains("XeSS: a context made")
             && let (Some(render), Some(output)) = (field(&line, "render"), field(&line, "output"))
         {
@@ -596,7 +602,7 @@ clancy: host GPU failure: a host command list did not close (0x8007000E)\n";
             2026-12-17T15:47:30.000Z  INFO clancy_gpu::xefg: XeSS frame generation: 60.0 presents a second, 60.0 pictures shown\n";
         assert_eq!(
             log_versions(log),
-            LogVersions { fsr: Some("4.1.2".into()), fsr_frame_generation: Some("3.1.6".into()), xess_frame_generation: Some("1.3.1".into()), xess: None }
+            LogVersions { fsr: Some("4.1.2".into()), fsr_frame_generation: Some("3.1.6".into()), xess_frame_generation: Some("1.3.1".into()), xess_multiplier: Some("2".into()), xess: None }
         );
         // A version the line does not know ("?") is none; nothing in the log, nothing.
         let unknown = "FSR: the title's upscaler context made flags=0x29 headers=\"none\" runs=\"?\"\n";

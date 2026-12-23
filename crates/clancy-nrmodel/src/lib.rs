@@ -205,8 +205,14 @@ fn add(a: u64, b: u64) -> Result<u64> {
 
 // --- PE32+ and its resource tree ----------------------------------------------------
 
-/// Resource entries walked at most (the DLL's tree has a few dozen).
+/// Resource entries walked at most, the characters of their names with them (the DLL's tree has a
+/// few dozen).
 const WALK_BUDGET: u32 = 1 << 16;
+/// Sections at most, as Windows takes in a PE file.
+const MOST_SECTIONS: u16 = 96;
+/// Weight records at most (the DLL has some hundreds): a forged map of millions of tiny ones would
+/// take gigabytes to list.
+const MOST_RECORDS: usize = 1 << 16;
 
 struct Section {
     rva: u64,
@@ -232,6 +238,9 @@ impl<'a> Pe<'a> {
         }
         rd16(d, pe + 4)?; // machine
         let count = rd16(d, pe + 6)?;
+        if count > MOST_SECTIONS {
+            return fail("too many sections");
+        }
         let opt = pe + 24;
         let opt_size = u64::from(rd16(d, pe + 20)?);
         if rd16(d, opt)? != 0x20b || opt_size < 144 {
@@ -306,6 +315,7 @@ impl<'a> Pe<'a> {
             if name & 0x8000_0000 != 0 {
                 let o = u64::from(name & 0x7fff_ffff);
                 let len = u64::from(rd16(tree, o)?);
+                *budget = budget.checked_sub(len as u32).map_or_else(|| fail("resource tree with too many entries"), Ok)?;
                 let label = checked(tree, o + 2, len * 2)?;
                 let units: Vec<u16> = label.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 if char::decode_utf16(units.iter().copied()).any(|c| c.is_err()) {
@@ -347,6 +357,9 @@ fn parse_weights(data: &[u8]) -> Result<Vec<Record<'_>>> {
     let mut records = Vec::new();
     let mut names = HashSet::new();
     while p < total {
+        if records.len() == MOST_RECORDS {
+            return fail("too many weight records");
+        }
         let name_size = rd64(data, p)?;
         p += 8;
         if !(1..=4096).contains(&name_size) {

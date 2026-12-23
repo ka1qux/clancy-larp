@@ -344,14 +344,20 @@ pub fn set_on(m: &Mod, on: bool) -> std::io::Result<()> {
 }
 
 /// Turns `list[j]` for each `j` of `which` on or off ([`set_on`]), in that order; where one fails,
-/// those done are put back as they were and its file and error are given.
+/// those done are put back as they were and its file and error are given (with the name of any that
+/// could not be put back).
 pub fn set_all_on(list: &[Mod], which: &[usize], on: bool) -> Result<(), (PathBuf, std::io::Error)> {
     let picked: Vec<&Mod> = which.iter().filter_map(|&j| list.get(j)).collect();
     for (n, m) in picked.iter().enumerate() {
         if let Err(e) = set_on(m, on) {
+            let mut stuck = Vec::new();
             for done in picked[..n].iter().rev() {
-                let _ = set_on(&Mod { on, ..(*done).clone() }, done.on);
+                let now = Mod { on, ..(*done).clone() };
+                if let Err(e) = set_on(&now, done.on) {
+                    stuck.push(format!("{} could not be put back: {e}", now.path().display()));
+                }
             }
+            let e = if stuck.is_empty() { e } else { std::io::Error::new(e.kind(), format!("{e}; {}", stuck.join("; "))) };
             return Err((m.path(), e));
         }
     }

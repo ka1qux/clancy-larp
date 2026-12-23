@@ -206,7 +206,8 @@ pub fn stack_of(s: &Settings, layer: Option<&Layer>, nvidia: bool, log: &str) ->
     let frame_generation = if let Some(factor) = xess_factor(s.get("frame_generation"))
         && has_xess(layer)
     {
-        let name = format!("XeSS {factor}x");
+        // As it ran, where the log says: 2x at most on a card whose limit stayed.
+        let name = format!("XeSS {}x", seen.xess_multiplier.as_deref().unwrap_or(factor));
         match seen.xess_frame_generation {
             Some(v) => format!("{name} ({v})"),
             None => name,
@@ -2127,6 +2128,11 @@ mod tests {
         let log = "XeSS frame generation: its swap chain presents version=\"1.3.1\" asked=2 most=2 multiplier=2\n";
         assert_eq!(stack_of(&s, Some(&layer), false, log).frame_generation, "XeSS 2x (1.3.1)");
         assert_eq!(stack_of(&s, Some(&layer), false, "").frame_generation, "XeSS 2x");
+        // 4x asked for and 2x got: what ran; then changed from the menu.
+        s.set("frame_generation", "xess 4x");
+        assert_eq!(stack_of(&s, Some(&layer), false, log).frame_generation, "XeSS 2x (1.3.1)");
+        let menu = format!("{log}XeSS frame generation: another multiplier from the menu from=2 multiplier=3 asked=3\n");
+        assert_eq!(stack_of(&s, Some(&layer), false, &menu).frame_generation, "XeSS 3x (1.3.1)");
         // DLSS and its frame generation on an NVIDIA card; with no DLSS to answer, FSR (and its generator).
         s.set("upscaler", "dlss balanced");
         s.set("frame_generation", "mvfg 3x");

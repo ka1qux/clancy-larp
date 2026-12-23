@@ -156,7 +156,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 /// Downloads the pinned archive from `url` ([`URL`]; the tests' own) and installs the runtime into
 /// `bin\nr` (by way of `bin\nr.new` and a rename; model files of before kept). The lines of what was
 /// done. Nothing is installed unless the archive's SHA-256, the library's and two kernels' check.
-/// The fetch failing is a [`SourceGone`].
+/// The fetch failing is a [`SourceGone`]; the disk failing meanwhile is said as it is.
 fn install_runtime(bin: &Path, url: &str, say: &dyn Fn(String)) -> Result<Vec<String>> {
     let nr = bin.join(FOLDER);
     if std::fs::symlink_metadata(&nr).is_ok() && !plain(&nr) {
@@ -167,7 +167,7 @@ fn install_runtime(bin: &Path, url: &str, say: &dyn Fn(String)) -> Result<Vec<St
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
     let result = (|| -> Result<Vec<String>> {
         let zip = work.join("nr.zip");
-        crate::deps::save_checked_at_most(url, &zip, ZIP_SHA, ZIP_SIZE, say).context(SourceGone)?;
+        crate::deps::save_checked_at_most(url, &zip, ZIP_SHA, ZIP_SIZE, say).map_err(|e| if of_this_pc(&e) { e } else { e.context(SourceGone) })?;
         say("Neural rendering: checking".to_owned());
         let bytes = std::fs::read(&zip)?;
         // About 2,900 files (its kernels); a link in it refuses the whole archive.
@@ -225,7 +225,17 @@ fn install_runtime(bin: &Path, url: &str, say: &dyn Fn(String)) -> Result<Vec<St
         Ok(vec![format!("Neural rendering: the runtime installed in {} (the archive's SHA-256, the library's and its kernels' checked)", nr.display())])
     })();
     let _ = std::fs::remove_dir_all(&work);
+    if result.is_err() {
+        // A copy stopped half way.
+        let _ = std::fs::remove_dir_all(bin.join(format!("{FOLDER}.new")));
+    }
     result
+}
+
+/// Whether a download failed on this PC's side (its disk full, a file in use or refused) and not
+/// the network's, whose errors are `clancy_net`'s own.
+fn of_this_pc(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<std::io::Error>())
 }
 
 /// Whether `path` is NVIDIA's file of a version taken: one of the two SHA-256s, and signed by NVIDIA
@@ -423,9 +433,19 @@ pub fn prepare(bin: &Path, dll: Option<&Path>, say: &dyn Fn(String), log: &dyn F
 
 /// [`prepare`] with the runtime fetched from `url`.
 fn prepare_from(bin: &Path, dll: Option<&Path>, url: &str, say: &dyn Fn(String), log: &dyn Fn(&str)) -> std::result::Result<Vec<String>, String> {
-    prepared(bin, dll, url, say).map_err(|(shown, detail)| {
+    said_whatever_happens(|| prepared(bin, dll, url, say)).map_err(|(shown, detail)| {
         log(&format!("neural rendering was not prepared: {detail}"));
         shown
+    })
+}
+
+/// What `work` answers; where it panics, a failure like any other, with the panic's words (its
+/// thread would end without a line in the log).
+fn said_whatever_happens<T>(work: impl FnOnce() -> std::result::Result<T, (String, String)>) -> std::result::Result<T, (String, String)> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|p| {
+        let words = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("no words");
+        let text = format!("the launcher failed while preparing it: {words}");
+        Err((text.clone(), text))
     })
 }
 
@@ -458,8 +478,15 @@ fn prepared(bin: &Path, dll: Option<&Path>, url: &str, say: &dyn Fn(String)) -> 
     Ok(lines)
 }
 
-/// `bin\nr` removed (the runtime, its kernels and the models made here). Not a link's target.
+/// `bin\nr` removed (the runtime, its kernels and the models made here), and what an install that
+/// did not end left beside it. Not a link's target.
 pub fn remove(bin: &Path) -> Result<()> {
+    for left in ["new", "old"] {
+        let left = bin.join(format!("{FOLDER}.{left}"));
+        if std::fs::symlink_metadata(&left).is_ok() {
+            std::fs::remove_dir_all(&left).with_context(|| format!("removing {}", left.display()))?;
+        }
+    }
     let nr = bin.join(FOLDER);
     match std::fs::symlink_metadata(&nr) {
         Err(_) => Ok(()),
@@ -543,6 +570,34 @@ mod tests {
         assert_eq!(got, Err(NO_SOURCE.to_owned()));
         assert!(matches!(&logged.borrow()[..], [l] if l.contains(url) && l.contains("could not be fetched")), "{:?}", logged.borrow());
         assert!(!bin.join(FOLDER).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The disk's errors are told from the network's: only the network's say the source is gone.
+    #[test]
+    fn a_full_disk_is_not_a_source_gone() {
+        for code in [112, 5, 32] {
+            let e = anyhow::Error::from(std::io::Error::from_raw_os_error(code)).context("creating x").context("download of x");
+            assert!(of_this_pc(&e), "{code}");
+        }
+        assert!(!of_this_pc(&anyhow!("x answered 404").context("download of x")));
+    }
+
+    #[test]
+    fn a_panic_is_a_failure_with_its_words() {
+        let got = said_whatever_happens(|| -> std::result::Result<(), _> { panic!("index {} of 2", 3) });
+        assert!(matches!(&got, Err((shown, log)) if shown == log && log.contains("index 3 of 2")), "{got:?}");
+        assert_eq!(said_whatever_happens(|| Ok(1)), Ok(1));
+    }
+
+    #[test]
+    fn removing_it_takes_what_a_stopped_install_left() {
+        let d = std::env::temp_dir().join(format!("clancy-nr-left-{}", std::process::id()));
+        for f in ["nr", "nr.new", "nr.old"] {
+            std::fs::create_dir_all(d.join(f).join(KERNELS)).unwrap();
+        }
+        remove(&d).unwrap();
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 

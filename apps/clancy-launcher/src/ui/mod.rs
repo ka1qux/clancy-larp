@@ -2577,8 +2577,10 @@ impl App {
                     // that a page drawn meanwhile keeps the one chosen.
                     let most = if self.caps.is_none() || self.has_cap(caps::XESS_MFG) { 4 } else { 2 };
                     // The recommended frame generation but on RTX 40 and 50 cards (the user, 1.7.1-1.7.2).
-                    let note = if dlss_first { String::new() } else { format!(" ({})", t("v_recommended")) };
+                    // 3x and 4x only on Intel's own: elsewhere they come from its 2x model, less exact.
+                    let intel = self.hw.as_ref().is_some_and(|h| system::intel(&h.gpu));
                     for n in 2..=most {
+                        let note = if dlss_first || (n > 2 && !intel) { String::new() } else { format!(" ({})", t("v_recommended")) };
                         v.push((format!("xess {n}x"), format!("Intel XeSS {n}×{note}")));
                     }
                 }
@@ -4937,6 +4939,11 @@ mod tests {
                 app.caps = said;
                 assert_eq!(offered(&app), ["xess 2x", "xess 3x", "xess 4x"], "{gpu}");
             }
+            // Recommended: 2x, and 3x and 4x on Intel's own cards; none where DLSS's is.
+            let word = format!("({})", app.t("v_recommended"));
+            let marked: Vec<bool> = app.choices("frame_generation").1.iter().filter(|l| l.starts_with("Intel XeSS")).map(|l| l.ends_with(&word)).collect();
+            let want = if gpu.contains("Intel") { [true; 3] } else { [!gpu.contains("4070"), false, false] };
+            assert_eq!(marked, want, "{gpu}");
             app.caps = Some(caps::Caps::parse("xess_sr\t1\n"));
             assert_eq!(offered(&app), ["xess 2x"], "{gpu}, an older clancy.exe");
         }
@@ -4959,6 +4966,9 @@ mod tests {
         };
         draw(&mut app);
         assert_eq!(app.s.get("frame_generation"), "xess 4x");
+        app.caps = Some(caps::Caps::parse("xess_sr\t1\n"));
+        draw(&mut app);
+        assert_eq!(app.s.get("frame_generation"), "xess 2x", "an older clancy.exe: the most it makes, not off");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
