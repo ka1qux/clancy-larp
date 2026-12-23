@@ -2726,6 +2726,7 @@ fn host_texture(
         let mut texture: Option<ID3D12Resource> = None;
         if let Some((pool_heap, offset)) = &in_pool {
             let _zone = clancy_tracy::zone!("host texture: CreatePlacedResource2");
+            let _took = crate::hitch::DriverCall::of("a placed texture");
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {

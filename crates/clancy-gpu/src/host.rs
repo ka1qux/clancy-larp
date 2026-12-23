@@ -9082,6 +9082,7 @@ fn line_wait(why: usize, locked: bool, done: impl Fn(&Line) -> bool) {
     }
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
+    crate::hitch::waited_for_card(us);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
@@ -12432,6 +12433,7 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             crate::residency::gate(&self.queues[queue]);
+            let _took = crate::hitch::DriverCall::of("a submission");
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
         #[cfg(feature = "diagnostics")]
@@ -12468,7 +12470,9 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             crate::residency::gate(&self.queues[queue]);
+            let took = crate::hitch::DriverCall::of("a submission");
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            drop(took);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -13596,6 +13600,7 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
+                        let _counted = CountedCardWait(std::time::Instant::now());
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         // A submission the card has not finished in 5 s is
@@ -16569,6 +16574,15 @@ const CARD_WAIT_FEED_AFTER: std::time::Duration = std::time::Duration::from_secs
 /// 30 s then end a run whose GPU timeout was raised far (or turned off).
 const CARD_WAIT_FEED_MOST: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// A wait for the card counted, at its end, in a long frame's line (`crate::hitch`).
+struct CountedCardWait(std::time::Instant);
+
+impl Drop for CountedCardWait {
+    fn drop(&mut self) {
+        crate::hitch::waited_for_card(self.0.elapsed().as_micros() as u64);
+    }
+}
+
 /// Waits for `event`, which the card sets at a fence value. Polls in 1-second
 /// slices so both release and diagnostics builds detect GPU device removal
 /// promptly and never hang indefinitely on `INFINITE`. A wait longer than 10 s
@@ -16580,6 +16594,9 @@ const CARD_WAIT_FEED_MOST: std::time::Duration = std::time::Duration::from_secs(
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let started = std::time::Instant::now();
+    // The relay waits for the card as its work; a thread waiting behind it is
+    // counted there (`line_wait`).
+    let _counted = (!what.starts_with("the relay")).then(|| CountedCardWait(started));
     let mut warned = false;
     let mut feed: Option<crate::pipeline::CardWaitFeed> = None;
     let mut fed_once = false;

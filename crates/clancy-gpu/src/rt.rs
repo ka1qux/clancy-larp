@@ -695,6 +695,7 @@ fn committed(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Opt
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
+    let _took = crate::hitch::DriverCall::of("a ray tracing buffer");
     // SAFETY: plain creation of a buffer.
     let r = unsafe {
         host.device

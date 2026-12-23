@@ -210,6 +210,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     };
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
+    let _took = crate::hitch::DriverCall::of("a memory priority");
     // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
     let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
     match result {

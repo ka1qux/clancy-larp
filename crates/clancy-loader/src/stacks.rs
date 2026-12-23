@@ -69,8 +69,21 @@ struct Aligned(CONTEXT);
 
 /// Prints every other thread's stack to stderr. Each thread is suspended
 /// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
+/// beforehand (it may hold the heap lock). One at a time: two at once could
+/// suspend each other. After two seconds it goes on all the same (the one
+/// before may have ended with its thread).
 pub fn dump_stacks() {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = (0..200).find_map(|_| {
+        match ONE.try_lock() {
+            Ok(one) => Some(one),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                None
+            }
+        }
+    });
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (

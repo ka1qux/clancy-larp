@@ -135,6 +135,7 @@ pub(crate) fn once_more<T>(
     bytes: u64,
     make: impl FnMut() -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
+    let _took = crate::hitch::DriverCall::of(what);
     let before = COUNTS[REFUSED].load(Relaxed);
     let made = once_more_with(
         on() && !crate::host::lost(),

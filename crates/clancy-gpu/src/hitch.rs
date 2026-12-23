@@ -106,6 +106,72 @@ impl Moment {
     }
 }
 
+/// Calls to the driver since the last present that took [`SLOW_US`] or more, of those timed
+/// ([`DriverCall`]: most of those that make memory, submissions, memory priorities; not every
+/// one): what, how many, us. Each is counted whole in the frame it ends in.
+static SLOW: Mutex<Vec<(String, u32, u64)>> = Mutex::new(Vec::new());
+/// A quicker call is not noted: it takes no lock and no text.
+const SLOW_US: u64 = 1_000;
+/// Threads' time waiting for the card to finish submissions, us, since the start. Not the
+/// relay's: waiting for the card is what that thread does, and who waits behind it is counted.
+static CARD_WAIT: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread is in a [`DriverCall`].
+    static IN_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Times one call to the driver (`what`), from here to its drop. One made inside another on the
+/// same thread (a creation and its try again) is the outer one's time, counted once.
+pub(crate) struct DriverCall<'a> {
+    what: &'a str,
+    /// `None` inside another.
+    began: Option<Instant>,
+}
+
+impl<'a> DriverCall<'a> {
+    pub(crate) fn of(what: &'a str) -> Self {
+        Self { what, began: (!IN_CALL.replace(true)).then(Instant::now) }
+    }
+}
+
+impl Drop for DriverCall<'_> {
+    fn drop(&mut self) {
+        let Some(began) = self.began else { return };
+        IN_CALL.set(false);
+        let us = began.elapsed().as_micros() as u64;
+        if us >= SLOW_US && threshold_ms() != 0 {
+            add_slow(&mut SLOW.lock().unwrap_or_else(|e| e.into_inner()), self.what, us);
+        }
+    }
+}
+
+fn add_slow(slow: &mut Vec<(String, u32, u64)>, what: &str, us: u64) {
+    match slow.iter_mut().find(|s| s.0 == what) {
+        Some(s) => (s.1, s.2) = (s.1 + 1, s.2 + us),
+        None => slow.push((what.to_owned(), 1, us)),
+    }
+}
+
+/// A thread waited `us` for the card to finish submissions.
+pub(crate) fn waited_for_card(us: u64) {
+    CARD_WAIT.fetch_add(us, Relaxed);
+}
+
+/// The driver's part of a frame: the slow calls to it, the longest first, summed over
+/// threads, and the threads' wait for the card (us).
+fn driver_part(mut slow: Vec<(String, u32, u64)>, card_us: u64) -> String {
+    slow.sort_by_key(|s| std::cmp::Reverse(s.2));
+    let made = if slow.is_empty() {
+        "no slow call to the driver among those timed".to_owned()
+    } else {
+        let all: u64 = slow.iter().map(|s| s.2).sum();
+        let each: Vec<String> = slow.iter().take(5).map(|(what, n, us)| format!("{what} {:.0} ms in {n}", *us as f64 / 1e3)).collect();
+        format!("slow calls to the driver {:.0} ms over the threads ({})", all as f64 / 1e3, each.join(", "))
+    };
+    format!("{made}; threads waited {:.0} ms for the card", card_us as f64 / 1e3)
+}
+
 /// The counts at the last present.
 static MOMENT: Mutex<Option<Moment>> = Mutex::new(None);
 
@@ -121,6 +187,11 @@ pub(crate) fn presented(times: &[u32]) {
     let before_moment = MOMENT.lock().unwrap_or_else(|e| e.into_inner()).replace(moment);
     let (waited, made) = crate::pipeline::waited_and_made();
     let pipes = (waited.saturating_sub(PIPES[0].swap(waited, Relaxed)), made.saturating_sub(PIPES[1].swap(made, Relaxed)));
+    // Taken at every present: a long frame's line has its own alone.
+    let slow = std::mem::take(&mut *SLOW.lock().unwrap_or_else(|e| e.into_inner()));
+    static CARD: AtomicU64 = AtomicU64::new(0);
+    let card = CARD_WAIT.load(Relaxed);
+    let card = card.saturating_sub(CARD.swap(card, Relaxed));
     let Some((&gap, rest)) = times.split_last() else { return };
     let before = &rest[rest.len().saturating_sub(BEFORE)..];
     let Some(median) = hitch(gap, before, threshold_ms()) else { return };
@@ -149,12 +220,13 @@ pub(crate) fn presented(times: &[u32]) {
     });
     tracing::warn!(
         "hitch: a frame of {:.0} ms where the {} before ran at {:.1} ms (median); the card's memory {memory}; frame \
-         generation {}; {}; {rest}frame {}{}",
+         generation {}; {}; {}; {rest}frame {}{}",
         f64::from(gap) / 1e3,
         before.len(),
         f64::from(median) / 1e3,
         if generated == 0 { "off".to_owned() } else { format!("{generated} generated to each") },
         pipelines_part(pipes.0, pipes.1),
+        driver_part(slow, card),
         crate::frame::current(),
         if held > 0 { format!(" ({held} more since the last such line, not told)") } else { String::new() },
     );
@@ -162,7 +234,7 @@ pub(crate) fn presented(times: &[u32]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Moment, hitch, pipelines_part};
+    use super::{DriverCall, Moment, add_slow, hitch, driver_part, pipelines_part};
 
     #[test]
     fn a_hitch_says_its_pipeline_waits() {
@@ -172,6 +244,33 @@ mod tests {
             "the title's threads stood 1205 ms at pipelines being made in it, 37 made meanwhile"
         );
         assert_eq!(pipelines_part(0, 3), "the title's threads stood 0 ms at pipelines being made in it, 3 made meanwhile");
+    }
+
+    #[test]
+    fn a_hitch_says_what_the_driver_took() {
+        let mut slow = Vec::new();
+        for (what, us) in [("a card buffer", 4_000), ("a host texture", 30_000), ("a card buffer", 5_000)] {
+            add_slow(&mut slow, what, us);
+        }
+        assert_eq!(
+            driver_part(slow, 12_300),
+            "slow calls to the driver 39 ms over the threads (a host texture 30 ms in 1, a card buffer 9 ms in 2); threads \
+             waited 12 ms for the card"
+        );
+        assert_eq!(driver_part(Vec::new(), 0), "no slow call to the driver among those timed; threads waited 0 ms for the card");
+    }
+
+    /// (Not by [`SLOW`]: another test's present empties it.)
+    #[test]
+    fn a_driver_call_inside_another_is_not_timed_again() {
+        for _ in 0..2 {
+            let outer = DriverCall::of("outer");
+            assert!(outer.began.is_some());
+            for _ in 0..2 {
+                assert!(DriverCall::of("inner").began.is_none());
+            }
+        }
+        assert!(DriverCall::of("alone").began.is_some(), "timed again once the outer one ended");
     }
 
     #[test]
