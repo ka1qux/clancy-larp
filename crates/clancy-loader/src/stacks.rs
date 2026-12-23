@@ -67,12 +67,74 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
+/// A thread's stack as [`walk`] found it.
+struct Stack {
+    id: u32,
+    name: String,
+    start: usize,
+    /// Current and base.
+    priority: (i32, i32),
+    frames: Vec<u64>,
+}
+
+/// Prints every other thread's stack to stderr, each as soon as it is taken:
+/// the process may end before the last.
+pub fn dump_stacks() {
+    walk(|threads| eprintln!("clancy: stacks of {threads} threads"), |s| print(&s));
+}
+
+/// With a line that says when: takes every other thread's stack and keeps it.
+/// With `None`: prints what was kept, each under its line, a thread that
+/// stands where the sample before had it by its number alone. Naming the
+/// places takes longer than the stop being looked at, so that part waits for
+/// its end.
+pub fn sample_stacks(when: Option<String>) {
+    static KEPT: std::sync::Mutex<Vec<(String, Vec<Stack>)>> = std::sync::Mutex::new(Vec::new());
+    if let Some(when) = when {
+        let mut stacks = Vec::new();
+        walk(|_| (), |s| stacks.push(s));
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).push((when, stacks));
+        return;
+    }
+    let kept = std::mem::take(&mut *KEPT.lock().unwrap_or_else(|e| e.into_inner()));
+    for (i, (when, stacks)) in kept.iter().enumerate() {
+        eprintln!("clancy: {when}: stacks of {} threads", stacks.len());
+        let before = i.checked_sub(1).map(|b| &kept[b].1[..]).unwrap_or_default();
+        let (same, moved): (Vec<_>, Vec<_>) = stacks.iter().partition(|s| stands(s, before));
+        moved.into_iter().for_each(print);
+        if !same.is_empty() {
+            let ids: Vec<String> = same.iter().map(|s| s.id.to_string()).collect();
+            eprintln!("  as before: {}", ids.join(" "));
+        }
+    }
+}
+
+/// Whether thread `now` has the very stack it had in the sample `before`.
+fn stands(now: &Stack, before: &[Stack]) -> bool {
+    before.iter().any(|b| b.id == now.id && b.frames == now.frames)
+}
+
+fn print(s: &Stack) {
+    eprintln!(
+        "  thread {} \"{}\" start {} priority {} (base {})",
+        s.id,
+        s.name,
+        locate(s.start),
+        s.priority.0,
+        s.priority.1
+    );
+    for (i, &pc) in s.frames.iter().enumerate() {
+        eprintln!("    #{i:<2} {}", locate(pc as usize));
+    }
+}
+
+/// Says how many other threads there are, then gives `each` the stack of
+/// every one that still is, as it is taken. Each thread is suspended only
+/// while its context is read and its stack copied into a buffer allocated
 /// beforehand (it may hold the heap lock). One at a time: two at once could
 /// suspend each other. After two seconds it goes on all the same (the one
 /// before may have ended with its thread).
-pub fn dump_stacks() {
+fn walk(begin: impl FnOnce(usize), mut each: impl FnMut(Stack)) {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = (0..200).find_map(|_| {
         match ONE.try_lock() {
@@ -110,7 +172,7 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    eprintln!("clancy: stacks of {} threads", ids.len());
+    begin(ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -123,15 +185,8 @@ pub fn dump_stacks() {
         if thread.is_null() {
             continue;
         }
-        let (frames, (priority, base)) = frames_of(thread);
-        eprintln!(
-            "  thread {id} \"{}\" start {} priority {priority} (base {base})",
-            name_of(thread),
-            locate(start_of(thread))
-        );
-        for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
-        }
+        let (frames, priority) = frames_of(thread);
+        each(Stack { id, name: name_of(thread), start: start_of(thread), priority, frames });
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
     }
@@ -275,6 +330,16 @@ mod tests {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
 
+
+    #[test]
+    fn a_thread_that_stands_where_it_was_is_told_apart() {
+        let at = |id, frames: &[u64]| super::Stack { id, name: String::new(), start: 0, priority: (0, 0), frames: frames.to_vec() };
+        let before = [at(1, &[10, 20]), at(2, &[30])];
+        assert!(super::stands(&at(1, &[10, 20]), &before));
+        assert!(!super::stands(&at(1, &[11, 20]), &before), "it moved");
+        assert!(!super::stands(&at(3, &[30]), &before), "another thread");
+        assert!(!super::stands(&at(1, &[10, 20]), &[]), "the first sample");
+    }
 
     #[test]
     fn read_stack_bounds_reads_valid_tib_and_rejects_null() {

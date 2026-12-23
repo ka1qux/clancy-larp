@@ -1564,9 +1564,10 @@ pub(crate) fn removed_while_making() {
 
 /// `dump` prints every thread's stack (`clancy_loader::dump_stacks`); the
 /// stall observer calls it once a run, at its second report of a stall
-/// (`crate::stall`).
-pub fn stacks_at_stall(dump: fn()) {
-    crate::stall::stacks_with(dump);
+/// (`crate::stall`). `sample` keeps them or prints the kept ones
+/// (`clancy_loader::sample_stacks`), for a long frame.
+pub fn stacks_at_stall(dump: fn(), sample: fn(Option<String>)) {
+    crate::stall::stacks_with(dump, sample);
 }
 
 /// The title's threads' time at pipelines being made (us) and the host

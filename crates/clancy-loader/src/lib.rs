@@ -94,7 +94,7 @@ pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use job_contexts::wait_for_job_contexts;
 pub use script_vm::{allow_detour_module, detour_recognised};
 pub use resolve::{ImportResolver, Provenance, Resolution};
-pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+pub use stacks::{dump_stacks, dump_stacks_on_schedule, sample_stacks};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
 pub use tls::{title_tls_block, title_tls_index};

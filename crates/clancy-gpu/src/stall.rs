@@ -482,42 +482,48 @@ fn hitch_stacks_ms(value: Option<&str>) -> Option<u64> {
     value.and_then(|v| v.trim().parse().ok()).filter(|&ms| ms > 0)
 }
 
-/// The most prints of a frame, [`HITCH_STACKS_EVERY_MS`] apart, and of a run.
-const HITCH_STACKS_A_FRAME: u64 = 8;
-const HITCH_STACKS_A_RUN: u32 = 120;
-const HITCH_STACKS_EVERY_MS: u64 = 100;
+/// The most samples of a frame, [`HITCH_STACKS_EVERY_MS`] apart, and of a run.
+const HITCH_STACKS_A_FRAME: u64 = 20;
+const HITCH_STACKS_A_RUN: u32 = 400;
+const HITCH_STACKS_EVERY_MS: u64 = 50;
 
-/// Whether a frame that has taken `ms` is due print `done + 1`, the first of
+/// Whether a frame that has taken `ms` is due sample `done + 1`, the first of
 /// them due at `from`.
 fn hitch_stacks_due(ms: u64, from: u64, done: u64) -> bool {
     done < HITCH_STACKS_A_FRAME && ms >= from + done * HITCH_STACKS_EVERY_MS
 }
 
 /// Starts, once and only when asked ([`hitch_stacks_ms`]), the thread that
-/// prints the stacks while a long frame lasts: the hitch line says how much
-/// of the PC a frame used, and not which code a thread of it stood in.
+/// takes the stacks while a long frame lasts and prints them after it (or
+/// after its last sample): the hitch line says how much of the PC a frame
+/// used, and not which code a thread of it stood in.
 fn start_hitch_stacks() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(from) = hitch_stacks_ms(std::env::var("CLANCY_HITCH_STACKS").ok().as_deref()) else { return };
-        tracing::info!(from, "stall: every thread's stack is printed while a frame lasts longer (CLANCY_HITCH_STACKS)");
+        tracing::info!(from, "stall: every thread's stack is taken while a frame lasts longer, printed after it or its last sample (CLANCY_HITCH_STACKS)");
         let _ = std::thread::Builder::new().name("clancy-hitch-stacks".into()).spawn(move || {
             let (mut frame, mut since) = (crate::frame::current(), std::time::Instant::now());
             let (mut done, mut run) = (0, 0);
             while run < HITCH_STACKS_A_RUN {
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 let now = crate::frame::current();
+                let Some(sample) = SAMPLE.get() else { continue };
                 if now != frame {
-                    (frame, since, done) = (now, std::time::Instant::now(), 0);
+                    if done > 0 && done < HITCH_STACKS_A_FRAME {
+                        sample(None);
+                    }
+                    // Looked at again: printing takes longer than a frame.
+                    (frame, since, done) = (crate::frame::current(), std::time::Instant::now(), 0);
                     continue;
                 }
                 let ms = since.elapsed().as_millis() as u64;
-                if hitch_stacks_due(ms, from, done)
-                    && let Some(dump) = STACKS.get()
-                {
+                if hitch_stacks_due(ms, from, done) {
                     (done, run) = (done + 1, run + 1);
-                    eprintln!("clancy: hitch stacks: frame {frame} has taken {ms} ms");
-                    dump();
+                    sample(Some(format!("hitch stacks: frame {frame} has taken {ms} ms")));
+                    if done == HITCH_STACKS_A_FRAME || run == HITCH_STACKS_A_RUN {
+                        sample(None);
+                    }
                 }
             }
         });
@@ -567,9 +573,14 @@ pub(crate) fn start() {
 /// [`stacks_with`]).
 static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
-/// Keeps `dump` for [`stacks`].
-pub(crate) fn stacks_with(dump: fn()) {
+/// What takes and keeps every thread's stack, with the line that says when,
+/// or prints the kept ones (`clancy_loader::sample_stacks`).
+static SAMPLE: std::sync::OnceLock<fn(Option<String>)> = std::sync::OnceLock::new();
+
+/// Keeps `dump` for [`stacks`] and `sample` for [`start_hitch_stacks`].
+pub(crate) fn stacks_with(dump: fn(), sample: fn(Option<String>)) {
     let _ = STACKS.set(dump);
+    let _ = SAMPLE.set(sample);
 }
 
 /// Every thread's stack, once per run: where each thread waits during a
@@ -699,8 +710,8 @@ mod card_watch_tests {
         assert_eq!(hitch_stacks_ms(Some(" 90 ")), Some(90));
         assert!(!hitch_stacks_due(89, 90, 0));
         assert!(hitch_stacks_due(90, 90, 0));
-        assert!(!hitch_stacks_due(189, 90, 1));
-        assert!(hitch_stacks_due(190, 90, 1));
+        assert!(!hitch_stacks_due(139, 90, 1));
+        assert!(hitch_stacks_due(140, 90, 1));
         assert!(!hitch_stacks_due(60_000, 90, HITCH_STACKS_A_FRAME));
     }
 

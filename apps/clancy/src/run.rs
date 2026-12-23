@@ -304,7 +304,7 @@ pub fn run(
         println!("priority      the process's priority class: {class} (CLANCY_PRIORITY)");
     }
     // Every thread's stack when the title stops for good (the stall observer).
-    clancy_hle::modules::d3d12x::stacks_at_stall(clancy_loader::dump_stacks);
+    clancy_hle::modules::d3d12x::stacks_at_stall(clancy_loader::dump_stacks, clancy_loader::sample_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook, as the recording threads' arrays below.
