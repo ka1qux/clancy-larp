@@ -296,16 +296,17 @@ impl App {
         self.option_row(ui, &files, opt, Some(self.t("gi_after_ultra")), Some(note));
     }
 
-    /// Whether Graphics has the row of FSR 4's model: on an AMD card (FSR 4 runs on no other).
+    /// Whether Graphics has the row of FSR 4's model: on an AMD card (FSR 4 runs on no other), with
+    /// FSR's files here.
     pub(super) fn has_fsr4_row(&self) -> bool {
-        !self.has_nvidia && self.hw.as_ref().is_some_and(|h| system::amd(&h.gpu))
+        !self.has_nvidia && self.hw.as_ref().is_some_and(|h| system::amd(&h.gpu)) && play::has_fsr(self.root.layer.as_ref())
     }
 
     /// FSR 4's model (Lite, INT8), under FSR's version: F10's row, with the launcher's title and
     /// note; off, saying why, where FSR 4 does not run. Nothing without FSR's files, nor where this
     /// clancy.exe's catalogue has no such row.
     pub(super) fn fsr4_model(&mut self, ui: &mut egui::Ui) {
-        if !self.has_fsr4_row() || !play::has_fsr(self.root.layer.as_ref()) {
+        if !self.has_fsr4_row() {
             return;
         }
         let Ok((cat, files)) = self.options_ready(ui) else { return };
@@ -313,7 +314,8 @@ impl App {
         let upscaler = self.s.get("upscaler");
         let off = if !self.hw.as_ref().is_some_and(|h| system::fsr4(&h.gpu)) {
             Some("fsr4_model_card")
-        } else if upscaler == "game taa" || upscaler.starts_with("xess ") {
+        } else if upscaler == "game taa" || (upscaler.starts_with("xess ") && play::has_xess_sr(self.root.layer.as_ref())) {
+            // (XeSS without Intel's file runs as FSR: [`play::menu_choices`].)
             Some("why_fsr_only")
         } else if self.s.get("fsr_version") != "newest" {
             Some("why_fsr4_only")
@@ -322,6 +324,9 @@ impl App {
         };
         let note = off.map_or_else(|| (self.t("fsr4_model_note"), self.more_of("fsr4_model_note")), |why| (self.t(why), ""));
         ui.add_enabled_ui(off.is_none(), |ui| self.option_row(ui, &files, opt, Some(self.t("fsr4_model")), Some(note)));
+        if let Some(e) = &self.opts.error {
+            banner(ui, e, true);
+        }
     }
 
     /// Graphics' distance sliders: the game's own options, live while it runs.
@@ -467,8 +472,8 @@ mod tests {
         app.opts.cat = Some((app.lang, Some(options::parse(CATALOG).expect("a catalogue"))));
     }
 
-    /// FSR 4 Lite is on Graphics, under FSR's version, on AMD cards alone: written to F10's file when
-    /// picked, off with its reason where FSR 4 does not run, and not twice among F10's rows.
+    /// FSR 4 Lite is on Graphics, under FSR's version, on AMD cards alone: off with its reason where
+    /// FSR 4 does not run, a write that failed said under it, and not twice among F10's rows.
     #[test]
     fn fsr_4_lite_is_offered_under_fsrs_version_on_amd_cards() {
         let (dir, mut app) = folder("fsr4-lite");
@@ -496,6 +501,13 @@ mod tests {
         let shown = said(&mut app, "AMD Radeon RX 7800 XT");
         assert!(shown.contains(app.t("fsr4_model")) && shown.contains(app.t("fsr4_model_note")), "{shown}");
         assert!(said(&mut app, "AMD Radeon RX 5700 XT").contains(app.t("fsr4_model_card")));
+        app.opts.error = Some("not written here".to_owned());
+        assert!(said(&mut app, "AMD Radeon RX 7800 XT").contains("not written here"));
+        app.opts.error = None;
+        // XeSS chosen without Intel's file runs as FSR: the row is on.
+        app.s.set("upscaler", "xess quality");
+        assert!(said(&mut app, "AMD Radeon RX 7800 XT").contains(app.t("fsr4_model_note")));
+        app.s.set("upscaler", "fsr quality");
         app.s.set("fsr_version", "3.1");
         assert!(said(&mut app, "AMD Radeon RX 7800 XT").contains(app.t("why_fsr4_only")));
         app.s.set("upscaler", "game taa");
