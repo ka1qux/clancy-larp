@@ -4820,9 +4820,26 @@ fn owned_upload_whole(shadow: &Arc<Shadow>, why: Upload) {
     }
 }
 
+/// The bytes under the copy `shadow` go up again (`crate::uploadretry`), if
+/// it is still the copy of its range and, a buffer object's, still in its
+/// class; unless it is `once` (tried ahead of the submission its upload was
+/// for), nothing but uploads may have written it.
+pub(crate) fn upload_again(shadow: &std::sync::Weak<Shadow>, once: bool) {
+    let Some(shadow) = shadow.upgrade() else { return };
+    let held = buffers()
+        .range((shadow.start, 0)..=(shadow.start, usize::MAX))
+        .any(|(_, e)| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &shadow)));
+    if !held || shadow.uploaded.as_ref().is_some_and(|object| !object.in_class() || !once && !object.only_uploads_write()) {
+        return;
+    }
+    owned_upload(&shadow, if shadow.readback.is_some() { Upload::Readback } else { Upload::Written });
+}
+
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
-/// did not go up (counted; said once).
-fn no_upload(shadow: &Shadow) {
+/// did not go up (counted; said once), and are tried again
+/// (`crate::uploadretry`).
+fn no_upload(shadow: &Arc<Shadow>) {
+    crate::uploadretry::copy(shadow);
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {

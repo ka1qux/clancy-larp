@@ -489,7 +489,7 @@ fn feed_mapped_now() -> bool {
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
-/// up (said once).
+/// up (said once). An announcement's is made again (`crate::uploadretry`).
 fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
@@ -799,6 +799,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
+                crate::uploadretry::heap(a, end, event);
                 return;
             }
         }

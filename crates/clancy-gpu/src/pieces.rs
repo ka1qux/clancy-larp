@@ -768,6 +768,10 @@ type Cut = (ID3D12Resource, u64, *mut u8);
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
+    #[cfg(feature = "diagnostics")]
+    if crate::uploadretry::refuse() {
+        return None;
+    }
     let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
@@ -969,6 +973,63 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
+/// [`go_up`] again for bytes that found no upload memory
+/// (`crate::uploadretry`), if their piece is still there and no program was
+/// declared to write it. They are read and queued under the pieces' lock: a
+/// fill queued before holds no later bytes. A refill whatever it was first:
+/// lists sent since may read the piece. On the submitting thread, which does
+/// not wait for room: a submission would have to make it.
+pub(crate) fn go_up_again(unsent: crate::uploadretry::Unsent) {
+    let crate::uploadretry::Unsent { address, id, system, len, at } = unsent;
+    let mut made = None;
+    loop {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        let Some(to) = s
+            .pieces
+            .get(&address)
+            .filter(|p| p.id == id && !p.written)
+            .and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
+        else {
+            // (What was made is let go after the lock.)
+            drop(g);
+            return;
+        };
+        let ((buffer, offset, data), spare) = match s.cut(len as u64, made.take()) {
+            Ok(cut) => cut,
+            Err(want) => {
+                drop(g);
+                made = make_upload(want);
+                if made.is_none() {
+                    add(NO_UPLOAD, 1);
+                    crate::uploadretry::piece(unsent);
+                    return;
+                }
+                continue;
+            }
+        };
+        // SAFETY: the upload memory cut for these `len` bytes.
+        let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
+        if !read_system(system, into).0 {
+            add(UNREADABLE, 1);
+        }
+        s.bytes += len as u64;
+        s.copies.push(crate::host::CopyUp {
+            class: crate::host::CopyClass::Pieces,
+            to: to.0,
+            from: buffer,
+            offset,
+            at: to.1 + at,
+            len: len as u64,
+        });
+        s.refills = true;
+        HAS_COPIES.store(true, Ordering::Release);
+        drop(g);
+        drop(spare);
+        return;
+    }
+}
+
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then. `refill`: the piece's bytes were up before ([`filled`]).
@@ -982,6 +1043,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         release_room(state(), len as u64);
+        crate::uploadretry::piece(crate::uploadretry::Unsent { address, id, system, len, at });
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.

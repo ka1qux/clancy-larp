@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 312] = [
+const RUNTIME_ONLY: [&str; 314] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -224,6 +224,9 @@ const RUNTIME_ONLY: [&str; 312] = [
     // A creation refused for want of memory tried once more after letting go
     // of what is kept (`crate::oomretry`): what is kept, not how a pipeline is made.
     "CLANCY_OOM_RETRY",
+    // Uploads made again (`crate::uploadretry`): title memory's bytes, no program.
+    "CLANCY_UPLOAD_RETRY",
+    "CLANCY_UPLOAD_REFUSE",
     // How the medium performance panel is drawn (`crate::overlay::perf`): the
     // panel only.
     "CLANCY_PERF_OVERLAY_STYLE",

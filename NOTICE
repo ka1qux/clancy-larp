@@ -1467,6 +1467,11 @@ its Player container, unchanged, with the blob count files Clancy writes added
 and the author's game options (SettingsProfileSettings) left out. The save is
 game data from the author's own play; no licence names it.
 
+Uploads that found no memory made again (crates/clancy-gpu/src/uploadretry.rs,
+CLANCY_UPLOAD_RETRY): after the uploadretry.rs of Leila
+(https://github.com/tshadofr/Leila), by tshado, GPL-3.0-or-later (v2.2,
+commit 8c58ecf9f), written anew for this tree without its waits.
+
 Installed by the player in mods\vise (or by the launcher from its fixed list),
 not in Clancy's zip nor in this repository, and started by clancy from there
 (apps/clancy/src/script_host.rs, CLANCY_VISE): VISE

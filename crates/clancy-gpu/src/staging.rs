@@ -227,6 +227,10 @@ impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
+        #[cfg(feature = "diagnostics")]
+        if crate::uploadretry::refuse() {
+            return None;
+        }
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;

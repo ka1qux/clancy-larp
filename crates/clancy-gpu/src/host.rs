@@ -13389,6 +13389,8 @@ impl Host {
         if crate::ownedslab::clears_waiting() {
             self.slab_clears_send(this_submission);
         }
+        // Uploads that found no memory before: queued now with the others.
+        crate::uploadretry::again();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);

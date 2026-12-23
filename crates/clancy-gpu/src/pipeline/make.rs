@@ -1313,6 +1313,8 @@ pub(crate) struct SystemCommit {
     used: u64,
     limit: u64,
     growth: u64,
+    /// The PC's memory no program holds now.
+    free: u64,
 }
 
 impl SystemCommit {
@@ -1334,6 +1336,7 @@ impl SystemCommit {
             used: m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
             limit: m.ullTotalPageFile,
             growth: crate::pagefile::growth(m.ullTotalPhys, m.ullTotalPageFile),
+            free: m.ullAvailPhys,
         })
     }
 
@@ -4012,9 +4015,13 @@ impl Drop for Making<'_> {
 /// workers 0 and 1 always go on, so the hold always ends.
 const BRAKE_FROM: usize = 2;
 /// The brake holds workers from [`BRAKE_FROM`] on once Windows' commit
-/// headroom is under the first, until it is back at the second.
+/// headroom is under the first (or the free memory, [`BRAKE_FREE_LOW`]), until it is back at the second.
 const BRAKE_LOW: u64 = 4 << 30;
 const BRAKE_RESUME: u64 = 6 << 30;
+/// The same for the PC's free memory: with a large page file the commit goes
+/// on long after the memory is gone, and the compilers page each other out.
+const BRAKE_FREE_LOW: u64 = 1 << 30;
+const BRAKE_FREE_RESUME: u64 = 3 << 29;
 /// Out of the brake, the headroom is asked at one pipeline in this many.
 const BRAKE_STRIDE: u64 = 16;
 static BRAKE_CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -4028,16 +4035,18 @@ fn brakes(index: usize, holding: bool) -> bool {
     holding && index >= BRAKE_FROM
 }
 
-/// Whether the brake holds with `left` bytes of commit headroom, `braked`
-/// already or not: under [`BRAKE_LOW`] it begins, under [`BRAKE_RESUME`] it
-/// goes on.
-fn brake_holds(braked: bool, left: u64) -> bool {
-    left < if braked { BRAKE_RESUME } else { BRAKE_LOW }
+/// Whether the brake holds with `left` bytes of commit headroom and `free` of
+/// the PC's memory, `braked` already or not: under [`BRAKE_LOW`] or
+/// [`BRAKE_FREE_LOW`] it begins, under [`BRAKE_RESUME`] or
+/// [`BRAKE_FREE_RESUME`] it goes on.
+fn brake_holds(braked: bool, left: u64, free: u64) -> bool {
+    let (least, least_free) = if braked { (BRAKE_RESUME, BRAKE_FREE_RESUME) } else { (BRAKE_LOW, BRAKE_FREE_LOW) };
+    left < least || free < least_free
 }
 
 /// The commit brake: while the title is held at its menu for the first
 /// compilation, workers from [`BRAKE_FROM`] on wait here, before they take a
-/// pipeline, while Windows' commit headroom is low ([`brake_holds`]). Each
+/// pipeline, while Windows' commit headroom or the free memory is low ([`brake_holds`]). Each
 /// compiling worker adds about half a GB to the process, and the whole list
 /// made at once on a PC with many processors filled Windows' commit (the
 /// driver's compiler then fails with out of memory, or the process does).
@@ -4050,8 +4059,8 @@ fn wait_for_commit_headroom(index: usize) {
     if !braked && !BRAKE_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(BRAKE_STRIDE) {
         return;
     }
-    let Some(mut left) = SystemCommit::sample().map(|c| c.headroom()) else { return };
-    if !brake_holds(braked, left) {
+    let Some((mut left, mut free)) = SystemCommit::sample().map(|c| (c.headroom(), c.free)) else { return };
+    if !brake_holds(braked, left, free) {
         return;
     }
     BRAKED.store(true, Ordering::Relaxed);
@@ -4060,14 +4069,17 @@ fn wait_for_commit_headroom(index: usize) {
             headroom_mib = left >> 20,
             low_mib = BRAKE_LOW >> 20,
             resume_mib = BRAKE_RESUME >> 20,
-            "host pipeline workers: Windows commit headroom is low; only two workers compile until it is back"
+            free_mib = free >> 20,
+            free_low_mib = BRAKE_FREE_LOW >> 20,
+            free_resume_mib = BRAKE_FREE_RESUME >> 20,
+            "host pipeline workers: Windows commit headroom or the PC's free memory is low; only two workers compile until it is back"
         );
     }
     let began = Instant::now();
-    while brake_holds(true, left) && holding_input() {
+    while brake_holds(true, left, free) && holding_input() {
         std::thread::sleep(Duration::from_millis(100));
         match SystemCommit::sample() {
-            Some(c) => left = c.headroom(),
+            Some(c) => (left, free) = (c.headroom(), c.free),
             None => break,
         }
     }
@@ -5810,11 +5822,16 @@ mod tests {
         assert!(brakes(7, true));
         assert!(!brakes(7, false), "after the hold no worker is held");
         // Under 4 GiB it begins; it lets go only at 6 GiB.
-        assert!(brake_holds(false, BRAKE_LOW - 1));
-        assert!(!brake_holds(false, BRAKE_LOW));
-        assert!(brake_holds(true, BRAKE_LOW));
-        assert!(brake_holds(true, BRAKE_RESUME - 1));
-        assert!(!brake_holds(true, BRAKE_RESUME));
+        let free = BRAKE_FREE_RESUME;
+        assert!(brake_holds(false, BRAKE_LOW - 1, free));
+        assert!(!brake_holds(false, BRAKE_LOW, free));
+        assert!(brake_holds(true, BRAKE_LOW, free));
+        assert!(brake_holds(true, BRAKE_RESUME - 1, free));
+        assert!(!brake_holds(true, BRAKE_RESUME, free));
+        // So with the PC's free memory, whatever the page file leaves.
+        assert!(brake_holds(false, 64 << 30, BRAKE_FREE_LOW - 1));
+        assert!(!brake_holds(false, 64 << 30, BRAKE_FREE_LOW));
+        assert!(brake_holds(true, 64 << 30, BRAKE_FREE_RESUME - 1));
     }
 
     #[test]
@@ -5947,7 +5964,7 @@ mod tests {
 
     #[test]
     fn commit_headroom_saturates_at_zero() {
-        let commit = SystemCommit { used: 60 << 30, limit: 64 << 30, growth: 0 };
+        let commit = SystemCommit { used: 60 << 30, limit: 64 << 30, growth: 0, free: 8 << 30 };
         assert_eq!(commit.headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
         assert_eq!(over_limit.headroom(), 0);
