@@ -377,6 +377,87 @@ fn a_tree_of_shared_directories_is_bounded() {
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }
 
+/// A CUDA ELF header whose section table, `count` entries, is `shoff` bytes past its start.
+fn elf_header(shoff: u64, count: u16) -> [u8; 64] {
+    let mut h = [0u8; 64];
+    h[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    h[18..20].copy_from_slice(&190u16.to_le_bytes());
+    h[40..48].copy_from_slice(&shoff.to_le_bytes());
+    h[58..60].copy_from_slice(&64u16.to_le_bytes());
+    h[60..62].copy_from_slice(&count.to_le_bytes());
+    h
+}
+
+/// A section of no bytes whose name is `name` bytes into the names.
+fn elf_section(name: u32) -> [u8; 64] {
+    let mut s = [0u8; 64];
+    s[..4].copy_from_slice(&name.to_le_bytes());
+    s[4..8].copy_from_slice(&8u32.to_le_bytes());
+    s
+}
+
+/// One ELF of `count` sections, each with a name of its own; the first holds the names.
+fn whole_elf(count: u16) -> Vec<u8> {
+    let names: Vec<u8> = (0..count).flat_map(|i| format!(".text.{i:05}\0").into_bytes()).collect();
+    let mut elf = elf_header(64, count).to_vec();
+    for i in 0..u32::from(count) {
+        elf.extend_from_slice(&elf_section(i * 12));
+    }
+    elf[64 + 24..64 + 32].copy_from_slice(&(64 + 64 * u64::from(count)).to_le_bytes());
+    elf[64 + 32..64 + 40].copy_from_slice(&(names.len() as u64).to_le_bytes());
+    elf.extend_from_slice(&names);
+    elf
+}
+
+#[test]
+fn whole_cuda_elfs_pass_however_many() {
+    // Nothing but ELFs, end to end: the tightest a real file could be.
+    check_cuda_elfs(&whole_elf(300).repeat(200)).unwrap();
+    let mut cut = whole_elf(300);
+    cut.pop();
+    assert!(check_cuda_elfs(&cut).is_err());
+}
+
+#[test]
+fn forged_cuda_elfs_that_share_a_table_are_bounded() {
+    // 50,000 headers all naming one table of 65,535 sections: 3 billion sections in 7 MB.
+    const HEADERS: usize = 50_000;
+    let table = HEADERS * 64;
+    let names = table + 65_535 * 64;
+    let mut data = Vec::with_capacity(names + 64);
+    for i in 0..HEADERS {
+        data.extend_from_slice(&elf_header((table - i * 64) as u64, u16::MAX));
+    }
+    for _ in 0..u16::MAX {
+        data.extend_from_slice(&elf_section(0));
+    }
+    // The names are each header's own 64 bytes: the first ends at its first zero.
+    data[table + 32..table + 40].copy_from_slice(&64u64.to_le_bytes());
+    let started = std::time::Instant::now();
+    let err = check_cuda_elfs(&data).unwrap_err();
+    assert!(err.to_string().contains("larger than the file"), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn forged_cuda_elf_sections_that_share_a_name_are_bounded() {
+    // 65,535 sections all naming one name of 1 MB: 64 GB of names in 5 MB.
+    let (count, long) = (u16::MAX, 1usize << 20);
+    let mut data = elf_header(64, count).to_vec();
+    for _ in 0..count {
+        data.extend_from_slice(&elf_section(0));
+    }
+    let names = data.len() as u64;
+    data[64 + 24..64 + 32].copy_from_slice(&names.to_le_bytes());
+    data[64 + 32..64 + 40].copy_from_slice(&(long as u64 + 1).to_le_bytes());
+    data.resize(data.len() + long, b'a');
+    data.push(0);
+    let started = std::time::Instant::now();
+    let err = check_cuda_elfs(&data).unwrap_err();
+    assert!(err.to_string().contains("larger than the file"), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
 /// Every cut of a good DLL, and every one of its header bytes changed: an error, never a panic, and
 /// nothing taken by content.
 #[test]

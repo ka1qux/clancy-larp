@@ -391,8 +391,17 @@ fn parse_weights(data: &[u8]) -> Result<Vec<Record<'_>>> {
 }
 
 /// Checks the section tables of the CUDA ELF images in the DLL (a damaged DLL stops here).
+///
+/// In a real DLL each section header and each section name has bytes of its own, so all of them
+/// together are never larger than the file. A forged one can point many ELF headers at the same
+/// table, or many sections at the same name: past the file's size in bytes read, it is refused.
 fn check_cuda_elfs(data: &[u8]) -> Result<()> {
     let n = data.len() as u64;
+    let mut budget = n;
+    let mut spend = |bytes: u64| -> Result<()> {
+        budget = budget.checked_sub(bytes).map_or_else(|| fail("CUDA ELF sections larger than the file"), Ok)?;
+        Ok(())
+    };
     let mut start = 0u64;
     while start + 4 <= n {
         let Some(hit) = data[start as usize..].iter().position(|&b| b == 0x7f) else { break };
@@ -415,6 +424,7 @@ fn check_cuda_elfs(data: &[u8]) -> Result<()> {
         if entsize != 64 || strindex >= count {
             return fail("invalid CUDA ELF section table");
         }
+        spend(64 * u64::from(count))?;
         let mut table = Vec::with_capacity(usize::from(count));
         for i in 0..u64::from(count) {
             let o = add(add(start, shoff)?, 64 * i)?;
@@ -432,6 +442,7 @@ fn check_cuda_elfs(data: &[u8]) -> Result<()> {
             let Some(end) = strings[name..].iter().position(|&c| c == 0) else {
                 return fail("unterminated ELF section name");
             };
+            spend(end as u64)?;
             if strings[name..name + end].iter().any(|&c| c >= 0x80) {
                 return fail("ELF section name is not ASCII");
             }
@@ -986,7 +997,8 @@ fn build_with(dll: &[u8], network: Network, tables: &Tables) -> Result<Vec<u8>> 
 }
 
 /// The model file of `network` from the bytes of `nvngx_dlssnr.dll`, checked entry by entry
-/// (reached from outside through [`make_models`], which takes only the two pinned DLLs).
+/// (reached from outside through [`make_models`], which takes only the two pinned DLLs, and
+/// [`models_by_content`], which takes any file and checks the whole model against its pinned sum).
 pub(crate) fn build(dll: &[u8], network: Network) -> Result<Vec<u8>> {
     build_with(dll, network, &network.tables())
 }
