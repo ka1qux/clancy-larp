@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "clancy"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-core"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "anyhow",
  "thiserror 2.0.21",
@@ -328,14 +328,14 @@ dependencies = [
 
 [[package]]
 name = "clancy-formats"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "clancy-game"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "clancy-core",
  "clancy-formats",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-gpu"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-hle"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "blake3",
  "clancy-core",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-launcher"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "anyhow",
  "clancy-net",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-loader"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-net"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "anyhow",
  "windows-sys 0.61.2",
@@ -423,14 +423,14 @@ dependencies = [
 
 [[package]]
 name = "clancy-nrmodel"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "clancy-pe"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-pipeline"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-shader"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "blake3",
  "clancy-tracy",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-tracy"
-version = "2.1.0-test.1"
+version = "2.1.0-test.2"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
