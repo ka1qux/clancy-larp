@@ -7746,6 +7746,44 @@ impl State {
         crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
+    /// With frame generation under HDR10 output, right before the draw of
+    /// the title's final pass (`crate::hudless::HDR_FINAL`: one triangle
+    /// into a texture the title presents, reading the picture it encodes):
+    /// the same draw from the copy of that picture taken in front of the
+    /// interface composite, for the colour without the interface. Everything
+    /// is set; only copies, barriers and that one draw are recorded.
+    fn before_final_pass(&self, list: &HostList, from: u32, first_instance: u32) {
+        if self.depth != 0 {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if !crate::hudless::is_hdr_final(p) {
+            return;
+        }
+        // The picture it reads: its one texture view.
+        let mut input = None;
+        for stage in &p.stages {
+            for u in &stage.translated().used {
+                if let (RootType::Table, Some(Root::Table(table))) = (u.root, self.roots_ref(false).get(usize::from(u.slot)))
+                    && let Some(View::Shader(r, _)) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                    && crate::resource::host_copy_made(r as This).is_some()
+                {
+                    input = input.or(Some(r as This));
+                }
+            }
+        }
+        let Some(input) = input else { return };
+        crate::hudless::before_hdr_final(list, target as This, input, || {
+            // SAFETY: an open list with everything of this draw set.
+            unsafe { list.list.DrawInstanced(3, 1, from, first_instance) };
+        });
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -7794,6 +7832,11 @@ impl State {
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
+            }
+            // HDR10 output with frame generation: the final pass is drawn once
+            // more first, from the picture without the interface (`crate::hudless`).
+            if !rects && count == 3 && instances == 1 && crate::hudless::wanted() {
+                self.before_final_pass(list, from, first_instance);
             }
             // SAFETY: an open list with everything set.
             unsafe {

@@ -18714,7 +18714,7 @@ impl Host {
             // Reflex 2 Frame Warp (`CLANCY_REFLEX_WARP=1` or F10 toggle): runs via direct NGX
             // whenever frame generation is off (even if Streamline is loaded in standby).
             let prepared_warp = if crate::latewarp::active() && !crate::latewarp::fg_active() && !read_now {
-                crate::latewarp::prepare_frame(hudless, [own.0, own.1], format)
+                crate::latewarp::prepare_frame(hudless.take(), [own.0, own.1], format)
             } else {
                 None
             };
@@ -18858,7 +18858,11 @@ impl Host {
                 let _zone = clancy_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    // The colour without the interface, taken in front of the title's
+                    // interface composite, only where the interface is no plane of the
+                    // present (as `crate::dlssfg` takes it).
+                    let hudless = if laid.is_empty() { hudless.as_ref() } else { None };
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], hudless);
                 }
                 crate::xefg::before_present();
                 if reflex.is_active() {
