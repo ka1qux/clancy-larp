@@ -689,8 +689,9 @@ const RECIPES: &str = "created-pipelines.bin";
 const RECIPES_TAG: &[u8; 8] = b"VICPSOS1";
 /// The records of its end that are taken: those created in play, which come
 /// after the 83,000 of the title's loads and which a pipeline that stopped
-/// the picture is found among. Hashes of shaders and graphics state, about
-/// 600 bytes each and 15 in the zip; no shader, no path, no name of the PC's.
+/// the picture is found among, each listed the first time an install saw it.
+/// Hashes of shaders and the graphics state's values, about 600 bytes each
+/// and 15 in the zip; no shader, no path, no name of the PC's.
 const RECIPES_TAKEN: usize = 8000;
 /// The largest list read for them (50 MB with every pipeline of the title).
 const RECIPES_MAX: u64 = 256 << 20;
@@ -703,8 +704,8 @@ fn last_recipes(bytes: &[u8], most: usize) -> Option<Vec<u8>> {
     let mut at = 0;
     while let Some((len, rest)) = records[at..].split_first_chunk::<4>() {
         let len = u32::from_le_bytes(*len) as usize;
-        // A record a kill cut short ends the list.
-        if len > rest.len() {
+        // A record a kill cut short ends the list, and so does an empty one (a tail of zeros).
+        if len == 0 || len > rest.len() {
             break;
         }
         starts.push(at);
@@ -1363,13 +1364,15 @@ mod contents_tests {
 
     #[test]
     fn only_the_last_whole_recipes_are_taken() {
-        let list = recipes(&[b"one", b"", b"three", b"four"]);
+        let list = recipes(&[b"one", b"two", b"three", b"four"]);
         assert_eq!(last_recipes(&list, 2), Some(recipes(&[b"three", b"four"])));
-        assert_eq!(last_recipes(&list, 3), Some(recipes(&[b"", b"three", b"four"])));
+        assert_eq!(last_recipes(&list, 3), Some(recipes(&[b"two", b"three", b"four"])));
         assert_eq!(last_recipes(&list, 9), Some(list.clone()));
         // Cut short in the last record, and in its length.
         assert_eq!(last_recipes(&list[..list.len() - 1], 1), Some(recipes(&[b"three"])));
         assert_eq!(last_recipes(&list[..list.len() - 6], 1), Some(recipes(&[b"three"])));
+        // A tail of zeros is no record.
+        assert_eq!(last_recipes(&[list.as_slice(), &[0; 64]].concat(), 1), Some(recipes(&[b"four"])));
         assert_eq!(last_recipes(&recipes(&[]), 5), None);
         assert_eq!(last_recipes(b"another file", 5), None);
         assert_eq!(last_recipes(b"", 5), None);
