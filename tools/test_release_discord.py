@@ -10,6 +10,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 # Loaded by its path, so that it is found however the interpreter was started.
@@ -180,6 +181,36 @@ class Posts(unittest.TestCase):
         self.assertEqual((code, sent), (1, []))
         self.assertIn("::error::", said)
         self.assertNotIn("hook-secret", said)
+
+    def refused(self, answer: bytes) -> str:
+        def urlopen(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(answer))
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "release.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(release(), f)
+            said = io.StringIO()
+            env = {"DISCORD_RELEASE_WEBHOOK": "https://example.invalid/hook-secret"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.argv", ["release_discord.py", path]):
+                with mock.patch("urllib.request.urlopen", urlopen), contextlib.redirect_stdout(said):
+                    self.assertEqual(post.main(), 1)
+        self.assertNotIn("hook-secret", said.getvalue())
+        self.assertIn("HTTPError 400", said.getvalue())
+        return said.getvalue()
+
+    def test_a_refused_post_says_discords_number_and_not_its_words(self):
+        said = self.refused(b'{"message": "no: hook-secret", "code": 220003}')
+        self.assertIn("220003", said)
+        self.assertIn("not of a forum channel", said)
+
+    def test_a_refused_post_names_only_known_fields(self):
+        said = self.refused(b'{"code": 50035, "errors": {"embeds": {"0": "hook-secret"}, "hook-secret": 1}}')
+        self.assertIn("fields: embeds", said)
+
+    def test_an_answer_that_is_not_discords_is_not_printed(self):
+        for answer in (b"", b"hook-secret", b'["hook-secret"]', b'{"code": "hook-secret"}'):
+            self.refused(answer)
 
 
 if __name__ == "__main__":

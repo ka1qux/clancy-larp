@@ -25,6 +25,14 @@ import urllib.request
 MOST = 2500
 RED = 0xE53935
 GREEN = 0x2E7D32
+# The fields a post has: the only names of Discord's answer that are printed.
+FIELDS = ("thread_name", "content", "embeds", "allowed_mentions", "applied_tags")
+# Discord's numbers for a webhook that is not where this tool needs it.
+HINTS = {
+    10015: "the webhook was deleted",
+    220001: "the webhook is of a forum channel, which needs a post's title",
+    220003: "the webhook is not of a forum channel: move it to the testers' forum",
+}
 ISSUES = "https://github.com/ka1qux/clancy-larp/issues/new/choose"
 
 
@@ -133,6 +141,29 @@ def testers_message(release: dict, role: str) -> dict:
     }
 
 
+def refusal(error: Exception) -> str:
+    """What Discord's answer says is wrong: its own number and the names of the fields it
+    refused. Its sentences are left out, as an error's words may carry the webhook's address."""
+    try:
+        answer = json.loads(error.read())
+    except Exception:
+        return ""
+    if not isinstance(answer, dict):
+        return ""
+    said = []
+    code = answer.get("code")
+    if type(code) is int:
+        said.append(f"Discord's code {code}")
+        if code in HINTS:
+            said.append(HINTS[code])
+    # The fields: of `errors` (nested) or, in a webhook's shorter answer, the keys themselves.
+    fields = answer.get("errors") if isinstance(answer.get("errors"), dict) else answer
+    names = sorted(name for name in fields if name in FIELDS)
+    if names:
+        said.append("fields: " + ", ".join(names))
+    return "; ".join(said)
+
+
 def main() -> int:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     dry = "--dry-run" in sys.argv
@@ -179,7 +210,8 @@ def main() -> int:
     except Exception as error:
         # The kind of failure alone: an error's words may carry the webhook's address.
         code = getattr(error, "code", "")
-        print(f"::error::the {what} was not posted to Discord: {type(error).__name__} {code}".rstrip())
+        why = refusal(error)
+        print(f"::error::the {what} was not posted to Discord: {type(error).__name__} {code}".rstrip() + (f" ({why})" if why else ""))
         return 1
     return 0
 
