@@ -311,8 +311,13 @@ const KEEP_FOR_MS: u64 = 120_000;
 /// memory for a second ([`SECOND_KEPT`]).
 const KEPT: usize = 2;
 /// Whether a kind may keep a second empty heap, by where its heaps lie: the
-/// card's while its use is within the budget, the PC's without the low-RAM
-/// mode and with commit headroom. Set by the sweep once a second.
+/// card's while its use is within the budget, the PC's with commit headroom.
+/// Set by the sweep once a second.
+///
+/// Not by the low-RAM mode: with it on, which is every PC of 16 GB, the second
+/// went, and upload memory between three and four heaps let one go and made it
+/// again 10 to 25 times a minute (players' logs, cards of 8 GB, heaps of 64 MB).
+/// A heap made again within seconds saves no memory.
 static SECOND_KEPT: [AtomicBool; 2] = [const { AtomicBool::new(true) }; 2];
 
 fn second_kept(on_card: bool) -> &'static AtomicBool {
@@ -766,7 +771,7 @@ pub(crate) fn let_go_quiet_spares() {
     // (`tight` is the low-RAM mode's own; the commit's level is followed without it too.)
     let pc_tight = crate::lowram::tight() || crate::lowram::commit() != crate::lowram::Commit::Normal;
     second_kept(true).store(figures.is_some() && !over, Ordering::Relaxed);
-    second_kept(false).store(!low_ram && !pc_tight, Ordering::Relaxed);
+    second_kept(false).store(!pc_tight, Ordering::Relaxed);
     say_churn();
     for kind in [Kind::Card, Kind::CardTiles, Kind::Upload, Kind::ReadBack, Kind::Shared] {
         let on_card = kind.place() == crate::hostmem::Place::Card;
