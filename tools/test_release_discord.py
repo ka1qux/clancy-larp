@@ -88,6 +88,21 @@ class Posts(unittest.TestCase):
         self.assertEqual([e["description"] for e in payload["embeds"]], ["- Mais rápido.", "- Faster."])
         self.assertNotIn("hook-secret", said)
 
+    def test_the_news_of_a_test_builds_own_headings_are_posted(self):
+        body = (
+            "Português abaixo.\n\n## Clancy 2.1.0-test.1 (test build)\n\nFewer freezes.\n\n### How to test\nPlay.\n\n"
+            "## Clancy 2.1.0-test.1 (versão de teste)\n\nMenos travadas.\n"
+        )
+        _, _, sent = run(release("v2.1.0-test.1", body=body), BOTH)
+        said = [e["description"] for e in sent[0][1]["embeds"]]
+        self.assertEqual(said, ["Menos travadas.", "Fewer freezes."])
+
+    def test_a_tag_and_a_mark_that_disagree_are_posted_nowhere(self):
+        for data in (release("v2.1.0-test.1", prerelease=False), release("v2.1.0", prerelease=True)):
+            code, said, sent = run(data, BOTH)
+            self.assertEqual((code, sent), (0, []))
+            self.assertIn("::warning::", said)
+
     def test_the_labels_are_the_launchers(self):
         texts = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "apps", "clancy-launcher", "texts")
         content = post.testers_message(release("v2.1.0-test.1"), "")["content"]

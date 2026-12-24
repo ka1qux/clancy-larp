@@ -28,13 +28,14 @@ GREEN = 0x2E7D32
 ISSUES = "https://github.com/ka1qux/clancy-larp/issues/new/choose"
 
 
-def part(body: str, start: str) -> str:
-    """The notes from the heading that begins with `start` to the next heading of any level
-    (`## ...` or `### ...`), without the heading itself."""
+def part(body: str, start: str, end: str) -> str:
+    """The notes from the heading that begins with `start`, or that ends with `end` (a test
+    build's: "Clancy 2.1.0-test.1 (test build)"), to the next heading of any level (`## ...` or
+    `### ...`), without the heading itself."""
     lines = body.replace("\r\n", "\n").split("\n")
     out, inside = [], False
     for line in lines:
-        if line.startswith("## ") and line[3:].startswith(start):
+        if line.startswith("## ") and (line[3:].startswith(start) or line.rstrip().endswith(end)):
             inside = True
             continue
         if inside and re.match(r"#{2,3} ", line):
@@ -59,8 +60,8 @@ def news(version: str, release: dict) -> list:
     """The two embeds of what is new, Portuguese then English."""
     url = release["html_url"]
     body = release.get("body") or ""
-    english = part(body, "What's new") or "See the release notes on GitHub."
-    portuguese = part(body, "Novidades") or "Veja as notas da versão no GitHub."
+    english = part(body, "What's new", "(test build)") or "See the release notes on GitHub."
+    portuguese = part(body, "Novidades", "(versão de teste)") or "Veja as notas da versão no GitHub."
     return [
         {
             "title": f"Clancy {version}: o que há de novo",
@@ -139,6 +140,11 @@ def main() -> int:
         release = json.load(f)
     if release.get("draft"):
         print("a draft: not posted")
+        return 0
+    # A test build's tag has a suffix (v2.1.0-test.1), a release's has none. Where the tag and
+    # GitHub's mark disagree, one of them is a mistake: posted nowhere.
+    if ("-" in release["tag_name"]) != bool(release.get("prerelease")):
+        print(f"::warning::{release['tag_name']}: its tag and its pre-release mark disagree, so it was not posted to Discord")
         return 0
     if release.get("prerelease"):
         payload = testers_message(release, os.environ.get("DISCORD_TESTERS_ROLE", ""))
