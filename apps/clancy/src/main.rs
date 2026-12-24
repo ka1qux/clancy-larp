@@ -67,6 +67,7 @@ mod run;
 mod save_import;
 mod scene_queue;
 mod script_host;
+mod segment_heap;
 mod shader;
 mod shader_manifest;
 mod subrender;
@@ -112,32 +113,48 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// ms, p99 48.0 against 47.2), and the system heap 0.7 to 1.0 GB less
 /// committed memory and 0.1 to 0.2 GB less working set. Commit is what ran
 /// short on a 16 GB PC (issue #6).
+///
+/// Since 2.1 the system heap is a segment heap of the layer's own where
+/// Windows has one ([`segment_heap`], which says why); `CLANCY_ALLOCATOR=system`
+/// is the process's default heap, as before.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: Heap = Heap;
 
-/// The global allocator: the system heap, or mimalloc with
-/// `CLANCY_ALLOCATOR=mimalloc`. The choice is read once, at the first
+/// The global allocator: a segment heap, the process's own heap where there is
+/// none or with `CLANCY_ALLOCATOR=system`, or mimalloc with `=mimalloc`. The choice is read once, at the first
 /// allocation, before any other thread runs, without allocating
-/// ([`system_heap`]), and never changes after: every block is freed by the
+/// ([`allocator`]), and never changes after: every block is freed by the
 /// allocator that gave it.
 struct Heap;
 
-/// 0 not read yet, 1 mimalloc, 2 the system heap.
+/// 0 not read yet, else an [`Allocator`].
 static HEAP_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Whether the system heap is the allocator: unless `CLANCY_ALLOCATOR` is
-/// `mimalloc` (any case).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Allocator {
+    Mimalloc = 1,
+    /// The process's default heap.
+    System = 2,
+    Segment = 3,
+}
+
+/// The allocator of the process's life: as asked, a segment heap unless
+/// asked otherwise, the process's own where Windows gives none.
 #[inline]
-pub(crate) fn system_heap() -> bool {
+pub(crate) fn allocator() -> Allocator {
     use std::sync::atomic::Ordering;
-    match HEAP_CHOICE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
+    match HEAP_CHOICE.load(Ordering::Acquire) {
+        1 => Allocator::Mimalloc,
+        2 => Allocator::System,
+        3 => Allocator::Segment,
         _ => {
-            let system = allocator_asked_is_system();
-            HEAP_CHOICE.store(if system { 2 } else { 1 }, Ordering::Relaxed);
-            system
+            let chosen = match allocator_asked() {
+                Allocator::Segment if !segment_heap::begin() => Allocator::System,
+                asked => asked,
+            };
+            HEAP_CHOICE.store(chosen as u8, Ordering::Release);
+            chosen
         }
     }
 }
@@ -145,7 +162,7 @@ pub(crate) fn system_heap() -> bool {
 /// `CLANCY_ALLOCATOR` read into a buffer on the stack (no allocation: this
 /// runs inside the allocator).
 #[cold]
-fn allocator_asked_is_system() -> bool {
+fn allocator_asked() -> Allocator {
     const NAME: [u16; 17] = {
         let bytes = b"CLANCY_ALLOCATOR\0";
         let mut name = [0u16; 17];
@@ -165,25 +182,38 @@ fn allocator_asked_is_system() -> bool {
             value.len() as u32,
         )
     } as usize;
-    !is_mimalloc_word(value.get(..len).unwrap_or(&[]))
+    allocator_of_word(value.get(..len).unwrap_or(&[]))
 }
 
-/// Whether a UTF-16 value is `mimalloc` (any case, spaces around ignored).
-fn is_mimalloc_word(value: &[u16]) -> bool {
+/// The allocator a UTF-16 value names (any case, spaces around ignored); another word is none asked.
+fn allocator_of_word(value: &[u16]) -> Allocator {
     let space = |c: &u16| *c == u16::from(b' ') || *c == u16::from(b'\t');
     let start = value.iter().position(|c| !space(c)).unwrap_or(value.len());
     let end = value.iter().rposition(|c| !space(c)).map_or(start, |e| e + 1);
     let word = &value[start..end.max(start)];
-    word.len() == 8 && word.iter().zip(b"mimalloc").all(|(&c, &w)| c < 128 && (c as u8).to_ascii_lowercase() == w)
+    let is = |name: &[u8]| word.len() == name.len() && word.iter().zip(name).all(|(&c, &w)| c < 128 && (c as u8).to_ascii_lowercase() == w);
+    if is(b"mimalloc") {
+        Allocator::Mimalloc
+    } else if is(b"system") {
+        Allocator::System
+    } else {
+        Allocator::Segment
+    }
 }
 
 // SAFETY: each call goes whole to one allocator, the same for the process's
-// life ([`system_heap`]), which upholds `GlobalAlloc`'s contract itself.
+// life ([`allocator`]), which upholds `GlobalAlloc`'s contract itself.
 unsafe impl std::alloc::GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: as the caller's.
-        let at = unsafe { if system_heap() { std::alloc::System.alloc(layout) } else { mimalloc::MiMalloc.alloc(layout) } };
+        let at = unsafe {
+            match allocator() {
+                Allocator::Segment => segment_heap::alloc(layout, false),
+                Allocator::System => std::alloc::System.alloc(layout),
+                Allocator::Mimalloc => mimalloc::MiMalloc.alloc(layout),
+            }
+        };
         refused_if_null(at, layout.size())
     }
 
@@ -191,10 +221,10 @@ unsafe impl std::alloc::GlobalAlloc for Heap {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: as the caller's.
         let at = unsafe {
-            if system_heap() {
-                std::alloc::System.alloc_zeroed(layout)
-            } else {
-                mimalloc::MiMalloc.alloc_zeroed(layout)
+            match allocator() {
+                Allocator::Segment => segment_heap::alloc(layout, true),
+                Allocator::System => std::alloc::System.alloc_zeroed(layout),
+                Allocator::Mimalloc => mimalloc::MiMalloc.alloc_zeroed(layout),
             }
         };
         refused_if_null(at, layout.size())
@@ -204,10 +234,10 @@ unsafe impl std::alloc::GlobalAlloc for Heap {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
         // SAFETY: as the caller's; given by the same allocator.
         unsafe {
-            if system_heap() {
-                std::alloc::System.dealloc(ptr, layout);
-            } else {
-                mimalloc::MiMalloc.dealloc(ptr, layout);
+            match allocator() {
+                Allocator::Segment => segment_heap::dealloc(ptr, layout),
+                Allocator::System => std::alloc::System.dealloc(ptr, layout),
+                Allocator::Mimalloc => mimalloc::MiMalloc.dealloc(ptr, layout),
             }
         }
     }
@@ -216,10 +246,10 @@ unsafe impl std::alloc::GlobalAlloc for Heap {
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
         // SAFETY: as the caller's; given by the same allocator.
         let at = unsafe {
-            if system_heap() {
-                std::alloc::System.realloc(ptr, layout, new_size)
-            } else {
-                mimalloc::MiMalloc.realloc(ptr, layout, new_size)
+            match allocator() {
+                Allocator::Segment => segment_heap::realloc(ptr, layout, new_size),
+                Allocator::System => std::alloc::System.realloc(ptr, layout, new_size),
+                Allocator::Mimalloc => mimalloc::MiMalloc.realloc(ptr, layout, new_size),
             }
         };
         refused_if_null(at, new_size)
@@ -245,7 +275,7 @@ fn refused(size: usize) {
 
 #[cfg(test)]
 mod heap_tests {
-    use super::is_mimalloc_word;
+    use super::{Allocator, allocator_of_word};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -265,12 +295,15 @@ mod heap_tests {
     }
 
     #[test]
-    fn only_the_word_mimalloc_picks_mimalloc() {
-        for v in ["mimalloc", "MiMalloc", " MIMALLOC ", "\tmimalloc"] {
-            assert!(is_mimalloc_word(&wide(v)), "{v:?}");
-        }
-        for v in ["", "system", "mimallocs", "mi", "1", "  "] {
-            assert!(!is_mimalloc_word(&wide(v)), "{v:?}");
+    fn a_word_picks_its_allocator_and_any_other_the_default() {
+        for (allocator, words) in [
+            (Allocator::Mimalloc, &["mimalloc", "MiMalloc", " MIMALLOC ", "\tmimalloc"][..]),
+            (Allocator::System, &["system", " System "]),
+            (Allocator::Segment, &["", "segment", "mimallocs", "mi", "1", "  "]),
+        ] {
+            for v in words {
+                assert_eq!(allocator_of_word(&wide(v)), allocator, "{v:?}");
+            }
         }
     }
 }
@@ -739,7 +772,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 /// mimalloc's own variable, wins when set. Nothing with the system heap.
 /// What it was set to, for the start-up line ([`purge_delay_set`]).
 fn tune_mimalloc() -> Option<i64> {
-    if system_heap() || std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+    if allocator() != Allocator::Mimalloc || std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
         return None;
     }
     let ms = purge_delay_asked(std::env::var("CLANCY_MIMALLOC_PURGE_DELAY").ok().as_deref())?;

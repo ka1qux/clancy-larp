@@ -46,13 +46,13 @@ pub fn run(
             tracing::warn!("reflections: the global illumination's preset table is not the expected one, left as it is");
         }
     }
-    if crate::system_heap() {
-        println!("allocator      the system heap (CLANCY_ALLOCATOR=mimalloc for mimalloc)");
-    } else {
-        match crate::purge_delay_set() {
+    match crate::allocator() {
+        crate::Allocator::Segment => println!("allocator      a segment heap (CLANCY_ALLOCATOR=system for the process's own)"),
+        crate::Allocator::System => println!("allocator      the process's own heap (CLANCY_ALLOCATOR=system, or no segment heap here)"),
+        crate::Allocator::Mimalloc => match crate::purge_delay_set() {
             Some(ms) => println!("allocator      mimalloc (CLANCY_ALLOCATOR), freed pages given back after {ms} ms (CLANCY_MIMALLOC_PURGE_DELAY)"),
             None => println!("allocator      mimalloc (CLANCY_ALLOCATOR), its own purge delay"),
-        }
+        },
     }
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
