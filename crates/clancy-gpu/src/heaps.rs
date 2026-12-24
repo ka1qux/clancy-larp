@@ -311,7 +311,7 @@ const KEEP_FOR_MS: u64 = 120_000;
 /// memory for a second ([`SECOND_KEPT`]).
 const KEPT: usize = 2;
 /// Whether a kind may keep a second empty heap, by where its heaps lie: the
-/// card's while its use is within the budget, the PC's with commit headroom.
+/// card's while its use is within the budget, the PC's by [`pc_keeps_second`].
 /// Set by the sweep once a second.
 ///
 /// Not by the low-RAM mode: with it on, which is every PC of 16 GB, the second
@@ -319,6 +319,13 @@ const KEPT: usize = 2;
 /// again 10 to 25 times a minute (players' logs, cards of 8 GB, heaps of 64 MB).
 /// A heap made again within seconds saves no memory.
 static SECOND_KEPT: [AtomicBool; 2] = [const { AtomicBool::new(true) }; 2];
+
+/// Whether the PC has memory for a kind's second empty heap: Windows' commit is
+/// not `tight`, and what `crate::lowram::memory_pressure` reads is not critical
+/// (2: the physical memory running out counts there too).
+fn pc_keeps_second(tight: bool, pressure: u8) -> bool {
+    !tight && pressure < 2
+}
 
 fn second_kept(on_card: bool) -> &'static AtomicBool {
     &SECOND_KEPT[usize::from(on_card)]
@@ -771,7 +778,7 @@ pub(crate) fn let_go_quiet_spares() {
     // (`tight` is the low-RAM mode's own; the commit's level is followed without it too.)
     let pc_tight = crate::lowram::tight() || crate::lowram::commit() != crate::lowram::Commit::Normal;
     second_kept(true).store(figures.is_some() && !over, Ordering::Relaxed);
-    second_kept(false).store(!pc_tight, Ordering::Relaxed);
+    second_kept(false).store(pc_keeps_second(pc_tight, crate::lowram::memory_pressure()), Ordering::Relaxed);
     say_churn();
     for kind in [Kind::Card, Kind::CardTiles, Kind::Upload, Kind::ReadBack, Kind::Shared] {
         let on_card = kind.place() == crate::hostmem::Place::Card;
@@ -1179,7 +1186,8 @@ mod size_tests {
 #[cfg(test)]
 mod spare_tests {
     use super::{
-        Churn, Gone, KEEP_FOR_MS, KEPT, Kind, QUIET_SWEEPS, REMADE_WITHIN_MS, after_sweep, empties_held, may_go, spare_may_go, sweeps_to_go,
+        Churn, Gone, KEEP_FOR_MS, KEPT, Kind, QUIET_SWEEPS, REMADE_WITHIN_MS, after_sweep, empties_held, may_go, pc_keeps_second, spare_may_go,
+        sweeps_to_go,
     };
 
     #[test]
@@ -1208,6 +1216,14 @@ mod spare_tests {
         assert_eq!(empties_held(true, false), 1);
         assert_eq!(empties_held(false, true), 1);
         assert_eq!(empties_held(false, false), 1);
+    }
+
+    #[test]
+    fn the_pc_keeps_a_second_heap_until_its_memory_is_critical_or_its_commit_tight() {
+        // (The low-RAM mode is not asked: it is on in every PC of 16 GB.)
+        assert!(pc_keeps_second(false, 0) && pc_keeps_second(false, 1));
+        assert!(!pc_keeps_second(false, 2));
+        assert!(!pc_keeps_second(true, 0) && !pc_keeps_second(true, 1));
     }
 
     #[test]
