@@ -146,6 +146,14 @@ def main() -> int:
     if ("-" in release["tag_name"]) != bool(release.get("prerelease")):
         print(f"::warning::{release['tag_name']}: its tag and its pre-release mark disagree, so it was not posted to Discord")
         return 0
+    # The notes of a test build under a release's tag and mark: the same mistake.
+    test_notes = any(
+        line.startswith("## ") and line.rstrip().endswith(("(test build)", "(versão de teste)"))
+        for line in (release.get("body") or "").splitlines()
+    )
+    if test_notes and not release.get("prerelease"):
+        print(f"::warning::{release['tag_name']}: a test build's notes on a release, so it was not posted to Discord")
+        return 0
     if release.get("prerelease"):
         payload = testers_message(release, os.environ.get("DISCORD_TESTERS_ROLE", ""))
         secret, what = "DISCORD_TESTERS_WEBHOOK", "test build"

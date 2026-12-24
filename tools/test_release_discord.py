@@ -103,6 +103,13 @@ class Posts(unittest.TestCase):
             self.assertEqual((code, sent), (0, []))
             self.assertIn("::warning::", said)
 
+    def test_a_test_builds_notes_on_a_release_are_posted_nowhere(self):
+        for heading in ("Clancy 2.1.0 (test build)", "Clancy 2.1.0 (versão de teste)"):
+            data = release("v2.1.0", prerelease=False, body=f"## {heading}\n\nFewer freezes.\n")
+            code, said, sent = run(data, BOTH)
+            self.assertEqual((code, sent), (0, []))
+            self.assertIn("::warning::", said)
+
     def test_the_labels_are_the_launchers(self):
         texts = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "apps", "clancy-launcher", "texts")
         content = post.testers_message(release("v2.1.0-test.1"), "")["content"]
