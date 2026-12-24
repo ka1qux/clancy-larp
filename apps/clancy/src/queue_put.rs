@@ -15,12 +15,21 @@
 //!
 //! With the switch, that wait (`mov eax, edi; lock cmpxchg [rsi+14h], dx;
 //! jne`, ten bytes) is a call of ours that does the same exchange, spinning
-//! with a pause at first, then yielding the core, then sleeping 1 ms a turn,
-//! so that the thread ahead gets a core. The places, the order and the
-//! entries are the title's; a put that does not wait is as fast as before.
+//! with a pause at first, then yielding the core, then sleeping until the
+//! thread that opens the place before wakes it ([`Beds`]), so that the thread
+//! ahead gets a core. The places, the order and the entries are the title's;
+//! a put that does not wait is as fast as before.
+//!
+//! Until 2.1 a sleeping turn was 1 ms by the clock. The places open one at a
+//! time, so with several threads queued each opening can cost up to 1 ms, and
+//! while puts keep coming the next finds the queue still held and sleeps as
+//! well. Players' stacks (24/12) show up to eight of the title's workers
+//! asleep here in frames of over 100 ms, with its main thread waiting.
 
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
+
+use windows_sys::Win32::System::Threading::{WaitOnAddress, WakeByAddressAll};
 
 /// BLAKE3 of build 1.0.2.1's image, the only build the offsets below describe.
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -43,6 +52,60 @@ const FULL_TEST_BYTES: [u8; 10] = [0x0F, 0xB7, 0x46, 0x10, 0x66, 0x39, 0xD0, 0x7
 /// Turns spun with a pause, then turns yielded, before a turn sleeps.
 const SPINS: u32 = 64;
 const YIELDS: u32 = 16;
+
+/// The longest a sleeping turn lasts without being woken (ms): only a bound,
+/// for a counter moved by code other than the put's.
+const BED_MS: u32 = 2;
+
+/// One place threads sleep in until the place they wait for opens.
+#[repr(align(64))]
+struct Bed {
+    /// Changed by each waking; what a sleeper's `WaitOnAddress` compares.
+    call: AtomicU32,
+    /// Threads in it or about to be.
+    in_it: AtomicU32,
+}
+
+/// Where the waiting threads sleep, by queue and place: whoever opens a place
+/// wakes only the thread whose turn it is (and any that shares its bed, which
+/// looks again and goes back).
+struct Beds([Bed; 256]);
+
+static BEDS: Beds = Beds([const { Bed { call: AtomicU32::new(0), in_it: AtomicU32::new(0) } }; 256]);
+
+impl Beds {
+    fn of(&self, counter: usize, place: u16) -> &Bed {
+        // The low bits of the place keep neighbours apart; the queue's address only
+        // moves where its places begin.
+        let queue = (counter >> 4) ^ (counter >> 12);
+        &self.0[queue.wrapping_add(usize::from(place)) % self.0.len()]
+    }
+
+    /// Sleeps until the place `mine` of `counter` is woken for, unless it is open already.
+    /// `most` (ms) bounds it.
+    fn sleep(&self, counter: &AtomicU16, mine: u16, most: u32) {
+        let bed = self.of(counter.as_ptr() as usize, mine);
+        // In the bed before the counter is read again, both in the one order of `SeqCst`:
+        // an opener either sees this thread in it or was seen by the read.
+        bed.in_it.fetch_add(1, Ordering::SeqCst);
+        let call = bed.call.load(Ordering::SeqCst);
+        if counter.load(Ordering::SeqCst) != mine {
+            // SAFETY: both addresses are of live 4-byte values; the call only reads them.
+            unsafe { WaitOnAddress(bed.call.as_ptr().cast(), (&raw const call).cast(), size_of::<u32>(), most) };
+        }
+        bed.in_it.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Wakes who waits for `place` of `counter`, just opened.
+    fn wake(&self, counter: &AtomicU16, place: u16) {
+        let bed = self.of(counter.as_ptr() as usize, place);
+        if bed.in_it.load(Ordering::SeqCst) != 0 {
+            bed.call.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: the address of a static.
+            unsafe { WakeByAddressAll(bed.call.as_ptr().cast()) };
+        }
+    }
+}
 
 /// Waits that slept, and the longest wait of those (us).
 static SLEPT: AtomicU64 = AtomicU64::new(0);
@@ -90,9 +153,10 @@ extern "system" fn open_in_turn(counter: usize, mine: u32, next: u32) {
         |p| match p {
             Pause::Spin => std::hint::spin_loop(),
             Pause::Yield => std::thread::yield_now(),
-            Pause::Sleep => std::thread::sleep(Duration::from_millis(1)),
+            Pause::Sleep => BEDS.sleep(counter, mine, BED_MS),
         },
     );
+    BEDS.wake(counter, next);
     if turns > SPINS + YIELDS {
         let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         let n = SLEPT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -191,6 +255,88 @@ mod tests {
             }
         });
         assert_eq!(open.load(Ordering::SeqCst), 4000);
+    }
+
+    /// Puts of `threads` threads, `each` apiece with a little work between, through
+    /// `open`; how long they took all together.
+    fn puts(threads: usize, each: usize, open: impl Fn(&AtomicU16, u16, u16) + Sync) -> std::time::Duration {
+        let (taken, opened) = (AtomicU16::new(0), AtomicU16::new(0));
+        let began = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let (taken, opened, open) = (&taken, &opened, &open);
+                s.spawn(move || {
+                    for i in 0..each {
+                        let mine = taken.fetch_add(1, Ordering::SeqCst);
+                        // The entry's own code between the two counters: longer now and then.
+                        for _ in 0..if (i + t) % 16 == 0 { 20_000 } else { 200 } {
+                            std::hint::spin_loop();
+                        }
+                        open(opened, mine, mine.wrapping_add(1));
+                    }
+                });
+            }
+        });
+        assert_eq!(opened.load(Ordering::SeqCst), (threads * each) as u16);
+        began.elapsed()
+    }
+
+    #[test]
+    fn a_sleeper_is_woken_by_the_opening_and_not_by_the_clock() {
+        // Eight threads in a chain, each asleep until the one before opens its place,
+        // with a bound of a minute: only the waking can end it sooner.
+        const MOST_MS: u32 = 60_000;
+        let beds = Beds([const { Bed { call: AtomicU32::new(0), in_it: AtomicU32::new(0) } }; 256]);
+        let counter = AtomicU16::new(u16::MAX);
+        let began = Instant::now();
+        std::thread::scope(|s| {
+            for mine in 0..8u16 {
+                let (beds, counter) = (&beds, &counter);
+                s.spawn(move || {
+                    while counter.compare_exchange(mine, mine + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                        beds.sleep(counter, mine, MOST_MS);
+                    }
+                    beds.wake(counter, mine + 1);
+                });
+            }
+            while beds.0.iter().map(|b| b.in_it.load(Ordering::SeqCst)).sum::<u32>() < 8 {
+                std::thread::yield_now();
+            }
+            counter.store(0, Ordering::SeqCst);
+            beds.wake(&counter, 0);
+        });
+        assert_eq!(counter.load(Ordering::SeqCst), 8);
+        assert!(began.elapsed().as_millis() < u128::from(MOST_MS) / 2, "{:?}", began.elapsed());
+        assert!(beds.0.iter().all(|b| b.in_it.load(Ordering::SeqCst) == 0));
+    }
+
+    #[test]
+    #[ignore = "measures: the game's spin, a turn of 1 ms and the waking, side by side"]
+    fn how_long_queued_puts_take() {
+        let exchange = |c: &AtomicU16, a: u16, b: u16| c.compare_exchange(a, b, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        for threads in [2, 4, 8, 12] {
+            let mut took = [Vec::new(), Vec::new(), Vec::new()];
+            for _ in 0..5 {
+                took[0].push(puts(threads, 100, |c, a, b| while !exchange(c, a, b) {}));
+                took[1].push(puts(threads, 100, |c, a, b| {
+                    in_turn(
+                        || exchange(c, a, b),
+                        |p| match p {
+                            Pause::Spin => std::hint::spin_loop(),
+                            Pause::Yield => std::thread::yield_now(),
+                            Pause::Sleep => std::thread::sleep(std::time::Duration::from_millis(1)),
+                        },
+                    );
+                }));
+                took[2].push(puts(threads, 100, |c, a, b| open_in_turn(c.as_ptr() as usize, u32::from(a), u32::from(b))));
+            }
+            let mid = |v: &mut Vec<std::time::Duration>| {
+                v.sort();
+                (v[v.len() / 2].as_secs_f64() * 1000.0, v[v.len() - 1].as_secs_f64() * 1000.0)
+            };
+            let [a, b, c] = took.each_mut().map(mid);
+            println!("{threads:2} threads, 100 puts each: spin {:.1} (worst {:.1}) ms, 1 ms a turn {:.1} ({:.1}) ms, woken {:.1} ({:.1}) ms", a.0, a.1, b.0, b.1, c.0, c.1);
+        }
     }
 
     #[test]
