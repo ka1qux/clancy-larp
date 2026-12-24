@@ -989,7 +989,7 @@ const KNOWN_DRAWN: &str = include_str!("known-drawn.txt");
 /// format: another graphics state of materials it created at its load, with no
 /// shader of their own. A new install listed none of them, so each was compiled
 /// by the driver as the title created and drew it at once: a frame of 0.8 to
-/// 2.1 s each on AMD. Merged from the lists of ten installs. Only hashes of
+/// 2.1 s each on AMD. Merged from the lists of the installs seen. Only hashes of
 /// shaders and state: the containers are the player's own ([`SHADERS_FILE`]),
 /// and a record naming one not stored there yet waits for a later start.
 const KNOWN_VARIANTS: &[u8] = include_bytes!("known-variants.bin");
