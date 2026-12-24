@@ -1,4 +1,4 @@
-# supporters of Clancy, by amount; updated 2026-12-24T05:13Z
+# supporters of Clancy, by amount; updated 2026-12-24T18:06Z
 27329	Gilberto Tomás	
 14700	mjkenjoyer	tá salvando nós com pc de pobre <3
 10000	Lucas Rezende	
@@ -32,6 +32,7 @@
 2100	Leozero	
 2100	lisbiel	Pra ajudar a pagar o Claude paizão, otimiza aí pra 6GB de V…
 2100	Maylin	Vim do seu launcher clancy, muito obrigado pelo seu projeto…
+2100	pedrinpitbull	
 2100	ZORINTKS	obrigado, graças ao seu port, eu com um pc modesto to jogan…
 2000	INSTADANIELMETROON	RX7600 R55600 GT 32 DE RAM 23 QUADRO FSR QUALIDADE 1920X108…
 2000	Josadack	
