@@ -12,7 +12,8 @@ name = "clancy-launcher"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "wgpu_no_default_features", "default_fonts"] }
+# "clipboard": without it copy and paste stay inside the window, and Windows never sees them.
+eframe = { version = "0.38", default-features = false, features = ["glow", "wgpu_no_default_features", "default_fonts", "clipboard"] }
 wgpu = { version = "30", default-features = false, features = ["dx12"] }
 anyhow.workspace = true
 clancy-net.workspace = true
