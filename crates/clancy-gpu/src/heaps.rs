@@ -57,7 +57,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -307,10 +307,17 @@ const REMADE_WITHIN_MS: u64 = 30_000;
 /// How long a kind keeps its empty heaps after that; again from the next
 /// one remade.
 const KEEP_FOR_MS: u64 = 120_000;
-/// The empty heaps a kind in the PC's memory keeps meanwhile (one
-/// otherwise). The card's kinds keep one either way: its memory is what a
-/// full card is short of.
-const KEPT_IN_PC: usize = 2;
+/// The empty heaps a kind keeps meanwhile, one otherwise, where there is
+/// memory for a second ([`SECOND_KEPT`]).
+const KEPT: usize = 2;
+/// Whether a kind may keep a second empty heap, by where its heaps lie: the
+/// card's while its use is within the budget, the PC's without the low-RAM
+/// mode and with commit headroom. Set by the sweep once a second.
+static SECOND_KEPT: [AtomicBool; 2] = [const { AtomicBool::new(true) }; 2];
+
+fn second_kept(on_card: bool) -> &'static AtomicBool {
+    &SECOND_KEPT[usize::from(on_card)]
+}
 
 /// Whether heaps that were remade are kept: `CLANCY_HEAP_KEEP`, on unless
 /// set to an off word.
@@ -328,7 +335,8 @@ fn keeps_remade() -> bool {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Churn {
     made: u64,
-    released: u64,
+    /// By [`Gone`].
+    released: [u64; 3],
     /// Of `made`, those within [`REMADE_WITHIN_MS`] of a release.
     remade: u64,
     /// The last release; `None` before the first.
@@ -336,8 +344,19 @@ struct Churn {
     keep_until: u64,
 }
 
+/// Why a heap went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    /// Emptied while the kind held its empties already ([`put_back`]).
+    Second = 0,
+    /// Quiet for a while ([`let_go_quiet_spares`]).
+    Quiet = 1,
+    /// Memory was asked for ([`let_go_empty_now`], [`let_go_empty_card_spares`]).
+    Asked = 2,
+}
+
 impl Churn {
-    const NEW: Churn = Churn { made: 0, released: 0, remade: 0, last_release: None, keep_until: 0 };
+    const NEW: Churn = Churn { made: 0, released: [0; 3], remade: 0, last_release: None, keep_until: 0 };
 
     fn made(&mut self, now: u64) {
         self.made += 1;
@@ -347,8 +366,8 @@ impl Churn {
         }
     }
 
-    fn released(&mut self, now: u64) {
-        self.released += 1;
+    fn released(&mut self, now: u64, why: Gone) {
+        self.released[why as usize] += 1;
         self.last_release = Some(now);
     }
 
@@ -358,9 +377,17 @@ impl Churn {
     }
 }
 
-/// The empty heaps a kind holds on to where one of its heaps empties.
-fn empties_held(on_card: bool, keeps: bool) -> usize {
-    if keeps && !on_card { KEPT_IN_PC } else { 1 }
+/// The empty heaps a kind holds on to.
+fn empties_held(keeps: bool, second: bool) -> usize {
+    if keeps && second { KEPT } else { 1 }
+}
+
+/// Whether an empty heap of a kind may go at a sweep: a kind that `keeps`
+/// lets go of what it has past the `held` ones; another its quiet spare by
+/// the sweep's own rule (`goes`), and what it kept past one while it did
+/// (`has_kept`, false with the switch off).
+fn may_go(goes: bool, has_kept: bool, keeps: bool, empties: usize, held: usize) -> bool {
+    if keeps { empties > held } else { goes || (has_kept && empties > 1) }
 }
 
 struct Pool {
@@ -654,10 +681,10 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) {
             let now = crate::host::now_ms();
             let on_card = kind == Kind::Card as usize || kind == Kind::CardTiles as usize;
-            let held = empties_held(on_card, pool.churn.keeps(keep, now));
+            let held = empties_held(pool.churn.keeps(keep, now), second_kept(on_card).load(Ordering::Relaxed));
             let empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
             if empty > held {
-                pool.churn.released(now);
+                pool.churn.released(now, Gone::Second);
                 pool.heaps[heap].take()
             } else {
                 None
@@ -724,10 +751,10 @@ fn quiet_spares_go() -> bool {
 /// (upload, read-back, shared) are swept too, and their quiet spare goes
 /// whatever the card's use: what it holds is committed memory of the PC's,
 /// up to a heap of each kind. Off, they are not swept, as before.
+///
+/// A kind whose heaps were remade ([`Churn`]) keeps its empty ones past all
+/// this, up to [`empties_held`]; what it kept past one goes here afterwards.
 pub(crate) fn let_go_quiet_spares() {
-    if !quiet_spares_go() {
-        return;
-    }
     let figures = crate::cardmem::figures();
     let tight = figures.is_some_and(|f| f.used >= f.target());
     let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.budget);
@@ -735,32 +762,39 @@ pub(crate) fn let_go_quiet_spares() {
     let low_ram = crate::lowram::on();
     let keep = keeps_remade();
     let now = crate::host::now_ms();
+    let trims = quiet_spares_go();
+    let pc_tight = crate::lowram::tight();
+    second_kept(true).store(!over, Ordering::Relaxed);
+    second_kept(false).store(!low_ram && !pc_tight, Ordering::Relaxed);
     say_churn();
     for kind in [Kind::Card, Kind::CardTiles, Kind::Upload, Kind::ReadBack, Kind::Shared] {
         let on_card = kind.place() == crate::hostmem::Place::Card;
-        let Some(goes) = spare_may_go(kind, tight, low_ram) else {
-            // What the kind kept past its one spare goes once it keeps no more.
-            release(kind as usize, extra_spare(kind as usize, keep, now));
-            continue;
-        };
-        let needed = sweeps_to_go(on_card, small, over);
+        let goes = trims && spare_may_go(kind, tight, low_ram) == Some(true);
         let kind = kind as usize;
         let gone = {
             let mut pools = pools();
+            let pool = &mut pools[kind];
+            // (The PC's are not kept while its memory is tight.)
+            let keeps = pool.churn.keeps(keep, now) && (on_card || !pc_tight);
+            let held = empties_held(keeps, second_kept(on_card).load(Ordering::Relaxed));
+            let by_rule = goes && !keeps;
+            let needed = if by_rule { sweeps_to_go(on_card, small, over) } else { QUIET_SWEEPS };
             let mut pick = None;
-            for (i, slot) in pools[kind].heaps.iter_mut().enumerate() {
+            let mut empties = 0;
+            for (i, slot) in pool.heaps.iter_mut().enumerate() {
                 if let Some(h) = slot {
                     h.quiet_sweeps = after_sweep(h.quiet_sweeps, h.empty());
-                    if pick.is_none() && h.quiet_sweeps >= needed {
+                    empties += usize::from(h.empty());
+                    // (One made ahead and not used yet goes by the rule alone.)
+                    if pick.is_none() && h.quiet_sweeps >= needed && (by_rule || !h.ahead) {
                         pick = Some(i);
                     }
                 }
             }
-            // (Kept where they are made again; the PC's all go while its memory is tight.)
-            let stays = pools[kind].churn.keeps(keep, now) && (on_card || !crate::lowram::tight());
-            let gone = pick.filter(|_| goes && !stays).and_then(|i| pools[kind].heaps[i].take());
+            let may = may_go(goes, keep && pool.churn.keep_until != 0, keeps, empties, held);
+            let gone = pick.filter(|_| may).and_then(|i| pool.heaps[i].take());
             if gone.is_some() {
-                pools[kind].churn.released(now);
+                pool.churn.released(now, Gone::Quiet);
             }
             gone
         };
@@ -778,19 +812,6 @@ pub(crate) fn let_go_quiet_spares() {
         }
         release(kind, gone);
     }
-}
-
-/// An empty heap of `kind`, taken off its pool, where it holds more than one
-/// and keeps them no longer.
-fn extra_spare(kind: usize, keep: bool, now: u64) -> Option<Heap> {
-    let mut pools = pools();
-    let pool = &mut pools[kind];
-    if pool.churn.keeps(keep, now) || pool.heaps.iter().flatten().filter(|h| h.empty()).count() < 2 {
-        return None;
-    }
-    let i = pool.heaps.iter().position(|h| h.as_ref().is_some_and(Heap::empty))?;
-    pool.churn.released(now);
-    pool.heaps[i].take()
 }
 
 /// The sweeps (one a second) between two lines of [`say_churn`].
@@ -813,7 +834,12 @@ fn say_churn() {
                 let held = p.heaps.iter().flatten().count();
                 let empty = p.heaps.iter().flatten().filter(|h| h.empty()).count();
                 let c = p.churn;
-                format!("{name} {held} held ({empty} empty), {} made, {} let go, {} made again soon after", c.made, c.released, c.remade)
+                let [second, quiet, asked] = c.released;
+                format!(
+                    "{name} {held} held ({empty} empty), {} made, {} of them soon after one went, {second} let go as a second empty one, \
+                     {quiet} for being quiet, {asked} for want of memory",
+                    c.made, c.remade
+                )
             })
             .collect()
     };
@@ -832,7 +858,7 @@ pub(crate) fn let_go_empty_card_spares() -> usize {
             let taken: Vec<Heap> =
                 pools[kind].heaps.iter_mut().filter(|h| h.as_ref().is_some_and(Heap::empty)).filter_map(Option::take).collect();
             let now = crate::host::now_ms();
-            taken.iter().for_each(|_| pools[kind].churn.released(now));
+            taken.iter().for_each(|_| pools[kind].churn.released(now, Gone::Asked));
             taken
         };
         for h in taken {
@@ -864,7 +890,7 @@ pub(crate) fn let_go_empty_now() -> usize {
                     .iter_mut()
                     .filter(|h| h.as_ref().is_some_and(Heap::empty))
                     .filter_map(Option::take)
-                    .inspect(move |_| churn.released(now))
+                    .inspect(move |_| churn.released(now, Gone::Asked))
                     .map(move |h| (kind, h))
             })
             .collect()
@@ -1146,7 +1172,9 @@ mod size_tests {
 
 #[cfg(test)]
 mod spare_tests {
-    use super::{Churn, KEEP_FOR_MS, KEPT_IN_PC, Kind, QUIET_SWEEPS, REMADE_WITHIN_MS, after_sweep, empties_held, spare_may_go, sweeps_to_go};
+    use super::{
+        Churn, Gone, KEEP_FOR_MS, KEPT, Kind, QUIET_SWEEPS, REMADE_WITHIN_MS, after_sweep, empties_held, may_go, spare_may_go, sweeps_to_go,
+    };
 
     #[test]
     fn a_kind_keeps_its_empty_heap_once_one_is_made_soon_after_another_went() {
@@ -1154,26 +1182,47 @@ mod spare_tests {
         // The first heaps, with none let go before: nothing kept.
         c.made(10);
         assert!(!c.keeps(true, 10));
-        c.released(1_000);
+        c.released(1_000, Gone::Second);
         assert!(!c.keeps(true, 1_000));
         // Long after: as before.
         c.made(1_000 + REMADE_WITHIN_MS + 1);
         assert!(!c.keeps(true, 1_000 + REMADE_WITHIN_MS + 1));
-        c.released(100_000);
+        c.released(100_000, Gone::Quiet);
         c.made(100_000 + REMADE_WITHIN_MS);
         let from = 100_000 + REMADE_WITHIN_MS;
         assert!(c.keeps(true, from) && c.keeps(true, from + KEEP_FOR_MS - 1));
         assert!(!c.keeps(true, from + KEEP_FOR_MS));
         assert!(!c.keeps(false, from));
-        assert_eq!((c.made, c.released, c.remade), (3, 2, 1));
+        assert_eq!((c.made, c.released, c.remade), (3, [1, 1, 0], 1));
     }
 
     #[test]
-    fn only_the_pc_kinds_hold_a_second_empty_heap_and_only_while_they_keep() {
-        assert_eq!(empties_held(true, true), 1);
+    fn a_second_empty_heap_is_held_only_while_the_kind_keeps_and_there_is_memory() {
+        assert_eq!(empties_held(true, true), KEPT);
         assert_eq!(empties_held(true, false), 1);
+        assert_eq!(empties_held(false, true), 1);
         assert_eq!(empties_held(false, false), 1);
-        assert_eq!(empties_held(false, true), KEPT_IN_PC);
+    }
+
+    #[test]
+    fn a_kind_that_never_kept_goes_by_the_sweeps_rule_alone() {
+        // Also the switch off, whatever the empties: as before.
+        for empties in 0..4 {
+            for goes in [false, true] {
+                assert_eq!(may_go(goes, false, false, empties, 1), goes);
+            }
+        }
+    }
+
+    #[test]
+    fn a_kind_that_keeps_lets_go_only_of_what_is_past_the_held() {
+        for goes in [false, true] {
+            assert!(!may_go(goes, true, true, 1, 1) && !may_go(goes, true, true, 2, KEPT));
+            assert!(may_go(goes, true, true, 2, 1) && may_go(goes, true, true, 3, KEPT));
+        }
+        // Once it keeps no more: down to one, and that one by the sweep's rule.
+        assert!(may_go(false, true, false, 2, 1));
+        assert!(!may_go(false, true, false, 1, 1));
     }
 
     #[test]
