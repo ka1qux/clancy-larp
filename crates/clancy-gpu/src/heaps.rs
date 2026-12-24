@@ -763,8 +763,9 @@ pub(crate) fn let_go_quiet_spares() {
     let keep = keeps_remade();
     let now = crate::host::now_ms();
     let trims = quiet_spares_go();
-    let pc_tight = crate::lowram::tight();
-    second_kept(true).store(!over, Ordering::Relaxed);
+    // (`tight` is the low-RAM mode's own; the commit's level is followed without it too.)
+    let pc_tight = crate::lowram::tight() || crate::lowram::commit() != crate::lowram::Commit::Normal;
+    second_kept(true).store(figures.is_some() && !over, Ordering::Relaxed);
     second_kept(false).store(!low_ram && !pc_tight, Ordering::Relaxed);
     say_churn();
     for kind in [Kind::Card, Kind::CardTiles, Kind::Upload, Kind::ReadBack, Kind::Shared] {
