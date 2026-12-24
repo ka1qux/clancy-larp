@@ -1,8 +1,10 @@
-# Every published release (not a test build) is posted to the Clancy Discord's releases
-# channel: what's new in Portuguese and English, the downloads and a link to every change
-# (tools/release_discord.py). Needs the repository secret DISCORD_RELEASE_WEBHOOK (the
-# channel's webhook URL); without it the job only warns. Run by hand with a tag to post a
-# release again.
+# Every published release is posted to the Clancy Discord (tools/release_discord.py): a
+# release to the releases channel (what's new in Portuguese and English, the downloads and a
+# link to every change), a test build (pre-release) as a new post in the testers' forum
+# channel. A draft is never posted. Needs the repository secrets DISCORD_RELEASE_WEBHOOK and
+# DISCORD_TESTERS_WEBHOOK (each channel's webhook URL); without the one it needs the job only
+# warns. The repository variable DISCORD_TESTERS_ROLE is the id of the role a test build's
+# post mentions (none without it). Run by hand with a tag to post a release again.
 name: release-discord
 
 on:
@@ -38,4 +40,6 @@ jobs:
       - name: Post it to Discord
         env:
           DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          DISCORD_TESTERS_WEBHOOK: ${{ secrets.DISCORD_TESTERS_WEBHOOK }}
+          DISCORD_TESTERS_ROLE: ${{ vars.DISCORD_TESTERS_ROLE }}
         run: python3 tools/release_discord.py "$RUNNER_TEMP/release.json"
