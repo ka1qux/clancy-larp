@@ -157,6 +157,13 @@ impl App {
         // it changes.
         let tests_were = self.s.on("update_tests");
         self.toggle_card(ui, "update_tests", "upd_tests", "upd_tests_note", true);
+        // With the test channel on, an invitation to the testers' group under its switch.
+        if self.s.on("update_tests") {
+            ui.add_space(SP_SM);
+            if banner_action(ui, self.t("upd_testers"), false, Some(self.t("b_testers"))) {
+                paths::open(paths::TESTERS_URL);
+            }
+        }
         if (tests_were != self.s.on("update_tests") && self.task.is_none() && !matches!(self.check, Check::Dev)) || check {
             self.start_check(true);
         }
@@ -618,6 +625,40 @@ mod tests {
             let place = |text: &str| drawn.placed.iter().find(|(w, _)| w == text).map(|(_, r)| *r).unwrap();
             let (a, b) = (place(&update), place(notes));
             assert!(a.right() <= b.left() || b.right() <= a.left() || a.bottom() <= b.top() || b.bottom() <= a.top(), "{at}: the buttons' words overlap");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The testers' group is offered under the test builds' switch only while it is on: its words
+    /// and button in every language, inside the narrowest and the widest page, with no row more
+    /// for the search.
+    #[test]
+    fn the_testers_group_is_offered_with_the_test_builds_on() {
+        let (dir, mut app) = folder("testers-group");
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        fonts(&ctx, true);
+        style(&ctx);
+        app.check = Check::Latest;
+        for lang in Lang::ALL {
+            app.lang = lang;
+            for width in [360.0, CONTENT_W] {
+                let at = format!("{} at {width}", lang.code());
+                app.s.set("update_tests", "off");
+                let off = draw(&mut app, &ctx, width);
+                assert!(!off.has(app.t("upd_testers")) && !off.has(app.t("b_testers")), "{at}: {:?}", off.said);
+                app.s.set("update_tests", "on");
+                let on = draw(&mut app, &ctx, width);
+                assert!(on.has(app.t("upd_testers")) && on.has(app.t("b_testers")), "{at}: {:?}", on.said);
+                assert!(on.area.width() <= width + 0.5, "{at}: {} wide", on.area.width());
+                let place = |text: &str| on.placed.iter().find(|(w, _)| w == text).map(|(_, r)| *r).unwrap();
+                let (switch, words, button) = (place(app.t("upd_tests")), place(app.t("upd_testers")), place(app.t("b_testers")));
+                assert!(words.top() >= switch.bottom() && button.top() >= words.bottom(), "{at}: the switch, the words, the button");
+                for r in [words, button] {
+                    assert!(r.left() >= on.area.left() - 0.5 && r.right() <= on.area.left() + width + 0.5, "{at}: {r:?}");
+                }
+                assert_eq!(on.rows, off.rows, "{at}: the search's rows");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
