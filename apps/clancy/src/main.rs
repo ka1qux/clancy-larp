@@ -153,8 +153,13 @@ pub(crate) fn allocator() -> Allocator {
                 Allocator::Segment if !segment_heap::begin() => Allocator::System,
                 asked => asked,
             };
-            HEAP_CHOICE.store(chosen as u8, Ordering::Release);
-            chosen
+            // The first thread's choice is every thread's.
+            match HEAP_CHOICE.compare_exchange(0, chosen as u8, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => chosen,
+                Err(1) => Allocator::Mimalloc,
+                Err(2) => Allocator::System,
+                Err(_) => Allocator::Segment,
+            }
         }
     }
 }
@@ -162,7 +167,7 @@ pub(crate) fn allocator() -> Allocator {
 /// `CLANCY_ALLOCATOR` read into a buffer on the stack (no allocation: this
 /// runs inside the allocator).
 #[cold]
-fn allocator_asked() -> Allocator {
+pub(crate) fn allocator_asked() -> Allocator {
     const NAME: [u16; 17] = {
         let bytes = b"CLANCY_ALLOCATOR\0";
         let mut name = [0u16; 17];
@@ -309,7 +314,7 @@ mod heap_tests {
 }
 
 /// In diagnostics builds every block of ours is counted on its way to
-/// mimalloc (`clancy_gpu` `copystat`'s memory lines). Only this binary's own
+/// its allocator (`clancy_gpu` `copystat`'s memory lines). Only this binary's own
 /// `diagnostics` feature selects it: other binaries and the tests, and a
 /// build that turns on just `clancy-gpu/diagnostics` (feature unification
 /// included), leave their allocator uncounted and those counters at zero.

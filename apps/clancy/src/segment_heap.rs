@@ -9,7 +9,9 @@
 //!
 //! `RtlCreateHeap` makes one of either kind and says nothing where it does not know the flag
 //! (Wine, an older Windows), so the heap it gives is looked at: not a segment heap, it is let
-//! go and the process's own serves as before. The title's memory is not touched.
+//! go and the process's own serves as before. The title's blocks that the layer takes from
+//! Rust's allocator (`XMemAllocDefault`, the audio heap) come from here too; its own `malloc`
+//! and `XMemVirtualAlloc` do not.
 
 use std::alloc::Layout;
 use std::ffi::c_void;
@@ -36,7 +38,8 @@ const ALIGNED: usize = 16;
 static HEAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Makes the heap; whether there is one. Allocates nothing of ours: it runs inside the
-/// allocator, at the process's first allocation. Two threads there at once keep one heap.
+/// allocator, at the process's first allocation. Two threads there at once keep one heap, and
+/// the one that got none uses the other's.
 pub(crate) fn begin() -> bool {
     if !HEAP.load(Ordering::Acquire).is_null() {
         return true;
@@ -46,7 +49,7 @@ pub(crate) fn begin() -> bool {
     unsafe {
         let heap = RtlCreateHeap(GROWABLE | SEGMENT, std::ptr::null_mut(), 0, 0, std::ptr::null_mut(), std::ptr::null_mut());
         if heap.is_null() {
-            return false;
+            return !HEAP.load(Ordering::Acquire).is_null();
         }
         if heap.byte_add(SIGNATURE_AT).cast::<u32>().read() != SEGMENT_SIGNATURE {
             RtlDestroyHeap(heap);
