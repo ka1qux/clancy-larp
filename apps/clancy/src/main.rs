@@ -114,15 +114,18 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// committed memory and 0.1 to 0.2 GB less working set. Commit is what ran
 /// short on a 16 GB PC (issue #6).
 ///
-/// Since 2.1 the system heap is a segment heap of the layer's own where
-/// Windows has one ([`segment_heap`], which says why); `CLANCY_ALLOCATOR=system`
-/// is the process's default heap, as before.
+/// `CLANCY_ALLOCATOR=segment` is a segment heap of the layer's own where
+/// Windows has one ([`segment_heap`], which says why). Not the default: two
+/// runs of each on the standard script, the first 120 s in the world, gave the
+/// same frame times (median 21.8 and 24.0 against 22.2 and 23.1 ms) and memory;
+/// that scene streams little, and a drive through the city is not measured yet.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: Heap = Heap;
 
-/// The global allocator: a segment heap, the process's own heap where there is
-/// none or with `CLANCY_ALLOCATOR=system`, or mimalloc with `=mimalloc`. The choice is read once, at the first
+/// The global allocator: the process's own heap, a segment heap with
+/// `CLANCY_ALLOCATOR=segment` where the system gives one, or mimalloc with
+/// `=mimalloc`. The choice is read once, at the first
 /// allocation, before any other thread runs, without allocating
 /// ([`allocator`]), and never changes after: every block is freed by the
 /// allocator that gave it.
@@ -139,8 +142,8 @@ pub(crate) enum Allocator {
     Segment = 3,
 }
 
-/// The allocator of the process's life: as asked, a segment heap unless
-/// asked otherwise, the process's own where Windows gives none.
+/// The allocator of the process's life: as asked, the process's own heap unless
+/// asked otherwise, and where Windows gives no segment heap.
 #[inline]
 pub(crate) fn allocator() -> Allocator {
     use std::sync::atomic::Ordering;
@@ -199,10 +202,10 @@ fn allocator_of_word(value: &[u16]) -> Allocator {
     let is = |name: &[u8]| word.len() == name.len() && word.iter().zip(name).all(|(&c, &w)| c < 128 && (c as u8).to_ascii_lowercase() == w);
     if is(b"mimalloc") {
         Allocator::Mimalloc
-    } else if is(b"system") {
-        Allocator::System
-    } else {
+    } else if is(b"segment") {
         Allocator::Segment
+    } else {
+        Allocator::System
     }
 }
 
@@ -303,8 +306,8 @@ mod heap_tests {
     fn a_word_picks_its_allocator_and_any_other_the_default() {
         for (allocator, words) in [
             (Allocator::Mimalloc, &["mimalloc", "MiMalloc", " MIMALLOC ", "\tmimalloc"][..]),
-            (Allocator::System, &["system", " System "]),
-            (Allocator::Segment, &["", "segment", "mimallocs", "mi", "1", "  "]),
+            (Allocator::Segment, &["segment", " Segment "]),
+            (Allocator::System, &["", "system", "mimallocs", "mi", "1", "  "]),
         ] {
             for v in words {
                 assert_eq!(allocator_of_word(&wide(v)), allocator, "{v:?}");

@@ -47,11 +47,11 @@ pub fn run(
         }
     }
     match crate::allocator() {
-        crate::Allocator::Segment => println!("allocator      a segment heap (CLANCY_ALLOCATOR=system for the process's own)"),
-        crate::Allocator::System if crate::allocator_asked() == crate::Allocator::System => {
-            println!("allocator      the process's own heap (CLANCY_ALLOCATOR)")
+        crate::Allocator::Segment => println!("allocator      a segment heap (CLANCY_ALLOCATOR)"),
+        crate::Allocator::System if crate::allocator_asked() == crate::Allocator::Segment => {
+            println!("allocator      the system heap: the system gave no segment heap (CLANCY_ALLOCATOR=segment)")
         }
-        crate::Allocator::System => println!("allocator      the process's own heap: the system gave no segment heap"),
+        crate::Allocator::System => println!("allocator      the system heap (CLANCY_ALLOCATOR=segment or mimalloc for another)"),
         crate::Allocator::Mimalloc => match crate::purge_delay_set() {
             Some(ms) => println!("allocator      mimalloc (CLANCY_ALLOCATOR), freed pages given back after {ms} ms (CLANCY_MIMALLOC_PURGE_DELAY)"),
             None => println!("allocator      mimalloc (CLANCY_ALLOCATOR), its own purge delay"),
