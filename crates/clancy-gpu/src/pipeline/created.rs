@@ -985,6 +985,21 @@ pub(crate) fn known_drawn(own: &HashSet<String>) -> HashSet<String> {
 /// Only names: what is not in the title's build, or never created, does nothing.
 const KNOWN_DRAWN: &str = include_str!("known-drawn.txt");
 
+/// Pipelines the title creates only when play first needs them, in [`FILE`]'s
+/// format: another graphics state of materials it created at its load, with no
+/// shader of their own. A new install listed none of them, so each was compiled
+/// by the driver as the title created and drew it at once: a frame of 0.8 to
+/// 2.1 s each on AMD. Merged from the lists of ten installs. Only hashes of
+/// shaders and state: the containers are the player's own ([`SHADERS_FILE`]),
+/// and a record naming one not stored there yet waits for a later start.
+const KNOWN_VARIANTS: &[u8] = include_bytes!("known-variants.bin");
+
+/// `CLANCY_KNOWN_VARIANTS` (on by default): [`KNOWN_VARIANTS`] are made with
+/// the listed creations.
+fn known_variants_on() -> bool {
+    clancy_core::switch::on_by_default("CLANCY_KNOWN_VARIANTS")
+}
+
 /// The most drawn pipelines with [`KNOWN_DRAWN`]'s added, for the run's `cap`:
 /// on a card under [`CARD_UNCAPPED_FROM`], or of unknown memory, no more than
 /// the fewer ones a small card keeps, so that a guess never fills a card short
@@ -1395,6 +1410,28 @@ pub(crate) fn read_listed(
         let p = hand(super::make::Pending::new_described(shaders, graphics, described));
         keys.insert(if same { p.key().to_owned() } else { listed.key_with(described.ok_or("")) });
     });
+    // Not among the keys read: they are not in the file, and the title's own creation of one is
+    // listed as any other.
+    let known = if known_variants_on() { KNOWN_VARIANTS } else { &[] };
+    let mut known_states = GraphicsStates::default();
+    let mut queued = 0u64;
+    visit_listed(known, |listed| {
+        let shaders: Option<Vec<Arc<Shader>>> =
+            listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
+        let Some(shaders) = shaders else { return };
+        let (graphics, described) = listed.graphics_cached(&mut known_states);
+        if keys.contains(&listed.key_with(described.ok_or(""))) {
+            return;
+        }
+        hand(super::make::Pending::new_described(shaders, graphics, described));
+        queued += 1;
+    });
+    if !known.is_empty() {
+        tracing::info!(
+            queued,
+            "pipelines: ones the title is known to create only in play, not created here yet, are queued too (CLANCY_KNOWN_VARIANTS=0 to disable)"
+        );
+    }
     let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
     Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
 }
@@ -1422,21 +1459,28 @@ pub(crate) fn listed_keys(dir: &Path) -> io::Result<(Vec<Vec<String>>, u64)> {
     let list = list_bytes_in(dir)?;
     let mut states: HashMap<&[u8], Vec<Described>> = HashMap::new();
     let (mut seen, mut creations, mut without_shader) = (HashSet::new(), Vec::new(), 0);
-    visit_listed(&list, |listed| {
-        if !listed.shaders().iter().all(|(_, hash)| stored.contains(hash)) {
-            without_shader += 1;
-            return;
-        }
-        let keys: Vec<String> = match listed.state {
-            Some(raw) => {
-                states.entry(raw).or_insert_with(|| every_description(raw)).iter().map(|d| listed.key_with(Ok(d))).collect()
+    // The file's, then the known ones as [`read_listed`] adds them.
+    let known: &[u8] = if known_variants_on() { KNOWN_VARIANTS } else { &[] };
+    for (bytes, known) in [(&list[..], false), (known, true)] {
+        visit_listed(bytes, |listed| {
+            if !listed.shaders().iter().all(|(_, hash)| stored.contains(hash)) {
+                without_shader += u64::from(!known);
+                return;
             }
-            None => vec![listed.key_with(Err(""))],
-        };
-        if seen.insert(keys[0].clone()) {
-            creations.push(keys);
-        }
-    });
+            let keys: Vec<String> = match listed.state {
+                Some(raw) => states
+                    .entry(raw)
+                    .or_insert_with(|| every_description(raw))
+                    .iter()
+                    .map(|d| listed.key_with(Ok(d)))
+                    .collect(),
+                None => vec![listed.key_with(Err(""))],
+            };
+            if seen.insert(keys[0].clone()) {
+                creations.push(keys);
+            }
+        });
+    }
     Ok((creations, without_shader))
 }
 
@@ -1542,6 +1586,61 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How the known variants stand to an install's files (`CLANCY_TEST_LISTS`: folders with a
+    /// list, `;` between them): run by hand when the file is made anew.
+    #[test]
+    #[ignore = "reads an install's own lists"]
+    fn the_known_variants_against_installs() {
+        let known = {
+            let mut states = GraphicsStates::default();
+            let mut keys = HashSet::new();
+            visit_listed(KNOWN_VARIANTS, |l| {
+                keys.insert(l.key_cached(&mut states));
+            });
+            keys
+        };
+        let drawn: HashSet<&str> = KNOWN_DRAWN.lines().collect();
+        println!("known variants {}, of them in the known drawn list {}", known.len(), known.iter().filter(|k| drawn.contains(k.as_str())).count());
+        for dir in std::env::var("CLANCY_TEST_LISTS").unwrap().split(';') {
+            let list = list_bytes_in(Path::new(dir)).unwrap();
+            let mut states = GraphicsStates::default();
+            let mut own = HashSet::new();
+            visit_listed(&list, |l| {
+                own.insert(l.key_cached(&mut states));
+            });
+            let own_drawn = read_key_file(Path::new(dir), DRAWN_FILE);
+            println!(
+                "{dir}: created {}, drawn {}; known variants not created {}; drawn and among the known variants {}; known drawn not created {}, with the variants {}",
+                own.len(),
+                own_drawn.len(),
+                known.difference(&own).count(),
+                own_drawn.intersection(&known).count(),
+                drawn.iter().filter(|k| !own.contains(**k)).count(),
+                drawn.iter().filter(|k| !own.contains(**k) && !known.contains(**k)).count(),
+            );
+        }
+        if let Ok(keys) = std::env::var("CLANCY_TEST_KEYS") {
+            for key in keys.split(',') {
+                println!("{key} known variant: {}", known.contains(key));
+            }
+        }
+    }
+
+    #[test]
+    fn the_known_variants_read_whole() {
+        let mut states = GraphicsStates::default();
+        let mut keys = HashSet::new();
+        let mut n = 0;
+        let whole = visit_listed(KNOWN_VARIANTS, |l| {
+            assert!(!l.shaders().is_empty() && l.state.is_some());
+            keys.insert(l.key_cached(&mut states));
+            n += 1;
+        });
+        assert_eq!(whole, KNOWN_VARIANTS.len() as u64);
+        assert_eq!(keys.len(), n, "each once");
+        assert!(n > 100, "{n}");
+    }
 
     #[test]
     fn visiting_recipes_stops_at_the_start_of_a_bad_record() {
