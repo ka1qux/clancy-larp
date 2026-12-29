@@ -609,6 +609,24 @@ clancy: host GPU failure: a host command list did not close (0x8007000E)\n";
     }
 
     #[test]
+    fn the_newest_native_crash_wins_over_an_older_classic_one() {
+        let classic = "unix time 100, process 1000, build v3.1.6\nclancy: unhandled exception 0xc0000005 at 0x0\n";
+        let native = "unix time 200, process 2000, build v3.1.6-native\nclancy: unhandled exception 0xc0000005 at clancy-image-b99f876b74d4a77f.dll+0x1021\n";
+        let text = format!("{classic}{native}");
+        let crash = newest_in(&text, "v3.1.6").unwrap();
+        assert_eq!((crash.when, crash.build.as_deref(), crash.is_of("v3.1.6")), (200, Some("v3.1.6-native"), true));
+        let url = report_url(&crash, "AMD Radeon RX 7600", 8.0, 16.0, &Stack::default(), "29/12/2026 12:00", None);
+        assert!(url.contains("%2A%2AClancy%2A%2A%20v3.1.6-native%0A"), "{url}");
+        assert!(!url.contains("unknown"), "{url}");
+        // A panic of the same native process just before the failure is the one reported.
+        let panic = "unix time 190, process 2000, build v3.1.6-native\nclancy: panic on thread \"main\": panicked at crates\\x.rs:1:2:\nindex out of bounds\n";
+        let with_panic = format!("{classic}{panic}{native}");
+        let crash = newest_in(&with_panic, "v3.1.6").unwrap();
+        assert_eq!((crash.when, crash.build.as_deref()), (190, Some("v3.1.6-native")));
+        assert!(crash.what.contains("panic on thread"), "{}", crash.what);
+    }
+
+    #[test]
     fn the_report_address_is_escaped_and_named() {
         let c = Crash { when: 0, what: "clancy: unhandled exception 0x80000003".into(), build: Some("v1.5.6".into()) };
         let url = report_url(&c, "AMD Radeon RX 7800 XT", 15.9, 31.8, &Stack::default(), "08/12/2026 12:00", Some(Path::new("C:\\x\\clancy-logs-1.zip")));
