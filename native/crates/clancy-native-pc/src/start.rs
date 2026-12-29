@@ -261,8 +261,40 @@ fn set_up() -> Result<Option<usize>, String> {
     unsafe { image.enter(libraries, || {}) }.map(Some).map_err(said)
 }
 
+/// Whether `s` is a version of digits and dots (`3.1.6`) that fits in a build name.
+fn valid_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 16
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && s.bytes().any(|b| b.is_ascii_digit())
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..")
+}
+
+/// The build named in `crashes.log` headers: this engine's version with `-native`, dropping any
+/// vendor flavor `CLANCY_BUILD_ID` carries; the package version where none can be read.
+fn crash_build_name(raw: Option<&str>, pkg_version: &str) -> String {
+    if let Some(cleaned) = raw.map(str::trim)
+        && !cleaned.is_empty()
+        && !cleaned.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        let lower = cleaned.to_ascii_lowercase();
+        let rest = lower.strip_prefix('v').unwrap_or(&lower);
+        let number = rest.split_once('-').map_or(rest, |(n, _)| n);
+        if valid_version(number) {
+            return format!("v{number}-native");
+        }
+    }
+    format!("v{}-native", pkg_version.trim())
+}
+
 /// What a crash leaves behind for whoever looks for its cause.
 fn crashes(at: &Folders, base: usize) {
+    clancy_native_loader::set_crash_build(crash_build_name(
+        option_env!("CLANCY_BUILD_ID"),
+        env!("CARGO_PKG_VERSION"),
+    ));
     clancy_native_loader::report_crashes();
     clancy_native_loader::dump_stacks_on_schedule();
     clancy_native_loader::log_crashes_to(at.data.join("crashes.log"));
@@ -333,5 +365,28 @@ mod tests {
         }
         assert_eq!(said(Outer(inner)), "making the folder: the disk is full");
         assert_eq!(said("plain"), "plain");
+    }
+
+    #[test]
+    fn the_crash_build_names_the_native_engine_version() {
+        let cases = [
+            (None, "3.1.6", "v3.1.6-native"),
+            (Some(""), "3.1.6", "v3.1.6-native"),
+            (Some("   "), "3.1.6", "v3.1.6-native"),
+            (Some("3.1.6"), "3.1.6", "v3.1.6-native"),
+            (Some("v3.1.6"), "3.1.6", "v3.1.6-native"),
+            (Some("V3.1.6"), "3.1.6", "v3.1.6-native"),
+            (Some("  v3.1.6  "), "3.1.6", "v3.1.6-native"),
+            (Some("v3.1.6-NATIVE"), "3.1.6", "v3.1.6-native"),
+            (Some("v3.1.6-amd"), "3.1.6", "v3.1.6-native"),
+            (Some("v3.1.6-rc.2-AMD"), "3.1.6", "v3.1.6-native"),
+            (Some("dev"), "3.1.6", "v3.1.6-native"),
+            (Some("nv-v1.1.9"), "3.1.6", "v3.1.6-native"),
+            (Some("v3.1.6\nforged"), "3.1.6", "v3.1.6-native"),
+            (Some("v3.2.0"), "3.1.6", "v3.2.0-native"),
+        ];
+        for (raw, pkg_version, want) in cases {
+            assert_eq!(crash_build_name(raw, pkg_version), want, "{raw:?}");
+        }
     }
 }

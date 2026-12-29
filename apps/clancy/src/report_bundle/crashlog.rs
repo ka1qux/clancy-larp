@@ -253,6 +253,13 @@ another program: its own line
     }
 
     #[test]
+    fn a_native_build_header_is_read_with_its_build() {
+        let all = entries("unix time 1798434241, process 14384, build v3.1.6-native\nclancy: unhandled exception 0xc0000005 at 0x0\n");
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].when, all[0].pid, all[0].build.as_deref()), (1798434241, Some(14384), Some("v3.1.6-native")));
+    }
+
+    #[test]
     fn the_newest_of_clancy_is_chosen_and_its_panic_named() {
         let all = entries(LOG);
         let crash = newest(&all).unwrap();

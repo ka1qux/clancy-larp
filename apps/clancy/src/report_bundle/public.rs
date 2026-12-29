@@ -201,7 +201,7 @@ pub(crate) fn build(name: &str) -> Option<String> {
     let rest = name.strip_prefix('v')?;
     let (number, flavor) = rest.split_once('-').map_or((rest, None), |(n, f)| (n, Some(f)));
     let numbered = !number.is_empty() && number.len() <= 16 && number.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    let flavored = flavor.is_none_or(|f| matches!(f, "amd" | "nvidia" | "intel" | "diag" | "test" | "dev") || is_rc(f));
+    let flavored = flavor.is_none_or(|f| matches!(f, "amd" | "nvidia" | "intel" | "diag" | "test" | "dev" | "native") || is_rc(f));
     (numbered && flavored).then(|| name.to_owned())
 }
 
@@ -477,6 +477,16 @@ mod tests {
         assert_eq!(resolution(r"the title's output size this run: 1920x1080 from C:\Users\Ana\s.ini").as_deref(), Some("1920x1080"));
         assert_eq!(game(Some("Xbox Series master (b99f876b74d4a77f03af)"), Some("Xbox Series S")).as_deref(), Some("1.0.2.1, as Xbox Series S"));
         assert_eq!(game(None, Some("Ana's box")), None);
+    }
+
+    #[test]
+    fn the_native_build_is_a_known_one_and_other_flavors_are_not() {
+        assert_eq!(build("v3.1.6-native").as_deref(), Some("v3.1.6-native"));
+        assert_eq!(
+            clancy("build v3.1.6-native (Clancy), commit 1de46de96969").as_deref(),
+            Some("v3.1.6-native, commit 1de46de96969")
+        );
+        assert_eq!(build("v3.1.6-maria"), None);
     }
 
     #[test]

@@ -36,6 +36,26 @@ pub(crate) const MAX_FRAMES: usize = 40;
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// The build name written in crash log entry headers
+/// (`unix time <n>, process <pid>, build <name>`).
+static BUILD: OnceLock<String> = OnceLock::new();
+
+/// Records the build name written in crash log entry headers
+/// (`unix time <n>, process <pid>, build <name>`).
+/// Values that are empty after trimming or contain control characters, whitespace or commas are
+/// ignored; only the first valid value counts.
+pub fn set_crash_build(build: impl Into<String>) {
+    let build = build.into();
+    if let Some(clean) = sanitize_build(&build) {
+        let _ = BUILD.set(clean.to_owned());
+    }
+}
+
+fn sanitize_build(build: &str) -> Option<&str> {
+    let trimmed = build.trim();
+    (!trimmed.is_empty() && !trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b',')).then_some(trimmed)
+}
+
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
@@ -68,13 +88,25 @@ fn append_to_log(text: &str) {
     add_to_file(file, "\n");
 }
 
+/// An entry's header: its time and process, and its build where one was recorded.
+fn entry_head(now: u64, process: u32, build: Option<&str>) -> String {
+    match build.and_then(sanitize_build) {
+        Some(build) => format!("unix time {now}, process {process}, build {build}"),
+        None => format!("unix time {now}, process {process}"),
+    }
+}
+
 /// An entry's time and process, and `text`. Whoever began it ends it with an
 /// empty line.
 fn begin_entry(file: &std::path::Path, text: &str) {
+    begin_entry_with(file, text, BUILD.get().map(String::as_str));
+}
+
+fn begin_entry_with(file: &std::path::Path, text: &str, build: Option<&str>) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    add_to_file(file, &format!("unix time {now}, process {}\n{text}", std::process::id()));
+    add_to_file(file, &format!("{}\n{text}", entry_head(now, std::process::id(), build)));
 }
 
 fn add_to_file(file: &std::path::Path, text: &str) {
@@ -1361,6 +1393,35 @@ mod report_tests {
                 "  title said: finished\n",
             )
         );
+    }
+
+    #[test]
+    fn a_crash_header_names_the_build_only_where_one_was_recorded() {
+        let legacy = "unix time 7, process 42";
+        assert_eq!(entry_head(7, 42, Some("v3.1.6-native")), "unix time 7, process 42, build v3.1.6-native");
+        assert_eq!(entry_head(7, 42, Some("  v3.1.6-native  ")), "unix time 7, process 42, build v3.1.6-native");
+        for build in [None, Some(""), Some("   "), Some("v3.1.6\nbad"), Some("v3.1.6, x"), Some("v3.1.6 bad")] {
+            assert_eq!(entry_head(7, 42, build), legacy, "{build:?}");
+        }
+    }
+
+    #[test]
+    fn begin_entry_with_writes_a_crash_header_with_or_without_build() {
+        let file = std::env::temp_dir().join(format!("clancy-crash-header-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        begin_entry_with(&file, "clancy: with build", Some("v3.1.6-native"));
+        let with_build = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        begin_entry_with(&file, "clancy: without build", None);
+        let without_build = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let pid = std::process::id();
+        let (head, body) = with_build.split_once('\n').unwrap();
+        assert!(head.starts_with("unix time ") && head.ends_with(&format!(", process {pid}, build v3.1.6-native")), "{with_build}");
+        assert_eq!(body, "clancy: with build");
+        let (head, body) = without_build.split_once('\n').unwrap();
+        assert!(head.starts_with("unix time ") && head.ends_with(&format!(", process {pid}")), "{without_build}");
+        assert_eq!(body, "clancy: without build");
     }
 
     #[test]
