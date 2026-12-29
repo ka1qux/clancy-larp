@@ -13,6 +13,7 @@ mod futex;
 mod spins;
 mod hair;
 mod hotspots;
+pub mod hud_width;
 mod detail_points;
 mod node_lock;
 mod spare_jobs;

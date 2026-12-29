@@ -152,6 +152,9 @@ Darner is free software under the **GNU General Public License, version 3 or lat
   THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
   BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+- **The Safe Zone on wide pictures** (`clancy-native-pc`: `engine/hud_width.rs`): the places of the slider and of its frames are from
+  VI-Ultrawide v0.1.11 (https://github.com/outcome/VI-Ultrawide/pull/16, by Defenex, under the MIT License above). Nucume found the frame of
+  the lists (issue 24 there), and the way that keeps the lists whole is R0hl1k's (pull request 30 there).
 - **Intel XeSS frame generation** (native `darner-pc`: `render/xess.rs`): the calls into Intel's library and the order they come in are from
   Vodka's `larp-gpu/src/xefg.rs` (GPL-3.0-or-later), which ported them from MrEikka's jaxe (`jaxe-gpu/src/xefg.rs`, GPL-3.0). Intel's
   library itself is not part of this repository; `darner get-xess` fetches it from Intel, under Intel's licence.
