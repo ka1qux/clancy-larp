@@ -1143,6 +1143,11 @@ impl Recorder {
             }
             self.tracker.emit(&list);
             let counted = if listing::on() { listing::count(&list) } else { None };
+            let [vs, _, ps] = self.hashes();
+            if vs == Some(0x0260_409b_066f_fdbe) && ps == Some(0xaad4_4729_dfb5_ab59) {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                return;
+            }
             let mut drawn = true;
             let began = slow::begins();
             match work {
