@@ -58,7 +58,7 @@ card. Where the code came from is in [NOTICE](NOTICE).
 | **Picture at your screen's size** | The picture is made at the monitor's resolution instead of the console's 4K, so 1440p and 1080p screens get a sharp image. |
 | **Input** | Mouse and keyboard with a 1:1 mouse camera, Xbox pads, DualSense / DualShock 4 with adaptive triggers and lightbar. |
 | **Display** | HDR10 (Rec.2100 PQ) or SDR, borderless or windowed, a 30/40/60 fps cap, the Series X or Series S console profile. |
-| **Tools** | An in-game settings menu (F10), a performance panel (F9), per-frame metrics to CSV, log bundles for bug reports. |
+| **Tools** | An in-game settings menu (F10, or F1), a performance panel (F3 shows/hides the full one; F9 cycles off / small / full), per-frame metrics to CSV, log bundles for bug reports. The Native engine (default since v3.0) has these; the Normal engine uses F10 and F9. |
 
 ## Requirements
 
@@ -145,7 +145,9 @@ fetch a file again one at a time.
 It raises the NVIDIA driver's shader heap for `clancy.exe` from 512 MB to
 2048 MB (only for `clancy.exe`; other games are not touched). You do it once;
 do it again if the game starts closing with "Device Lost" after a driver
-update. The launcher also reminds you when it opens if it is not done yet.
+update. The script and the launcher's reminder when it opens cover `clancy.exe`
+(the Normal engine). In the Native engine (the default since v3.0), set it
+from `F1 > Memory > NVIDIA shader heap` in the game.
 
 AMD and Intel cards skip this step.
 
@@ -190,14 +192,15 @@ repository.
   sharper distant textures); nothing changes unless you accept. A new
   folder asks once, at its first open. **Graphics > Profile** sets the whole
   picture at once (*Light*, *Balanced*, *High*), listing every change first.
-- **F10** in the game opens Clancy's menu (picture, controls, frame rate);
-  **F9** shows the performance panel: the frame rate (with frame generation,
-  the frames shown large and the game's own rate small beside it), the size
-  the game renders at and the output's, the upscaler and the game's and the
-  PC's RAM;
-  the full one also the CPU's and the graphics card's load and clocks, the
-  card's temperature, fan and power draw (as far as the driver reports them)
-  and the video memory.
+- **F10** (or **F1**) in the game opens Clancy's menu (picture, controls, frame
+  rate); in the Native engine (the default since v3.0), **F3** shows/hides the
+  performance panel and **F9** cycles its size (off / small / full). The panel
+  shows the frame rate (with frame generation, the frames shown large and the
+  game's own rate small beside it), the size the game renders at and the
+  output's, the upscaler and the game's and the PC's RAM; the full one also
+  the CPU's and the graphics card's load and clocks, the card's temperature,
+  fan and power draw (as far as the driver reports them) and the video memory.
+  The Normal engine uses **F10** and **F9**.
 - In F10, the upscaler and its mode take effect at once. A change between
   DLSS, FSR and DittoSR needs nothing of the game's made again; the mode, and
   a change to or from the game's own upscaler (off), take the game's frame
@@ -221,15 +224,23 @@ repository.
 
 ## What is clancy.exe?
 
-`clancy.exe` (in `bin\`) is the compatibility layer itself: a Windows program
-that loads the game's own executable and runs it, answering its calls to the
-Xbox system and turning its graphics into Direct3D 12. You do not open it
-yourself: **`Clancy Launcher.exe` is the launcher, and PLAY starts `clancy.exe`
-with your choices.** Opened by itself (a double-click) it only prints its
-command-line help and closes. It comes ready in the release zip, or is built
-from this repository ([Building from source](#building-from-source));
+`clancy.exe` (in `bin\`) is the classic compatibility layer, the **Normal**
+engine: a Windows program that loads the game's own executable and runs it,
+answering its calls to the Xbox system and turning its graphics into Direct3D
+12. You do not open it yourself: **`Clancy Launcher.exe` is the launcher.**
+Opened by itself (a double-click) it only prints its command-line help and
+closes. It comes ready in the release zip, or is built from this repository
+([Building from source](#building-from-source));
 `clancy.exe run <game folder>\game_scarlett_master.exe --execute` starts the
 game without the launcher ([Running without the launcher](#running-without-the-launcher)).
+
+Since v3.0, **PLAY uses the Native engine by default**:
+`bin\native\clancy-game.exe`, generated from your copy of the game's files by
+`clancy-native.exe setup`, with `bin\native\clancy_native.dll` and
+`render.pack`. The **Normal (classic)** engine (`bin\clancy.exe`) can still be
+chosen on the *Home* page, and is the automatic fallback when the Native engine
+cannot run. The Native engine and its workspace are described under
+[Native engine (native/)](#native-engine-native).
 
 ## The launcher
 
@@ -277,8 +288,8 @@ the variables and the command PLAY would start, without starting it.
 
 | Key | What it does |
 |---|---|
-| `F10` | The layer's settings menu: frame-rate cap, upscaler, frame generation, HDR, HUD, controls and more, most of them live |
-| `F9` | Performance panel: a small one, the full one (frame times, memory, card, ray tracing), off |
+| `F10` / `F1` | The layer's settings menu: frame-rate cap, upscaler, frame generation, HDR, HUD, controls and more, most of them live (Normal engine: `F10`) |
+| `F3` / `F9` | Performance panel in the Native engine: `F3` shows/hides the full panel (frame times, memory, card, ray tracing); `F9` cycles off / small / full. The Normal engine uses `F9` |
 | `F6` | Let the mouse go / take it back (mouse camera) |
 | `[` `]` | Mouse sensitivity down / up |
 | `F7` | First-person view on / off |
@@ -394,8 +405,8 @@ flowchart LR
 
 | Crate | Role |
 |---|---|
-| `apps/clancy` | Command-line front end: `run`, `inspect`, `census`, shader tools, `zip-logs`, `capabilities` |
-| `apps/clancy` | Command-line front end: `run`, `inspect`, `census`, shader tools, `zip-logs`, the launcher's catalogues and `controls-*` |
+| `apps/clancy` | Command-line front end: `run`, `inspect`, `census`, shader tools, `zip-logs`, `report-bundle`, `capabilities`, launcher catalogues and `controls-*` |
+| `apps/clancy-launcher` | Native Windows launcher (`Clancy Launcher.exe`) for settings, downloads, updates, saves, mods and crash reports |
 | `clancy-loader` | Runs the title's original x86-64 image natively inside the process |
 | `clancy-hle` | The Xbox system API surface the title imports |
 | `clancy-gpu` | D3D12.X command streams and GPU memory, translated onto host D3D12 |
@@ -405,7 +416,21 @@ flowchart LR
 | `clancy-game` | What is specific to the title: containers, build identities, patches |
 | `clancy-pe` | Read-only analysis of PE32+ images and import libraries |
 | `clancy-core` | Paths, logging, the guard that keeps game data out of the source tree |
+| `clancy-net` | Downloads (WinHTTP), SHA-256 (CNG), Authenticode verification (WinTrust) and zip extraction for `clancy.exe` and the launcher (`crates/clancy-net`) |
+| `clancy-nrmodel` | Neural rendering model files built from the player's own `nvngx_dlssnr.dll` without loading it (`crates/clancy-nrmodel`) |
 | `clancy-tracy` | Tracy profiler zones (only with the `tracy` feature) |
+
+### Native engine (native/)
+
+The **Native engine** (`native/Cargo.toml`, 16 workspace members) is the
+default engine since v3.0. `native/apps/game` builds `clancy-native.exe` and
+`clancy_native.dll`; 12 crates in `native/crates/clancy-native-*` are its parts
+(system, input, sound, renderer, menus and tools); and 3 crates in
+`native/pack/crates/clancy-native-*` build the shader pack (`render.pack`).
+`tools\package.ps1 -Native` packs `bin\native\clancy-native.exe`,
+`clancy_native.dll` and `render.pipelines`; the launcher makes
+`clancy-game.exe` and `render.pack` from the player's own game files. The
+engine's guides are under `native/docs/` (linked below).
 
 ## Building from source
 
@@ -787,6 +812,12 @@ Two commands measure the game and propose settings from what they measured:
 - [docs/controls-and-input.md](docs/controls-and-input.md): keyboard, mouse, pads, mods
 - [docs/controls.example.ini](docs/controls.example.ini): a commented `controls.ini`
 - [NOTICE](NOTICE): where the code came from, and the licences
+- [native/docs/PC_SYSTEM.md](native/docs/PC_SYSTEM.md): the Native engine's system side (startup, memory, files, saves, sound, input)
+- [native/docs/PC_RENDER.md](native/docs/PC_RENDER.md): the Native engine's renderer
+- [native/docs/MAKING_THE_PACK.md](native/docs/MAKING_THE_PACK.md): making `render.pack` on the player's PC
+- [native/docs/CLANCY_FEATURES.md](native/docs/CLANCY_FEATURES.md): feature state in the native program (snapshot of 2026-12-23)
+- [native/docs/F1_MENU.md](native/docs/F1_MENU.md): the F1 menu rows and their native state (snapshot of 2026-12-23)
+- [native/NOTICE.md](native/NOTICE.md): the Native engine's notices, credits and licences
 
 ## Apoie / Support
 

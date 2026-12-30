@@ -9,11 +9,14 @@ O Clancy roda o jogo de Xbox Series no Windows, usando a SUA cópia do jogo
    o FSR (da AMD), e confere se os arquivos são os originais. Responda Sim.
    Só precisa fazer isso uma vez.
 
-2. Só placas NVIDIA (GeForce GTX / RTX) - NÃO PULE:
+2. Só placas NVIDIA GeForce RTX (GeForce GTX não é suportada) - NÃO PULE
+   se usar o Motor Normal (clássico):
    clique com o botão direito em  nvidia-shader-heap.cmd  > Executar como
    administrador, uma vez. Ele aumenta o espaço de shaders do driver para o
    clancy.exe para 2048 MB. Sem isso o jogo fecha depois de um tempo com
-   "Device Lost" (0x887A0005). Placas AMD e Intel pulam este passo.
+   "Device Lost" (0x887A0005). No Motor Nativo (padrão), ajuste em
+   F1 > Memória > Heap de shaders da NVIDIA. Placas AMD e Intel pulam
+   este passo.
 
 3. Na janela do Clancy Launcher, na página "Início", clique em "Procurar..." e escolha a pasta da sua cópia
    do jogo. Abra o "Status", na mesma página: todas as bolinhas devem ficar verdes.
@@ -27,7 +30,8 @@ O Clancy roda o jogo de Xbox Series no Windows, usando a SUA cópia do jogo
 Se o Windows mostrar "O Windows protegeu o computador": clique em
 "Mais informações" e depois em "Executar assim mesmo".
 
-No jogo: F10 abre o menu do Clancy, F9 mostra o desempenho.
+No jogo: F10 (ou F1) abre o menu do Clancy; F3 mostra/oculta o painel de
+desempenho e F9 alterna o tamanho (Motor Normal: F10 e F9).
 Os seus saves ficam na pasta data\ daqui.
 
 Guia completo e ajuda: https://github.com/ka1qux/clancy-larp/blob/main/README.pt-BR.md

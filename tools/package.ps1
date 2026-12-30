@@ -167,10 +167,12 @@ Clancy runs the Xbox Series game on Windows, using YOUR copy of the game
    (from AMD), and checks the files are the genuine ones. Answer Yes.
    You only do this once.
 
-2. NVIDIA cards only (GeForce GTX / RTX) - DO NOT SKIP:
+2. NVIDIA GeForce RTX only (GeForce GTX is not supported) - DO NOT SKIP
+   if you use the Normal (classic) engine:
    right-click  nvidia-shader-heap.cmd  > Run as administrator, once.
    It raises the driver's shader heap for clancy.exe to 2048 MB. Without it
-   the game closes after a while with "Device Lost" (0x887A0005).
+   the game closes after a while with "Device Lost" (0x887A0005). In the
+   default Native engine, set it from F1 > Memory > NVIDIA shader heap.
    AMD and Intel cards skip this step.
 
 3. In the Clancy Launcher window, on the "Home" page, press "Browse..." and pick the folder of your copy of
@@ -185,7 +187,8 @@ Clancy runs the Xbox Series game on Windows, using YOUR copy of the game
 If Windows says "Windows protected your PC": click "More info", then
 "Run anyway".
 
-In the game: F10 opens Clancy's menu, F9 shows the performance panel.
+In the game: F10 (or F1) opens Clancy's menu; F3 shows/hides the performance
+panel and F9 cycles its size (Normal engine: F10 and F9).
 Your saves stay in the data\ folder here.
 
 Full guide and help: https://github.com/ka1qux/clancy-larp#install-and-play

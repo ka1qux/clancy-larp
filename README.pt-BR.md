@@ -79,7 +79,9 @@ novo um arquivo de cada vez.
 Ele aumenta o espaço de shaders do driver da NVIDIA para o `clancy.exe` de 512 MB
 para 2048 MB (só para o `clancy.exe`; os outros jogos não mudam). É feito uma vez;
 faça de novo se o jogo voltar a fechar com "Device Lost" depois de atualizar o
-driver. O launcher também lembra você ao abrir, se ainda não foi feito.
+driver. O script e o lembrete do launcher ao abrir cobrem o `clancy.exe`
+(Motor Normal, clássico). No Motor Nativo (padrão desde a `v3.0`), ajuste no
+menu do jogo: `F1` > *Memória* > *Heap de shaders da NVIDIA*.
 
 Placas AMD e Intel pulam este passo.
 
@@ -115,12 +117,18 @@ partir do código deste repositório.
 
 ## O que é o clancy.exe?
 
-O `clancy.exe` (dentro de `bin\`) é o Clancy em si: o programa que carrega o
-executável do jogo e o roda, respondendo às chamadas que o jogo faz ao sistema
-do Xbox e transformando os gráficos dele em DirectX 12. **Você não precisa
-abri-lo**: o `Clancy Launcher.exe` é o launcher, e o botão **JOGAR** inicia o
-`clancy.exe` com as suas escolhas. Se você der dois cliques nele, ele só mostra
-a ajuda de linha de comando e fecha.
+O `clancy.exe` (dentro de `bin\`) é o Clancy do **Motor Normal (clássico)**: o
+programa que carrega o executável do jogo e o roda, respondendo às chamadas que
+o jogo faz ao sistema do Xbox e transformando os gráficos dele em DirectX 12.
+**Você não precisa abri-lo**: o `Clancy Launcher.exe` é o launcher. Se você der
+dois cliques nele, ele só mostra a ajuda de linha de comando e fecha.
+
+Desde a `v3.0`, o botão **JOGAR** usa por padrão o **Motor Nativo**:
+`bin\native\clancy-game.exe`, preparado a partir dos arquivos da sua cópia do
+jogo pelo `clancy-native.exe setup` (com `clancy_native.dll` e `render.pack`).
+O **Motor Normal (clássico)** (`bin\clancy.exe`) continua disponível na página
+*Início* do launcher e é usado como alternativa automática quando o Motor
+Nativo não consegue rodar.
 
 ## Bom saber
 
@@ -144,8 +152,10 @@ a ajuda de linha de comando e fecha.
   tentar, logs, verificação de memória, tempo-limite da GPU, áudio e
   variáveis extras). Em **Configurações**: atualizações, idioma e exportar ou
   importar os ajustes.
-- **F10** no jogo abre o menu do Clancy (imagem, controles, limite de FPS,
-  SDR/HDR); **F9** mostra o painel de desempenho.
+- **F10** (ou **F1**) no jogo abre o menu do Clancy (imagem, controles, limite
+  de FPS, SDR/HDR); no Motor Nativo, **F3** mostra/oculta o painel de desempenho
+  e **F9** alterna o tamanho (desligado, compacto ou completo). No Motor Normal
+  (clássico), **F10** e **F9**.
 - **F6** solta e recaptura o mouse; **[** e **]** mudam a sensibilidade;
   **F7** liga e desliga a primeira pessoa.
 - No F10, o upscaler e o modo dele (nativo, qualidade, desempenho...) valem

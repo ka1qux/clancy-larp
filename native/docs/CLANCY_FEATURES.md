@@ -22,23 +22,18 @@ tests pass, not that it was seen in the game. What other branches bring is named
 | Screenshot key (F12 or controls.ini's) | there | added here; not seen in the game yet. The menu's folder choice: `screenshot::set_folder`, for nat-menu's row; the pad's button is nat-keys' |
 | Object detail distance held (LOD scale) | nat-hud | its settings commit names draw distance; whether the scale is held is not checked |
 | Switch, 8BitDo, generic and Stadia pads | there | added here: with `SDL3.dll` beside the program (or in the folder above) SDL reads every pad but Sony's, else XInput and our HID readers. SDL's start was tried on a PC without a pad; no such pad was tried. Without SDL these pads do not rumble, as in Clancy |
-| Pad buttons bound anew, macros, pad hotkeys | nat-keys | `gameinput/{bindings,hotkeys}.rs` |
-| Switch, generic and Stadia pads (SDL3, HID) | missing | `gameinput/{sdl,generic,stadia}.rs` |
 | Pad buttons bound anew, macros, pad hotkeys | there | `clancy-native-input/src/{pad_bindings,hotkeys,chord_gate}.rs`; not seen in the game yet. An action of the trainer: logged only |
 | What F5 to F8 and the sensitivity keys did, on the picture | there | not seen in the game yet |
 | Walk key, keys' push on the map | there | `Walk`, `WalkScale`; `CLANCY_KEY_STICK_MENU` |
 | Keys for one game action each (indicators, radio, holster, phone, ...), puzzle drag, aircraft throttle, roll and fire, radio wheel, left click as melee, wheel turned round | missing | the first group needs the script hook |
-| Vibration and trigger strength, Xbox impulse triggers | missing | `gameinput/{vibration,strength}.rs`, `impulse.rs` |
 | Vibration (strengths, switches), key press strength, L2/R2 strength, Xbox impulse triggers | there | added here; no pad was connected, not seen in the game yet |
 | Trainer, with time and weather | nat-mods | `trainer.rs`, `trainer/`, `scripthook.rs`; `scene/natives.rs` here calls script natives already |
 | Co-op and multiplayer | nat-coop | `clancy-native-coop`, `clancy-native-mp` |
 | Update notice | there | added here; asks only in a program built with a release's name (`CLANCY_BUILD_ID`) |
 | Log zip from inside the game | nat-size | `clancy zip-logs` takes the native log too |
 | Ultrawide | nat-size | `mods.rs` says so itself |
-| Settings export and import | missing | |
-| Key presets | layouts there | Classic PC, Modern PC: `layouts::set_layout`; saved files: nat-menu |
-| Settings export and import | nat-menu | with the F1 menu (`panels/f1/share.rs`) |
-| Key presets | nat-keys | |
+| Key presets | there | Classic PC, Modern PC: `layouts::set_layout`; saved `.ini` presets in the F1 menu: `panels/f1/keybinds.rs` |
+| Settings export and import | there | with the F1 menu (`panels/f1/share.rs`) |
 | Save export and import | nat-size | |
 | F1 menu, F3 overlay | nat-menu, nat-f3 | |
 | HUD, exposure, language, Frame Warp | nat-hud | |
