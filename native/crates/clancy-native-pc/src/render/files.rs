@@ -11,7 +11,7 @@
 //! So the picture never waits for a texture, and what it shows is always whole. Only work that would read one that is on its way, and may be done
 //! only once, waits for it ([`Files::wait`]).
 //!
-//! A texture nobody shows any more stays on the card as long as there is room ([`Store`]): when the engine wants it again, nothing is read.
+//! By default a texture nobody shows any more stays on the card as long as there is room ([`Store`]). See [`idle`] for optional earlier eviction.
 //!
 //! The few textures the title fills itself lie in memory of its own, at an address. Their handles are ours alone ([`Files::plain`]); every time the
 //! title says that it wrote one, what lies there becomes a new texture, which takes the place of the one before ([`Plain`]).
@@ -34,6 +34,9 @@ use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
 use super::host_cache;
 use super::lend::Ranks;
 use super::promise;
+
+#[path = "files_idle.rs"]
+mod idle;
 
 /// Whether the engine has a handle where it had an address.
 pub(crate) use super::handles::is_handle;
@@ -586,6 +589,7 @@ struct Store {
     kept: BTreeMap<u64, Name>,
     kept_bytes: u64,
     times: u64,
+    idle: Option<Box<idle::Policy>>,
     host: HostCache,
 }
 
@@ -600,6 +604,9 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
             s.tex.set_nobodys(false);
+            if let Some(p) = &mut self.idle {
+                p.hits += 1;
+            }
         }
         s.users += 1;
         Some(s.tex.clone())
@@ -1217,6 +1224,9 @@ impl Files {
         let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
         let cacheable = name.is_some() && matches!(r.kind, Kind::Whole | Kind::InPlace) && !r.cpu_read && !r.shifted && r.layout.is_some();
         let found = name.and_then(|n| store.find(n, &r.key));
+        if found.is_none() && let (Some(n), Some(p)) = (name, &mut store.idle) {
+            p.missed(n, &r.key);
+        }
         let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
         let host = if found.is_none() && cacheable && !(r.latest.is_some() && first > r.target) {
             match (name, tex.as_ref(), r.layout.as_ref()) {
@@ -1820,9 +1830,11 @@ impl Files {
     /// Textures nobody shows go when the card has no room for them, or Windows hardly any memory left to promise: what lies on the card counts there too.
     fn trim(&self) {
         let budget = self.card.budget();
-        if let Some((room, used)) = budget {
-            self.card.fetch_back(super::strayed::bytes(), used, room);
-        }
+        let sample = budget.and_then(|(room, used)| {
+            let moved = super::strayed::bytes();
+            self.card.fetch_back(moved, used, room);
+            idle::sample(room, used, moved)
+        });
         let (_, spare) = self.card.memory();
         // (While some lie beside the card, those nobody shows go first.)
         let (beside, _) = self.card.memory_beside();
@@ -1864,10 +1876,18 @@ impl Files {
         let headroom = self.counts.capture_bytes.load(Relaxed).min(CAPTURE_HEADROOM);
         let most = most.min(promise::may_stay(kept, spare)).saturating_sub(headroom);
         let evicted = books.store.trim(most);
-        self.counts.trimmed.fetch_add(evicted.len() as u64, Relaxed);
+        // The budget and commit limits take precedence over optional idle trimming.
+        let mandatory = kept - books.store.kept_bytes;
+        let (cold, report) = books.store.trim_idle(sample, spare, mandatory);
+        self.counts.trimmed.fetch_add((evicted.len() + cold.len()) as u64, Relaxed);
         let chosen = self.take_evicted(&mut books, evicted, allowed, pressure, &mut released);
         books.store.host.publish();
         drop(books);
+        // Skip new GPU readbacks for speculative evictions. Release references outside the lock.
+        drop(cold);
+        if let Some(report) = report {
+            report.log();
+        }
         drop(released);
         let captures = self.captures(chosen);
         if host_cache::off() {

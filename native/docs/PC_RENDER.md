@@ -417,6 +417,24 @@ there for good, and draws waited 50 ms for something that had come.
 Textures of the game's that lie in its own memory at a plain address (about ten in a frame) are read from there by the same books: when the engine makes
 an object there, when it closes a lock it wrote through, when its film player has a picture ready, and now and then, for what nobody says.
 
+### Making room before a streaming burst
+
+Set `CLANCY_IDLE_TEXTURE_TRIM=1` before starting the native engine to try this on Windows with the automatic card budget.
+It is off by default. It only runs on discrete cards with 15 to under 17 GiB of dedicated memory and a known budget.
+Manual limits, shared memory cards and Wine keep the usual behaviour.
+
+The normal card and commit limits run first. If they release nothing, `files_idle.rs` can release a batch of the oldest unused
+whole textures at most once per 250 ms. For budgets of at least 12 GiB the soft target starts at 1 GiB. At 70%, 80% and 88% usage
+after allowing for reusable heap space, the targets are 768, 512 and 512 MiB. Textures idle for 60, 20 and 5 seconds respectively
+can be trimmed further. At the budget or with at least 128 MiB moved out by Windows, the target drops to 256 MiB.
+For smaller budgets the targets scale with the budget. Repeated requests for recently released textures temporarily ease the
+extra trimming except at the highest pressure.
+
+The extra pass leaves active textures and mip selection alone. It skips new snapshots, so revisiting an area can cost extra reads.
+Compare the same route with the switch off and on. Check frame times, reads and the `idle texture trim` lines in `native.log`.
+A quick return counts a miss in card memory even when a snapshot supplies it. The cumulative byte counts track textures released
+from the cache. Several textures may share a heap that stays allocated.
+
 ### What Windows moved out comes back
 
 When the programs of a PC want more of the card for a moment than it has, Windows puts some of it into ordinary memory, and leaves it there when there is room
