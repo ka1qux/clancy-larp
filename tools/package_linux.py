@@ -2,7 +2,7 @@
 
     python -I tools/package_linux.py <Clancy-X.Y.Z.zip> <repo> <rev> <Clancy-X.Y.Z-linux.zip>
 
-Takes every file of the Windows zip but the launcher, its native engine and the Windows-only
+Takes every file of the Windows zip but the launcher and the Windows-only
 helpers, and adds
 `linux/` and `docs/linux.md` (as `README-LINUX.md`) as git has them at `rev` (LF line ends, the
 scripts executable). Entries sorted, deflate level 9, one fixed date, so the same inputs make the
@@ -23,8 +23,6 @@ WINDOWS_ONLY = {
     "VERSION",
     "nvidia-shader-heap.cmd",
 }
-# The native engine: the launcher prepares and starts it, and that is for Windows alone.
-NATIVE = "bin/native/"
 DATE = (2026, 1, 1, 0, 0, 0)
 
 
@@ -45,7 +43,7 @@ def main():
     files = {}
     with zipfile.ZipFile(win) as z:
         for i in z.infolist():
-            if i.is_dir() or i.filename in WINDOWS_ONLY or i.filename.startswith(NATIVE):
+            if i.is_dir() or i.filename in WINDOWS_ONLY:
                 continue
             files[i.filename] = (z.read(i), 0o100644)
     for line in git(repo, "ls-tree", "-r", rev, "--", "linux").decode().splitlines():

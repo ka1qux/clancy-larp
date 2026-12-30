@@ -126,6 +126,37 @@ Set `CLANCY_LINUX_INHIBIT_IDLE=0` (environment or `linux.env`) to turn this off.
 
 ---
 
+## Native engine (test)
+
+The Linux release package includes `bin/native/` so the Native engine can be tested under Proton with `--engine native` (or `CLANCY_ENGINE=native`). The Normal engine (`clancy.exe`) remains the default.
+
+1. Run setup (automatic on first launch) and pre-compile all pipelines:
+
+   ```bash
+   CLANCY_PRELOAD_JOBS=6 ./linux/run.sh --engine native --compile /path/to/game/game_scarlett_master.exe
+   ```
+
+   `CLANCY_PRELOAD_JOBS` controls the number of parallel pipeline compile jobs (6 is recommended on a 6-core CPU). Under Proton/umu-run, `--compile` sets `CLANCY_COMPILE_NO_STDIN_WATCH=1` so a detached `stdin` (`/dev/null`) does not stop compilation with exit code 79.
+
+2. Start the game:
+
+   ```bash
+   ./linux/run.sh --engine native /path/to/game/game_scarlett_master.exe
+   ```
+
+   If `bin/native/clancy-game.exe` or `bin/native/render.pack` is missing (or `render.pack.damaged` exists), `linux/run.sh` runs `clancy-native.exe setup` first and then launches `clancy-game.exe`. Under Wine/Proton, `setup` skips Microsoft's `D3D12Core.dll` check because `vkd3d-proton` provides the D3D12 runtime. Translation-only variables (`CLANCY_SHADER_REPLACE`, `CLANCY_PIPELINES_ALL`, `CLANCY_PIPELINE_WAIT_MS`, `CLANCY_WEATHER_FIX`) are unset automatically.
+
+### NVIDIA `vkd3d-proton` notes
+
+On NVIDIA, the following settings are recommended when testing the Native engine:
+
+```bash
+VKD3D_CONFIG=pipeline_library_app_cache,no_descriptor_heap
+VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains
+```
+
+---
+
 ## How to report
 
 Open an issue at https://github.com/ka1qux/clancy-larp/issues titled

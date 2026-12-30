@@ -14,6 +14,8 @@ RUN_SETUP=0
 NO_TAIL=0
 PRINT_ENV=0
 PROFILE="release"
+ENGINE="${CLANCY_ENGINE:-normal}"
+COMPILE_NATIVE=0
 GAME_ARG=""
 PASS_ARGS=()
 
@@ -27,6 +29,8 @@ Options:
   --dry-run                Prepare without passing --execute to clancy.exe
   --setup                  Run linux/setup.sh before launching
   --profile <name>         Binary profile: release (default), diag, or tracy
+  --engine <normal|native> Engine to run: normal (default) or native (test)
+  --compile                With --engine native, pre-compile pipelines and exit
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
@@ -52,6 +56,18 @@ while [[ $# -gt 0 ]]; do
       fi
       PROFILE="$2"
       shift 2
+      ;;
+    --engine)
+      if [[ $# -lt 2 ]]; then
+        printf 'error: --engine requires normal or native.\n' >&2
+        exit 1
+      fi
+      ENGINE="$2"
+      shift 2
+      ;;
+    --compile)
+      COMPILE_NATIVE=1
+      shift
       ;;
     --gpu)
       if [[ $# -lt 2 ]]; then
@@ -101,6 +117,19 @@ case "$PROFILE" in
     ;;
 esac
 
+case "$ENGINE" in
+  normal|native) ;;
+  *)
+    printf 'error: invalid engine "%s" (expected normal or native).\n' "$ENGINE" >&2
+    exit 1
+    ;;
+esac
+
+if [[ "$COMPILE_NATIVE" -eq 1 && "$ENGINE" != "native" ]]; then
+  printf 'error: --compile is only valid with --engine native.\n' >&2
+  exit 1
+fi
+
 if [[ "$RUN_SETUP" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
   "$SCRIPT_DIR/setup.sh"
 fi
@@ -143,15 +172,30 @@ fi
 GAME_EXE="$(clancy_abspath "$GAME_EXE")"
 GAME_DIR="$(dirname "$GAME_EXE")"
 
-CLANCY_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/clancy.exe"
-if [[ ! -f "$CLANCY_EXE" && -f "$REPO_ROOT/bin/clancy.exe" ]]; then
-  # Release package layout: prebuilt binary beside the linux/ folder.
-  CLANCY_EXE="$REPO_ROOT/bin/clancy.exe"
-fi
-if [[ ! -f "$CLANCY_EXE" ]]; then
-  printf 'error: clancy.exe not found at %s\n' "$CLANCY_EXE" >&2
-  printf 'Build it first with: %s/build.sh%s, or use a release package (bin/clancy.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
-  exit 1
+if [[ "$ENGINE" == "native" ]]; then
+  NATIVE_DIR="$REPO_ROOT/bin/native"
+  NATIVE_EXE="$NATIVE_DIR/clancy-native.exe"
+  NATIVE_DLL="$NATIVE_DIR/clancy_native.dll"
+  NATIVE_GAME_EXE="$NATIVE_DIR/clancy-game.exe"
+  NATIVE_PACK="$NATIVE_DIR/render.pack"
+  NATIVE_PACK_DAMAGED="$NATIVE_DIR/render.pack.damaged"
+  NATIVE_STATE_DIR="$CLANCY_LINUX_DATA/native"
+  if [[ ! -f "$NATIVE_EXE" || ! -f "$NATIVE_DLL" ]]; then
+    printf 'error: native engine files not found in %s (expected clancy-native.exe and clancy_native.dll).\n' "$NATIVE_DIR" >&2
+    exit 1
+  fi
+  CLANCY_EXE="$NATIVE_EXE"
+else
+  CLANCY_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/clancy.exe"
+  if [[ ! -f "$CLANCY_EXE" && -f "$REPO_ROOT/bin/clancy.exe" ]]; then
+    # Release package layout: prebuilt binary beside the linux/ folder.
+    CLANCY_EXE="$REPO_ROOT/bin/clancy.exe"
+  fi
+  if [[ ! -f "$CLANCY_EXE" ]]; then
+    printf 'error: clancy.exe not found at %s\n' "$CLANCY_EXE" >&2
+    printf 'Build it first with: %s/build.sh%s, or use a release package (bin/clancy.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
+    exit 1
+  fi
 fi
 
 PROTON_DIR="$(clancy_find_proton || true)"
@@ -195,14 +239,28 @@ fi
 export CLANCY_CACHE_DIR="${CLANCY_CACHE_DIR:-$(clancy_to_wine_path "$CLANCY_LINUX_CACHE")}"
 export CLANCY_DATA_DIR="${CLANCY_DATA_DIR:-$(clancy_to_wine_path "$CLANCY_LINUX_DATA/data")}"
 
-SHADER_REPLACE_DIR="$REPO_ROOT/target/shader-replace"
-if [[ ! -d "$SHADER_REPLACE_DIR" && -d "$REPO_ROOT/bin/shader-replace" ]]; then
-  # Release package layout.
-  SHADER_REPLACE_DIR="$REPO_ROOT/bin/shader-replace"
-fi
-if [[ -d "$SHADER_REPLACE_DIR" && -z "${CLANCY_SHADER_REPLACE:-}" ]]; then
-  export CLANCY_SHADER_REPLACE
-  CLANCY_SHADER_REPLACE="$(clancy_to_wine_path "$SHADER_REPLACE_DIR")"
+if [[ "$ENGINE" == "native" ]]; then
+  unset CLANCY_SHADER_REPLACE CLANCY_PIPELINES_ALL CLANCY_PIPELINE_WAIT_MS CLANCY_WEATHER_FIX
+  export CLANCY_GAME_DIR="$(clancy_to_wine_path "$GAME_DIR")"
+  export CLANCY_HOME="$(clancy_to_wine_path "$CLANCY_LINUX_DATA")"
+  export CLANCY_DISPLAY_SIZE="${CLANCY_DISPLAY_SIZE:-host}"
+  export CLANCY_LOG_FILE="$(clancy_to_wine_path "$CLANCY_LINUX_LOG")"
+  if [[ -n "${CLANCY_CONSOLE:-}" ]]; then
+    export CLANCY_CONSOLE
+  fi
+  if [[ -n "${CLANCY_STREAM_BUDGET_MB:-}" ]]; then
+    export CLANCY_STREAM_BUDGET_MB
+  fi
+else
+  SHADER_REPLACE_DIR="$REPO_ROOT/target/shader-replace"
+  if [[ ! -d "$SHADER_REPLACE_DIR" && -d "$REPO_ROOT/bin/shader-replace" ]]; then
+    # Release package layout.
+    SHADER_REPLACE_DIR="$REPO_ROOT/bin/shader-replace"
+  fi
+  if [[ -d "$SHADER_REPLACE_DIR" && -z "${CLANCY_SHADER_REPLACE:-}" ]]; then
+    export CLANCY_SHADER_REPLACE
+    CLANCY_SHADER_REPLACE="$(clancy_to_wine_path "$SHADER_REPLACE_DIR")"
+  fi
 fi
 
 export CLANCY_FRAME_RATE="${CLANCY_FRAME_RATE:-60}"
@@ -285,14 +343,52 @@ CLANCY_EXE_WIN="$(clancy_to_wine_path "$CLANCY_EXE")"
 GAME_EXE_WIN="$(clancy_to_wine_path "$GAME_EXE")"
 LOG_WIN="$(clancy_to_wine_path "$CLANCY_LINUX_LOG")"
 
-RUN_ARGS=("run" "$GAME_EXE_WIN")
-if [[ "$DRY_RUN" -eq 0 ]]; then
-  RUN_ARGS+=("--execute")
-fi
-RUN_ARGS+=("${PASS_ARGS[@]}")
+if [[ "$ENGINE" == "native" ]]; then
+  NATIVE_DIR_WIN="$(clancy_to_wine_path "$NATIVE_DIR")"
+  NATIVE_EXE_WIN="$(clancy_to_wine_path "$NATIVE_EXE")"
+  NATIVE_GAME_EXE_WIN="$(clancy_to_wine_path "$NATIVE_GAME_EXE")"
+  NATIVE_STATE_WIN="$(clancy_to_wine_path "$NATIVE_STATE_DIR")"
+  NATIVE_NEED_SETUP=0
+  if [[ ! -f "$NATIVE_GAME_EXE" || ! -f "$NATIVE_PACK" || -f "$NATIVE_PACK_DAMAGED" ]]; then
+    NATIVE_NEED_SETUP=1
+  fi
+  if [[ "$PRINT_ENV" -eq 1 ]]; then
+    cat <<EOF
+Engine:                         native
+Compile only:                   $COMPILE_NATIVE
+Setup needed:                   $NATIVE_NEED_SETUP
+GPU vendor:                     $GPU_VENDOR
+PROTONPATH:                     $PROTONPATH
+WINEPREFIX:                     $WINEPREFIX
+CLANCY_LINUX_DATA:              $CLANCY_LINUX_DATA
+CLANCY_LINUX_CACHE:             $CLANCY_LINUX_CACHE
+PRESSURE_VESSEL_FILESYSTEMS_RW=${PRESSURE_VESSEL_FILESYSTEMS_RW:-}
+CLANCY_GAME_DIR:                $CLANCY_GAME_DIR
+CLANCY_HOME:                    $CLANCY_HOME
+CLANCY_DISPLAY_SIZE:            $CLANCY_DISPLAY_SIZE
+CLANCY_LOG_FILE:                $CLANCY_LOG_FILE
+CLANCY_CONSOLE:                 ${CLANCY_CONSOLE:-}
+CLANCY_STREAM_BUDGET_MB:        ${CLANCY_STREAM_BUDGET_MB:-}
+CLANCY_PRELOAD_JOBS:            ${CLANCY_PRELOAD_JOBS:-}
+NATIVE_EXE_WIN:                 $NATIVE_EXE_WIN
+NATIVE_GAME_EXE_WIN:            $NATIVE_GAME_EXE_WIN
+NATIVE_STATE_WIN:               $NATIVE_STATE_WIN
+GAME_EXE_WIN:                   $GAME_EXE_WIN
+LOG_WIN:                        $LOG_WIN
+EOF
+    exit 0
+  fi
+  mkdir -p "$(dirname "$CLANCY_LINUX_LOG")" "$CLANCY_LINUX_DATA/data" "$NATIVE_STATE_DIR" "$CLANCY_LINUX_CACHE/gl-shader-cache"
+  : > "$CLANCY_LINUX_LOG"
+else
+  RUN_ARGS=("run" "$GAME_EXE_WIN")
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    RUN_ARGS+=("--execute")
+  fi
+  RUN_ARGS+=("${PASS_ARGS[@]}")
 
-if [[ "$PRINT_ENV" -eq 1 ]]; then
-  cat <<EOF
+  if [[ "$PRINT_ENV" -eq 1 ]]; then
+    cat <<EOF
 GPU vendor:                   $GPU_VENDOR
 PROTONPATH:                   $PROTONPATH
 WINEPREFIX:                   $WINEPREFIX
@@ -315,32 +411,67 @@ CLANCY_EXE_WIN:                 $CLANCY_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN
 EOF
-  exit 0
+    exit 0
+  fi
+
+  mkdir -p "$(dirname "$CLANCY_LINUX_LOG")" "$CLANCY_LINUX_DATA/data" "$CLANCY_LINUX_CACHE/gl-shader-cache"
+  : > "$CLANCY_LINUX_LOG"
 fi
 
-mkdir -p "$(dirname "$CLANCY_LINUX_LOG")" "$CLANCY_LINUX_DATA/data" "$CLANCY_LINUX_CACHE/gl-shader-cache"
-: > "$CLANCY_LINUX_LOG"
-
 BATCH_ARGS=()
-for arg in "${RUN_ARGS[@]}"; do
-  # Quote any argument that contains spaces for cmd.exe.
-  if [[ "$arg" == *[[:space:]]* ]]; then
-    BATCH_ARGS+=("\"$arg\"")
-  else
-    BATCH_ARGS+=("$arg")
-  fi
-done
+if [[ "$ENGINE" == "native" ]]; then
+  for arg in "${PASS_ARGS[@]}"; do
+    if [[ "$arg" == *[[:space:]]* ]]; then
+      BATCH_ARGS+=("\"$arg\"")
+    else
+      BATCH_ARGS+=("$arg")
+    fi
+  done
+else
+  for arg in "${RUN_ARGS[@]}"; do
+    # Quote any argument that contains spaces for cmd.exe.
+    if [[ "$arg" == *[[:space:]]* ]]; then
+      BATCH_ARGS+=("\"$arg\"")
+    else
+      BATCH_ARGS+=("$arg")
+    fi
+  done
+fi
 
 BATCH_FILE="$(mktemp -p "$CLANCY_LINUX_CACHE" clancy-launch.XXXXXX.cmd)"
 BATCH_WIN="$(clancy_to_wine_path "$BATCH_FILE")"
 
-cat > "$BATCH_FILE" <<EOF
+if [[ "$ENGINE" == "native" ]]; then
+  {
+    printf '@echo off\n'
+    printf 'cd /d "%s"\n' "$NATIVE_DIR_WIN"
+    if [[ "$NATIVE_NEED_SETUP" -eq 1 ]]; then
+      printf '"%s" setup "%s" "%s" linux >> "%s" 2>&1\n' "$NATIVE_EXE_WIN" "$GAME_EXE_WIN" "$NATIVE_STATE_WIN" "$LOG_WIN"
+      printf 'set CLANCY_RC=%%ERRORLEVEL%%\n'
+      printf 'if not %%CLANCY_RC%%==0 (\n'
+      printf '  echo [clancy exited with code %%CLANCY_RC%%] >> "%s"\n' "$LOG_WIN"
+      printf '  exit /b %%CLANCY_RC%%\n'
+      printf ')\n'
+    fi
+    if [[ "$COMPILE_NATIVE" -eq 1 ]]; then
+      printf 'set CLANCY_COMPILE_NO_STDIN_WATCH=1\n'
+      printf '"%s" compile "%s" >> "%s" 2>&1\n' "$NATIVE_EXE_WIN" "$NATIVE_STATE_WIN" "$LOG_WIN"
+    else
+      printf '"%s" %s >> "%s" 2>&1\n' "$NATIVE_GAME_EXE_WIN" "${BATCH_ARGS[*]}" "$LOG_WIN"
+    fi
+    printf 'set CLANCY_RC=%%ERRORLEVEL%%\n'
+    printf 'echo [clancy exited with code %%CLANCY_RC%%] >> "%s"\n' "$LOG_WIN"
+    printf 'exit /b %%CLANCY_RC%%\n'
+  } > "$BATCH_FILE"
+else
+  cat > "$BATCH_FILE" <<EOF
 @echo off
 "$CLANCY_EXE_WIN" ${BATCH_ARGS[*]} > "$LOG_WIN" 2>&1
 set CLANCY_RC=%ERRORLEVEL%
 echo [clancy exited with code %CLANCY_RC%] >> "$LOG_WIN"
 exit /b %CLANCY_RC%
 EOF
+fi
 
 TAIL_PID=""
 cleanup() {

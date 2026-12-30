@@ -74,10 +74,12 @@ pub fn compile(told: &Path, behind: bool) -> i32 {
     old_logs();
     let alone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gone = alone.clone();
-    std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
-        gone.store(true, std::sync::atomic::Ordering::Relaxed);
-    });
+    if std::env::var("CLANCY_COMPILE_NO_STDIN_WATCH").ok().as_deref() != Some("1") {
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
     let last = Cell::new((0, 0));
     let came = clancy_native_pc::render::compile_for(&program, behind, &mut |made| {
         if let Some((made, all)) = made {
@@ -183,8 +185,22 @@ impl Far {
     }
 }
 
+/// Whether this process runs under Wine / Proton (`ntdll!wine_get_version`).
+fn under_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    const NTDLL: &[u16] = &[b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0];
+    // SAFETY: static NUL-terminated strings; read-only handle and export lookup.
+    unsafe {
+        let ntdll = GetModuleHandleW(NTDLL.as_ptr());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
 /// Microsoft's Direct3D runtime for the game's program, in `D3D12` beside it: the one the launcher fetched for Clancy, a folder above.
 fn direct3d(folder: &Path) -> Result<(), Refusal> {
+    if under_wine() {
+        return Ok(());
+    }
     let to = folder.join("D3D12");
     let have = std::fs::read(to.join("D3D12Core.dll")).ok();
     match folder.parent().and_then(|above| std::fs::read(above.join("D3D12").join("D3D12Core.dll")).ok()) {
