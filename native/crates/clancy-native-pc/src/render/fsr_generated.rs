@@ -343,6 +343,8 @@ pub(in super::super) struct Work<'a> {
     pub(in super::super) milliseconds: f32,
     pub(in super::super) reset: bool,
     pub(in super::super) bright: bool,
+    /// The picture without the interface, for `without_interface`.
+    pub(in super::super) hudless: Option<&'a ID3D12Resource>,
 }
 
 impl Generation {
@@ -431,8 +433,7 @@ impl Generation {
             calls: [std::ptr::null_mut(); 4],
             enabled: true,
             aside: false,
-            // (The picture has no interface in it: that is laid over it afterwards.)
-            without_interface: NONE,
+            without_interface: work.hudless.map_or(NONE, |h| describe(h, READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,
             part,

@@ -319,9 +319,11 @@ impl State {
             Some(feature) => Ok(feature),
             None => Feature::new(&self.device, &list, made_for).map(Arc::new),
         };
+        let hudless = super::super::hudless::presented(&of.picture.resource);
         let done = feature.as_ref().map_err(String::clone).and_then(|feature| {
             let field = field.as_ref().map(|f| &f.texture);
-            let reads: Vec<_> = [&pictures.real, &inputs.copies.depth, &inputs.copies.vectors].into_iter().chain(field).collect();
+            let hudless_ref = hudless.as_ref();
+            let reads: Vec<_> = [&pictures.real, &inputs.copies.depth, &inputs.copies.vectors].into_iter().chain(field).chain(hudless_ref).collect();
             let writes: Vec<_> = pictures.generated.iter().collect();
             let before = earlier.as_ref();
             let earlier = before.unwrap_or(&view);
@@ -332,14 +334,14 @@ impl State {
                     Library::Dlss(feature) => {
                         generate::turn(&list, &reads, Lie::Home, Lie::Read);
                         generate::turn(&list, &writes, Lie::Home, Lie::Written);
-                        let done = dlssg::Work { feature, picture, into, inputs, view, earlier, reset, bright, field }.record(&list);
+                        let done = dlssg::Work { feature, picture, into, inputs, view, earlier, reset, bright, field, hudless: hudless_ref }.record(&list);
                         generate::turn(&list, &writes, Lie::Written, Lie::Home);
                         generate::turn(&list, &reads, Lie::Read, Lie::Home);
                         done
                     }
                     Library::Fsr(feature) => {
                         let swap_chain = self.chain.as_ref().map_or(std::ptr::null_mut(), |c| c.swap.as_raw());
-                        feature.record(&list, &fsrg::Work { swap_chain, picture, into, inputs, view, earlier: before, milliseconds, reset, bright })
+                        feature.record(&list, &fsrg::Work { swap_chain, picture, into, inputs, view, earlier: before, milliseconds, reset, bright, hudless: hudless_ref })
                     }
                 }
             }

@@ -1207,6 +1207,13 @@ impl Recorder {
             } else {
                 self.rest.on(&list);
             }
+            if let Work::Vertices { count: 3, instances: 1, .. } = work {
+                if super::hudless::wanted() {
+                    if let Some(target) = self.bound_colour() {
+                        super::hudless::before_draw(&list, &target.resource, self.hashes(), true);
+                    }
+                }
+            }
             let began = slow::begins();
             match work {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
