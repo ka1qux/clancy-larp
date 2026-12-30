@@ -103,10 +103,13 @@ pub(crate) struct Mapped {
     pub(crate) bytes: u64,
     /// Its address in the title's space, below [`super::space::SHORT`] (0: it has none).
     pub(crate) short: u64,
+    /// Underlying D3D12 pageable for residency reclaim (the committed resource, or the GPU-local backing heap when placed).
+    pub(crate) pageable: Option<ID3D12Pageable>,
 }
 
 impl Mapped {
     pub(crate) fn new(device: &ID3D12Device, bytes: u64) -> Result<Mapped, String> {
+        use windows::core::Interface;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: bytes,
@@ -126,18 +129,34 @@ impl Mapped {
         };
         // SAFETY: a plain creation, mapped for good.
         unsafe {
-            if cvv::by_windows(device) {
-                device.CreateCommittedResource(&heap.Properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
+            let backing = if cvv::by_windows(device) {
+                device
+                    .CreateCommittedResource(&heap.Properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
+                    .map_err(err("a mapped buffer"))?;
+                None
             } else {
                 // (The buffer keeps its heap.)
-                device.CreatePlacedResource(&cvv::heap(device, &heap)?, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
-            }
-            .map_err(err("a mapped buffer"))?;
+                let backing = cvv::heap(device, &heap)?;
+                device
+                    .CreatePlacedResource(&backing, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
+                    .map_err(err("a mapped buffer"))?;
+                Some(backing)
+            };
             let resource = r.ok_or("no buffer")?;
+            let pageable = match backing {
+                None => resource.cast::<ID3D12Pageable>().ok(),
+                Some(heap) if cvv::has(device) => heap.cast::<ID3D12Pageable>().ok(),
+                Some(_) => None,
+            };
             let mut cpu = std::ptr::null_mut();
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
-            Ok(Mapped { va: resource.GetGPUVirtualAddress(), cpu: cpu as usize, resource, bytes, short: 0 })
+            Ok(Mapped { va: resource.GetGPUVirtualAddress(), cpu: cpu as usize, resource, bytes, short: 0, pageable })
         }
+    }
+
+    /// Backing pageable and byte size when this mapped buffer lives in local GPU memory.
+    pub(crate) fn pageable(&self) -> Option<(ID3D12Pageable, u64)> {
+        self.pageable.as_ref().map(|p| (p.clone(), self.bytes))
     }
 
     #[inline]
@@ -1904,6 +1923,20 @@ impl Views {
             }
         }
         (slots, granules.iter().filter(|&&there| there).count())
+    }
+
+    /// Persistent GPU-local mapped buffers used by shader tables and views, for residency reclaim.
+    pub(crate) fn pageables(&self) -> Vec<(ID3D12Pageable, u64)> {
+        let mut out = Vec::with_capacity(4);
+        for m in [&*self.tables, &self.shifts, &self.strides] {
+            if let Some(p) = m.pageable() {
+                out.push(p);
+            }
+        }
+        if let Some(p) = self.copies.lock().unwrap_or_else(|e| e.into_inner()).memory.pageable() {
+            out.push(p);
+        }
+        out
     }
 
     pub(crate) fn line(&self) -> String {

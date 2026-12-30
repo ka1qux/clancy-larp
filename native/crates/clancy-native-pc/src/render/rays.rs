@@ -632,9 +632,14 @@ impl Rays {
         }
     }
 
-    /// Backed heaps holding ray tracing structures, for residency reclaim.
+    /// Backed heaps holding ray tracing structures, hit-triangle corner pool, and instance place lookup, for residency reclaim.
     pub(crate) fn pageables(&self) -> Vec<(ID3D12Pageable, u64)> {
-        self.structures.pageables()
+        let mut out = self.structures.pageables();
+        out.extend(self.pool.pageables());
+        if let Some(p) = self.places.pageable() {
+            out.push(p);
+        }
+        out
     }
 
     /// Memory for a structure: its address.

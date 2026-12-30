@@ -35,7 +35,7 @@ const RECLAIM_CHUNK: usize = 16;
 
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static RECLAIM_WANTED: AtomicBool = AtomicBool::new(false);
-static LAST_RECLAIM: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+static LAST_RECLAIM: Mutex<Option<(Instant, u64, bool)>> = Mutex::new(None);
 
 /// Bytes of ours that count as the card's and lie outside, when that was looked at last.
 pub(crate) fn bytes() -> u64 {
@@ -55,39 +55,101 @@ pub(super) fn ask_reclaim() {
     }
 }
 
+/// Pure policy check for whether a residency reclaim pass should run now.
+fn should_reclaim(requested: bool, outside: u64, used: u64, room: u64, small_card: bool, last: Option<(Duration, u64, bool)>) -> bool {
+    let has_headroom = used.saturating_add(RECLAIM_ROOM) <= room;
+    let threshold = if small_card { WORTH_A_WORD } else { RECLAIM_OUTSIDE };
+    let should = ((requested || outside >= threshold) && has_headroom) || outside >= RECLAIM_FORCED_OUTSIDE;
+    if !should {
+        return false;
+    }
+    if let Some((elapsed, prev_outside, prev_had_headroom)) = last {
+        let spiked = outside >= prev_outside.saturating_add(RECLAIM_SPIKE_BYTES);
+        let headroom_opened = !prev_had_headroom && has_headroom;
+        let wait = if spiked || headroom_opened { RECLAIM_SPIKE_COOLDOWN } else { RECLAIM_COOLDOWN };
+        if elapsed < wait {
+            return false;
+        }
+    }
+    true
+}
+
 /// Takes a pending reclaim request, or triggers one automatically when significant VRAM has been
-/// demoted to system RAM (`outside >= RECLAIM_OUTSIDE` with headroom, or `outside >= RECLAIM_FORCED_OUTSIDE`
-/// on a full card so hot render targets are promoted back ahead of cold textures), respecting cooldown.
+/// demoted to system RAM (`outside >= 64 MiB` on small cards or `128 MiB` otherwise with headroom,
+/// or `outside >= RECLAIM_FORCED_OUTSIDE` on a full card so hot allocations are promoted back ahead
+/// of cold textures), respecting cooldown.
 pub(super) fn take_reclaim_if_needed(outside: u64, used: u64, room: u64) -> bool {
     if !reclaim_on() {
         return false;
     }
     let requested = RECLAIM_WANTED.swap(false, Relaxed);
-    let has_headroom = used + RECLAIM_ROOM <= room;
-    let should = (requested && outside >= RECLAIM_OUTSIDE && has_headroom)
-        || (outside >= RECLAIM_OUTSIDE && has_headroom)
-        || outside >= RECLAIM_FORCED_OUTSIDE;
-    if !should {
+    let mut last = LAST_RECLAIM.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = last.map(|(when, prev_outside, prev_headroom)| (when.elapsed(), prev_outside, prev_headroom));
+    if !should_reclaim(requested, outside, used, room, card::small(), prev) {
         return false;
     }
-    let mut last = LAST_RECLAIM.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((when, prev_outside)) = *last {
-        let spiked = outside >= prev_outside.saturating_add(RECLAIM_SPIKE_BYTES);
-        let wait = if spiked { RECLAIM_SPIKE_COOLDOWN } else { RECLAIM_COOLDOWN };
-        if when.elapsed() < wait {
-            return false;
-        }
-    }
-    *last = Some((Instant::now(), outside));
+    let has_headroom = used.saturating_add(RECLAIM_ROOM) <= room;
+    *last = Some((Instant::now(), outside, has_headroom));
     true
 }
 
-/// Evicts and immediately makes resident `items` in small batches while the GPU is idle,
+fn evict_and_make_resident_batch(device: &ID3D12Device, items: &[(ID3D12Pageable, u64)], stop_on_full: bool) -> (usize, u64) {
+    let (mut count, mut bytes) = (0usize, 0u64);
+    for chunk in items.chunks(RECLAIM_CHUNK) {
+        let list: Vec<Option<ID3D12Pageable>> = chunk.iter().map(|(p, _)| Some(p.clone())).collect();
+        // SAFETY: caller holds all queues idle; every pageable in `list` is live for the call.
+        // Evict + MakeResident preserves contents and GPU VAs.
+        if let Err(why) = unsafe { device.Evict(&list) } {
+            tracing::warn!("PC renderer: residency reclaim chunk Evict failed ({why}); retrying individually");
+            for (p, size) in chunk {
+                let single = [Some(p.clone())];
+                if unsafe { device.Evict(&single) }.is_err() {
+                    continue;
+                }
+                if unsafe { device.MakeResident(&single) }.is_ok() {
+                    count += 1;
+                    bytes += *size;
+                } else if stop_on_full {
+                    return (count, bytes);
+                }
+            }
+            continue;
+        }
+        if let Err(why) = unsafe { device.MakeResident(&list) } {
+            tracing::warn!("PC renderer: residency reclaim chunk MakeResident failed ({why}); retrying individually");
+            let mut full = false;
+            for (p, size) in chunk {
+                let single = [Some(p.clone())];
+                if unsafe { device.MakeResident(&single) }.is_ok() {
+                    count += 1;
+                    bytes += *size;
+                } else if stop_on_full {
+                    full = true;
+                }
+            }
+            if full {
+                return (count, bytes);
+            }
+            continue;
+        }
+        count += chunk.len();
+        bytes += chunk.iter().map(|(_, b)| *b).sum::<u64>();
+    }
+    (count, bytes)
+}
+
+/// Evicts and immediately makes resident `hot` (and optionally `low_files`) while the GPU is idle,
 /// prompting WDDM to promote allocations that were demoted to system RAM back into local VRAM.
-/// When `cold` is non-empty, its residency priority is lowered first so WDDM evicts cold textures
-/// rather than the hot render targets being promoted.
-/// Returns `(reclaimed_count, reclaimed_bytes)`.
-pub(super) fn reclaim_pageables(device: &ID3D12Device, items: &[(ID3D12Pageable, u64)], cold: &[ID3D12Pageable]) -> (usize, u64) {
+/// `cold` and `low_files` are explicitly set to `D3D12_RESIDENCY_PRIORITY_LOW` so WDDM always
+/// sacrifices streamed file textures before hot render targets, RT structures, and buffer heaps.
+/// Returns `(hot_reclaimed_count, file_reclaimed_count, total_reclaimed_bytes)`.
+pub(super) fn reclaim_pageables(
+    device: &ID3D12Device,
+    hot: &[(ID3D12Pageable, u64)],
+    low_files: &[(ID3D12Pageable, u64)],
+    cold: &[ID3D12Pageable],
+    reclaim_files: bool,
+) -> (usize, usize, u64) {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Device1,
     };
@@ -99,34 +161,26 @@ pub(super) fn reclaim_pageables(device: &ID3D12Device, items: &[(ID3D12Pageable,
             // SAFETY: live pageables; both slices live for the call.
             let _ = unsafe { dev1.SetResidencyPriority(list.len() as u32, list.as_ptr(), prios.as_ptr()) };
         }
-        if !items.is_empty() {
-            let list: Vec<Option<ID3D12Pageable>> = items.iter().map(|(p, _)| Some(p.clone())).collect();
+        if !low_files.is_empty() {
+            let list: Vec<Option<ID3D12Pageable>> = low_files.iter().map(|(p, _)| Some(p.clone())).collect();
+            let prios = vec![D3D12_RESIDENCY_PRIORITY_LOW; list.len()];
+            // SAFETY: live pageables; both slices live for the call.
+            let _ = unsafe { dev1.SetResidencyPriority(list.len() as u32, list.as_ptr(), prios.as_ptr()) };
+        }
+        if !hot.is_empty() {
+            let list: Vec<Option<ID3D12Pageable>> = hot.iter().map(|(p, _)| Some(p.clone())).collect();
             let prios = vec![D3D12_RESIDENCY_PRIORITY_HIGH; list.len()];
             // SAFETY: live pageables; both slices live for the call.
             let _ = unsafe { dev1.SetResidencyPriority(list.len() as u32, list.as_ptr(), prios.as_ptr()) };
         }
     }
-    let (mut count, mut bytes) = (0usize, 0u64);
-    for chunk in items.chunks(RECLAIM_CHUNK) {
-        let list: Vec<Option<ID3D12Pageable>> = chunk.iter().map(|(p, _)| Some(p.clone())).collect();
-        // SAFETY: caller holds all queues idle; every pageable in `list` is live for the call.
-        // Evict + MakeResident preserves contents and GPU VAs.
-        if let Err(why) = unsafe { device.Evict(&list) } {
-            tracing::warn!("PC renderer: residency reclaim Evict failed: {why}");
-            break;
-        }
-        if let Err(why) = unsafe { device.MakeResident(&list) } {
-            tracing::warn!("PC renderer: residency reclaim MakeResident failed: {why}");
-            // Retry individually so nothing stays evicted if a single item cannot fit.
-            for item in &list {
-                let _ = unsafe { device.MakeResident(std::slice::from_ref(item)) };
-            }
-            break;
-        }
-        count += chunk.len();
-        bytes += chunk.iter().map(|(_, b)| *b).sum::<u64>();
-    }
-    (count, bytes)
+    let (hot_count, hot_bytes) = evict_and_make_resident_batch(device, hot, false);
+    let (file_count, file_bytes) = if reclaim_files && !low_files.is_empty() {
+        evict_and_make_resident_batch(device, low_files, true)
+    } else {
+        (0, 0)
+    };
+    (hot_count, file_count, hot_bytes + file_bytes)
 }
 
 /// Looks at it from now on, on a thread of its own: Windows takes its time with its counters. (Wine has none of them.)
@@ -254,9 +308,31 @@ mod tests {
         let res = res.unwrap();
         let va_before = unsafe { res.GetGPUVirtualAddress() };
         let pageable: ID3D12Pageable = res.cast().unwrap();
-        let (n, b) = reclaim_pageables(&gpu.device, &[(pageable, 65536)], &[]);
-        assert_eq!((n, b), (1, 65536));
+        let (n, f, b) = reclaim_pageables(&gpu.device, &[(pageable, 65536)], &[], &[], true);
+        assert_eq!((n, f, b), (1, 0, 65536));
         assert_eq!(unsafe { res.GetGPUVirtualAddress() }, va_before);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn small_card_reclaim_threshold_and_headroom_transition_retry() {
+        let mib = |n: u64| n << 20;
+        let room = mib(7030);
+        let used_headroom = mib(6500);
+        let used_full = mib(6980);
+        // Small card triggers at 64 MiB when headroom is available; large card waits for 128 MiB.
+        assert!(should_reclaim(false, mib(64), used_headroom, room, true, None));
+        assert!(!should_reclaim(false, mib(63), used_headroom, room, true, None));
+        assert!(!should_reclaim(false, mib(64), used_headroom, room, false, None));
+        assert!(should_reclaim(false, mib(128), used_headroom, room, false, None));
+        // Forced reclaim on a full card only kicks in at 256 MiB.
+        assert!(!should_reclaim(false, mib(192), used_full, room, true, None));
+        assert!(should_reclaim(false, mib(256), used_full, room, true, None));
+        // Transitioning from !prev_had_headroom -> has_headroom retries after 10s instead of 60s.
+        assert!(!should_reclaim(false, mib(192), used_headroom, room, true, Some((Duration::from_secs(9), mib(256), false))));
+        assert!(should_reclaim(false, mib(192), used_headroom, room, true, Some((Duration::from_secs(10), mib(256), false))));
+        // Normal cooldown stays 60s when headroom did not newly open and outside did not spike.
+        assert!(!should_reclaim(false, mib(192), used_headroom, room, true, Some((Duration::from_secs(30), mib(192), true))));
+        assert!(should_reclaim(false, mib(192), used_headroom, room, true, Some((Duration::from_secs(60), mib(192), true))));
     }
 }

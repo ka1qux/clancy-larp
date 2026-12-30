@@ -108,6 +108,12 @@ fn is_over([used, room]: [u64; 2]) -> bool {
     used > room + room / 10
 }
 
+/// Whether slow frames are explained by VRAM eviction or a near-full small-card budget rather than slow direct GPU_UPLOAD reads.
+fn due_to_memory(memory: Option<[u64; 2]>, outside: u64, small_card: bool) -> bool {
+    outside >= super::strayed::WORTH_A_WORD
+        || memory.is_some_and(|m| is_over(m) || (small_card && m[0].saturating_add(128 << 20) >= m[1]))
+}
+
 /// The card took so many milliseconds for each of the frames that were looked at.
 pub(super) fn took(ms: f64) {
     let Some(file) = FILE.get() else { return };
@@ -115,7 +121,7 @@ pub(super) fn took(ms: f64) {
     if NEVER.load(Relaxed) {
         return;
     }
-    if super::card::memory_used().is_some_and(is_over) {
+    if due_to_memory(super::card::memory_used(), super::strayed::bytes(), super::card::small()) {
         return;
     }
     let pc = PC.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -173,6 +179,19 @@ mod tests {
         let mib = |used: u64, room: u64| is_over([used << 20, room << 20]);
         assert!(mib(14091, 10312) && mib(14485, 10342));
         assert!(!mib(6293, 7065) && !mib(7200, 7065) && !mib(0, 0));
+    }
+
+    #[test]
+    fn vram_eviction_or_tight_small_card_budget_does_not_count_as_crawl() {
+        let mib = |n: u64| n << 20;
+        let room = mib(7030);
+        assert!(due_to_memory(Some([mib(6200), room]), mib(64), true));
+        assert!(due_to_memory(Some([mib(6200), room]), mib(64), false));
+        assert!(due_to_memory(Some([mib(6902), room]), 0, true));
+        assert!(!due_to_memory(Some([mib(6902), room]), 0, false));
+        assert!(!due_to_memory(Some([mib(6200), room]), 0, true));
+        assert!(due_to_memory(None, mib(128), true));
+        assert!(!due_to_memory(None, 0, true));
     }
 
     #[test]

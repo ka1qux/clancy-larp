@@ -1059,37 +1059,38 @@ extern "system" fn frame_ends() -> u64 {
         if let Some([used, room, _]) = super::card::memory() {
             let outside = super::strayed::bytes();
             if super::strayed::take_reclaim_if_needed(outside, used, room) {
-                let (mut items, cold) = s.r.textures.split_pageables(super::stale::now(), 300);
-                let tex_count = items.len();
+                let (mut hot, cold) = s.r.textures.split_pageables(super::stale::now(), 300);
+                let tex_count = hot.len();
                 let cold_count = cold.len();
-                items.extend(s.r.rays.pageables());
-                let ray_count = items.len() - tex_count;
-                items.extend(s.r.space.pageables());
-                let space_count = items.len() - tex_count - ray_count;
-                let file_count = if used + super::strayed::RECLAIM_ROOM <= room {
-                    let before = items.len();
-                    items.extend(s.r.views.files.pageables());
-                    items.len() - before
-                } else {
-                    0
-                };
+                hot.extend(s.r.rays.pageables());
+                let ray_count = hot.len() - tex_count;
+                hot.extend(s.r.space.pageables());
+                let space_count = hot.len() - tex_count - ray_count;
+                hot.extend(s.r.views.pageables());
+                let view_count = hot.len() - tex_count - ray_count - space_count;
+                let has_headroom = used.saturating_add(super::strayed::RECLAIM_ROOM) <= room;
+                let low_files = s.r.views.files.pageables();
+                let file_count = if has_headroom { low_files.len() } else { 0 };
                 let began = std::time::Instant::now();
-                let mut done = (0usize, 0u64);
+                let mut done = (0usize, 0usize, 0u64);
                 let ran = s.lists.with_idle(std::time::Duration::from_secs(2), || {
-                    done = super::strayed::reclaim_pageables(&s.r.device, &items, &cold);
+                    done = super::strayed::reclaim_pageables(&s.r.device, &hot, &low_files, &cold, has_headroom);
                 });
                 if ran {
                     tracing::info!(
-                        "PC renderer: {} MiB outside the card ({} of {} MiB used): reclaimed residency for {} of {} hot textures, {} ray heaps, {} buffer heaps and {} file heaps ({} MiB; {} cold lowered) in {:.1} ms",
+                        "PC renderer: {} MiB outside the card ({} of {} MiB used): reclaimed residency for {} of {} hot ({} textures, {} ray heaps, {} buffer heaps, {} view buffers) and {} of {} low-priority file heaps ({} MiB; {} cold lowered) in {:.1} ms",
                         outside >> 20,
                         used >> 20,
                         room >> 20,
                         done.0,
+                        hot.len(),
                         tex_count,
                         ray_count,
                         space_count,
+                        view_count,
+                        done.1,
                         file_count,
-                        done.1 >> 20,
+                        done.2 >> 20,
                         cold_count,
                         began.elapsed().as_secs_f64() * 1000.0
                     );

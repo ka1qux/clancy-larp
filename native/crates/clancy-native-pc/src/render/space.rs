@@ -1850,7 +1850,7 @@ impl Space {
         b.heaps.push(Tiles::whole(h));
         self.map(&mut b, vec![Run { window: short / STEP, earlier: 0, to: (short % STEP / GRANULE) as u32, heap: n, from: 0, tiles: count as u32 }])?;
         // SAFETY: a plain question.
-        Ok(Mapped { va: unsafe { resource.GetGPUVirtualAddress() }, cpu, resource, bytes: count * GRANULE, short })
+        Ok(Mapped { va: unsafe { resource.GetGPUVirtualAddress() }, cpu, resource, bytes: count * GRANULE, short, pageable: None })
     }
 
     /// The card's address and short address (0: none) of bytes that are already backed for good in memory shown in place or in the arena.
