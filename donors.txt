@@ -1,4 +1,4 @@
-# supporters of Clancy, by amount; updated 2026-12-30T19:14Z
+# supporters of Clancy, by amount; updated 2026-12-30T19:58Z
 157500	aisllan	pra empatar seu prejuízo chefe
 27329	Gilberto Tomás	
 14700	mjkenjoyer	tá salvando nós com pc de pobre <3
@@ -103,6 +103,7 @@
 1050	Alessandro	Apenas continue meu amigo... só vai!
 1050	AlexandreArcb580	Obrigado por dar uma ajuda pra galera da intel. É pouco mas…
 1050	apertaoplay22	Direto do RJ pra apoiar nosso desenvolvedor tupiniquim.
+1050	Barboza	
 1050	benchior	Obrigado pelos seus serviços a comunidade
 1050	Carolina Fleury	Salve Ka1qux, mais de 15 dias que migrei pro Clancy e só al…
 1050	Carrot	Muito obrigado doguinho
