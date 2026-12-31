@@ -36,8 +36,9 @@
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -89,7 +90,9 @@ const LOOSE: u16 = 1 << 15;
 /// Likewise: nobody but those who had an address alone ([`Wants::Always`]). A buffer of the card's may take the place of either.
 const NAMED: u16 = 1 << 14;
 /// What is left of it is the block's number and one.
+/// Slots `1..=SHOWS` are permanent pre-opened pieces in [`Space::shown`]; `DYNAMIC..=BLOCK` are releasable `by_address` blocks in [`Space::dynamic`].
 const BLOCK: u16 = NAMED - 1;
+const DYNAMIC: u16 = SHOWS as u16 + 1;
 /// Addresses below this have the short form.
 pub(crate) const SHORT: u64 = 0x7fff_0000;
 /// `MEM_TOP_DOWN`: from the highest free addresses on (low ones are what the title gets for its own 32-bit requests).
@@ -135,12 +138,18 @@ fn excess_heaps(empty: usize) -> usize {
     empty.saturating_sub(SPARE)
 }
 
+/// How many tiles a dealt heap holds.
+const TILES_PER_HEAP: usize = (HEAP / GRANULE) as usize;
+const _: () = assert!(TILES_PER_HEAP == 64);
+
 /// A heap by its number.
 struct Tiles {
     /// (Gone when nothing was in it for a while.)
     heap: Option<Heap>,
     /// How many of its tiles are dealt out.
     used: u32,
+    /// Bit `t` (`0..64`) is 1 while tile `t` is free in this dealt heap (0 for whole / gone heaps).
+    free_mask: u64,
     /// Entries for this heap still in the empty queue, including stale ones.
     queued: usize,
     /// For each tile the places in the windows it was mapped to; some show another one by now. None for a heap that is somebody's as a whole:
@@ -150,10 +159,10 @@ struct Tiles {
 
 impl Tiles {
     fn whole(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, queued: 0, shows: Vec::new() }
+        Tiles { heap: Some(heap), used: 0, free_mask: 0, queued: 0, shows: Vec::new() }
     }
     fn dealt(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, queued: 0, shows: vec![Vec::new(); (HEAP / GRANULE) as usize] }
+        Tiles { heap: Some(heap), used: 0, free_mask: u64::MAX, queued: 0, shows: vec![Vec::new(); TILES_PER_HEAP] }
     }
     fn emptied(&mut self, now: u64, n: u32) -> (u64, u32, Instant) {
         self.queued += 1;
@@ -214,8 +223,13 @@ struct Backing {
     gone: VecDeque<(u64, Heap)>,
     /// What each place in the windows shows that was ever mapped: heap and tile.
     shown: HashMap<Place, (u32, u32)>,
-    /// Tiles with nothing in them: heap and number.
-    free: BTreeSet<(u32, u32)>,
+    /// Dealt heaps with at least one free tile, bucketed by `used` count (`0..64`).
+    /// Allocation packs the fullest non-empty bucket (`63..=1`, lowest heap index on tie) before touching empty heaps (`0`).
+    by_used: [BTreeSet<u32>; TILES_PER_HEAP],
+    /// Bit `u` (`0..64`) is 1 iff `by_used[u]` is non-empty.
+    non_empty_buckets: u64,
+    /// Total free tiles across all live dealt heaps.
+    free_tiles: usize,
     /// Where each granule's memory lies.
     places: HashMap<u64, (u32, u32)>,
     /// How many hold each granule that somebody holds.
@@ -228,6 +242,16 @@ struct Backing {
     left: HashMap<u64, u64>,
     /// Granules that have only what [`Space::copy_for_now`] put there: some bytes of the title's, and nothing around them.
     copied: BTreeSet<u64>,
+    /// Number of permanent pre-opened pieces installed in [`Space::shown`].
+    static_shows: usize,
+    /// Free indices in [`Space::dynamic`] available for reuse by new `by_address` blocks.
+    dynamic_vacant: BTreeSet<u16>,
+    /// Live dynamic `by_address` blocks: index in [`Space::dynamic`] -> `[from, to)`.
+    dynamic_live: HashMap<u16, (u64, u64)>,
+    /// Dynamic `by_address` blocks whose last active reference went: `(frame, index)`.
+    dynamic_retiring: VecDeque<(u64, u16)>,
+    /// Latest frame each retiring dynamic block was left in (dedups stale entries in `dynamic_retiring`).
+    dynamic_left: HashMap<u16, u64>,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -325,37 +349,19 @@ fn overlap(from: u64, to: u64, at: u64, end: u64) -> u64 {
     to.min(end).saturating_sub(from.max(at))
 }
 
-/// Snapshot after a failed decommit. Only published blocks hold both the heap and its buffer.
+/// Snapshot after a failed decommit. Only currently live `by_address` blocks hold both the heap and its buffer.
 pub(crate) fn retained(at: usize, bytes: usize, began: Instant) -> String {
-    use std::fmt::Write;
-
     let Some(space) = super::hooks::space() else {
         return "no renderer".into();
     };
-    let end = at.saturating_add(bytes) as u64;
-    let mut found = String::new();
-    for shown in space.shown.iter().map_while(OnceLock::get) {
-        let Some(opened) = shown.opened else { continue };
-        let (from, to) = (shown.from, shown.to);
-        let shared = overlap(from, to, at as u64, end);
-        if shared == 0 {
-            continue;
-        }
-        if !found.is_empty() {
-            found.push_str(", ");
-        }
-        let _ = write!(found, "[{from:#x}, {to:#x}) overlap={shared:#x}");
-        match began.checked_duration_since(opened) {
-            Some(age) => {
-                let _ = write!(found, " opened {} ms before decommit", age.as_millis());
-            }
-            None => found.push_str(" opened after decommit began"),
-        }
+    space.retained_in(at, bytes, began)
+}
+
+/// Non-blocking purge of any retired (fence-safe) `by_address` blocks overlapping `[at, at + bytes)` before `MEM_DECOMMIT`.
+pub(crate) fn release_retired_at(at: usize, bytes: usize) {
+    if let Some(space) = super::hooks::space() {
+        space.release_retired_at(at as u64, bytes as u64);
     }
-    if found.is_empty() {
-        found.push_str("none");
-    }
-    found
 }
 
 /// Stretches (where, how long) as text, those that touch as one. Not more than a line of the log bears.
@@ -390,12 +396,69 @@ struct Shown {
     flags: D3D12_RESOURCE_FLAGS,
 }
 
+enum ShownRef<'a> {
+    Static(&'a Shown),
+    Dynamic(Arc<Shown>),
+}
+
+impl Deref for ShownRef<'_> {
+    type Target = Shown;
+
+    #[inline]
+    fn deref(&self) -> &Shown {
+        match self {
+            ShownRef::Static(s) => s,
+            ShownRef::Dynamic(s) => s,
+        }
+    }
+}
+
+impl<'a> ShownRef<'a> {
+    #[inline]
+    fn buffer(self, later: u8) -> Placed<'a> {
+        match self {
+            ShownRef::Static(s) => Placed(PlacedInner::Static(match later {
+                0 => &s.resource,
+                n => s.later[usize::from(n - 1)].get().expect("later buffer initialized"),
+            })),
+            ShownRef::Dynamic(shown) => Placed(PlacedInner::Dynamic { shown, later }),
+        }
+    }
+}
+
+enum PlacedInner<'a> {
+    Static(&'a ID3D12Resource),
+    Dynamic { shown: Arc<Shown>, later: u8 },
+}
+
+/// A buffer holding an address in [`Space`]: either borrowed lock-free from a permanent window / pre-opened piece,
+/// or keeping a dynamically opened `by_address` block alive via its `Arc`.
+pub(crate) struct Placed<'a>(PlacedInner<'a>);
+
+impl Deref for Placed<'_> {
+    type Target = ID3D12Resource;
+
+    #[inline]
+    fn deref(&self) -> &ID3D12Resource {
+        match &self.0 {
+            PlacedInner::Static(r) => r,
+            PlacedInner::Dynamic { shown, later: 0 } => &shown.resource,
+            PlacedInner::Dynamic { shown, later } => shown.later[usize::from(*later - 1)].get().expect("later buffer initialized"),
+        }
+    }
+}
+
 /// See the module.
 pub(crate) struct Space {
     device: ID3D12Device,
     /// One for every [`STEP`] of the span.
     parts: Box<[OnceLock<Box<Part>>]>,
+    /// Permanent pre-opened pieces (`opened.is_none()`), lock-free.
     shown: Box<[OnceLock<Shown>]>,
+    /// Releasable `by_address` blocks (`opened.is_some()`), indexed by `slot - DYNAMIC`.
+    dynamic: RwLock<Vec<Option<Arc<Shown>>>>,
+    /// Number of dynamic blocks currently scheduled for retirement (fast-path guard for `release_retired_at`).
+    retiring_dynamic: AtomicUsize,
     backing: Mutex<Backing>,
     mapper: Arc<Mapper>,
     /// The processor cannot write the card's memory in place: what it writes goes by copies ([`Mapper::carry`]).
@@ -577,15 +640,73 @@ impl Drop for Second {
 }
 
 impl Backing {
-    /// One holder less in `frame`.
-    fn let_go(&mut self, g: u64, frame: u64) {
-        let Some(held) = self.held.get_mut(&g) else { return };
+    /// One holder less in `frame`. Returns whether this removed the last holder of `g`.
+    fn let_go(&mut self, g: u64, frame: u64) -> bool {
+        let Some(held) = self.held.get_mut(&g) else { return false };
         *held -= 1;
         if *held == 0 {
             self.held.remove(&g);
             self.left.insert(g, frame);
             self.leaving.push_back((frame, g));
+            return true;
         }
+        false
+    }
+
+    /// Schedules dynamic `by_address` block `idx` for fence-safe retirement after [`FRAMES`] frames.
+    fn retire_dynamic(&mut self, idx: u16, frame: u64) {
+        self.dynamic_left.insert(idx, frame);
+        self.dynamic_retiring.push_back((frame, idx));
+    }
+
+    /// Takes a free tile from the fullest partially-occupied dealt heap (`used` 63..=1, lowest heap index on tie),
+    /// falling back to an empty dealt heap (`used == 0`) only when no partial heap has room.
+    fn take_tile(&mut self) -> Option<(u32, u32)> {
+        let partial = self.non_empty_buckets & !1u64;
+        let bucket = if partial != 0 {
+            63 - partial.leading_zeros() as usize
+        } else if self.non_empty_buckets & 1 != 0 {
+            0
+        } else {
+            return None;
+        };
+        let n = self.by_used[bucket].pop_first()?;
+        if self.by_used[bucket].is_empty() {
+            self.non_empty_buckets &= !(1u64 << bucket);
+        }
+        let tiles = &mut self.heaps[n as usize];
+        debug_assert_eq!(tiles.used as usize, bucket);
+        let t = tiles.free_mask.trailing_zeros();
+        debug_assert!(t < TILES_PER_HEAP as u32);
+        tiles.free_mask &= !(1u64 << t);
+        tiles.used += 1;
+        self.free_tiles -= 1;
+        if (tiles.used as usize) < TILES_PER_HEAP {
+            let next = tiles.used as usize;
+            self.by_used[next].insert(n);
+            self.non_empty_buckets |= 1u64 << next;
+        }
+        Some((n, t))
+    }
+
+    /// Returns a tile to its dealt heap and moves the heap down one occupancy bucket. Returns the heap's new `used` count.
+    fn return_tile(&mut self, (n, t): (u32, u32)) -> u32 {
+        let tiles = &mut self.heaps[n as usize];
+        let old_used = tiles.used as usize;
+        if old_used < TILES_PER_HEAP {
+            self.by_used[old_used].remove(&n);
+            if self.by_used[old_used].is_empty() {
+                self.non_empty_buckets &= !(1u64 << old_used);
+            }
+        }
+        debug_assert_eq!(tiles.free_mask & (1u64 << t), 0);
+        tiles.free_mask |= 1u64 << t;
+        tiles.used -= 1;
+        self.free_tiles += 1;
+        let new_used = tiles.used as usize;
+        self.by_used[new_used].insert(n);
+        self.non_empty_buckets |= 1u64 << new_used;
+        tiles.used
     }
 
     /// The next granule nobody has held for [`FRAMES`] frames, since it was left for the last time.
@@ -672,6 +793,8 @@ impl Space {
             device: device.clone(),
             parts: (0..SPAN / STEP).map(|_| OnceLock::new()).collect(),
             shown: (0..SHOWS).map(|_| OnceLock::new()).collect(),
+            dynamic: RwLock::new(Vec::new()),
+            retiring_dynamic: AtomicUsize::new(0),
             backing: Mutex::new(Backing {
                 second,
                 heaps: Vec::new(),
@@ -679,13 +802,20 @@ impl Space {
                 empty: VecDeque::new(),
                 gone: VecDeque::new(),
                 shown: HashMap::new(),
-                free: BTreeSet::new(),
+                by_used: std::array::from_fn(|_| BTreeSet::new()),
+                non_empty_buckets: 0,
+                free_tiles: 0,
                 places: HashMap::new(),
                 held: HashMap::new(),
                 meant: HashMap::new(),
                 leaving: VecDeque::new(),
                 left: HashMap::new(),
                 copied: BTreeSet::new(),
+                static_shows: 0,
+                dynamic_vacant: BTreeSet::new(),
+                dynamic_live: HashMap::new(),
+                dynamic_retiring: VecDeque::new(),
+                dynamic_left: HashMap::new(),
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
@@ -766,11 +896,155 @@ impl Space {
 
     /// The block of the title's own memory that stands for an address.
     #[inline]
-    fn shown(&self, address: u64) -> Option<&Shown> {
-        match self.shown_at(address / GRANULE) & BLOCK {
-            0 => None,
-            n => self.shown[usize::from(n) - 1].get(),
+    fn shown(&self, address: u64) -> Option<ShownRef<'_>> {
+        let n = self.shown_at(address / GRANULE) & BLOCK;
+        if n == 0 {
+            return None;
         }
+        if usize::from(n) <= SHOWS {
+            return self.shown[usize::from(n) - 1].get().map(ShownRef::Static);
+        }
+        let idx = usize::from(n - DYNAMIC);
+        let dyn_table = self.dynamic.read().unwrap_or_else(PoisonError::into_inner);
+        let s = dyn_table.get(idx)?.as_ref()?.clone();
+        drop(dyn_table);
+        (s.from <= address && address < s.to).then_some(ShownRef::Dynamic(s))
+    }
+
+    /// Snapshot of currently live `by_address` blocks overlapping `[at, at + bytes)`.
+    pub(crate) fn retained_in(&self, at: usize, bytes: usize, began: Instant) -> String {
+        use std::fmt::Write;
+
+        let end = at.saturating_add(bytes) as u64;
+        let dyn_table = self.dynamic.read().unwrap_or_else(PoisonError::into_inner);
+        let mut found = String::new();
+        for shown in dyn_table.iter().flatten() {
+            let Some(opened) = shown.opened else { continue };
+            let (from, to) = (shown.from, shown.to);
+            let shared = overlap(from, to, at as u64, end);
+            if shared == 0 {
+                continue;
+            }
+            if !found.is_empty() {
+                found.push_str(", ");
+            }
+            let _ = write!(found, "[{from:#x}, {to:#x}) overlap={shared:#x}");
+            match began.checked_duration_since(opened) {
+                Some(age) => {
+                    let _ = write!(found, " opened {} ms before decommit", age.as_millis());
+                }
+                None => found.push_str(" opened after decommit began"),
+            }
+        }
+        if found.is_empty() {
+            found.push_str("none");
+        }
+        found
+    }
+
+    /// Non-blocking purge of expired `by_address` blocks overlapping `[at, at + bytes)`.
+    /// Drops `Arc<Shown>` outside `self.backing`; never waits on GPU fences under any lock.
+    pub(crate) fn release_retired_at(&self, at: u64, bytes: u64) {
+        if self.retiring_dynamic.load(Acquire) == 0 {
+            return;
+        }
+        let Ok(mut b) = self.backing.try_lock() else {
+            return;
+        };
+        let now = self.frame.load(Relaxed);
+        let end = at.saturating_add(bytes);
+        let ready: Vec<u16> = b
+            .dynamic_left
+            .iter()
+            .filter_map(|(&idx, &since)| {
+                if since + FRAMES > now {
+                    return None;
+                }
+                let &(from, to) = b.dynamic_live.get(&idx)?;
+                (overlap(from, to, at, end) > 0 && !self.dynamic_active(&b, idx, from, to)).then_some(idx)
+            })
+            .collect();
+        if ready.is_empty() {
+            return;
+        }
+        let mut retired = Vec::with_capacity(ready.len());
+        for idx in ready {
+            b.dynamic_left.remove(&idx);
+            if let Some(arc) = self.take_dynamic(&mut b, idx) {
+                retired.push(arc);
+            }
+        }
+        self.retiring_dynamic.store(b.dynamic_left.len(), Release);
+        drop(b);
+        drop(retired);
+    }
+
+    /// Whether any granule of dynamic block `idx` still has an active `Wants::Buffer`, `Wants::Always`, or held card buffer.
+    fn dynamic_active(&self, b: &Backing, idx: u16, from: u64, to: u64) -> bool {
+        let slot = DYNAMIC + idx;
+        (from / GRANULE..to / GRANULE).any(|g| {
+            if self.shown_at(g) & BLOCK != slot {
+                return false;
+            }
+            b.meant.get(&g).is_some_and(|m| m.buffers > 0 || m.named.is_some())
+                || (b.held.contains_key(&g) && !b.places.contains_key(&g))
+        })
+    }
+
+    /// Schedules a dynamic `by_address` block for retirement if all of its granules are inactive.
+    fn maybe_retire_dynamic(&self, b: &mut Backing, slot: u16, frame: u64) {
+        if slot < DYNAMIC {
+            return;
+        }
+        let idx = slot - DYNAMIC;
+        if let Some(&(from, to)) = b.dynamic_live.get(&idx)
+            && !self.dynamic_active(b, idx, from, to)
+        {
+            b.retire_dynamic(idx, frame);
+            self.retiring_dynamic.store(b.dynamic_left.len(), Release);
+        }
+    }
+
+    /// Removes dynamic block `idx` from granule pointers and the registry, returning its `Arc` to be dropped outside `self.backing`.
+    fn take_dynamic(&self, b: &mut Backing, idx: u16) -> Option<Arc<Shown>> {
+        let (from, to) = b.dynamic_live.remove(&idx)?;
+        let slot = DYNAMIC + idx;
+        for g in from / GRANULE..to / GRANULE {
+            if let Some(p) = self.part(g / PER) {
+                let cell = &p.shown_at[(g % PER) as usize];
+                if cell.load(Relaxed) & BLOCK == slot {
+                    cell.store(0, Release);
+                }
+            }
+        }
+        let arc = {
+            let mut dyn_table = self.dynamic.write().unwrap_or_else(PoisonError::into_inner);
+            dyn_table.get_mut(usize::from(idx)).and_then(Option::take)
+        };
+        b.dynamic_vacant.insert(idx);
+        arc
+    }
+
+    /// Collects all dynamic `by_address` blocks whose fence-safe grace window has elapsed and remain inactive.
+    fn drain_retired_dynamic(&self, b: &mut Backing, now: u64) -> Vec<Arc<Shown>> {
+        let mut retired = Vec::new();
+        while let Some(&(since, idx)) = b.dynamic_retiring.front()
+            && since + FRAMES <= now
+        {
+            b.dynamic_retiring.pop_front();
+            if b.dynamic_left.get(&idx) != Some(&since) {
+                continue;
+            }
+            b.dynamic_left.remove(&idx);
+            if let Some(&(from, to)) = b.dynamic_live.get(&idx)
+                && !self.dynamic_active(b, idx, from, to)
+                && let Some(arc) = self.take_dynamic(b, idx)
+            {
+                retired.push(arc);
+            }
+        }
+        self.retiring_dynamic.store(b.dynamic_left.len(), Release);
+        retired
     }
 
     /// See [`Part::shown_at`].
@@ -794,11 +1068,12 @@ impl Space {
 
     /// The buffer an address lies in and the place in it (below [`STEP`]). `None` where nothing was ever put.
     #[inline]
-    pub(crate) fn place(&self, address: u64) -> Option<(&ID3D12Resource, u64)> {
+    pub(crate) fn place(&self, address: u64) -> Option<(Placed<'_>, u64)> {
         if let Some(s) = self.shown(address) {
-            return Some((&s.resource, address - s.from));
+            let off = address - s.from;
+            return Some((s.buffer(0), off));
         }
-        Some((&self.window_at(address)?.resource, address % STEP))
+        Some((Placed(PlacedInner::Static(&self.window_at(address)?.resource)), address % STEP))
     }
 
     /// How many bytes from an address on lie in the buffer [`Self::place`] says.
@@ -874,14 +1149,22 @@ impl Space {
     /// Where the card has all of this, for the report of a card that stopped where nobody says which address it could not read. (Under Wine the
     /// system's own log has that address, and it is of the same kind.)
     pub(crate) fn whereabouts(&self) -> String {
-        let shown = self.shown.iter().filter_map(OnceLock::get).map(|s| (s.va, s.to - s.from));
+        let mut shown: Vec<(u64, u64)> = self.shown.iter().filter_map(OnceLock::get).map(|s| (s.va, s.to - s.from)).collect();
+        if let Ok(dyn_table) = self.dynamic.try_read() {
+            shown.extend(dyn_table.iter().flatten().map(|s| (s.va, s.to - s.from)));
+        }
         let windows = self.parts.iter().filter_map(OnceLock::get).flat_map(|p| [&p.window, &p.earlier[0], &p.earlier[1]]).filter_map(OnceLock::get);
-        format!("the title's own memory at {}; windows at {}", runs(shown.collect()), runs(windows.map(|w| (w.va, 2 * STEP)).collect()))
+        format!("the title's own memory at {}; windows at {}", runs(shown), runs(windows.map(|w| (w.va, 2 * STEP)).collect()))
     }
 
     /// What lies at one of the card's addresses, for the report of a card that stopped.
     pub(crate) fn what_is(&self, va: u64) -> Option<String> {
         if let Some(s) = self.shown.iter().filter_map(OnceLock::get).find(|s| va.wrapping_sub(s.va) < s.to - s.from) {
+            return Some(format!("the title's own memory at {:#x}, shown in place ({:#x} to {:#x})", s.from + (va - s.va), s.from, s.to));
+        }
+        if let Ok(dyn_table) = self.dynamic.try_read()
+            && let Some(s) = dyn_table.iter().flatten().find(|s| va.wrapping_sub(s.va) < s.to - s.from)
+        {
             return Some(format!("the title's own memory at {:#x}, shown in place ({:#x} to {:#x})", s.from + (va - s.va), s.from, s.to));
         }
         for (step, p) in self.parts.iter().enumerate().filter_map(|(step, p)| Some((step as u64, p.get()?))) {
@@ -908,7 +1191,7 @@ impl Space {
     }
 
     /// The same for an address nothing was put at yet: a view may name it (what has no memory reads as nothing).
-    pub(crate) fn place_of_any(&self, address: u64) -> Option<(&ID3D12Resource, u64)> {
+    pub(crate) fn place_of_any(&self, address: u64) -> Option<(Placed<'_>, u64)> {
         if address >= SPAN {
             return None;
         }
@@ -1037,7 +1320,7 @@ impl Space {
     /// A place for a view of 12-byte texels that begins at an address: a buffer, the place in it, a multiple of 12, and how many bytes lie
     /// there from it on. The `len` bytes are shown there from now on, with whatever memory they have or get. `None`: the address is no
     /// multiple of 4, it lies outside, or in the first granules of a block of the title's own memory, which has nothing in front.
-    pub(crate) fn on_twelve(&self, address: u64, len: u64) -> Option<(&ID3D12Resource, u64, u64)> {
+    pub(crate) fn on_twelve(&self, address: u64, len: u64) -> Option<(Placed<'_>, u64, u64)> {
         let (buffer, at) = self.place_of_any(address)?;
         let (off, room) = ((at % 12) as u32, self.room(address));
         if off == 0 {
@@ -1057,7 +1340,8 @@ impl Space {
                 let made = self.over(&s.heap, from, s.to - s.from - from, s.flags).ok()?;
                 let _ = cell.set(made);
             }
-            return Some((cell.get()?, at - from, room));
+            cell.get()?;
+            return Some((s.buffer(later as u8), at - from, room));
         }
         let earlier = 3 - off / 4;
         let (step, more) = (address / STEP, u64::from(earlier) * GRANULE);
@@ -1081,7 +1365,7 @@ impl Space {
             }
             self.counts.earlier.fetch_add(all.len() as u64, Relaxed);
         }
-        Some((&self.part(step)?.earlier[earlier as usize - 1].get()?.resource, at + more, room - more))
+        Some((Placed(PlacedInner::Static(&self.part(step)?.earlier[earlier as usize - 1].get()?.resource)), at + more, room - more))
     }
 
     /// Whether the bytes lie in the span, all of them.
@@ -1127,21 +1411,24 @@ impl Space {
             self.counts.outside.fetch_add(1, Relaxed);
             return Err(format!("{address:#x} and {len} bytes behind it have no window"));
         }
-        // (All of it is, and whoever needs it for good has said so.)
+        // (All of it is in a permanent piece, and whoever needs it for good has said so.)
         let there = |(g, _)| self.shown_at(g) != 0 && (wants == Wants::Perhaps || self.shown_at(g) & LOOSE == 0);
         let end = address + len.max(1);
-        let in_one = || self.shown(address).is_some_and(|s| address + len <= s.to);
-        if wants != Wants::Buffer && in_one() && Self::touched(address, len).all(there) {
+        let in_one_static = || matches!(self.shown(address), Some(ShownRef::Static(s)) if address + len <= s.to);
+        if wants != Wants::Buffer && in_one_static() && Self::touched(address, len).all(there) {
             return Ok(true);
         }
         let mut b = self.lock();
         if Self::touched(address, len).any(|(g, _)| b.places.contains_key(&g)) {
             return Ok(false);
         }
-        if let Err(why) = self.show_locked(address, len, &wants) {
-            self.counts.not_shown.fetch_add(1, Relaxed);
-            return Err(why);
-        }
+        let slot = match self.show_locked(&mut b, address, len, &wants) {
+            Ok(slot) => slot,
+            Err(why) => {
+                self.counts.not_shown.fetch_add(1, Relaxed);
+                return Err(why);
+            }
+        };
         if wants != Wants::Perhaps {
             for (g, _) in Self::touched(address, len) {
                 let meant = b.meant.entry(g).or_default();
@@ -1156,6 +1443,8 @@ impl Space {
                 let bits = if meant.buffers == 0 { NAMED } else { 0 };
                 self.needed(g, bits);
             }
+        } else {
+            self.maybe_retire_dynamic(&mut b, slot, self.frame.load(Relaxed));
         }
         if says()
             && let Wants::Always(who) = wants
@@ -1168,6 +1457,7 @@ impl Space {
     /// The buffer is gone that both used ([`Wants::Buffer`]).
     pub(crate) fn no_longer(&self, address: u64, len: u64) {
         let mut b = self.lock();
+        let mut check_dynamic = Vec::new();
         for (g, _) in Self::touched(address, len) {
             let Some(meant) = b.meant.get_mut(&g) else { continue };
             meant.buffers = meant.buffers.saturating_sub(1);
@@ -1177,6 +1467,18 @@ impl Space {
                     b.meant.remove(&g);
                 }
                 self.needed(g, if named { NAMED } else { LOOSE });
+                if !named {
+                    let slot = self.shown_at(g) & BLOCK;
+                    if slot >= DYNAMIC && !check_dynamic.contains(&slot) {
+                        check_dynamic.push(slot);
+                    }
+                }
+            }
+        }
+        if !check_dynamic.is_empty() {
+            let now = self.frame.load(Relaxed);
+            for slot in check_dynamic {
+                self.maybe_retire_dynamic(&mut b, slot, now);
             }
         }
     }
@@ -1199,35 +1501,80 @@ impl Space {
         address < SPAN && self.shown(address).is_some()
     }
 
-    /// `asks`: who, for the log.
-    fn show_locked(&self, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
+    /// `asks`: who, for the log. Returns the `shown_at` slot id (`1..=SHOWS` static, `DYNAMIC..=BLOCK` dynamic).
+    fn show_locked(&self, b: &mut Backing, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<u16, String> {
         let end = address + len.max(1);
-        let blocks = self.counts.shows.load(Relaxed) as usize;
         // (Opened already, while the card had memory of its own for these bytes.)
-        if let Some(n) = self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= address && end <= s.to)) {
-            self.lies_in(n, address, end);
-            return Ok(());
+        if let Some(n) = self.shown.iter().take(b.static_shows).position(|s| s.get().is_some_and(|s| s.from <= address && end <= s.to)) {
+            let slot = n as u16 + 1;
+            self.lies_in(b, slot, address, end);
+            return Ok(slot);
         }
-        let cell = self.shown.get(blocks).ok_or("too many blocks of the title's memory")?;
+        if let Some(&idx) = b.dynamic_live.iter().find_map(|(idx, &(from, to))| (from <= address && end <= to).then_some(idx)) {
+            if b.dynamic_left.remove(&idx).is_some() {
+                self.retiring_dynamic.store(b.dynamic_left.len(), Release);
+            }
+            let slot = DYNAMIC + idx;
+            self.lies_in(b, slot, address, end);
+            return Ok(slot);
+        }
         let made = self.open(address, end, asks)?;
         let (from, to) = (made.from, made.to);
-        let _ = cell.set(made);
+        let slot = if made.opened.is_none() {
+            let cell = self.shown.get(b.static_shows).ok_or("too many blocks of the title's memory")?;
+            let _ = cell.set(made);
+            let slot = b.static_shows as u16 + 1;
+            b.static_shows += 1;
+            slot
+        } else {
+            let max_dynamic = usize::from(BLOCK - DYNAMIC) + 1;
+            let mut dyn_table = self.dynamic.write().unwrap_or_else(PoisonError::into_inner);
+            let idx = match b.dynamic_vacant.pop_first() {
+                Some(idx) => {
+                    dyn_table[usize::from(idx)] = Some(Arc::new(made));
+                    idx
+                }
+                None => {
+                    let next = dyn_table.len();
+                    if next >= max_dynamic {
+                        return Err("too many blocks of the title's memory".into());
+                    }
+                    dyn_table.push(Some(Arc::new(made)));
+                    next as u16
+                }
+            };
+            drop(dyn_table);
+            b.dynamic_live.insert(idx, (from, to));
+            DYNAMIC + idx
+        };
         self.counts.shows.fetch_add(1, Relaxed);
         self.counts.shown.fetch_add(to - from, Relaxed);
-        self.lies_in(blocks, address, end);
-        Ok(())
+        self.lies_in(b, slot, address, end);
+        Ok(slot)
     }
 
-    /// These bytes are those of block `n` of the title's memory from now on, but for the granules the card has memory of its own for. As far as
+    /// These bytes are those of block `slot` of the title's memory from now on, but for the granules the card has memory of its own for. As far as
     /// this knows nobody needs those to be that were not yet.
-    fn lies_in(&self, n: usize, from: u64, to: u64) {
+    fn lies_in(&self, b: &mut Backing, slot: u16, from: u64, to: u64) {
+        let mut overwritten = Vec::new();
         for g in from / GRANULE..to.div_ceil(GRANULE) {
             if self.granule(g) == 0 {
-                let loose = match self.shown_at(g) {
+                let before = self.shown_at(g);
+                let old_slot = before & BLOCK;
+                if old_slot >= DYNAMIC && old_slot != slot && !overwritten.contains(&old_slot) {
+                    overwritten.push(old_slot);
+                }
+                let loose = match before {
                     0 => LOOSE,
                     before => before & !BLOCK,
                 };
-                self.part_of(g / PER).shown_at[(g % PER) as usize].store((n as u16 + 1) | loose, Release);
+                self.part_of(g / PER).shown_at[(g % PER) as usize].store(slot | loose, Release);
+            }
+        }
+        if !overwritten.is_empty() {
+            let now = self.frame.load(Relaxed);
+            for old_slot in overwritten {
+                self.maybe_retire_dynamic(b, old_slot, now);
             }
         }
     }
@@ -1359,7 +1706,7 @@ impl Space {
             }
             // Then all of it is that, as far as it goes: a buffer has one address on the card. (Where that cannot be, what is left gets the card's.)
             self.counts.with_others.fetch_add(1, Relaxed);
-            if self.show_locked(address, len, &"what lies there with others").is_err() {
+            if self.show_locked(&mut b, address, len, &"what lies there with others").is_err() {
                 self.counts.not_shown.fetch_add(1, Relaxed);
             }
         }
@@ -1441,8 +1788,17 @@ impl Space {
         let mut b = self.lock();
         // (Under the lock: the frames of those that leave go up from first to last.)
         let frame = self.frame.load(Relaxed);
+        let mut check_dynamic = Vec::new();
         for (g, _) in Self::touched(address, len) {
-            b.let_go(g, frame);
+            if b.let_go(g, frame) {
+                let slot = self.shown_at(g) & BLOCK;
+                if slot >= DYNAMIC && !check_dynamic.contains(&slot) {
+                    check_dynamic.push(slot);
+                }
+            }
+        }
+        for slot in check_dynamic {
+            self.maybe_retire_dynamic(&mut b, slot, frame);
         }
     }
 
@@ -1460,16 +1816,13 @@ impl Space {
                 if b.copied.remove(&g) {
                     self.any_copied.store(!b.copied.is_empty(), Release);
                 }
-                let heap = &mut b.heaps[tile.0 as usize];
-                heap.used -= 1;
-                if heap.used == 0 {
-                    let entry = heap.emptied(now, tile.0);
+                if b.return_tile(tile) == 0 {
+                    let entry = b.heaps[tile.0 as usize].emptied(now, tile.0);
                     b.empty.push_back(entry);
                 }
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
                 self.set_granule(g, 0);
                 self.set_also_before(g, false);
-                b.free.insert(tile);
                 if let Some(second) = &mut b.second {
                     if let Some(p) = self.part(g / PER) {
                         p.second[(g % PER) as usize].store(0, Release);
@@ -1480,16 +1833,19 @@ impl Space {
                 self.counts.given_back.fetch_add(GRANULE, Relaxed);
             }
         }
+        let retired_shown = self.drain_retired_dynamic(&mut b, now);
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = b.free_tiles < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
+            drop(retired_shown);
             if to_do {
                 self.called.notify_one();
             }
         } else {
             let gone = self.past(&mut b, usize::MAX);
             drop(b);
+            drop(retired_shown);
             self.let_heaps_go(gone);
         }
     }
@@ -1512,7 +1868,7 @@ impl Space {
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b, 1), b.free.len() < LOW);
+                let (gone, more) = (self.past(&mut b, 1), b.free_tiles < LOW);
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1557,7 +1913,9 @@ impl Space {
             Some(t) => *t = Tiles::dealt(heap),
             None => b.heaps.push(Tiles::dealt(heap)),
         }
-        b.free.extend((0..(HEAP / GRANULE) as u32).map(|t| (n, t)));
+        b.by_used[0].insert(n);
+        b.non_empty_buckets |= 1;
+        b.free_tiles += TILES_PER_HEAP;
     }
 
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
@@ -1594,10 +1952,18 @@ impl Space {
     /// Takes a heap with nothing in it out of the books. Every place that still shows some of it shows nothing from now on: it reads as noughts.
     fn nothing_leads_to(&self, b: &mut Backing, n: u32) -> Option<Heap> {
         let tiles = &mut b.heaps[n as usize];
+        debug_assert_eq!(tiles.used, 0);
+        debug_assert_eq!(tiles.free_mask, u64::MAX);
         let heap = tiles.heap.take()?;
+        tiles.free_mask = 0;
+        if b.by_used[0].remove(&n) {
+            if b.by_used[0].is_empty() {
+                b.non_empty_buckets &= !1;
+            }
+            b.free_tiles -= TILES_PER_HEAP;
+        }
         let mut places: Vec<Place> = Vec::new();
         for (t, shows) in std::mem::take(&mut tiles.shows).into_iter().enumerate() {
-            b.free.remove(&(n, t as u32));
             places.extend(shows.into_iter().filter(|p| b.shown.get(p) == Some(&(n, t as u32)) && b.shown.remove(p).is_some()));
         }
         b.vacant.insert(n);
@@ -1631,15 +1997,14 @@ impl Space {
             if self.granule(g) == 0 {
                 // (A mapping that failed half way left a place without a window: it is used now.)
                 if !b.places.contains_key(&g) {
-                    if b.free.is_empty() {
+                    if b.free_tiles == 0 {
                         let hurry = std::time::Instant::now();
                         Self::deal(b, self.heap_to_deal()?);
                         self.counts.at_once.fetch_add(1, Relaxed);
                         slow::spent(On::Heaps, hurry.elapsed());
                     }
-                    // (The first ones first: the heaps behind them run empty.)
-                    let tile = b.free.pop_first().ok_or("no tile")?;
-                    b.heaps[tile.0 as usize].used += 1;
+                    // (Fullest partially-occupied heaps first so empty heaps stay clean for reclamation.)
+                    let tile = b.take_tile().ok_or("no tile")?;
                     b.places.insert(g, tile);
                 }
                 runs.add(g / PER, 0, (g % PER) as u32, b.places[&g]);
@@ -1660,18 +2025,20 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        if b.free_tiles < LOW && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
         self.counts.over_seams.fetch_add(over_seam.len() as u64, Relaxed);
+        let mut replaced_dynamic = Vec::new();
         for g in fresh {
             let (heap, tile) = b.places[&g];
             let cpu = match b.heaps[heap as usize].there().cpu {
                 0 => NO_ADDRESS,
                 cpu => cpu + tile as usize * GRANULE as usize,
             };
-            if instead && self.shown_at(g) != 0 {
+            let prev_shown = self.shown_at(g);
+            if instead && prev_shown != 0 {
                 // (What else lies there and was never announced is there still. If some of it cannot be read, nobody ever wrote it.)
                 if cpu == NO_ADDRESS {
                     let mut there = vec![0; GRANULE as usize];
@@ -1684,9 +2051,19 @@ impl Space {
                     files::copied(g * GRANULE, unsafe { std::slice::from_raw_parts_mut(cpu as *mut u8, GRANULE as usize) });
                 }
                 self.counts.instead.fetch_add(1, Relaxed);
+                let slot = prev_shown & BLOCK;
+                if slot >= DYNAMIC && !replaced_dynamic.contains(&slot) {
+                    replaced_dynamic.push(slot);
+                }
             }
             self.set_granule(g, cpu);
             self.part_of(g / PER).shown_at[(g % PER) as usize].store(0, Release);
+        }
+        if !replaced_dynamic.is_empty() {
+            let now = self.frame.load(Relaxed);
+            for slot in replaced_dynamic {
+                self.maybe_retire_dynamic(b, slot, now);
+            }
         }
         for g in over_seam {
             self.set_also_before(g, true);
@@ -2125,7 +2502,7 @@ impl Space {
                 }
                 let (window, place) = self.place(at).ok_or("a granule without a window")?;
                 // SAFETY: the caller's bytes; memory stands behind all of these granules in their own window.
-                unsafe { self.mapper.carry(window, place, at, from, n) }?;
+                unsafe { self.mapper.carry(&window, place, at, from, n) }?;
                 if let Some(p) = self.part(at / STEP) {
                     let first = (at % STEP / GRANULE) as usize;
                     p.written[first..=first + ((at % GRANULE + n - 1) / GRANULE) as usize].iter().for_each(|w| _ = w.fetch_add(1, Release));
@@ -2356,7 +2733,7 @@ mod tests {
         for (n, &(address, len)) in places.iter().enumerate() {
             assert!(short[n] + len <= SHORT && short[n] % GRANULE == address % GRANULE);
             let (window, at) = space.place(short[n]).expect("a window");
-            assert!(gpu.read_buffer(window, at, len) == all[n], "place {n}: other bytes at its short address");
+            assert!(gpu.read_buffer(&window, at, len) == all[n], "place {n}: other bytes at its short address");
             assert_eq!(space.short(address, len), Some(short[n]), "it stays the same");
         }
         // Another in the same granule shares it, found without the lock.
@@ -2375,7 +2752,7 @@ mod tests {
         let named = space.short(places[0].0, 256).expect("a short address");
         unsafe { space.write(places[0].0, again.as_ptr(), 256) }.expect("written");
         let (window, at) = space.place(named).expect("a window");
-        assert!(gpu.read_buffer(window, at, 256) == again);
+        assert!(gpu.read_buffer(&window, at, 256) == again);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
         println!("{}", space.line());
@@ -2400,13 +2777,13 @@ mod tests {
         for (n, &address) in places.iter().enumerate() {
             let want = if n == 5 { &over } else { &all[n] };
             let (window, at) = space.place(address).expect("a window");
-            assert!(gpu.read_buffer(window, at, 70_000) == *want, "place {n} at {address:#x}: the card read something else");
+            assert!(gpu.read_buffer(&window, at, 70_000) == *want, "place {n} at {address:#x}: the card read something else");
         }
         // The card writes, the processor reads its bytes in place.
         for (n, &address) in places.iter().enumerate().filter(|(n, _)| *n != 6) {
             let turned: Vec<u8> = all[n].iter().map(|b| !b).collect();
             let (window, at) = space.place(address).expect("a window");
-            gpu.write_buffer(window, at, &turned);
+            gpu.write_buffer(&window, at, &turned);
             let p = space.pointer(address).expect("memory");
             // SAFETY: the first bytes, inside the granule.
             let first = unsafe { std::slice::from_raw_parts(p, 8) }.to_vec();
@@ -2444,7 +2821,7 @@ mod tests {
                     want[49_152..].iter_mut().zip(next).for_each(|(w, b)| *w = b.wrapping_add(turn));
                 }
                 let (window, at) = space.place(address).expect("a window");
-                assert!(gpu.read_buffer(window, at, 70_000) == want, "turn {turn}, place {n} at {address:#x}: the card read something else");
+                assert!(gpu.read_buffer(&window, at, 70_000) == want, "turn {turn}, place {n} at {address:#x}: the card read something else");
                 assert!(space.pointer(address).is_none() && space.backed(address, 70_000), "it is there, and the processor does not see it");
             }
         }
@@ -2457,7 +2834,7 @@ mod tests {
         // SAFETY: as above.
         unsafe { space.write(20 * gib + 12, large.as_ptr(), large.len() as u64) }.expect("written");
         let (window, at) = space.place(20 * gib + 12).expect("a window");
-        assert!(gpu.read_buffer(window, at, large.len() as u64) == large);
+        assert!(gpu.read_buffer(&window, at, large.len() as u64) == large);
         println!("{}", space.line());
     }
 
@@ -2475,7 +2852,7 @@ mod tests {
         // SAFETY: the room is that long.
         assert!(unsafe { space.read(address + 100, back.as_mut_ptr(), 150_000) } && back == own[100..150_100]);
         let (window, at) = space.place(address).expect("a window");
-        assert!(gpu.read_buffer(window, at, 200_000) == own);
+        assert!(gpu.read_buffer(&window, at, 200_000) == own);
         assert_eq!(space.counts.from_elsewhere.load(Relaxed), 0);
         // Where nobody wrote, and where the title has no memory, there is nothing to read.
         space.hold(1 << 33, 64).expect("held");
@@ -2495,7 +2872,7 @@ mod tests {
                 space.written_back(cpu + at as usize, 8);
             }
             let (window, place) = space.place(frames + at).expect("a window");
-            assert_eq!(gpu.read_buffer(window, place, 8), (at ^ 0x55).to_le_bytes(), "the frames' data at {at:#x}");
+            assert_eq!(gpu.read_buffer(&window, place, 8), (at ^ 0x55).to_le_bytes(), "the frames' data at {at:#x}");
         }
         assert_eq!(space.bytes_on_card(), space.counts.heaps.load(Relaxed) - len - space.counts.beside.load(Relaxed));
         println!("{}", space.line());
@@ -2526,7 +2903,7 @@ mod tests {
             let mine = unsafe { std::slice::from_raw_parts_mut(own as *mut u8, (LEN - READ) as usize) };
             let seen = || {
                 let (window, at) = space.place(frames + READ).expect("a window");
-                gpu.read_buffer(window, at, LEN - READ)
+                gpu.read_buffer(&window, at, LEN - READ)
             };
             let sent = || space.mapper.line();
             assert!(seen().iter().all(|b| *b == 0), "nought at the beginning");
@@ -2556,7 +2933,7 @@ mod tests {
                     // SAFETY: inside the block, which the card's memory lies behind for good.
                     unsafe { l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: window.GetGPUVirtualAddress() + at + 4_000_000, Value: 0xdead_beef }, None) };
                 });
-                assert_eq!(gpu.read_buffer(window, at + 4_000_000, 4), 0xdead_beefu32.to_le_bytes());
+                assert_eq!(gpu.read_buffer(&window, at + 4_000_000, 4), 0xdead_beefu32.to_le_bytes());
                 // SAFETY: as above.
                 unsafe { space.written_back_whole(own + 3_000_000, 2_000_001) };
                 assert!(seen() == must, "turn {turn}: what the card wrote is still there");
@@ -2579,7 +2956,7 @@ mod tests {
             // SAFETY: as above.
             unsafe { ((cpu + 64) as *mut u32).write_volatile(77) };
             let (window, at) = space.place(frames + 64).expect("a window");
-            assert_eq!(gpu.read_buffer(window, at, 4), 77u32.to_le_bytes());
+            assert_eq!(gpu.read_buffer(&window, at, 4), 77u32.to_le_bytes());
             assert_eq!(space.bytes_on_card(), LEN - READ);
             println!("{}", sent());
         }
@@ -2602,7 +2979,7 @@ mod tests {
             let mine = unsafe { std::slice::from_raw_parts_mut(cpu as *mut u8, READ as usize) };
             let seen = |from: u64, len: u64| {
                 let (window, at) = space.place(frames + from).expect("a window");
-                gpu.read_buffer(window, at, len)
+                gpu.read_buffer(&window, at, len)
             };
             mine.copy_from_slice(&bytes_of(5, READ as u32));
             // Behind the pages the card sees at once what is written; of the pages nothing yet.
@@ -2658,7 +3035,7 @@ mod tests {
         }
         for (&address, bytes) in [b, a].iter().zip(&all) {
             let (window, at) = space.place(address).expect("a window");
-            assert!(gpu.read_buffer(window, at, bytes.len() as u64) == *bytes, "at {address:#x}");
+            assert!(gpu.read_buffer(&window, at, bytes.len() as u64) == *bytes, "at {address:#x}");
         }
         assert_eq!((space.counts.heaps.load(Relaxed), space.counts.given_back.load(Relaxed)), (HEAP, 3 * GRANULE));
         println!("{}", space.line());
@@ -2817,7 +3194,7 @@ mod tests {
         };
         let seen = |address: u64, len: u64| {
             let (window, at) = space.place(address).expect("a window");
-            gpu.read_buffer(window, at, len)
+            gpu.read_buffer(&window, at, len)
         };
         // The first fills a heap. The second lies in two others, over a seam between two windows, and has a second address and one for texels
         // of twelve bytes.
@@ -2852,7 +3229,7 @@ mod tests {
         for from in [b + GRANULE, before + GRANULE] {
             assert_eq!(seen(from, 64), vec![0; 64], "nothing is behind {from:#x}");
         }
-        assert_eq!(gpu.read_buffer(twelve, at, 24), vec![0; 24]);
+        assert_eq!(gpu.read_buffer(&twelve, at, 24), vec![0; 24]);
         assert!(seen(short, 64) == of_c[..64] && seen(c, 100) == of_c, "what leads elsewhere by now stays");
         // Used again, they have memory again, and a new heap has the number of one that went.
         let more = 2 + SPARE as u64;
@@ -2936,7 +3313,7 @@ mod tests {
         // SAFETY: inside the arena's mapping.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (cpu + 8_000_000) as *mut u8, bytes.len()) };
         let (window, at) = space.place(address + 8_000_000).expect("a window");
-        assert!(gpu.read_buffer(window, at, bytes.len() as u64) == bytes, "the card read something else");
+        assert!(gpu.read_buffer(&window, at, bytes.len() as u64) == bytes, "the card read something else");
         assert!(space.in_arena(address) && space.in_arena(address + len - 1) && !space.in_arena(address + len) && !space.in_arena(address - 1));
         assert_eq!((space.title_address(cpu as u64 + 8_000_000), space.title_address(cpu as u64 + len)), (address + 8_000_000, cpu as u64 + len));
         let inside = address + 256;
@@ -2955,15 +3332,15 @@ mod tests {
         // SAFETY: inside the arena's mapping.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), own as *mut u8, 200_000) };
         let (window, at) = space.place(seam).expect("a window");
-        let seen = gpu.read_buffer(window, at, 200_000);
+        let seen = gpu.read_buffer(&window, at, 200_000);
         assert!(seen[..BEFORE] == bytes[..BEFORE] && seen[BEFORE..].iter().all(|b| *b == 0), "the card read something else before");
         // SAFETY: as above, and nobody writes there.
         assert!(unsafe { space.written_back(own, 200_000) } && !unsafe { space.written_back(cpu, 200_000) });
-        assert!(gpu.read_buffer(window, at, 200_000) == bytes[..200_000], "the card read something else over the seam");
+        assert!(gpu.read_buffer(&window, at, 200_000) == bytes[..200_000], "the card read something else over the seam");
         // What is written for the engine there is seen at once.
         // SAFETY: memory of the test's.
         unsafe { space.write(seam + 50_000, bytes[7..].as_ptr(), 70_000) }.expect("written");
-        assert!(gpu.read_buffer(window, at + 50_000, 70_000) == bytes[7..70_007], "the card read something else afterwards");
+        assert!(gpu.read_buffer(&window, at + 50_000, 70_000) == bytes[7..70_007], "the card read something else afterwards");
         // SAFETY: as above.
         assert!(unsafe { std::slice::from_raw_parts((own + 50_000) as *const u8, 70_000) } == &bytes[7..70_007], "the processor read something else");
         assert_eq!(space.arena.get().map(|b| b.on_card), Some(100 << 17), "the two heaps do not lie in a row");
@@ -2975,7 +3352,7 @@ mod tests {
             // SAFETY: as above.
             assert_eq!(unsafe { (last as *mut u32).write(77); space.written_back(last, 4) }, read == 0);
             let (window, at) = space.place(address + len - 4).expect("a window");
-            assert_eq!((gpu.read_buffer(window, at, 4), space.arena.get().map(|b| b.on_card)), (vec![77, 0, 0, 0], Some(read)));
+            assert_eq!((gpu.read_buffer(&window, at, 4), space.arena.get().map(|b| b.on_card)), (vec![77, 0, 0, 0], Some(read)));
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
@@ -3002,7 +3379,7 @@ mod tests {
             let seen = |at: u64, len: u64| {
                 let (window, place) = space.place(at).expect("a window");
                 assert!(space.room(at) >= len);
-                gpu.read_buffer(window, place, len)
+                gpu.read_buffer(&window, place, len)
             };
             assert!(seen(address, len) == bytes, "all of it from the window it begins in");
             for at in [BORDER - 100, BORDER, BORDER + 70_004, address + len - 5000] {
@@ -3017,7 +3394,7 @@ mod tests {
             }
             // Texels of twelve bytes over the border.
             let (window, at, _) = (0..3).filter_map(|n| space.on_twelve(BORDER - 24 + 4 * n, 48)).find(|(w, ..)| w.as_raw() != space.place(address).unwrap().0.as_raw()).expect("another window");
-            let there = gpu.read_buffer(window, at, 48);
+            let there = gpu.read_buffer(&window, at, 48);
             assert!((0..3).any(|n| there == of(BORDER - 24 + 4 * n, 48)) && at % 12 == 0);
             assert!(space.arena(address, len, len, len).is_err());
         }
@@ -3057,14 +3434,14 @@ mod tests {
                 handle.ptr += n * size as usize;
                 let mut shown = seen.GetCPUDescriptorHandleForHeapStart();
                 shown.ptr += n * size as usize;
-                gpu.device.CreateUnorderedAccessView(window, None, Some(&desc), handle);
-                gpu.device.CreateUnorderedAccessView(window, None, Some(&desc), shown);
+                gpu.device.CreateUnorderedAccessView(&*window, None, Some(&desc), handle);
+                gpu.device.CreateUnorderedAccessView(&*window, None, Some(&desc), shown);
                 let mut card = seen.GetGPUDescriptorHandleForHeapStart();
                 card.ptr += n as u64 * u64::from(size);
                 let value = 0xabcd_0000 + n as u32;
                 gpu.run(|l| {
                     l.SetDescriptorHeaps(&[Some(seen.clone())]);
-                    l.ClearUnorderedAccessViewUint(card, handle, window, &[value; 4], &[]);
+                    l.ClearUnorderedAccessViewUint(card, handle, &*window, &[value; 4], &[]);
                 });
                 let p = space.pointer(address).expect("memory").cast::<u32>();
                 assert_eq!((p.read_volatile(), p.add(512).read_volatile()), (value, value), "a view at {address:#x}");
@@ -3087,7 +3464,7 @@ mod tests {
             for more in [0, 4, 8] {
                 let (buffer, at, room) = space.on_twelve(address + more, len - more).expect("a place");
                 assert!(at % 12 == 0 && room >= len - more);
-                let read = gpu.read_buffer(buffer, at, len - more);
+                let read = gpu.read_buffer(&buffer, at, len - more);
                 assert!(read == bytes[more as usize..], "buffer {n}, {more} bytes further on");
             }
         };
@@ -3214,9 +3591,9 @@ mod tests {
             // SAFETY: inside the committed run.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), a as *mut u8, bytes.len()) };
             let (buffer, place) = space.place(a).expect("a buffer");
-            assert!(gpu.read_buffer(buffer, place, 200_000) == bytes, "the card read something else");
+            assert!(gpu.read_buffer(&buffer, place, 200_000) == bytes, "the card read something else");
             let turned: Vec<u8> = bytes.iter().map(|b| !b).collect();
-            gpu.write_buffer(buffer, place, &turned);
+            gpu.write_buffer(&buffer, place, &turned);
             // SAFETY: as above.
             assert!(unsafe { std::slice::from_raw_parts(a as *const u8, 200_000) } == turned, "the processor read something else");
             assert_eq!((space.pointer(a), space.va(a + 4) - space.va(a)), (Some(a as *mut u8), 4));
@@ -3225,7 +3602,7 @@ mod tests {
                 let (buffer, place, room) = space.on_twelve(far, 4000).expect("a place for three floats");
                 assert_eq!((place % 12, room), (0, space.room(far)));
                 let from = (far - a) as usize;
-                assert!(gpu.read_buffer(buffer, place, 4000) == turned[from..][..4000], "{more} bytes further on it is something else");
+                assert!(gpu.read_buffer(&buffer, place, 4000) == turned[from..][..4000], "{more} bytes further on it is something else");
             }
             // Bytes over the end of what is shown: more is opened, if there is more. Behind the memory: nothing.
             let over = at + (3 << 20) + 4 * GRANULE - 1000;
@@ -3280,7 +3657,7 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
         let card_reads = |address: u64, len: u64| {
             let (buffer, place) = space.place(address).expect("a place");
-            gpu.read_buffer(buffer, place, len)
+            gpu.read_buffer(&buffer, place, len)
         };
         let input = at + 2 * GRANULE + 0xa2f0;
         space.copy_for_now(input, 7220).expect("copied");
@@ -3347,7 +3724,7 @@ mod tests {
         };
         let card_reads = |address: u64, len: u64| {
             let (buffer, place) = space.place(address).expect("a place");
-            gpu.read_buffer(buffer, place, len)
+            gpu.read_buffer(&buffer, place, len)
         };
         // A view of bytes nobody has said anything about: their granules are the title's memory, no others, and nobody insists.
         let (first, second) = (fill(2, 5), fill(3, 6));
@@ -3537,5 +3914,121 @@ mod tests {
         assert!(began.elapsed().as_millis() < 500, "{:?}", began.elapsed());
         (1..28_000).step_by(2).for_each(|n| s.give(n, 1));
         assert_eq!(s.all(), [(0, 28_000)]);
+    }
+
+    #[test]
+    fn by_address_heap_retires_after_frames_and_allows_decommit() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let len = 4 * GRANULE as usize;
+        // SAFETY: plain private allocation for the test.
+        let at = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+
+        assert_eq!(space.show(at, len as u64, Wants::Buffer), Ok(true));
+        assert!(space.opened_by_address() >= 1);
+        assert!(space.is_shown(at));
+        assert_ne!(space.retained_in(at as usize, len, Instant::now()), "none");
+
+        space.no_longer(at, len as u64);
+        for _ in 0..FRAMES - 1 {
+            space.frame();
+        }
+        assert!(space.is_shown(at), "by_address block must remain live until FRAMES frames elapse");
+        assert_ne!(space.retained_in(at as usize, len, Instant::now()), "none");
+
+        // Reaching FRAMES drops the dynamic Shown outside the backing lock.
+        space.frame();
+        assert!(!space.is_shown(at), "by_address block should retire after FRAMES frames");
+        assert_eq!(space.retained_in(at as usize, len, Instant::now()), "none");
+
+        // Non-blocking release helper is safe to call before MEM_DECOMMIT.
+        space.release_retired_at(at, len as u64);
+        // SAFETY: our own allocation, no longer pinned by a D3D12 heap.
+        let decommit = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) };
+        assert!(decommit.is_ok(), "MEM_DECOMMIT failed after retirement: {decommit:?}");
+
+        // Recommit the same range and verify Wants::Always stays live despite no_longer.
+        // SAFETY: recommitting our own reserved range.
+        let recommit = unsafe { VirtualAlloc(Some(at as *const _), len, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(recommit as u64, at);
+        assert_eq!(space.show(at, len as u64, Wants::Always("persistent test")), Ok(true));
+        space.no_longer(at, len as u64);
+        for _ in 0..FRAMES + 2 {
+            space.frame();
+        }
+        assert!(space.is_shown(at), "Wants::Always block must stay live despite no_longer");
+        assert_ne!(space.retained_in(at as usize, len, Instant::now()), "none");
+
+        drop(space);
+        let freed = (0..200).find(|&n| {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(n > 0) * 10));
+            // SAFETY: our own allocation, Space dropped.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.is_ok()
+        });
+        assert!(freed.is_some(), "test allocation not released");
+    }
+
+    #[test]
+    fn allocations_pack_partial_heaps_before_reusing_empty_lower_index() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let base = 4u64 << 30;
+        // Fill 3 heaps: heap 0 (64 tiles), heap 1 (64 tiles), heap 2 (64 tiles).
+        let (a0, a1, a2) = (base, base + HEAP, base + 2 * HEAP);
+        space.hold(a0, HEAP).expect("heap 0");
+        space.hold(a1, HEAP).expect("heap 1");
+        space.hold(a2, HEAP).expect("heap 2");
+
+        // Leave heap 0 completely empty, heap 1 at 20/64 used, heap 2 at 44/64 used.
+        space.let_go(a0, HEAP);
+        space.let_go(a1 + 20 * GRANULE, 44 * GRANULE);
+        space.let_go(a2 + 44 * GRANULE, 20 * GRANULE);
+        for _ in 0..FRAMES {
+            space.frame();
+        }
+        {
+            let mut b = space.lock();
+            assert_eq!((b.heaps[0].used, b.heaps[1].used, b.heaps[2].used), (0, 20, 44));
+            // Add SPARE reserve empty heaps so heap 0 is excess and gets reclaimed into `vacant`.
+            for _ in 0..SPARE {
+                Space::deal(&mut b, space.heap(HEAP).expect("spare heap"));
+                let n = (b.heaps.len() - 1) as u32;
+                let entry = b.heaps[n as usize].emptied(0, n);
+                b.empty.push_back(entry);
+            }
+            let now = space.frames();
+            space.heaps_go(&mut b, now + KEPT);
+            assert!(b.vacant.contains(&0), "heap 0 should be reclaimed into vacant");
+            // Dealing a new empty heap recycles lower index 0 (`0 < 1 < 2`).
+            Space::deal(&mut b, space.heap(HEAP).expect("recycled heap 0"));
+            assert_eq!(b.heaps[0].used, 0);
+            assert!(b.heaps[0].heap.is_some());
+            assert!(!b.vacant.contains(&0));
+        }
+
+        // First 20 new granules must pack the fullest partial heap (heap 2: 44 -> 64) without touching empty heap 0.
+        let pack_a = base + 10 * HEAP;
+        space.hold(pack_a, 20 * GRANULE).expect("pack into fullest partial heap");
+        {
+            let b = space.lock();
+            assert_eq!((b.heaps[0].used, b.heaps[1].used, b.heaps[2].used), (0, 20, 64));
+        }
+
+        // Next 44 new granules must pack the remaining partial heap (heap 1: 20 -> 64), still leaving empty heap 0 clean.
+        let pack_b = base + 12 * HEAP;
+        space.hold(pack_b, 44 * GRANULE).expect("pack into second partial heap");
+        {
+            let mut b = space.lock();
+            assert_eq!((b.heaps[0].used, b.heaps[1].used, b.heaps[2].used), (0, 64, 64));
+            // Heap 0 remained empty and can now be reclaimed by `heaps_go` ahead of the newer SPARE reserve heaps.
+            let now = space.frames();
+            let entry = b.heaps[0].emptied(now, 0);
+            b.empty.push_front(entry);
+            space.heaps_go(&mut b, now + KEPT);
+            assert!(b.vacant.contains(&0), "undirtied empty heap 0 must be reclaimed by heaps_go");
+            assert!(b.heaps[0].heap.is_none());
+            assert_eq!(b.free_tiles, SPARE * TILES_PER_HEAP);
+        }
     }
 }

@@ -613,7 +613,7 @@ impl Recorder {
                     r.why("a structure's smaller size has nowhere to go");
                     continue;
                 };
-                list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
+                list.CopyBufferRegion(&*buffer, to, &bench.buffer, at - bench.va, 8);
                 copied = true;
             }
             for (at, structure) in batch.builds.iter().filter_map(|b| b.packs.map(|at| (at, b.to))) {

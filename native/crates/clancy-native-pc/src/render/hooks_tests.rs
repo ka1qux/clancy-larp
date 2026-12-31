@@ -285,7 +285,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     let b = ctx + engine::GRAPHICS_BLOCK;
     let sum = |d: &Desk| {
         let (buffer, at) = d.r.space.place(RESULTS).unwrap();
-        u32::from_le_bytes(d.gpu.read_buffer(buffer, at, 4).try_into().unwrap())
+        u32::from_le_bytes(d.gpu.read_buffer(&buffer, at, 4).try_into().unwrap())
     };
     let ran = |d: &Desk| d.ran.lock().unwrap().tokens.len();
 
@@ -375,7 +375,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!((word.load(Relaxed), done(), word.load(Relaxed)), (6, 1, 7));
     for (at, must) in [(0x2000, [0x1111, 1, 0]), (0x4000, [0x2222, 2, 0]), (0x6000, [0x3333, 3, 0]), (0x9000, [0x7777, 0, 0])] {
         let (window, from) = d.r.space.place(d.r.space.title_address((read_too + at) as u64)).unwrap();
-        assert_eq!(d.gpu.read_buffer(window, from, 12), must.map(u32::to_le_bytes).concat(), "{at:#x}");
+        assert_eq!(d.gpu.read_buffer(&window, from, 12), must.map(u32::to_le_bytes).concat(), "{at:#x}");
     }
     (1..4).for_each(|i| put(base + FRAME_HEAPS_AT + 8 * i, 0usize));
     put(base + LASTING, [0usize; 2]);
@@ -479,7 +479,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     // (The fourth is written down where a floating-point one would be.)
     assert_eq!(calls().iter().map(|c| (c.0, [c.1[0], c.1[1], c.1[2], c.1[4]])).collect::<Vec<_>>(), [(DESCRIBE_DRAW, [draw as u64, 2, 3, 5])]);
     let (window, at) = d.r.space.place(d.r.space.title_address(record as u64)).unwrap();
-    assert_eq!(d.gpu.read_buffer(window, at - 4, 100), [&[0; 4][..], &[1, 0, 0xCD, 0xAB].repeat(23), &[0; 4]].concat());
+    assert_eq!(d.gpu.read_buffer(&window, at - 4, 100), [&[0; 4][..], &[1, 0, 0xCD, 0xAB].repeat(23), &[0; 4]].concat());
     // (There is an arena already: the engine keeps the memory it has.)
     let parts = [0x3000_0000usize, 0x3010_0000, 0x3030_0000];
     put(base + FRAMES, parts);
@@ -495,7 +495,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     at_place!(WAIT, fn(usize, u64, u64) -> u64)(b, 0x1234, 9);
     assert_eq!(calls().iter().map(|c| c.0).collect::<Vec<_>>(), [WAIT]);
     let (window, at) = d.r.space.place(HIGH + 0x3008).unwrap();
-    assert_ne!(d.gpu.read_buffer(window, at, 8), [0; 8]);
+    assert_ne!(d.gpu.read_buffer(&window, at, 8), [0; 8]);
     // Place 3 of the persistent views is given back while the pool's next is 7: it is there again some frames later.
     let pool = d.m.take(0x40);
     put(pool + 0x30, 32usize);

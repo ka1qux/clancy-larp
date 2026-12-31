@@ -254,6 +254,8 @@ struct HostCache {
     entries: HashMap<(Name, Key), HostEntry>,
     /// Ordered by the time of eviction (or last refresh) and then insertion order: the order in which entries expire.
     lru: BTreeMap<(u64, u64), (Name, Key)>,
+    /// Subset of `lru` whose texture is currently resident in VRAM (pure duplicates, evicted first under pressure).
+    resident_lru: BTreeMap<(u64, u64), (Name, Key)>,
     since: u64,
     bytes: u64,
     allowed: u64,
@@ -305,6 +307,7 @@ impl Default for HostCache {
         HostCache {
             entries: HashMap::new(),
             lru: BTreeMap::new(),
+            resident_lru: BTreeMap::new(),
             since: 0,
             bytes: 0,
             allowed: 0,
@@ -373,30 +376,53 @@ impl HostCache {
         }
     }
 
+    fn resident_cap(allowed: u64) -> u64 {
+        (allowed / 4).min(256 << 20)
+    }
+
+    fn next_eviction(&self) -> Option<(Name, Key)> {
+        self.resident_lru.first_key_value().or_else(|| self.lru.first_key_value()).map(|(_, &id)| id)
+    }
+
+    fn trim_duplicates(&mut self, released: &mut Vec<Arc<HostSnapshot>>) {
+        let cap = Self::resident_cap(self.allowed);
+        while self.resident_bytes > cap {
+            let Some((_, &id)) = self.resident_lru.first_key_value() else { break };
+            let Some(e) = self.unlink(id) else { break };
+            self.capacity_evicted += 1;
+            self.capacity_evicted_bytes += e.bytes;
+            released.push(e.snap);
+        }
+    }
+
     /// A texture of this name lies in VRAM: a kept snapshot of it is a duplicate until its TTL runs out.
     fn mark_resident(&mut self, name: Name, key: &Key) {
         let id = (name, *key);
-        if self.entries.get(&id).is_some_and(|e| !e.resident) {
-            let bytes = self.entries.get(&id).map_or(0, |e| e.bytes);
-            if let Some(e) = self.entries.get_mut(&id) {
-                e.resident = true;
-            }
-            self.resident_bytes += bytes;
-            self.resident_peak = self.resident_peak.max(self.resident_bytes);
-            self.publish();
+        let Some((order, bytes)) = self.entries.get(&id).filter(|e| !e.resident).map(|e| (e.order, e.bytes)) else {
+            return;
+        };
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.resident = true;
         }
+        self.resident_lru.insert(order, id);
+        self.resident_bytes += bytes;
+        let mut released = Vec::new();
+        self.trim_duplicates(&mut released);
+        self.resident_peak = self.resident_peak.max(self.resident_bytes);
+        self.publish();
     }
 
     fn clear_resident(&mut self, name: Name, key: &Key) {
         let id = (name, *key);
-        if self.entries.get(&id).is_some_and(|e| e.resident) {
-            let bytes = self.entries.get(&id).map_or(0, |e| e.bytes);
-            if let Some(e) = self.entries.get_mut(&id) {
-                e.resident = false;
-            }
-            self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
-            self.publish();
+        let Some((order, bytes)) = self.entries.get(&id).filter(|e| e.resident).map(|e| (e.order, e.bytes)) else {
+            return;
+        };
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.resident = false;
         }
+        self.resident_lru.remove(&order);
+        self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
+        self.publish();
     }
 
     /// A snapshot found by [`Self::find`] was checked against the texture and restored.
@@ -413,6 +439,7 @@ impl HostCache {
         self.lru.remove(&e.order);
         self.bytes = self.bytes.saturating_sub(e.bytes);
         if e.resident {
+            self.resident_lru.remove(&e.order);
             self.resident_bytes = self.resident_bytes.saturating_sub(e.bytes);
         }
         Some(e)
@@ -431,9 +458,9 @@ impl HostCache {
         Some(e.snap)
     }
 
-    /// Drops the least recently evicted snapshot to stay within the budget.
+    /// Drops the oldest resident duplicate first, otherwise the least recently evicted snapshot, to stay within the budget.
     fn evict_one(&mut self) -> Option<Arc<HostSnapshot>> {
-        let (_, &id) = self.lru.first_key_value()?;
+        let id = self.next_eviction()?;
         let e = self.unlink(id)?;
         self.capacity_evicted += 1;
         self.capacity_evicted_bytes += e.bytes;
@@ -468,6 +495,7 @@ impl HostCache {
             e.resident = false;
         }
         if resident {
+            self.resident_lru.remove(&old_order);
             self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
         }
         self.refresh += 1;
@@ -544,12 +572,13 @@ impl HostCache {
 
     fn trim_to(&mut self, allowed: u64, released: &mut Vec<Arc<HostSnapshot>>) {
         while self.bytes > allowed {
-            let Some((_, &id)) = self.lru.first_key_value() else { break };
+            let Some(id) = self.next_eviction() else { break };
             let Some(e) = self.unlink(id) else { break };
             self.capacity_evicted += 1;
             self.capacity_evicted_bytes += e.bytes;
             released.push(e.snap);
         }
+        self.trim_duplicates(released);
         self.publish();
     }
 
@@ -1829,6 +1858,10 @@ impl Files {
         self.card.snapshot_trim();
         let (held, ours) = self.card.snapshot_holds();
         let allowed = HostCache::allowed_bytes(ours);
+        let allowed = match super::card::memory_shared() {
+            Some([shared_used, shared_budget]) => host_cache::cap_for_shared(allowed, shared_used, shared_budget, super::strayed::bytes(), ours),
+            None => allowed,
+        };
         // (What the player turned off goes at once.)
         let allowed = if host_cache::off() {
             allowed

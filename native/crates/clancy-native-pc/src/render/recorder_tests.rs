@@ -302,7 +302,7 @@ impl Desk {
     fn results(&mut self, count: usize) -> Vec<u32> {
         self.rec.end();
         let (buffer, at) = self.r.space.place(RESULTS).expect("the results' memory");
-        let bytes = self.gpu.read_buffer(buffer, at, 4 * count as u64);
+        let bytes = self.gpu.read_buffer(&buffer, at, 4 * count as u64);
         bytes.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
     }
 
@@ -1200,7 +1200,7 @@ impl Desk {
     fn memory(&mut self, address: u64, count: usize) -> Vec<u32> {
         self.rec.end();
         let (buffer, at) = self.r.space.place(address).expect("memory");
-        self.gpu.read_buffer(buffer, at, 4 * count as u64).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+        self.gpu.read_buffer(&buffer, at, 4 * count as u64).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
     }
 }
 

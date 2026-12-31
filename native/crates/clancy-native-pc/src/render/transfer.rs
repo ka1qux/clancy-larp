@@ -412,7 +412,7 @@ impl Recorder {
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
             let run = r.space.run(to, len).min(r.space.run(from, len));
             // SAFETY: runs inside live buffers.
-            unsafe { list.CopyBufferRegion(a, a_at, b, b_at, run) };
+            unsafe { list.CopyBufferRegion(&*a, a_at, &*b, b_at, run) };
             self.worked = true;
             (to, from, len) = (to + run, from + run, len - run);
         }
@@ -590,7 +590,7 @@ impl Recorder {
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
                 let run = len.min(r.space.room(address));
-                list.CopyBufferRegion(buffer, place, &m.resource, at, run);
+                list.CopyBufferRegion(&*buffer, place, &m.resource, at, run);
                 self.worked = true;
                 (address, at, len) = (address + run, at + run, len - run);
             }
@@ -967,7 +967,7 @@ impl Recorder {
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
                         list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
-                        list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n, 1, buffer, at);
+                        list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n, 1, &*buffer, at);
                         self.tracker.memory();
                         self.worked = true;
                     }
@@ -1034,7 +1034,7 @@ impl Recorder {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
                 match r.space.place_of_any(to) {
-                    Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),
+                    Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, &*buffer, at),
                     None => r.why("answers to queries outside the space"),
                 }
             }

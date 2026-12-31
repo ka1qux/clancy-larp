@@ -1432,7 +1432,7 @@ impl Recorder {
         }
         self.rest.on(list);
         // SAFETY: a live buffer, a signature of ours; the caller's list.
-        unsafe { list.ExecuteIndirect(&r.signatures[kind], 1, buffer, at, None, 0) };
+        unsafe { list.ExecuteIndirect(&r.signatures[kind], 1, &*buffer, at, None, 0) };
         self.tally.indirect += 1;
         true
     }
@@ -1546,7 +1546,7 @@ impl Recorder {
                                 if let Some((address, len)) = r.views.bytes_shown(record)
                                     && let Some((buffer, at)) = r.space.place(address)
                                 {
-                                    listing::keep(&list, &r.device, format!("-{names}-{letter}{}.{}.buf", v.slot, v.entry), buffer, at, len);
+                                    listing::keep(&list, &r.device, format!("-{names}-{letter}{}.{}.buf", v.slot, v.entry), &buffer, at, len);
                                 }
                             }
                         }
@@ -1554,7 +1554,7 @@ impl Recorder {
                 }
             }
             let place = from.and_then(|(kind, address)| r.space.place(r.space.title_address(address)).map(|(b, at)| (kind, b, at)));
-            listing::say(self.number, self.calls, what, &list, place, counted);
+            listing::say(self.number, self.calls, what, &list, place.as_ref().map(|(kind, b, at)| (*kind, &**b, *at)), counted);
         }
         self.calls += 1;
     }

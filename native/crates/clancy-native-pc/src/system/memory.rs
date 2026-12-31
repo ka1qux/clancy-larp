@@ -146,6 +146,7 @@ fn in_pieces(at: usize, bytes: usize, gives: &mut dyn FnMut(usize, usize) -> boo
 /// Gives it back, and what was in it is gone.
 pub(super) fn empty(at: usize, bytes: usize) {
     let began = Instant::now();
+    crate::render::space::release_retired_at(at, bytes);
     // SAFETY: pages of a range of ours that nobody uses any more (the caller's).
     if let Err(e) = unsafe { VirtualFree(at as *mut c_void, bytes, MEM_DECOMMIT) } {
         static RECENT: Mutex<VecDeque<(usize, usize)>> = Mutex::new(VecDeque::new());

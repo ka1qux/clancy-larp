@@ -228,6 +228,18 @@ pub(crate) fn allowed_bytes(used: u64) -> u64 {
     allowed_for(CHOICE.load(Relaxed), avail_phys, avail_page, total_phys, used)
 }
 
+/// Caps `allowed` against the DXGI non-local (shared) GPU memory budget and WDDM-evicted (`strayed`) bytes.
+/// The cache's own `ours` bytes are subtracted from `shared_used` first so filling the cache does not self-starve.
+pub(super) fn cap_for_shared(allowed: u64, shared_used: u64, shared_budget: u64, strayed: u64, ours: u64) -> u64 {
+    if shared_budget == 0 {
+        return allowed;
+    }
+    let shared_reserve = (1 << 30).min(shared_budget / 4);
+    let other_shared = shared_used.saturating_sub(ours);
+    let shared_room = shared_budget.saturating_sub(shared_reserve).saturating_sub(other_shared).saturating_sub(strayed);
+    allowed.min(shared_room)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +324,24 @@ mod tests {
         assert_eq!(allowed_for(AUTO, 5 * GIB, 9 * GIB, 8 * GIB, 0), 2 * GIB);
         // A size the player chose is theirs.
         assert_eq!(allowed_for(8 * GIB, 11 * GIB, 20 * GIB, sixteen, 0), 8 * GIB);
+    }
+
+    #[test]
+    fn cap_for_shared_limits_cache_under_shared_pressure_and_strayed_without_self_starving() {
+        // Missing/zero shared budget falls back to the RAM-based limit unchanged.
+        assert_eq!(cap_for_shared(4 * GIB, 2 * GIB, 0, GIB, GIB), 4 * GIB);
+        // The cache's own `ours` bytes are discounted from `shared_used`, so filling the cache does not self-starve.
+        assert_eq!(cap_for_shared(4 * GIB, GIB, 8 * GIB, 0, 0), 4 * GIB);
+        assert_eq!(cap_for_shared(4 * GIB, 5 * GIB, 8 * GIB, 0, 4 * GIB), 4 * GIB);
+        // If `ours` briefly exceeds `shared_used` (e.g. recently returned chunks), saturating_sub avoids underflow.
+        assert_eq!(cap_for_shared(4 * GIB, 4 * GIB, 8 * GIB, 0, 5 * GIB), 4 * GIB);
+        // Other shared GPU usage and WDDM-evicted (`strayed`) memory shrink the allowed cache budget.
+        // 8 GiB budget - 1 GiB reserve - 4 GiB other shared = 3 GiB.
+        assert_eq!(cap_for_shared(6 * GIB, 6 * GIB, 8 * GIB, 0, 2 * GIB), 3 * GIB);
+        // With 2 GiB strayed on top, only 1 GiB remains; with 4 GiB strayed, room drops to 0.
+        assert_eq!(cap_for_shared(6 * GIB, 6 * GIB, 8 * GIB, 2 * GIB, 2 * GIB), GIB);
+        assert_eq!(cap_for_shared(6 * GIB, 6 * GIB, 8 * GIB, 4 * GIB, 2 * GIB), 0);
+        // On smaller shared budgets (< 4 GiB), reserve scales to a quarter of the shared budget.
+        assert_eq!(cap_for_shared(4 * GIB, 0, 2 * GIB, 0, 0), 1536 * MIB);
     }
 }

@@ -160,12 +160,23 @@ impl Stretches {
         self.free.iter().map(|(&at, &len)| (at, len)).collect()
     }
 
+    fn find_aligned(&self, bytes: u64, align: u64) -> Option<(u64, u64)> {
+        self.by_length
+            .range((bytes, 0)..)
+            .find(|&&(len, at)| {
+                let start = at.next_multiple_of(align);
+                start.checked_add(bytes).is_some_and(|end| end <= at + len)
+            })
+            .copied()
+    }
+
+    fn fits_aligned(&self, bytes: u64, align: u64) -> bool {
+        self.find_aligned(bytes, align).is_some()
+    }
+
     /// The shortest free stretch with room for `bytes` at an offset that is a multiple of `align`.
     fn take_aligned(&mut self, bytes: u64, align: u64) -> Option<u64> {
-        let (len, at) = *self.by_length.range((bytes, 0)..).find(|&(len, at)| {
-            let start = at.next_multiple_of(align);
-            start.checked_add(bytes).is_some_and(|end| end <= at + len) && *len >= bytes
-        })?;
+        let (len, at) = self.find_aligned(bytes, align)?;
         let start = at.next_multiple_of(align);
         self.without(at);
         if start > at {
@@ -620,6 +631,28 @@ struct PoolState {
 }
 
 impl PoolState {
+    /// Picks an existing chunk for `bytes`: for small snapshots, packs into the fullest non-empty chunk that fits
+    /// before reusing an empty chunk waiting for [`Card::snapshot_trim`]; for large snapshots, only empty chunks qualify.
+    fn pick_chunk(&self, bytes: u64, large: bool) -> Option<u64> {
+        let mut best_partial: Option<(u64, u64)> = None;
+        let mut empty_fallback: Option<u64> = None;
+        for (&id, c) in &self.chunks {
+            if c.used == 0 {
+                if best_partial.is_none() && c.chunk.bytes >= bytes && c.free.fits_aligned(bytes, PLACEMENT) {
+                    // Prefer the newest empty chunk so the oldest ones stay empty for `PoolState::empty`.
+                    empty_fallback = Some(id);
+                }
+            } else if !large
+                && best_partial.is_none_or(|(_, used)| c.used > used)
+                && c.chunk.bytes.saturating_sub(c.used) >= bytes
+                && c.free.fits_aligned(bytes, PLACEMENT)
+            {
+                best_partial = Some((id, c.used));
+            }
+        }
+        best_partial.map(|(id, _)| id).or(empty_fallback)
+    }
+
     /// Takes chunks out that nobody has anything in, the oldest first, as long as `more` wants another: it is told the bytes of those before it.
     fn empty(&mut self, more: impl Fn(u64) -> bool) -> Vec<Arc<Chunk>> {
         let mut taken = 0;
@@ -1464,17 +1497,15 @@ impl Card {
         let mut guard = lock(&self.snapshots.state);
         let state = &mut *guard;
         let mut found = None;
-        for (&id, c) in state.chunks.iter_mut() {
-            if (!large || c.used == 0)
-                && let Some(at) = c.free.take_aligned(bytes, PLACEMENT)
-            {
-                if c.used == 0 {
-                    state.held += c.chunk.bytes;
-                }
-                c.used += bytes;
-                found = Some((id, at, c.chunk.clone()));
-                break;
+        if let Some(id) = state.pick_chunk(bytes, large)
+            && let Some(c) = state.chunks.get_mut(&id)
+            && let Some(at) = c.free.take_aligned(bytes, PLACEMENT)
+        {
+            if c.used == 0 {
+                state.held += c.chunk.bytes;
             }
+            c.used += bytes;
+            found = Some((id, at, c.chunk.clone()));
         }
         if let Some((chunk_id, offset, chunk)) = found {
             return Ok(Arc::new(SnapshotBlock { pool: self.snapshots.clone(), chunk_id, chunk, offset, bytes }));
@@ -3537,5 +3568,52 @@ mod tests {
         }
         assert_eq!(card.memory().0, before_all, "reused allocations should fit in retained heaps: {}", card.line());
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    /// `snapshot_alloc` packs small snapshots into the fullest fitting partial chunk before reusing an empty chunk
+    /// waiting for `snapshot_trim`, so empty chunks can actually be returned to Windows.
+    #[test]
+    fn snapshot_alloc_packs_partial_chunks_before_reusing_empty_chunk() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.snapshot_set_limit(64 << 20);
+        // Fill chunk 1 completely (two 2 MiB blocks = 4 MiB SNAPSHOT_CHUNK).
+        let a1 = card.snapshot_alloc(2 << 20).expect("a1");
+        let a2 = card.snapshot_alloc(2 << 20).expect("a2");
+        assert_eq!(a1.chunk_id, a2.chunk_id);
+        let chunk1 = a1.chunk_id;
+        // Allocate chunk 2, temporarily fill it so chunk 3 opens, then leave chunk 2 at 1 MiB used and chunk 3 at 2 MiB used.
+        let b1 = card.snapshot_alloc(1 << 20).expect("b1");
+        let chunk2 = b1.chunk_id;
+        assert_ne!(chunk2, chunk1);
+        let b2 = card.snapshot_alloc(2 << 20).expect("b2");
+        let b3 = card.snapshot_alloc(1 << 20).expect("b3");
+        assert_eq!((b2.chunk_id, b3.chunk_id), (chunk2, chunk2));
+        let c1 = card.snapshot_alloc(2 << 20).expect("c1");
+        let chunk3 = c1.chunk_id;
+        assert_ne!(chunk3, chunk1);
+        assert_ne!(chunk3, chunk2);
+        drop(b2);
+        drop(b3);
+        // Empty chunk 1 (lowest id) without calling snapshot_trim yet.
+        drop(a1);
+        drop(a2);
+        assert_eq!(lock(&card.snapshots.state).chunks[&chunk1].used, 0);
+        // A 1 MiB alloc must pack into the fullest fitting partial chunk (chunk 3, 2 MiB used), not resurrect chunk 1.
+        let d1 = card.snapshot_alloc(1 << 20).expect("d1");
+        assert_eq!(d1.chunk_id, chunk3, "must pack into the fullest fitting partial chunk");
+        assert_eq!(lock(&card.snapshots.state).chunks[&chunk1].used, 0, "empty chunk 1 must stay empty for trim");
+        // A 2 MiB alloc does not fit chunk 3 (1 MiB left), so it must use partial chunk 2 (1 MiB used, 3 MiB free), still not chunk 1.
+        let d2 = card.snapshot_alloc(2 << 20).expect("d2");
+        assert_eq!(d2.chunk_id, chunk2, "must use another partial chunk before an empty one");
+        assert_eq!(lock(&card.snapshots.state).chunks[&chunk1].used, 0, "empty chunk 1 still untouched");
+        // snapshot_trim can now return chunk 1 to Windows.
+        card.snapshot_trim();
+        assert!(!lock(&card.snapshots.state).chunks.contains_key(&chunk1), "empty chunk 1 returned by snapshot_trim");
+        // A large snapshot (> SNAPSHOT_CHUNK / 2) still never shares a partial chunk.
+        let large = card.snapshot_alloc((2 << 20) + PLACEMENT).expect("large");
+        assert_ne!(large.chunk_id, chunk2);
+        assert_ne!(large.chunk_id, chunk3);
+        drop((b1, c1, d1, d2, large));
     }
 }

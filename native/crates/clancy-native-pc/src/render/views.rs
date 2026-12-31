@@ -538,7 +538,7 @@ impl Views {
         }
         let (window, at) = v.space.place_of_any(0).ok_or("the space has no first window")?;
         debug_assert_eq!(at, 0);
-        v.raw(ARENA, window, 0, (ARENA_BYTES / 4) as u32);
+        v.raw(ARENA, &window, 0, (ARENA_BYTES / 4) as u32);
         for (n, m) in [(0, &*v.tables), (1, &v.shifts), (3, &v.strides)] {
             v.raw(SYSTEM + n, &m.resource, 0, (m.bytes / 4) as u32);
         }
@@ -814,7 +814,7 @@ impl Views {
                             },
                         },
                     };
-                    self.device.CreateUnorderedAccessView(window, None, Some(&desc), h.at(slot));
+                    self.device.CreateUnorderedAccessView(&*window, None, Some(&desc), h.at(slot));
                 } else {
                     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                         Format: format,
@@ -829,7 +829,7 @@ impl Views {
                             },
                         },
                     };
-                    self.device.CreateShaderResourceView(window, Some(&desc), h.at(slot));
+                    self.device.CreateShaderResourceView(&*window, Some(&desc), h.at(slot));
                 }
             }
         }
@@ -900,7 +900,7 @@ impl Views {
         };
         for h in [&self.plain, &self.seen] {
             // SAFETY: a view inside a live window, in our own heap.
-            unsafe { self.device.CreateShaderResourceView(window, Some(&desc), h.at(slot)) };
+            unsafe { self.device.CreateShaderResourceView(&*window, Some(&desc), h.at(slot)) };
         }
         true
     }
@@ -2440,17 +2440,17 @@ mod tests {
         let address = (9u64 << 30) + 0x1_0000;
         space.hold(address, 65536).expect("held");
         let (window, at) = space.place_of_any(address).expect("a window");
-        gpu.write_buffer(window, at, &[0xaa; 8192]);
+        gpu.write_buffer(&window, at, &[0xaa; 8192]);
         // 256 numbers of format 42, to be written.
         v.described_buffer(70, &[42, 1, 0, 0, 256, 0, 0, 0, 0, 0], true, address, &NOTHING, false);
         gpu.run(|l| {
             // SAFETY: our own heaps and the view just written, over a buffer that is there.
             unsafe {
                 l.SetDescriptorHeaps(&v.heaps());
-                l.ClearUnorderedAccessViewUint(v.card(70), v.plain.at(70), window, &[0; 4], &[]);
+                l.ClearUnorderedAccessViewUint(v.card(70), v.plain.at(70), &*window, &[0; 4], &[]);
             }
         });
-        let read = gpu.read_buffer(window, at, 8192);
+        let read = gpu.read_buffer(&window, at, 8192);
         assert_eq!(read.iter().position(|&byte| byte != 0), Some(1024));
         assert!(read[1024..].iter().all(|&byte| byte == 0xaa));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
@@ -2502,7 +2502,7 @@ mod tests {
             });
         }
         let (buffer, at) = space.place(out).expect("memory");
-        let got: Vec<u32> = gpu.read_buffer(buffer, at, 48).chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let got: Vec<u32> = gpu.read_buffer(&buffer, at, 48).chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         let of = |at: u32| [1000 + at / 4, 1007 + at / 4, 1015 + at / 4, 0];
         assert_eq!(got, [of(256), of(16), of(1008)].concat());
         assert_eq!(gpu.complaints(), Vec::<String>::new());
@@ -2559,7 +2559,7 @@ mod tests {
                 l.Dispatch(1, 1, 1);
             });
             let (buffer, at) = space.place(out).expect("memory");
-            assert_eq!(gpu.read_buffer(buffer, at, 28), [0; 28]);
+            assert_eq!(gpu.read_buffer(&buffer, at, 28), [0; 28]);
             gpu.device.GetDeviceRemovedReason().expect("the card is there");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
@@ -2625,7 +2625,7 @@ mod tests {
                 l.Dispatch(1, 1, 1);
             });
             let (buffer, at) = space.place(out).expect("memory");
-            gpu.read_buffer(buffer, at, 16)
+            gpu.read_buffer(&buffer, at, 16)
         };
         let row = |level: u32| pieces[&(level, 0)][3 * 4 * (256 >> level) as usize..][..16].to_vec();
         let counts = || [&v.counts.brought, &v.counts.without].map(|c| c.load(Relaxed));
@@ -2763,7 +2763,7 @@ mod tests {
         }
         let (buffer, at) = space.place(out).expect("memory");
         for (n, first) in begins.into_iter().enumerate() {
-            let read: Vec<f32> = gpu.read_buffer(buffer, at + 32 * n as u64, 24).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let read: Vec<f32> = gpu.read_buffer(&buffer, at + 32 * n as u64, 24).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
             assert_eq!(read, all[first as usize..][..6], "from number {first} on");
         }
         assert_eq!((v.counts.between.load(Relaxed), gpu.complaints()), (0, Vec::new()));

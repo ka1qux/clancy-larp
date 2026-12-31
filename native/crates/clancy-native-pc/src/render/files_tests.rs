@@ -951,6 +951,79 @@ fn host_cache_expiry_follows_eviction_tick_not_completion_order() {
     assert_eq!(c.resident_bytes, 0);
 }
 
+/// Under capacity pressure, resident duplicates (already back in VRAM) are evicted before older non-resident snapshots.
+#[test]
+fn host_cache_evicts_resident_duplicates_before_non_resident_entries() {
+    let mut c = HostCache::default();
+    c.allowed = 1000;
+    let key = [0u32; 14];
+    let snap = |bytes| HostSnapshot { pieces: Vec::new(), bytes };
+    let mut released = Vec::new();
+    let old_non_res = Name { path: 1, index: 1, first: 0 };
+    let res_old = Name { path: 1, index: 2, first: 0 };
+    let res_new = Name { path: 1, index: 3, first: 0 };
+    let new_non_res = Name { path: 1, index: 4, first: 0 };
+    c.insert(old_non_res, key, snap(100), 10, &mut released);
+    c.insert(res_old, key, snap(100), 20, &mut released);
+    c.insert(res_new, key, snap(100), 30, &mut released);
+    c.insert(new_non_res, key, snap(100), 40, &mut released);
+    c.mark_resident(res_old, &key);
+    c.mark_resident(res_new, &key);
+    assert_eq!((c.resident_bytes, c.resident_lru.len()), (200, 2));
+    // evict_one() must drop the oldest resident duplicate (res_old), not the older non-resident entry (old_non_res).
+    assert!(c.evict_one().is_some());
+    assert!(!c.entries.contains_key(&(res_old, key)));
+    assert!(c.entries.contains_key(&(old_non_res, key)));
+    assert_eq!((c.resident_bytes, c.resident_lru.len()), (100, 1));
+    // trim() under budget pressure must drop the remaining resident duplicate (res_new) before any non-resident entry.
+    c.allowed = 200;
+    c.trim(&mut released);
+    assert!(!c.entries.contains_key(&(res_new, key)));
+    assert!(c.entries.contains_key(&(old_non_res, key)));
+    assert!(c.entries.contains_key(&(new_non_res, key)));
+    assert_eq!((c.resident_bytes, c.resident_lru.len(), released.len()), (0, 0, 1));
+    // Once no resident duplicates remain, evict_one() falls back to oldest non-resident LRU.
+    assert!(c.evict_one().is_some());
+    assert!(!c.entries.contains_key(&(old_non_res, key)));
+    assert!(c.entries.contains_key(&(new_non_res, key)));
+}
+
+/// Burst restores cap resident duplicates to `resident_cap(allowed)` by evicting oldest duplicates while keeping non-resident snapshots.
+#[test]
+fn host_cache_caps_resident_duplicates_under_burst_restores() {
+    assert_eq!(HostCache::resident_cap(1000), 250);
+    assert_eq!(HostCache::resident_cap(8 << 30), 256 << 20);
+    let mut c = HostCache::default();
+    c.allowed = 1000;
+    let key = [0u32; 14];
+    let snap = |bytes| HostSnapshot { pieces: Vec::new(), bytes };
+    let mut released = Vec::new();
+    let non_res = Name { path: 9, index: 0, first: 0 };
+    c.insert(non_res, key, snap(100), 5, &mut released);
+    let names: Vec<Name> = (1..=5).map(|index| Name { path: 2, index, first: 0 }).collect();
+    for (i, &name) in names.iter().enumerate() {
+        c.insert(name, key, snap(100), 10 + i as u64, &mut released);
+    }
+    for &name in &names {
+        c.mark_resident(name, &key);
+        assert!(c.resident_bytes <= HostCache::resident_cap(c.allowed));
+    }
+    // Only the 2 newest resident duplicates (200 <= 250) remain; oldest 3 were evicted, and older non-resident stays.
+    assert!(!c.entries.contains_key(&(names[0], key)));
+    assert!(!c.entries.contains_key(&(names[1], key)));
+    assert!(!c.entries.contains_key(&(names[2], key)));
+    assert!(c.entries.contains_key(&(names[3], key)));
+    assert!(c.entries.contains_key(&(names[4], key)));
+    assert!(c.entries.contains_key(&(non_res, key)));
+    assert_eq!((c.resident_bytes, c.resident_lru.len(), c.capacity_evicted), (200, 2, 3));
+    assert!(c.resident_peak <= HostCache::resident_cap(c.allowed));
+    // Refreshing a resident entry clears its duplicate status and removes it from resident_lru.
+    assert!(c.refresh(names[3], &key, 20, &mut released));
+    assert_eq!((c.resident_bytes, c.resident_lru.len()), (100, 1));
+    c.clear_resident(names[4], &key);
+    assert_eq!((c.resident_bytes, c.resident_lru.len()), (0, 0));
+}
+
 /// A restored texture released before the worker has made it on the card is not left in the kept books with zero bytes.
 #[test]
 fn a_restored_texture_released_before_it_is_made_is_not_kept() {

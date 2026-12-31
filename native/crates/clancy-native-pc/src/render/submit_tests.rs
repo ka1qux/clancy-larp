@@ -269,7 +269,7 @@ fn a_word_nobody_says_comes_behind_the_frames_data() {
     for turn in 1..20u32 {
         let at = (1 << 16) + 4096 * u64::from(turn);
         let (window, place) = space.place(FRAMES + at).expect("a window");
-        b.s.go(0, vec![Order::Wait { address: word.as_ptr() as u64, value: turn.into() }, b.copy_of(false, window, place, 1)]);
+        b.s.go(0, vec![Order::Wait { address: word.as_ptr() as u64, value: turn.into() }, b.copy_of(false, &window, place, 1)]);
         b.s.signal(0, &done, turn.into());
         // SAFETY: inside the block, which is mapped for good.
         unsafe {
@@ -301,7 +301,7 @@ fn a_word_nobody_says_that_goes_on_is_not_heard_ahead_of_its_data() {
     let at = |n: u64| (1 << 16) + 4096 * n;
     for n in [1, 2] {
         let (window, place) = space.place(FRAMES + at(n)).expect("a window");
-        b.s.go(0, vec![Order::Wait { address: word.as_ptr() as u64, value: n }, b.copy_of(false, window, place, n)]);
+        b.s.go(0, vec![Order::Wait { address: word.as_ptr() as u64, value: n }, b.copy_of(false, &window, place, n)]);
         b.s.signal(0, &done, n);
     }
     let say = |n: u64| {

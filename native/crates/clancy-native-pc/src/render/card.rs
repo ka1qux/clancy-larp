@@ -373,6 +373,11 @@ pub(super) fn memory_by_windows() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
 }
 
+/// What this process holds in shared (non-local) GPU memory, and what Windows gives it.
+pub(super) fn memory_shared() -> Option<[u64; 2]> {
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
+}
+
 /// [`memory`] in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
     let strayed = super::strayed::bytes();
