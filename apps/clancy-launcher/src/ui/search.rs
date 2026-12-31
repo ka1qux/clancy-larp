@@ -127,6 +127,8 @@ const SECTIONS: &[(usize, &str, Need)] = &[
     (MODS, "grp_mods", Need::Always),
     (MODS, "grp_mod_catalog", Need::Always),
     (MODS, "grp_store", Need::Always),
+    (SERVERS, "grp_americasm", Need::Always),
+    (SERVERS, "grp_servers", Need::Always),
     (SUPPORT, "grp_files", Need::Always),
     (SUPPORT, "grp_audio", Need::Always),
     (SUPPORT, "grp_extra", Need::Always),
@@ -241,6 +243,7 @@ const ROWS: &[Row] = &[
     row(MODS, "grp_store", "store_ultimate", "store_ultimate_note").sets("store_ultimate"),
     row(MODS, "grp_store", "store_vice_city", "store_vice_city_note").sets("store_vice_city"),
     row(MODS, "grp_store", "store_owned_title", "store_owned_note"),
+    row(SERVERS, "grp_americasm", "srv_app", "srv_app_note"),
     row(SUPPORT, "grp_extra", "extra_title", "extra"),
 ];
 
@@ -1482,7 +1485,7 @@ mod tests {
     /// Every text the table names is there, and the pages are in the order of `PAGES`.
     #[test]
     fn the_table_names_texts_that_exist() {
-        for (page, id) in [(HOME, "home"), (GRAPHICS, "graphics"), (CONTROLS, "controls"), (MODS, "game_mods"), (SUPPORT, "support")] {
+        for (page, id) in [(HOME, "home"), (GRAPHICS, "graphics"), (CONTROLS, "controls"), (MODS, "game_mods"), (SERVERS, "servers"), (SUPPORT, "support")] {
             assert_eq!(PAGES[page].0, id);
         }
         let english = |key: &str| crate::texts::find(Lang::En, key).is_some();
