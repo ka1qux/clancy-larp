@@ -321,14 +321,123 @@ fn lower_ext(name: &str) -> String {
     Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
-/// The file of a release to install: for a verified mod, the one of its SHA-256; else its first
-/// `.zip`, or a `.asi`/`.dll` alone.
+/// Explicit platform/architecture markers matched as whole alphanumeric tokens in a release asset's
+/// file stem.
+const WINDOWS_TOKENS: [&str; 11] = [
+    "windows",
+    "windows64",
+    "windows32",
+    "windowsx64",
+    "win",
+    "win64",
+    "win32",
+    "winx64",
+    "winx86",
+    "win10",
+    "win11",
+];
+const X64_TOKENS: [&str; 6] = ["win64", "windows64", "winx64", "windowsx64", "x64", "amd64"];
+const OTHER_PLATFORM_TOKENS: [&str; 32] = [
+    "linux",
+    "linux64",
+    "linux32",
+    "linuxx64",
+    "linuxx86",
+    "linuxarm64",
+    "macos",
+    "macosx",
+    "macos64",
+    "macosarm64",
+    "darwin",
+    "osx",
+    "osx64",
+    "osxarm64",
+    "mac64",
+    "macarm64",
+    "freebsd",
+    "openbsd",
+    "netbsd",
+    "android",
+    "ios",
+    "unix",
+    "ubuntu",
+    "debian",
+    "fedora",
+    "steamos",
+    "arm64",
+    "aarch64",
+    "winarm64",
+    "windowsarm64",
+    "i686",
+    "i386",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AssetPlatform {
+    Other,
+    Neutral,
+    Windows,
+    WindowsX64,
+}
+
+fn asset_platform(name: &str) -> AssetPlatform {
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut windows = false;
+    let mut x64 = false;
+    let mut prev: Option<&str> = None;
+    for token in stem.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()) {
+        if OTHER_PLATFORM_TOKENS.contains(&token) {
+            return AssetPlatform::Other;
+        }
+        if WINDOWS_TOKENS.contains(&token) {
+            windows = true;
+        }
+        if X64_TOKENS.contains(&token) || (prev == Some("x86") && token == "64") {
+            x64 = true;
+        }
+        prev = Some(token);
+    }
+    match (windows, x64) {
+        (true, true) => AssetPlatform::WindowsX64,
+        (true, false) => AssetPlatform::Windows,
+        (false, _) => AssetPlatform::Neutral,
+    }
+}
+
+/// The file of a release to install: for a verified mod, the one of its SHA-256; else a safe
+/// `.zip` (preferring Windows x64, then Windows, then platform-neutral, skipping other platforms),
+/// or a `.asi`/`.dll` alone by the same order.
 pub fn pick_asset<'a>(release: &'a Release, curated: Option<&Curated>) -> Option<&'a Asset> {
     if let Some(c) = curated {
         return release.assets.iter().find(|a| a.sha256.as_deref() == Some(c.sha256.as_str()));
     }
-    let of = |ext: &[&str]| release.assets.iter().find(|a| ext.contains(&lower_ext(&a.name).as_str()));
-    of(&["zip"]).or_else(|| of(&["asi", "dll"])).filter(|a| !NEVER_NAMES.contains(&a.name.to_ascii_lowercase().as_str()) && !a.name.to_ascii_lowercase().starts_with("xinput"))
+    let pick_ext = |ext: &[&str]| {
+        let mut best: Option<(AssetPlatform, &'a Asset)> = None;
+        for a in &release.assets {
+            if !safe_rel(&a.name)
+                || a.name.contains('/')
+                || !ext.contains(&lower_ext(&a.name).as_str())
+                || never_copied(&a.name)
+            {
+                continue;
+            }
+            let rank = asset_platform(&a.name);
+            if rank == AssetPlatform::Other {
+                continue;
+            }
+            if best.is_none_or(|(b, _)| rank > b) {
+                best = Some((rank, a));
+                if rank == AssetPlatform::WindowsX64 {
+                    break;
+                }
+            }
+        }
+        best.map(|(_, a)| a)
+    };
+    pick_ext(&["zip"]).or_else(|| pick_ext(&["asi", "dll"]))
 }
 
 /// A release's checksum file (`SHA256SUMS*`, `*.sha256`), for a file the release gives no digest of.
@@ -440,7 +549,7 @@ fn windows_part(part: &str) -> bool {
 
 /// A name never copied ([`NEVER_NAMES`], `xinput*.dll`) or of a kind that runs ([`NEVER_KINDS`]).
 fn never_copied(path: &str) -> bool {
-    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
     NEVER_NAMES.contains(&file.as_str()) || (file.starts_with("xinput") && file.ends_with(".dll")) || NEVER_KINDS.contains(&lower_ext(&file).as_str())
 }
 
@@ -1638,5 +1747,179 @@ mod tests {
         std::fs::write(dir.join("b.asi"), b"MZ....KERNEL32.dll....").unwrap();
         assert!(uses_network(&dir.join("a.asi")) && !uses_network(&dir.join("b.asi")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pick_from(names: &[&str]) -> Option<String> {
+        let r = Release {
+            tag: "v1.0".into(),
+            assets: names
+                .iter()
+                .map(|n| Asset { name: (*n).to_owned(), url: String::new(), size: 1, sha256: None })
+                .collect(),
+        };
+        pick_asset(&r, None).map(|a| a.name.clone())
+    }
+
+    #[test]
+    fn pick_asset_prefers_windows_over_other_platforms() {
+        assert_eq!(
+            pick_from(&["mod-linux.zip", "mod-windows.zip"]).as_deref(),
+            Some("mod-windows.zip")
+        );
+        assert_eq!(
+            pick_from(&["gta6-lastfm-linux.zip", "gta6-lastfm.zip"]).as_deref(),
+            Some("gta6-lastfm.zip")
+        );
+        assert_eq!(pick_from(&["mod-ubuntu-latest.zip", "mod.zip"]).as_deref(), Some("mod.zip"));
+        assert_eq!(
+            pick_from(&["mod-darwin.zip", "mod-macos.zip", "mod-win64.zip"]).as_deref(),
+            Some("mod-win64.zip")
+        );
+        assert_eq!(pick_from(&["mod-osx.zip", "mod.zip"]).as_deref(), Some("mod.zip"));
+        assert_eq!(
+            pick_from(&["mod-x86_64-unknown-linux-gnu.zip", "mod-x86_64-pc-windows-msvc.zip"])
+                .as_deref(),
+            Some("mod-x86_64-pc-windows-msvc.zip")
+        );
+        assert_eq!(
+            pick_from(&["MOD-LINUX.ZIP", "MOD-WINDOWS.ZIP"]).as_deref(),
+            Some("MOD-WINDOWS.ZIP")
+        );
+    }
+
+    #[test]
+    fn pick_asset_prefers_windows_x64_over_other_windows_arches() {
+        assert_eq!(
+            pick_from(&["mod-windows-arm64.zip", "mod-windows-x64.zip"]).as_deref(),
+            Some("mod-windows-x64.zip")
+        );
+        assert_eq!(
+            pick_from(&["mod-aarch64-pc-windows-msvc.zip", "mod-x86_64-pc-windows-msvc.zip"])
+                .as_deref(),
+            Some("mod-x86_64-pc-windows-msvc.zip")
+        );
+        assert_eq!(
+            pick_from(&["mod-i686-pc-windows-msvc.zip", "mod-x86_64-pc-windows-msvc.zip"])
+                .as_deref(),
+            Some("mod-x86_64-pc-windows-msvc.zip")
+        );
+        assert_eq!(
+            pick_from(&["mod-win32.zip", "mod-win64.zip"]).as_deref(),
+            Some("mod-win64.zip")
+        );
+        assert_eq!(
+            pick_from(&["mod-windows-x86.zip", "mod-windows-x86_64.zip"]).as_deref(),
+            Some("mod-windows-x86_64.zip")
+        );
+        assert_eq!(
+            pick_from(&["mod-windows.zip", "SDL3-3.4.22-win32-x64.zip"]).as_deref(),
+            Some("SDL3-3.4.22-win32-x64.zip")
+        );
+        assert_eq!(pick_from(&["generic.zip", "mod-win32.zip"]).as_deref(), Some("mod-win32.zip"));
+        assert_eq!(
+            pick_from(&["first-win64.zip", "second-win64.zip"]).as_deref(),
+            Some("first-win64.zip")
+        );
+        assert_eq!(
+            pick_from(&["first-win.zip", "second-win.zip"]).as_deref(),
+            Some("first-win.zip")
+        );
+    }
+
+    #[test]
+    fn pick_asset_keeps_neutral_assets_and_avoids_substring_false_positives() {
+        assert_eq!(pick_from(&["K.zip"]).as_deref(), Some("K.zip"));
+        assert_eq!(pick_from(&["rewind-mod.zip"]).as_deref(), Some("rewind-mod.zip"));
+        assert_eq!(pick_from(&["mac-10-skin.zip"]).as_deref(), Some("mac-10-skin.zip"));
+        assert_eq!(pick_from(&["mod-x64.zip"]).as_deref(), Some("mod-x64.zip"));
+        assert_eq!(
+            pick_from(&["twin-turbo.zip", "mod-win64.zip"]).as_deref(),
+            Some("mod-win64.zip")
+        );
+        assert_eq!(
+            pick_from(&["window-tint.zip", "mod-windows.zip"]).as_deref(),
+            Some("mod-windows.zip")
+        );
+        assert_eq!(
+            pick_from(&["winter-mod.zip", "mod-win.zip"]).as_deref(),
+            Some("mod-win.zip")
+        );
+        assert_eq!(
+            pick_from(&["éwin.zip", "mod-windows.zip"]).as_deref(),
+            Some("mod-windows.zip")
+        );
+        assert_eq!(pick_from(&["alpha.zip", "beta.zip"]).as_deref(), Some("alpha.zip"));
+    }
+
+    #[test]
+    fn pick_asset_returns_none_for_incompatible_only_and_falls_back_to_asi() {
+        assert_eq!(
+            pick_from(&[
+                "mod-linux.zip",
+                "mod-macos.zip",
+                "mod-darwin.zip",
+                "mod-freebsd.zip",
+                "mod-android.zip",
+                "mod-ios.zip",
+                "mod-ubuntu.zip",
+                "mod-windows-arm64.zip",
+                "mod-i686.zip",
+            ]),
+            None
+        );
+        assert_eq!(pick_from(&["mod-linux-wine.zip"]), None);
+        assert_eq!(
+            pick_from(&["mod-linux.zip", "mod-windows.asi"]).as_deref(),
+            Some("mod-windows.asi")
+        );
+    }
+
+    #[test]
+    fn pick_asset_filters_blocked_and_invalid_names_before_ranking() {
+        assert_eq!(
+            pick_from(&["dinput8.dll", "cool-mod.asi"]).as_deref(),
+            Some("cool-mod.asi")
+        );
+        assert_eq!(pick_from(&["xinput1_3.dll", "plugin.dll"]).as_deref(), Some("plugin.dll"));
+        assert_eq!(
+            pick_from(&["XINPUT1_4.DLL", "DINPUT8.DLL", "mod-win64.dll"]).as_deref(),
+            Some("mod-win64.dll")
+        );
+        assert_eq!(pick_from(&["dinput8.dll", "xinput1_3.dll", "sdl3.dll"]), None);
+        assert_eq!(pick_from(&["xinput-prompts.zip"]).as_deref(), Some("xinput-prompts.zip"));
+        assert_eq!(pick_from(&["../evil.zip", "good.zip"]).as_deref(), Some("good.zip"));
+        assert_eq!(
+            pick_from(&[r"sub\dinput8.dll", "cool-mod.asi"]).as_deref(),
+            Some("cool-mod.asi")
+        );
+        assert!(never_copied(r"sub\dinput8.dll"));
+        assert!(never_copied(r"sub\XINPUT1_4.DLL"));
+        assert!(!never_copied("xinput-prompts.zip"));
+    }
+
+    #[test]
+    fn pick_asset_preserves_curated_hash_matching_and_zip_priority() {
+        let asset = |name: &str, sha256: String| Asset {
+            name: name.into(),
+            url: String::new(),
+            size: 1,
+            sha256: Some(sha256),
+        };
+        let sha = "AB".repeat(32);
+        let curated = Curated { id: "m".into(), sha256: sha.clone(), ..Curated::default() };
+        let r = Release {
+            tag: "v1.0".into(),
+            assets: vec![
+                asset("mod-windows-x64.zip", "CD".repeat(32)),
+                asset("mod-linux.zip", sha),
+            ],
+        };
+        assert_eq!(pick_asset(&r, Some(&curated)).map(|a| a.name.as_str()), Some("mod-linux.zip"));
+        let mismatch = Release {
+            tag: "v1.0".into(),
+            assets: vec![asset("mod-windows-x64.zip", "EF".repeat(32))],
+        };
+        assert_eq!(pick_asset(&mismatch, Some(&curated)), None);
+        assert_eq!(pick_from(&["mod-win64.asi", "mod.zip"]).as_deref(), Some("mod.zip"));
     }
 }
