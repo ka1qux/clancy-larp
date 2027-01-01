@@ -22,7 +22,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -37,8 +37,33 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits).
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+/// Under the title's HDR10 output the interface is no plane of the present
+/// and its composite does not draw into the texture presented: this
+/// composite (one triangle, blended as [`INTERFACE_COMPOSITE`]) lays the
+/// interface target (8-bit) over the HDR picture, and [`HDR_FINAL`] then
+/// encodes that picture into the presented texture. The picture is copied
+/// in front of the composite ([`before_target_draw`]), and the final pass is
+/// drawn once more from that copy ([`before_hdr_final`]).
+pub(crate) const INTERFACE_COMPOSITE_HDR: [&str; 2] = ["88f437208de70cbf", "6cf64d35bc433830"];
+
+/// The title's last pass under HDR10 output: one triangle that reads the
+/// picture (with the interface) and writes it HDR10-encoded into the texture
+/// it presents.
+pub(crate) const HDR_FINAL: [&str; 2] = ["8652ce3974dde3c4", "76cf21306691cd0c"];
+
+fn runs(pipeline: &HostPipeline, hashes: &[&str; 2]) -> bool {
+    hashes.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash))
+}
+
+/// Whether `pipeline` is the title's final pass under HDR10 output ([`HDR_FINAL`]).
+pub(crate) fn is_hdr_final(pipeline: &HostPipeline) -> bool {
+    runs(pipeline, &HDR_FINAL)
+}
+
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
+/// frame generation is on (`crate::dlssfg`, or Streamline's `crate::slfg`,
+/// which never runs `crate::dlssfg`'s own present, so `generated_each`
+/// stays 0 there), and the capture has not been
 /// switched off with `CLANCY_FG_HUDLESS=0` (the escape hatch if the composite
 /// detection ever misbehaves on a machine: frame generation then works
 /// exactly as it did before this capture existed).
@@ -55,7 +80,199 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: CLANCY_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::latewarp::active())
+    !OFF.load(Ordering::Relaxed)
+        && (crate::dlssfg::generated_each() != 0
+            || crate::latewarp::active()
+            || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
+}
+
+/// Presents so far: an HDR picture copied in front of the interface
+/// composite is the frame's only until the next present.
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// HDR10 output: the copy of the picture taken in front of the interface
+/// composite ([`INTERFACE_COMPOSITE_HDR`]), until the final pass of the same
+/// frame reads it.
+struct HdrCopy {
+    /// The host texture copied (its address): the picture the final pass reads.
+    input: usize,
+    /// [`PRESENTS`] when it was taken.
+    present: u64,
+    texture: ID3D12Resource,
+}
+
+static HDR_PENDING: Mutex<Option<HdrCopy>> = Mutex::new(None);
+
+/// HDR10 output: our two textures like the picture, the copy without the
+/// interface and the picture with it kept aside while the final pass is
+/// drawn from the copy. Both rest in `COPY_DEST`.
+struct HdrTextures {
+    width: u64,
+    height: u32,
+    format: i32,
+    before: ID3D12Resource,
+    saved: ID3D12Resource,
+}
+
+static HDR_TEXTURES: Mutex<Option<HdrTextures>> = Mutex::new(None);
+
+/// [`HdrTextures`] like `like` (made again for another size or format);
+/// `None` if `like` is no plain 2D texture or they cannot be made.
+fn hdr_textures(like: &ID3D12Resource) -> Option<(ID3D12Resource, ID3D12Resource)> {
+    // SAFETY: a live texture.
+    let desc = unsafe { like.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.MipLevels != 1
+        || desc.SampleDesc.Count != 1
+    {
+        return None;
+    }
+    let mut held = lock(&HDR_TEXTURES);
+    if held.as_ref().is_none_or(|h| h.width != desc.Width || h.height != desc.Height || h.format != desc.Format.0) {
+        let mut ours = desc;
+        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
+        ours.Alignment = 0;
+        let before = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let saved = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        *held = Some(HdrTextures { width: desc.Width, height: desc.Height, format: desc.Format.0, before, saved });
+    }
+    let h = held.as_ref()?;
+    Some((h.before.clone(), h.saved.clone()))
+}
+
+/// HDR10 output, before the interface composite into `target` (`texture`,
+/// its host texture): the picture as it is, copied into ours, for the final
+/// pass of this frame ([`before_hdr_final`]). The first composite of a frame
+/// into a picture only.
+fn hdr_before_composite(list: &HostList, target: This, texture: &ID3D12Resource) {
+    HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed);
+    let input = texture.as_raw() as usize;
+    let present = PRESENTS.load(Ordering::Relaxed);
+    if lock(&HDR_PENDING).as_ref().is_some_and(|p| p.input == input && p.present == present) {
+        HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(host_texture) = crate::resource::host_copy(target) else { return };
+    let Some(layout) = list.layout_now(&host_texture) else { return };
+    let Some((before, _)) = hdr_textures(texture) else { return };
+    crate::cardzones::own(list, CARD_COPY);
+    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    crate::barriers::record_textures(&list.list, &[to]);
+    // SAFETY: an open list; the source is in a copy-source layout in it, ours
+    // a copy's destination, made like it.
+    unsafe { list.list.CopyResource(&before, texture) };
+    crate::barriers::record_textures(&list.list, &[back]);
+    list.keep(&before);
+    list.hold(Box::new(host_texture));
+    *lock(&HDR_PENDING) = Some(HdrCopy { input, present, texture: before });
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if !ONCE.swap(true, Ordering::Relaxed) {
+        // SAFETY: a live texture.
+        let desc = unsafe { texture.GetDesc() };
+        tracing::info!(
+            width = desc.Width,
+            height = desc.Height,
+            format = desc.Format.0,
+            "frame generation: HDR10 output: the picture is copied in front of the interface composite (first time)"
+        );
+    }
+}
+
+/// HDR10 output, right before the title's final pass ([`HDR_FINAL`]) into
+/// `target` from the picture `input`, with everything of the draw set: if
+/// the picture was copied in front of this frame's interface composite, the
+/// pass is drawn (`draw`) from that copy first, the result copied as the
+/// frame's colour without the interface (taken at the present as the
+/// copies in front of [`INTERFACE_COMPOSITE`] are), and the picture with the
+/// interface put back for the title's own draw that follows.
+pub(crate) fn before_hdr_final(list: &HostList, target: This, input: This, draw: impl FnOnce()) {
+    let (Some(shown), Some(picture)) = (crate::resource::host_resource(target), crate::resource::host_resource(input))
+    else {
+        return;
+    };
+    let shown_addr = shown.as_raw() as usize;
+    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
+        return;
+    }
+    let present = PRESENTS.load(Ordering::Relaxed);
+    let copy = {
+        let mut pending = lock(&HDR_PENDING);
+        if !pending.as_ref().is_some_and(|p| p.input == picture.as_raw() as usize && p.present == present) {
+            return;
+        }
+        let Some(copy) = pending.take() else { return };
+        copy
+    };
+    if list.hudless() != 0 {
+        HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let (Some(shown_copy), Some(picture_copy)) = (crate::resource::host_copy(target), crate::resource::host_copy(input))
+    else {
+        return;
+    };
+    let (Some(shown_layout), Some(picture_layout)) = (list.layout_now(&shown_copy), list.layout_now(&picture_copy))
+    else {
+        return;
+    };
+    let Some((_, saved)) = hdr_textures(picture) else { return };
+    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
+    let Some(out) = hudless_texture(shown, id) else { return };
+    crate::cardzones::own(list, CARD_COPY);
+    use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, WHOLE, around, record_textures};
+    use crate::host::transition;
+    let l = &list.list;
+    let [read, read_back] = around(picture, WHOLE, picture_layout, ACCESS_COPY_SOURCE);
+    let [write, write_back] = around(picture, WHOLE, picture_layout, ACCESS_COPY_DEST);
+    // SAFETY: an open list; every copy is bracketed by barriers into a copy
+    // layout and back to the one the draw's own preparation left; ours rest
+    // in COPY_DEST and are moved to COPY_SOURCE around their reads. Copies
+    // between textures made alike.
+    unsafe {
+        // The picture with the interface aside, the copy without it in its place.
+        record_textures(l, &[read]);
+        l.CopyResource(&saved, picture);
+        record_textures(l, &[read_back]);
+        l.ResourceBarrier(&[transition(&copy.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        record_textures(l, &[write]);
+        l.CopyResource(picture, &copy.texture);
+        record_textures(l, &[write_back]);
+        l.ResourceBarrier(&[transition(&copy.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+    }
+    // The final pass without the interface, into the texture presented.
+    draw();
+    let [shown_read, shown_back] = around(shown, WHOLE, shown_layout, ACCESS_COPY_SOURCE);
+    // SAFETY: as above.
+    unsafe {
+        record_textures(l, &[shown_read]);
+        l.CopyResource(&out, shown);
+        record_textures(l, &[shown_back]);
+        // The picture with the interface back, for the title's own draw.
+        l.ResourceBarrier(&[transition(&saved, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        record_textures(l, &[write]);
+        l.CopyResource(picture, &saved);
+        record_textures(l, &[write_back]);
+        l.ResourceBarrier(&[transition(&saved, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+    }
+    list.keep(&out);
+    list.keep(&saved);
+    list.keep(&copy.texture);
+    list.hold(Box::new(shown_copy));
+    list.hold(Box::new(picture_copy));
+    let mut pending = lock(&HUD_PENDING);
+    pending.retain(|c| id.saturating_sub(c.id) < 16);
+    pending.push(Copied { id, target: shown_addr, texture: out });
+    drop(pending);
+    list.mark_hudless(id);
+    HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if !ONCE.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            "frame generation: HDR10 output: the final pass is drawn once more without the interface for the \
+             colour without it (first time)"
+        );
+    }
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -122,6 +339,10 @@ pub(crate) const CARD_COPY: &str =
 /// composite's are [`INTERFACE_COMPOSITE`]'s.
 pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
     let Some(texture) = crate::resource::host_resource(target) else { return };
+    if triangle && runs(pipeline, &INTERFACE_COMPOSITE_HDR) {
+        hdr_before_composite(list, target, texture);
+        return;
+    }
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         return;
@@ -289,6 +510,7 @@ pub(crate) fn submitted(id: u64) {
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+    PRESENTS.fetch_add(1, Ordering::Relaxed);
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
