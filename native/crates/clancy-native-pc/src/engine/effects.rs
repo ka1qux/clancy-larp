@@ -223,19 +223,40 @@ mod focus {
     pub(super) const MADE_FOR: usize = 0xA4;
 }
 
+/// Engine object whose blur we turned off ourselves, or 0 if none.
+static SUPPRESSED_FOCUS: AtomicUsize = AtomicUsize::new(0);
+
+/// Leaves the engine's focus mode alone unless we turned it off ourselves, so another program
+/// can disable it without being overwritten every frame.
+///
 /// # Safety
-/// The engine keeps its object, or nothing, at `kept`; nobody else is at it.
+/// The engine keeps its object, or nothing, at `kept`.
 unsafe fn focus(kept: usize) {
     // SAFETY: by contract.
     unsafe {
         let object = (kept as *const usize).read();
         if object == 0 {
+            if SUPPRESSED_FOCUS.load(Relaxed) != 0 {
+                SUPPRESSED_FOCUS.store(0, Relaxed);
+            }
             return;
         }
         let way = (object + focus::WAY) as *mut u32;
-        let wanted = if left_out(FOCUS) { 0 } else { ((object + focus::MADE_FOR) as *const u32).read() };
-        if way.read() != wanted {
-            way.write(wanted);
+        if left_out(FOCUS) {
+            if way.read() != 0 {
+                SUPPRESSED_FOCUS.store(object, Relaxed);
+                way.write(0);
+            } else if SUPPRESSED_FOCUS.load(Relaxed) != object {
+                SUPPRESSED_FOCUS.store(0, Relaxed);
+            }
+        } else {
+            let suppressed = SUPPRESSED_FOCUS.load(Relaxed);
+            if suppressed != 0 {
+                SUPPRESSED_FOCUS.store(0, Relaxed);
+                if suppressed == object && way.read() == 0 {
+                    way.write(((object + focus::MADE_FOR) as *const u32).read());
+                }
+            }
         }
     }
 }
@@ -380,8 +401,42 @@ mod tests {
         assert_eq!(now(), 0);
         turn();
         assert_eq!(now(), 4);
-        // There is none yet.
+        // Another program turns it off: stays off even if the player toggles suppression.
+        object[way] = 0;
+        turn();
+        assert_eq!(now(), 0);
+        without(ScreenEffect::DepthOfField, turn);
+        turn();
+        assert_eq!(now(), 0);
+        // A nonzero change made before our restore takes priority too.
+        object[way] = 4;
+        keep(ScreenEffect::DepthOfField, false);
+        turn();
+        assert_eq!(now(), 0);
+        object[way] = 2;
+        keep(ScreenEffect::DepthOfField, true);
+        turn();
+        assert_eq!(now(), 2);
+        // A replaced object is left alone instead of being overwritten on restore.
+        object[way] = 4;
+        keep(ScreenEffect::DepthOfField, false);
+        turn();
+        assert_eq!(now(), 0);
+        let mut other = vec![0u32; 0x2A0 / 4];
+        other[made_for] = 4;
+        let other_kept = other.as_mut_ptr() as usize;
+        keep(ScreenEffect::DepthOfField, true);
+        // SAFETY: as above.
+        unsafe { focus(&raw const other_kept as usize) };
+        assert_eq!(other[way], 0);
+        // There is none yet; clears any pending suppression.
+        object[way] = 4;
+        keep(ScreenEffect::DepthOfField, false);
+        turn();
         // SAFETY: as above.
         unsafe { focus(&raw const *Box::new(0usize) as usize) };
+        keep(ScreenEffect::DepthOfField, true);
+        turn();
+        assert_eq!(now(), 0);
     }
 }
