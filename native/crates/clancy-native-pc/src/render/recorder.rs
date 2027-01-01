@@ -1291,8 +1291,10 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
-            if rr::makes() || super::rayregen::tracking() {
+            if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);
+            } else if super::rayregen::tracking() {
+                self.tell_of_the_camera(Pipe::Graphics);
             }
             if role == Some(Role::MirrorColours) {
                 self.note_mirror(&made.plan);
@@ -1455,8 +1457,10 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
-            if rr::makes() || super::rayregen::tracking() {
+            if rr::makes() {
                 self.tell_of_rays(pipe);
+            } else if super::rayregen::tracking() {
+                self.tell_of_the_camera(pipe);
             }
             if let Some(role) = role {
                 self.follow(&list, pipe, &made.plan, role);

@@ -316,9 +316,6 @@ pub(super) fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static,
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The card is through with everything recorded so long ago.
-pub(super) const GONE: Duration = Duration::from_secs(5);
-
 /// Whether the one with the rays has made all pictures for a while, so that the other can give its memory back. (By the clock too: a card that is
 /// full shows few pictures a second, and needs that memory most.)
 fn settled(pictures: u32, lasting: Duration) -> bool {
@@ -334,7 +331,7 @@ fn leave(feature: Option<Feature>) {
 /// Lets go of features left long ago. The library is ours meanwhile.
 fn sweep(ngx: &Ngx) {
     held(&LEFT).retain(|&(since, handle, params)| {
-        let stays = since.elapsed() < GONE;
+        let stays = super::hooks::may_need(since);
         if !stays {
             // SAFETY: made by the library for us; the card is long through with what used them.
             unsafe {
@@ -367,7 +364,7 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         // (The engine begins anew with every reset, which is when another upscaler counts.)
         asked.xess = (upscaler::who() == Who::Xess).then(xess::Side::default);
         if upscaler::who() == Who::Fsr {
-            held(&LEFT_FSR).retain(|(since, _)| since.elapsed() < GONE);
+            held(&LEFT_FSR).retain(|(since, _)| super::hooks::may_need(*since));
             let device = super::card::get().map(|card| card.device.clone());
             match device.ok_or("there is no card".to_owned()).and_then(|device| fsr::Context::new(&device, desc)) {
                 Ok(context) => asked.fsr = Some(context),
@@ -672,7 +669,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     } else {
         None
     };
-    let regen = if asked.fsr.is_some() && super::rayregen::tracking() {
+    let regen = if super::rayregen::settle(asked.fsr.is_some()) {
         rr::find_surfaces_and_camera(&renderer, render, &depth, jitter)
     } else {
         None
