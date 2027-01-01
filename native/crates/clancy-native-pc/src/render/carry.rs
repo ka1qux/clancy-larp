@@ -6,10 +6,14 @@
 //!
 //! Some 70 writes with 10 MiB make up a frame. They are gathered for a moment and copied by a thread that does nothing else ([`Carrier::work`]), or at
 //! the latest when lists are submitted.
+//!
+//! There are some ten such batches a frame, most of them far smaller than the pieces of memory they wait in. With a piece for each, all that are kept are soon
+//! on their way, and the next one is made while everybody who writes stands behind it, for milliseconds. So a batch goes on in the piece the one before it
+//! ended in ([`Books::take`]), and pieces are made and let go of under no lock that others need. `CLANCY_NATIVE_COPY_ROOM_SHARED=0`: a piece for each.
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -28,6 +32,8 @@ const MOST: u64 = 256 << 20;
 const KEPT: usize = 8;
 /// So long others may come with the first.
 const GATHER: Duration = Duration::from_micros(300);
+
+const SHARED: &str = "CLANCY_NATIVE_COPY_ROOM_SHARED";
 
 struct Chunk {
     buffer: ID3D12Resource,
@@ -48,7 +54,8 @@ struct Piece {
 /// What goes with the next list.
 #[derive(Default)]
 struct Batch {
-    chunks: Vec<Chunk>,
+    /// (Another batch may have its bytes in the first or the last of them, too.)
+    chunks: Vec<Arc<Chunk>>,
     /// Of the last one.
     used: u64,
     pieces: Vec<Piece>,
@@ -60,6 +67,11 @@ struct Batch {
 }
 
 impl Batch {
+    /// Its next piece needs another chunk.
+    fn is_full(&self) -> bool {
+        self.chunks.is_empty() || self.used >= CHUNK
+    }
+
     /// Notes where a piece goes, and says whether it lies over one that was noted.
     fn lies_over(&mut self, address: u64, len: u64) -> bool {
         // (The last that begins before our end: as none lies over another, none ends later.)
@@ -80,6 +92,18 @@ struct Books {
     asleep: bool,
 }
 
+impl Books {
+    /// Takes what was gathered. `shares`: the next batch goes on in the chunk this one ended in, behind its bytes.
+    fn take(&mut self, shares: bool) -> Batch {
+        let all = std::mem::take(&mut self.batch);
+        if shares && !all.is_full() {
+            self.batch.chunks.extend(all.chunks.last().cloned());
+            self.batch.used = all.used;
+        }
+        all
+    }
+}
+
 struct List {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
@@ -88,7 +112,7 @@ struct List {
 struct Sent {
     value: u64,
     bytes: u64,
-    chunks: Vec<Chunk>,
+    chunks: Vec<Arc<Chunk>>,
     lists: Vec<List>,
 }
 
@@ -109,6 +133,10 @@ pub(super) struct Carrier {
     fence: ID3D12Fence,
     books: Mutex<Books>,
     some: Condvar,
+    /// Batches share chunks, and those are made and let go of while nobody stands behind the books or [`Self::under`].
+    shares: bool,
+    /// Somebody makes a chunk without the books. (Taken before them.)
+    makes: Mutex<()>,
     /// The frames' data, where the card has its like of them: each part of it.
     mirrors: OnceLock<Vec<Mirror>>,
     /// (One batch after the other, and the fence's values go up. Taken before the books.)
@@ -124,6 +152,9 @@ pub(super) struct Carrier {
     over: AtomicU64,
     waits: AtomicU64,
     held_up: AtomicU64,
+    /// Chunks made, and the longest that took (microseconds).
+    made: AtomicU64,
+    made_most: AtomicU64,
     /// Of the frames' data.
     stretches: AtomicU64,
     their_bytes: AtomicU64,
@@ -143,6 +174,8 @@ impl Carrier {
             fence,
             books: Mutex::default(),
             some: Condvar::new(),
+            shares: super::stays_on(SHARED),
+            makes: Mutex::default(),
             mirrors: OnceLock::new(),
             under: Mutex::default(),
             told: AtomicU64::new(0),
@@ -153,6 +186,8 @@ impl Carrier {
             over: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             held_up: AtomicU64::new(0),
+            made: AtomicU64::new(0),
+            made_most: AtomicU64::new(0),
             stretches: AtomicU64::new(0),
             their_bytes: AtomicU64::new(0),
         })
@@ -181,10 +216,15 @@ impl Carrier {
         while done < len {
             let (cpu, n, writers, wake) = {
                 let mut b = self.books();
+                while self.shares && b.batch.is_full() && b.free.is_empty() {
+                    drop(b);
+                    self.make_room(1)?;
+                    b = self.books();
+                }
                 let b = &mut *b;
-                if b.batch.chunks.is_empty() || b.batch.used >= CHUNK {
+                if b.batch.is_full() {
                     let chunk = b.free.pop().map_or_else(|| self.chunk(), Ok)?;
-                    b.batch.chunks.push(chunk);
+                    b.batch.chunks.push(Arc::new(chunk));
                     b.batch.used = 0;
                 }
                 let batch = &mut b.batch;
@@ -217,7 +257,18 @@ impl Carrier {
         Ok(full)
     }
 
+    /// Sees to it that so many chunks are free, without the books. (One after the other: as a rule the first one's is enough for all who want one.)
+    fn make_room(&self, least: usize) -> Result<(), String> {
+        let _one = self.makes.lock().unwrap_or_else(|e| e.into_inner());
+        while self.books().free.len() < least {
+            let chunk = self.chunk()?;
+            self.books().free.push(chunk);
+        }
+        Ok(())
+    }
+
     fn chunk(&self) -> Result<Chunk, String> {
+        let began = Instant::now();
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: CHUNK,
@@ -240,6 +291,8 @@ impl Carrier {
             buffer.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
             buffer
         };
+        self.made.fetch_add(1, Relaxed);
+        self.made_most.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
         Ok(Chunk { buffer, cpu: cpu as usize })
     }
 
@@ -270,8 +323,8 @@ impl Carrier {
         unsafe { self.fence.GetCompletedValue() }
     }
 
-    /// What the card is through with is there for the next ones.
-    fn land(&self, u: &mut Under) {
+    /// What the card is through with is there for the next ones. `gone`: the chunks that are too many, for the caller to let go of behind `under`.
+    fn land(&self, u: &mut Under, gone: &mut Vec<Chunk>) {
         let done = self.done();
         while u.sent.front().is_some_and(|s| s.value <= done)
             && let Some(s) = u.sent.pop_front()
@@ -279,17 +332,22 @@ impl Carrier {
             u.bytes -= s.bytes;
             u.lists.extend(s.lists);
             let mut b = self.books();
-            b.free.extend(s.chunks);
-            // (What is left over goes here, and not under the lock.)
+            // (One that a later batch goes on in is not free yet: that one's landing gives it back.)
+            b.free.extend(s.chunks.into_iter().filter_map(Arc::into_inner));
+            // (What is left over goes behind the books' lock.)
             let more = b.free.len().saturating_sub(KEPT);
-            let gone: Vec<Chunk> = b.free.drain(..more).collect();
+            gone.extend(b.free.drain(..more));
             drop(b);
-            drop(gone);
+            if !self.shares {
+                gone.clear();
+            }
         }
     }
 
     /// Gives the queue what was written so far. `mapped` lets it wait for the memory behind the card's addresses.
     pub(super) fn send(&self, mapped: impl FnOnce(&ID3D12CommandQueue) -> Result<(), String>) -> Result<(), String> {
+        // (In front of `under`, so that it goes behind it.)
+        let mut gone = Vec::new();
         let mut u = self.under();
         let mirrors = self.mirrors.get().map_or(&[][..], Vec::as_slice);
         let frames: Vec<Vec<(u64, u64)>> = mirrors.iter().map(|m| m.marks.take()).collect();
@@ -298,21 +356,21 @@ impl Carrier {
             if b.batch.pieces.is_empty() && frames.iter().all(Vec::is_empty) {
                 return Ok(());
             }
-            std::mem::take(&mut b.batch)
+            b.take(self.shares)
         };
         while batch.writers.load(Acquire) != 0 {
             std::thread::yield_now();
         }
         // (Behind taking the batch: whoever wrote asked for that memory before.)
         mapped(&self.queue)?;
-        self.land(&mut u);
+        self.land(&mut u, &mut gone);
         while u.bytes + batch.bytes > MOST
             && let Some(first) = u.sent.front().map(|s| s.value)
         {
             self.held_up.fetch_add(1, Relaxed);
             // SAFETY: our fence; without an event the call returns when it has come so far.
             unsafe { self.fence.SetEventOnCompletion(first, Default::default()) }.map_err(err("a wait for copies"))?;
-            self.land(&mut u);
+            self.land(&mut u, &mut gone);
         }
         // (Without barriers, what lies over another goes on in a list of its own.)
         let (mut l, mut before) = (self.begun(&mut u)?, Vec::new());
@@ -408,6 +466,10 @@ impl Carrier {
 
     /// Sends what was written, a moment after the first of it, until the process ends.
     pub(super) fn work(&self, mapped: impl Fn(&ID3D12CommandQueue) -> Result<(), String>) {
+        // (One at a time: who wants one meanwhile has it as soon as it is there. Whoever writes makes one himself if this comes to nothing, and says so.)
+        if self.shares {
+            let _ = (1..=KEPT).try_for_each(|n| self.make_room(n));
+        }
         loop {
             let mut b = self.books();
             while b.batch.pieces.is_empty() {
@@ -428,13 +490,17 @@ impl Carrier {
     pub(super) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
         format!(
-            "copies in place of Resizable BAR: {} with {} MiB in {} lists, {} over another; a queue waited for them {} times, a writer for the card {} times",
+            "copies in place of Resizable BAR: {} with {} MiB in {} lists, {} over another; a queue waited for them {} times, a writer for the card {} times; \
+             {} pieces of {} MiB were made for them, the longest in {:.1} ms",
             n(&self.pieces),
             n(&self.bytes) >> 20,
             n(&self.lists),
             n(&self.over),
             n(&self.waits),
-            n(&self.held_up)
+            n(&self.held_up),
+            n(&self.made),
+            CHUNK >> 20,
+            n(&self.made_most) as f64 / 1000.0
         ) + &self.mirrors.get().map_or(String::new(), |_| {
             format!("; the frames' data to the card's own memory: {} MiB in {} stretches", n(&self.their_bytes) >> 20, n(&self.stretches))
         })
@@ -503,7 +569,7 @@ mod tests {
             carrier.settle();
             assert_eq!(gpu.read_buffer(&to, 0, 4096), model);
             let mut u = carrier.under();
-            carrier.land(&mut u);
+            carrier.land(&mut u, &mut Vec::new());
             assert_eq!((u.sent.len(), u.lists.len(), u.bytes), (0, LISTS, 0));
             drop(u);
             assert_eq!(gpu.complaints(), Vec::<String>::new());
@@ -540,6 +606,66 @@ mod tests {
             assert!(!all.contains(|c: char| c.is_ascii_digit() && c != '1'));
             assert_eq!(gpu.complaints(), Vec::<String>::new());
         }
+    }
+
+    /// The card gets the same bytes whether each batch has memory of its own or goes on where the one before it ended. Then it takes less of it, and none is
+    /// lost or given to somebody else while a batch still has it. The card begins when all of them are written: bytes that were put over those of a batch
+    /// still on its way would be found in its place.
+    #[test]
+    fn batches_that_share_their_memory_bring_the_same() {
+        const LEN: u64 = 2 * CHUNK;
+        let Some(gpu) = Gpu::get() else { return };
+        for shares in [false, true] {
+            let mut carrier = Carrier::new(&gpu.device).expect("a carrier");
+            carrier.shares = shares;
+            let to = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, LEN, D3D12_RESOURCE_FLAG_NONE);
+            gpu.write_buffer(&to, 0, &vec![0; LEN as usize]);
+            let mut model = vec![0; LEN as usize];
+            // Three small ones, one that goes over into another piece of memory, and two over that.
+            let all: [(u64, u8, usize); 6] = [(0, 1, 150), (100, 2, 150), (200, 3, 150), (3 << 20, 77, CHUNK as usize + 5), (50, 78, 5000), (60, 79, 10)];
+            // SAFETY: a plain creation.
+            let gate: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+            for (at, value, len) in all {
+                put(&carrier, &to, &mut model, at, &vec![value; len]);
+                // SAFETY: a fence that lives until the queue is through, and is told of below.
+                carrier.send(|queue| unsafe { queue.Wait(&gate, 1) }.map_err(err("the gate"))).expect("sent");
+            }
+            assert_eq!(carrier.done(), 0, "nothing was copied before all was written");
+            // SAFETY: our fence.
+            unsafe { gate.Signal(1) }.expect("the gate opens");
+            carrier.settle();
+            assert!(gpu.read_buffer(&to, 0, LEN) == model, "shared: {shares}");
+            carrier.land(&mut carrier.under(), &mut Vec::new());
+            let (made, free) = (carrier.made.load(Relaxed), carrier.books().free.len() as u64);
+            if shares {
+                // (The next batch goes on in the second.)
+                assert_eq!((made, free), (2, 1), "{}", carrier.line());
+            } else {
+                assert_eq!(made, free, "all are there again");
+            }
+            assert_eq!(gpu.complaints(), Vec::<String>::new());
+        }
+    }
+
+    /// While memory is made for one who writes, nobody stands behind the books.
+    #[test]
+    fn memory_is_made_without_the_books() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut carrier = Carrier::new(&gpu.device).expect("a carrier");
+        carrier.shares = true;
+        let to = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_NONE);
+        std::thread::scope(|s| {
+            // (As if it took that long.)
+            let making = carrier.makes.lock().unwrap();
+            let writes = s.spawn(|| put(&carrier, &to, &mut [0; 4096], 0, &[1; 256]));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!writes.is_finished() && carrier.books.try_lock().is_ok());
+            drop(making);
+        });
+        assert_eq!((carrier.made.load(Relaxed), carrier.books().batch.pieces.len()), (1, 1));
+        carrier.send(|_| Ok(())).expect("sent");
+        carrier.settle();
+        assert_eq!(gpu.read_buffer(&to, 0, 256), [1; 256]);
     }
 
     /// Where a list behind the first cannot be recorded, none is handed in: nothing is on its way whose memory goes with the error.

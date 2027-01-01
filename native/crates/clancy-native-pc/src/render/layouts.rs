@@ -547,6 +547,11 @@ impl Tracker {
         self.memory || !self.pending.changes.is_empty()
     }
 
+    /// Whether what [`Self::emit`] puts into the list waits for everything before it, and not for the work on some textures alone.
+    pub(crate) fn waits_for_all(&self) -> bool {
+        self.memory
+    }
+
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
         if self.pending.changes.is_empty() {

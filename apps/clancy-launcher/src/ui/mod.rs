@@ -25,6 +25,7 @@ mod page_display;
 mod page_quality;
 mod page_performance;
 mod page_bench;
+mod key_board;
 mod page_controls;
 mod page_options;
 mod page_saves;
@@ -516,6 +517,8 @@ struct KeysView {
     rx: Option<(Lang, Receiver<KeysAnswer>)>,
     /// A read again was asked for while one was under way: it is started once that one ends.
     again_after: bool,
+    /// The key of the drawing the list is kept to ([`key_board`]).
+    shown: Option<usize>,
     /// A modifier pressed while waiting for a key, taken only at its release ([`controls::capture`]).
     pending: Option<egui::Key>,
     /// The data folder and the game folder the catalogue was read for: read again where they change.

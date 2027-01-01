@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "clancy"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "anyhow",
  "blake3",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-core"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "anyhow",
  "thiserror 2.0.21",
@@ -372,14 +372,14 @@ dependencies = [
 
 [[package]]
 name = "clancy-formats"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "clancy-game"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "clancy-core",
  "clancy-formats",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-gpu"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "anyhow",
  "blake3",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-hle"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "blake3",
  "clancy-core",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-launcher"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "anyhow",
  "clancy-core",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-loader"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "anyhow",
  "blake3",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-net"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "anyhow",
  "windows-sys 0.61.2",
@@ -468,14 +468,14 @@ dependencies = [
 
 [[package]]
 name = "clancy-nrmodel"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "clancy-pe"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-pipeline"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "anyhow",
  "blake3",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-shader"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "blake3",
  "clancy-tracy",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-tracy"
-version = "3.1.18"
+version = "3.1.19"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",

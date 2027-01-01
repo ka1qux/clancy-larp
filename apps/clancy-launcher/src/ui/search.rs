@@ -60,6 +60,8 @@ enum Need {
     Bench,
     /// The benchmark's default scene: clancy.exe takes `--scene`.
     BenchScene,
+    /// The native engine's way with rays: a game in it, and where its settings are known.
+    Rays,
     /// The native engine: this release has it.
     Engine,
     /// The automatic configuration after the benchmark: clancy.exe has it.
@@ -232,6 +234,7 @@ const ROWS: &[Row] = &[
     row(PERFORMANCE, "grp_debug", "metrics", "metrics_note").sets("metrics"),
     row(SUPPORT, "grp_audio", "audio_lock", "audio_lock_note").sets("audio_lock"),
     row(SAVES, "grp_weather", "weather", "weather_note").sets("weather_fix"),
+    row_if(GRAPHICS, "grp_rt", "rays", "rays_note", Need::Rays),
     row(GRAPHICS, "grp_rt", "rt_omm", "rt_omm_note").sets("rt_omm"),
     row(PERFORMANCE, "grp_pipelines", "all_pipes", "all_pipes_note").sets("pipelines_all"),
     row(PERFORMANCE, "grp_pipelines", "wait", "wait_note").sets("pipeline_wait"),
@@ -579,6 +582,7 @@ impl App {
             // As the Controls page draws Clancy's keys, and Advanced the cores' row.
             Need::Caps => self.root.layer.is_some() && (self.caps.is_some() || self.caps_error.is_some()),
             Need::ClancyKeys => self.root.layer.is_some() && self.has_cap(caps::CONTROLS) && self.keys_catalog().is_some(),
+            Need::Rays => self.native_wanted() && self.opts.files.is_some() && matches!(self.opts.cat, Some((_, Some(_)))),
             Need::ShaderThreads => self.has_cap(caps::SHADER_THREADS),
             Need::SaveImport => self.has_cap(caps::SAVE_IMPORT),
             // As the Mods page draws DLSS INT8.

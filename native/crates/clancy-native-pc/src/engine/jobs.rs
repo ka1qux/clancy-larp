@@ -42,7 +42,7 @@ type Take = unsafe extern "system" fn(*const Pool) -> usize;
 /// A pool of the engine's workers.
 #[repr(C)]
 struct Pool {
-    _workers: usize,
+    workers: *const Worker,
     queues: *const Queue,
     _number: u32,
     count: u32,
@@ -61,6 +61,16 @@ struct Pool {
 }
 const _: () = assert!(size_of::<Pool>() == 0x40);
 
+/// One of its workers.
+#[repr(C)]
+struct Worker {
+    _0: [u32; 4],
+    /// Nought while it sleeps, or is about to.
+    awake: AtomicU32,
+    _1: [u32; 11],
+}
+const _: () = assert!(size_of::<Worker>() == 0x40);
+
 /// One of its queues, a ring of 2,048 places.
 #[repr(C)]
 struct Queue {
@@ -77,6 +87,14 @@ impl Pool {
         }
         // SAFETY: the engine makes them with the pool, and they stay.
         unsafe { std::slice::from_raw_parts(self.queues, self.last as usize + 1) }
+    }
+
+    fn workers(&self) -> &[Worker] {
+        if self.workers.is_null() {
+            return &[];
+        }
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts(self.workers, self.count as usize) }
     }
 
     /// (Only a look: the lines are everybody's until somebody puts something in.)
@@ -193,8 +211,9 @@ struct State {
     now: AtomicUsize,
     /// Since when, and what had been taken out of each queue then.
     since: Mutex<(Instant, Vec<u32>)>,
-    /// How many look on just now.
+    /// How many look on just now, where somebody wants to know.
     looking: Alone,
+    told: bool,
 }
 
 /// (On a line of its own: all of the workers write it.)
@@ -215,7 +234,7 @@ impl State {
             std::hint::spin_loop();
         }
         let ticks = (ticks() - from) as f64 / (at.elapsed().as_secs_f64() * 1e6);
-        State { looks, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)) }
+        State { looks, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)), told: super::waits::counted() }
     }
 
     fn look(&self, turn: usize) -> Look {
@@ -298,6 +317,18 @@ pub(crate) fn frame(took: Duration) {
     }
 }
 
+/// What the workers of the two pools do at this moment ([`super::waits`]). `None`: there are none yet.
+pub(super) fn workers() -> Option<super::waits::Workers> {
+    let state = STATE.get()?;
+    // SAFETY: the engine's own two pools (all noughts until it makes them).
+    let pools = unsafe { std::slice::from_raw_parts((state.base + POOLS) as *const Pool, 2) };
+    let all = pools.iter().map(|p| p.workers().len() as u32).sum();
+    let awake = pools.iter().flat_map(|p| p.workers()).map(|w| w.awake.load(Relaxed).min(1)).sum();
+    // (Two counts that go on between the reads: what cannot be is none.)
+    let queued = pools.iter().flat_map(|p| p.queues()).map(|q| q.put.load(Relaxed).wrapping_sub(q.taken.load(Relaxed))).filter(|&n| n <= 2048).sum();
+    (all != 0).then(|| super::waits::Workers { all, awake, looking: state.looking.0.load(Relaxed), queued })
+}
+
 /// What the workers did, for the log.
 pub(crate) fn lines() -> Vec<String> {
     let Some(state) = STATE.get() else { return Vec::new() };
@@ -334,8 +365,8 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         return 0;
     }
     let mut found = 0;
-    // (Only a limit reads how many look on. Without one the two locked writes to a line all workers share are left out.)
-    let counted = look.at_once < ALL;
+    // (Only a limit and [`super::waits`] read how many look on. Without them the two locked writes to a line all workers share are left out.)
+    let counted = look.at_once < ALL || state.told;
     if !counted || state.looking.0.fetch_add(1, Relaxed) < look.at_once {
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
@@ -461,7 +492,7 @@ mod tests {
     fn pools(counts: [u32; 2]) -> &'static [Pool; 2] {
         let queues = || -> &'static [Queue] { Vec::leak((0..7).map(|_| Queue { put: AtomicU32::new(0), taken: AtomicU32::new(0), _places: [const { AtomicU32::new(0) }; 0x1800] }).collect()) };
         let all: &'static mut [Pool; 2] = Box::leak(Box::new(counts.map(|count| Pool {
-            _workers: 0,
+            workers: std::ptr::null(),
             queues: queues().as_ptr(),
             _number: 0,
             count,
