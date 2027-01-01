@@ -500,21 +500,22 @@ fn open_repo(repo: &str) {
     }
 }
 
-/// A row of the catalogue (not one of the pages' rows the search finds: the list is the network's).
-struct Row<'a> {
-    title: &'a str,
+/// A row of the catalogue, or of the Servers page's list (not one of the pages' rows the search finds: the
+/// list is the network's).
+pub(super) struct Row<'a> {
+    pub(super) title: &'a str,
     /// Its trust: words and colour.
-    badge: Option<(&'static str, Color32)>,
+    pub(super) badge: Option<(&'static str, Color32)>,
     /// Its kind, release, licence and reports, on one line.
-    meta: String,
+    pub(super) meta: String,
     /// Its repository, for its page's link.
-    repo: Option<&'a str>,
+    pub(super) repo: Option<&'a str>,
     /// Its description (two lines at most, the whole of it in the tip).
-    desc: String,
+    pub(super) desc: String,
     /// What to know before installing it: words and colour.
-    chips: Vec<(String, Color32)>,
+    pub(super) chips: Vec<(String, Color32)>,
     /// Why it is not offered, or what it is said to do.
-    reason: Option<&'a str>,
+    pub(super) reason: Option<&'a str>,
 }
 
 /// The most characters of a description shown in a row (its end at a word).
@@ -542,7 +543,7 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
 
 /// A row: its name and trust, its line of facts with its page's link, its description, what to know
 /// of it and why it is not offered, on the left; its action on the right, at the middle's height.
-fn store_row(ui: &mut egui::Ui, row: &Row, page_words: &str, control: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn store_row(ui: &mut egui::Ui, row: &Row, page_words: &str, control: impl FnOnce(&mut egui::Ui)) {
     // The card's own colour, a line around it: a button of the fields' colour stands out on it.
     egui::Frame::new()
         .fill(c::CARD)

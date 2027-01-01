@@ -35,6 +35,7 @@ mod paths;
 mod play;
 mod preload;
 mod saveimport;
+mod servers;
 mod services;
 mod settings;
 mod startfail;

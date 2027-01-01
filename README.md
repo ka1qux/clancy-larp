@@ -245,7 +245,7 @@ cannot run. The Native engine and its workspace are described under
 ## The launcher
 
 `Clancy Launcher.exe` (a native Windows program, no script) opens a dark window in eleven
-languages with seven pages in the side bar (`Ctrl+1` to `Ctrl+7`), Settings behind the gear at its foot,
+languages with eight pages in the side bar (`Ctrl+1` to `Ctrl+8`), Settings behind the gear at its foot,
 and **PLAY** at the bottom of every page. Settings are rows with a line of help; numbers (field of view, scales, distances,
 density) are sliders, two or three choices a segmented control. The window scales sharply at
 125-200 % Windows scaling and opens on the page used last; its choices are kept in
@@ -261,6 +261,7 @@ variables.
 | **Controls** | Three sub-tabs. *General*: input (auto / mouse and keyboard / pad), first-person view, mouse sensitivity and inverted Y, the game's own control options of F10. *Keys*: with the native keyboard and mouse mod on, a key editor: click a key and press the new one. *Gamepad*: DualSense triggers, other pads through SDL3. |
 | **Saves** | The saves folder (another Clancy's can be chosen), a copy of the saves before each start, *Saves and settings* (open the folder, import from a backup), a save from a PS5 or an Xbox, and the weather fix (experimental). |
 | **Mods** | The optional native keyboard and mouse controls (with it the game does not switch to a controller), the `mods` folders with each mod's switch, and the offline store. |
+| **Servers** | The public servers of [AmericasM](https://americasm.tech), a separate multiplayer program: who is playing, a search, and *Join*, which opens AmericasM on that server (it starts the game itself, with its own settings). The list is read when the page is opened; nothing of AmericasM comes with Clancy. |
 | **Support** | The last crash with what to try and a button to report it, the logs, a logs zip for a bug report, the memory check, Windows' GPU timeout, the game's audio memory, and extra `CLANCY_*` variables. |
 | **Settings** (the gear) | Updates, the launcher's language, export and import of the launcher's choices, and this launcher (close the window at PLAY, default options, the project's page, the supporters). |
 

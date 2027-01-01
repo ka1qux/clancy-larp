@@ -31,6 +31,7 @@ mod page_options;
 mod page_saves;
 mod page_mods;
 mod page_modstore;
+mod page_servers;
 mod page_support;
 mod page_settings;
 mod page_supporters;
@@ -46,20 +47,21 @@ use widgets::*;
 
 /// The pages: id, text key, glyph. The side bar has a row for the first [`NAV`]; Settings is opened
 /// by its gear, the supporters by their card.
-const PAGES: [(&str, &str, char); 9] = [
+const PAGES: [(&str, &str, char); 10] = [
     ("home", "tab_home", '\u{E80F}'),
     ("graphics", "tab_graphics", '\u{E7F4}'),
     ("performance", "tab_performance", '\u{EC4A}'),
     ("controls", "tab_controls", '\u{E962}'),
     ("saves", "tab_saves", '\u{E74E}'),
     ("game_mods", "tab_game_mods", '\u{E7FC}'),
+    ("servers", "tab_servers", '\u{E774}'),
     ("support", "tab_support", '\u{E90F}'),
     ("settings", "tab_settings", '\u{E713}'),
     ("supporters", "tab_supporters", '\u{EB51}'),
 ];
 
 /// How many of [`PAGES`], from the first, have a row on the side bar.
-const NAV: usize = 7;
+const NAV: usize = 8;
 
 /// The pages' places in [`PAGES`].
 const HOME: usize = 0;
@@ -68,9 +70,10 @@ const PERFORMANCE: usize = 2;
 const CONTROLS: usize = 3;
 const SAVES: usize = 4;
 const MODS: usize = 5;
-const SUPPORT: usize = 6;
-const SETTINGS: usize = 7;
-const SUPPORTERS: usize = 8;
+const SERVERS: usize = 6;
+const SUPPORT: usize = 7;
+const SETTINGS: usize = 8;
+const SUPPORTERS: usize = 9;
 
 /// The sub-tabs of Graphics, then of Controls, in the order of [`parts_of`].
 const PART_IMAGE: usize = 0;
@@ -406,6 +409,7 @@ pub struct App {
     neural_pick_rx: Option<Receiver<Option<PathBuf>>>,
     /// The Mods page's catalogue of the community's mods.
     mcat: page_modstore::ModStoreView,
+    servers: page_servers::ServersView,
     /// The Mods page was opened this session (its first opening chose its sub-tab).
     mods_opened: bool,
     /// The Game options page: what it shows, and the catalogue being asked for.
@@ -994,6 +998,7 @@ impl App {
             neural: (None, None, false),
             neural_pick_rx: None,
             mcat: page_modstore::ModStoreView::default(),
+            servers: page_servers::ServersView::default(),
             mods_opened: false,
             opts: OptionsView::default(),
             running: (None, Vec::new()),
@@ -4496,7 +4501,7 @@ impl App {
         let searching = self.search.open || self.changed.open || self.keys.wait.is_some();
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt && !searching {
-                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7];
+                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8];
                 // As many as the side bar's rows.
                 for (n, k) in keys.iter().take(NAV).enumerate() {
                     if i.key_pressed(*k) {
@@ -4538,6 +4543,7 @@ impl App {
         if moved {
             self.visit = (here, Vec::new());
             self.mods_view = None;
+            self.servers.left();
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
             egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
@@ -4571,6 +4577,7 @@ impl App {
             CONTROLS => self.page_controls(ui),
             SAVES => self.page_saves(ui),
             MODS => self.page_game_mods(ui),
+            SERVERS => self.page_servers(ui),
             SUPPORT => self.page_support(ui),
             SETTINGS => self.page_settings(ui),
             _ => self.page_supporters(ui),
@@ -5463,7 +5470,8 @@ mod tests {
             out.textures_delta.clear();
             app.page
         };
-        assert_eq!(press(&mut app, egui::Key::Num7), SUPPORT);
+        assert_eq!(press(&mut app, egui::Key::Num7), SERVERS);
+        assert_eq!(press(&mut app, egui::Key::Num8), SUPPORT);
         assert_eq!(press(&mut app, egui::Key::PageDown), HOME);
         assert_eq!(press(&mut app, egui::Key::PageUp), SUPPORT);
         for page in [SETTINGS, SUPPORTERS] {

@@ -368,6 +368,20 @@ mod tests {
         }
     }
 
+    /// The Servers page is written in every language, not borrowed from English.
+    #[test]
+    fn the_servers_texts_are_in_every_language() {
+        let keys = [
+            "grp_americasm", "grp_servers", "srv_answer", "srv_app", "srv_app_get", "srv_app_get_tip", "srv_app_here", "srv_app_note", "srv_count", "srv_full", "srv_join", "srv_join_tip", "srv_kept",
+            "srv_loading", "srv_need_app", "srv_no_match", "srv_none", "srv_offline", "srv_own", "srv_players", "srv_search", "srv_whitelist", "sub_servers", "tab_servers",
+        ];
+        for lang in Lang::ALL {
+            for key in keys {
+                assert!(table(lang).get(key).is_some_and(|t| !t.trim().is_empty()), "{}: {key}", lang.code());
+            }
+        }
+    }
+
     #[test]
     fn every_backslash_is_an_escape() {
         // A lone backslash is eaten (`logs\prepare.log` showed as `logsprepare.log`): a path's

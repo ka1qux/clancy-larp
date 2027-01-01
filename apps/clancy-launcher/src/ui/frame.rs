@@ -231,10 +231,12 @@ impl App {
         const ROW_GAP: f32 = 4.0;
         // Between the pages and Settings: a hairline with room around it.
         const SEP: f32 = 13.0;
+        // The lowest a row is: every page's fits in the window at its least height (540).
+        const ROW_MIN: f32 = 29.0;
         let inner = |y: f32, h: f32| Rect::from_min_size(pos2(rect.left() + 14.0, y), vec2(rect.width() - 26.0, h));
         let last = inner(rect.bottom() - 18.0 - BUTTON_H, BUTTON_H);
         let rows_for = |bottom: f32| ((bottom - 12.0 - top - SEP) / (NAV + 1) as f32 - ROW_GAP).floor();
-        let stacked = rows_for(last.top() - 8.0 - BUTTON_H) >= 32.0;
+        let stacked = rows_for(last.top() - 8.0 - BUTTON_H) >= ROW_MIN;
         let (support, discord) = if stacked {
             (last.translate(vec2(0.0, -(BUTTON_H + 8.0))), last)
         } else {
@@ -246,9 +248,9 @@ impl App {
         let shown = self.donors.0.len().min(3);
         const ROW_H: f32 = 24.0;
         let podium = Rect::from_min_max(pos2(support.left(), support.top() - 12.0 - 30.0 - ROW_H * shown as f32), pos2(last.right(), support.top() - 12.0));
-        let podium_fits = shown > 0 && rows_for(podium.top()) >= 32.0;
+        let podium_fits = shown > 0 && rows_for(podium.top()) >= ROW_MIN;
         // The pages' rows, then Settings: lower in a short window, so that every one fits over the rest.
-        let row = rows_for(if podium_fits { podium.top() } else { support.top() }).clamp(32.0, 42.0);
+        let row = rows_for(if podium_fits { podium.top() } else { support.top() }).clamp(ROW_MIN, 42.0);
         for n in 0..=NAV {
             let page = if n < NAV { n } else { SETTINGS };
             let y = top + (row + ROW_GAP) * n as f32 + if n == NAV { SEP } else { 0.0 };
@@ -317,7 +319,8 @@ impl App {
         let p = ui.painter();
         if sel {
             p.rect_filled(r, CornerRadius::same(R_MD), c::NAV_SEL);
-            p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + 11.0), vec2(3.0, r.height() - 22.0)), CornerRadius::same(1), c::ACCENT);
+            let inset = (r.height() * 0.28).min(11.0);
+            p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + inset), vec2(3.0, r.height() - 2.0 * inset)), CornerRadius::same(1), c::ACCENT);
         } else if resp.hovered() {
             p.rect_filled(r, CornerRadius::same(R_MD), c::NAV_HOVER);
         }
@@ -605,7 +608,7 @@ mod tests {
     }
 
     /// Settings' row opens it, and says a new version; the supporters' card and the support button open
-    /// their page; the pages' rows (Ctrl+1 to 7) are neither.
+    /// their page; the pages' rows (Ctrl+1 to 8) are neither.
     #[test]
     fn settings_row_opens_settings_and_the_supporters_their_page() {
         let (dir, mut app, ctx) = with_supporters("nav-gear");
