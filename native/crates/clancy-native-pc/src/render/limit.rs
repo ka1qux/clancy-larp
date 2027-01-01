@@ -142,11 +142,25 @@ pub(super) fn left([used, room]: [u64; 2]) -> i64 {
 
 /// The same for the files' textures, which go by a nearer line where nobody asked for that ([`OVER`]).
 pub(super) fn left_for_files(memory: [u64; 2]) -> i64 {
-    left_by(memory, BEHIND.load(Relaxed), BESIDE.load(Relaxed), OVER.load(Relaxed))
+    left_by_with(memory, BEHIND.load(Relaxed), super::strayed::bytes(), BESIDE.load(Relaxed), OVER.load(Relaxed))
 }
 
-fn left_by([used, room]: [u64; 2], behind: u64, asked: bool, over: bool) -> i64 {
-    if over && !asked { room.saturating_sub(CLOSE.saturating_sub(behind).max(CLOSEST)) as i64 - used as i64 } else { left([used, room]) }
+fn left_by_with([used, room]: [u64; 2], behind: u64, strayed: u64, asked: bool, over: bool) -> i64 {
+    if over && !asked {
+        let reserve = if strayed >= super::strayed::WORTH_A_WORD {
+            ((room / 10).max(FREE).saturating_add(strayed)).min(room / 4)
+        } else {
+            CLOSE.saturating_sub(behind).max(CLOSEST)
+        };
+        room.saturating_sub(reserve) as i64 - used as i64
+    } else {
+        left([used, room])
+    }
+}
+
+#[cfg(test)]
+fn left_by(memory: [u64; 2], behind: u64, asked: bool, over: bool) -> i64 {
+    left_by_with(memory, behind, 0, asked, over)
 }
 
 /// Memory of the PC's own that only the card uses.
@@ -222,5 +236,33 @@ mod tests {
         assert_eq!(left([4 * GIB, 10 * GIB]), 5 * GIB as i64);
         assert_eq!(left([4 * GIB, 4 * GIB]), -(FREE as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+    }
+
+    #[test]
+    fn strayed_memory_widens_unasked_over_reserve_up_to_cap() {
+        const MIB: u64 = 1 << 20;
+        let room_16g = 14_283 * MIB;
+        let memory = [13_627 * MIB, room_16g];
+        // Zero or sub-threshold strayed bytes behave identically to upstream `left_by`.
+        assert_eq!(left_by_with(memory, 0, 0, false, true), left_by(memory, 0, false, true));
+        assert_eq!(left_by_with(memory, 0, super::super::strayed::WORTH_A_WORD - 1, false, true), left_by(memory, 0, false, true));
+        assert_eq!(left_by_with(memory, 278 * MIB, super::super::strayed::WORTH_A_WORD - 1, false, true), left_by(memory, 278 * MIB, false, true));
+        // 16 GB card (room = 14 283 MiB): reserve scales as (room / 10).max(FREE) + strayed, capped at room / 4.
+        assert_eq!(left_by_with([13_627 * MIB, room_16g], 0, 128 * MIB, false, true) / MIB as i64, -900);
+        assert_eq!(left_by_with([13_473 * MIB, room_16g], 0, 550 * MIB, false, true) / MIB as i64, -1_168);
+        assert_eq!(left_by_with([12_869 * MIB, room_16g], 0, 520 * MIB, false, true) / MIB as i64, -534);
+        assert_eq!(left_by_with([13_473 * MIB, room_16g], 278 * MIB, 550 * MIB, false, true) / MIB as i64, -1_168);
+        assert_eq!(left_by_with([room_16g, room_16g], 0, 4_096 * MIB, false, true), -((room_16g / 4) as i64));
+        assert_eq!(left_by_with([room_16g, room_16g], 0, u64::MAX, false, true) / MIB as i64, -3_570);
+        // 8 GB card (room = 7 219 MiB): reserve = 721.9 + 256 = 977.9 MiB (~978 MiB), capped at room / 4 (1 804 MiB).
+        let room_8g = 7_219 * MIB;
+        let expected_8g_reserve = (room_8g / 10).max(FREE) + 256 * MIB;
+        assert_eq!(left_by_with([room_8g, room_8g], 0, 256 * MIB, false, true), -(expected_8g_reserve as i64));
+        assert_eq!(left_by_with([room_8g, room_8g], 0, 256 * MIB, false, true) / MIB as i64, -977);
+        assert_eq!(left_by_with([room_8g, room_8g], 0, 4_096 * MIB, false, true), -((room_8g / 4) as i64));
+        assert_eq!(left_by_with([room_8g, room_8g], 0, 4_096 * MIB, false, true) / MIB as i64, -1_804);
+        // Asked or not-over paths remain unchanged regardless of strayed bytes.
+        assert_eq!(left_by_with(memory, 0, 550 * MIB, true, true), left(memory));
+        assert_eq!(left_by_with(memory, 0, 550 * MIB, false, false), left(memory));
     }
 }
