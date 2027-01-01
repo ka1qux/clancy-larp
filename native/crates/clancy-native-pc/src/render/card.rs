@@ -276,7 +276,8 @@ pub(super) fn look() {
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
     let was = IS_SHORT.load(Relaxed);
     let there = memory_used();
-    IS_SHORT.store(refused || there.is_some_and(|[used, room]| is_short(was, used, room)), Relaxed);
+    let strayed = super::strayed::bytes();
+    IS_SHORT.store(refused || there.is_some_and(|[used, room]| is_short_with(was, used, room, strayed)), Relaxed);
     IS_FULL.store(refused || there.is_some_and(|[used, room]| is_full(used, room)), Relaxed);
 }
 
@@ -286,6 +287,11 @@ fn is_full(used: u64, room: u64) -> bool {
 
 fn is_short(was: bool, used: u64, room: u64) -> bool {
     used + if was { NOT_SHORT } else { SHORT } > room
+}
+
+fn is_short_with(was: bool, used: u64, room: u64, strayed: u64) -> bool {
+    let strayed_line = if was { super::strayed::WORTH_A_WORD / 2 } else { super::strayed::WORTH_A_WORD };
+    is_short(was, used, room) || strayed >= strayed_line
 }
 
 /// Makes something that takes memory of the card's. If there is none to be had, `give` gives back what nobody uses and it is tried once more; all
@@ -322,14 +328,13 @@ pub(super) fn small() -> bool {
     get().is_some_and(|c| c.memory <= 9 << 30)
 }
 
-/// Whether empty heaps for buffers are too much to keep. A card with little memory gives them back as soon as it is [`short`];
-/// a larger card keeps them until it is all but full.
+/// Whether empty heaps for buffers are too much to keep: any card gives them back once VRAM is [`short`] or nearly full.
 pub(super) fn no_stock() -> bool {
-    no_stock_with(small(), short(), IS_FULL.load(Relaxed))
+    no_stock_with(short(), IS_FULL.load(Relaxed))
 }
 
-fn no_stock_with(small: bool, short: bool, full: bool) -> bool {
-    if small { short } else { full }
+fn no_stock_with(short: bool, full: bool) -> bool {
+    short || full
 }
 
 /// What is kept for so long with nothing in it is not wanted any more.
@@ -661,6 +666,20 @@ mod tests {
         let with_left = |was, left| is_short(was, room - left, room);
         assert_eq!([with_left(false, SHORT), with_left(false, SHORT - 1)], [false, true]);
         assert_eq!([with_left(true, SHORT), with_left(true, NOT_SHORT - 1), with_left(true, NOT_SHORT)], [true, true, false]);
+    }
+
+    #[test]
+    fn strayed_memory_marks_card_short_and_releases_empty_stock() {
+        const MIB: u64 = 1 << 20;
+        let room = 14_376 * MIB;
+        let worth = super::super::strayed::WORTH_A_WORD;
+        assert!(!is_short_with(false, room - SHORT - MIB, room, worth - 1));
+        assert!(is_short_with(false, room - SHORT - MIB, room, worth), "Windows demotion triggers short even below DXGI limit");
+        assert!(is_short_with(true, room - NOT_SHORT - MIB, room, worth / 2), "hysteresis holds short until strayed drops below half threshold");
+        assert!(!is_short_with(true, room - NOT_SHORT - MIB, room, worth / 2 - 1));
+        assert!(!no_stock_with(false, false));
+        assert!(no_stock_with(true, false), "empty buffer heap stock is released once short on any card size");
+        assert!(no_stock_with(false, true));
     }
 
     #[test]

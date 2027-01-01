@@ -101,9 +101,20 @@ pub(super) struct Fullness {
 
 impl Fullness {
     /// `used` bytes of a limit of `room`, now. Whether textures are to go beside the card.
-    fn step(&mut self, [used, room]: [u64; 2], now: Instant) -> bool {
-        let far = used > room + FAR;
-        let (turns, lasts) = if self.over { (used + ROOMY <= room, ROOMY_LASTS) } else { (used > room + MARGIN, if far { LASTS_FAR } else { LASTS }) };
+    #[cfg(test)]
+    fn step(&mut self, memory: [u64; 2], now: Instant) -> bool {
+        self.step_with(memory, 0, now)
+    }
+
+    /// Like [`Self::step`], also accounting for `strayed` bytes already demoted out of VRAM by Windows.
+    fn step_with(&mut self, [used, room]: [u64; 2], strayed: u64, now: Instant) -> bool {
+        let strayed_over = strayed >= super::strayed::WORTH_A_WORD;
+        let far = used > room + FAR || strayed_over;
+        let (turns, lasts) = if self.over {
+            (used + ROOMY <= room && !strayed_over, ROOMY_LASTS)
+        } else {
+            (used > room + MARGIN || strayed_over, if far { LASTS_FAR } else { LASTS })
+        };
         if !turns {
             self.since = None;
         } else if now.saturating_duration_since(*self.since.get_or_insert(now)) >= lasts {
@@ -118,7 +129,7 @@ impl Fullness {
         if !*ON.get_or_init(|| !std::env::var("CLANCY_CARD_RELIEF").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
             return;
         }
-        let over = self.step(memory, Instant::now());
+        let over = self.step_with(memory, super::strayed::bytes(), Instant::now());
         if OVER.swap(over, Relaxed) != over {
             let [used, room] = memory.map(|bytes| bytes >> 20);
             tracing::info!("PC renderer: the card is {} ({used} of {room} MiB): the files' textures {}", if over { "too full" } else { "roomy again" }, if over { "go beside it, a few at a time, until the rest fits" } else { "stay on it" });
@@ -222,5 +233,23 @@ mod tests {
         assert_eq!(left([4 * GIB, 10 * GIB]), 5 * GIB as i64);
         assert_eq!(left([4 * GIB, 4 * GIB]), -(FREE as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+    }
+
+    #[test]
+    fn windows_evicted_memory_triggers_relief_even_below_dxgi_budget() {
+        const MIB: u64 = 1 << 20;
+        let worth = super::super::strayed::WORTH_A_WORD;
+        let (mut card, begins) = (Fullness::default(), Instant::now());
+        // Below DXGI budget (13600 < 14376 MiB), yet Windows already demoted >= 64 MiB.
+        assert!(!card.step_with([13_600 * MIB, 14_376 * MIB], worth - 1, begins));
+        assert!(!card.step_with([13_600 * MIB, 14_376 * MIB], worth, begins));
+        assert!(!card.step_with([13_600 * MIB, 14_376 * MIB], worth, begins + Duration::from_millis(499)));
+        assert!(card.step_with([13_600 * MIB, 14_376 * MIB], worth, begins + Duration::from_millis(500)));
+        // Stays over while Windows still holds demoted pages even with roomy DXGI headroom.
+        assert!(card.step_with([12_000 * MIB, 14_376 * MIB], worth, begins + Duration::from_secs(30)));
+        // Returns to false once demoted bytes clear and headroom holds for ROOMY_LASTS.
+        assert!(card.step_with([12_000 * MIB, 14_376 * MIB], 0, begins + Duration::from_secs(31)));
+        assert!(card.step_with([12_000 * MIB, 14_376 * MIB], 0, begins + Duration::from_secs(50)));
+        assert!(!card.step_with([12_000 * MIB, 14_376 * MIB], 0, begins + Duration::from_secs(51)));
     }
 }
