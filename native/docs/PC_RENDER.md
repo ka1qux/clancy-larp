@@ -939,7 +939,8 @@ the interface, that lies in the middle in its own shape. At 3840x2160 the interf
 On an output wider than 16:9 the interface's picture is as wide as the output (`engine/budget.rs`: 7680x2160 for 5120x1440, 64 MiB more on the card), and
 `engine/wide_interface.rs` has the engine use all of it. Until then what stands beside something in the world was too close to the middle: the engine works
 out its place for the whole picture, and the interface lay in the middle 16:9. The radar is where the game puts it then, at the left end, and its two
-options are left out.
+options are left out. The game's slider for its Safe Zone (Settings > Display) goes on past its own 93 % there, until the interface is as wide as 16:9: 2560
+of 5120 pixels. The world keeps the whole width (`engine/hud_width.rs`).
 
 ### When generated pictures are shown
 

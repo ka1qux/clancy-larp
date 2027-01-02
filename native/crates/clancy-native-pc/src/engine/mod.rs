@@ -16,6 +16,7 @@ mod hair;
 mod title_code;
 mod wheel_contacts;
 mod hotspots;
+pub mod hud_width;
 mod detail_points;
 mod node_lock;
 mod spare_jobs;
