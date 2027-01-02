@@ -1256,10 +1256,11 @@ mod tests {
                 "modmee-character-editor",
                 "extendedshops",
                 "leonida-exchange",
-                "no-honor"
+                "no-honor",
+                "gta-vi-last-fm"
             ]
         );
-        assert_eq!(list.iter().map(|c| c.files.len()).sum::<usize>(), 151 + 194);
+        assert_eq!(list.iter().map(|c| c.files.len()).sum::<usize>(), 151 + 238);
         let k = curated_of("kerosene").unwrap();
         assert_eq!((k.repo.as_str(), k.tag.as_str(), k.root.as_str()), ("ACDevkit/Kerosene", "v0.15.0-alpha", "mods/"));
         assert_eq!(k.sha256, "480609EB6048BFA68319C38ED4B0310E8FF0346D68AE27D82520BC67FB3F90BC");
@@ -1285,7 +1286,7 @@ mod tests {
         paths.sort_unstable();
         assert!(paths.windows(2).all(|w| w[0] != w[1]));
         assert!(v.cfg.contains(&("vise/ViceHook.ini".to_owned(), "reload_key=145".to_owned())));
-        for id in ["modmee-character-editor", "leonida-exchange", "no-honor", "gta-6-custom-radio-station", "extendedshops"] {
+        for id in ["modmee-character-editor", "leonida-exchange", "no-honor", "gta-6-custom-radio-station", "extendedshops", "gta-vi-last-fm"] {
             assert_eq!(curated_of(id).unwrap().needs.as_deref(), Some("vise"), "{id}");
         }
         let verified = |id: &str| curated_of(id).is_some_and(|c| !c.unverified);
@@ -1295,7 +1296,7 @@ mod tests {
         assert!(!runs_scripts("vice-patch") && !runs_scripts("not-there"));
         assert!(verified("vise") && verified("no-honor") && !verified("gta-6-custom-radio-station") && !verified("extendedshops"));
         assert!(curated_of("modmee-character-editor").unwrap().cfg.contains(&("vise/plugins/modmee.ini".to_owned(), "editor_key=END".to_owned())));
-        assert_eq!(curated().iter().map(|c| c.files.len()).sum::<usize>(), 345);
+        assert_eq!(curated().iter().map(|c| c.files.len()).sum::<usize>(), 389);
     }
 
     #[test]
