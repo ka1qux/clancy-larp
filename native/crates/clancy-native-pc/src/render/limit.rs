@@ -28,6 +28,11 @@ pub(crate) fn set_most(mib: Option<u64>) {
     }
 }
 
+/// Whether the player left the card budget to Windows.
+pub(super) fn automatic() -> bool {
+    MOST.load(Relaxed) == 0
+}
+
 /// Textures of the files go into ordinary memory when the card's comes near its limit. Counts at once.
 pub(crate) fn set_beside(on: bool) {
     if BESIDE.swap(on, Relaxed) != on {

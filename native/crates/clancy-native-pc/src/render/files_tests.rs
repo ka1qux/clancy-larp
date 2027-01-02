@@ -737,6 +737,111 @@ fn a_large_card_keeps_more_of_itself_free() {
     assert_eq!(reserve(30_700 * MIB) / MIB, 6137);
 }
 
+/// Real textures and readbacks. Scale the idle accounting only, so the test
+/// needs no multi-gigabyte allocation to exercise the emergency and batch limits.
+#[test]
+fn idle_trim_keeps_live_textures_and_reloads_every_mip() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 11);
+    let load = |index| {
+        let h = f.hand_out(&file.range(Kind::Whole, 0, Some(index)));
+        assert!(f.wants_reads(h));
+        b.read(h, 0, &file.tiled, true);
+        f.issued(h);
+        f.settle();
+        b.holds(h, &file, 0);
+        h
+    };
+    let (a, second, live) = (load(1), load(2), load(3));
+    f.release(a);
+    f.frame();
+    f.release(second);
+    f.frame();
+    let t = Instant::now();
+    let s = idle::Sample { room: 13844 << 20, used: 13900 << 20, moved: 0 };
+    let mut books = f.books();
+    let store = &mut books.store;
+    let name = |index| Name { path: 7, index, first: 0 };
+    assert_eq!(store.kept.len(), 2);
+    for index in 1..=2 {
+        let item = store.named.get_mut(&name(index)).unwrap();
+        assert_eq!(item.users, 0);
+        item.bytes = 288 << 20;
+    }
+    store.kept_bytes = 576 << 20;
+    // A mandatory trim already ran. Neither a second pass nor an early
+    // repeat may evict anything this tick.
+    assert!(store.trim_idle_at(s, 0, 1, t).0.is_empty());
+    assert!(store.trim_idle_at(s, 0, 0, t + Duration::from_millis(249)).0.is_empty());
+    let (cold, _) = store.trim_idle_at(s, 0, 0, t + Duration::from_millis(250));
+    assert_eq!(cold.len(), 1, "one oversized item must make progress");
+    assert!(!store.named.contains_key(&name(1)));
+    assert_eq!(store.kept_bytes, 288 << 20);
+    assert!(store.named.contains_key(&name(2)));
+    assert!(store.named[&name(3)].users > 0);
+    assert!(store.trim_idle(None, 0, 0).0.is_empty());
+    assert!(store.idle.is_none());
+    assert_eq!(store.kept_bytes, 288 << 20);
+    assert_eq!(store.trim_idle_at(s, 0, 0, t + Duration::from_secs(2)).0.len(), 1);
+    assert_eq!(store.kept_bytes, 0);
+    drop(books);
+    drop(cold);
+    f.settle();
+    b.holds(live, &file, 0);
+    let again = load(1);
+    b.holds(live, &file, 0);
+    f.release(live);
+    f.release(again);
+    f.frame();
+    b.quiet();
+}
+
+#[test]
+fn idle_trim_paces_batches_and_respects_reuse() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 11);
+    let h = b.port.hand_out(&file.range(Kind::Whole, 0, Some(7)));
+    b.read(h, 0, &file.tiled, true);
+    b.port.issued(h);
+    b.port.settle();
+    let tex = b.texture(h).unwrap();
+    // Separate accounting with one actual allocation shared by synthetic entries.
+    let mut store = Store::default();
+    let name = |index| Name { path: 7, index, first: 0 };
+    const M: u64 = 1 << 20;
+    for i in 0..351 {
+        assert!(store.enter(name(i), file.key, &tex));
+        store.leave(name(i), &tex);
+        store.named.get_mut(&name(i)).unwrap().bytes = 10 * M;
+    }
+    store.kept_bytes = 3510 * M;
+    let t = Instant::now() + Duration::from_secs(1);
+    let s = idle::Sample { room: 13844 * M, used: 13002 * M, moved: 0 };
+    // Newly observed entries get a grace period, even under pressure.
+    assert!(store.trim_idle_at(s, 245 * M, 0, t).0.is_empty());
+    // A repeat request leaves the idle queue immediately.
+    let found = store.find(name(45), &file.key).unwrap();
+    assert_eq!(store.idle.as_ref().unwrap().hits, 1);
+    assert!(store.kept.values().all(|n| *n != name(45)));
+    // Even if each pass stops after a single entry on a slow test machine, this is enough ticks.
+    for tick in 1..=360 {
+        let before = store.kept_bytes;
+        let (gone, _) = store.trim_idle_at(s, 245 * M, 0, t + Duration::from_millis(tick * 250));
+        assert!(gone.len() <= 9 && before - store.kept_bytes <= 96 * M);
+        assert_eq!(store.named[&name(45)].users, 1);
+        if store.kept_bytes <= 384 * M {
+            break;
+        }
+    }
+    assert_eq!(store.kept_bytes, 380 * M);
+    assert_eq!(store.kept.len(), 38);
+    assert!(store.find(name(0), &file.key).is_none());
+    assert!(Arc::ptr_eq(&found, &tex));
+    b.holds(h, &file, 0);
+    b.quiet();
+}
+
 /// A texture evicted from the card is copied into GPU-visible system memory by the copy queue and comes back without storage reads.
 #[test]
 fn a_kept_texture_comes_back_from_gpu_visible_memory_without_a_read() {
