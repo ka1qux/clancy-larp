@@ -482,7 +482,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                     .copied()
                     .find(|&vk| (allow_f10 || vk != 0x79) && !is_modifier(vk))
             })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| allow_f10 || vk != 0x79));
+            .or_else(|| {
+                // (AltGr is a Ctrl with the right Alt: the Alt is the key that was pressed.)
+                let alt = raw_vks.iter().any(|vk| matches!(vk, 0x12 | 0xA5));
+                raw_vks.iter().copied().find(|&vk| (allow_f10 || vk != 0x79) && !(alt && matches!(vk, 0x11 | 0xA2)))
+            });
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);

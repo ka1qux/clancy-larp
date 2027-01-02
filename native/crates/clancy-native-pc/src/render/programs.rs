@@ -46,6 +46,8 @@ pub(crate) struct Program {
 /// The mesh programs of the plants a car throws up in a field, and of the shadows lamps give to power cables.
 const PLANTS_THROWN_UP: u64 = 0xb092_3317_5cb8_6373;
 const CABLES_SHADOWS: u64 = 0x32c5_e0e6_2380_b489;
+/// What is bent by bones, in the pass where the records of four players' RX 7600 had it as the draw the card stopped at.
+const BENT_BY_BONES: u64 = 0x5987_4b28_fd64_363d;
 
 /// Which draws of a program wait for the ones before them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,12 +75,12 @@ impl InTurn {
     }
 }
 
-/// Whether the draws of a mesh program go one after the other: these two on an RX 7000 under Windows, where such draws are reported to stop the card. The
+/// Whether the draws of a mesh program go one after the other: these three on an RX 7000 under Windows, where such draws are reported to stop the card. The
 /// picture is the same. `CLANCY_NATIVE_PLANTS_IN_TURN`: `0` never, `1` on any card.
 fn in_turn(mesh: Option<u64>) -> InTurn {
     let turn = match mesh {
         Some(PLANTS_THROWN_UP) => InTurn::Every,
-        Some(CABLES_SHADOWS) => InTurn::Some,
+        Some(CABLES_SHADOWS | BENT_BY_BONES) => InTurn::Some,
         _ => return InTurn::No,
     };
     static SWITCH: OnceLock<Option<bool>> = OnceLock::new();
@@ -386,7 +388,7 @@ mod turn_tests {
     use super::super::card::{self, Radeon};
     use super::*;
 
-    /// The draws of two mesh programs wait on an RX 7000 alone: all of the plants', and of the cables' shadows the first eight of a list, then one in eight.
+    /// The draws of three mesh programs wait on an RX 7000 alone: all of the plants', and of the two others the first eight of a list, then one in eight.
     #[test]
     fn plants_and_cables_shadows_are_drawn_in_turn_on_an_rx_7000() {
         if std::env::var_os("CLANCY_NATIVE_PLANTS_IN_TURN").is_some() || crate::panels::on_wine() {
@@ -394,14 +396,14 @@ mod turn_tests {
         }
         let said = |card| {
             card::TEST_RADEON.set(card);
-            let said = [Some(PLANTS_THROWN_UP), Some(CABLES_SHADOWS), Some(1), None].map(in_turn);
+            let said = [Some(PLANTS_THROWN_UP), Some(CABLES_SHADOWS), Some(BENT_BY_BONES), Some(1), None].map(in_turn);
             card::TEST_RADEON.set(None);
             said
         };
         for card in [Some(Radeon::Rdna2), Some(Radeon::Later)] {
-            assert_eq!(said(card), [InTurn::No; 4], "{card:?}");
+            assert_eq!(said(card), [InTurn::No; 5], "{card:?}");
         }
-        assert_eq!(said(Some(Radeon::Rdna3)), [InTurn::Every, InTurn::Some, InTurn::No, InTurn::No]);
+        assert_eq!(said(Some(Radeon::Rdna3)), [InTurn::Every, InTurn::Some, InTurn::Some, InTurn::No, InTurn::No]);
         let mut drawn = 0;
         for n in 0..40 {
             // (Others in between do not count.)

@@ -467,17 +467,6 @@ pub(crate) fn cbuf_dword() -> bool {
     *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_CBUF_DWORD").ok().as_deref()))
 }
 
-static WIDER_CABLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether cables are made half a pixel wider on either side, for a card that draws them without conservative rasterization (`by_hash::WIDER_CABLES`).
-pub fn set_wider_cables(wider: bool) {
-    WIDER_CABLES.store(wider, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn wider_cables() -> bool {
-    WIDER_CABLES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// `CLANCY_NATIVE_SHADER_CABLES` (on; `0` off, [`on_by_default`]): a power cable keeps all of its pixels (`by_hash::CABLES`).
 /// In [`crate::SWITCHES`].
 fn cables() -> bool {

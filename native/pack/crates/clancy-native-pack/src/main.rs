@@ -1,4 +1,4 @@
-//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --rdna2 | --other] [--raw] [--before <a pack>]`: makes the pack from
+//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --rdna2 | --other] [--raw] [--before <a pack> [--last]]`: makes the pack from
 //! the game's files or collected containers. `--raw` makes the raw forms alone, for Ray Reconstruction (`render.raw.pack`). `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
 //! ready pack has and ours has not (it is only looked at for its list).
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,7 +45,7 @@ fn validator() -> Option<PathBuf> {
 
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let (mut raw, mut before) = (false, None);
+    let (mut raw, mut before, mut last) = (false, None, false);
     let mut card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, lanes: 32, rays: true, barycentrics: true };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
@@ -54,6 +54,8 @@ fn run() -> Result<(), String> {
             "--raw" => raw = true,
             "--against" => against = arguments.next(),
             // (The pack of the version before, for the same card: what has not changed comes from it.)
+            // (It is of the version right before this one.)
+            "--last" => last = true,
             "--before" => before = arguments.next().map(PathBuf::from),
             "--threads" => threads = arguments.next().and_then(|n| n.parse().ok()).ok_or("--threads wants a number")?,
             "--amd" => card = Card { nvidia: false, amd: true, rdna2: false, rdna3: false, lanes: 64, ..card },
@@ -101,7 +103,7 @@ fn run() -> Result<(), String> {
     let went = if raw {
         make_raw(&containers, card, &work, out, threads, &looked_at, &tell)?
     } else {
-        make(&containers, card, before.as_deref(), &work, out, threads, &looked_at, &tell)?
+        make(&containers, card, before.as_deref().map(|pack| clancy_native_pack::Earlier { pack, last }), &work, out, threads, &looked_at, &tell)?
     };
     std::fs::remove_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} by their depth, {} kept from a stopped start, {} taken from the pack before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.by_depth, went.kept, went.taken);

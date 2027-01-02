@@ -89,9 +89,11 @@ bool ray_valid(RayDesc r)
 }
 
 static uint3 gl_WorkGroupID;
+static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
 // The host waves' counter (two host waves of 32 per console wave take their first console lane from it).
@@ -110,11 +112,8 @@ float2 spvUnpackHalf2x16(uint value)
 
 void comp_main()
 {
-    _50[0u] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    uint _73;
-    InterlockedAdd(_50[0u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _73);
-    uint _74 = WaveReadLaneFirst(_73);
+    // The wave that holds thread 0 is the first half of the group. (A counter in the group's memory is added to twice by some of AMD's drivers.)
+    uint _74 = WaveActiveAnyTrue(gl_LocalInvocationIndex == 0u) ? 0u : 32u;
     uint4 _86 = asuint(_46_m0[1u]);
     uint _87 = _86.y;
     uint _89 = (gl_WorkGroupID.x << 3u) + ((_74 + WaveGetLaneIndex()) % 8u);
@@ -1938,5 +1937,6 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
+    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

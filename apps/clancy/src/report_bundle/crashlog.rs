@@ -128,17 +128,22 @@ pub(crate) struct Place {
 
 /// The name the runtime gives its copy of the game's executable.
 const GAME_IMAGE: &str = "clancy-image-";
+/// The game's program as the native engine runs it, made of the one build it knows: code lies where it did.
+const GAME_PREPARED: &str = "clancy-game.exe";
 
 impl Place {
     /// Whether it is in the game's executable.
     pub(crate) fn in_game(&self) -> bool {
-        self.module.as_deref().is_some_and(|m| m.to_ascii_lowercase().starts_with(GAME_IMAGE))
+        self.module.as_deref().is_some_and(|m| m.to_ascii_lowercase().starts_with(GAME_IMAGE) || m.eq_ignore_ascii_case(GAME_PREPARED))
     }
 
     /// The build of the game's executable it is in, as its copy's name says
     /// it (the first 16 hex digits of the original's hash).
     pub(crate) fn game_build(&self) -> Option<String> {
         let module = self.module.as_deref()?.to_ascii_lowercase();
+        if module == GAME_PREPARED {
+            return Some(super::known::GAME_1_0_2_1.to_owned());
+        }
         module.strip_prefix(GAME_IMAGE)?.strip_suffix(".dll").map(str::to_owned)
     }
 

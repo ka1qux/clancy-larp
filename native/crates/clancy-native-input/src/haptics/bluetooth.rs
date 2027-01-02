@@ -392,7 +392,8 @@ mod stream {
             }
             let blocks = if heard > 0 { 2 } else { 1 };
             let need = blocks * BLOCK;
-            if felt == 0 {
+            // At rest, or on the motors alone: the title's haptics gather first.
+            if felt == 0 || !flowing {
                 let mut ring = lock();
                 let Some(ring) = ring.as_mut() else {
                     return Ok(());
@@ -401,27 +402,18 @@ mod stream {
                     ring.clear();
                     felt_since = None;
                 } else if starts(ring.len, felt_since.get_or_insert_with(Instant::now).elapsed(), need) {
-                    felt = HAPTICS_TAIL;
+                    if felt == 0 {
+                        felt = HAPTICS_TAIL;
+                        band.reset();
+                    }
                     felt_since = None;
                     flowing = true;
-                    band.reset();
-                } else if rumble::on() {
-                    // The motors alone: haptics that come meanwhile gather
-                    // first, as they do from silence.
+                }
+                if felt == 0 && rumble::on() {
+                    // The motors alone.
                     felt = HAPTICS_TAIL;
                     flowing = false;
                     band.reset();
-                }
-            } else if !flowing {
-                let mut ring = lock();
-                let Some(ring) = ring.as_mut() else {
-                    return Ok(());
-                };
-                if ring.len == 0 {
-                    felt_since = None;
-                } else if starts(ring.len, felt_since.get_or_insert_with(Instant::now).elapsed(), need) {
-                    flowing = true;
-                    felt_since = None;
                 }
             }
             if felt == 0 && heard == 0 {
@@ -706,6 +698,61 @@ mod tests {
         assert_eq!(to_i8(-2.0) as i8, -127);
         assert_eq!(to_i8(0.006) as i8, 1);
         assert_eq!(to_i8(-0.003) as i8, 0);
+    }
+
+    /// A motor effect with no haptic sound beside it plays from rest, and the
+    /// stream goes quiet after it. In a process of its own, for the streams are
+    /// the module's.
+    #[test]
+    fn the_motors_start_without_a_haptic_sound() {
+        use super::super::super::options::ControllerOption;
+        use super::super::{GAIN, Ring, lock, rumble};
+        use std::cell::Cell;
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+        const CHILD: &str = "CLANCY_NATIVE_TEST_BLUETOOTH_MOTORS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && text.contains("1 passed;"), "{text}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        super::super::super::vibration::set_strength(super::super::super::vibration::STRENGTH_KEY, 100.0);
+        super::super::super::options::set(ControllerOption::HapticsBoost, Some(1.0));
+        GAIN.store(1f32.to_bits(), Ordering::Relaxed);
+        *lock() = Some(Ring::new(4096));
+        rumble::ask((u16::MAX, 0));
+        let began = Instant::now();
+        let (reports, idle) = (Cell::new(0), Cell::new(0));
+        let (mut felt, mut gathers) = (false, false);
+        // The loop asks `there` once a turn: it is over once the motors are let
+        // go and turns pass without a report. The 30 s are for a hung test only.
+        let there = || {
+            idle.set(idle.get() + 1);
+            (reports.get() < 20 || idle.get() < 50) && began.elapsed() < Duration::from_secs(30)
+        };
+        stream::stream(0, 0, None, there, |report| {
+            idle.set(0);
+            reports.set(reports.get() + 1);
+            felt |= report[13..77].iter().any(|&b| (b as i8).unsigned_abs() > 8);
+            match reports.get() {
+                // Silence starts no haptics: the sound after it gathers first.
+                5 => lock().as_mut().unwrap().push(&[0.0; 1024], &[0.0; 1024]),
+                7 => lock().as_mut().unwrap().push(&[0.25; 256], &[0.25; 256]),
+                8 => gathers = lock().as_ref().unwrap().len == 256,
+                20 => rumble::ask((0, 0)),
+                _ => {}
+            }
+            true
+        })
+        .unwrap();
+        assert!(felt, "{} reports, none with the motors", reports.get());
+        assert!(gathers, "the sound after a silence did not gather");
+        assert!(reports.get() >= 20 && idle.get() >= 50, "{}: not quiet after the motors", reports.get());
     }
 
     /// The sending loop against a pad that only writes down what it is sent:

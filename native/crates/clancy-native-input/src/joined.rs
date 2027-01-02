@@ -160,9 +160,41 @@ impl HidPresses {
     }
 }
 
+/// Which PlayStation pad is the player's: the one whose report is put first.
+#[derive(Default)]
+struct Lead {
+    id: Option<u64>,
+    /// The reports of the reading before this one.
+    before: Vec<(u64, PadState)>,
+}
+
+impl Lead {
+    /// The first pad found stays while it is there, until another one begins a press while it rests.
+    fn put_first(&mut self, reports: &mut [(u64, PadState)]) {
+        let mut at = reports.iter().position(|&(id, _)| Some(id) == self.id);
+        if at.is_none_or(|at| !reports[at].1.pressed()) {
+            // A pad seen for the first time begins nothing: one lying on something would take over.
+            let begins = |&(id, now): &(u64, PadState)| {
+                self.before.iter().any(|&(old, before)| {
+                    old == id && (now.pressed() && !before.pressed() || now.buttons & !before.buttons != 0)
+                })
+            };
+            at = reports.iter().position(begins).or(at);
+        }
+        self.before.clear();
+        self.before.extend_from_slice(reports);
+        if let Some(at) = at {
+            reports[..=at].rotate_right(1);
+        }
+        self.id = reports.first().map(|&(id, _)| id);
+    }
+}
+
 /// The PlayStation pad beside the Windows pads.
 #[derive(Default)]
 pub(crate) struct AutoHid {
+    /// Kept in every mode.
+    lead: Lead,
     id: Option<u64>,
     presses: HidPresses,
     slots: [HostOverlap; PADS],
@@ -184,10 +216,11 @@ impl AutoHid {
         if mode != playstation::Mode::Off {
             read(reports);
         }
+        self.lead.put_first(reports);
         if mode == playstation::Mode::Auto {
             self.route(pads, reports.first_mut(), now);
         } else {
-            *self = Self::default();
+            *self = Self { lead: std::mem::take(&mut self.lead), ..Self::default() };
         }
     }
 
@@ -293,7 +326,7 @@ impl AutoHid {
         use playstation::Mode;
         targets.clear();
         if mode == Mode::Auto {
-            // The first HID report supplies input. Do not also vibrate
+            // The first HID report (the player's pad) supplies input. Do not also vibrate
             // a second HID pad, an idle host or the virtual counterpart.
             if let Some(slot) = self.host {
                 targets.push(MotorTarget::Host(slot));
@@ -774,6 +807,35 @@ mod tests {
         assert_eq!(sample(&pads, pad(A)), [Host(2)]);
         pads[2] = None; // A different idle slot remains.
         assert_eq!(sample(&pads, pad(0)), [Hid(1)]);
+    }
+
+    #[test]
+    fn the_playstation_pad_in_use_comes_first() {
+        let drift = PadState { left_x: 0.2, ..pad(0) };
+        let pads = [None; PADS];
+        for mode in [Mode::Auto, Mode::Both, Mode::Native] {
+            let mut auto = Clocked::default();
+            let mut first = |one: u32, two: Option<u32>| {
+                let reports = auto.sample(mode, &pads, |out| {
+                    out.push((1, PadState { buttons: one, ..drift }));
+                    out.extend(two.map(|two| (2, pad(two))));
+                });
+                reports[0].0
+            };
+            // One pad only: nothing changes.
+            assert_eq!([first(0, None), first(A, None), first(0, None)], [1, 1, 1], "{mode:?}");
+            // The second, pressed, takes over and stays at rest; not while the kept one is held.
+            assert_eq!([first(0, Some(0)), first(0, Some(A)), first(0, Some(0))], [1, 2, 2], "{mode:?}");
+            assert_eq!([first(0, Some(B)), first(X, Some(B)), first(X, Some(0))], [2, 2, 2], "{mode:?}");
+            assert_eq!([first(0, Some(0)), first(X, Some(0))], [2, 1], "{mode:?}");
+        }
+        // A press that takes over is given to the game after its wait, and only once.
+        let mut auto = Clocked::default();
+        let pads = [Some(pad(0)); PADS];
+        let seen: Vec<u32> = [0, A, A, A, A, 0]
+            .map(|two| auto.sample(Mode::Auto, &pads, |out| out.extend([(1, pad(0)), (2, pad(two))]))[0].1.buttons)
+            .into();
+        assert_eq!(seen, [0, 0, 0, A, A, 0]);
     }
 
     #[test]

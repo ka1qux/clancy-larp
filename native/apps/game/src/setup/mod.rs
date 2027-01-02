@@ -19,10 +19,11 @@ const PACK: &str = "render.pack";
 const PACK_TAG: &[u8; 8] = b"CLNPACK2";
 /// Another number, and every player's pack is made again; what comes out the same is taken from the one before.
 /// (10: on NVIDIA's cards textures behind a branch at the level of the whole quad and endless light in reflections, on Intel's what their compiler wants
-/// otherwise, and on AMD's what kept cards from being lost: descriptors that are each lane's own, compares by dwords, and no ray without a place or a way.)
-const PACK_VERSION: u32 = 10;
-/// That of AMD's RX 7000 kind, which had number 10 for its wider cables, and in which a program asks once whether a pixel is a helper.
-const PACK_VERSION_RDNA3: u32 = 11;
+/// otherwise, and on AMD's what kept cards from being lost: descriptors that are each lane's own, compares by dwords, and no ray without a place or a way.
+/// 11: the width of power cables, one program.)
+const PACK_VERSION: u32 = 11;
+/// That of AMD's RX 7000 kind, which had number 10 for its wider cables, and with 11 a program asks once whether a pixel is a helper.
+const PACK_VERSION_RDNA3: u32 = 12;
 /// The oldest version anything is taken from. (With the fourth most programs for NVIDIA's cards came out otherwise, and two thousand for AMD's:
 /// packs from before it are of no use, whatever `clancy_native_pack` has in its lists.)
 const TAKEN_SINCE: u32 = 4;
@@ -267,8 +268,8 @@ fn version_for(card: clancy_native_pack::Card) -> u32 {
 
 /// The oldest version of the pack for a kind of card that programs are taken from.
 fn taken_since(card: clancy_native_pack::Card) -> u32 {
-    // (Intel's: every program anew.)
-    if !card.amd && !card.nvidia { PACK_VERSION } else if card.rdna2 || card.rdna3 { 9 } else { TAKEN_SINCE }
+    // (Intel's: with the tenth every program came out otherwise.)
+    if !card.amd && !card.nvidia { 10 } else if card.rdna2 || card.rdna3 { 9 } else { TAKEN_SINCE }
 }
 
 fn pack(folder: &Path, game: &Path, kind: &str, far: &Far) -> Result<(), Refusal> {
@@ -301,7 +302,8 @@ fn pack(folder: &Path, game: &Path, kind: &str, far: &Far) -> Result<(), Refusal
     // (A card without barycentrics also goes on from its maker's usual pack, of this version too: what the card would refuse is made anew.)
     let usual = kind.replace(clancy_native_pack::NO_BARYCENTRICS, "");
     let from_usual = usual != kind && fits(folder, &usual, taken_since(card)..=version);
-    let before = (from_usual || fits(folder, kind, taken_since(card)..=version - 1)).then_some(before.as_path());
+    let before = (from_usual || fits(folder, kind, taken_since(card)..=version - 1))
+        .then(|| clancy_native_pack::Earlier { pack: &before, last: fits(folder, if from_usual { &usual } else { kind }, version - 1..=version) });
     let tell = |done: u64, of: u64| far.say("compiling", (u128::from(done) * u128::from(all) / u128::from(of.max(1))) as u64, all);
     let went = clancy_native_pack::make(&containers, card, before, &work, &out, threads, &|_| Ok(()), &tell).map_err(other)?;
     let made: usize = went.made.iter().sum();

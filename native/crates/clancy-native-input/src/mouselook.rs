@@ -212,6 +212,11 @@ static RAW_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// still owns the mouse's raw input.
 const RAW_OWNER_TIMER: usize = 1;
 const RAW_OWNER_CHECK_MS: u32 = 1000;
+/// How often the raw mouse input's owner is looked at while the game window is to have it ([`keep_raw_mouse`]).
+const RAW_LOOK_US: u64 = 1_000_000;
+/// How many takes are made before whoever keeps asking for it is left with it.
+const RAW_TAKES: u8 = 3;
+static RAW_WATCH: std::sync::Mutex<RawWatch> = std::sync::Mutex::new(RawWatch { next_us: 0, takes: 0, settled: false });
 
 thread_local! {
     /// Active `look_pull` calls on this thread: (real return, block).
@@ -652,6 +657,63 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
         let clip = RECT { left: tl.x + 1, top: tl.y + 1, right: br.x - 1, bottom: br.y - 1 };
         ClipCursor(&clip);
     }
+    keep_raw_mouse(hwnd, !was);
+}
+
+/// The looks at who has the mouse's raw input, and the takes made since two looks in a row found it ours.
+struct RawWatch {
+    next_us: u64,
+    takes: u8,
+    /// The last look found it ours.
+    settled: bool,
+}
+
+impl RawWatch {
+    /// Whether a look is due at `now_us`; the next is then [`RAW_LOOK_US`] away.
+    fn due(&mut self, now_us: u64) -> bool {
+        let due = now_us >= self.next_us;
+        if due {
+            self.next_us = now_us + RAW_LOOK_US;
+        }
+        due
+    }
+
+    /// Whether to take the input back after a look. One look that finds it ours is not enough to begin again.
+    fn takes_back(&mut self, ours: bool) -> bool {
+        let settled = std::mem::replace(&mut self.settled, ours);
+        if ours {
+            if settled {
+                self.takes = 0;
+            }
+            return false;
+        }
+        let take = self.takes < RAW_TAKES;
+        if take {
+            self.takes += 1;
+        }
+        take
+    }
+}
+
+/// Without the dedicated thread, once a second while captured: the raw mouse input taken back for the game window from
+/// an overlay of this process that took it or let it go. `back`: the mouse has just been captured again (the window is
+/// back in front), so the takes begin anew. From the frame's pad read, which runs whether or not the window has a message.
+fn keep_raw_mouse(hwnd: *mut std::ffi::c_void, back: bool) {
+    if RAW_THREAD_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut watch = RAW_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if back {
+        watch.takes = 0;
+    }
+    if !watch.due(now_us()) {
+        return;
+    }
+    let Some(devices) = registered_raw_devices() else { return };
+    // (Without a target window it follows the focus, which the game window has.)
+    if watch.takes_back(matches!(mouse_owner(&devices, hwnd), MouseOwner::Ours | MouseOwner::Other(0))) {
+        register_raw(hwnd);
+    }
 }
 
 fn raw_thread_enabled() -> bool {
@@ -946,7 +1008,7 @@ fn register_raw(hwnd: *mut std::ffi::c_void) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
     // The mouse (generic desktop page, usage 2), its messages to `hwnd`.
     let rid = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: 0, hwndTarget: hwnd };
-    // SAFETY: one device entry for a window of this process, on its thread.
+    // SAFETY: one device entry for a window of this process.
     if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
         tracing::warn!(error = %std::io::Error::last_os_error(), "mouse aiming: raw mouse input not registered");
     } else {
@@ -2136,6 +2198,23 @@ mod tests {
         assert_eq!(mouse_owner(&[dev(0x06, 0x1230)], ours), MouseOwner::Unregistered);
         assert_eq!(mouse_owner(&[dev(0x02, 0x4560)], ours), MouseOwner::Other(0x4560));
         assert_eq!(mouse_owner(&[dev(0x02, 0)], ours), MouseOwner::Other(0));
+    }
+
+    #[test]
+    fn a_raw_mouse_taken_or_let_go_is_taken_back_a_few_times_only() {
+        use super::{RAW_LOOK_US, RAW_TAKES, RawWatch};
+        let mut watch = RawWatch { next_us: 0, takes: 0, settled: false };
+        assert!(watch.due(1) && !watch.due(RAW_LOOK_US) && watch.due(RAW_LOOK_US + 1), "one look a second");
+        // Lost now and then: taken back each time, two looks that find it ours forget the last.
+        for _ in 0..5 {
+            assert!(watch.takes_back(false));
+            assert!(!watch.takes_back(true) && !watch.takes_back(true));
+        }
+        // Lost again at every look, or after one look only that found it ours: the takes run out.
+        for _ in 0..RAW_TAKES {
+            assert!(watch.takes_back(false));
+        }
+        assert!(!watch.takes_back(false) && !watch.takes_back(true) && !watch.takes_back(false));
     }
 
     /// Raw-input registration is process-wide: the live tests take turns.

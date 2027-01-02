@@ -2589,6 +2589,10 @@ mod host {
             }
             let report = &reports.input[..got as usize];
             let touchpad_mode = super::super::touchpad::mode();
+            // (An adapter without a pad has nobody's battery.)
+            if !(dongle && dongle_empty(report)) {
+                crate::battery::note_report(id, kind, report, bluetooth);
+            }
             if let Some(plugged) = super::headphones(kind, report, bluetooth) {
                 speaker::headphones(id, plugged);
             }

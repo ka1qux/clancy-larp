@@ -187,3 +187,36 @@ fn replacements_give_the_lighting_its_own_byte() {
         assert!(shared.contains(hash), "{hash}");
     }
 }
+
+/// The two that trace several tiles in a wave take a tile's least, greatest and sums from the wave itself, over as many tiles as the wave has: two
+/// ranges and the sums. (What comes out: `renewed/lamps.rs` in the native renderer.)
+#[test]
+fn a_tiles_figures_are_the_waves_own() {
+    for (name, tile, tiles) in [("0e64f14fae060d04", "_261", 2u32), ("96ccb14ef981fd85", "_237", 4)] {
+        let text = replacement(&format!("{name}.compute.hlsl"));
+        assert!(!text.contains("groupshared"), "{name}");
+        assert!(text.contains("[WaveSize(32)]") && text.contains("[numthreads(32, 1, 1)]"), "{name}");
+        let calls = |of: &str| text.lines().filter(|l| l.contains(of) && l.trim_end().ends_with(&format!(", {tile}, {tiles}u);"))).count();
+        assert_eq!((calls("shadow_rays_tile_range("), calls("shadow_rays_tile_sums(")), (2, 1), "{name}");
+        // The tiles the lanes are of, by the programs' own order of the lanes: that many, all as large.
+        let mut lanes = vec![0; tiles as usize];
+        for lane in 0..32u32 {
+            let (x, y) = (lane % 8, lane / 8);
+            let column = ((y << 2) & 4 | x & 1) + (x >> 1 & 2);
+            lanes[(if tiles == 2 { column >> 2 } else { (column >> 2) + (y & 2) }) as usize] += 1;
+        }
+        assert_eq!(lanes, vec![32 / tiles; tiles as usize], "{name}");
+    }
+}
+
+
+/// No program of two waves of 32 to a group has its half from a counter that all waves add to: AMD's driver can add to it twice.
+/// (b8f3f7979d6bbc50 has 32 waves to a group, and goes by the remainder, so that it stays within its memory.)
+#[test]
+fn no_wave_counts_for_its_half_of_the_group() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let counts: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "hlsl") && std::fs::read_to_string(p).unwrap().contains("(WaveGetLaneIndex() == 0u) ? 32u : 0u"))
+        .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()).collect();
+    assert_eq!(counts, ["b8f3f7979d6bbc50.compute.hlsl"]);
+}

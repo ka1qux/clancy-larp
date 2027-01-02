@@ -369,6 +369,7 @@ hint_load_crash = Co spróbować: gra stała 30 s i jej własny strażnik ją za
 hint_memory = Co spróbować: zabrakło pamięci (RAM i plik stronicowania). Zamknij inne programy i sprawdź plik stronicowania: Clancy potrzebuje łącznie co najmniej 40 GB.
 hint_rpf_mount = Co spróbować: gra nie mogła otworzyć swoich pakietów. Sprawdź, czy appdata0.rpf jest pod własną nazwą (kopia mogła zmienić go w appdata0 (1).rpf), czy game_scarlett_master.exe leży obok, i wybierz ten folder w launcherze.
 hint_series_s_native = Jako Xbox Series S w rozmiarze natywnym (DLAA lub FSR natywny) gra nie znalazła miejsca przy starcie. Następne GRAJ użyje Jakości; aby mieć rozmiar natywny, wybierz Xbox Series X w Konsoli na stronie głównej.
+hint_unstable = Co zrobić: w ostatnich dniach gra zamknęła się w wielu różnych miejscach, także w sterowniku karty graficznej. Błąd gry wraca w tym samym miejscu; tu zwykle winna jest pamięć komputera lub podkręcanie. Wyłącz XMP/EXPO oraz każde podkręcanie i undervolting procesora, pamięci i karty graficznej, przetestuj pamięć i zagraj ponownie.
 hint_vc_runtime = Co spróbować: środowisko Microsoft Visual C++ na tym PC jest stare. Zainstaluj najnowszy Visual C++ 2015-2022 Redistributable (x64) od Microsoftu (aka.ms/vs/17/release/vc_redist.x64.exe) i uruchom ponownie.
 home_upd = Nowa wersja: v{0}
 home_upd_note = Pobiera ją z GitHub i instaluje tutaj; zapisy, ustawienia i cache zostają.

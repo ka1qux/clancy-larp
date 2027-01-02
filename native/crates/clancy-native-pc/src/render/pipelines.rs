@@ -1189,13 +1189,13 @@ fn left_out(hash: u64, card: Option<Radeon>, blackwell: bool) -> bool {
     }
 }
 
-/// The mesh program of the power cables' straight pieces (`WIDER_CABLES` in the converter's `by_hash.rs`).
+/// The mesh program of the power cables' straight pieces (`CABLE_WIDTHS` in the converter's `by_hash.rs`).
 const CABLES: u64 = 0x38ad_582f_523f_d7cf;
 
 /// Whether `p` is drawn without the conservative rasterization the engine asks for: a pipeline with a mesh program on an RX 7000 under
 /// Windows (`CLANCY_MESH_PLAIN_RASTER=0`: with it, `1`: without it on any card). AMD's driver was seen to hang with it there: games on an RX 7900 XT
-/// ended after minutes. A wire far away is a little thinner without. (Origin: NOTICE.md.) The power cables of an RX 7000's pack are made wider for it,
-/// so theirs are drawn without it on those cards whatever the switch says, and on Linux too.
+/// ended after minutes. A wire far away is a little thinner without. (Origin: NOTICE.md.) The pack's power cables have their width without it,
+/// so they are drawn so on every card, whatever the switch says.
 fn plain_raster(p: &Pipeline) -> bool {
     static SWITCH: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *SWITCH.get_or_init(|| match std::env::var("CLANCY_MESH_PLAIN_RASTER").ok()?.trim() {
@@ -1204,7 +1204,7 @@ fn plain_raster(p: &Pipeline) -> bool {
         _ => None,
     });
     let conservative = p.graphics.as_ref().is_some_and(|g| g.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF);
-    if conservative && p.mesh == Some(CABLES) && card::radeon() == Some(Radeon::Rdna3) {
+    if conservative && p.mesh == Some(CABLES) {
         return true;
     }
     p.mesh.is_some() && conservative && asked.unwrap_or_else(|| card::radeon() == Some(Radeon::Rdna3) && !crate::panels::on_wine())

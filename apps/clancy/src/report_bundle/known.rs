@@ -8,7 +8,7 @@
 use super::crashlog::Place;
 
 /// The game build the [`Where::Game`] offsets are of (its copy's name).
-const GAME_1_0_2_1: &str = "b99f876b74d4a77f";
+pub(crate) const GAME_1_0_2_1: &str = "b99f876b74d4a77f";
 
 /// Where a known crash happens.
 pub(crate) enum Where {
@@ -67,6 +67,12 @@ pub(crate) const KNOWN: &[Known] = &[
         place: Where::Game(&[0x4da6315]),
         issues: "#1557",
         what: "the game could not read its own data: the drive stopped answering, or a game file is damaged",
+        addressed_in: None,
+    },
+    Known {
+        place: Where::Game(&[0x1330a44, 0x1330a4a]),
+        issues: "#2391",
+        what: "the game's check of packed data it reads (a pack or a film) failed: a game file is damaged or was changed",
         addressed_in: None,
     },
     Known {
@@ -150,6 +156,8 @@ mod tests {
         assert!(find(&Place { module: Some("clancy-image-0123456789abcdef.dll".into()), offset: 0x4f3fc13 }, None).is_none());
         assert!(find(&Place { module: Some("D3D12Core.dll".into()), offset: 0x4f3fc13 }, None).is_none());
         assert!(find(&game(0x4f3fc14), None).is_none());
+        // The native engine's program is of that build.
+        assert!(find(&Place { module: Some("clancy-game.exe".into()), offset: 0x4f3fc13 }, None).is_some());
         // Our own code: its build only.
         let ours = Place { module: Some("CLANCY.EXE".into()), offset: 0x556dac };
         assert!(find(&ours, Some("v1.9.9")).is_some());

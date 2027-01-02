@@ -248,6 +248,17 @@ pub(crate) fn card_traces() -> bool {
     card::traces()
 }
 
+/// Whether the renderer's card is one of AMD's. (Not before there is one.)
+pub(crate) fn card_is_radeon() -> bool {
+    card::radeon().is_some()
+}
+
+/// What [`card_is_radeon`] says on this thread.
+#[cfg(test)]
+pub(crate) fn card_for_test(radeon: bool) {
+    card::TEST_RADEON.set(radeon.then_some(card::Radeon::Rdna3));
+}
+
 /// Rays find something in this run ([`light::rays`]; the settings and the card are there).
 pub(crate) fn rays() -> bool {
     light::rays()

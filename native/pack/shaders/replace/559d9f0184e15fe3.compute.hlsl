@@ -2169,6 +2169,9 @@ void comp_main()
         InterlockedAnd(_67[_5846], ~(65535u << _5849), _5853);
         uint _5854;
         InterlockedOr(_67[_5846], 0u << _5849, _5854);
+        // Change: each lane clears its partner pixel's depth, and the reads below take the clears of the lanes of the
+        // rows beside it: every lane's clear before any lane reads. (_5692 is the same in every lane: all come here.)
+        GroupMemoryBarrierWithGroupSync();
         uint _5856 = _5841 + 2050u;
         uint _5867 = ((((7u < _5802) ? 7u : _5802) | _5820) << 1u) + 2052u;
         uint _5875 = _5841 + 2036u;

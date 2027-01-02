@@ -10,6 +10,7 @@
 
 pub mod actions;
 pub mod aim;
+pub mod battery;
 mod chord_gate;
 mod controls_ini;
 pub mod dualsense;

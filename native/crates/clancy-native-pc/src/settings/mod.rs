@@ -44,7 +44,14 @@ impl Opt {
     /// cuts the edges of leaves with is the same in every one: DLSS and FSR average nothing then, and what moves flickers. So 0 is for the engine's own
     /// upscaler alone (its pass for that does not run under DLSS and FSR anyway).
     fn for_engine(&self, upscaled: bool) -> Option<f64> {
-        self.value().filter(|&v| !(upscaled && self.def.key == TAA && v == 0.0))
+        self.value().filter(|&v| !(upscaled && self.def.key == TAA && v == 0.0) && !self.held_low())
+    }
+
+    /// Whether the player's choice waits: on AMD's cards the engine's own Low stays for the lamps' shadows by rays. Above it the engine takes them out of
+    /// the shadow maps and into programs no console runs, and there the lamps of a whole street cast no shadow at all (seen on an RX 7800 XT, reported
+    /// from an RX 9070), and cards were lost in them. The environment variable goes through, for a trial. (Origin: NOTICE.md.)
+    fn held_low(&self) -> bool {
+        self.def.key == LAMPS_BY_RAYS && self.env.is_none() && crate::render::card_is_radeon() && self.value().is_some_and(|v| v > 0.0)
     }
 
     /// A value as the file would have it.
@@ -60,6 +67,8 @@ impl Opt {
     }
 }
 
+/// The row of the lamps' shadows by rays ([`Opt::held_low`]).
+const LAMPS_BY_RAYS: &str = "rt_local_shadows";
 /// The row of the engine's own temporal anti-aliasing ([`Opt::for_engine`]).
 const TAA: &str = "taa";
 
@@ -897,7 +906,8 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             let own = *o.own.get_or_insert(was);
             let now = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?));
             if now.is_none() && o.value().is_some() {
-                ours.push(format!("{} stays {} ({} is only for the engine's own upscaler)", o.def.key, o.text(was), o.text(o.value().unwrap_or_default())));
+                let why = if o.held_low() { "takes the lamps' shadows away on AMD's cards" } else { "is only for the engine's own upscaler" };
+                ours.push(format!("{} stays {} ({} {why})", o.def.key, o.text(was), o.text(o.value().unwrap_or_default())));
             }
             if let Some(v) = now {
                 block.takes(o.def.target, v);
@@ -1264,6 +1274,20 @@ mod tests {
     }
 
     #[test]
+    fn the_lamps_shadows_by_rays_stay_low_on_amd_s_cards() {
+        let asked = |text: &str| opt(&mut opts(text), LAMPS_BY_RAYS).for_engine(true);
+        let high = "[picture]\nrt_local_shadows = high\n";
+        assert_eq!((asked(high), asked("[picture]\nrt_local_shadows = low\n")), (Some(2.0), Some(0.0)), "another maker's");
+        crate::render::card_for_test(true);
+        assert_eq!((asked(high), asked("[picture]\nrt_local_shadows = low\n"), asked("")), (None, Some(0.0), None));
+        // (A trial's goes through.)
+        let mut all = opts(high);
+        opt(&mut all, LAMPS_BY_RAYS).env = Some(3.0);
+        assert_eq!(opt(&mut all, LAMPS_BY_RAYS).for_engine(true), Some(3.0));
+        crate::render::card_for_test(false);
+    }
+
+    #[test]
     fn what_somebody_else_changed_is_named() {
         let mut memory = vec![0u128; BLOCK_SIZE.div_ceil(16)];
         let block = Block(memory.as_mut_ptr().cast());
@@ -1353,6 +1377,17 @@ mod tests {
         let rate = opt(&mut all, "frame_rate");
         rate.env = Some(144.0);
         assert_eq!((rate.value(), rate.text(144.0), rate.text(40.0)), (Some(144.0), "144".into(), "40".into()));
+    }
+
+    /// The menu writes `#2`. Read as a comment, the choice was gone at every start.
+    #[test]
+    fn the_card_chosen_in_the_menu_is_read_again() {
+        for (line, value) in [("adapter = #2", Some(2.0)), ("adapter = #2 ; mine", Some(2.0)), ("adapter = #2 # mine", Some(2.0)), ("adapter = # 2", None)] {
+            assert_eq!(opt(&mut opts(line), "adapter").value(), value, "{line}");
+        }
+        for (line, value) in [("frame_rate = 60 # 2", Some(60.0)), ("frame_rate = 60 #2", Some(60.0)), ("frame_rate = 60;", Some(60.0))] {
+            assert_eq!(opt(&mut opts(line), "frame_rate").value(), value, "{line}");
+        }
     }
 
     #[test]

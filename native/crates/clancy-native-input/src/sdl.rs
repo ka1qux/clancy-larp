@@ -194,6 +194,7 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_power_info: c"SDL_GetGamepadPowerInfo" => unsafe extern "C" fn(Gamepad, *mut c_int) -> c_int,
     get_gamepad_type_for_id: c"SDL_GetGamepadTypeForID" => unsafe extern "C" fn(u32) -> c_int,
     get_gamepad_vendor_for_id: c"SDL_GetGamepadVendorForID" => unsafe extern "C" fn(u32) -> u16,
     get_gamepad_product_for_id: c"SDL_GetGamepadProductForID" => unsafe extern "C" fn(u32) -> u16,
@@ -466,6 +467,8 @@ struct Thread {
     decided_at: u64,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// When the pads were last asked for their batteries.
+    batteries_at: Option<Instant>,
 }
 
 /// Starts SDL and, if that goes well, serves its pads on this thread for as long as the program runs. Else why not.
@@ -483,6 +486,7 @@ pub(crate) fn run() -> String {
         unknown: Vec::new(),
         decided_at: pads::generation(),
         rumble_refused: false,
+        batteries_at: None,
     };
     // The first frame that asks sees the pads there are.
     thread.tick();
@@ -502,6 +506,21 @@ impl Thread {
         self.plug();
         self.read();
         self.rumble();
+        self.batteries();
+    }
+
+    /// What is left in the pads' batteries, once in ten seconds.
+    fn batteries(&mut self) {
+        if self.batteries_at.is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        self.batteries_at = Some(Instant::now());
+        for pad in self.pads.iter().flatten() {
+            let mut percent = -1;
+            // SAFETY: an open gamepad, and room for the percent.
+            let state = unsafe { (self.api.get_gamepad_power_info)(pad.gamepad, &mut percent) };
+            crate::battery::note(u64::from(pad.id), crate::battery::of_sdl(state, percent));
+        }
     }
 
     /// Names what SDL sees and does not know as a pad: a player whose controller does nothing finds it in the log.

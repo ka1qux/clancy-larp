@@ -39,7 +39,7 @@ impl App {
         if what.chars().count() > 160 {
             what = what.chars().take(160).collect::<String>() + "...";
         }
-        let note = format!("{when}: {what}\n\n{}", self.t(services::crash_hint(&crash.what)));
+        let note = format!("{when}: {what}\n\n{}", self.t(crash.hint()));
         let mut report = false;
         card(ui, self.t("t_last_crash"), &note, true, |ui| {
             report = button(ui, self.t("b_report"), false, bw, 32.0).clicked();

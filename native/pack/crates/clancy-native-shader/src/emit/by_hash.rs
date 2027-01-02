@@ -76,16 +76,20 @@ const fn cable(len: usize, fnv: u64, from: usize, words: &'static [u32]) -> Code
     Code { len, fnv, from, to: from + 4 * words.len(), words, every_host: true }
 }
 
-/// The mesh program of a cable's straight pieces, half a pixel wider on either side, on RX 7000 cards (`super::set_wider_cables`).
+/// The mesh program of a cable's straight pieces: as wide as the title's picture has it with all of its pixels kept, and never under a pixel.
 ///
-/// The title has the card draw these pieces wherever they touch a pixel (conservative rasterization). The renderer leaves that out on an RX 7000,
-/// whose driver hangs with it, and a cable a pixel wide came out thinner and with gaps. The program reckons half a cable's width in pixels, `r`, and
-/// adds `0.5 * min(r, 1)`. Here it adds `0.5 * min(r + 1, 2)`, which is half a pixel more: for the picture, and for where the cable was in the one before.
-const WIDER_CABLES: &[Code] = &[
+/// The program reckons half a cable's width in pixels, `r`, draws `r + 0.5 * min(r, 1)`, and the card adds up to half a pixel more on either side
+/// (conservative rasterization). Of a cable with an `r` under 1 the noise then takes all but that share of the pixels, so a far one covers about what
+/// it should. With its pixels kept ([`CABLES`]) it covered three times that: black ropes across the sky. Here it is drawn `max(0.5, r + min(r, 1)^2)`
+/// without conservative rasterization (the renderer's `plain_raster`), which AMD's driver for the RX 7000 hangs with besides: the title's width from
+/// `r` = 1 on, close to its share below, and a whole pixel at the least, so that no line breaks. The same for where the cable was in the picture before.
+const CABLE_WIDTHS: &[Code] = &[
     // `v_max_f32 v22, v31, v31 clamp`
-    cable(2880, 0x1ad5_558d_f03f_1eee, 0x52C, &[0x062C_3EF2, 0x1E2C_2CF4]), // v_add_f32 v22, 1.0, v31; v_min_f32 v22, 2.0, v22
+    cable(2880, 0x1ad5_558d_f03f_1eee, 0x52C, &[0x1E2C_3EF2, 0x563E_2D16]), // v_min_f32 v22, 1.0, v31; v_fmac_f32 v31, v22, v22
+    cable(2880, 0x1ad5_558d_f03f_1eee, 0x538, &[0x203E_3EF0]),              // v_max_f32 v31, 0.5, v31
     // `v_max_f32 v31, v18, v18 clamp`
-    cable(2880, 0x1ad5_558d_f03f_1eee, 0x6F8, &[0x063E_24F2, 0x1E3E_3EF4]), // v_add_f32 v31, 1.0, v18; v_min_f32 v31, 2.0, v31
+    cable(2880, 0x1ad5_558d_f03f_1eee, 0x6F8, &[0x1E3E_24F2, 0x5624_3F1F]), // v_min_f32 v31, 1.0, v18; v_fmac_f32 v18, v31, v31
+    cable(2880, 0x1ad5_558d_f03f_1eee, 0x724, &[0x2024_24F0]),              // v_max_f32 v18, 0.5, v18
 ];
 
 /// The programs of [`CABLES`] by their containers.
@@ -98,15 +102,15 @@ pub fn draws_cables(h: u64) -> bool {
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] (and [`CABLES`], [`WIDER_CABLES`]) for a program's GFX10 code as stored, on this host, in the table's
+/// The rules of [`CODE`] (and [`CABLES`], [`CABLE_WIDTHS`]) for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let cables = if super::cables() { CABLES } else { &[] };
-    let wider = if super::wider_cables() { WIDER_CABLES } else { &[] };
+    let widths = if super::cables() { CABLE_WIDTHS } else { &[] };
     CODE.iter()
         .chain(cables)
-        .chain(wider)
+        .chain(widths)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -1594,7 +1598,7 @@ mod tiled_shadow_tests {
 
 #[cfg(test)]
 mod cables_tests {
-    use super::{CABLES, CODE, WIDER_CABLES};
+    use super::{CABLES, CABLE_WIDTHS, CODE};
 
     /// The word the title has there: the same instruction, but for the one register.
     const TITLES: [u32; 2] = [0x7C28_0F04; 2];
@@ -1606,12 +1610,13 @@ mod cables_tests {
     }
 
     #[test]
-    fn a_wider_cable_reckons_with_the_title_s_registers() {
-        let said: Vec<_> = WIDER_CABLES.iter().flat_map(|rule| rule.words.iter().map(|&w| text(w))).collect();
+    fn a_cable_s_width_is_reckoned_with_the_title_s_registers() {
+        let said: Vec<_> = CABLE_WIDTHS.iter().flat_map(|rule| rule.words.iter().map(|&w| text(w))).collect();
         assert_eq!(said.iter().map(|s| s.trim()).collect::<Vec<_>>(), [
-            "v_add_f32 v22, 1.0, v31", "v_min_f32 v22, 2.0, v22", "v_add_f32 v31, 1.0, v18", "v_min_f32 v31, 2.0, v31",
+            "v_min_f32 v22, 1.0, v31", "v_fmac_f32 v31, v22, v22", "v_max_f32 v31, 0.5, v31",
+            "v_min_f32 v31, 1.0, v18", "v_fmac_f32 v18, v31, v31", "v_max_f32 v18, 0.5, v18",
         ]);
-        assert!(!CODE.iter().chain(CABLES).any(|r| WIDER_CABLES.iter().any(|w| (r.len, r.fnv) == (w.len, w.fnv))), "another rule's program");
+        assert!(!CODE.iter().chain(CABLES).any(|r| CABLE_WIDTHS.iter().any(|w| (r.len, r.fnv) == (w.len, w.fnv))), "another rule's program");
     }
 
     #[test]

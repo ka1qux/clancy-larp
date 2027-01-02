@@ -25,8 +25,11 @@ fn entry(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (key, value) = t.split_once('=')?;
-    let value = value.split([';', '#']).next().unwrap_or("");
-    Some((key.trim(), value.trim()))
+    let value = value.trim_start();
+    // (The place of a card or a screen is written `#2`: that `#` begins no comment.)
+    let from = usize::from(value.strip_prefix('#').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())));
+    let end = value[from..].find([';', '#']).map_or(value.len(), |at| from + at);
+    Some((key.trim(), value[..end].trim_end()))
 }
 
 /// The section a page's options are in.

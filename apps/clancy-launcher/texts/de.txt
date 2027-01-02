@@ -369,6 +369,7 @@ hint_load_crash = Was hilft: Das Spiel stand 30 s still und seine eigene Überwa
 hint_memory = Was hilft: Der Speicher ist ausgegangen (RAM und Auslagerungsdatei). Schließe andere Programme und prüfe die Auslagerungsdatei: Clancy braucht zusammen mindestens 40 GB.
 hint_rpf_mount = Was du versuchen kannst: Das Spiel konnte seine Pakete nicht öffnen. Prüfe, ob appdata0.rpf unter seinem eigenen Namen da ist (eine Kopie kann daraus appdata0 (1).rpf gemacht haben), ob game_scarlett_master.exe daneben liegt, und wähle diesen Ordner im Launcher.
 hint_series_s_native = Als Xbox Series S in nativer Größe (DLAA oder FSR nativ) fand das Spiel beim Start keinen Platz. Das nächste SPIELEN nutzt Qualität; für die native Größe stelle auf der Startseite die Konsole auf Xbox Series X.
+hint_unstable = Was hilft: In den letzten Tagen stürzte das Spiel an vielen verschiedenen Stellen ab, auch im Grafiktreiber. Ein Fehler des Spiels kommt an derselben Stelle wieder; das hier ist meist der Arbeitsspeicher oder eine Übertaktung. Schalte XMP/EXPO und jedes Overclocking oder Undervolting von Prozessor, Speicher und Grafikkarte aus, teste den Speicher und spiele erneut.
 hint_vc_runtime = Was hilft: Die Microsoft-Visual-C++-Laufzeit auf diesem PC ist alt. Installieren Sie das neueste Visual C++ 2015-2022 Redistributable (x64) von Microsoft (aka.ms/vs/17/release/vc_redist.x64.exe) und starten Sie erneut.
 home_upd = Neue Version: v{0}
 home_upd_note = Lädt sie von GitHub und installiert sie hier; Spielstände, Einstellungen und Cache bleiben erhalten.

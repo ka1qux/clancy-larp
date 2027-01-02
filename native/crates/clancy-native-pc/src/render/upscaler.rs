@@ -280,10 +280,16 @@ extern "system" fn pick() -> u32 {
     told(picked, able, who() != Who::Own)
 }
 
-/// The engine draws in multiples of 8 this way.
-const GRID: i32 = 8;
+/// The engine sorts its picture into tiles of 16 pixels, and keeps some of them in textures of half and a quarter of the size. With half a tile at the
+/// edge (1112 lines: Ultra Quality on a screen of 1440) these did not agree, and there were small blocks on skin beside cloth. So a part of the output
+/// is always whole tiles. (Origin: NOTICE.md.)
+const GRID: i32 = 16;
 
+/// All of the output is all of it, 1080 lines as well.
 fn drawn(output: i32, part: f32) -> i32 {
+    if part >= 1.0 {
+        return output;
+    }
     let steps = (f64::from(output) * f64::from(part) / f64::from(GRID) + 0.5).floor() as i32;
     steps.min(output / GRID).max(1) * GRID
 }
@@ -367,13 +373,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sizes_are_in_steps_of_eight_and_never_more_than_the_output() {
+    fn sizes_are_whole_tiles_and_never_more_than_the_output() {
         assert_eq!((drawn(2560, 1.0), drawn(1440, 1.0)), (2560, 1440));
-        assert_eq!((drawn(2560, 2.0 / 3.0), drawn(1440, 2.0 / 3.0)), (1704, 960));
-        assert_eq!((drawn(1080, 1.0), drawn(4, 0.5)), (1080, 8));
+        assert_eq!((drawn(2560, 2.0 / 3.0), drawn(1440, 2.0 / 3.0)), (1712, 960));
+        assert_eq!((drawn(1080, 1.0), drawn(4, 0.5)), (1080, 16));
+        for output in [720, 1080, 1440, 1600, 2160, 1280, 1920, 2560, 3440, 3840, 5120] {
+            for part in [0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0, 0.99] {
+                let n = drawn(output, part);
+                assert!(n % 16 == 0 && n <= output, "{output} {part}: {n}");
+            }
+        }
         // Intel's takes a third and no less.
         let third = |who, n| drawn_for(who, n, 1.0 / 3.0);
-        assert_eq!((third(Who::Fsr, 3440), third(Who::Xess, 3440), third(Who::Xess, 2560), third(Who::Xess, 1440)), (1144, 1152, 856, 480));
+        assert_eq!((third(Who::Fsr, 3440), third(Who::Xess, 3440), third(Who::Xess, 2560), third(Who::Xess, 1440)), (1152, 1152, 864, 480));
     }
 
     #[test]

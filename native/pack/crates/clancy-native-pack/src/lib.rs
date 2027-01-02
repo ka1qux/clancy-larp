@@ -240,7 +240,6 @@ pub fn set_card(card: Card) {
     emit::set_host_amd(card.amd);
     let radeon = if card.rdna2 { emit::Radeon::Rdna2 } else if card.rdna3 { emit::Radeon::Rdna3 } else { emit::Radeon::Later };
     emit::set_radeon(card.amd.then_some(radeon));
-    emit::set_wider_cables(card.rdna3);
     // (A card of neither maker's is one of Intel's; for another these forms are as right.)
     emit::set_intel(!card.nvidia && !card.amd);
     // (Intel's Arc A series has none, and refused two programs in five for asking.)
@@ -389,7 +388,7 @@ static LOOPS: [u64; 1310] = include!("loops.rs");
 /// The overhead cables in the sun's shadow maps: thicker than the title has them ("the overhead cables' sun shadows" in the converter's `by_hash/code.rs`).
 const CABLE_SHADOWS: [u64; 3] = [0x7eef_b872_d56b_b1d8, 0x86d0_6db8_8ef2_7ba7, 0x926e_9592_2941_5c17];
 
-/// The overhead cables themselves, their straight pieces: wider on RX 7000 cards (`WIDER_CABLES` in the converter's `by_hash.rs`).
+/// The overhead cables themselves, their straight pieces: another width (`CABLE_WIDTHS` in the converter's `by_hash.rs`).
 const CABLE: u64 = 0x38ad_582f_523f_d7cf;
 
 /// The march through the volumetric fog for fifteen of its 32 kinds of tile, which is ours on NVIDIA's cards (one source,
@@ -403,6 +402,19 @@ const FOG_TILES: [u64; 15] = [
 /// Whether the converter makes program `hash` otherwise than for the pack of a version before.
 fn anew(hash: u64) -> bool {
     hash == LIGHTS || hash == PROBES || emit::lean() && FOG_TILES.contains(&hash) || hash == CABLE || emit::draws_cables(hash) || CABLE_SHADOWS.contains(&hash) || LOOPS.binary_search(&hash).is_ok() || emit::host_nvidia() && emit::leaves_endless_light_out(hash) || emit::host_amd() && (HALVES.contains(&hash) || SHORT_PLACES.contains(&hash) || RADEONS.contains(&hash)) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || EXACT.contains(&hash) || hash == GRID || emit::has_thirds(hash) || emit::has_wide_lens(hash) || emit::has_told_strands(hash)
+}
+
+/// Whether the converter makes program `hash` otherwise than for the pack of the very last version (all else in [`anew`] that one has).
+fn anew_since_the_last(hash: u64) -> bool {
+    hash == CABLE
+}
+
+/// A pack made before, which programs are taken from.
+#[derive(Clone, Copy, Debug)]
+pub struct Earlier<'a> {
+    pub pack: &'a Path,
+    /// It is of the version right before this one.
+    pub last: bool,
 }
 
 /// Runs `f` with the rules for program `hash` alone.
@@ -792,7 +804,8 @@ impl Before {
     }
 
     /// Program `hash` as it stands there, if it is whole and would come out the same.
-    fn has(&self, hash: u64) -> Option<Vec<Made>> {
+    fn has(&self, hash: u64, last: bool) -> Option<Vec<Made>> {
+        let anew = if last { anew_since_the_last } else { anew };
         // (Ours are only copied: always as this version has them.)
         let there = whole_of(|stage| self.list.get(&(hash, stage)).copied()).filter(|_| !ours::has(hash) && !anew(hash))?;
         there.into_iter().map(|(stage, entry)| self.one(hash, stage, entry)).collect()
@@ -893,19 +906,20 @@ fn each(count: usize, threads: usize, one: &(dyn Fn(usize) + Sync), tell: &dyn F
 /// same disk as `out`), where another start goes on from it. `tell` hears how much of how much is done, from this thread. The file is
 /// there whole or not at all; an error is one of the disk, never of a program.
 ///
-/// `before`: the pack the version before made of the same game for the same card. The programs that have not changed since ([`anew`]) come
+/// `before`: the pack a version before made of the same game for the same card. The programs that have not changed since ([`anew`]) come
 /// from it; where it cannot be read, all are made.
 pub fn make<C: AsRef<[u8]> + Sync>(
     containers: &[(u64, C)],
     card: Card,
-    before: Option<&Path>,
+    before: Option<Earlier<'_>>,
     work: &Path,
     out: &Path,
     threads: usize,
     check: Check<'_>,
     tell: &dyn Fn(u64, u64),
 ) -> Result<Went, String> {
-    let before = before.and_then(|path| Before::open(path).ok());
+    let last = before.is_some_and(|before| before.last);
+    let before = before.and_then(|before| Before::open(before.pack).ok());
     // (The others' programs do not depend on it.)
     let behind = if card.nvidia || card.rdna3 {
         let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
@@ -915,7 +929,9 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     };
     // (What is asked here goes by the card, too.)
     set_card(card);
-    let others = if before.is_some() && card.nvidia {
+    let others = if last {
+        HashSet::new()
+    } else if before.is_some() && card.nvidia {
         let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
         those_of(&containers, threads, &|container| emit::layer_gradients() && emit::layer_gradients_may_change(container)).map_err(|e| format!("{}: {e}", out.display()))?
     } else if before.is_some() && card.amd {
@@ -924,7 +940,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     } else {
         HashSet::new()
     };
-    let taken = |hash| before.as_ref().filter(|_| !others.contains(&hash)).and_then(|before| before.has(hash))
+    let taken = |hash| before.as_ref().filter(|_| !others.contains(&hash)).and_then(|before| before.has(hash, last))
         // (It may be the usual one of the card's maker: then what this card refuses is in it, and made anew, and all others are the same for both.)
         .filter(|made| !made.iter().any(|m| card.refuses(&m.code)));
     let refused = refused_by(card);
@@ -1268,7 +1284,7 @@ mod tests {
             bound(6, Stage::Vertex, false, b"damaged"),
             Made { bindings: b"another form".to_vec(), ..one(7, Stage::Mesh, b"unreadable") },
             bound(0x002e_93a6_cc2a_a355, Stage::Compute, false, b"ours, as it was"),
-            bound(COUNTS[1], Stage::Compute, false, b"counting raw"),
+            bound(COUNTS[2], Stage::Compute, false, b"counting raw"),
             bound(0x1171_43a2_78e9_a631, Stage::Compute, false, b"as the version before made it already"),
         ];
         all.iter().for_each(|m| pack.put(m.hash, m).unwrap());
@@ -1278,16 +1294,20 @@ mod tests {
         bytes[damaged] ^= 1;
         std::fs::write(&old, bytes).unwrap();
         let before = Before::open(&old).unwrap();
-        let taken = [1, 2, 3, 4, 5, 6, 7, 0x002e_93a6_cc2a_a355, COUNTS[1], 0x1171_43a2_78e9_a631].map(|hash| before.has(hash).map_or(0, |made| made.len()));
-        assert_eq!(taken, [1, 2, 2, 0, 1, 0, 1, 0, 0, 1]);
+        let all = [1, 2, 3, 4, 5, 6, 7, 0x002e_93a6_cc2a_a355, COUNTS[2], 0x1171_43a2_78e9_a631];
+        let taken = |last| all.map(|hash| before.has(hash, last).map_or(0, |made| made.len()));
+        assert_eq!(taken(false), [1, 2, 2, 0, 1, 0, 1, 0, 0, 1]);
+        // Of the last version all but what changed since comes along (ours is always copied).
+        assert_eq!(taken(true), [1, 2, 2, 0, 1, 0, 1, 0, 1, 1]);
+        assert!(anew(CABLE) && anew_since_the_last(CABLE) && anew(LIGHTS) && !anew_since_the_last(LIGHTS));
         // Into the new pack, as they stood there; what is not there is made (here: of no container).
         let (next, out) = (at.0.join("next"), at.0.join("new.pack"));
         std::fs::create_dir_all(&next).unwrap();
         let containers = [1, 3, 4, 5].map(|hash| (hash, b"no container"));
-        let went = make(&containers, CARD, Some(&old), &next, &out, 2, &|_| Ok(()), &|_, _| ()).unwrap();
+        let went = make(&containers, CARD, Some(Earlier { pack: &old, last: false }), &next, &out, 2, &|_| Ok(()), &|_, _| ()).unwrap();
         assert_eq!((went.taken, went.missing.iter().map(|m| m.hash).collect::<Vec<_>>()), (4, vec![4]));
         let new = Before::open(&out).unwrap();
-        assert_eq!(new.has(3).unwrap().into_iter().map(|m| m.code).collect::<Vec<_>>(), [&b"not rooted"[..], b"not rooted, masked"]);
+        assert_eq!(new.has(3, false).unwrap().into_iter().map(|m| m.code).collect::<Vec<_>>(), [&b"not rooted"[..], b"not rooted, masked"]);
         // No pack at all, or something else: everything is made.
         std::fs::write(&old, b"something else").unwrap();
         assert!(Before::open(&old).is_err() && Before::open(&at.0.join("none")).is_err());

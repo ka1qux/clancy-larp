@@ -275,7 +275,8 @@ impl State {
         if let Some(chain) = self.chain.as_mut().filter(|c| c.white > 0.0) {
             chain.white = hdr::white();
         }
-        if self.chain.as_ref().is_some_and(|c| (c.size, c.format) != (size, shown)) {
+        // (One whose buffers could not be had again after a change is changed anew, even back to the size it had: nothing is drawn into a missing one.)
+        if self.chain.as_ref().is_some_and(|c| (c.size, c.format) != (size, shown) || c.targets.len() != c.buffers as usize) {
             self.catch_up()?;
             self.settle()?;
             let chain = self.chain.as_mut().ok_or("there is no window")?;

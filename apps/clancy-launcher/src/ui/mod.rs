@@ -2175,7 +2175,7 @@ impl App {
             what = what.chars().take(300).collect::<String>() + "...";
         }
         let when = paths::local_time(crash.when);
-        let ask = format!("{}\n\n{}", fmt(self.t("m_crash_found"), &[&when, &what]), self.t(services::crash_hint(&crash.what)));
+        let ask = format!("{}\n\n{}", fmt(self.t("m_crash_found"), &[&when, &what]), self.t(crash.hint()));
         self.notices.push(Notice::Crash(ask, crash, when));
     }
 

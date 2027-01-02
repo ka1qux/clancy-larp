@@ -38,6 +38,37 @@ uint shadow_rays_tile_entry(uint entry, uint leader)
     return live ? value : 0u;
 }
 
+// The least of `low` and the greatest of `high` over the lanes of a wave that are of one tile, `tile` of the `tiles` the
+// wave has, and still in the program. The console's lanes cleared, joined and read them in group shared memory one
+// instruction after the other, in step; a host lane may read before another has added its own, or clear behind it. The
+// wave's own operations, and no wait of the group, so that it holds even if a lane left.
+uint2 shadow_rays_tile_range(uint low, uint high, uint tile, uint tiles)
+{
+    uint2 range = uint2(0xffffffffu, 0u);
+    [unroll]
+    for (uint k = 0u; k < tiles; ++k)
+    {
+        bool here = tile == k;
+        uint2 seen = uint2(WaveActiveMin(here ? low : 0xffffffffu), WaveActiveMax(here ? high : 0u));
+        range = here ? seen : range;
+    }
+    return range;
+}
+
+// The sums of `values` over the same lanes.
+uint2 shadow_rays_tile_sums(uint2 values, uint tile, uint tiles)
+{
+    uint2 sums = uint2(0u, 0u);
+    [unroll]
+    for (uint k = 0u; k < tiles; ++k)
+    {
+        bool here = tile == k;
+        uint2 seen = WaveActiveSum(here ? values : uint2(0u, 0u));
+        sums = here ? seen : sums;
+    }
+    return sums;
+}
+
 #include "view_heap_layout.hlsli"
 
 struct BindlessCBV_1_1_1

@@ -449,6 +449,10 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
         Some(Wish::Nothing) => return Some(0),
         None => {}
     }
+    // Windows shuts down, restarts or signs the user out, and may end the process as soon as this returns.
+    if message == WM_ENDSESSION && wparam != 0 && !super::saves::settle(std::time::Duration::from_secs(3)) {
+        tracing::warn!("saves: not everything handed in is on disk yet, and Windows ends the session");
+    }
     if message == COVERS {
         let whole = BEGINS_WHOLE.load(Acquire);
         if whole != WHOLE.load(Acquire) {

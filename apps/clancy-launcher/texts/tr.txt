@@ -369,6 +369,7 @@ hint_load_crash = Denenecekler: oyun 30 sn hareketsiz kaldı ve kendi bekçisi o
 hint_memory = Ne denenmeli: bellek yetmedi (RAM ve disk belleği). Diğer programları kapatın ve disk belleğini kontrol edin: Clancy ikisinin toplamında en az 40 GB ister.
 hint_rpf_mount = Denenecekler: oyun paketlerini açamadı. appdata0.rpf dosyasının kendi adıyla durduğunu (bir kopya onu appdata0 (1).rpf yapmış olabilir), game_scarlett_master.exe dosyasının yanında olduğunu kontrol edin ve bu klasörü başlatıcıda seçin.
 hint_series_s_native = Xbox Series S olarak yerel boyutta (DLAA veya yerel FSR) oyun açılışta yer bulamadı. Sonraki OYNA Kalite kullanır; yerel boyut için Ana sayfada Konsol’u Xbox Series X yapın.
+hint_unstable = Ne denenebilir: son günlerde oyun, ekran kartı sürücüsünün içi de dahil olmak üzere birçok farklı yerde çöktü. Oyunun bir hatası hep aynı yerde tekrarlanır; bu ise genellikle bilgisayarın belleği ya da hız aşırtmadır. XMP/EXPO'yu ve işlemci, bellek ve ekran kartındaki her türlü hız aşırtma veya undervolt ayarını kapatın, belleği test edin ve yeniden oynayın.
 hint_vc_runtime = Denenecekler: bu PC'deki Microsoft Visual C++ çalışma zamanı eski. Microsoft'tan en yeni Visual C++ 2015-2022 Redistributable (x64) paketini kurun (aka.ms/vs/17/release/vc_redist.x64.exe) ve yeniden açın.
 home_upd = Yeni sürüm: v{0}
 home_upd_note = GitHub'dan indirir ve buraya kurar; kayıtlarınız, ayarlarınız ve önbellek korunur.

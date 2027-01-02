@@ -1,5 +1,6 @@
 //! The player is told when something outside the game's own settings holds it back, and what to change: the card's memory past its budget, the PC's
-//! memory near its end, the processor or the card at its limit, the shader cache's drive nearly full. (That Windows can promise no more memory is
+//! memory near its end, the processor or the card at its limit, the shader cache's drive nearly full, a
+//! controller's battery nearly empty. (That Windows can promise no more memory is
 //! said by `render/promise.rs`.)
 //!
 //! A thread of its own looks once a second. A condition has to hold for some seconds before its card shows, and ends under a lower mark; nothing is
@@ -44,9 +45,10 @@ enum Kind {
     Processor,
     Busy,
     Drive,
+    Pad,
 }
 
-const KINDS: [Kind; 5] = [Kind::Card, Kind::Memory, Kind::Processor, Kind::Busy, Kind::Drive];
+const KINDS: [Kind; 6] = [Kind::Card, Kind::Memory, Kind::Processor, Kind::Busy, Kind::Drive, Kind::Pad];
 
 /// One second's look. What is not known is `None`.
 #[derive(Clone, Debug, Default)]
@@ -65,6 +67,8 @@ struct Look {
     making: bool,
     /// What is free on the shader cache's drive, and its name.
     drive: Option<(u64, String)>,
+    /// What is left in the battery of a controller, in percent: the least, of those that run on one.
+    pad: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +101,7 @@ impl Kind {
             Kind::Processor => "cpu",
             Kind::Busy => "gpu",
             Kind::Drive => "disk",
+            Kind::Pad => "pad",
         }
     }
 
@@ -108,6 +113,7 @@ impl Kind {
             Kind::Processor => (30, 20, None),
             Kind::Busy => (30, 20, None),
             Kind::Drive => (10, 60, Some(1800)),
+            Kind::Pad => (10, 60, Some(1800)),
         }
     }
 
@@ -134,6 +140,8 @@ impl Kind {
                 _ => Judged::Unknown,
             },
             Kind::Drive => look.drive.as_ref().map_or(Judged::Unknown, |&(free, _)| mark(free < 2 * GIB, free >= 3 * GIB)),
+            // (An Xbox pad knows four steps: the lowest is 10. One on a cable, or none: all is well.)
+            Kind::Pad => look.pad.map_or(Judged::Clear, |left| mark(left <= 15, left >= 25)),
         }
     }
 
@@ -166,6 +174,7 @@ impl Kind {
                 let (free, name) = look.drive.clone().unwrap_or_default();
                 (i18n::format(&key("what"), &[&gb(free), &name]), i18n::format(&key("do"), &[&name]))
             }
+            Kind::Pad => (i18n::format(&key("what"), &[&look.pad.unwrap_or_default().to_string()]), i18n::text(&key("do")).to_owned()),
         };
         (i18n::text(&key("title")).to_owned(), format!("{what}\n{helps}"))
     }
@@ -298,6 +307,7 @@ fn turns() {
                 memory: memory(),
                 making: f.waiting > 0,
                 drive: on_drive.clone(),
+                pad: clancy_native_input::battery::lowest(),
             }
         });
         if turn.is_multiple_of(SAID_EVERY) {
@@ -329,6 +339,7 @@ mod tests {
             memory: Some([6 * GIB, 16 * GIB]),
             making: false,
             drive: Some((50 * GIB, "C:".into())),
+            pad: Some(70),
         }
     }
 
@@ -346,6 +357,7 @@ mod tests {
             (Kind::Processor, Look { card: Some(50.0), fps: Some(25.0), ..fine() }),
             (Kind::Busy, Look { card: Some(99.0), fps: Some(24.0), ..fine() }),
             (Kind::Drive, Look { drive: Some((GIB, "C:".into())), ..fine() }),
+            (Kind::Pad, Look { pad: Some(10), ..fine() }),
         ];
         for (kind, look) in of {
             assert_eq!(told(&mut Watch::default(), Some(&look), 300), [(SETTLES + kind.rule().0, kind)], "{look:?}");

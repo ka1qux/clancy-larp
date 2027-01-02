@@ -15,6 +15,9 @@ pub struct Crash {
     pub what: String,
     /// The build that crashed, where the entry says it (none before 1.9.6).
     pub build: Option<String>,
+    /// In how many places the game crashed in the week up to it, where they are so many that no one fault
+    /// explains them ([`scattered`]); else 0.
+    pub places: usize,
 }
 
 /// The build this launcher belongs to, as a crash entry names it (`v1.9.8`; a release may add a
@@ -24,6 +27,14 @@ fn current_build() -> String {
 }
 
 impl Crash {
+    /// The text key of what to try ([`crash_hint`]; what is known of the place itself goes first).
+    pub fn hint(&self) -> &'static str {
+        match crash_hint(&self.what) {
+            "hint_generic" if self.places > 0 => "hint_unstable",
+            hint => hint,
+        }
+    }
+
     /// Whether the entry is of `build` (`v1.9.8`, or `v1.9.8-<suffix>`).
     fn is_of(&self, build: &str) -> bool {
         self.build.as_deref().is_some_and(|b| b == build || b.strip_prefix(build).is_some_and(|rest| rest.starts_with('-')))
@@ -49,6 +60,39 @@ pub fn last_crash(layer: Option<&Layer>) -> Option<Crash> {
     (crate::paths::unix_now() - best.when <= 3 * 24 * 3600).then_some(best)
 }
 
+/// From so many places on they are no one fault's. (Of 109 players' logs one had more than 3: 11, over the
+/// game, the card's driver and no module at all, in both engines and within a day.)
+const SCATTERED: usize = 6;
+
+/// In how many places the game crashed in the week up to `when`, as far as they are [`SCATTERED`] or more
+/// and in more than one module; else 0. A fault of the game's or of ours comes back at its place: a PC
+/// whose memory or processor errs crashes anywhere. Only reads, writes and instructions that went wrong
+/// count, and no place whose cause is known; what lies within 4 KB is one place.
+fn scattered(text: &str, when: i64) -> usize {
+    let mut places = std::collections::BTreeSet::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let at = line.strip_prefix("unix time ").and_then(|rest| rest.split(',').next()?.trim().parse::<i64>().ok());
+        if !at.is_some_and(|at| (0..=7 * 24 * 3600).contains(&(when - at))) {
+            continue;
+        }
+        let Some(what) = lines.peek().filter(|what| crash_hint(what) == "hint_generic") else { continue };
+        let Some(rest) = ["0xc0000005", "0xc000001d"].iter().find_map(|code| what.split_once(&format!("unhandled exception {code} at ")).map(|(_, r)| r))
+        else {
+            continue;
+        };
+        let place = rest.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        let (module, offset) = place.rsplit_once("+0x").unwrap_or(("", place.trim_start_matches("0x")));
+        // (The game's program has a name in each engine.)
+        let module = if module.starts_with("clancy-image-") { "clancy-game.exe" } else { module };
+        if let Ok(offset) = u64::from_str_radix(offset, 16) {
+            places.insert((module.to_owned(), offset >> 12));
+        }
+    }
+    let modules: std::collections::BTreeSet<&str> = places.iter().map(|(module, _)| module.as_str()).collect();
+    if places.len() >= SCATTERED && modules.len() > 1 { places.len() } else { 0 }
+}
+
 /// The text key of what to try for a crash whose line is `what`: the card stopped (device
 /// removed: its memory full, or Windows resetting it for taking too long), the known crash while
 /// loading, memory, or the report.
@@ -56,7 +100,7 @@ pub fn crash_hint(what: &str) -> &'static str {
     let w = what.to_ascii_lowercase();
     if ["0x887a0005", "0x887a0006", "0x887a0007", "device removed", "device_hung", "device hung"].iter().any(|k| w.contains(k)) {
         "hint_device_removed"
-    } else if w.contains("+0x23cf683") {
+    } else if w.contains("+0x23cf683") || w.contains("+0x2215c35") {
         "hint_load_crash"
     } else if w.contains("+0x4da6315") {
         // (the report's line on the read, which `newest_in` adds)
@@ -64,7 +108,7 @@ pub fn crash_hint(what: &str) -> &'static str {
     } else if w.contains("+0x2237178") || w.contains("+0x2237320") {
         // The packages could not be mounted: `appdata0.rpf` missing, renamed or not beside the exe.
         "hint_rpf_mount"
-    } else if w.contains("+0x1ce6e13") || w.contains("+0x29defb1") || w.contains("+0x56edab") {
+    } else if ["+0x1ce6e13", "+0x29defb1", "+0x56edab", "+0x1330a44", "+0x1330a4a"].iter().any(|at| w.contains(at)) {
         "hint_game_file"
     } else if w.contains("+0x2219650") {
         "hint_series_s_native"
@@ -131,7 +175,7 @@ fn newest_in(text: &str, build: &str) -> Option<Crash> {
                 fields.split(',').find_map(|f| f.trim().strip_prefix(name)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
             };
             let process = field("process ").and_then(|p| p.parse::<u64>().ok());
-            let found = Crash { when, what, build: field("build ") };
+            let found = Crash { when, what, build: field("build "), places: 0 };
             if panic {
                 panics.push((found.clone(), process));
             }
@@ -144,7 +188,8 @@ fn newest_in(text: &str, build: &str) -> Option<Crash> {
             }
         }
     }
-    let (chosen, _, process) = best?;
+    let (mut chosen, _, process) = best?;
+    chosen.places = scattered(text, chosen.when);
     if is_panic(&chosen.what) || process.is_none() {
         return Some(chosen);
     }
@@ -378,8 +423,12 @@ pub fn report_url(crash: &Crash, gpu: &str, vram_gb: f64, ram_gb: f64, stack: &S
         .filter(|(_, v)| !v.trim().is_empty())
         .map(|(k, v)| format!("**{k}** {}\n", v.trim().chars().take(STACK_MOST).collect::<String>()))
         .collect();
+    let places = match crash.places {
+        0 => String::new(),
+        n => format!("**Places** {n} different ones in a week: the PC's memory or processor may be unstable\n"),
+    };
     let body = format!(
-        "**Clancy** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n{stack_lines}**When** {when}\n\n```\n{}\n```\n\nWhat was happening in the game: \n\n(Drag the zip {zip_name} here.)\n\n> Clancy never asks you to paste commands into PowerShell: a comment with `iex (irm ...)` or the like is a password stealer, do not run it (#354). / O Clancy nunca pede para colar comandos no PowerShell: um comentário com `iex (irm ...)` ou parecido rouba senhas, não rode (#354).\n",
+        "**Clancy** {version}\n**GPU** {gpu} ({:.0} GB)\n**RAM** {:.0} GB\n{stack_lines}**When** {when}\n{places}\n```\n{}\n```\n\nWhat was happening in the game: \n\n(Drag the zip {zip_name} here.)\n\n> Clancy never asks you to paste commands into PowerShell: a comment with `iex (irm ...)` or the like is a password stealer, do not run it (#354). / O Clancy nunca pede para colar comandos no PowerShell: um comentário com `iex (irm ...)` ou parecido rouba senhas, não rode (#354).\n",
         vram_gb.round(),
         ram_gb.round(),
         quoted(&crash.what)
@@ -522,7 +571,7 @@ mod tests {
     #[test]
     fn the_newest_crash_of_a_log() {
         let text = "unix time 100, process 1\nclancy: old\nunix time 200, process 2\nclancy: host GPU failure: device removed\n";
-        assert_eq!(newest_in(text, "v1.9.6"), Some(Crash { when: 200, what: "clancy: host GPU failure: device removed".into(), build: None }));
+        assert_eq!(newest_in(text, "v1.9.6"), Some(Crash { when: 200, what: "clancy: host GPU failure: device removed".into(), build: None, places: 0 }));
         assert!(is_gpu_crash("clancy: host GPU failure: device removed after 1 submissions"));
         assert!(is_gpu_crash("A instância (0x887A0005)"));
         assert!(!is_gpu_crash("clancy: unhandled exception 0xc0000005"));
@@ -573,7 +622,7 @@ mod tests {
         let plain = "unix time 500, process 7\nclancy: first\nunix time 500, process 7\nclancy: second\n";
         assert_eq!(newest_in(plain, "v1.9.9").unwrap().what, "clancy: second");
         // A suffix of the release counts as the same build; another version that starts alike does not.
-        let named = |build: &str| Crash { when: 1, what: "clancy: x".into(), build: Some(build.into()) };
+        let named = |build: &str| Crash { when: 1, what: "clancy: x".into(), build: Some(build.into()), places: 0 };
         assert!(named("v1.9.8").is_of("v1.9.8") && named("v1.9.8-amd").is_of("v1.9.8"));
         assert!(!named("v1.9.80").is_of("v1.9.8") && !named("v1.9.7").is_of("v1.9.8"));
         assert!(!Crash { build: None, ..named("") }.is_of("v1.9.8"));
@@ -610,7 +659,7 @@ clancy: host GPU failure: a host command list did not close (0x8007000E)\n";
 
     #[test]
     fn the_report_address_is_escaped_and_named() {
-        let c = Crash { when: 0, what: "clancy: unhandled exception 0x80000003".into(), build: Some("v1.5.6".into()) };
+        let c = Crash { when: 0, what: "clancy: unhandled exception 0x80000003".into(), build: Some("v1.5.6".into()), places: 0 };
         let url = report_url(&c, "AMD Radeon RX 7800 XT", 15.9, 31.8, &Stack::default(), "08/12/2026 12:00", Some(Path::new("C:\\x\\clancy-logs-1.zip")));
         assert!(url.starts_with("https://github.com/ka1qux/clancy-larp/issues/new?title=Crash%3A%20unhandled%20exception%200x80000003&body="));
         assert!(url.contains("%2A%2AGPU%2A%2A%20AMD%20Radeon%20RX%207800%20XT%20%2816%20GB%29"));
@@ -625,17 +674,17 @@ clancy: host GPU failure: a host command list did not close (0x8007000E)\n";
     #[test]
     fn a_long_crash_line_is_cut_so_the_address_stays_short_enough() {
         let what = format!("clancy: host GPU failure: device removed; page fault at 0x426fb0000; {}", "рамка é 设备; ".repeat(800));
-        let c = Crash { when: 0, what, build: None };
+        let c = Crash { when: 0, what, build: None, places: 0 };
         let url = report_url(&c, "AMD Radeon RX 6700 XT", 12.0, 32.0, &Stack::default(), "15/12/2026 14:00", None);
         assert!(url.len() < 7000, "{}", url.len());
         assert!(url.contains("crashes.log"));
-        let short = Crash { when: 0, what: "clancy: unhandled exception 0x80000003".into(), build: None };
+        let short = Crash { when: 0, what: "clancy: unhandled exception 0x80000003".into(), build: None, places: 0 };
         assert_eq!(quoted(&short.what), short.what);
     }
 
     #[test]
     fn the_report_says_the_upscaler_and_the_frame_generation_where_they_are_known() {
-        let c = Crash { when: 0, what: "clancy: host GPU failure: device removed".into(), build: Some("v1.9.7".into()) };
+        let c = Crash { when: 0, what: "clancy: host GPU failure: device removed".into(), build: Some("v1.9.7".into()), places: 0 };
         let stack = Stack { upscaler: "FSR 4.1.2 quality".into(), frame_generation: "XeSS 2x (1.3.1)".into() };
         let url = report_url(&c, "AMD Radeon RX 7600", 8.0, 16.0, &stack, "17/12/2026 12:00", None);
         assert!(url.contains(&escape("**Upscaler** FSR 4.1.2 quality\n**Frame generation** XeSS 2x (1.3.1)\n**When**")), "{url}");
@@ -737,6 +786,8 @@ mod hint_tests {
         assert_eq!(crash_hint("clancy: unhandled exception 0xc0000005 at clancy-image-b99f876b74d4a77f.dll+0x1ce6e13"), "hint_game_file");
         assert_eq!(crash_hint("clancy: unhandled exception 0xc0000005 at clancy-game.exe+0x56edab"), "hint_game_file");
         assert_eq!(crash_hint("allocation failed: E_OUTOFMEMORY"), "hint_memory");
+        assert_eq!(crash_hint("clancy: unhandled exception 0x80000003 at clancy-image-b99f876b74d4a77f.dll+0x1330a44"), "hint_game_file");
+        assert_eq!(crash_hint("clancy: unhandled exception 0xc0000005 at clancy-game.exe+0x2215c35 (write 0x0: nothing mapped there)"), "hint_load_crash");
         let log = "unix time 1798434241, process 14384\nclancy: unhandled exception 0xc00000fd at D3D12Core.dll+0x2c553b\n  rax 0x0\n  title said: (Clancy) Windows refused memory: the PC's commit limit was reached\n";
         assert_eq!(crash_hint(&super::newest_in(log, "v3.1.0").expect("a crash").what), "hint_commit_limit");
         assert_eq!(
@@ -750,5 +801,29 @@ mod hint_tests {
         let crash = super::newest_in(log, "v1.9.6").unwrap();
         assert!(crash.what.ends_with("+0x4da6315 (a.rpf at 64, the drive stopped answering (0x800701b1))"), "{}", crash.what);
         assert_eq!(crash_hint(&crash.what), "hint_drive_gone");
+    }
+
+    /// A PC that crashes anywhere is told so; one that crashes at one place, or at a few, is not.
+    #[test]
+    fn crashes_all_over_the_place_are_the_pcs() {
+        let log = |places: &[&str]| {
+            let of = |(i, at): (usize, &&str)| format!("unix time {}, process {i}, build v3.1.19\nclancy: unhandled exception 0xc0000005 at {at} (read 0x8)\n", 1000 + i);
+            places.iter().enumerate().map(of).collect::<String>()
+        };
+        let hint = |text: &str| super::newest_in(text, "v3.1.19").map(|c| (c.places, c.hint())).expect("a crash");
+        let all = ["amdxc64.dll+0x611aa0", "amdxc64.dll+0x7c1973", "clancy-game.exe+0x4e9b54a", "0x0", "amdxc64.dll+0xa56315", "amdxc64.dll+0x8bbe8a"];
+        assert_eq!(hint(&log(&all)), (6, "hint_unstable"));
+        assert_eq!(hint(&log(&all[1..])), (0, "hint_generic"), "five may be chance");
+        assert_eq!(hint(&log(&["amdxc64.dll+0x611aa0"; 9])), (0, "hint_generic"), "one place again and again");
+        let one: Vec<String> = (1..9).map(|n| format!("clancy-game.exe+{:#x}", n << 16)).collect();
+        assert_eq!(hint(&log(&one.iter().map(String::as_str).collect::<Vec<_>>())), (0, "hint_generic"), "one module");
+        // The same place in each engine is one, and a known cause is no sign of this.
+        let twice = ["clancy-image-b99f876b74d4a77f.dll+0x4e9b54a", "clancy-game.exe+0x4e9b54a", "amdxc64.dll+0x611aa0", "0x0", "amdxc64.dll+0x7c1973", "clancy-game.exe+0x4da6315", "amdxc64.dll+0x8bbe8a"];
+        assert_eq!(hint(&log(&twice)), (0, "hint_generic"));
+        let known = [&all[..], &["clancy-game.exe+0x4da6315"]].concat();
+        assert_eq!(hint(&log(&known)), (6, "hint_game_file"), "what the last one is known for goes first");
+        // Longer ago than a week.
+        let old = log(&all).replace("unix time 1005", "unix time 9000000");
+        assert_eq!(hint(&old), (0, "hint_generic"));
     }
 }

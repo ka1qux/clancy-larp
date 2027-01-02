@@ -85,9 +85,11 @@ Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorH
 Texture2D<float4> heap_tex2d_nu(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
 
 static uint3 gl_WorkGroupID;
+static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
 // The host top level of the structure view this program traces (caf96a3229145fa6.compute.views):
@@ -324,11 +326,8 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
 void comp_main()
 {
     uint4 _74 = asuint(_52_m0[2u]);
-    _61[1026u] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    uint _88;
-    InterlockedAdd(_61[1026u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _88);
-    uint _89 = WaveReadLaneFirst(_88);
+    // The wave that holds thread 0 is the first half of the group. (A counter in the group's memory is added to twice by some of AMD's drivers.)
+    uint _89 = WaveActiveAnyTrue(gl_LocalInvocationIndex == 0u) ? 0u : 32u;
     uint4 _97 = asuint(_52_m0[1u]);
     uint _98 = _97.y;
     uint _99 = _97.z;
@@ -4944,5 +4943,6 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
+    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

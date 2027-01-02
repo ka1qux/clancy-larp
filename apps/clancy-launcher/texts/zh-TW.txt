@@ -369,6 +369,7 @@ hint_load_crash = 可以嘗試：遊戲卡住了 30 秒，被它自己的看門�
 hint_memory = 可以嘗試：記憶體不足（記憶體與分頁檔）。關閉其他程式並檢查分頁檔：Clancy 需要兩者合計至少 40 GB。
 hint_rpf_mount = 可以嘗試：遊戲無法開啟自己的封裝檔。請檢查 appdata0.rpf 是否以原名存在（複製時可能被改成了 appdata0 (1).rpf）、game_scarlett_master.exe 是否就在它旁邊，並在啟動器中選擇該資料夾。
 hint_series_s_native = 以 Xbox Series S 原生尺寸（DLAA 或 FSR 原生）執行時，遊戲在啟動時沒有足夠空間。下次「開始遊戲」改用「品質」；如需原生尺寸，請在首頁把主機設為 Xbox Series X。
+hint_unstable = 可以嘗試：最近幾天遊戲在許多不同的位置當機，也包括顯示卡驅動程式內部。遊戲本身的缺陷總會在同一位置重現；這種情況通常是電腦記憶體或超頻造成的。請關閉 XMP/EXPO 以及處理器、記憶體和顯示卡的所有超頻或降壓設定，檢測記憶體後再玩。
 hint_vc_runtime = 可以嘗試：這台電腦上的 Microsoft Visual C++ 執行階段太舊。請從微軟安裝最新的 Visual C++ 2015-2022 Redistributable (x64)（aka.ms/vs/17/release/vc_redist.x64.exe），然後重新開啟。
 home_upd = 新版本：v{0}
 home_upd_note = 從 GitHub 下載並安裝到此處；存檔、設定與快取都會保留。

@@ -369,6 +369,7 @@ hint_load_crash = What to try: the game stood still for 30 s and its own watchdo
 hint_memory = What to try: memory ran out (RAM and page file). Close other programs and check the page file: Clancy needs at least 40 GB of the two together.
 hint_rpf_mount = What to try: the game could not open its packages. Check that appdata0.rpf is there under its own name (a copy may have turned it into appdata0 (1).rpf), that game_scarlett_master.exe sits beside it, and pick that folder in the launcher.
 hint_series_s_native = As Xbox Series S at native size (DLAA or FSR native) the game found no room at the start. The next PLAY uses Quality instead; for native size, set the Console on Home to Xbox Series X.
+hint_unstable = What to try: in the last days the game crashed in many different places, also inside the graphics driver. A fault of the game comes back at the same place; this usually is the PC's memory or an overclock. Turn off XMP/EXPO and any overclock or undervolt of the processor, memory and graphics card, test the memory, and play again.
 hint_vc_runtime = What to try: the Microsoft Visual C++ runtime on this PC is old. Install the latest Visual C++ 2015-2022 Redistributable (x64) from Microsoft (aka.ms/vs/17/release/vc_redist.x64.exe) and start again.
 home_upd = New version: v{0}
 home_upd_note = Downloads it from GitHub and installs it here; your saves, settings and cache stay.

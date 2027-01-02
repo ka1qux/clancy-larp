@@ -369,6 +369,7 @@ hint_load_crash = À essayer : le jeu est resté figé 30 s et sa propre surveil
 hint_memory = À essayer : la mémoire a manqué (RAM et fichier d’échange). Fermez d’autres programmes et vérifiez le fichier d’échange : Clancy a besoin d’au moins 40 Go des deux ensemble.
 hint_rpf_mount = À essayer : le jeu n'a pas pu ouvrir ses paquets. Vérifiez que appdata0.rpf est présent sous son propre nom (une copie a pu le changer en appdata0 (1).rpf), que game_scarlett_master.exe se trouve à côté, puis choisissez ce dossier dans le launcher.
 hint_series_s_native = En Xbox Series S à taille native (DLAA ou FSR natif), le jeu n’a pas eu de place au démarrage. Le prochain JOUER utilise Qualité ; pour la taille native, choisissez Xbox Series X dans Console, sur l’Accueil.
+hint_unstable = À essayer : ces derniers jours, le jeu a planté à beaucoup d'endroits différents, y compris dans le pilote graphique. Un défaut du jeu revient au même endroit ; ici, c'est le plus souvent la mémoire du PC ou un overclocking. Désactivez XMP/EXPO et tout overclocking ou undervolting du processeur, de la mémoire et de la carte graphique, testez la mémoire, puis rejouez.
 hint_vc_runtime = À essayer : le runtime Microsoft Visual C++ de ce PC est ancien. Installez le dernier Visual C++ 2015-2022 Redistributable (x64) de Microsoft (aka.ms/vs/17/release/vc_redist.x64.exe) et relancez.
 home_upd = Nouvelle version : v{0}
 home_upd_note = Téléchargée depuis GitHub et installée ici ; vos sauvegardes, paramètres et cache sont conservés.

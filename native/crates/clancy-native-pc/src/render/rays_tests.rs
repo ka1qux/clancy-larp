@@ -153,6 +153,11 @@ fn a_structure_is_as_big_as_what_the_card_takes_for_it() {
     assert_eq!(sum(plain, 1), sum(moved, 1));
     moved.0[3] += 3;
     assert!(sum(plain, 1) != sum(moved, 1) && sum(plain, 1) != sum(plain, 5));
+    // Boxes may lie elsewhere the next time, and as many as before they must be.
+    let boxes = |count, at| Geometry([1, count, at, 24, 0, 0, 0]);
+    assert!(!boxes(8, 0x1000).of_triangles());
+    assert_eq!(sum(boxes(8, 0x1000), 1), sum(boxes(8, 0x2000), 1));
+    assert_ne!(sum(boxes(8, 0x1000), 1), sum(boxes(9, 0x1000), 1));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

@@ -22,6 +22,13 @@
 //! (`-Od`, `.plain`). NVIDIA's drivers 616 to 620 run out of memory over the pack's on RTX 50 cards, and there are no shadows then; Clancy's other
 //! engine has the same rule.
 //!
+//! And those that trace, on AMD's cards ([`RADEON`], [`LAMPS_ON_RADEON`]): in the form that keeps a ray without a place or a way from the card (`.sound`,
+//! with `#include "sound_rays.hlsli"` before all else), which a pack has but [`LAMPS`] have not; and a wave knows its half of the group by the thread
+//! it holds. They had that from a counter in the group's memory, which AMD's driver can add to twice: the rays then went from tiles that are not
+//! there, and the card stopped. (Origin: NOTICE.md.) Two of the lamps' (`0e64f14fae060d04`, `96ccb14ef981fd85`) take
+//! a tile's figures from all its lanes now, on every card: in the group's memory a lane could read before the others had added theirs, and the wrong
+//! rays were sent, square by square.
+//!
 //! They are made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -DCLANCY_VIEW_HEAP_SIZE=1000000u -I shaders/replace`
 //! from `shaders/replace/<hash>.compute.hlsl`, those with `.tabled` with `-DCLANCY_PACK_TABLES` too, those of [`LAMPS`] with
 //! `-DCLANCY_NATIVE_PLAIN_LAMPS`, and `.no-rays` with `#include "no_rays.hlsli"` before all else, as `crates/clancy-native-pack/build.rs` makes them.
@@ -69,6 +76,37 @@ static LAMPS: [(u64, &[&[u8]]); 7] = lamps! {
     0xc078_2359_1d4c_66c0 "c07823591d4c66c0": ".tabled", "";
 };
 
+macro_rules! guarded {
+    ($($hash:literal $name:literal $other:literal);* $(;)?) => {
+        [$(($hash, &[
+            include_bytes!(concat!("../../shaders/programs/", $name, ".sound.dxil")),
+            include_bytes!(concat!("../../shaders/programs/", $name, $other, ".dxil")),
+        ])),*]
+    };
+}
+
+/// For AMD's cards: the programs of the probes and the reflections that trace in two waves to a group, and the lamps' shadows of every other pixel.
+static RADEON: [Program; 9] = guarded! {
+    0x0f93_82de_7390_1605 "0f9382de73901605" ".no-rays";
+    0x4e81_6e1e_f600_ddcf "4e816e1ef600ddcf" ".no-rays";
+    0x559d_9f01_84e1_5fe3 "559d9f0184e15fe3" ".no-rays";
+    0xbe1e_7049_f0bd_75d0 "be1e7049f0bd75d0" ".no-rays";
+    0xc446_97c4_f620_d86e "c44697c4f620d86e" ".no-rays";
+    0xca91_c139_2fd0_98a4 "ca91c1392fd098a4" ".no-rays";
+    0xcaf9_6a32_2914_5fa6 "caf96a3229145fa6" ".no-rays";
+    0xd5f6_125b_5272_3fc9 "d5f6125b52723fc9" ".no-rays";
+    0xf76a_be01_1ea6_78b3 "f76abe011ea678b3" ".no-rays";
+};
+
+/// For AMD's cards: those of [`LAMPS`] that trace.
+static LAMPS_ON_RADEON: [Program; 5] = guarded! {
+    0x96cc_b14e_f981_fd85 "96ccb14ef981fd85" ".no-rays";
+    0x0e64_f14f_ae06_0d04 "0e64f14fae060d04" ".no-rays";
+    0x002e_93a6_cc2a_a355 "002e93a6cc2aa355" ".no-rays";
+    0xdbdb_f362_9872_7135 "dbdbf36298727135" ".no-rays";
+    0x07c9_3bfb_77fe_cebb "07c93bfb77fecebb" ".no-rays";
+};
+
 /// `CLANCY_NATIVE_LAMP_SHADOWS=0`: the pack's own programs of the lamps' shadows run.
 fn plain_lamps() -> bool {
     static IS: OnceLock<bool> = OnceLock::new();
@@ -87,6 +125,8 @@ fn is_off(value: Option<&str>) -> bool {
 
 /// The renderer's card is AMD's, and this is Wine.
 static RADV: AtomicBool = AtomicBool::new(false);
+/// The renderer's card is AMD's.
+static IS_RADEON: AtomicBool = AtomicBool::new(false);
 /// It is an RTX 50 with one of the drivers [`TILED_SHADOWS`] is for.
 static SHORT_OF_MEMORY: AtomicBool = AtomicBool::new(false);
 /// The renderer's card and its driver are such that [`SUN_ON_NVIDIA`] runs.
@@ -100,6 +140,7 @@ pub(super) fn drawn_with(vendor: u32, name: &str, driver: u64, wine: bool) {
     if short {
         tracing::info!("PC renderer: an RTX 50 with one of the drivers 616 to 620: the sun's shadows run in the form these can compile");
     }
+    IS_RADEON.store(vendor == AMD, Relaxed);
     RADV.store(is_radv(vendor, wine), Relaxed);
     if is_radv(vendor, wine) {
         tracing::info!("PC renderer: an AMD card under Wine: the animation graphs' program is our own");
@@ -176,9 +217,16 @@ type Program = (u64, &'static [&'static [u8]]);
 
 /// Those for this PC.
 fn here() -> impl Iterator<Item = &'static Program> {
-    all(RADV.load(Relaxed), plain_lamps())
+    guarded(IS_RADEON.load(Relaxed), plain_lamps())
+        .chain(all(RADV.load(Relaxed), plain_lamps()))
         .chain(SHORT_OF_MEMORY.load(Relaxed).then_some(&TILED_SHADOWS))
         .chain(SUN.load(Relaxed).then_some(&SUN_ON_NVIDIA))
+}
+
+/// Those for AMD's cards. They come before the others: the first of a hash is the one that runs.
+fn guarded(radeon: bool, lamps: bool) -> impl Iterator<Item = &'static Program> {
+    let lamps = (radeon && lamps).then_some(&LAMPS_ON_RADEON).into_iter().flatten();
+    radeon.then_some(&RADEON).into_iter().flatten().chain(lamps)
 }
 
 /// Those that run in the place of the pack's.
@@ -230,6 +278,25 @@ mod tests {
             }
             assert!(of(hash, Stage::Pixel, forms[0]).is_none());
         }
+    }
+
+    /// On an AMD card each runs in its guarded form, in the place of any the pack may have; on the others' nothing is new.
+    #[test]
+    fn an_amd_card_gets_the_guarded_form_of_what_traces() {
+        let on_radeon = |hash, code| on(guarded(true, true).chain(all(false, true)), hash, Stage::Compute, code).map(<[u8]>::as_ptr);
+        for &(hash, forms) in guarded(true, true) {
+            assert!(traces(forms[0]) && !traces(forms[1]), "{hash:016x}");
+            assert_eq!(on_radeon(hash, forms[0]), Some(forms[0].as_ptr()), "{hash:016x}");
+            assert_eq!(on_radeon(hash, forms[1]), Some(forms[1].as_ptr()), "{hash:016x}");
+        }
+        for (hash, forms) in &LAMPS {
+            let usual = LAMPS_ON_RADEON.iter().find(|new| new.0 == *hash);
+            assert_eq!(usual.is_some(), traces(forms[0]), "{hash:016x}");
+            assert_eq!(on_radeon(*hash, forms[0]), Some(usual.map_or(forms[0], |new| new.1[0]).as_ptr()), "{hash:016x}");
+        }
+        assert_eq!([guarded(true, false).count(), guarded(false, true).count(), guarded(false, false).count()], [9, 0, 0]);
+        assert_eq!(named_by(guarded(false, true).chain(all(false, true))), named_by(all(false, true)));
+        assert_ne!(named_by(guarded(true, true).chain(all(false, true))), named_by(all(false, true)));
     }
 
     /// The shadows of local lights trace. In a pack for a card without rays that program does not, and stays, though it may bind the same.
@@ -334,6 +401,11 @@ mod tests {
         for &(hash, forms) in all(false, true) {
             let program = pack.program(hash, Stage::Compute).unwrap();
             assert!(forms.iter().any(|f| **f == program.code[..]), "{hash:016x}");
+        }
+        // (Whose this PC's card is nobody has said here: the pack's own come back, or the lamps' as above.)
+        for (hash, forms) in guarded(true, true) {
+            let code = &pack.program(*hash, Stage::Compute).unwrap().code;
+            assert!(on(guarded(true, true), *hash, Stage::Compute, code).is_some_and(|new| new.as_ptr() == forms[0].as_ptr()), "{hash:016x}");
         }
     }
 }

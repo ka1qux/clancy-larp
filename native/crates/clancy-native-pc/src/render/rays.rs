@@ -142,8 +142,11 @@ impl Inputs {
         // (Instances come and go: a structure of them is always built.)
         sum.write_u32(if self.kind == TOP { 0 } else { self.count });
         for g in geometries {
-            let [kind, transform, formats, counts, ..] = g.0;
-            [kind, u64::from(transform != 0), formats, counts].iter().for_each(|&w| sum.write_u64(w));
+            let [kind, second, third, counts, ..] = g.0;
+            // Of boxes the second word is how many they are, the third only where they lie. (Taken for a transform, a structure of some boxes
+            // would be brought up to date with another number of them, which D3D12 has no answer for.)
+            let all = if g.of_triangles() { [kind, u64::from(second != 0), third, counts] } else { [kind, second, 0, 0] };
+            all.iter().for_each(|&w| sum.write_u64(w));
         }
         sum.finish()
     }

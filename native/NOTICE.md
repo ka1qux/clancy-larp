@@ -962,3 +962,25 @@ switches are those of today).
 
 `crates/clancy-native-pc/src/engine/object_room.rs` (the pool of pieces of the lists of files: 200,000 places):
 - After Mandy by OreoFR (GPL-3.0-or-later; `1a83da88b`, by underlight3d, who found the pool and its limits).
+
+
+`crates/clancy-native-pc/src/render/renewed.rs` (`RADEON`, `LAMPS_ON_RADEON`) and nine sources in `pack/shaders/replace` (a wave knows its half of the
+group by the thread it holds):
+- After Mandy by OreoFR (GPL-3.0-or-later; `638c471b1`, `8dc75171e`; the figures of the lamps' tiles and the wait in `559d9f0184e15fe3`: `3b1d133f2`,
+  `0c0091fde`) and Tequila (GPL-3.0; `be52c671`, by r3d, who found that the counter is added to
+  twice and measured the lost cards with and without it).
+
+
+`crates/clancy-native-pc/src/render/upscaler.rs` (`GRID`: whole tiles of 16 pixels) and `render/recorder.rs` (`MAKES_BLOCKS`: the two steps of the skin):
+- After Darner (GPL-3.0-or-later; `d7210b75`), by a rule of Vodka.
+
+
+`crates/clancy-native-pc/src/settings/mod.rs` (`held_low`: the lamps' shadows by rays stay at Low on cards of AMD):
+- After yotikz by Kosko4578 (GPL-3.0; `4d730eb`).
+
+
+The pad of Sony's that is pressed takes over, a Bluetooth one rumbles without the sound in its grips, the mouse is taken back from an overlay
+(`clancy-native-input`), a chosen card or screen `#2` is read again (`settings/file.rs`), a window's missing buffers are made anew (`render/screen.rs`),
+what was saved goes to disk when Windows shuts down (`system/window.rs`), AltGr as a key (`panels/f1/menu.rs`):
+- From Mandy by OreoFR (GPL-3.0-or-later; `175b08e68`, `de96b8bf1`, `9c9ac15e3`, `eecca0854`, `d149c62a4`, `cbe382f9c`, `0e7e2f8d3`); the mouse after
+  Vodka (GPL-3.0-or-later; `ff08ad6`, `e9debac`).
