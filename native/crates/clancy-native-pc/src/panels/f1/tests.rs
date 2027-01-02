@@ -385,6 +385,24 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     assert_eq!(both(), [1, 0]);
     extra::pick(state().as_mut().unwrap(), rr, 0);
     assert_eq!(both(), [0, 0]);
+    // So do raw shadows, whichever.
+    let shadows = extra::start("rr_raw_shadows").unwrap();
+    for (to, kept_as) in [(1, "rr_raw_shadows = sun"), (2, "rr_raw_shadows = all")] {
+        extra::pick(state().as_mut().unwrap(), shadows, to);
+        assert_eq!((both(), extra::current(state().as_ref().unwrap(), shadows)), ([1, 0], to));
+        assert!(kept().contains("ray_reconstruction = on") && kept().contains(kept_as), "{}", kept());
+        extra::pick(state().as_mut().unwrap(), shadows, 0);
+        assert_eq!(both(), [1, 0]);
+        extra::pick(state().as_mut().unwrap(), rr, 0);
+    }
+    // So does path tracing.
+    let traced = extra::start("path_tracing").unwrap();
+    extra::pick(state().as_mut().unwrap(), traced, 1);
+    assert_eq!(both(), [1, 0]);
+    assert!(kept().contains("ray_reconstruction = on") && kept().contains("path_tracing = on"), "{}", kept());
+    extra::pick(state().as_mut().unwrap(), traced, 0);
+    extra::pick(state().as_mut().unwrap(), rr, 0);
+    assert_eq!(both(), [0, 0]);
     for (page, row, why) in look::dim_rows(state().as_ref().unwrap()) {
         println!("dim: {page} / {row}: {why}");
     }

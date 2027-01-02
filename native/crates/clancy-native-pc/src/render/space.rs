@@ -131,8 +131,55 @@ struct Heap {
 }
 
 /// Empty heaps above the reserve, regardless of their age.
-fn excess_heaps(empty: usize) -> usize {
-    empty.saturating_sub(SPARE)
+fn excess_heaps(empty: usize, reserve: usize) -> usize {
+    empty.saturating_sub(SPARE.max((reserve + reserve / 2).div_ceil((HEAP / GRANULE) as usize)))
+}
+
+/// The reserve follows what single frames took lately, up to so much: on a card that is short of memory, on one that has little, and on any other. (Loading
+/// takes hundreds of MiB in one frame, and nobody plays then. Where the card is short Windows puts something away for each heap, which takes longest.)
+const FOLLOWS_TO: [usize; 3] = [(32 << 20) / GRANULE as usize, (48 << 20) / GRANULE as usize, (96 << 20) / GRANULE as usize];
+/// So many frames count together. What one frame took is known for that long at the least, and for twice as long at the most.
+const TOGETHER: u64 = 600;
+
+/// How many granules single frames took out of the free ones.
+#[derive(Default)]
+struct Taken {
+    frame: u64,
+    now: usize,
+    /// The most of one frame, among those that count together with this one and among those before.
+    most: [usize; 2],
+}
+
+impl Taken {
+    /// The frame is this one.
+    fn comes_to(&mut self, frame: u64) {
+        match (frame / TOGETHER).saturating_sub(self.frame / TOGETHER) {
+            0 => {}
+            1 => self.most = [0, self.most[0]],
+            _ => self.most = [0; 2],
+        }
+        if frame != self.frame {
+            (self.frame, self.now) = (frame, 0);
+        }
+    }
+
+    fn one(&mut self, frame: u64) {
+        self.comes_to(frame);
+        self.now += 1;
+        self.most[0] = self.most[0].max(self.now);
+    }
+
+    /// The most one frame took lately, as far as the books are.
+    fn most(&self) -> usize {
+        self.most[0].max(self.most[1])
+    }
+}
+
+/// The reserve when a frame took `most` lately: that and a quarter, but no less than [`LOW`].
+fn reserve_for(most: usize, small: bool, short: bool) -> usize {
+    let [if_short, if_small, otherwise] = FOLLOWS_TO;
+    let to = if short { if_short } else if small { if_small } else { otherwise };
+    (most + most / 4).min(to).max(LOW)
 }
 
 /// A heap by its number.
@@ -216,6 +263,7 @@ struct Backing {
     shown: HashMap<Place, (u32, u32)>,
     /// Tiles with nothing in them: heap and number.
     free: BTreeSet<(u32, u32)>,
+    taken: Taken,
     /// Where each granule's memory lies.
     places: HashMap<u64, (u32, u32)>,
     /// How many hold each granule that somebody holds.
@@ -258,6 +306,13 @@ pub(crate) enum Wants {
     Buffer,
     /// Nobody said what lies there. A buffer may, soon.
     Perhaps,
+}
+
+/// What lies over the end of 64 KiB of the title's memory stays in one block ([`Space::with_what_it_touches`]). `CLANCY_SPACE_ONE_BLOCK=0`: a block has
+/// what was asked for and no more, as before.
+fn in_one_block() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::engine::stays_on("CLANCY_SPACE_ONE_BLOCK"))
 }
 
 /// `CLANCY_NATIVE_RENDER_SPACE=1`: the log has every address that is named without a buffer, and every buffer that lies with others.
@@ -408,6 +463,8 @@ pub(crate) struct Space {
     pub(super) pages_on_card: bool,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
+    /// The reserve follows what frames take ([`Self::reserve`]; `CLANCY_NATIVE_RENDER_RESERVE_FOLLOWS=0`: it is as large as ever).
+    follows: bool,
     called: Condvar,
     /// Where the stretch of second addresses begins (0: there is none).
     second_from: u64,
@@ -680,6 +737,7 @@ impl Space {
                 gone: VecDeque::new(),
                 shown: HashMap::new(),
                 free: BTreeSet::new(),
+                taken: Taken::default(),
                 places: HashMap::new(),
                 held: HashMap::new(),
                 meant: HashMap::new(),
@@ -694,6 +752,8 @@ impl Space {
             // (Tests write into the pages and tell nobody; the one that is about them turns it on.)
             pages_on_card: !cfg!(test) && frames_on_card(copies, std::env::var("CLANCY_NATIVE_RENDER_PAGES_ON_CARD").ok().as_deref()),
             worker: AtomicBool::new(false),
+            // (The tests count heaps; the one that is about this turns it on.)
+            follows: !cfg!(test) && super::stays_on("CLANCY_NATIVE_RENDER_RESERVE_FOLLOWS"),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
             arena: OnceLock::new(),
@@ -1202,20 +1262,73 @@ impl Space {
     /// `asks`: who, for the log.
     fn show_locked(&self, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
         let end = address + len.max(1);
-        let blocks = self.counts.shows.load(Relaxed) as usize;
-        // (Opened already, while the card had memory of its own for these bytes.)
-        if let Some(n) = self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= address && end <= s.to)) {
+        let (low, high, has) = if in_one_block() { self.with_what_it_touches(address, end) } else { (address, end, self.block_with(address, end)) };
+        // (Opened already, maybe while the card had memory of its own for these bytes.)
+        if let Some(n) = has {
+            self.goes_to(n, low, high);
             self.lies_in(n, address, end);
             return Ok(());
         }
+        let blocks = self.counts.shows.load(Relaxed) as usize;
         let cell = self.shown.get(blocks).ok_or("too many blocks of the title's memory")?;
-        let made = self.open(address, end, asks)?;
+        // (Some of what was shown may be gone by now: then only what is asked for.)
+        let made = match self.open(low, high, asks) {
+            Err(_) if (low, high) != (address, end) => {
+                if let Some(n) = self.block_with(address, end) {
+                    self.lies_in(n, address, end);
+                    return Ok(());
+                }
+                self.open(address, end, asks)?
+            }
+            made => made?,
+        };
         let (from, to) = (made.from, made.to);
         let _ = cell.set(made);
         self.counts.shows.fetch_add(1, Relaxed);
         self.counts.shown.fetch_add(to - from, Relaxed);
+        self.goes_to(blocks, low.max(from), high.min(to));
         self.lies_in(blocks, address, end);
         Ok(())
+    }
+
+    /// The first block that has all of these bytes.
+    fn block_with(&self, from: u64, to: u64) -> Option<usize> {
+        let blocks = self.counts.shows.load(Relaxed) as usize;
+        self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= from && to <= s.to))
+    }
+
+    /// The bytes one block must have for these to be shown, and the block that has them already.
+    ///
+    /// A thing may lie over the end of its granule. Where a block opened for another took the granule it begins in, and ends right there, its address led into
+    /// that block and the card read on behind it: some cards were lost by that. So whatever is shown stays in one block with all it was shown with, and a new
+    /// block has every block whose granules it takes. (Most often one block has all of it, and nothing is brought along.)
+    fn with_what_it_touches(&self, address: u64, end: u64) -> (u64, u64, Option<usize>) {
+        let (mut low, mut high) = (address, end);
+        loop {
+            let (mut first, mut one, mut from, mut to) = (None, true, low, high);
+            for g in low / GRANULE..high.div_ceil(GRANULE) {
+                let Some(n) = usize::from(self.shown_at(g) & BLOCK).checked_sub(1) else { continue };
+                let Some(s) = self.shown[n].get() else { continue };
+                one &= *first.get_or_insert(n) == n;
+                (from, to) = (from.min(s.from), to.max(s.to));
+            }
+            match first.filter(|_| one).and_then(|n| Some((n, self.shown[n].get()?))) {
+                Some((n, s)) if s.from <= low && high <= s.to => return (low, high, Some(n)),
+                _ if (from, to) == (low, high) => return (low, high, self.block_with(low, high)),
+                _ => (low, high) = (from, to),
+            }
+        }
+    }
+
+    /// What is shown of these bytes is so in block `n` from now on. Who needs it stays as it was. (The blocks it was in stay open: addresses in them that
+    /// lists have by now lead to the same memory.)
+    fn goes_to(&self, n: usize, from: u64, to: u64) {
+        for g in from / GRANULE..to.div_ceil(GRANULE) {
+            let before = self.shown_at(g);
+            if before & BLOCK != 0 && before & BLOCK != n as u16 + 1 {
+                self.part_of(g / PER).shown_at[(g % PER) as usize].store((n as u16 + 1) | before & !BLOCK, Release);
+            }
+        }
     }
 
     /// These bytes are those of block `n` of the title's memory from now on, but for the granules the card has memory of its own for. As far as
@@ -1455,6 +1568,7 @@ impl Space {
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut b = self.lock();
+        b.taken.comes_to(now);
         while let Some(g) = b.over(now) {
             if let Some(tile) = b.places.remove(&g) {
                 if b.copied.remove(&g) {
@@ -1482,7 +1596,7 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = b.free.len() < self.reserve(&b) || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1492,6 +1606,12 @@ impl Space {
             drop(b);
             self.let_heaps_go(gone);
         }
+    }
+
+    /// How many granules are to be free, so that whoever needs some does not wait until Windows has made a heap. A frame that took more than there were made
+    /// the rest itself, one heap after the other, with the books in its hands. Where one frame takes that much the next such frame is not far.
+    fn reserve(&self, b: &Backing) -> usize {
+        if self.follows { reserve_for(b.taken.most(), card::small(), card::short() || card::no_stock()) } else { LOW }
     }
 
     /// Makes heaps ahead of need and gives those nothing leads to any more back to the card, until the process ends: a heap takes a millisecond
@@ -1512,7 +1632,7 @@ impl Space {
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b, 1), b.free.len() < LOW);
+                let (gone, more) = (self.past(&mut b, 1), b.free.len() < self.reserve(&b));
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1569,6 +1689,7 @@ impl Space {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         // (Counted once: there are thousands of heaps, and hundreds can run empty in one frame.)
         let mut empty = None;
+        let reserve = self.reserve(b);
         while let Some(&(since, n, at)) = b.empty.front()
             && (since + KEPT <= now || card::stock_done_with(at))
         {
@@ -1580,7 +1701,7 @@ impl Space {
                 continue;
             }
             let empty = empty.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).count());
-            if excess_heaps(*empty) == 0 {
+            if excess_heaps(*empty, reserve) == 0 {
                 spared.push(b.heaps[n as usize].emptied(now, n));
                 continue;
             }
@@ -1642,6 +1763,7 @@ impl Space {
                     }
                     // (The first ones first: the heaps behind them run empty.)
                     let tile = b.free.pop_first().ok_or("no tile")?;
+                    b.taken.one(self.frames());
                     b.heaps[tile.0 as usize].used += 1;
                     b.places.insert(g, tile);
                 }
@@ -1663,7 +1785,7 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        if b.free.len() < self.reserve(b) && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
@@ -2165,18 +2287,18 @@ impl Space {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let mib = |v: &AtomicU64| v.load(Relaxed) >> 20;
-        let (for_good, (dealt, empty, half)) = {
+        let (for_good, (dealt, empty, half), [reserve, most]) = {
             let b = self.lock();
             let of = b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty());
             let heaps = of.fold((0, 0, 0), |(n, empty, half), t| {
                 let used = u64::from(t.used) * GRANULE;
                 (n + (HEAP >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < HEAP / 2))
             });
-            (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
+            (b.meant.values().filter(|m| m.named.is_some()).count(), heaps, [self.reserve(&b), b.taken.most()].map(|granules| granules as u64 * GRANULE >> 20))
         };
         format!(
             "space: {} MiB behind addresses, {} MiB in heaps ({dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead, {} \
-             when needed at once; at most {}; {} went back; {} mappings, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
+             when needed at once, with {reserve} MiB to be free now and {most} MiB taken by one frame lately; at most {}; {} went back; {} mappings, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
             (c.backed.load(Relaxed) - c.given_back.load(Relaxed)) >> 20,
             mib(&c.heaps),
             c.ahead.load(Relaxed),
@@ -2776,11 +2898,12 @@ mod tests {
         }
         assert_eq!(unused, 32 * (HEAP - GRANULE));
         assert_eq!(LOW as u64 * GRANULE, 32 << 20);
-        let returned = excess_heaps(empty);
-        assert_eq!(excess_heaps(empty - returned), 0);
-        assert_eq!(excess_heaps(empty - returned + 1), 1);
+        let returned = excess_heaps(empty, LOW);
+        assert_eq!(excess_heaps(empty - returned, LOW), 0);
+        assert_eq!(excess_heaps(empty - returned + 1, LOW), 1);
         assert_eq!(returned as u64 * HEAP, 80 << 20);
         assert_eq!((empty - returned) as u64 * HEAP, 48 << 20);
+        assert_eq!([excess_heaps(2 * SPARE, 2 * LOW), excess_heaps(2 * SPARE + 1, 2 * LOW)], [0, 1], "more where frames take more");
     }
 
     #[test]
@@ -2904,6 +3027,56 @@ mod tests {
         println!("{}", space.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn the_most_a_frame_took_is_known_for_a_while() {
+        let mut t = Taken::default();
+        (0..5).for_each(|_| t.one(7));
+        (0..3).for_each(|_| t.one(8));
+        assert_eq!(t.most(), 5);
+        // For as many frames as count together at the least, whenever it was in them, and gone after twice as many.
+        t.one(TOGETHER - 1);
+        t.comes_to(2 * TOGETHER - 1);
+        assert_eq!(t.most(), 5);
+        t.one(2 * TOGETHER - 1);
+        t.comes_to(2 * TOGETHER);
+        assert_eq!(t.most(), 1);
+        t.comes_to(5 * TOGETHER);
+        assert_eq!(t.most(), 0);
+        let [short, small, large] = FOLLOWS_TO;
+        assert_eq!([0, LOW, 1 << 20].map(|most| reserve_for(most, false, false)), [LOW, LOW + LOW / 4, large]);
+        assert_eq!([0, 1 << 20].map(|most| reserve_for(most, true, false)), [LOW, small]);
+        assert_eq!([(0, true), (1 << 20, true), (1 << 20, false)].map(|(most, is_small)| reserve_for(most, is_small, true)), [LOW, short, short]);
+        assert!(short >= LOW, "never less than without this");
+    }
+
+    /// What one frame took is there for the next that takes as much: nobody makes heaps in the middle of it.
+    #[test]
+    fn the_reserve_follows_what_a_frame_took() {
+        let Some(gpu) = Gpu::get() else { return };
+        if card::small() || card::short() || card::no_stock() {
+            return;
+        }
+        for follows in [false, true] {
+            let mut space = Space::new(&gpu.device).expect("the space");
+            space.follows = follows;
+            space.worker.store(true, Release);
+            let at_once = || space.counts.at_once.load(Relaxed);
+            let work = || while space.round(false).expect("a round") {};
+            work();
+            let takes = 2 * LOW as u64 * GRANULE;
+            space.hold(3 << 30, takes).expect("held");
+            let first = at_once();
+            assert_eq!(first, takes.div_ceil(HEAP) - (LOW as u64 * GRANULE).div_ceil(HEAP));
+            space.frame();
+            work();
+            space.hold(4 << 30, takes).expect("held");
+            assert_eq!(at_once() - first, if follows { 0 } else { first }, "{follows}");
+            // Once no frame takes that much any more it goes back to what it was.
+            (0..2 * TOGETHER + 1).for_each(|_| space.frame());
+            assert_eq!(space.reserve(&space.lock()), LOW);
+        }
     }
 
     #[test]
@@ -3266,6 +3439,44 @@ mod tests {
         });
         println!("freed at try {freed:?}");
         assert!(freed.is_some(), "not freed");
+    }
+
+    /// Things that lie over the end of a granule, each opened by its address after another: every one of them keeps a block it lies in as a whole. (The fourth
+    /// takes the granule in the middle from the second, which began in a block that ended before it did.)
+    #[test]
+    fn what_lies_over_two_granules_stays_in_one_block() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        const AT: u64 = 0x5_2100_0000;
+        // SAFETY: new memory of the test's, at addresses nobody has.
+        let there = unsafe { VirtualAlloc(Some(AT as *const _), 16 * GRANULE as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_eq!(there, AT, "the test's addresses are free");
+        let bytes = bytes_of(3, 16 * GRANULE as u32);
+        // SAFETY: inside of it.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), AT as *mut u8, bytes.len()) };
+        let whole = |(from, len): (u64, u64)| {
+            let (buffer, place) = space.place(AT + from).expect("a place");
+            space.backed(AT + from, len) && space.room(AT + from) >= len && gpu.read_buffer(buffer, place, len) == bytes[from as usize..][..len as usize]
+        };
+        assert_eq!(space.show(AT + 0x2_5c40, 7804, Wants::Always("a ray structure's input")), Ok(true));
+        let held = [(0x2_7300, 14576), (0x1_d140, 21792), (0x2_de50, 10560), (0x1_4030, 37136), (0x2_abf0, 12896), (0, 81968), (0x2_2660, 19616)];
+        for (n, &(from, len)) in held.iter().enumerate() {
+            assert_eq!(space.hold(AT + from, len), Ok(false), "{n}");
+            // (None of those before is cut short by the next.)
+            for &one in &held[..=n] {
+                assert!(whole(one), "{:#x} after {from:#x}", one.0);
+            }
+        }
+        assert!(whole((0x2_5c40, 7804)));
+        // One more inside takes none of them out of it either.
+        assert_eq!(space.show(AT + 0x2_0010, 64, Wants::Always("a test")), Ok(true));
+        assert!(held.into_iter().all(whole));
+        // What lies apart from them has a block of its own, and they stay where they are.
+        let (va, blocks) = (space.va(AT + 0x1_d140), space.counts.shows.load(Relaxed));
+        assert_eq!(space.show(AT + 9 * GRANULE, 64, Wants::Always("a test")), Ok(true));
+        assert_eq!((space.va(AT + 0x1_d140), space.counts.shows.load(Relaxed)), (va, blocks + 1));
+        assert!(!space.is_shown(AT + 5 * GRANULE));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// Triangles for a ray structure in streamed memory whose buffer is gone: opened in place, that page stayed the title's for good, and of the next

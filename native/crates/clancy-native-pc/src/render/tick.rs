@@ -80,8 +80,31 @@ fn slow_cores() -> u64 {
     *CORES.get_or_init(|| slow(&cores()))
 }
 
+const LOGICAL: usize = 12;
+const FAST_CORES: usize = 6;
+
+/// Whether the processor has room for one thread more that the frame waits for: 12 logical processors, and six cores of its fastest kind.
+pub(crate) fn has_room() -> bool {
+    let (mut ours, mut all) = (0, 0);
+    // SAFETY: a question about this process. (A player may hold the game to some of the processors.)
+    let asked = unsafe { windows_sys::Win32::System::Threading::GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } != 0;
+    let sets = sets();
+    (!asked || ours == 0 || ours.count_ones() as usize >= LOGICAL) && room(&sets)
+}
+
+fn room(sets: &[(u8, u8, u8)]) -> bool {
+    let fastest = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    let fast: std::collections::BTreeSet<u8> = sets.iter().filter(|c| c.1 == fastest).map(|c| c.2).collect();
+    sets.len() >= LOGICAL && fast.len() >= FAST_CORES
+}
+
 /// Number and class of each (the higher the faster).
 fn cores() -> Vec<(u8, u8)> {
+    sets().into_iter().map(|(number, class, _)| (number, class)).collect()
+}
+
+/// The same with the number of the core each is a thread of.
+fn sets() -> Vec<(u8, u8, u8)> {
     let mut bytes = 0;
     // SAFETY: a question for the size, then one with room for as much; the entries say how long they are.
     unsafe {
@@ -95,7 +118,7 @@ fn cores() -> Vec<(u8, u8)> {
             let one = room.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>().read_unaligned();
             let set = one.Anonymous.CpuSet;
             if one.Type == 0 && set.Group == 0 {
-                all.push((set.LogicalProcessorIndex, set.EfficiencyClass));
+                all.push((set.LogicalProcessorIndex, set.EfficiencyClass, set.CoreIndex));
             }
             at += (one.Size as usize).max(1);
         }
@@ -157,6 +180,15 @@ pub(super) fn line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_processor_has_room_with_twelve_threads_and_six_fast_cores() {
+        let of = |fast: u8, threads: u8, slow: u8| -> Vec<(u8, u8, u8)> {
+            let fast_ones = (0..fast * threads).map(|n| (n, 1, n / threads));
+            fast_ones.chain((0..slow).map(|n| (fast * threads + n, 0, fast * threads + n))).collect()
+        };
+        assert_eq!([(6, 2, 0), (8, 2, 0), (6, 1, 8), (4, 2, 8), (8, 1, 0), (6, 1, 0), (0, 1, 0)].map(|(fast, threads, slow)| room(&of(fast, threads, slow))), [true, true, true, false, false, false, false]);
+    }
 
     #[test]
     fn a_thread_that_works_and_one_that_waits_are_told_apart() {

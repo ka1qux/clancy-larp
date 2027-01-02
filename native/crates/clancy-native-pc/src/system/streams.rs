@@ -215,11 +215,18 @@ extern "system" fn hand_in(_device: usize, this: *mut Stream) -> u64 {
     1
 }
 
+fn late_reads_count() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::engine::stays_on("CLANCY_STREAM_LATE_READS"))
+}
+
 /// Whether everything handed in is there. (The stream can take new reads then, but it counts as handed in until somebody waits for it.)
 extern "system" fn done(_device: usize, this: *mut Stream) -> u8 {
     // SAFETY: the engine's stream.
     let stream = unsafe { stream(this) };
-    if !stream.handed_in || !stream.left.none() {
+    // (One that is through counts as handed in until somebody waits for it. Reads added since are not in `left` yet: to start over here would throw them away
+    // before they are handed in, and what waits for them never gets them. `CLANCY_STREAM_LATE_READS=0`: as before.)
+    if !stream.handed_in || !stream.left.none() || (!stream.new.is_empty() && late_reads_count()) {
         return 0;
     }
     stream.reset();

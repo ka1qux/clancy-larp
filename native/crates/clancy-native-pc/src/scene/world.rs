@@ -78,6 +78,34 @@ pub(super) trait World {
         Ok(())
     }
     fn title_cameras(&self) {}
+    /// Asks for a car of the title's there, with the player in it.
+    fn ask_car(&self, _at: [f32; 3], _radians: f32) -> Result<(), String> {
+        Ok(())
+    }
+    /// The car asked for is not wanted any more.
+    fn no_car(&self) {}
+    /// The car asked for, once it is there, or what said no. (An entity has the two cells a ped has, and `coords` and `invincible` take it too.)
+    fn car_made(&self) -> Option<Result<Ped, String>> {
+        None
+    }
+    /// Puts the ped on the driver's seat.
+    fn seat(&self, _ped: Ped, _car: Ped) {}
+    /// What the ped sits in; nought for nothing.
+    fn rides(&self, _ped: Ped) -> Ped {
+        [0; 2]
+    }
+    /// The ped is out of its vehicle at once.
+    fn get_out(&self, _ped: Ped) {}
+    /// Whether the car meets what is in its way, and the ground.
+    fn meets(&self, _car: Ped, _on: bool) {}
+    /// The car goes so fast from now on, in metres a second, and does not turn.
+    fn velocity(&self, _car: Ped, _v: [f32; 3]) {}
+    /// The car is the title's again, to keep or to take away.
+    fn release(&self, _car: Ped) {}
+    /// Whether the title takes the player for one who rides, and how fast, by its own reading.
+    fn speed_read(&self) -> Option<(bool, f32)> {
+        None
+    }
 }
 
 /// How far the picture's camera is from the player, in metres.
@@ -208,12 +236,53 @@ impl World for Natives<'_> {
     fn title_cameras(&self) {
         camera::end();
     }
+    /// As the trainer makes one, by the title's own spawn: the title's script native for it wants a script that knows its kind of task, and none was
+    /// found to run in the open world.
+    fn ask_car(&self, at: [f32; 3], radians: f32) -> Result<(), String> {
+        /// A small car.
+        const CAR: &str = "blista2";
+        let cars = crate::trainer::VEHICLE_CLASSES.iter().flat_map(|class| class.vehicles);
+        let key = cars.clone().find(|car| car.1 == CAR).map(|car| car.2).ok_or("the trainer has no such car")?;
+        crate::trainer::car_at(key, at, radians)
+    }
+    fn no_car(&self) {
+        crate::trainer::car_off();
+    }
+    fn car_made(&self) -> Option<Result<Ped, String>> {
+        crate::trainer::car_there()
+    }
+    /// The ped, the vehicle, the seat (-1 is the driver's).
+    fn seat(&self, ped: Ped, car: Ped) {
+        self.call(Native::SetPedIntoVehicle, &mut cells(&[ped[0], ped[1], car[0], car[1], u64::from(u32::MAX)]), 5, 0);
+    }
+    fn rides(&self, ped: Ped) -> Ped {
+        let r = self.call(Native::GetVehiclePedIsUsing, &mut cells(&[ped[0], ped[1], 0]), 3, 2);
+        [r.0[0], r.0[1]]
+    }
+    fn get_out(&self, ped: Ped) {
+        self.call(Native::ClearPedTasksImmediately, &mut cells(&[ped[0], ped[1], 0, 0]), 4, 0);
+    }
+    /// The second flag keeps a vehicle's physics at work while it meets nothing; without it nothing would move it.
+    fn meets(&self, car: Ped, on: bool) {
+        self.call(Native::SetEntityCollision, &mut cells(&[car[0], car[1], u64::from(on), 1, u64::from(on)]), 5, 0);
+    }
+    fn velocity(&self, car: Ped, v: [f32; 3]) {
+        let v = vector(v);
+        self.call(Native::SetEntityVelocity, &mut cells(&[car[0], car[1], v[0], v[1]]), 4, 0);
+        self.call(Native::SetEntityAngularVelocity, &mut cells(&[car[0], car[1], 0, 0]), 4, 0);
+    }
+    /// It takes the address of the vehicle's two cells.
+    fn release(&self, mut car: Ped) {
+        self.call(Native::SetEntityAsNoLongerNeeded, &mut cells(&[(&raw mut car) as u64]), 1, 0);
+    }
+    fn speed_read(&self) -> Option<(bool, f32)> {
+        Some(self.speed_read())
+    }
 }
 
 /// A world for tests: the player stands where the last teleport put it, the
 /// title's count of hidings is kept, and every ask is written down.
 #[cfg(test)]
-#[derive(Default)]
 pub(super) struct Fake {
     pub(super) at: std::cell::Cell<[f32; 3]>,
     pub(super) did: std::cell::RefCell<Vec<String>>,
@@ -230,6 +299,41 @@ pub(super) struct Fake {
     pub(super) no_camera: std::cell::Cell<bool>,
     /// The steps the player took, `true` forward. (Not in `did`: it happens every few seconds of any scene.)
     pub(super) steps: std::cell::RefCell<Vec<bool>>,
+    /// What becomes of a car asked for: there at once; never; or refused.
+    pub(super) car: std::cell::Cell<Option<Result<(), &'static str>>>,
+    /// What the player sits in; how fast it goes.
+    pub(super) rides: std::cell::Cell<Ped>,
+    pub(super) goes: std::cell::Cell<[f32; 3]>,
+}
+
+#[cfg(test)]
+impl Default for Fake {
+    fn default() -> Fake {
+        Fake {
+            at: Default::default(),
+            did: Default::default(),
+            hidings: Default::default(),
+            camera: Default::default(),
+            presses: Default::default(),
+            follows_after: Default::default(),
+            idle: Default::default(),
+            saves: Default::default(),
+            no_camera: Default::default(),
+            steps: Default::default(),
+            car: std::cell::Cell::new(Some(Ok(()))),
+            rides: Default::default(),
+            goes: Default::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Fake {
+    /// The world goes on for so many seconds: a car goes where it goes.
+    pub(super) fn passes(&self, seconds: f32) {
+        let (at, v) = (self.at.get(), self.goes.get());
+        self.at.set(std::array::from_fn(|i| at[i] + v[i] * seconds));
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +405,38 @@ impl World for Fake {
     }
     fn no_population(&self) {
         self.did.borrow_mut().push("no population".into());
+    }
+    fn ask_car(&self, at: [f32; 3], _radians: f32) -> Result<(), String> {
+        self.did.borrow_mut().push(format!("car at {} {}", at[0], at[1]));
+        Ok(())
+    }
+    fn no_car(&self) {
+        self.did.borrow_mut().push("no car".into());
+    }
+    fn car_made(&self) -> Option<Result<Ped, String>> {
+        Some(self.car.get()?.map(|()| [7, 0]).map_err(Into::into))
+    }
+    fn seat(&self, _ped: Ped, car: Ped) {
+        self.rides.set(car);
+    }
+    fn rides(&self, _ped: Ped) -> Ped {
+        self.rides.get()
+    }
+    fn get_out(&self, _ped: Ped) {
+        self.did.borrow_mut().push("get out".into());
+        self.rides.set([0; 2]);
+    }
+    fn meets(&self, _car: Ped, on: bool) {
+        self.did.borrow_mut().push(format!("meets {on}"));
+    }
+    fn velocity(&self, _car: Ped, v: [f32; 3]) {
+        self.goes.set(v);
+    }
+    fn release(&self, _car: Ped) {
+        self.did.borrow_mut().push("release".into());
+    }
+    fn speed_read(&self) -> Option<(bool, f32)> {
+        Some((self.rides.get() != [0; 2], self.goes.get().iter().map(|v| v * v).sum::<f32>().sqrt()))
     }
 }
 

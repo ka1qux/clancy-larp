@@ -403,7 +403,20 @@ fn mark(way: &Way, frame: u64, kind: Kind) {
     COUNTS[5].fetch_add((answer != 0).into(), Relaxed);
 }
 
-fn tick_begins() {
+/// Whether somebody else holds the ticks already, and would be in the way of who holds them for the limit: our own reckoning for the card (`OURS`), or Intel's
+/// latency library. `driver`: the mode is on and goes to the driver itself.
+const fn held_elsewhere(given: u8, driver: bool, intel: bool) -> bool {
+    driver && given & OURS != 0 || intel
+}
+
+/// Whether Streamline's sleep is left out at this tick: the limit held it already (`capped`), so the card was ready before that. Where it makes pictures
+/// (`makes`) its sleep paces them, and stays.
+const fn held_already(capped: bool, makes: bool) -> bool {
+    capped && !makes
+}
+
+/// `capped`: the limit of frames a second has held this tick ([`super::before_input`]).
+fn tick_begins(capped: bool) {
     let Some(way) = api() else { return };
     let began = Instant::now();
     let (answer, frame) = match &way {
@@ -414,7 +427,7 @@ fn tick_begins() {
         // (Its sleep is told which frame it is for.)
         Way::Streamline => {
             let frame = number();
-            (streamline::reflex_sleep(frame), frame)
+            (if held_already(capped, streamline::needs_reflex()) { 0 } else { streamline::reflex_sleep(frame) }, frame)
         }
         Way::Driver(_) if ours() => {
             let frame = number();
@@ -529,8 +542,10 @@ extern "system" fn ticking(state: usize) -> usize {
         (_, true) => super::antilag::Between::Ours,
         _ => super::antilag::Between::Nobody,
     };
+    let driver = ACTIVE.load(Relaxed) && !BY_STREAMLINE.load(Relaxed);
+    let capped = !super::before_input::waits(held_elsewhere(GIVEN.load(Relaxed), driver, RESTS.load(Relaxed))).is_zero();
     super::antilag::before_a_tick(between);
-    tick_begins();
+    tick_begins(capped);
     let done = super::tick::timed(|| original(state));
     tick_ends();
     done
@@ -573,7 +588,7 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks) {
 /// A tick as the engine has them, whose frame begins to be drawn if `drawn`.
 #[cfg(test)]
 pub(super) fn a_tick(drawn: bool) {
-    tick_begins();
+    tick_begins(false);
     frame_built();
     tick_ends();
     let built = BUILT.swap(0, Relaxed);
@@ -586,6 +601,14 @@ pub(super) fn a_tick(drawn: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tick_is_held_for_the_limit_by_one_alone() {
+        assert!(held_elsewhere(BOOST | OURS, true, false) && held_elsewhere(OFF, false, true));
+        // The driver is told of no limit, and what was given before the mode went off or through Streamline does not count.
+        assert!(!held_elsewhere(ON, true, false) && !held_elsewhere(ON | OURS, false, false));
+        assert_eq!([(true, false), (true, true), (false, false)].map(|(capped, makes)| held_already(capped, makes)), [true, false, false]);
+    }
 
     #[test]
     fn the_setting_has_three_values_and_is_on_by_itself() {

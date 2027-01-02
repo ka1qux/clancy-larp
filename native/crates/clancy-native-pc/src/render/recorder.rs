@@ -40,6 +40,7 @@ use super::programs::{InTurn, Program, Programs};
 use super::rays::Rays;
 use super::rest::{self, Rest};
 use super::rr;
+use super::rr::shadows::{Chains, Does};
 use super::runaway;
 use super::records::{Says, Words};
 use super::resources::{self, Name, What};
@@ -208,7 +209,7 @@ pub(crate) struct Renderer {
     signatures: [ID3D12CommandSignature; 4],
     nothing: Mapped,
     pub(crate) kept: Kept,
-    pub(crate) rays: Rays,
+    pub(crate) rays: Arc<Rays>,
     estimate: Estimate,
     pub(crate) counts: Counts,
     /// Entries of ready tables the engine has written.
@@ -327,6 +328,14 @@ impl Renderer {
                 }
             })
         }));
+        let rays = Arc::new(Rays::new(device, space.mapper())?);
+        views.scenes_of(rays.clone());
+        let of = Arc::downgrade(&views);
+        rays.on_end_of_a_top(Box::new(move || {
+            if let Some(views) = of.upgrade() {
+                views.scenes_now();
+            }
+        }));
         Ok(Renderer {
             signatures: [
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?,
@@ -337,7 +346,7 @@ impl Renderer {
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: nothing(device)?,
             kept: Kept::new(space.clone()),
-            rays: Rays::new(device, space.mapper())?,
+            rays,
             estimate: Estimate::default(),
             uploads: Uploads::new(device),
             queries: Queries::default(),
@@ -467,6 +476,7 @@ impl Renderer {
         self.textures.frame();
         self.views.frame();
         self.rays.frame();
+        self.views.scenes_now();
     }
 
     pub(crate) fn line(&self) -> String {
@@ -517,6 +527,17 @@ impl Renderer {
 /// How long a draw waits for a pipeline's object that another thread is making. (One takes well under a millisecond. The engine's list may be long.)
 const LONGEST_FOR_ANOTHER: Duration = Duration::from_millis(5);
 
+/// Whether the objects a table names are asked for before the first of them is looked at ([`Recorder::table`]).
+/// `CLANCY_NATIVE_RENDER_TABLES_AHEAD=0`: they are not.
+static TABLES_AHEAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| super::stays_on("CLANCY_NATIVE_RENDER_TABLES_AHEAD"));
+
+/// The memory at `at` is read soon. (Only a hint for the processor: no address is wrong.)
+#[inline]
+fn read_soon(at: usize) {
+    // SAFETY: it reads nothing.
+    unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(at as *const i8) };
+}
+
 /// Waits until `there` or for so long; whether it is there.
 fn soon(longest: Duration, there: impl Fn() -> bool) -> bool {
     let began = Instant::now();
@@ -555,9 +576,42 @@ fn waits_for_windows(pixel: Option<u64>, work: Work) -> bool {
 const EXPOSURE_SUMS: u64 = 0x214c_ae4f_6e1e_f745;
 
 /// Whether that is this program. The dispatch in front of it empties the histogram it fills, and the engine says no wait between the two: a card that runs
-/// both at once empties it behind the sums, and the picture turns white.
+/// both at once empties it behind the sums, and the picture turns white. The one behind it makes the average of them, with no wait said either: a card that
+/// runs those two at once takes it from sums that are not done.
 fn sums_exposure(program: Option<u64>) -> bool {
     program == Some(EXPOSURE_SUMS)
+}
+
+/// Empties the lists of what the card is to draw, and how much of it, before programs of the engine's fill them anew.
+const EMPTIES_LISTS: u64 = 0x9146_291b_38ea_9ce1;
+
+/// Whether that is this program. The same few buffers hold the lists of one pass after the other, and the engine does not always say that the draws in
+/// front read them to the end first: a card that runs both at once draws from lists that are being emptied. (Six records of an RX 7600 that stopped have
+/// this dispatch begun beside mesh draws that never end.) `CLANCY_NATIVE_LISTS_WAIT=0`: only the engine's own waits.
+fn empties_lists(program: Option<u64>) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    program == Some(EMPTIES_LISTS) && !*OFF.get_or_init(|| std::env::var("CLANCY_NATIVE_LISTS_WAIT").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Counts that wait: the log says how often the engine said none.
+fn emptied() {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Relaxed) + 1;
+    if times.is_power_of_two() && times >= 64 {
+        tracing::info!("PC renderer: lists of draws were emptied with no wait of the engine's behind the draws that read them: {times} times so far, and waited each time");
+    }
+}
+
+/// So many draws of mesh programs may be under way on a card at once, and no more: the next one waits for all before it. Nought, unasked: as many as come.
+/// To try on an RX 7600 that stops, whose records end at one mesh program or another and never at the same. It costs too many frames to be on for
+/// everybody: a fifth of them at 16, an eighth at 32 (RX 7800 XT). `CLANCY_NATIVE_MESH_AT_ONCE` is the number.
+fn meshes_at_once() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| meshes_for(std::env::var("CLANCY_NATIVE_MESH_AT_ONCE").ok().as_deref()))
+}
+
+fn meshes_for(asked: Option<&str>) -> u32 {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
 }
 
 /// How long a copy of `size` bytes of constants is that a program reads up to byte `end` (0: it needs none).
@@ -694,6 +748,8 @@ struct Fixed {
 
 /// See the module.
 pub(crate) struct Recorder {
+    /// See [`TABLES_AHEAD`].
+    tables_ahead: bool,
     r: Arc<Renderer>,
     ctx: usize,
     /// The engine's block of the context's queue.
@@ -709,6 +765,10 @@ pub(crate) struct Recorder {
     calls: u32,
     /// How many draws of it are of a program some of whose draws wait ([`InTurn::Some`]).
     in_turn: u32,
+    /// Draws that read what the card made for them may still be at it: none of the list's waits came since ([`empties_lists`]).
+    reading: bool,
+    /// Draws of mesh programs since the list's last wait for everything ([`meshes_at_once`]).
+    meshes: u32,
     inbox: Arc<Inbox>,
     /// Room for what [`Self::barriers`] reads: empty between its calls.
     said: Vec<Said>,
@@ -750,6 +810,8 @@ pub(crate) struct Recorder {
     ring: (u64, u32),
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
+    /// How the sun's and the lamps' shadows go in this segment.
+    shadows: Chains,
     /// The picture the engine lays the light under skin over right now ([`rr`]).
     pub(super) skin: Option<Arc<Tex>>,
     /// A draw's own buffer view decoded by [`Self::look_up`], for [`Self::slot_of`] to write without decoding the record again.
@@ -782,6 +844,10 @@ mod transfer;
 use transfer::{Asking, Queries, Uploads};
 #[path = "structures.rs"]
 mod structures;
+#[path = "lamp_scenes.rs"]
+mod lamp_scenes;
+#[path = "painted.rs"]
+pub(crate) mod painted;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
 use estimate::{Estimate, Role};
@@ -790,6 +856,7 @@ impl Recorder {
     /// `compute_queue`: the context records for a compute queue.
     pub(crate) fn new(r: Arc<Renderer>, ctx: usize, compute_queue: bool, inbox: Arc<Inbox>) -> Result<Recorder, String> {
         Ok(Recorder {
+            tables_ahead: *TABLES_AHEAD,
             targets: Targets::new(&r.device)?,
             r,
             ctx,
@@ -801,6 +868,8 @@ impl Recorder {
             number: 0,
             calls: 0,
             in_turn: 0,
+            reading: true,
+            meshes: 0,
             inbox,
             said: Vec::new(),
             worked: false,
@@ -827,6 +896,7 @@ impl Recorder {
             piece: (0, PIECE),
             ring: (0, BLOCK),
             bench: None,
+            shadows: Chains::default(),
             skin: None,
             last_view: None,
             word_scratch: Vec::new(),
@@ -865,6 +935,10 @@ impl Recorder {
     fn emit_for(&mut self, list: &ID3D12GraphicsCommandList7, made: &Made) {
         let waited = self.tracker.waits_for_all();
         self.tracker.emit(list);
+        self.reading &= !waited;
+        if waited {
+            self.meshes = 0;
+        }
         if let Some(open) = &mut self.open {
             stood::goes_on(open, made.marked(open), waited);
         }
@@ -979,6 +1053,9 @@ impl Recorder {
         self.worked = false;
         self.calls = 0;
         self.in_turn = 0;
+        // (The list before this one may end with such draws.)
+        self.reading = true;
+        self.meshes = 0;
         self.sets = Default::default();
         self.fixed = Fixed::default();
         self.vertices.clear();
@@ -1089,6 +1166,7 @@ impl Recorder {
     pub(crate) fn segment(&mut self) {
         self.end();
         self.tracker.segment();
+        self.shadows.anew();
         // (Between two segments a recorder keeps no texture alive.)
         self.bound.clear();
         self.skin = None;
@@ -1250,8 +1328,16 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            if let Some(constants) = self.program.as_ref().and_then(|(_, program)| program.paints) {
+                self.pictures_come(constants);
+            }
             let in_turn = self.program.as_ref().map_or(InTurn::No, |(_, program)| program.in_turn).waits(&mut self.in_turn);
             if in_turn || waits_for_windows(self.hashes()[2], work) || waits_for_blocks(self.hashes(), false) {
+                self.tracker.memory();
+            }
+            let most = meshes_at_once();
+            let counts = most != 0 && self.program.as_ref().is_some_and(|(_, program)| program.has_mesh());
+            if counts && self.meshes >= most {
                 self.tracker.memory();
             }
             if self.tracker.waits() || crash::on() && matches!(work, Work::Indirect { .. }) {
@@ -1259,6 +1345,7 @@ impl Recorder {
                 self.no_draw_next();
             }
             self.emit_for(&list, made);
+            self.meshes += u32::from(counts);
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             if let Work::Indirect { .. } = work {
@@ -1266,6 +1353,20 @@ impl Recorder {
             } else {
                 self.rest.on(&list);
             }
+            if crash::on()
+                && let Some(open) = &mut self.open
+            {
+                match work {
+                    Work::Groups { count } => crash::counts(open, format_args!("of {count} groups")),
+                    Work::Vertices { count, instances, .. } | Work::Indices { count, instances, .. } => crash::counts(open, format_args!("of {count} x {instances}")),
+                    Work::Indirect { .. } => {}
+                }
+            }
+            if let Work::Groups { count: many @ 65_536.. } = work {
+                // (Direct3D says nothing of what a card does with more.)
+                self.r.why_of("a draw of more groups than a card has to take", || format!("{many} groups with {}", made.past()));
+            }
+            self.reading |= matches!(work, Work::Groups { .. } | Work::Indirect { .. });
             let began = slow::begins();
             match work {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
@@ -1296,8 +1397,6 @@ impl Recorder {
             self.tally.draws += 1;
             if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);
-            } else if super::rayregen::tracking() {
-                self.tell_of_the_camera(Pipe::Graphics);
             }
             if role == Some(Role::MirrorColours) {
                 self.note_mirror(&made.plan);
@@ -1329,6 +1428,19 @@ impl Recorder {
             let record = self.cell(usize::from(pipe != Pipe::Graphics), i, entry).record;
             if record == 0 { None } else { self.r.views.bytes_shown(record) }
         }
+    }
+
+    /// The persistent place whose view such an entry shows.
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    pub(super) unsafe fn place_said(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<u32> {
+        // SAFETY: the caller's.
+        let record = unsafe {
+            let i = pipe.roots(self.ctx)?.table_at(slot)?;
+            self.cell(usize::from(pipe != Pipe::Graphics), i, entry).record
+        };
+        self.persistent(record).map(|place| self.r.views.of(place))
     }
 
     /// The structure for rays such an entry names (the card's address).
@@ -1403,6 +1515,20 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            let made = if rr::shadows::are_on()
+                && let Some(hash) = self.hashes()[0]
+            {
+                match self.shadows.does(hash, &r.programs, r.space.frames()) {
+                    Does::AsBefore => made,
+                    Does::Nothing => {
+                        self.write_down(pipe, "LEFT OUT (raw shadows)", None, None, None);
+                        return;
+                    }
+                    Does::Raw(raw) => raw,
+                }
+            } else {
+                made
+            };
             let list = self.list();
             if clock::running().is_some() || crash::on() {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
@@ -1415,6 +1541,13 @@ impl Recorder {
             }
             if sums_exposure(self.hashes()[0]) || waits_for_blocks(self.hashes(), true) {
                 self.tracker.memory();
+            }
+            if self.reading && empties_lists(self.hashes()[0]) && !self.tracker.waits_for_all() {
+                emptied();
+                self.tracker.memory();
+            }
+            if lamp_scenes::looks() {
+                self.look_at_lamps();
             }
             self.emit_for(&list, made);
             let role = self.role();
@@ -1458,12 +1591,17 @@ impl Recorder {
             if listing::watches() {
                 self.tell_of_writes(pipe, made, &format!("{groups:?} {indirect:x?}"));
             }
+            if sums_exposure(self.hashes()[0]) {
+                // (Goes out before the next work, the average.)
+                self.tracker.memory();
+            }
             self.worked = true;
             self.tally.dispatches += 1;
             if rr::makes() {
                 self.tell_of_rays(pipe);
-            } else if super::rayregen::tracking() {
-                self.tell_of_the_camera(pipe);
+            }
+            if super::pt::is_on() {
+                super::pt::tell(self, pipe);
             }
             if let Some(role) = role {
                 self.follow(&list, pipe, &made.plan, role);
@@ -1471,6 +1609,8 @@ impl Recorder {
             if rr::makes() {
                 self.even_out(pipe);
                 self.own_rays(pipe);
+            } else if super::rayregen::tracking() {
+                self.regenerate(pipe);
             }
             self.smooth(pipe);
         }
@@ -1751,7 +1891,7 @@ impl Recorder {
                 soon(LONGEST_FOR_ANOTHER, || get::<i8>(object + 0x1d) < 0);
             }
             let p = self.program_of(get::<usize>(object + 0x38))?;
-            let quad = engine::quad_pixels(ctx!(self, at::QUAD_MASK), p.samples, p.sample_mask);
+            let quad = super::whole::pixels(engine::quad_pixels(ctx!(self, at::QUAD_MASK), p.samples, p.sample_mask));
             if quad == Some(0) {
                 r.counts.masked.fetch_add(1, Relaxed);
                 return None;
@@ -2035,6 +2175,16 @@ impl Recorder {
             t.cells.resize(size as usize, EMPTY);
             if ready != 0 {
                 return;
+            }
+            // The objects lie about in the engine's memory, others for nearly every draw, and where one's record is stands in it: all of them are asked for
+            // first, so that the waits for them overlap. (Bytes that still go to the card get another object below: then this asked in vain.)
+            if self.tables_ahead {
+                let (counts, mut lines) = layout.lines();
+                for (count, (bound, record)) in counts.into_iter().zip(engine::BOUND) {
+                    for line in lines.by_ref().take(count) {
+                        read_soon(get::<usize>(self.ctx + bound + 8 * line.slot).wrapping_add(record));
+                    }
+                }
             }
             let (counts, mut lines) = layout.lines();
             for (kind, count) in counts.into_iter().enumerate() {

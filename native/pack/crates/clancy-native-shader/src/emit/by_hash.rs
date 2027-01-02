@@ -56,33 +56,47 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
-/// Power cables: a cable keeps all of its pixels.
+/// Power cables: no noise takes pixels from a cable; far away it gets thinner.
 ///
 /// The title draws a thin cable up to half again as wide as it is, and says how much of that is cable. The pixels of the main picture then go by a noise
 /// that is another in every frame, as many as are too many, and the title's own filter over the frames makes a thin line of what is left. An upscaler
-/// gets loose pixels in place of a line, and makes a frayed rope of them. Here no pixel goes. The width stays the title's: without what it adds a near
-/// cable came out thinner than the title's picture has it, with a broken dark line along its lit side. There are two kinds, one of straight pieces and
-/// one the card rounds, each with its pixel program. The passes for shadows, mirrors and see-through cables are the title's: no noise takes pixels there.
+/// gets loose pixels in place of a line, and makes a frayed rope of them. Here a pixel's distance from the cable's middle stands in the noise's place,
+/// and the title's own compare takes those beyond `s + s^2` pixels, `s` the cable's share: the width the mesh program draws ([`CABLE_WIDTHS`]) without its
+/// whole pixel at the least. So a far cable covers as much as in the title's picture, and gets fainter with the distance as it does there, where a whole
+/// pixel at any distance was a black line across the sky; an upscaler makes a line of what its moving samples hit, and no row of dots. There are
+/// two kinds, one of straight pieces and one the card rounds, each with its pixel program. The passes for shadows, mirrors and see-through cables are the
+/// title's: no noise takes pixels there.
 ///
 /// `CLANCY_NATIVE_SHADER_CABLES=0` leaves the title's code. (With the title's own filter in place of an upscaler too: a pack is made for both.)
 // (origin: NOTICE.md)
 const CABLES: &[Code] = &[
-    // The pixel goes when the noise is above its share of cable: `v_cmpx_gt_f32 v4, v7`. Above itself it never is.
-    cable(2240, 0x9843_5f7c_a605_b139, 0x9C, &[0x7C28_0904]),
-    cable(2240, 0x3391_05b6_bb65_7ffe, 0x9C, &[0x7C28_0904]),
+    Code { len: 2240, fnv: 0x9843_5f7c_a605_b139, from: 0x60, to: 0x9C, words: &FROM_THE_MIDDLE, every_host: true },
+    Code { len: 2240, fnv: 0x3391_05b6_bb65_7ffe, from: 0x60, to: 0x9C, words: &FROM_THE_MIDDLE, every_host: true },
+];
+
+/// What stands where the title makes its noise. Behind it comes the title's `v_cmpx_gt_f32 v4, v7`, with the cable's share in v7. The mesh programs hand
+/// on half the width they draw, in pixels and with a sign, as attribute 1's z, which the title reads nowhere: between them it is the distance from the middle.
+const FROM_THE_MIDDLE: [u32; 5] = [
+    0xC814_0600, // v_interp_p1_f32 v5, v0, attr1.z
+    0xC815_0601, // v_interp_p2_f32 v5, v1, attr1.z
+    0x560E_0F07, // v_fmac_f32 v7, v7, v7
+    0xD510_8304, 0x0002_0B05, // v_max_f32 v4, abs(v5), abs(v5) clamp
 ];
 
 const fn cable(len: usize, fnv: u64, from: usize, words: &'static [u32]) -> Code {
     Code { len, fnv, from, to: from + 4 * words.len(), words, every_host: true }
 }
 
-/// The mesh program of a cable's straight pieces: as wide as the title's picture has it with all of its pixels kept, and never under a pixel.
+/// The code of 29fd13ee162eb134, the kind the card rounds.
+const ROUNDED: u64 = 0x68b8_92f2_7794_43d5;
+
+/// The mesh programs of a cable, of its straight pieces and of the kind the card rounds: as wide as the title's picture has it with all of its pixels kept, and never under a pixel.
 ///
 /// The program reckons half a cable's width in pixels, `r`, draws `r + 0.5 * min(r, 1)`, and the card adds up to half a pixel more on either side
 /// (conservative rasterization). Of a cable with an `r` under 1 the noise then takes all but that share of the pixels, so a far one covers about what
 /// it should. With its pixels kept ([`CABLES`]) it covered three times that: black ropes across the sky. Here it is drawn `max(0.5, r + min(r, 1)^2)`
 /// without conservative rasterization (the renderer's `plain_raster`), which AMD's driver for the RX 7000 hangs with besides: the title's width from
-/// `r` = 1 on, close to its share below, and a whole pixel at the least, so that no line breaks. The same for where the cable was in the picture before.
+/// `r` = 1 on, close to its share below, and a whole pixel at the least, so that no line breaks; [`CABLES`] takes what a far one has too much. The same for where the cable was in the picture before.
 const CABLE_WIDTHS: &[Code] = &[
     // `v_max_f32 v22, v31, v31 clamp`
     cable(2880, 0x1ad5_558d_f03f_1eee, 0x52C, &[0x1E2C_3EF2, 0x563E_2D16]), // v_min_f32 v22, 1.0, v31; v_fmac_f32 v31, v22, v22
@@ -90,7 +104,142 @@ const CABLE_WIDTHS: &[Code] = &[
     // `v_max_f32 v31, v18, v18 clamp`
     cable(2880, 0x1ad5_558d_f03f_1eee, 0x6F8, &[0x1E3E_24F2, 0x5624_3F1F]), // v_min_f32 v31, 1.0, v18; v_fmac_f32 v18, v31, v31
     cable(2880, 0x1ad5_558d_f03f_1eee, 0x724, &[0x2024_24F0]),              // v_max_f32 v18, 0.5, v18
+    // `v_max_f32 v23, v37, v37 clamp`
+    cable(7296, ROUNDED, 0x6E0, &[0x1E2E_4AF2, 0x564A_2F17]), // v_min_f32 v23, 1.0, v37; v_fmac_f32 v37, v23, v23
+    cable(7296, ROUNDED, 0x6F4, &[0x204A_4AF0]),              // v_max_f32 v37, 0.5, v37
+    // `v_max_f32 v15, v36, v36 clamp`
+    cable(7296, ROUNDED, 0x954, &[0x1E1E_48F2, 0x5648_1F0F]), // v_min_f32 v15, 1.0, v36; v_fmac_f32 v36, v15, v15
+    cable(7296, ROUNDED, 0x970, &[0x2048_48F0]),              // v_max_f32 v36, 0.5, v36
 ];
+
+/// The lamps' shadows that come from the screen alone: the lighting gets its own byte (origin: NOTICE.md).
+///
+/// The two programs (e6ac855a4cddb16d on every other pixel, eb9a057a81d18c42 on all) store one byte in both atlases of the lamps' shadows, the root of
+/// the light's share above two bits of class ([`CODE`]). That is right for the one the denoisers read (table 1 +0x140). The lighting reads the other
+/// (+0x160) as a plain share, byte / 255, and so the next frame's tracers do: a pixel with a quarter of a lamp's light was lit with half of it. Our own
+/// seven programs of these atlases store a byte of its own there (`shaders/replace/shadow_atlas_byte.hlsli`), and here these two do the same, in the form
+/// of class 0: `((p | 3)^2 >> 10) * 4 + 1` of the packed byte `p`, within 4 of `lit_byte` for every `p`, and the same for black and for full light.
+///
+/// (Tiles of four pixels, which have two shares in a byte, neither program writes: where constant 0x88 asks for them both end at once.)
+///
+/// `CLANCY_NATIVE_SHADER_LAMP_BYTE=0` leaves the one byte in both.
+const LAMP_BYTES: &[Code] = &[
+    // eb9a057a81d18c42. The tile's place in the atlas is a division, whose one compare the title makes twice (0x63a4 into s[8:9], 0x63ac into vcc): once will do,
+    // and s8 and s9 are written again before any read. v6 to v8 were copies of v5 for channels the atlas, of one byte, has not.
+    Code {
+        len: 29632,
+        fnv: 0x40c3_10aa_bce1_82f4,
+        from: 0x63a4,
+        to: 0x63d4,
+        every_host: true,
+        words: &[
+            0x7D86_0E0A, // 63a4 v_cmp_le_u32 vcc, s10, v7
+            0x0210_1107, // 63a8 v_cndmask_b32 v8, v7, v8, vcc
+            0x7E10_0508, // 63ac v_readfirstlane_b32 s8, v8
+            0x4A10_0C81, // 63b0 v_add_nc_u32 v8, 1, v6
+            0x020C_1106, // 63b4 v_cndmask_b32 v6, v6, v8, vcc
+            0x7E12_0506, // 63b8 v_readfirstlane_b32 s9, v6
+            0x380C_0A83, // 63bc v_or_b32 v6, 3, v5
+            0x160C_0D06, // 63c0 v_mul_u32_u24 v6, v6, v6
+            0x2C0C_0C88, // 63c4 v_lshrrev_b32 v6, 8, v6
+            0xD54A_0006, // 63c8 v_bfi_b32 v6, -4, v6, 1
+            0x0206_0CC4,
+        ],
+    },
+    // The second store, into the lighting's atlas, takes v6.
+    Code {
+        len: 29632,
+        fnv: 0x40c3_10aa_bce1_82f4,
+        from: 0x6410,
+        to: 0x6418,
+        every_host: true,
+        words: &[
+            0xF020_1F08, // 6410 image_store v[6:9], v[9:10], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+            0x0002_0609,
+        ],
+    },
+    // e6ac855a4cddb16d. The same compare twice (0x6fe8 and 0x6ff8, both into s[0:1]); what stood behind it moves up, and the other pixel's byte, v6, begins its
+    // way in v7 behind the lanes' return. Neither v7 nor v8, v9 and v13 are read again but as written here.
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6ff8,
+        to: 0x7058,
+        every_host: true,
+        words: &[
+            0x7E04_050D, // 6ff8 v_readfirstlane_b32 s2, v13
+            0x4A1A_1681, // 6ffc v_add_nc_u32 v13, 1, v11
+            0xD501_000B, // 7000 v_cndmask_b32 v11, v11, v13, s[0:1]
+            0x0002_1B0B,
+            0x7E00_050B, // 7008 v_readfirstlane_b32 s0, v11
+            0x8103_8100, // 700c s_add_i32 s3, s0, 1
+            0xBF0B_0201, // 7010 s_cmp_le_u32 s1, s2
+            0x8502_0003, // 7014 s_cselect_b32 s2, s3, s0
+            0x9300_0102, // 7018 s_mul_i32 s0, s2, s1
+            0x4E14_1400, // 701c v_subrev_nc_u32 v10, s0, v10
+            0xD569_000A, // 7020 v_mul_lo_u32 v10, v10, s83
+            0x0000_A70A,
+            0x7DAA_2080, // 7028 v_cmpx_ne_u32 exec, 0, v16
+            0xD4C5_0000, // 702c v_cmp_ne_u32 s[0:1], 0, v15
+            0x0002_1E80,
+            0xD501_0006, // 7034 v_cndmask_b32 v6, v8, v9, s[0:1]
+            0x0002_1308,
+            0xD4C2_0000, // 703c v_cmp_eq_u32 s[0:1], 0, v14
+            0x0002_1C80,
+            0xD501_0006, // 7044 v_cndmask_b32 v6, v7, v6, s[0:1]
+            0x0002_0D07,
+            0xBEFE_0304, // 704c s_mov_b32 exec_lo, s4
+            0x380E_0C83, // 7050 v_or_b32 v7, 3, v6
+            0x160E_0F07, // 7054 v_mul_u32_u24 v7, v7, v7
+        ],
+    },
+    // Each of a pair's two bytes goes to its own place, where the title chose which of the two a place gets (`vcc`: the lane's own, v5, lies at v9, else at its
+    // neighbour v12). The copies for other channels and the longer form of two stores made the room.
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x7064,
+        to: 0x70d0,
+        every_host: true,
+        words: &[
+            0xF40C_0026, // 7064 s_load_dwordx8 s[0:7], s[76:77], 0x000160
+            0xFA00_0160,
+            0xF40C_0226, // 706c s_load_dwordx8 s[8:15], s[76:77], 0x000140
+            0xFA00_0140,
+            0x4A08_090A, // 7074 v_add_nc_u32 v4, v10, v4
+            0x3812_0304, // 7078 v_or_b32 v9, v4, v1
+            0x4A1C_0010, // 707c v_add_nc_u32 v14, s16, v0
+            0x3A18_1281, // 7080 v_xor_b32 v12, 1, v9
+            0x021A_130C, // 7084 v_cndmask_b32 v13, v12, v9, vcc
+            0x2C0E_0E88, // 7088 v_lshrrev_b32 v7, 8, v7
+            0xD54A_0007, // 708c v_bfi_b32 v7, -4, v7, 1
+            0x0206_0EC4,
+            0x3810_0A83, // 7094 v_or_b32 v8, 3, v5
+            0x1610_1108, // 7098 v_mul_u32_u24 v8, v8, v8
+            0x2C10_1088, // 709c v_lshrrev_b32 v8, 8, v8
+            0xD54A_0008, // 70a0 v_bfi_b32 v8, -4, v8, 1
+            0x0206_10C4,
+            0xBF8C_C07F, // 70a8 s_waitcnt lgkmcnt(0)
+            0xF020_1F08, // 70ac image_store v[5:8], v[13:14], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+            0x0002_050D,
+            0xF020_1F08, // 70b4 image_store v[8:11], v[13:14], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+            0x0000_080D,
+            0x021A_1909, // 70bc v_cndmask_b32 v13, v9, v12, vcc
+            0xF020_1F08, // 70c0 image_store v[6:9], v[13:14], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+            0x0002_060D,
+            0xF020_1F08, // 70c8 image_store v[7:10], v[13:14], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+            0x0000_070D,
+        ],
+    },
+];
+
+/// The programs of [`LAMP_BYTES`] by their containers.
+const LAMP_BYTE_PROGRAMS: [u64; 2] = [0xe6ac_855a_4cdd_b16d, 0xeb9a_057a_81d1_8c42];
+
+/// Whether program `h` stores the lighting's own byte of a lamp's shadow ([`LAMP_BYTES`]).
+pub fn stores_lamp_bytes(h: u64) -> bool {
+    super::lamp_byte() && LAMP_BYTE_PROGRAMS.contains(&h)
+}
 
 /// The programs of [`CABLES`] by their containers.
 const CABLE_PROGRAMS: [u64; 2] = [0xd42a_2d8a_9d2c_954a, 0xff25_dd14_b2e3_c94b];
@@ -102,7 +251,7 @@ pub fn draws_cables(h: u64) -> bool {
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] (and [`CABLES`], [`CABLE_WIDTHS`]) for a program's GFX10 code as stored, on this host, in the table's
+/// The rules of [`CODE`] (and [`CABLES`], [`CABLE_WIDTHS`], [`LAMP_BYTES`]) for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
@@ -111,6 +260,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
         .chain(cables)
         .chain(widths)
+        .chain(if super::lamp_byte() { LAMP_BYTES } else { &[] })
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -1597,11 +1747,43 @@ mod tiled_shadow_tests {
 }
 
 #[cfg(test)]
-mod cables_tests {
-    use super::{CABLES, CABLE_WIDTHS, CODE};
+mod lamp_bytes_tests {
+    use super::{CODE, LAMP_BYTES};
 
-    /// The word the title has there: the same instruction, but for the one register.
-    const TITLES: [u32; 2] = [0x7C28_0F04; 2];
+    fn texts(words: &[u32]) -> Vec<String> {
+        let code: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        let all = crate::gfx10::decode(&code).unwrap();
+        all[..all.len() - 1].iter().map(|i| i.text(true).trim().to_owned()).collect()
+    }
+
+    /// What goes into the lighting's atlas is made of the packed byte, the denoisers' gets that byte as it was, and no rule touches another's words.
+    #[test]
+    fn the_lighting_s_atlas_alone_gets_its_own_byte() {
+        let form = |to: u32, of: u32| [format!("v_or_b32 v{to}, 3, v{of}"), format!("v_mul_u32_u24 v{to}, v{to}, v{to}"), format!("v_lshrrev_b32 v{to}, 8, v{to}"), format!("v_bfi_b32 v{to}, -4, v{to}, 1")];
+        let has = |all: &[String], want: &[String]| want.iter().try_fold(0, |from, w| all[from..].iter().position(|t| t == w).map(|at| from + at + 1)).is_some();
+        let of = |fnv| LAMP_BYTES.iter().filter(move |r| r.fnv == fnv).flat_map(|r| texts(r.words)).collect::<Vec<_>>();
+        let (whole, pairs) = (of(0x40c3_10aa_bce1_82f4), of(0x342a_9848_c7dc_1377));
+        assert!(has(&whole, &form(6, 5)) && has(&pairs, &form(7, 6)) && has(&pairs, &form(8, 5)));
+        let stores = |all: &[String]| all.iter().filter(|t| t.starts_with("image_store")).map(|t| t.split(" dmask").next().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(stores(&whole), ["image_store v[6:9], v[9:10], s[8:15]"]);
+        // (s[8:15] is the denoisers' there, s[0:7] the lighting's.)
+        assert!(has(&pairs, &["s_load_dwordx8 s[0:7], s[76:77], 0x000160".to_owned(), "s_load_dwordx8 s[8:15], s[76:77], 0x000140".to_owned()]));
+        assert_eq!(stores(&pairs), [
+            "image_store v[5:8], v[13:14], s[8:15]", "image_store v[8:11], v[13:14], s[0:7]", "image_store v[6:9], v[13:14], s[8:15]", "image_store v[7:10], v[13:14], s[0:7]",
+        ]);
+        for (n, r) in LAMP_BYTES.iter().enumerate() {
+            assert!(r.every_host && r.from < r.to && r.to <= r.len && r.words.len() * 4 <= r.to - r.from, "{:x}", r.from);
+            let others = CODE.iter().chain(&LAMP_BYTES[n + 1..]).filter(|o| (o.len, o.fnv) == (r.len, r.fnv));
+            assert!(others.clone().all(|o| o.to <= r.from || r.to <= o.from), "{:x}", r.from);
+        }
+        // Both are programs `CODE` has the packed byte right for.
+        assert!(LAMP_BYTES.iter().all(|r| CODE.iter().any(|o| (o.len, o.fnv) == (r.len, r.fnv))));
+    }
+}
+
+#[cfg(test)]
+mod cables_tests {
+    use super::{CABLES, CABLE_WIDTHS, CODE, FROM_THE_MIDDLE};
 
     fn text(word: u32) -> String {
         // (the decoder reads up to an s_endpgm)
@@ -1615,18 +1797,19 @@ mod cables_tests {
         assert_eq!(said.iter().map(|s| s.trim()).collect::<Vec<_>>(), [
             "v_min_f32 v22, 1.0, v31", "v_fmac_f32 v31, v22, v22", "v_max_f32 v31, 0.5, v31",
             "v_min_f32 v31, 1.0, v18", "v_fmac_f32 v18, v31, v31", "v_max_f32 v18, 0.5, v18",
+            "v_min_f32 v23, 1.0, v37", "v_fmac_f32 v37, v23, v23", "v_max_f32 v37, 0.5, v37",
+            "v_min_f32 v15, 1.0, v36", "v_fmac_f32 v36, v15, v15", "v_max_f32 v36, 0.5, v36",
         ]);
         assert!(!CODE.iter().chain(CABLES).any(|r| CABLE_WIDTHS.iter().any(|w| (r.len, r.fnv) == (w.len, w.fnv))), "another rule's program");
     }
 
     #[test]
-    fn a_cable_keeps_all_of_its_pixels() {
-        let said: Vec<_> = CABLES.iter().zip(TITLES).map(|(rule, title)| (text(title), text(rule.words[0]))).collect();
-        for (title, ours) in &said {
-            assert!(title.ends_with("v4, v7") && *ours == title.replace("v7", "v4"), "{title}: {ours}");
-        }
+fn a_cable_s_pixel_goes_by_its_distance_from_the_middle() {
+        let code: Vec<u8> = FROM_THE_MIDDLE.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        let said: Vec<_> = crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(true).trim().to_owned()).collect();
+        assert_eq!(said[..4], ["v_interp_p1_f32 v5, v0, attr1.z", "v_interp_p2_f32 v5, v1, attr1.z", "v_fmac_f32 v7, v7, v7", "v_max_f32 v4, abs(v5), abs(v5) clamp"]);
         for rule in CABLES {
-            assert!(rule.every_host && rule.to == rule.from + 4 && rule.to <= rule.len);
+            assert!(rule.every_host && rule.from + 4 * rule.words.len() <= rule.to && rule.to == 0x9C && rule.to <= rule.len);
             assert!(!CODE.iter().any(|r| (r.len, r.fnv) == (rule.len, rule.fnv)), "another rule's program");
         }
     }

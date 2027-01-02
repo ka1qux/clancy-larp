@@ -105,10 +105,11 @@ mod buffer_tests;
 #[cfg(test)]
 mod rounds_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, draws_cables, rules_for};
+pub use by_hash::{code_key, draws_cables, rules_for, stores_lamp_bytes};
 pub mod typed_counts;
 pub mod sites;
 mod container;
+mod corners;
 mod counted;
 pub mod handed;
 #[cfg(any(feature = "host", all(test, windows)))]
@@ -136,6 +137,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
 pub use lens::has_wide_lens;
+pub use corners::holds_corners;
 pub use strands::has_told_strands;
 pub use thirds::has_thirds;
 pub use lower::{with_agreed_branches, with_first_bits_of_nothing, with_idle_lds_reads, with_own_turns, with_rooted, with_tables, with_typed_counts, with_unknown_rows,
@@ -472,6 +474,13 @@ pub(crate) fn cbuf_dword() -> bool {
 fn cables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_NATIVE_SHADER_CABLES").ok().as_deref()))
+}
+
+/// `CLANCY_NATIVE_SHADER_LAMP_BYTE` (on; `0` off, [`on_by_default`]): the lamps' shadows from the screen alone give the lighting its own byte
+/// (`by_hash::LAMP_BYTES`). In [`crate::SWITCHES`].
+fn lamp_byte() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    switched_on(&ON, "CLANCY_NATIVE_SHADER_LAMP_BYTE")
 }
 
 /// `CLANCY_LOOP_ALIKE` (on; `0` off, [`on_by_default`]): what every lane holds alike is followed

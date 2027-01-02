@@ -3,6 +3,8 @@
 //!
 //! * `setup <the game's exe> <the folder for how far it is> <what it is for> [<the version's name>]`: everything a first game needs ([`setup`]).
 //! * `compile <the folder for how far it is> [behind | alone]`: every pipeline of the game compiled for this card and driver ([`setup::compile`]).
+//! * `native-raw <the game's exe> <the folder of the packs>`: `render.raw.pack`, for players who want raw reflections or shadows ([`setup::raw`]). The game's
+//!   program asks for it at a start that wants them and finds none.
 //! * `card`: what this PC's card can do, asked by `setup` in a process of its own.
 //! * `pc-program <the game's exe> <the PC program> [<the version's name>]`: the game's program alone (`clancy_native_pc::system::program`,
 //!   docs/PC_SYSTEM.md).
@@ -37,6 +39,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ("setup", 4 | 5) => ExitCode::from(setup::run(arguments[1].as_ref(), arguments[2].as_ref(), &text(3), &text(4)) as u8),
+        ("native-raw", 3 | 4) => ExitCode::from(setup::raw(arguments[1].as_ref(), arguments[2].as_ref()) as u8),
         ("compile", 2 | 3) => ExitCode::from(setup::compile(arguments[1].as_ref(), &text(2)) as u8),
         ("pc-program", 3 | 4) => match make(arguments[1].as_ref(), arguments[2].as_ref(), &text(3)) {
             Ok(()) => ExitCode::SUCCESS,

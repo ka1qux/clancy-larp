@@ -22,11 +22,13 @@ enum Many {
     LesserAt(usize, usize),
     /// What the caller has in rbx at the unlock.
     InRbx,
+    /// So far behind what the caller has in rsi, 32 bits.
+    BehindRsi(usize),
 }
-use Many::{At, InRbx, LesserAt};
+use Many::{At, BehindRsi, InRbx, LesserAt};
 
 /// Behind the call of the unlock; how many entries; bytes of one.
-const FILLERS: [(usize, Many, u32); 6] = [
+const FILLERS: [(usize, Many, u32); 7] = [
     // Instances for rays, by the function that makes ready what a structure is built from: it leaves out those the rays are not to meet.
     (0x7_58E8, InRbx, 0x40),
     // The pass that collects the instances for rays: three of its buffers.
@@ -35,7 +37,30 @@ const FILLERS: [(usize, Many, u32); 6] = [
     (0x16F_1E59, At(0x840_C804), 0xB0),
     (0xB5_C87A, At(0x983_C150), 0x40),
     (0x27B_0487, At(0x78A_99B0), 0x200),
+    // Which lights reach each cell of the view: a number for each, one behind the other, and how many is put into the grid (rsi) right before this call.
+    (LIGHTS, BehindRsi(0x24), 4),
 ];
+const LIGHTS: usize = 0xA0_5D85;
+/// The code before it, which puts the count there and unlocks the texture and the list.
+const LIGHTS_LONG: usize = 22;
+const LIGHTS_IS: &str = "de08fc6b94513360266b7c198a41f159ede385114378a71f21eaf638f66ab397";
+
+/// Whether the list of lights is copied as far as it was written (`CLANCY_NATIVE_WRITTEN_LIGHTS=0`: all of it), which it is only behind the code known.
+///
+/// # Safety
+/// The title's program lies at `base`.
+unsafe fn lights_known(base: usize) -> bool {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    *KNOWN.get_or_init(|| {
+        // SAFETY: the caller's.
+        let known = || are_the_lights(unsafe { std::slice::from_raw_parts((base + LIGHTS - LIGHTS_LONG) as *const u8, LIGHTS_LONG) });
+        super::stays_on("CLANCY_NATIVE_WRITTEN_LIGHTS") && known()
+    })
+}
+
+fn are_the_lights(code: &[u8]) -> bool {
+    blake3::hash(code).to_hex().as_str() == LIGHTS_IS
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Way {
@@ -58,25 +83,37 @@ fn way_of(value: Option<&str>) -> Way {
 }
 
 /// The bytes from the first on that the engine has written, by where it called the unlock from (`back`, an address in the title that begins at `base`)
-/// and what it had in rbx there. `None`: not known.
+/// and what it had in rbx and rsi there. `None`: not known.
 ///
 /// # Safety
-/// The title's program lies at `base`.
-pub(super) unsafe fn bytes(base: usize, back: usize, rbx: usize) -> Option<u64> {
+/// The title's program lies at `base`, and the two are what its code had in them where it called.
+pub(super) unsafe fn bytes(base: usize, back: usize, had: [usize; 2]) -> Option<u64> {
     if way() == Way::Whole {
         return None;
     }
-    let (_, many, each) = FILLERS.iter().find(|f| f.0 == back.wrapping_sub(base))?;
-    // SAFETY: the caller's: data of the title's.
+    let (at, many, each) = FILLERS.iter().find(|f| f.0 == back.wrapping_sub(base))?;
+    // SAFETY: the caller's.
+    if *at == LIGHTS && !unsafe { lights_known(base) } {
+        return None;
+    }
+    // SAFETY: the caller's.
+    Some(unsafe { of(base, many, *each, had) })
+}
+
+/// # Safety
+/// As [`bytes`].
+unsafe fn of(base: usize, many: &Many, each: u32, [rbx, rsi]: [usize; 2]) -> u64 {
+    // SAFETY: the caller's: data of the title's, or an object it has just written to.
     let many = unsafe {
         match *many {
             At(rva) => get::<u32>(base + rva),
             LesserAt(a, b) => u32::from(get::<u16>(base + a).min(get::<u16>(base + b))),
             InRbx => rbx as u32,
+            BehindRsi(at) => get::<u32>(rsi + at),
         }
     };
     // (The engine reckons with 32 bits. More than the buffer has is the caller's to leave.)
-    Some(u64::from(many) * u64::from(*each))
+    u64::from(many) * u64::from(each)
 }
 
 /// What was left out, and what [`Way::Checked`] saw.
@@ -145,10 +182,29 @@ mod tests {
         let base = 0x10_0000usize;
         for (back, rbx, want) in [(0x7_58E8, 3, Some(0xC0)), (0x7_58E8, 0, Some(0)), (0x7_58E8, 7 << 32 | 2, Some(0x80)), (0x7_58E9, 3, None), (0x4E8_ABE0, 3, None)] {
             // SAFETY: none of these reads the title.
-            assert_eq!(unsafe { bytes(base, base + back, rbx) }, want, "{back:#x}");
+            assert_eq!(unsafe { bytes(base, base + back, [rbx, 0]) }, want, "{back:#x}");
         }
         // SAFETY: as above.
-        assert_eq!(unsafe { bytes(base, 0x5000, 3) }, None);
+        assert_eq!(unsafe { bytes(base, 0x5000, [3, 0]) }, None);
+        // The list of lights: the grid says it.
+        let (_, lights, each) = FILLERS.iter().find(|f| f.0 == LIGHTS).unwrap();
+        let mut grid = [0u32; 18];
+        for (many, want) in [(0, 0), (1, 4), (7001, 28004), (u32::MAX, 4 * u64::from(u32::MAX))] {
+            grid[0x24 / 4] = many;
+            // SAFETY: a grid of the test's.
+            assert_eq!(unsafe { of(base, lights, *each, [3, grid.as_ptr() as usize]) }, want);
+        }
+    }
+
+    /// (Needs the game's program, `CLANCY_GAME_DIR`.)
+    #[test]
+    fn the_grid_has_its_count_when_the_list_of_lights_is_unlocked() {
+        use crate::engine::title_code::{in_file, player_copy};
+        let Some(file) = player_copy() else { return };
+        let mut code = in_file(&file, LIGHTS - LIGHTS_LONG, LIGHTS_LONG).expect("the place").to_vec();
+        assert!(are_the_lights(&code));
+        code[3] ^= 1;
+        assert!(!are_the_lights(&code));
     }
 
     #[test]

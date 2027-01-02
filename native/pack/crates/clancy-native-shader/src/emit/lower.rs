@@ -17149,8 +17149,21 @@ impl<'a> Lower<'a> {
             (true, true) => ("storePrimitiveOutput", 172),
         };
         let color_export = self.s.pixel && matches!(e.target, Target::Color(_));
-        for (id, col, value, half) in stores {
-            let mut x = self.i32_of(value)?;
+        // (Some programs' corners are held within what a card can clip: `corners`.)
+        let held = if mesh && matches!(e.target, Target::Position(0)) && !stores.is_empty() && super::corners::holds_corners(super::by_hash::current_hash()) {
+            let [x, y, z, w] = stores[..] else {
+                return Err("a corner given out in parts, where it is to be held within bounds");
+            };
+            let corner = [self.i32_of(x.2)?, self.i32_of(y.2)?, self.i32_of(z.2)?, self.i32_of(w.2)?];
+            Some(super::corners::within(&mut self.s.m, self.cur, corner))
+        } else {
+            None
+        };
+        for (k, (id, col, value, half)) in stores.into_iter().enumerate() {
+            let mut x = match held {
+                Some(corner) => corner[k],
+                None => self.i32_of(value)?,
+            };
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
@@ -17179,7 +17192,7 @@ impl<'a> Lower<'a> {
                     (".f32", if color_export { self.sanitize_hdr_f32(f, true) } else { f })
                 }
                 9 => {
-                    let mut f = match self.floats.get(&value) {
+                    let mut f = match self.floats.get(&value).filter(|_| held.is_none()) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };

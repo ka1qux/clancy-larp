@@ -1,27 +1,37 @@
-//! The raw forms of the programs behind the reflections, for a start that finds them missing.
+//! The raw forms of the programs behind the reflections and the shadows, for a start that finds them missing.
 //!
-//! `clancy.exe` makes them before play for players who want raw reflections. A game that starts itself again, because a row of the menu asks for it,
-//! doesn't come by there: whoever had just turned them on had to close the game and start it anew. So `clancy.exe` leaves word how it is asked.
-use std::path::Path;
+//! Only who wants raw reflections or shadows has them: `clancy-native.exe`, which lies beside this program and made the other pack, makes them in some
+//! seconds (`native-raw`). Whoever else started this program can leave word of another maker.
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// `clancy.exe`, the game's program and what the forms are made for, with `|` between them.
+/// The maker, the game's program and what the forms are made for, with `|` between them.
 const BY: &str = "CLANCY_NATIVE_RAW_BY";
 /// It takes some seconds. The game does not wait for ever for something it can do without.
 const PATIENCE: Duration = Duration::from_secs(90);
 
-/// Has `pack` made if the player wants raw reflections and it isn't there.
-pub(in crate::render) fn if_wanted(pack: &Path) {
-    if !super::raw_wanted() || pack.is_file() {
+/// Has `pack` made if the player wants raw reflections or shadows and it isn't there, or is not `whole`: one of an earlier version has not the shadows.
+pub(in crate::render) fn if_wanted(pack: &Path, whole: impl Fn() -> bool) {
+    if !(super::raw_wanted() || super::shadows::wants()) || pack.is_file() && whole() {
         return;
     }
-    let Some(by) = std::env::var(BY).ok().filter(|by| !by.is_empty()) else { return };
+    let Some(by) = std::env::var(BY).ok().filter(|by| !by.is_empty()).or_else(|| beside(pack.parent()?, std::env::var_os("CLANCY_GAME_DIR").map(PathBuf::from))) else {
+        tracing::warn!("Ray Reconstruction: no raw forms of the programs behind the reflections and the shadows: clancy-native.exe, which makes them, is not in the folder");
+        return;
+    };
     let since = Instant::now();
     match ask(&by, pack, PATIENCE) {
-        Ok(()) => tracing::info!("Ray Reconstruction: the raw forms of the programs behind the reflections were made now, in {:.1} s", since.elapsed().as_secs_f32()),
-        Err(why) => tracing::warn!("Ray Reconstruction: no raw forms of the programs behind the reflections: {why}"),
+        Ok(()) => tracing::info!("Ray Reconstruction: the raw forms of the programs behind the reflections and the shadows were made now, in {:.1} s", since.elapsed().as_secs_f32()),
+        Err(why) => tracing::warn!("Ray Reconstruction: no raw forms of the programs behind the reflections and the shadows: {why}"),
     }
+}
+
+/// The maker in the folder of the packs, for the game in the folder named, else in that one.
+fn beside(folder: &Path, game: Option<PathBuf>) -> Option<String> {
+    let maker = folder.join("clancy-native.exe");
+    let game = game.filter(|g| !g.as_os_str().is_empty()).unwrap_or_else(|| folder.to_owned()).join(crate::title::PROGRAM);
+    maker.is_file().then(|| Some([maker.to_str()?, game.to_str()?, ""].join("|")))?
 }
 
 fn ask(by: &str, pack: &Path, patience: Duration) -> Result<(), String> {
@@ -51,6 +61,18 @@ fn ask(by: &str, pack: &Path, patience: Duration) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_maker_lies_beside_the_packs() {
+        let at = std::env::temp_dir().join(format!("clancy raw maker {}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        assert_eq!(beside(&at, None), None);
+        std::fs::write(at.join("clancy-native.exe"), b"").unwrap();
+        let here = at.display();
+        assert_eq!(beside(&at, Some(r"D:\game".into())).unwrap(), format!(r"{here}\clancy-native.exe|D:\game\{}|", crate::title::PROGRAM));
+        assert_eq!(beside(&at, None).unwrap(), format!(r"{here}\clancy-native.exe|{here}\{}|", crate::title::PROGRAM));
+        let _ = std::fs::remove_dir_all(&at);
+    }
 
     #[test]
     fn whoever_is_named_makes_them() {

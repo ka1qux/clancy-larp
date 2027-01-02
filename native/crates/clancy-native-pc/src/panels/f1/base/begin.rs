@@ -102,15 +102,26 @@ fn of_the_settings(text: &str) -> Vec<(&'static str, String)> {
     IN_THE_SETTINGS.iter().filter_map(|&(row, key)| Some((row, number(key)?))).collect()
 }
 
+/// Whether `text`, the settings' file, has path tracing on.
+fn traces(text: &str) -> bool {
+    let said = text.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| k.trim() == "path_tracing").map(|(_, v)| v.trim());
+    said.last().is_some_and(|v| matches!(v, "on" | "1" | "true"))
+}
+
 /// Before those parts begin: the rows as the menu's file has them.
 pub(crate) fn rows(settings: &Path) {
-    let kept = with_todays_names(settings, super::super::menu_values(settings));
+    let mut kept = with_todays_names(settings, super::super::menu_values(settings));
+    let file = super::super::read_text(settings).unwrap_or_default();
+    // (Path tracing lights the frame in one job. What was chosen for the parts is not touched: it counts again at a start without it.)
+    if traces(&file) && kept.remove("lighting_parts").is_some() {
+        tracing::info!("menu: path tracing is on, so the lighting is not recorded in parts in this run");
+    }
     for (i, &(row, variable, _)) in ROWS.iter().enumerate() {
         if let Some(value) = kept.get(row) {
             give(variable, &said(i, value), &format!("{row} is kept"));
         }
     }
-    for (row, value) in of_the_settings(&super::super::read_text(settings).unwrap_or_default()) {
+    for (row, value) in of_the_settings(&file) {
         if !kept.contains_key(row)
             && let Some(&(_, variable, _)) = ROWS.iter().find(|r| r.0 == row)
         {
@@ -159,6 +170,12 @@ mod tests {
         for (row, _) in IN_THE_SETTINGS {
             assert!(ROWS.iter().any(|r| r.0 == *row), "{row}");
         }
+    }
+
+    #[test]
+    fn path_tracing_is_read_from_the_settings() {
+        assert!(traces("[picture]\npath_tracing = on\n") && traces("path_tracing = default\r\npath_tracing=on\r\n"));
+        assert!(!traces("path_tracing = on\npath_tracing = off\n") && !traces("path_tracing = default\n") && !traces("rr_raw = on\n") && !traces(""));
     }
 
     #[test]

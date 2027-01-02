@@ -5,6 +5,9 @@
 //! the first where they are alike. It is a wish: Windows still goes elsewhere when it has to. What works behind the game, making pipelines and
 //! reading files, stays free ([`anywhere`]), so that it takes nothing from the game while the other piece idles.
 //!
+//! The same on a processor with fast and slow cores (Intel's from the 12th generation on): there it keeps to the fast ones, which Windows else mixes
+//! with the slow.
+//!
 //! Never by itself: players of the same processor measured both, fewer long frames and more of them. The rule of which piece is Clancy's
 //! (`clancy-hle` `placement.rs`), as is the variable's name.
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +28,8 @@ struct One {
     core: u8,
     /// Which last cache it stands under; counted in its group.
     cache: u8,
+    /// The lower, the slower (all alike on most).
+    class: u8,
 }
 
 /// A cache of the third level: its group, the processors under it, and its bytes.
@@ -37,8 +42,24 @@ struct Pieces {
     said: String,
 }
 
+/// The fast cores of a processor that has slow ones too, if they could carry the game alone. (Some have three kinds: only the fastest counts.)
+fn fast(all: &[One]) -> Option<Pieces> {
+    let fastest = all.iter().map(|one| one.class).max()?;
+    let of: Vec<_> = all.iter().filter(|one| one.class == fastest).collect();
+    let cores = |of: &mut dyn Iterator<Item = &One>| of.map(|one| (one.group, one.core)).collect::<BTreeSet<_>>().len();
+    let (fast, whole) = (cores(&mut of.iter().copied()), cores(&mut all.iter()));
+    if fast < LEAST || of.len() == all.len() {
+        return None;
+    }
+    let said = format!("the {fast} fast cores of {whole}: {} processors", of.len());
+    Some(Pieces { best: of.iter().map(|one| one.id).collect(), all: all.iter().map(|one| one.id).collect(), said })
+}
+
 /// The piece the game is kept to; none where there are not two that could carry it.
 fn best(all: &[One], caches: &[Cache]) -> Option<Pieces> {
+    if let Some(fast) = fast(all) {
+        return Some(fast);
+    }
     let mut pieces: BTreeMap<(u16, u8), Vec<One>> = BTreeMap::new();
     for one in all {
         pieces.entry((one.group, one.cache)).or_default().push(*one);
@@ -84,9 +105,9 @@ fn number(bytes: &[u8]) -> u64 {
 fn processors() -> Vec<One> {
     // SAFETY: Windows writes as much as it is told there is room for.
     let ask = |at: *mut u8, room, bytes: &mut u32| unsafe { GetSystemCpuSetInformation(at.cast(), room, bytes, GetCurrentProcess(), 0) };
-    // `SYSTEM_CPU_SET_INFORMATION`: size, kind (0), then its name, group, number, core and last cache.
-    let of = |e: &Vec<u8>| One { id: number(&e[8..12]) as u32, group: number(&e[12..14]) as u16, number: e[14], core: e[15], cache: e[16] };
-    entries(0, ask).iter().filter(|e| e.len() >= 17 && number(&e[4..8]) == 0).map(of).collect()
+    // `SYSTEM_CPU_SET_INFORMATION`: size, kind (0), then its name, group, number, core, last cache, memory node and class.
+    let of = |e: &Vec<u8>| One { id: number(&e[8..12]) as u32, group: number(&e[12..14]) as u16, number: e[14], core: e[15], cache: e[16], class: e[18] };
+    entries(0, ask).iter().filter(|e| e.len() >= 19 && number(&e[4..8]) == 0).map(of).collect()
 }
 
 /// Its caches of the third level.
@@ -109,11 +130,11 @@ pub(crate) fn there() -> bool {
     pieces().is_some()
 }
 
-/// From now on the process keeps to one piece, or no longer.
+/// From now on the process keeps to one piece or to the fast cores, or no longer.
 pub(crate) fn keep(on: bool) {
     let Some(pieces) = pieces() else {
         if on {
-            tracing::info!("threads: this processor has no two pieces with a cache each, of {LEAST} cores or more: nothing is chosen");
+            tracing::info!("threads: this processor has neither two pieces with a cache each, of {LEAST} cores or more, nor as many fast cores beside slow ones: nothing is chosen");
         }
         return;
     };
@@ -146,10 +167,24 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn of_fast_and_slow_cores_the_fast_ones_are_the_games() {
+        let of = |fast: usize, slow: usize| {
+            let one = |id: usize, core: usize, class| One { id: id as u32, group: 0, number: id as u8, core: core as u8, cache: 0, class };
+            let mut all: Vec<_> = (0..fast * 2).map(|n| one(n, n / 2, 1)).collect();
+            all.extend((0..slow).map(|n| one(fast * 2 + n, fast + n, 0)));
+            best(&all, &[(0, !0, 25 << 20)]).map(|pieces| (pieces.best, pieces.all.len(), pieces.said))
+        };
+        assert_eq!(of(8, 4), Some(((0..16).collect(), 20, "the 8 fast cores of 12: 16 processors".into())));
+        assert_eq!(of(6, 8).map(|(best, all, _)| (best.len(), all)), Some((12, 20)));
+        // Too few fast ones to carry it, and none that are slow.
+        assert_eq!((of(4, 8), of(8, 0)), (None, None));
+    }
+
     /// `pieces` pieces of `cores` cores with `threads` threads each, and their caches in MiB.
     fn made(cores: usize, threads: usize, sizes: &[u32]) -> (Vec<One>, Vec<Cache>) {
         let each = cores * threads;
-        let one = |n: usize| One { id: 256 + n as u32, group: 0, number: n as u8, core: (n / threads * threads) as u8, cache: (n / each * each) as u8 };
+        let one = |n: usize| One { id: 256 + n as u32, group: 0, number: n as u8, core: (n / threads * threads) as u8, cache: (n / each * each) as u8, class: 0 };
         let under = |(i, mib): (usize, &u32)| (0, ((1u64 << each) - 1) << (i * each), mib << 20);
         ((0..each * sizes.len()).map(one).collect(), sizes.iter().enumerate().map(under).collect())
     }
@@ -178,7 +213,7 @@ mod tests {
         assert_eq!(numbers(4, 2, &[16, 16, 16, 16]), None);
         // A large piece beside a small one (cores that save power, under a cache of their own) is no choice either.
         let (mut all, caches) = made(8, 2, &[32]);
-        all.extend((16..18).map(|n| One { id: 256 + n, group: 0, number: n as u8, core: n as u8, cache: 16 }));
+        all.extend((16..18).map(|n| One { id: 256 + n, group: 0, number: n as u8, core: n as u8, cache: 16, class: 0 }));
         assert!(best(&all, &caches).is_none() && best(&[], &[]).is_none());
     }
 

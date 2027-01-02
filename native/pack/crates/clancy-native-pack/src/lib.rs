@@ -39,6 +39,8 @@ pub struct Card {
     pub rdna2: bool,
     /// Those of the RX 7000 kind ([`is_rdna3`]): with more care still.
     pub rdna3: bool,
+    /// Of those the small ones ([`is_navi33`]), whose programs stay as long as they are ([`Card::tidied`]).
+    pub navi33: bool,
     /// The most lanes of a wave.
     pub lanes: u32,
     /// It traces rays out of ordinary programs (DXR 1.1). Else no program for it does: every ray hits nothing.
@@ -54,6 +56,8 @@ pub const NO_BARYCENTRICS: &str = "-without-barycentrics";
 /// What stands behind the lanes of AMD's, by [`Card::rdna2`]. (Programs made before there were two kinds had nothing there: they are made again.)
 const RDNA2: &str = "-rdna2";
 const RDNA3: &str = "-rdna3";
+/// Behind [`RDNA3`], by [`Card::navi33`].
+const NAVI33: &str = "-navi33";
 const LATER: &str = "-later";
 
 /// Whether AMD's card with this number is of the RX 6000 kind, those inside a processor among them. (0x73f0 lies between them and is a later one.)
@@ -64,6 +68,11 @@ pub fn is_rdna2(device: u32) -> bool {
 /// Whether it is of the RX 7000 kind (Navi 31, 32 and 33), those inside a processor among them.
 pub fn is_rdna3(device: u32) -> bool {
     matches!(device, 0x7440..=0x749f | 0x73f0 | 0x15bf | 0x15c8 | 0x164f | 0x1900 | 0x1901)
+}
+
+/// Whether it is a Navi 33: RX 7600, 7650 GRE, 7600 XT and the mobile ones of that chip.
+pub fn is_navi33(device: u32) -> bool {
+    matches!(device, 0x7480..=0x749f)
 }
 
 impl Card {
@@ -78,7 +87,7 @@ impl std::fmt::Display for Card {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let maker = if self.nvidia { "nvidia" } else if self.amd { "amd" } else { "other" };
         let kind = if !self.amd { "" } else if self.rdna2 { RDNA2 } else if self.rdna3 { RDNA3 } else { LATER };
-        write!(f, "{maker}-{}{kind}{}{}", self.lanes, if self.barycentrics { "" } else { NO_BARYCENTRICS }, if self.rays { "" } else { NO_RAYS })
+        write!(f, "{maker}-{}{kind}{}{}{}", self.lanes, if self.navi33 { NAVI33 } else { "" }, if self.barycentrics { "" } else { NO_BARYCENTRICS }, if self.rays { "" } else { NO_RAYS })
     }
 }
 
@@ -89,14 +98,15 @@ impl std::str::FromStr for Card {
         let (word, rays) = word.strip_suffix(NO_RAYS).map_or((word, true), |word| (word, false));
         let (word, barycentrics) = word.strip_suffix(NO_BARYCENTRICS).map_or((word, true), |word| (word, false));
         let (word, rdna2) = word.strip_suffix(RDNA2).map_or((word, false), |word| (word, true));
+        let (word, navi33) = word.strip_suffix(NAVI33).map_or((word, false), |word| (word, true));
         let (word, rdna3) = word.strip_suffix(RDNA3).map_or((word, false), |word| (word, true));
         let (word, later) = word.strip_suffix(LATER).map_or((word, false), |word| (word, true));
         let (maker, lanes) = word.split_once('-').ok_or(())?;
-        if u8::from(maker == "amd") != u8::from(rdna2) + u8::from(rdna3) + u8::from(later) {
+        if u8::from(maker == "amd") != u8::from(rdna2) + u8::from(rdna3) + u8::from(later) || navi33 && !rdna3 {
             return Err(());
         }
         let lanes = lanes.parse().map_err(|_| ())?;
-        matches!(maker, "nvidia" | "amd" | "other").then_some(Self { nvidia: maker == "nvidia", amd: maker == "amd", rdna2, rdna3, lanes, rays, barycentrics }).ok_or(())
+        matches!(maker, "nvidia" | "amd" | "other").then_some(Self { nvidia: maker == "nvidia", amd: maker == "amd", rdna2, rdna3, navi33, lanes, rays, barycentrics }).ok_or(())
     }
 }
 
@@ -224,9 +234,11 @@ pub fn set_cleaned(on: bool) {
 }
 
 impl Card {
-    /// Whether its programs go through the clean-up alone (`emit::set_tidy`).
+    /// Whether its programs go through the clean-up alone (`emit::set_tidy`). Not those of a Navi 33: no stop of such a card is known from the
+    /// versions right before they did, and most of what its owners reported since are stops. What the clean-up makes of them that this chip alone
+    /// does not bear is not known; the picture is the same either way.
     fn tidied(self) -> bool {
-        self.rdna2 || self.rdna3 || self.amd && CLEANED.load(std::sync::atomic::Ordering::Relaxed)
+        self.rdna2 || self.rdna3 && !self.navi33 || self.amd && CLEANED.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -388,8 +400,8 @@ static LOOPS: [u64; 1310] = include!("loops.rs");
 /// The overhead cables in the sun's shadow maps: thicker than the title has them ("the overhead cables' sun shadows" in the converter's `by_hash/code.rs`).
 const CABLE_SHADOWS: [u64; 3] = [0x7eef_b872_d56b_b1d8, 0x86d0_6db8_8ef2_7ba7, 0x926e_9592_2941_5c17];
 
-/// The overhead cables themselves, their straight pieces: another width (`CABLE_WIDTHS` in the converter's `by_hash.rs`).
-const CABLE: u64 = 0x38ad_582f_523f_d7cf;
+/// The overhead cables themselves, their straight pieces and the kind the card rounds: another width (`CABLE_WIDTHS` in the converter's `by_hash.rs`).
+const CABLE: [u64; 2] = [0x38ad_582f_523f_d7cf, 0x29fd_13ee_162e_b134];
 
 /// The march through the volumetric fog for fifteen of its 32 kinds of tile, which is ours on NVIDIA's cards (one source,
 /// `shaders/replace/fog_tiles.hlsli`, `alone` in the `.tabled` files). The other cards' are as they were.
@@ -401,12 +413,12 @@ const FOG_TILES: [u64; 15] = [
 
 /// Whether the converter makes program `hash` otherwise than for the pack of a version before.
 fn anew(hash: u64) -> bool {
-    hash == LIGHTS || hash == PROBES || emit::lean() && FOG_TILES.contains(&hash) || hash == CABLE || emit::draws_cables(hash) || CABLE_SHADOWS.contains(&hash) || LOOPS.binary_search(&hash).is_ok() || emit::host_nvidia() && emit::leaves_endless_light_out(hash) || emit::host_amd() && (HALVES.contains(&hash) || SHORT_PLACES.contains(&hash) || RADEONS.contains(&hash)) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || EXACT.contains(&hash) || hash == GRID || emit::has_thirds(hash) || emit::has_wide_lens(hash) || emit::has_told_strands(hash)
+    emit::holds_corners(hash) || emit::stores_lamp_bytes(hash) || hash == LIGHTS || hash == PROBES || emit::lean() && FOG_TILES.contains(&hash) || CABLE.contains(&hash) || emit::draws_cables(hash) || CABLE_SHADOWS.contains(&hash) || LOOPS.binary_search(&hash).is_ok() || emit::host_nvidia() && emit::leaves_endless_light_out(hash) || emit::host_amd() && (HALVES.contains(&hash) || SHORT_PLACES.contains(&hash) || RADEONS.contains(&hash)) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || EXACT.contains(&hash) || hash == GRID || emit::has_thirds(hash) || emit::has_wide_lens(hash) || emit::has_told_strands(hash)
 }
 
 /// Whether the converter makes program `hash` otherwise than for the pack of the very last version (all else in [`anew`] that one has).
 fn anew_since_the_last(hash: u64) -> bool {
-    hash == CABLE
+    emit::holds_corners(hash) || emit::stores_lamp_bytes(hash) || emit::draws_cables(hash) || hash == CABLE[1]
 }
 
 /// A pack made before, which programs are taken from.
@@ -428,7 +440,7 @@ fn by_program<R>(hash: u64, f: impl FnOnce() -> R) -> R {
 
 /// Whether program `hash` has a raw form: for Ray Reconstruction, which wants every ray of a frame as it is, the reflections' rays get numbers of
 /// their own for each pixel and frame, and none is left out. The programs of the light have one whose random numbers go through their places in
-/// order.
+/// order. Those of the sun's and the lamps' shadows have one that traces with no earlier frames and no filter, and writes what the lighting reads at once.
 pub fn has_raw(hash: u64) -> bool {
     emit::has_raw_rays(hash) || ours::has_raw(hash)
 }
@@ -480,7 +492,10 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
             };
             // (With the quad mask it is the translation's: ours leave no pixels out.)
             let own = ours::of(hash, native.stage).filter(|_| stage != Stage::Quad);
-            let of_raw = own.filter(|_| raw).map(|own| own.raw().ok_or("ours has no raw form")).transpose()?;
+            let of_raw = if raw { ours::raw_of(hash, native.stage) } else { None };
+            if raw && of_raw.is_none() && own.is_some() {
+                return Err("ours has no raw form".to_owned());
+            }
             match of_raw.as_ref().or(own) {
                 Some(own) => {
                     let (host, structures) = put_own(
@@ -1097,12 +1112,12 @@ fn make_of<C: AsRef<[u8]> + Sync>(
 mod tests {
     use super::*;
 
-    const CARD: Card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, lanes: 32, rays: true, barycentrics: true };
+    const CARD: Card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, navi33: false, lanes: 32, rays: true, barycentrics: true };
     const AMDS: Card = Card { nvidia: false, amd: true, lanes: 64, ..CARD };
 
     #[test]
     fn a_kind_of_card_is_one_word() {
-        let all = [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, lanes: 16, ..CARD }];
+        let all = [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { rdna3: true, navi33: true, ..AMDS }, Card { nvidia: false, lanes: 16, ..CARD }];
         for card in all.into_iter().chain(all.map(|card| Card { rays: false, ..card })) {
             for card in [card, Card { barycentrics: false, ..card }] {
                 assert_eq!(card.to_string().parse(), Ok(card));
@@ -1111,11 +1126,14 @@ mod tests {
         // (The name of the files that are there already.)
         assert_eq!((CARD.to_string(), Card { rays: false, ..CARD }.to_string()), ("nvidia-32".into(), "nvidia-32-without-rays".into()));
         assert_eq!("".parse::<Card>(), Err(()));
-        for no in ["matrox-32", "amd-64", "nvidia-32-rdna2", "amd-64-later-rdna2", "amd-64-rdna3-rdna2"] {
+        for no in ["matrox-32", "amd-64", "nvidia-32-rdna2", "amd-64-later-rdna2", "amd-64-rdna3-rdna2", "amd-64-navi33", "amd-64-later-navi33"] {
             assert_eq!(no.parse::<Card>(), Err(()), "{no}");
         }
         assert_eq!(Card { rdna2: true, rays: false, ..AMDS }.to_string(), "amd-64-rdna2-without-rays");
         assert_eq!(Card { rdna3: true, ..AMDS }.to_string(), "amd-64-rdna3");
+        assert_eq!(Card { rdna3: true, navi33: true, ..AMDS }.to_string(), "amd-64-rdna3-navi33");
+        assert!(Card { rdna3: true, ..AMDS }.tidied() && !Card { rdna3: true, navi33: true, ..AMDS }.tidied());
+        assert_eq!([0x744c, 0x7470, 0x747e, 0x7480, 0x7483, 0x7499, 0x15bf, 0x7590].map(is_navi33), [false, false, false, true, true, true, false, false]);
     }
 
     #[test]
@@ -1299,7 +1317,8 @@ mod tests {
         assert_eq!(taken(false), [1, 2, 2, 0, 1, 0, 1, 0, 0, 1]);
         // Of the last version all but what changed since comes along (ours is always copied).
         assert_eq!(taken(true), [1, 2, 2, 0, 1, 0, 1, 0, 1, 1]);
-        assert!(anew(CABLE) && anew_since_the_last(CABLE) && anew(LIGHTS) && !anew_since_the_last(LIGHTS));
+        assert!(CABLE.iter().all(|&c| anew(c)) && !anew_since_the_last(CABLE[0]) && anew_since_the_last(CABLE[1]) && anew(LIGHTS) && !anew_since_the_last(LIGHTS));
+        assert!([0xe6ac_855a_4cdd_b16d, 0xeb9a_057a_81d1_8c42].into_iter().all(|hash| anew(hash) && anew_since_the_last(hash)));
         // Into the new pack, as they stood there; what is not there is made (here: of no container).
         let (next, out) = (at.0.join("next"), at.0.join("new.pack"));
         std::fs::create_dir_all(&next).unwrap();
@@ -1328,6 +1347,24 @@ mod tests {
             0xfd6b_ee80_8eca_9976,
         ];
         assert!(light.into_iter().all(has_raw));
+    }
+
+    /// The traces and the blurs of the sun's and the lamps' shadows: each has a raw form of ours, and where the usual one is not ours it stays the translation.
+    #[test]
+    fn the_shadows_programs_have_a_raw_form() {
+        let traces = [
+            0xffd9_788b_a9fe_c033, 0x693d_1d78_7d4a_22eb, 0x7ec1_22fc_9eed_f367, 0x96cc_b14e_f981_fd85, 0x0e64_f14f_ae06_0d04, 0x002e_93a6_cc2a_a355,
+            0xdbdb_f362_9872_7135,
+        ];
+        assert!(traces.into_iter().all(|hash| has_raw(hash) && ours::raw_of(hash, HwStage::Cs).is_some() && ours::has(hash)));
+        for hash in [0xb1eb_5db3_61c1_0621, 0xc078_2359_1d4c_66c0] {
+            assert!(has_raw(hash) && ours::raw_differs(hash), "{hash:016x}");
+        }
+        for hash in [0xc256_ba4a_5ae0_7ebe, 0x58ea_f4a1_7110_2e0a] {
+            assert!(has_raw(hash) && ours::raw_of(hash, HwStage::Cs).is_some(), "{hash:016x}");
+            assert!(!ours::has(hash) && ours::of(hash, HwStage::Cs).is_none(), "{hash:016x}");
+        }
+        assert!(!has_raw(0x07c9_3bfb_77fe_cebb) && ours::raw_of(0x07c9_3bfb_77fe_cebb, HwStage::Cs).is_none());
     }
 
     /// All of ours name structures that can be read, and say what they bind.

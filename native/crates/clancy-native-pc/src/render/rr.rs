@@ -34,6 +34,7 @@ mod light;
 mod motion;
 mod objects;
 mod own;
+pub(crate) mod shadows;
 mod skin;
 mod water;
 
@@ -82,6 +83,11 @@ pub(super) fn raw_is_there(there: bool) {
     if RAW.load(Relaxed) {
         tracing::info!("Ray Reconstruction: the raw forms of the programs behind the reflections are {}", if there { "there" } else { "not there: only the picture is cleaned" });
     }
+}
+
+/// Whether the player wants raw reflections.
+pub(super) fn raw_asked() -> bool {
+    RAW.load(Relaxed)
 }
 
 /// Whether the dispatches behind the reflections take their raw forms: the player wants them, and nothing of the engine's smooths what they make.
@@ -330,7 +336,13 @@ impl View {
 
     /// Whether a picture drawn with it is moved by so many pixels.
     fn moved(&self, jitter: [f32; 2], render: [u32; 2]) -> bool {
-        (0..2).all(|a| (self.jitter[a] * render[a] as f32 * [-0.5, 0.5][a] - jitter[a]).abs() < 0.015)
+        let pixels = self.pixels(render);
+        (0..2).all(|a| (pixels[a] - jitter[a]).abs() < 0.015)
+    }
+
+    /// By how many pixels a picture drawn with it is moved.
+    pub(super) fn pixels(&self, render: [u32; 2]) -> [f32; 2] {
+        std::array::from_fn(|a| self.jitter[a] * render[a] as f32 * [-0.5, 0.5][a])
     }
 }
 
@@ -432,11 +444,11 @@ impl Recorder {
         }
     }
 
-    /// The camera's part of that, and where the traced light is: all that AMD's Ray Regeneration takes ([`super::rayregen`]).
+    /// The camera's part of that, and where the traced light is.
     ///
     /// # Safety
     /// As [`Recorder::draw`], right behind it.
-    pub(super) unsafe fn tell_of_the_camera(&mut self, pipe: Pipe) {
+    unsafe fn tell_of_the_camera(&mut self, pipe: Pipe) {
         let draw = pipe == Pipe::Graphics;
         let [compute, vertex, pixel] = self.hashes();
         // Where the camera's constants are, and where the rays' two textures are.
@@ -536,7 +548,7 @@ fn camera(told: &Told, w: &Wanted, now: u64) -> Option<View> {
 fn mirrored(told: &Told, w: &Wanted, now: u64) -> Option<[Arc<Tex>; 2]> {
     let one = told.mirrored.iter().rev().find(|m| m.depth == w.depth.id && m.size == w.render && now.abs_diff(m.frame) <= FRESH)?;
     let [far, whose] = &one.textures;
-    let (far, whose) = (far.upgrade()?, whose.upgrade()?);
+    let (far, whose) = (Tex::still(far)?, Tex::still(whose)?);
     // (One for each pixel, or for each four.)
     let half = w.render.map(|s| s.div_ceil(2));
     let fits = size(&far) == size(&whose) && [w.render, half].contains(&size(&far));
@@ -555,7 +567,7 @@ fn look(told: &Told, w: &Wanted, now: u64, used: bool) -> Result<Found, String> 
     if surfaces.size != w.render {
         return Err(format!("the engine's surfaces are {:?}, the picture is {:?}", surfaces.size, w.render));
     }
-    let [a, b, c] = surfaces.textures.each_ref().map(Weak::upgrade);
+    let [a, b, c] = surfaces.textures.each_ref().map(Tex::still);
     let textures = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c]).ok_or("the engine's surfaces are gone")?;
     let view = camera(told, w, now).ok_or("the engine's camera is not found")?;
     static WITHOUT: AtomicU32 = AtomicU32::new(0);
@@ -593,6 +605,11 @@ fn has(what: &'static str) {
     }
 }
 
+/// The frame its surfaces were last drawn in.
+fn surfaces_drawn() -> Option<u64> {
+    held(&TOLD).surfaces.iter().map(|s| s.frame).max()
+}
+
 static USED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU32 = AtomicU32::new(0);
 
@@ -608,21 +625,12 @@ pub(super) fn find(r: &Renderer, wanted: &Wanted) -> Option<Found> {
     found.inspect_err(|why| without(why)).ok()
 }
 
-/// Surfaces and camera alone, for AMD FSR Ray Regeneration.
-pub(super) fn find_surfaces_and_camera(r: &Renderer, render: [u32; 2], depth: &Arc<Tex>, jitter: [f32; 2]) -> Option<([Arc<Tex>; 3], View)> {
+/// The surfaces alone that were drawn with this depth, for AMD FSR Ray Regeneration.
+pub(super) fn surfaces_of(depth: &Arc<Tex>, now: u64) -> Option<[Arc<Tex>; 3]> {
     let told = held(&TOLD);
-    let now = r.space.frames();
-    let surfaces = told.surfaces.iter().find(|s| s.depth == depth.id && now.abs_diff(s.frame) <= FRESH)?;
-    if surfaces.size != render {
-        return None;
-    }
-    let [a, b, c] = surfaces.textures.each_ref().map(Weak::upgrade);
-    let textures = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c])?;
-    let fits = |c: &&Camera| c.depth == depth.id && c.size == render && now.abs_diff(c.frame) <= FRESH;
-    let of = |ok: &dyn Fn(&&Camera) -> bool| told.cameras.iter().rev().filter(fits).find(ok).map(|c| c.view);
-    let moved = |c: &&Camera| c.view.moved(jitter, render);
-    let view = of(&|c| c.drawn && moved(c)).or_else(|| of(&moved)).or_else(|| of(&|c| c.drawn)).or_else(|| of(&|_| true))?;
-    Some((textures, view))
+    let surfaces = told.surfaces.iter().find(|s| s.depth == depth.id && s.size == size(depth) && now.abs_diff(s.frame) <= FRESH)?;
+    let [a, b, c] = surfaces.textures.each_ref().map(Tex::still);
+    a.zip(b).zip(c).map(|((a, b), c)| [a, b, c])
 }
 
 fn without(why: &str) {
@@ -811,6 +819,11 @@ pub(super) fn unpack_surfaces(
     [&colour.resource, &facing.resource, &head_on.resource, &depth.resource].iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
     guides.iter().for_each(|g| turn(list, g, Is::Written, Is::Home));
     Ok([guides[0].clone(), guides[1].clone(), guides[2].clone()])
+}
+
+/// The textures of that, which are nobody's from here on but the caller's: lists on their way may still use them.
+pub(super) fn take_surfaces() -> Vec<ID3D12Resource> {
+    held(&MADE).as_mut().and_then(|all| all.guides.take()).map_or_else(Vec::new, |g| g.1.into())
 }
 
 /// Records what makes the picture without values no light has, and the mask of the points whose earlier frames count for little, for raw

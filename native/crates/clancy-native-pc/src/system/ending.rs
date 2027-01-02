@@ -38,8 +38,9 @@ pub(super) fn imports() -> Vec<Ours> {
 }
 
 /// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]). The first
-/// two are routines that the thread with the clock calls before it would do so itself, at the other two.
-const STOOD_STILL: [usize; 4] = [0x23C_F683, 0x29E_0880, 0x221_5C35, 0x221_5DA9];
+/// is a routine that the thread with the clock calls before it would do so itself, at the next two. Parts of the engine that take long put routines
+/// of their own in its place: the last four.
+const STOOD_STILL: [usize; 7] = [0x23C_F683, 0x221_5C35, 0x221_5DA9, 0x258_B000, 0x29E_0880, 0x390_E0C0, 0x402_AC70];
 
 /// Where the engine stops the game itself (int3), and why, as far as that is known. The launcher says the same if it was at the start.
 const KNOWN_ENDS: [(usize, &str); 4] = [
@@ -82,6 +83,9 @@ fn crashed(at: usize) {
             // (No error: the launcher tells the player the last one of those.)
             if let Some(calls) = clancy_native_loader::calls_of_the_crash() {
                 tracing::warn!("in the registers then: {calls}");
+            }
+            if let Some(line) = crate::engine::texture_wait::last_line() {
+                tracing::info!("{line}");
             }
         });
         if let Some(pipeline) = crate::render::being_set() {

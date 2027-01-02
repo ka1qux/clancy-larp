@@ -143,4 +143,69 @@ mod tests {
             assert_eq!(super::super::title_code::in_file(&file, at, bytes.len()).expect("in the file"), bytes, "{at:#x}");
         }
     }
+
+    /// Goes to `at` in the title's own question how fast something moves at a point, past where it takes its lock, with nothing in `r14`. What it has of the
+    /// stack is as there; `r13` is where its answer goes.
+    #[unsafe(naked)]
+    extern "system" fn moves_from(_at: usize, _answer: *mut [f32; 4]) {
+        core::arch::naked_asm!(
+            "push r15", "push r14", "push r13", "push r12", "push rsi", "push rdi", "push rbp", "push rbx",
+            "sub rsp, 0x128",
+            "vmovaps [rsp + 0x110], xmm8", "vmovaps [rsp + 0x100], xmm7", "vmovaps [rsp + 0xf0], xmm6",
+            "mov r13, rdx", "xor r14d, r14d", "xor ebp, ebp", "lea rsi, [rsp + 0x60]", "mov ebx, 0xffffffff",
+            "jmp rcx",
+        )
+    }
+
+    /// Ground that goes while a wheel stands on it (the loader's guard `still`): the title's own question from the player's copy, by both of its reads, goes
+    /// on through the handler the game runs with and answers that nothing moves. In a process of its own, as the handler stays. (The end of the question
+    /// gives a lock back that is not here: this goes back instead.)
+    #[test]
+    fn ground_that_is_gone_stands_still() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc};
+        const CHILD: &str = "CLANCY_TEST_FAULT_GUARD";
+        let Some(file) = super::super::title_code::player_copy() else { return };
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout).into_owned();
+            assert!(child.status.success() && said.contains("went on"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        // vmovaps xmm6, [rsp+0xf0]; xmm7, [rsp+0x100]; xmm8, [rsp+0x110]; add rsp, 0x128; pop rbx, rbp, rdi, rsi, r12 to r15; ret
+        let back = [
+            0xc5, 0xf8, 0x28, 0xb4, 0x24, 0xf0, 0, 0, 0, 0xc5, 0xf8, 0x28, 0xbc, 0x24, 0, 1, 0, 0, 0xc5, 0x78, 0x28, 0x84, 0x24, 0x10, 1, 0, 0,
+            0x48, 0x81, 0xc4, 0x28, 1, 0, 0, 0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0xc3_u8,
+        ];
+        // SAFETY: room for an image of which the pages with these two functions alone are there, the title's code in them, and the way back over its end.
+        let base = unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 0x600_0000, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            for (at, len) in [(0x26_e850_usize, 0x75b), (0x2c_4ea0, 0x45c)] {
+                let page = (base + at) & !0xfff;
+                assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+                let there = super::super::title_code::in_file(&file, at, len).expect("in the file");
+                std::ptr::copy_nonoverlapping(there.as_ptr(), (base + at) as *mut u8, len);
+            }
+            std::ptr::copy_nonoverlapping(back.as_ptr(), (base + 0x26_ed7d) as *mut u8, back.len());
+            base
+        };
+        clancy_native_loader::report_crashes();
+        assert!(clancy_native_loader::enable_title_faults(BUILD, base, "").0);
+        #[repr(C, align(16))]
+        struct Speed([f32; 4]);
+        for at in [0x26_ea7a, 0x26_e903] {
+            let mut speed = Speed([7.; 4]);
+            moves_from(base + at, &mut speed.0);
+            assert_eq!(speed.0, [0.; 4], "{at:#x}: it stands still");
+        }
+        let said = clancy_native_loader::title_fault_notice().unwrap();
+        for at in ["0x26ea7a", "0x26e903"] {
+            assert!(said.contains(&format!("(still, title+{at}, 1 times)")), "{said}");
+        }
+        println!("went on");
+    }
 }

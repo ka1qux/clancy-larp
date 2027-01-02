@@ -83,6 +83,8 @@ pub(crate) mod block {
 /// Where the objects bound to slots keep the address of their view's record.
 pub(crate) const VIEW_RECORD: usize = 0x18;
 pub(crate) const CONSTANT_RECORD: usize = 0x38;
+/// Where the context has the objects of each kind of a table's lines ([`TableLayout::lines`]), and where its record's address is in such an object.
+pub(crate) const BOUND: [(usize, usize); 3] = [(at::SHADER, VIEW_RECORD), (at::UNORDERED, VIEW_RECORD), (at::CONSTANT, CONSTANT_RECORD)];
 
 /// Raised bits that concern a draw, and a dispatch.
 pub(crate) const DRAW_MASK: u64 = 0x3ff_fffd_ffff;
@@ -449,11 +451,8 @@ impl Engine {
     /// `ctx` is a context of the engine, on the thread that records into it.
     #[inline]
     pub(crate) unsafe fn record(&self, ctx: usize, pipe: Pipe, kind: usize, line: Entry) -> u64 {
-        let (objects, lazy, record) = match kind {
-            0 => (at::SHADER, Some((at::SHADER_LAZY, 0)), VIEW_RECORD),
-            1 => (at::UNORDERED, None, VIEW_RECORD),
-            _ => (at::CONSTANT, Some((at::CONSTANT_LAZY, 1)), CONSTANT_RECORD),
-        };
+        let (objects, record) = BOUND[kind.min(2)];
+        let lazy = [Some((at::SHADER_LAZY, 0)), None, Some((at::CONSTANT_LAZY, 1))][kind.min(2)];
         // SAFETY: the caller's: slots of the context, objects the engine bound there.
         unsafe {
             let place = ctx + objects + 8 * line.slot;

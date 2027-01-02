@@ -91,6 +91,22 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
     );
 }
 
+/// What the two translated writers store for the lighting (`LAMP_BYTES` in `emit/by_hash.rs`) is our own programs' `lit_byte` of class 0 to within a step
+/// of it, for every byte they pack; and no light and all of it are the same in both, or the tiles of one kind would stand out from the others'.
+#[test]
+fn translated_writers_give_the_lighting_its_own_byte() {
+    // `lit_byte` of shaders/replace/shadow_atlas_byte.hlsli, class 0.
+    let lit = |p: u32| 4 * (((p >> 2 & 63).pow(2) * 255 + 3969) / (4 * 3969)).min(63) + 1;
+    let theirs = |p: u32| (p | 3).pow(2) >> 8 & !3 | 1;
+    for p in 0..256 {
+        let share = 255.0 * ((p >> 2) as f32 / 63.0).powi(2);
+        assert!(theirs(p).abs_diff(lit(p)) <= 4 && (theirs(p) as f32 - share).abs() < 3.2, "{p}: {} for {}", theirs(p), lit(p));
+        // (Of class 0 to the tracers, which begin anew from it.)
+        assert!(theirs(p) % 4 == 1 && theirs(p) <= 253);
+    }
+    assert_eq!([0, 252].map(theirs), [0, 252].map(lit));
+}
+
 #[test]
 fn replacements_keep_the_visibility_in_the_high_bits() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");

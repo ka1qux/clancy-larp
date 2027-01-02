@@ -2580,6 +2580,19 @@ pub(super) mod gpu {
         }
     }
 
+    /// The corners of a listed program are held within bounds (`corners`): another program, and one the validator takes; without, it is what it was.
+    #[test]
+    fn a_mesh_programs_corners_are_held_where_it_is_listed() {
+        let words = mesh_words(&counts_of_user_data());
+        let as_it_is = mesh_shader(&words, true);
+        super::super::corners::ALL.set(true);
+        let held = mesh_shader(&words, true);
+        super::super::corners::ALL.set(false);
+        let corners = |ops: &[String]| ops.iter().filter(|o| o.starts_with("storeVertexOutput")).count();
+        assert_eq!([corners(&as_it_is.1), corners(&held.1)], [4, 4]);
+        assert!(as_it_is.0.dxil != held.0.dxil && as_it_is.0.dxil == mesh_shader(&words, true).0.dxil);
+    }
+
     /// Counts that may differ between two threads or waves of the group, or that are not made
     /// where every lane goes before any export: the translation of the switch off, byte for byte.
     #[test]

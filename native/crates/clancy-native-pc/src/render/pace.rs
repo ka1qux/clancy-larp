@@ -4,12 +4,16 @@
 //! goes on without, and the turn of the screen's picture, for which it does wait before each present. That holds it to its rate. Here one clock
 //! stands for all of them. It ticks once in the length of a frame, counted from its start, so that being late once does not add up; and an event
 //! happens once a tick, so no two waits for the same one end on one tick.
+//!
+//! Where a limit holds the pictures most of that wait comes before the tick that makes them ([`super::before_input`]).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// What a wait of the engine's is for: that one counts its frames.
 const FRAME: u32 = 0;
+/// The place of the turn of the screen's picture, which is waited for before each present.
+const TURN: usize = 2;
 /// The engine begins its frame although the wait's time was up.
 const BEGINS_ANYWAY: u32 = 2;
 /// The shortest frame the engine asks for.
@@ -106,7 +110,7 @@ impl Pace {
 
     /// Waits for an event, `milliseconds` at the most. Whether it came, and the number of the frame that begins with it.
     pub(super) fn wait(&self, event: u32, milliseconds: u32, how: u32) -> (bool, Option<u64>) {
-        let place = (event as usize).min(2);
+        let place = (event as usize).min(TURN);
         let limit = Duration::from_millis(milliseconds.into());
         let (tick, left, every) = {
             let mut c = self.clock();
@@ -125,6 +129,10 @@ impl Pace {
         if came {
             let mut c = self.clock();
             c.last[place] = c.last[place].max(tick);
+            drop(c);
+            if place == TURN && limit >= every {
+                super::before_input::turn(every, left);
+            }
         }
         let [with, at_once, without, time] = &self.counts;
         if came { with } else { without }.fetch_add(1, Relaxed);
@@ -140,11 +148,12 @@ impl Pace {
             (c.asked, c.every)
         };
         let [with, at_once, without, time] = self.counts.each_ref().map(|c| c.load(Relaxed));
-        format!("pace: a frame every {every:?} (the engine asks for {asked:?}); {with} waits for an event, {at_once} of them over at once, {without} that only looked; slept {} ms in all", time / 1000)
+        format!("pace: a frame every {every:?} (the engine asks for {asked:?}); {with} waits for an event, {at_once} of them over at once, {without} that only looked; slept {} ms in all; {}", time / 1000, super::before_input::line())
     }
 }
 
-fn sleep(time: Duration) {
+/// (Also the wait before a tick.)
+pub(super) fn sleep(time: Duration) {
     if time.is_zero() {
         return;
     }
@@ -167,6 +176,7 @@ fn sleep(time: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::before_input::{Beat, spare};
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
@@ -204,6 +214,114 @@ mod tests {
         c.set(20 * MS, start + 50 * MS);
         assert_eq!(c.next(2, ever, start + 55 * MS), (4, 15 * MS));
         assert_eq!(c.next(0, ever, start + 55 * MS), (3, Duration::ZERO));
+    }
+
+    /// The engine under a limit: the tick's thread, the one that draws and a card, each a frame at a time, and pictures that wait for the clock's turn.
+    struct Limited {
+        start: Instant,
+        clock: Clock,
+        beat: Beat,
+        /// When each of the three is free, in microseconds.
+        free: [u64; 3],
+        began: Vec<u64>,
+        shown: Vec<u64>,
+        /// What pictures waited for their turn, and when: those no tick has heard of yet.
+        told: Vec<(u64, u64, Duration)>,
+    }
+
+    impl Limited {
+        fn new() -> Limited {
+            let start = Instant::now();
+            let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: start, first: 0, last: [0; 3] };
+            Limited { start, clock, beat: Beat::new(Duration::ZERO), free: [0; 3], began: Vec::new(), shown: Vec::new(), told: Vec::new() }
+        }
+
+        fn frame(&mut self, [tick, draw, card]: [u64; 3], every: u64, before_input: bool) {
+            let (start, us) = (self.start, Duration::from_micros);
+            let ready = self.free[0];
+            let beat = &mut self.beat;
+            self.told.retain(|&(at, every, left)| {
+                if at <= ready {
+                    beat.turn(us(every), left);
+                }
+                at > ready
+            });
+            let until = self.beat.tick(start + us(ready)).filter(|_| before_input);
+            let began = until.map_or(ready, |until| (until - start).as_micros() as u64);
+            // It hands its frame over once the thread that draws is done with the one before, and the card takes one more than it works on.
+            let built = (began + tick).max(self.free[1]);
+            let drawn = (built + draw).max(self.free[2]);
+            if self.clock.every != us(every) {
+                self.clock.set(us(every), start + us(drawn));
+            }
+            let (turn, left) = self.clock.next(TURN, 1000 * MS, start + us(drawn));
+            self.clock.last[TURN] = turn;
+            self.told.push((drawn, every, left));
+            let shown = drawn + left.as_micros() as u64;
+            self.free = [built, shown, shown.max(self.free[2]) + card];
+            self.began.push(began);
+            self.shown.push(shown);
+        }
+
+        fn apart(&self) -> Vec<u64> {
+            self.shown.windows(2).map(|w| w[1] - w[0]).collect()
+        }
+
+        /// From the input to the picture's turn, and from one of those to the next: on average, over the last `n`.
+        fn lately(&self, n: usize) -> (u64, u64) {
+            let from = self.shown.len() - n;
+            let age = (from..self.shown.len()).map(|i| self.shown[i] - self.began[i]).sum::<u64>() / n as u64;
+            (age, (self.shown[self.shown.len() - 1] - self.shown[from - 1]) / n as u64)
+        }
+    }
+
+    #[test]
+    fn a_limit_is_waited_for_before_the_input_and_keeps_its_rate() {
+        for every in [16_667, 25_000, 33_333] {
+            let [old, new] = [false, true].map(|before_input| {
+                let mut all = Limited::new();
+                (0..600).for_each(|i| all.frame([5_000 + i * 7919 % 800, 4_000 + i * 104_729 % 800, 6_000], every, before_input));
+                let apart = all.apart();
+                assert!(apart[200..].iter().all(|a| a.abs_diff(every) <= 10), "{every} {before_input}: {:?}", apart[200..].iter().max());
+                all.lately(300)
+            });
+            // The work, what is spared, and what the work differs by.
+            assert!(new.0 < 9_000 + 1_600 + spare(Duration::from_micros(every)).as_micros() as u64 + 1_500, "{every}: {old:?} {new:?}");
+            assert!(new.0 + every / 3 < old.0, "{every}: {old:?} {new:?}");
+        }
+    }
+
+    #[test]
+    fn where_the_card_or_the_processor_is_the_limit_no_tick_waits() {
+        for work in [[9_000, 6_000, 21_000], [21_000, 6_000, 9_000], [6_000, 21_000, 9_000]] {
+            let [old, new] = [false, true].map(|before_input| {
+                let mut all = Limited::new();
+                (0..400).for_each(|_| all.frame(work, 16_667, before_input));
+                (all.began, all.shown)
+            });
+            assert_eq!(old, new, "{work:?}");
+        }
+        // It gets heavy under a limit that held, and light again: no frame is lost to the beat of before.
+        let (mut all, mut free) = (Limited::new(), Limited::new());
+        for card in [6_000, 24_000, 6_000, 24_000] {
+            for _ in 0..200 {
+                all.frame([5_000, 4_000, card], 16_667, true);
+                free.frame([5_000, 4_000, card], 16_667, false);
+            }
+            assert!(all.lately(100).1.abs_diff(free.lately(100).1) <= 20, "{card}: {:?} {:?}", all.lately(100), free.lately(100));
+        }
+    }
+
+    #[test]
+    fn a_long_tick_and_another_limit_cost_no_more_than_themselves() {
+        let mut all = Limited::new();
+        for i in 0..900 {
+            all.frame([if i == 300 { 45_000 } else { 5_000 }, 4_000, 6_000], if i < 600 { 25_000 } else { 16_667 }, true);
+        }
+        let apart = all.apart();
+        assert!(apart[320..590].iter().all(|a| a.abs_diff(25_000) <= 10), "{:?}", &apart[298..312]);
+        assert_eq!(apart[299..320].iter().filter(|&&a| a > 27_000).count(), 1, "the long one's own: {:?}", &apart[298..312]);
+        assert!(apart[610..].iter().all(|a| a.abs_diff(16_667) <= 10), "{:?}", &apart[598..615]);
     }
 
     #[test]

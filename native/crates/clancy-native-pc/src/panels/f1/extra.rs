@@ -649,7 +649,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("CLANCY_RAM_TRIM"),
     },
     Start { key: "pipeline_release", store: Store::Menu, values: ON_OFF, first: Some("CLANCY_PIPELINE_RELEASE") },
-    // One of two chiplets for the game (`crate::system::cores`).
+    // One of two chiplets for the game, or the fast cores beside slow ones (`crate::system::cores`).
     Start { key: "cores", store: Store::Menu, values: &[("free", "menu.choice.off"), ("ccd", "menu.choice.on")], first: Some("CLANCY_CORES") },
     Start { key: "audio_heap_lock", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_AUDIO_HEAP_LOCK") },
     // Clancy's PRECOMPILE WORKERS (Tools): the workers of the next shader preload
@@ -689,6 +689,25 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "cutscene_gate", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_CUTSCENE_GATE") },
     Start { key: "force_mfg_rtx40", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_FORCE_MFG_RTX40") },
     Start { key: "what_limits_fps", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_ADVISOR") },
+    // One option goes on and off by itself while the player plays, and its cost is said (`crate::compare`). Not kept.
+    Start {
+        key: "compare",
+        store: Store::Menu,
+        values: &[
+            ("0", "menu.choice.off"),
+            ("all", "look.compare.all"),
+            ("nothing", "look.compare.nothing"),
+            ("fog_filter", "look.start.fog_filter.label"),
+            ("water_filter", "look.start.water_filter.label"),
+            ("distant_rt_shadows", "look.start.distant_rt_shadows.label"),
+            ("rt_dynamic_shadows", "setting.rt_dynamic_shadows.label"),
+            ("water_light", "look.start.water_light.label"),
+            ("depth_of_field", "look.start.depth_of_field.label"),
+            ("lens_flares", "look.start.lens_flares.label"),
+            ("heat_haze", "look.start.heat_haze.label"),
+        ],
+        first: None,
+    },
     Start { key: "fps_line", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_FPS_LINE") },
     // Clancy's Stats rows: what the panel (F3) shows, at once (`CLANCY_PANEL_*`).
     Start { key: "stats_fps", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("CLANCY_PANEL_FPS") },
@@ -861,8 +880,24 @@ pub(super) const STARTS: &[Start] = &[
     },
     // Its raw reflections (`CLANCY_RR_RAW`): off by default, at the next start.
     Start { key: "rr_raw", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_RR_RAW") },
+    // The shadows it gets with no filter in front (`crate::render::rr::shadows`): none by default, at the next start.
+    Start {
+        key: "rr_raw_shadows",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("sun", "look.start.rr_raw_shadows.sun"), ("all", "look.start.rr_raw_shadows.all")],
+        first: Some("CLANCY_RR_RAW_SHADOWS"),
+    },
+    // Traced sun shadows and light (`crate::render::pt`): off by default, at the next start.
+    Start { key: "path_tracing", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_PATH_TRACING") },
     // What water mirrors gathered from its rays (`crate::render::smooth`): off by default, at once.
     Start { key: "water_filter", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_WATER_FILTER") },
+    // How strong the title's own white balance of the hour and the weather is (`crate::engine::weather_tint`).
+    Start {
+        key: "weather_tint",
+        store: Store::Menu,
+        values: &[("100", "100%"), ("75", "75%"), ("50", "50%"), ("25", "25%"), ("0", "0%")],
+        first: Some("CLANCY_WEATHER_TINT"),
+    },
     Start {
         key: "weather",
         store: Store::Menu,
@@ -1325,8 +1360,8 @@ pub(super) fn follows_controller(i: usize) -> bool {
 pub(super) fn pick(s: &mut State, i: usize, to: usize) {
     set(s, i, to);
     let turns_on = |i: usize, to: usize| STARTS[i].values[to].0 == "1";
-    if STARTS[i].key == "rr_raw"
-        && turns_on(i, to)
+    if matches!(STARTS[i].key, "rr_raw" | "rr_raw_shadows" | "path_tracing")
+        && STARTS[i].values[to].0 != "0"
         && let Some(rr) = start("ray_reconstruction")
         && !fixed(rr)
         && !super::lighting::locked("ray_reconstruction")
@@ -1345,6 +1380,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         crate::panels::f1::base::gpu::overlay::perf::set_size(crate::panels::f1::base::gpu::overlay::perf::Size::of(to as u32));
         tracing::info!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "compare" {
+        // At once and not kept: a game that began by changing its own picture would puzzle whoever forgot it.
+        crate::rows::set(o.key, value);
         return;
     }
     if let Some(went) = ours::set(o.key, value) {

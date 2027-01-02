@@ -4,7 +4,7 @@
 //! bus, and leaves it there when there is room again. Its answer to a program that asks how much it has (DXGI's) counts that as if it still lay on the card.
 //! The counters Task Manager reads know better: the PC's memory that this process has in use for the card grows by it.
 use std::sync::Once;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use windows::Win32::Foundation::LUID;
@@ -18,6 +18,12 @@ const EVERY: Duration = Duration::from_secs(3);
 pub(crate) const WORTH_A_WORD: u64 = 64 << 20;
 
 static BYTES: AtomicU64 = AtomicU64::new(0);
+static KNOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether Windows answered when it was looked at last. (Else nought bytes say nothing.)
+pub(super) fn known() -> bool {
+    KNOWN.load(Relaxed)
+}
 
 /// Bytes of ours that count as the card's and lie outside, when that was looked at last.
 pub(crate) fn bytes() -> u64 {
@@ -47,8 +53,11 @@ fn watch(luid: LUID) {
         if counter.is_none() {
             counter = Counter::of(luid);
         }
-        let Some((shared, [_, _, beside])) = counter.as_ref().and_then(Counter::read).zip(card::memory()) else { continue };
-        BYTES.store(outside(shared, beside, &mut usual), Relaxed);
+        let read = counter.as_ref().and_then(Counter::read).zip(card::memory());
+        if let Some((shared, [_, _, beside])) = read {
+            BYTES.store(outside(shared, beside, &mut usual), Relaxed);
+        }
+        KNOWN.store(read.is_some(), Relaxed);
     }
 }
 

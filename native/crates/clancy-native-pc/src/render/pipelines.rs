@@ -46,6 +46,7 @@ use super::formats::{Formats, depth_bias, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
 use super::slow::{self, On};
+use super::taken_in::{self, Lane};
 use super::{by_depth, joined, rectangles, rootsig, sampler_places, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
@@ -108,6 +109,8 @@ pub struct Made {
     last: AtomicU32,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
     since: AtomicU64,
+    /// Since when a second thread makes it beside the first ([`Pipelines::help`]), by [`clock`]. 0: none does.
+    helped: AtomicU64,
     /// How often the driver refused it so far, and when it may be asked again, by [`clock`] ([`AGAIN`]).
     tries: AtomicU8,
     again: AtomicU64,
@@ -163,6 +166,9 @@ const NOW: u8 = 2;
 const BEGUN: u8 = 3;
 /// What the driver is at for longer than this no draw waits for any more: every frame would, for as long as draws wait.
 const STUCK: Duration = Duration::from_secs(30);
+/// A draw waits for what the driver has been at for so long: then another thread has it made once more, from the beginning. (Drivers have been seen
+/// not to come back from what they had kept themselves. Of those a draw needs, few take longer than two seconds.)
+const SLOW: Duration = Duration::from_secs(4);
 /// What the driver refuses after more than this is not tried again. (It takes a few seconds at most; one that took minutes took all of the PC's memory.)
 const TOO_LONG: Duration = Duration::from_secs(60);
 
@@ -272,7 +278,7 @@ impl Made {
     /// first set, and not to guard that.
     pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
         let Some(State { state, used, sets, .. }) = self.there() else { return false };
-        let began = slow::begins();
+        let (began, at) = (slow::begins(), taken_in::begins());
         // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
         let set = || unsafe { list.SetPipelineState(state) };
         let mut first = false;
@@ -286,6 +292,7 @@ impl Made {
                 set();
             }
         });
+        taken_in::is_over(at, first, began.is_some());
         if began.is_some() {
             slow::is_over(began, || format!("to set {}", self.past()));
             sets.fetch_add(1, Ordering::Relaxed);
@@ -329,11 +336,17 @@ impl Made {
 
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
+        self.finish_as(result, false);
+    }
+
+    /// The same. `set`: some list had the state set already.
+    fn finish_as(&self, result: Result<ID3D12PipelineState, String>, set: bool) {
         let mut done = lock(&self.done);
         self.since.store(0, Ordering::Release);
         match result {
             Ok(state) => {
-                let state = State { state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
+                let used = if set { OnceLock::from(Instant::now()) } else { OnceLock::new() };
+                let state = State { state, used, born: Instant::now(), sets: AtomicU32::new(0) };
                 self.state.store(Box::into_raw(Box::new(state)), Ordering::SeqCst);
             }
             Err(why) => drop(self.failed.set(why)),
@@ -358,15 +371,34 @@ impl Made {
     fn begin(&self) -> bool {
         let begins = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok();
         if begins {
+            self.helped.store(0, Ordering::Release);
             self.since.store(clock(), Ordering::Release);
         }
         begins
     }
 
+    /// Whether a second thread should make it, too: the first has been at it for [`SLOW`], and nobody else has begun. (Then the caller is to.)
+    fn wants_help(&self) -> Option<u64> {
+        let since = self.since.load(Ordering::Acquire);
+        let slow = since != 0 && self.recipe.is_some() && clock().saturating_sub(since) > SLOW.as_millis() as u64;
+        (slow && self.helped.compare_exchange(0, clock(), Ordering::AcqRel, Ordering::Acquire).is_ok()).then_some(since)
+    }
+
+    /// Whether the second has only just begun, and is worth a longer wait.
+    pub(super) fn being_helped(&self) -> bool {
+        let helped = self.helped.load(Ordering::Acquire);
+        helped != 0 && clock().saturating_sub(helped) <= STUCK.as_millis() as u64
+    }
+
+    /// For whoever has an answer about what was begun at `since`: whether it is the first to have one. (The other's is thrown away.)
+    fn settles(&self, since: u64) -> bool {
+        since != 0 && self.since.compare_exchange(since, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
     /// The driver has been at it for so long that it may never be done with it. Then what it is.
     pub(super) fn stuck(&self) -> Option<String> {
         let since = self.since.load(Ordering::Acquire);
-        let stuck = since != 0 && clock().saturating_sub(since) > STUCK.as_millis() as u64;
+        let stuck = since != 0 && clock().saturating_sub(since) > STUCK.as_millis() as u64 && !self.being_helped();
         stuck.then(|| self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default())
     }
 
@@ -421,6 +453,7 @@ impl Made {
             name,
             last: AtomicU32::new(0),
             since: AtomicU64::new(0),
+            helped: AtomicU64::new(0),
             tries: AtomicU8::new(0),
             again: AtomicU64::new(0),
             marked: OnceLock::new(),
@@ -504,6 +537,10 @@ struct Shared {
     /// States taken away, and when: lists begun before that may still have them.
     going: Mutex<VecDeque<(Instant, Vec<Box<State>>)>>,
     gone: AtomicU64,
+    /// Whoever made a state sets it for the first time ([`Self::set_once`]).
+    first_by_makers: AtomicBool,
+    /// The lists for that: as many as threads ever were at it at a time.
+    lanes: Mutex<Vec<Lane>>,
 }
 
 /// A thread that makes something nobody waits for yet, at a low rank. When a draw does wait for it, whoever records that draw raises it.
@@ -562,6 +599,8 @@ impl Pipelines {
             there: Mutex::default(),
             going: Mutex::default(),
             gone: AtomicU64::new(0),
+            first_by_makers: AtomicBool::new(taken_in::on()),
+            lanes: Mutex::default(),
         });
         let start = |n| {
             let shared = shared.clone();
@@ -718,6 +757,15 @@ impl Pipelines {
         self.shared.compiled.as_ref().map_or(0, Compiled::not_written)
     }
 
+    /// For a draw that waits: has a second thread make what the driver does not come back from.
+    pub(crate) fn help(&self, made: &Arc<Made>) {
+        let Some(since) = made.wants_help() else { return };
+        let (shared, made) = (self.shared.clone(), made.clone());
+        // (A thread of its own, which nobody waits for: the driver may not come back from this one either.)
+        let began = std::thread::Builder::new().name("pipelines again".into()).spawn(move || shared.make_beside(&made, since));
+        drop(began.inspect_err(|why| tracing::warn!("PC renderer: a thread for a second try: {why}")));
+    }
+
     /// A draw is about to use the state of `made`: true if there is one, and then it stays for [`STAYS`] turns. If not, [`Self::get`] asks for it.
     pub(crate) fn want(&self, made: &Made) -> bool {
         made.want(self.shared.turn.load(Ordering::Relaxed))
@@ -766,6 +814,17 @@ impl Pipelines {
         let mut of: Vec<(u32, Name)> = lock(&self.shared.there).iter().map(|m| (m.last.load(Ordering::Relaxed), m.name)).filter(|(last, _)| *last >= turn.max(1)).collect();
         of.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
         of.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// The states draws wanted in this turn or the one before, without those no list has had set yet ([`taken_in`]).
+    pub(super) fn in_use(&self) -> Vec<ID3D12PipelineState> {
+        let s = &*self.shared;
+        let now = s.turn.load(Ordering::Relaxed);
+        let wanted = |m: &&Arc<Made>| m.last.load(Ordering::Relaxed).saturating_add(1) >= now;
+        // SAFETY: a box of [`Made::finish`]'s, or null. Nobody lets go of one that was wanted so lately ([`STAYS`]). (Not [`Made::there`]: one that is just
+        // being taken away is none of these, and nobody has to wait for that.)
+        let state = |m: &Arc<Made>| unsafe { m.state.load(Ordering::SeqCst).as_ref() }.filter(|t| t.used.get().is_some()).map(|t| t.state.clone());
+        lock(&s.there).iter().filter(wanted).filter_map(state).collect()
     }
 
     /// What is kept on disk, in words.
@@ -979,6 +1038,22 @@ impl Shared {
         }
     }
 
+    /// The driver finishes a state when a list has it set for the first time, which takes up to some milliseconds: whoever made it does that, before anybody
+    /// else has it, in a list nobody runs ([`taken_in`]). Whether it was done; if not, the first draw does it.
+    fn set_once(&self, made: &Made, state: &ID3D12PipelineState) -> bool {
+        if !self.first_by_makers.load(Ordering::Relaxed) || !cfg!(test) && taken_in::left_to_draws() {
+            return false;
+        }
+        let lane = lock(&self.lanes).pop();
+        let Some(lane) = lane.or_else(|| Lane::new(&self.device).ok()) else { return false };
+        let mut done = false;
+        made.while_set(|| done = lane.first(state).is_ok());
+        if done {
+            lock(&self.lanes).push(lane);
+        }
+        done
+    }
+
     /// The first of what draws want, else the first of what is made ahead (then `true` beside it). Waits for one; none when it is over.
     fn next(&self) -> Option<(Arc<Made>, bool)> {
         let mut q = lock(&self.queues);
@@ -999,9 +1074,30 @@ impl Shared {
         }
     }
 
+    /// Makes what another thread has been at since `since`, without what the driver kept of it.
+    fn make_beside(&self, made: &Arc<Made>, since: u64) {
+        let Some(recipe) = made.recipe.as_ref() else { return };
+        let began = Instant::now();
+        let make = || recipe.make_afresh(&self.device, &self.pack, self.broken.get());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
+        let state = match result {
+            Ok(state) => state,
+            // (The first thread may still have it made.)
+            Err(why) => return tracing::warn!("PC renderer: {}: the second try of it failed: {why}", recipe.programs),
+        };
+        if !made.settles(since) {
+            return;
+        }
+        tracing::warn!("PC renderer: {}: the driver did not come back from its first try; a second one took {:.1} s", recipe.programs, began.elapsed().as_secs_f64());
+        self.made.fetch_add(1, Ordering::AcqRel);
+        lock(&self.there).push(made.clone());
+        made.finish(Ok(state));
+    }
+
     fn make_one(&self, made: &Arc<Made>) {
         let now = made.asked.load(Ordering::Acquire) == NOW;
         let Some(recipe) = made.recipe.as_ref().filter(|_| made.begin()) else { return };
+        let since = made.since.load(Ordering::Acquire);
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
         let tries = made.tries.load(Ordering::Acquire);
@@ -1012,6 +1108,11 @@ impl Shared {
             recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get())
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
+        if !made.settles(since) {
+            // A second thread was done with it first.
+            tracing::info!("PC renderer: {}: the driver is done with the first try of it only now, after {:.0} s", recipe.programs, began.elapsed().as_secs_f64());
+            return;
+        }
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
             let from = match &result {
@@ -1053,7 +1154,8 @@ impl Shared {
         if there && tries > 0 {
             tracing::info!("PC renderer: {}: there after {tries} refusals", recipe.programs);
         }
-        made.finish(result);
+        let set = result.as_ref().is_ok_and(|state| self.set_once(made, state));
+        made.finish_as(result, set);
     }
 }
 
@@ -1341,6 +1443,21 @@ impl Recipe {
         };
         // (One that has just gone on the list may have another form of the program behind it.)
         make().or_else(|why| if !own.get() && self.is_own(pack, broken) { make() } else { Err(why) }).map_err(|why: String| self.wrong(pack, &why))
+    }
+
+    /// The pipeline once more, with nothing of what the driver kept of it, and with the pack's other form of the program where there is one.
+    fn make_afresh(&self, device: &ID3D12Device2, pack: &Pack, broken: Option<&Broken>) -> Result<ID3D12PipelineState, String> {
+        if self.is_left_out() {
+            return Err("this card goes without it".into());
+        }
+        let (first, pixel, ..) = self.code(pack, broken)?;
+        let of = &self.programs.first;
+        if let Some(other) = pack.own(of.hash, of.stage, &first).or_else(|| pack.plain(of.hash, of.stage))
+            && let Ok(state) = self.make_of(device, &other, pixel.as_deref(), None)
+        {
+            return Ok(state);
+        }
+        self.make_of(device, &first, pixel.as_deref(), None)
     }
 
     /// The driver refused pipeline `name`. Where the pack has its program in a plain form too, that is taken from now on: with this card, driver and
@@ -2264,6 +2381,57 @@ pub(crate) mod tests {
         assert_eq!((s.made, s.gone, s.waiting, going()), (2, 1, 0, 1));
     }
 
+    /// What is drawn with lately is set beside the frame, in a list nobody runs, while others set the same: never one that no list has had yet.
+    #[test]
+    fn those_in_use_are_set_beside_the_lists_that_have_them() {
+        let (Some(gpu), Some(pack)) = (crate::render::testgpu::Gpu::get(), small_pack("in-use")) else { return };
+        let pipelines = Pipelines::new(&gpu.device, pack, 2).unwrap();
+        pipelines.shared.first_by_makers.store(true, Ordering::Relaxed);
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let make = |of: std::ops::RangeInclusive<u32>| -> Vec<_> {
+            let all: Vec<_> = of.map(|n| pipelines.prepare(&with_mask(n), false)).collect();
+            assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
+            all
+        };
+        let sets = |of: &[Arc<Made>]| {
+            gpu.run(|list| {
+                of.iter().for_each(|m| {
+                    assert!(pipelines.want(m) && m.set(list));
+                });
+            });
+        };
+        let turned = |n: u32| {
+            // SAFETY: what has them is through.
+            (0..n).for_each(|_| _ = unsafe { pipelines.turn(&|_| true) });
+        };
+        let set = |m: &Arc<Made>| m.there().unwrap().used.get().is_some();
+        let all = make(1..=24);
+        assert!(all.iter().all(set), "whoever made one has set it");
+        turned(2);
+        assert!(pipelines.in_use().is_empty(), "nobody drew with one yet");
+        // (Left to draws, as with other makers' cards: wanted, but one of them not set by then.)
+        pipelines.shared.first_by_makers.store(false, Ordering::Relaxed);
+        let others = make(40..=41);
+        assert!(!others.iter().any(set) && others.iter().all(|m| pipelines.want(m)));
+        sets(&others[..1]);
+        assert_eq!(pipelines.in_use().len(), 1);
+        turned(2);
+        sets(&all[..16]);
+        let states = pipelines.in_use();
+        assert_eq!(states.len(), 16);
+        // (By a turn each: those set again stay in use, the others do not.)
+        turned(1);
+        sets(&all[..4]);
+        turned(1);
+        let mut now: Vec<_> = pipelines.in_use().iter().map(|s| s.as_raw() as usize).collect();
+        let mut wants: Vec<_> = all[..4].iter().map(|m| m.state().unwrap().as_raw() as usize).collect();
+        now.sort_unstable();
+        wants.sort_unstable();
+        assert_eq!(now, wants);
+        let rounds = taken_in::rounds(&gpu.device, &states, 200, || sets(&all[..16]));
+        println!("a pipeline set again that nothing is new of: {:.0} ns", rounds.as_nanos() as f64 / (200.0 * 16.0));
+    }
+
     /// Draws on several threads want pipelines while others go: none is left out, and none has a state that is gone.
     #[test]
     fn a_state_somebody_draws_with_does_not_go() {
@@ -2583,6 +2751,26 @@ pub(crate) mod tests {
         assert_eq!(made.stuck().as_deref(), Some("vertex 0000000000000002"));
         made.finish(Err("at last".into()));
         assert!(made.stuck().is_none() && made.failed().is_some());
+    }
+
+    #[test]
+    fn what_the_driver_does_not_come_back_from_a_second_thread_makes() {
+        let (Some(device), Some(pack)) = (device(), small_pack("again")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let of = described(V_TRIANGLE, None, depth_alone());
+        let made = pipelines.get(&of, false);
+        // (No thread is there: this one is at it, and stays at it.)
+        assert!(made.begin());
+        pipelines.help(&made);
+        assert!(!made.being_helped(), "it has only just begun");
+        let since = clock() - SLOW.as_millis() as u64 - 1000;
+        made.since.store(since, Ordering::Release);
+        pipelines.help(&made);
+        assert!(made.being_helped() && made.stuck().is_none());
+        assert!(made.wait(Duration::from_secs(20)).is_some() && pipelines.want(&made));
+        assert_eq!((pipelines.stats().made, made.since.load(Ordering::Acquire)), (1, 0));
+        assert!(!made.settles(since), "the first comes too late");
+        assert!(made.wants_help().is_none());
     }
 
     const SIZE: u32 = 4;
@@ -3167,6 +3355,21 @@ pub(crate) mod tests {
         make(&device, &pack, &these, &mut went);
         went.print(began);
         assert!(!these.is_empty());
+    }
+
+    /// The raw forms of the shadows in a pack of raw forms (`render.raw.pack`): all there, and made by the card.
+    #[test]
+    #[ignore = "needs a pack of raw forms (`CLANCY_NATIVE_TEST_PACK=<render.raw.pack>`) and a card that traces rays"]
+    fn the_raw_forms_of_the_shadows_are_made() {
+        let device = chosen_device(false);
+        let pack = Arc::new(Pack::open(&real()).unwrap());
+        assert!(super::super::rr::shadows::whole_of_all(|hash| pack.has(hash, Stage::Compute)));
+        let all: Vec<Pipeline> = pack.programs().filter(|&(hash, _)| super::super::rr::shadows::is(hash)).map(|(hash, _)| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None }).collect();
+        let these: Vec<(&Pipeline, bool)> = all.iter().map(|p| (p, false)).collect();
+        let (began, mut went) = (Instant::now(), Went::default());
+        make(&device, &pack, &these, &mut went);
+        went.print(began);
+        assert!(these.len() == 11 && went.failed.is_empty());
     }
 
     /// The programs the pack has in a plain form too, in both forms on the card: the second has to fit what the first one binds.

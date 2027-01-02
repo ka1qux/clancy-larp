@@ -82,6 +82,11 @@ fn button_message(message: u32, wparam: usize) -> Option<(u8, bool)> {
     })
 }
 
+/// The same for the middle button and the two at the side alone, which a player may give what a key of the keyboard does.
+pub fn spare_button(message: u32, wparam: usize) -> Option<(usize, bool)> {
+    button_message(message, wparam).filter(|(vk, _)| matches!(vk, 4..=6)).map(|(vk, down)| (vk.into(), down))
+}
+
 // This branch consumes the window message before note_button. Keep the
 // click out of gameplay even if the panel closes while it is still down.
 fn rebind_button(message: u32, wparam: usize, swallowed: &AtomicU32, captured: &AtomicU8) -> bool {
@@ -2862,11 +2867,37 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         camera_locked,
         context == StickContext::Radio,
     );
+    // A screen that wants a stick or a trigger by degrees has the keys, and mostly the mouse.
+    let hands = crate::hands::task().filter(|_| in_world && !unlocked && !radial_wheel && !phone_up && !rs_mouse_held);
+    let hand_keys = |ways: [bool; 4]| {
+        let way = |back: bool, forth: bool| f32::from(i8::from(forth) - i8::from(back));
+        [way(ways[0], ways[1]), way(ways[2], ways[3])]
+    };
+    let hands = hands.map(|task| {
+        let any = |keys: &[u8]| keys.iter().copied().any(&held);
+        let held = crate::hands::Held {
+            moves: hand_keys([any(&b.axes[2]), any(&b.axes[3]), any(&b.axes[4]), any(&b.axes[5])]),
+            arrows: hand_keys([held(0x25), held(0x27), held(0x28), held(0x26)]),
+            pull: aiming,
+            fire: any(&b.axes[1]),
+        };
+        (task, held)
+    });
+    if HANDS_WERE.swap(hands.map_or(0, |(task, _)| task as u8), Relaxed) != hands.map_or(0, |(task, _)| task as u8) {
+        // (A button still held was for what was there before.)
+        SWALLOWED.fetch_or(physical, Relaxed);
+        if hands.is_none() {
+            crate::hands::rest();
+        }
+    }
+    let hands_mouse = native_eligible && hands.is_some_and(|(task, held)| crate::hands::has_mouse(task, held));
+    let pos_mode = if hands_mouse { 0 } else { pos_mode };
     let positional_stick = pos_mode != 0;
-    let mouse_flies = native_eligible && !positional_stick && !phone_up && actual_seat == Seat::AircraftPilot && *FLIGHT_MOUSE;
-    crate::mouselook::set_stick_routed(native_eligible && (positional_stick || mouse_flies));
+    let mouse_flies = native_eligible && !positional_stick && !hands_mouse && !phone_up && actual_seat == Seat::AircraftPilot && *FLIGHT_MOUSE;
+    crate::mouselook::set_stick_routed(native_eligible && (positional_stick || mouse_flies || hands_mouse));
     crate::mouselook::set_aiming(aiming && in_world && !phone_up && actual_seat == Seat::None, || !crate::vehicle::unarmed());
     let native = native_eligible && !positional_stick && !mouse_flies;
+    let hand_counts = if hands_mouse { crate::mouselook::take_stick_delta() } else { [0; 2] };
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if native {
         m.velocity = [0.0; 2];
@@ -3002,7 +3033,10 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     pad.buttons |= phone_pad.buttons | radio_buttons;
     pad.right_trigger = pad.right_trigger.max(phone_pad.right_trigger);
     slowed_on_map(&mut pad, ui, key_stick_menu());
-    Some(m.triggers.finish(pad, on_foot && !unlocked))
+    if let Some((task, held)) = hands {
+        pad = crate::hands::step(task, held, hand_counts, now, pad);
+    }
+    Some(m.triggers.finish(pad, on_foot && !unlocked && hands.is_none()))
 }
 
 /// `CLANCY_FLIGHT_MOUSE=1`: in the pilot's seat the mouse tilts the aircraft (the left stick) and leaves the camera alone.
@@ -3127,6 +3161,8 @@ fn lock_sprint() -> MutexGuard<'static, Sprint> {
 static UI_WAS_ON: AtomicBool = AtomicBool::new(false);
 /// The [`Phone`] of the frame before.
 static PHONE_WAS: AtomicU8 = AtomicU8::new(Phone::Away as u8);
+/// The screen of [`crate::hands`] of the frame before.
+static HANDS_WERE: AtomicU8 = AtomicU8::new(0);
 /// Mouse buttons held since a menu let the mouse go: ignored until let go.
 static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// Mask the activating button before focus changes. A frame can see it down
@@ -3187,6 +3223,42 @@ fn focus_click(message: u32, wparam: usize, lparam: isize) -> bool {
     }
 }
 
+/// What the key `vk` does to mouse and keys themselves as it goes down. (A side button of the mouse may be one of these keys too.)
+fn hotkey(hwnd: HWND, vk: usize) {
+    let on_foot_vk = usize::from(hotkey_on_foot());
+    let mouse_vk = usize::from(hotkey_mouse_capture());
+    let ac_vk = usize::from(hotkey_auto_center());
+    if on_foot_vk != 0 && vk == on_foot_vk {
+        let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled");
+        crate::tell(if next { "Keyboard driving off: keys act as on foot" } else { "Keyboard driving on" });
+    } else if mouse_vk != 0 && vk == mouse_vk {
+        let unlocked = !USER_UNLOCKED.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+        if unlocked {
+            crate::mouselook::set_captured(hwnd, false);
+            // Show the arrow immediately without waiting for the next WM_SETCURSOR.
+            // SAFETY: plain Win32 call on the window's thread; a system cursor.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+        }
+        tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled");
+        crate::tell(if unlocked { "Mouse released" } else { "Mouse captured" });
+    } else if ac_vk != 0 && vk == ac_vk && crate::vehicle::auto_center_hook_active() {
+        let next = crate::vehicle::cycle_auto_center();
+        let _ = set_vehicle_auto_center_mode(next);
+        crate::tell(&format!("Vehicle camera auto-center: {}", next.as_str()));
+    } else if matches!(vk, 0xDB | 0xDD) && crate::mouselook::captured() {
+        let factor = if vk == 0xDB { 1.0 / 1.15 } else { 1.15 };
+        match step_aim_sensitivity(factor) {
+            Ok(_) => {
+                tracing::info!(aim_sensitivity = aim_sensitivity(), "mouse and keyboard: AimSensitivity adjusted");
+                // (Counted as Clancy does: 1 is what is usual.)
+                crate::tell(&format!("Mouse sensitivity {:.2}", aim_sensitivity() / DEFAULT_AIM_SENSITIVITY));
+            }
+            Err(error) => tracing::warn!(%error, "mouse and keyboard: could not save AimSensitivity"),
+        }
+    }
+}
+
 /// The window's messages: mouse buttons and the wheel noted, and the cursor
 /// hidden over the client area while the look holds it. Every message but a
 /// hidden cursor's goes on to the window.
@@ -3239,38 +3311,7 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
         wm::WM_KEYDOWN => {
             let is_repeat = (lparam & (1 << 30)) != 0;
             if !is_repeat && !crate::held_out() {
-                let on_foot_vk = usize::from(hotkey_on_foot());
-                let mouse_vk = usize::from(hotkey_mouse_capture());
-                let ac_vk = usize::from(hotkey_auto_center());
-                if on_foot_vk != 0 && wparam == on_foot_vk {
-                    let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
-                    tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled");
-                    crate::tell(if next { "Keyboard driving off: keys act as on foot" } else { "Keyboard driving on" });
-                } else if mouse_vk != 0 && wparam == mouse_vk {
-                    let unlocked = !USER_UNLOCKED.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
-                    if unlocked {
-                        crate::mouselook::set_captured(hwnd, false);
-                        // Show the arrow immediately without waiting for the next WM_SETCURSOR.
-                        // SAFETY: plain Win32 call on the window's thread; a system cursor.
-                        unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
-                    }
-                    tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled");
-                    crate::tell(if unlocked { "Mouse released" } else { "Mouse captured" });
-                } else if ac_vk != 0 && wparam == ac_vk && crate::vehicle::auto_center_hook_active() {
-                    let next = crate::vehicle::cycle_auto_center();
-                    let _ = set_vehicle_auto_center_mode(next);
-                    crate::tell(&format!("Vehicle camera auto-center: {}", next.as_str()));
-                } else if matches!(wparam, 0xDB | 0xDD) && crate::mouselook::captured() {
-                    let factor = if wparam == 0xDB { 1.0 / 1.15 } else { 1.15 };
-                    match step_aim_sensitivity(factor) {
-                        Ok(_) => {
-                            tracing::info!(aim_sensitivity = aim_sensitivity(), "mouse and keyboard: AimSensitivity adjusted");
-                            // (Counted as Clancy does: 1 is what is usual.)
-                            crate::tell(&format!("Mouse sensitivity {:.2}", aim_sensitivity() / DEFAULT_AIM_SENSITIVITY));
-                        }
-                        Err(error) => tracing::warn!(%error, "mouse and keyboard: could not save AimSensitivity"),
-                    }
-                }
+                hotkey(hwnd, wparam);
             }
         }
         wm::WM_MOUSEWHEEL => {
@@ -3285,7 +3326,14 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return Some(1);
         }
-        _ => note_button(message, wparam),
+        _ => {
+            if let Some((vk, true)) = spare_button(message, wparam)
+                && !crate::held_out()
+            {
+                hotkey(hwnd, vk);
+            }
+            note_button(message, wparam);
+        }
     }
     None
 }
@@ -3293,6 +3341,14 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_buttons_at_the_side_may_be_keys() {
+        let says = [wm::WM_XBUTTONDOWN, wm::WM_XBUTTONUP, wm::WM_XBUTTONDBLCLK].map(|m| [1usize, 2].map(|n| spare_button(m, n << 16)));
+        assert_eq!(says, [[Some((5, true)), Some((6, true))], [Some((5, false)), Some((6, false))], [Some((5, true)), Some((6, true))]]);
+        assert_eq!(spare_button(wm::WM_MBUTTONDOWN, 0), Some((4, true)));
+        assert_eq!([wm::WM_LBUTTONDOWN, wm::WM_RBUTTONDOWN, wm::WM_KEYDOWN].map(|m| spare_button(m, 5)), [None; 3]);
+    }
 
     #[test]
     fn a_layout_is_understood_as_a_whole() {

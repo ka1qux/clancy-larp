@@ -7,7 +7,8 @@
 //! The pieces: `natives.rs` (the title's script natives and the tick they run
 //! on), `world.rs` (what a scene asks of the world), `hold.rs` (the world held
 //! still), `go.rs` (one `go`), `camera.rs` (a camera that stands where the
-//! scene says).
+//! scene says) and `ride.rs` (a straight road at one speed, in a car the
+//! trainer's spawn makes).
 //!
 //! A shot is asked for here on the script tick and taken from a frame the window shows a little later
 //! ([`crate::render::pictures`]), at full size; the scene waits for the file before its next step, so a
@@ -31,6 +32,7 @@ mod camera;
 mod go;
 mod hold;
 mod natives;
+mod ride;
 mod world;
 
 use std::path::{Path, PathBuf};
@@ -41,6 +43,7 @@ use std::time::Duration;
 use camera::Pose;
 use go::{CAMERA_M, Go, Height, Stop};
 use hold::Hold;
+use ride::{Course, Over, Ride};
 use world::{World, camera_away};
 
 /// A shot not written in this long loses the run: the presenter stopped
@@ -55,6 +58,8 @@ const STILL_MS: u128 = 3_000;
 /// that, before the first step (about eight seconds of frames).
 const READY_TICKS: u32 = 60;
 const AFTER_TICKS: u32 = 500;
+/// A frame that took longer than this is counted by itself on a ride: less than thirty a second.
+const SLOW_MS: f32 = 33.4;
 /// The player has the controls until this long after the last touch ([`clancy_native_input::untouched_for`]).
 const THEIRS: Duration = Duration::from_secs(10);
 /// A title they have played does not end by itself before this long after it.
@@ -70,6 +75,13 @@ enum Step {
     Shot(String),
     /// The frames of so long are counted, under a name.
     Measure(String, u128),
+    /// The same for as long as the ride goes on from here; the steps do not wait.
+    MeasureRide(String),
+    /// The player goes along a road at one speed, while the steps go on.
+    Ride(Course),
+    RideOff,
+    /// Until the ride is so old; none: until it is over.
+    WaitRide(Option<u128>),
     /// The benchmark goes on by what it measured. (No word of a scene's file.)
     Decide,
     /// The benchmark says how far it is. (Neither.)
@@ -204,6 +216,29 @@ fn step(words: &[&str]) -> Result<Step, String> {
             }
             Ok(Step::Weather(name.to_ascii_lowercase()))
         }
+        "wait" if rest.first() == Some(&"ride") => match rest {
+            [_] => Ok(Step::WaitRide(None)),
+            [_, seconds] => match number(seconds, "seconds")? {
+                s if (0.0..=ride::MOST_S).contains(&s) => Ok(Step::WaitRide(Some((f64::from(s) * 1000.0).round() as u128))),
+                s => Err(format!("wait ride {s}: want 0 to {} seconds", ride::MOST_S)),
+            },
+            _ => Err("`wait ride` takes nothing or SECONDS".into()),
+        },
+        "ride" => match rest {
+            ["off"] => Ok(Step::RideOff),
+            [name, x, y, z, heading, speed, seconds] if word_name(name) => {
+                let (speed, seconds) = (number(speed, "speed")?, number(seconds, "seconds")?);
+                if !(1.0..=100.0).contains(&speed) {
+                    return Err(format!("ride {name}: {speed} m/s: want 1 to 100"));
+                }
+                if !(1.0..=ride::MOST_S).contains(&seconds) {
+                    return Err(format!("ride {name}: {seconds}: want 1 to {} seconds", ride::MOST_S));
+                }
+                let from = [number(x, "x")?, number(y, "y")?, number(z, "z")?];
+                Ok(Step::Ride(Course { name: (*name).into(), from, heading: number(heading, "heading")?, speed, ms: (f64::from(seconds) * 1000.0).round() as u128 }))
+            }
+            _ => Err("`ride` takes NAME X Y Z HEADING SPEED SECONDS, or off".into()),
+        },
         "wait" => {
             let seconds = number(one("SECONDS")?, "seconds")?;
             if !(0.0..=3600.0).contains(&seconds) {
@@ -219,6 +254,7 @@ fn step(words: &[&str]) -> Result<Step, String> {
             Ok(Step::Ready((f64::from(seconds) * 1000.0).round() as u128))
         }
         "measure" => match rest {
+            [name, "ride"] if word_name(name) => Ok(Step::MeasureRide((*name).into())),
             [name, seconds] if word_name(name) => {
                 let seconds = number(seconds, "seconds")?;
                 if !(1.0..=60.0).contains(&seconds) {
@@ -226,7 +262,7 @@ fn step(words: &[&str]) -> Result<Step, String> {
                 }
                 Ok(Step::Measure((*name).into(), (f64::from(seconds) * 1000.0).round() as u128))
             }
-            _ => Err("`measure` takes NAME SECONDS".into()),
+            _ => Err("`measure` takes NAME SECONDS, or NAME ride".into()),
         },
         "shot" => {
             let name = one("NAME")?;
@@ -275,7 +311,7 @@ fn step(words: &[&str]) -> Result<Step, String> {
             [key, value @ ..] if !value.is_empty() => Ok(Step::Set((*key).into(), value.join(" "))),
             _ => Err("`set` takes KEY VALUE, as in settings.ini".into()),
         },
-        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, camera, freeze, empty, player, key or set")),
+        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, ride, camera, freeze, empty, player, key or set")),
     }
 }
 
@@ -293,6 +329,9 @@ fn parse(text: &str) -> Result<Vec<Step>, String> {
             && !names.insert(name.clone())
         {
             return Err(at(format!("a second shot named `{name}`")));
+        }
+        if matches!(step, Step::RideOff | Step::WaitRide(_) | Step::MeasureRide(_)) && !steps.iter().any(|s| matches!(s, Step::Ride(_))) {
+            return Err(at("there is no `ride` before this".into()));
         }
         steps.push(step);
     }
@@ -332,6 +371,9 @@ enum Doing {
     Wait { until_ms: u128 },
     /// `most_ms`: when it ends whatever the title's idle camera does.
     Measure { name: String, ms: u128, until_ms: u128, most_ms: u128 },
+    /// Until the ride has its car and is on its way, or there is none.
+    Ride,
+    WaitRide(Option<u128>),
     /// Until the PC renderer has every pipeline it asked for, for [`STILL_MS`] together (`since_ms`), or that long.
     Ready { until_ms: u128, since_ms: Option<u128> },
     Shot { name: String, path: PathBuf, since_ms: u128 },
@@ -360,12 +402,16 @@ struct Scene {
     /// They have them.
     theirs: bool,
     bench: Option<bench::Bench>,
+    /// The ride under way, whatever the steps do meanwhile.
+    ride: Option<Ride>,
+    /// What is measured of it, and since when.
+    measures: Option<(String, u128)>,
 }
 
 impl Scene {
     fn new(steps: Vec<Step>, shots: &Path, pictures: Box<dyn Pictures>, ms: fn() -> u128, touched: fn() -> Option<Duration>) -> Self {
         let shots = shots.to_path_buf();
-        Scene { steps, next: 0, doing: Doing::World(0), ready: 0, shots, pictures, ms, hold: Hold::default(), went: false, place: None, clock: None, strayed: false, returns: false, touched, theirs: false, bench: None }
+        Scene { steps, next: 0, doing: Doing::World(0), ready: 0, shots, pictures, ms, hold: Hold::default(), went: false, place: None, clock: None, strayed: false, returns: false, touched, theirs: false, bench: None, ride: None, measures: None }
     }
 
     /// How many steps have begun; nought before the world is there.
@@ -403,15 +449,61 @@ impl Scene {
         }
         self.come_back(frame, world);
         self.hold.set_theirs(theirs || self.returns);
-        let held = self.hold.tick(world);
-        let end = held.map_or_else(|why| Some(End::Lost(why)), |()| self.step(frame, world));
+        let mut end = self.ride_on(frame, world).err().map(End::Lost);
+        if end.is_none() {
+            let held = self.hold.tick(world);
+            end = held.map_or_else(|why| Some(End::Lost(why)), |()| self.step(frame, world));
+        }
         if end.is_some() {
+            self.ride_ends(frame, world, &Over::Off);
             self.hold.release(world);
             let at = world.coords(world.player());
             tracing::info!("scene: the player ends at x={:.3} y={:.3} z={:.3}, {}", at[0], at[1], at[2], stamp(frame));
             self.doing = Doing::Done;
         }
         end
+    }
+
+    /// One tick of the ride, if there is one. An error: it is lost, and the scene with it.
+    fn ride_on(&mut self, frame: u32, world: &dyn World) -> Result<(), String> {
+        let Some(ride) = &mut self.ride else { return Ok(()) };
+        let now = (self.ms)();
+        let over = if self.theirs { Some(Over::Taken) } else { ride.tick(frame, world, now) };
+        if let Some(camera) = ride.camera(now) {
+            self.hold.set_camera(Some(camera));
+        }
+        let Some(over) = over else {
+            if frame.is_multiple_of(30) {
+                world.max_wanted_level(0);
+            }
+            return Ok(());
+        };
+        self.ride_ends(frame, world, &over);
+        if let Over::Lost(why) = over { Err(format!("the ride: {why}")) } else { Ok(()) }
+    }
+
+    /// Everything as before the ride, and what was measured of it into the log.
+    fn ride_ends(&mut self, frame: u32, world: &dyn World, over: &Over) {
+        let Some(ride) = self.ride.take() else { return };
+        let now = (self.ms)();
+        ride.end(frame, world, now, self.went, over);
+        let Some((name, since)) = self.measures.take() else { return };
+        if !matches!(over, Over::Ended | Over::Off) {
+            tracing::warn!("scene: measure {name}: nothing, as the ride did not come to its end, {}", stamp(frame));
+            return;
+        }
+        let times = latest(&crate::render::frames::last_minute(), now.saturating_sub(since) as f32);
+        let long: f32 = times.iter().sum();
+        let (slow, longest) = (times.iter().filter(|&&t| t > SLOW_MS).count(), times.iter().copied().fold(0.0, f32::max));
+        tracing::info!(
+            "scene: measure {name}: {} frames in {long:.0} ms, {:.1} a second, {slow} of them over {SLOW_MS} ms and the longest {longest:.1} ms, {}",
+            times.len(),
+            1000.0 * times.len() as f32 / long.max(1.0),
+            stamp(frame)
+        );
+        if self.hold.idle() {
+            tracing::warn!("scene: measure {name}: the title's idle camera is up, so some of this is what it looked at");
+        }
     }
 
     /// A player who has left the controls may be anywhere, and the title's camera with them, or still where the save was loaded: the scene goes to
@@ -458,11 +550,41 @@ impl Scene {
                     match step {
                         Step::Go(stop) => {
                             // (A `go` waits for the title's camera to come along.)
+                            self.ride_ends(frame, world, &Over::Off);
                             self.hold.set_camera(None);
                             self.place = Some(stop.clone());
                             self.doing = Doing::Go(Box::new(Go::new(stop, self.ms)));
                         }
-                        Step::Camera(from) => self.hold.set_camera(from),
+                        Step::Camera(from) => {
+                            self.hold.set_camera(from);
+                            if let Some(ride) = &mut self.ride {
+                                ride.set_camera(from);
+                            }
+                        }
+                        Step::Ride(course) => {
+                            self.ride_ends(frame, world, &Over::Off);
+                            // (Whoever has the controls keeps them: there is no ride then, nor what belongs to it.)
+                            if self.theirs {
+                                tracing::info!("scene: ride {}: not begun, the player has the controls, {}", course.name, stamp(frame));
+                                continue;
+                            }
+                            if self.hold.frozen() {
+                                return Some(End::Lost(format!("ride {}: time stands still (freeze off)", course.name)));
+                            }
+                            let at = world.coords(world.player());
+                            let far = (at[0] - course.from[0]).hypot(at[1] - course.from[1]);
+                            if !(far <= ride::BEGINS_M) {
+                                return Some(End::Lost(format!("ride {}: it begins {far:.0} m from the player (a `go` there comes first)", course.name)));
+                            }
+                            self.ride = Some(Ride::new(course, self.hold.camera(), now));
+                            self.doing = Doing::Ride;
+                        }
+                        Step::RideOff => self.ride_ends(frame, world, &Over::Off),
+                        Step::WaitRide(until) => self.doing = Doing::WaitRide(until),
+                        Step::MeasureRide(name) => match &self.ride {
+                            Some(_) => self.measures = Some((name, now)),
+                            None => tracing::warn!("scene: measure {name}: nothing, as no ride is under way, {}", stamp(frame)),
+                        },
                         Step::Key(vk, times) => (0..times).for_each(|_| crate::system::window::press(vk)),
                         Step::Set(key, value) => {
                             if let Err(why) = crate::settings::try_out(&key, &value) {
@@ -492,6 +614,7 @@ impl Scene {
                             self.next -= 1;
                             return None;
                         }
+                        Step::Freeze(true) if self.ride.is_some() => return Some(End::Lost("freeze: a ride is under way (ride off)".into())),
                         Step::Freeze(on) => {
                             self.hold.set_frozen(on);
                             tracing::info!("scene: freeze {on}, {}", stamp(frame));
@@ -537,6 +660,19 @@ impl Scene {
                 },
                 Doing::Wait { until_ms } => {
                     if (self.ms)() < *until_ms {
+                        return None;
+                    }
+                    self.doing = Doing::Next;
+                }
+                Doing::Ride => {
+                    if self.ride.as_ref().is_some_and(|ride| ride.age((self.ms)()).is_none()) {
+                        return None;
+                    }
+                    self.doing = Doing::Next;
+                }
+                Doing::WaitRide(until) => {
+                    let age = self.ride.as_ref().map(|ride| ride.age((self.ms)()).unwrap_or(0));
+                    if age.is_some_and(|age| until.is_none_or(|until| age < until)) {
                         return None;
                     }
                     self.doing = Doing::Next;
@@ -594,15 +730,26 @@ static SCENE: Mutex<Option<Scene>> = Mutex::new(None);
 /// `CLANCY_SCENE_END=quit`: the title ends after the scene does.
 static QUIT: AtomicBool = AtomicBool::new(false);
 
+/// A scene is there and has not ended: it keeps the idle camera away by itself (`crate::idle_camera`).
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn running() -> bool {
+    RUNNING.load(Ordering::Relaxed)
+}
+
 /// One tick on the title's script thread (`natives.rs`).
 fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
     let may_end = {
         let Ok(mut scene) = SCENE.try_lock() else { return };
         let Some(scene) = scene.as_mut() else { return };
         match scene.tick(frame, ped_exists, world) {
-            Some(End::Done) => tracing::info!("scene: finished"),
+            Some(End::Done) => {
+                tracing::info!("scene: finished");
+                RUNNING.store(false, Ordering::Relaxed);
+            }
             Some(End::Lost(why)) => {
                 tracing::error!("scene: lost: {why}");
+                RUNNING.store(false, Ordering::Relaxed);
                 if bench::runs() {
                     return bench::stopped(&why);
                 }
@@ -722,6 +869,7 @@ fn begin(base: usize, info: &clancy_native_pe::ImageInfo, fallback: &Path) -> Re
     let mut scene = Scene::new(steps, &shots, Box::new(Screen), process_ms, hand(bench::runs(), clancy_native_input::untouched_for));
     scene.bench = bench;
     *SCENE.lock().unwrap_or_else(|e| e.into_inner()) = Some(scene);
+    RUNNING.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -1090,6 +1238,14 @@ mod tests {
             ("key up 0", 1),
             ("key up 2 3", 1),
             ("set taa", 1),
+            ("ride r 1 2 3 90 40", 1),
+            ("ride r 1 2 air 90 40 10", 1),
+            ("ride r 1 2 3 90 0 10", 1),
+            ("ride r 1 2 3 90 40 61", 1),
+            ("ride off", 1),
+            ("wait ride 5", 1),
+            ("measure a ride", 1),
+            ("ride r 1 2 3 90 40 10\nwait ride 5 6", 2),
         ];
         for (text, line) in refused {
             let why = parse(text).expect_err(text);
@@ -1169,6 +1325,86 @@ mod tests {
         });
         // It goes back to the player's game at once, not a minute after the last touch.
         assert!(end == Some(End::Done) && scene.may_end());
+    }
+
+    const RIDE: &str = "go dock 10 20 3 90\ncamera 10 20 6 0 0 60\nride r 10 20 3 90 40 20\nmeasure road ride\nwait ride 5\nshot a\nwait ride 15\nshot b\n";
+
+    /// Runs `text` at 100 ms a tick, the player touching the controls from `touch` on; each thing the world did with the time and the player's place, by
+    /// `x` and the scene's camera.
+    fn drives(text: &str, touch: u128) -> (Option<End>, Vec<(u128, f32, String)>, Scene, Fake) {
+        let (mut scene, _) = scene(text, 1, false);
+        let (world, mut did, mut end) = (Fake::default(), Vec::new(), None);
+        for frame in 0..3_000 {
+            NOW_MS.with(|c| c.set(c.get() + 100));
+            world.passes(0.1);
+            if now() >= touch {
+                TOUCH_MS.with(|c| c.set(Some(now())));
+            }
+            end = scene.tick(frame, true, &world);
+            did.extend(world.did.take().into_iter().map(|what| (now(), world.at.get()[0], what)));
+            if end.is_some() {
+                break;
+            }
+        }
+        (end, did, scene, world)
+    }
+
+    #[test]
+    fn a_ride_goes_on_while_the_scene_takes_its_pictures_and_gives_everything_back() {
+        assert_eq!(
+            parse("ride r 1 2 3.5 90 40 20\nwait ride 5\nwait ride\nmeasure a ride\nride off").unwrap(),
+            [
+                Step::Ride(Course { name: "r".into(), from: [1.0, 2.0, 3.5], heading: 90.0, speed: 40.0, ms: 20_000 }),
+                Step::WaitRide(Some(5_000)),
+                Step::WaitRide(None),
+                Step::MeasureRide("a".into()),
+                Step::RideOff,
+            ]
+        );
+        let (end, did, scene, world) = drives(&format!("{RIDE}wait ride\nclock 6:00"), u128::MAX);
+        assert_eq!(end, Some(End::Done));
+        let when = |what: &str| did.iter().find(|d| d.2 == what).unwrap_or_else(|| panic!("no {what}: {did:?}")).clone();
+        // Twenty seconds of 40 m/s to the west, and the steps behind it only then.
+        let (begun, over) = (when("meets false"), when("meets true"));
+        assert!((20_000..20_500).contains(&(over.0 - begun.0)), "{begun:?} {over:?}");
+        assert!((over.1 - (10.0 - 800.0)).abs() < 8.0, "{over:?}");
+        assert!(when("clock 6:0").0 >= over.0);
+        assert!(did.iter().any(|d| d.2 == "release") && did.iter().any(|d| d.2 == "get out"));
+        assert_eq!((world.rides.get(), world.goes.get()), ([0; 2], [0.0; 3]));
+        // The camera went along, by the clock.
+        let last = did.iter().rfind(|d| d.2.starts_with("from ")).unwrap();
+        assert!(last.2.starts_with("from -790 "), "{last:?}");
+        assert!(scene.ride.is_none() && scene.measures.is_none());
+    }
+
+    #[test]
+    fn a_ride_ends_by_its_word_by_the_scenes_end_and_by_whoever_takes_the_controls() {
+        for text in [format!("{RIDE}ride off\nclock 6:00"), RIDE.to_owned()] {
+            let (end, did, ..) = drives(&text, u128::MAX);
+            assert_eq!(end, Some(End::Done));
+            let when = |what: &str| did.iter().find(|d| d.2 == what).unwrap().0;
+            assert!((15_000..16_000).contains(&(when("meets true") - when("meets false"))), "{text}");
+        }
+        // The car is theirs, still at speed, and the scene goes on without it.
+        let text = format!("{RIDE}clock 6:00");
+        let (_, did, ..) = drives(&text, u128::MAX);
+        let begun = did.iter().find(|d| d.2 == "meets false").unwrap().0;
+        let (end, did, scene, world) = drives(&text, begun + 3_000);
+        assert!(did.iter().any(|d| d.2 == "meets true") && did.iter().any(|d| d.2 == "release") && !did.iter().any(|d| d.2 == "get out"), "{did:?}");
+        assert!(world.rides.get() != [0; 2] && world.goes.get()[0] < -30.0 && scene.ride.is_none());
+        assert_eq!(end, Some(End::Done));
+    }
+
+    #[test]
+    fn a_ride_that_cannot_be_is_lost_and_says_why() {
+        for (text, why) in [
+            ("ride r 500 20 3 90 40 20", "a `go` there comes first"),
+            ("go dock 10 20 3\nfreeze on\nride r 10 20 3 90 40 20", "time stands still"),
+            ("go dock 10 20 3\nride r 10 20 3 90 40 20\nfreeze on", "a ride is under way"),
+        ] {
+            let (end, ..) = drives(text, u128::MAX);
+            assert!(matches!(&end, Some(End::Lost(m)) if m.contains(why)), "{text}: {end:?}");
+        }
     }
 
     #[test]

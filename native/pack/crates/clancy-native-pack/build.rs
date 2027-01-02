@@ -24,9 +24,26 @@ fn dxc() -> PathBuf {
     dxc_path::on_path(&name, &path, Some(ext.as_str()), Path::is_file).unwrap_or_else(|| name.into())
 }
 
-/// Of the program that says which pixels get a ray of the reflections, for its raw form: how likely one is stands against a pattern that moves with the
-/// frames, and in the raw form only what is certain gets one.
-const RAW: (&str, &str, &str) = ("f0c91b4d2578f5bf.compute", "return max(t2, t1) > ign;", "return max(t2, t1) >= 1.0f;");
+/// The programs whose raw form is the usual one but for one place, and that.
+/// * The one that says which pixels get a ray of the reflections: how likely one is stands against a pattern that moves with the frames, and in the raw
+///   form only what is certain gets one.
+/// * The two blurs of the lamps' shadows: in the raw form each lane stores its own pixel at once, as the program itself does where there is nothing to blur.
+const RAW: [(&str, &str, &str); 3] = [
+    ("f0c91b4d2578f5bf.compute", "return max(t2, t1) > ign;", "return max(t2, t1) >= 1.0f;"),
+    ("b1eb5db361c10621.compute", "bool _925 = 0u == _913;", "bool _925 = true;"),
+    ("c07823591d4c66c0.compute", "bool _926 = 0u == _914;", "bool _926 = true;"),
+];
+
+/// Those of them that write the lamps' shadow atlas: what the lighting reads there is the visibility itself (`shadow_atlas_byte.hlsli`).
+const PLAIN_LAMPS: [&str; 2] = ["b1eb5db361c10621.compute", "c07823591d4c66c0.compute"];
+
+/// What a raw form is made of: the usual source with its one place changed, or one of its own (`shaders/replace/raw`).
+#[derive(Clone, Copy, PartialEq)]
+enum Raw {
+    No,
+    Changed,
+    Own,
+}
 
 /// Put in front of one that traces, for a card that refuses such a program.
 const NO_RAYS: &str = "no_rays.hlsli";
@@ -37,7 +54,7 @@ struct Job<'a> {
     from: &'a Path,
     /// Its views at registers.
     tabled: bool,
-    raw: bool,
+    raw: Raw,
     /// The header in front of it, if any: `no_rays.hlsli`, whose rays all miss, for a card that refuses a program that traces, and
     /// `sound_rays.hlsli`, which keeps a ray without a place or a way from the card, for a Radeon.
     front: &'static str,
@@ -59,28 +76,38 @@ fn main() {
         .filter(|(name, _)| name.split('.').count() == 2)
         .collect();
     sources.sort();
+    // The raw forms written apart. They are the program in the heap alone.
+    let mut own_raw: Vec<(String, PathBuf)> = std::fs::read_dir(root.join("raw"))
+        .expect("shaders/replace/raw")
+        .flatten()
+        .filter_map(|e| Some((e.file_name().to_str()?.strip_suffix(".hlsl")?.to_owned(), e.path())))
+        .collect();
+    own_raw.sort();
     // One whose `.tabled` file says `alone` is there with its views at registers alone: every form of it is that one.
     let alone = |name: &str| std::fs::read_to_string(root.join(format!("{name}.tabled"))).is_ok_and(|text| text.lines().any(|line| line.trim() == "alone"));
     // Each as it is, and those with a `.tabled` file with their views at registers too.
-    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: alone(name), raw: false, front: "", typed: false }).collect();
-    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: false, front: "", typed: false }));
+    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: alone(name), raw: Raw::No, front: "", typed: false }).collect();
+    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: Raw::No, front: "", typed: false }));
     // And those that trace once more without, and with sound rays alone.
     let traces = |name: &str| root.join(format!("{name}.views")).is_file();
     for (form, front) in [("no-rays", NO_RAYS), ("sound", "sound_rays.hlsli")] {
-        jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.{form}"), from, tabled: false, raw: false, front, typed: false }));
+        jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.{form}"), from, tabled: false, raw: Raw::No, front, typed: false }));
     }
     // And those that count in the title's buffers of a format, for an Intel card: as they are, and without rays.
     let counts = |from: &Path| std::fs::read_to_string(from).expect("a source").contains("#include \"heap_atomics.hlsli\"");
     for (name, from) in sources.iter().filter(|(_, from)| counts(from)) {
         assert!(!root.join(format!("{name}.tabled")).is_file(), "{name}: one that counts and has its views at registers wants a form of its own");
-        jobs.push(Job { name: format!("{name}.typed"), from, tabled: false, raw: false, front: "", typed: true });
+        jobs.push(Job { name: format!("{name}.typed"), from, tabled: false, raw: Raw::No, front: "", typed: true });
         if traces(name) {
-            jobs.push(Job { name: format!("{name}.no-rays.typed"), from, tabled: false, raw: false, front: NO_RAYS, typed: true });
+            jobs.push(Job { name: format!("{name}.no-rays.typed"), from, tabled: false, raw: Raw::No, front: NO_RAYS, typed: true });
         }
     }
-    let raw: Vec<Job> = jobs.iter().filter(|j| j.name.starts_with(RAW.0)).map(|j| Job { name: format!("{}.raw", j.name), raw: true, ..*j }).collect();
-    assert!(!raw.is_empty(), "{} is not there for its raw form", RAW.0);
-    jobs.extend(raw);
+    for (of, ..) in RAW {
+        let raw: Vec<Job> = jobs.iter().filter(|j| j.name.starts_with(of)).map(|j| Job { name: format!("{}.raw", j.name), raw: Raw::Changed, ..*j }).collect();
+        assert!(!raw.is_empty(), "{of} is not there for its raw form");
+        jobs.extend(raw);
+    }
+    jobs.extend(own_raw.iter().map(|(name, from)| Job { name: format!("{name}.raw"), from, tabled: false, raw: Raw::Own, front: "", typed: false }));
     let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..4 {
@@ -97,12 +124,14 @@ fn main() {
                     // (What Clancy's ray programs count for its log: nobody binds a place for that here.)
                     let text = std::fs::read_to_string(from).expect("a source");
                     let kept: String = text.lines().filter(|l| !l.trim_start().starts_with("rt_counts.") && !l.contains("rt_counts : register(u252")).map(|l| l.to_owned() + "\n").collect();
-                    let kept = if *raw {
-                        assert_eq!(kept.matches(RAW.1).count(), 1, "{name}: the place of its raw form");
-                        kept.replace(RAW.1, RAW.2)
+                    let kept = if *raw == Raw::Changed {
+                        let (_, usual, raw) = RAW.into_iter().find(|r| name.starts_with(r.0)).expect("one of them");
+                        assert_eq!(kept.matches(usual).count(), 1, "{name}: the place of its raw form");
+                        kept.replace(usual, raw)
                     } else {
                         kept
                     };
+                    let plain_lamps = *raw == Raw::Changed && PLAIN_LAMPS.iter().any(|of| name.starts_with(of));
                     let kept = if front.is_empty() { kept } else { format!("#include \"{front}\"\n{kept}") };
                     let source = out.join(format!("{name}.hlsl"));
                     std::fs::write(&source, kept).expect("a source without its counts");
@@ -110,8 +139,10 @@ fn main() {
                         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-DCLANCY_VIEW_HEAP_SIZE=1000000u"])
                         .args(tabled.then_some("-DCLANCY_PACK_TABLES"))
                         .args(typed.then_some("-DTYPED_COUNTS"))
+                        .args(plain_lamps.then_some("-DCLANCY_NATIVE_PLAIN_LAMPS"))
                         .arg("-I")
                         .arg(&root)
+                        .args((*raw == Raw::Own).then(|| [PathBuf::from("-I"), root.join("raw")]).into_iter().flatten())
                         .arg(&source)
                         .arg("-Fo")
                         .arg(&to)
@@ -151,7 +182,7 @@ fn main() {
             let at = root.join(format!("{name}.{kind}"));
             if at.is_file() { format!("Some(include_str!({at:?}))") } else { "None".to_owned() }
         };
-        let mut raw = |form: &str| match name == RAW.0 && jobs.iter().any(|j| j.name == format!("{name}{form}")) {
+        let mut raw = |form: &str| match jobs.iter().any(|j| j.name == format!("{name}{form}")) {
             true => format!("Some({})", put(format!("{name}{form}"))),
             false => "None".to_owned(),
         };
@@ -167,7 +198,13 @@ fn main() {
         };
         let typed = format!("[{}, {}]", typed(".typed"), typed(".no-rays.typed"));
         let code = put(name.clone());
-        list += &format!("        Ours {{ hash: 0x{hash}, stage: {stage:?}, code: {code}, views: {}, interface: {}, tabled: {tabled}, raw: {raw}, no_rays: {no_rays}, sound: {sound}, typed: {typed}, registers: {} }},\n", text("views"), text("interface"), text("tabled"));
+        list += &format!("        Ours {{ hash: 0x{hash}, stage: {stage:?}, code: {code}, views: {}, interface: {}, tabled: {tabled}, raw: {raw}, no_rays: {no_rays}, sound: {sound}, typed: {typed}, registers: {}, raw_alone: false }},\n", text("views"), text("interface"), text("tabled"));
+    }
+    // (Programs of which the raw form alone is ours: the usual one is the translation.)
+    for (name, _) in own_raw.iter().filter(|(name, _)| !sources.iter().any(|s| s.0 == *name)) {
+        let (hash, stage) = name.split_once('.').expect("two parts");
+        let code = put(format!("{name}.raw"));
+        list += &format!("        Ours {{ hash: 0x{hash}, stage: {stage:?}, code: {code}, views: None, interface: None, tabled: None, raw: [Some({code}), None], no_rays: None, sound: None, typed: [None, None], registers: None, raw_alone: true }},\n");
     }
     list += "    ]\n}\n";
     let mut deflated = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());

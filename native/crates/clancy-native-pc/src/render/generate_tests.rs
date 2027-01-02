@@ -179,6 +179,22 @@ pub(in super::super) fn view_with(at: [f32; 3], near: f32, far: f32, degrees: f3
     View::of(&Camera { near, far, degrees, aspect, ..camera_at(at, 0.0) }, [far, near], degrees.to_radians(), true).unwrap()
 }
 
+pub(in super::super) fn view_turned(at: [f32; 3], yaw: f32, near: f32, far: f32, degrees: f32, aspect: f32) -> View {
+    View::of(&Camera { near, far, degrees, aspect, ..camera_at(at, yaw) }, [far, near], degrees.to_radians(), true).unwrap()
+}
+
+/// One that stands and is turned.
+pub(in super::super) fn camera_turned(yaw: f32, degrees: f32, aspect: f32) -> View {
+    View::of(&Camera { degrees, aspect, ..camera_at([0.0; 3], yaw) }, [900.0, 0.2], degrees.to_radians(), true).unwrap()
+}
+
+/// The same, turned up or down.
+pub(in super::super) fn camera_tilted(pitch: f32, degrees: f32, aspect: f32) -> View {
+    let (s, c) = pitch.sin_cos();
+    let matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    View::of(&Camera { matrix, degrees, aspect, ..camera_at([0.0; 3], 0.0) }, [900.0, 0.2], degrees.to_radians(), true).unwrap()
+}
+
 pub(in super::super) fn view_at(x: f32) -> View {
     View::of(&camera_at([x, 0.0, 0.0], 0.0), [900.0, 0.2], 60f32.to_radians(), true).unwrap()
 }

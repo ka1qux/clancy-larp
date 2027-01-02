@@ -498,7 +498,11 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         replace(0x247_4660, &[0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8D, 0x44, 0x24, 0x20], pool_page as *const () as usize)?;
         replace(0x1E8_6440, &[0x55, 0x41, 0x57, 0x41, 0x56], frames as *const () as usize)?;
         replace(0x221_A620, &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28], hand_out as *const () as usize)?;
-        for (rva, was, gets) in HEAP_SIZES {
+        // (The heap with the engine's pools is larger by what some of them have more, on the larger console too.)
+        let [(pools, _), (pools_of_large, large)] = crate::engine::pool_room::HEAP;
+        let more = crate::engine::pool_room::heap_more();
+        let of_large = (more != 0).then_some((pools_of_large, large, large + more));
+        for (rva, was, gets) in HEAP_SIZES.into_iter().map(|(rva, was, gets)| (rva, was, if rva == pools { gets + more } else { gets })).chain(of_large) {
             clancy_native_loader::patch(base + rva, &was.to_le_bytes(), &gets.to_le_bytes()).map_err(|e| format!("a heap's size at +{rva:x}: {e}"))?;
         }
         let (rva, was, gets) = SHARED_PAGES;

@@ -136,6 +136,11 @@ pub fn now() -> u64 {
     BEGUN.load(Relaxed)
 }
 
+/// Another window is in front, and the player's limit for that holds.
+pub(crate) fn limited_behind() -> bool {
+    super::behind::most().is_some()
+}
+
 /// The world has been drawn: the game is past its menus.
 pub fn world_drawn() -> bool {
     IN_THE_WORLD.load(Relaxed)
@@ -230,6 +235,7 @@ pub(super) fn shown() {
         let rate = rate.get_or_insert_with(|| Rate::from(now, Duration::ZERO, drawn));
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
         SHOWN.one(took);
+        crate::compare::frame(took, drawn);
         #[cfg(feature = "bench-remote")]
         {
             gone = took;

@@ -1100,13 +1100,34 @@ pub(crate) fn shares_with(row: &str) -> Option<&'static str> {
     line_of(row).and_then(|(_, rows)| rows.iter().copied().find(|&other| other != row))
 }
 
+/// The side buttons of the mouse have something to do besides a key from the start, in these rows.
+const SPARE: [(&str, &str); 2] = [("focus", "Mouse4"), ("cover", "Mouse5")];
+/// Rows that are for a puzzle alone: there a key does this and nothing else, whatever it is elsewhere.
+const PUZZLES: [&str; 2] = ["left_stick_drag", "right_stick_drag"];
+
+/// The row that gives the key `new` up once `row` has it, and the keys it is left with: one where it was only the second. (Else one press does both, and who
+/// gave a side button something to do did not ask for the other.)
+fn gives_up(row: &str, new: &str, keys_of: impl Fn(&str) -> Vec<String>) -> Option<(&'static str, Vec<String>)> {
+    let &(spare, _) = SPARE.iter().find(|(spare, key)| *key == new && *spare != row && !PUZZLES.contains(&row))?;
+    let mut keys = keys_of(spare);
+    let second = keys.iter().skip(1).any(|key| key == new);
+    keys.retain(|key| key != new);
+    (second && !keys.is_empty()).then_some((spare, keys))
+}
+
+/// Has the row that had the key `new` besides another give it up to `row`.
+fn leave_to(row: &str, new: &str) -> Result<(), String> {
+    gives_up(row, new, keys_of).map_or(Ok(()), |(spare, keys)| write(spare, &keys).map(|_| ()))
+}
+
 /// `vk` in the place of the row's first key.
 pub(crate) fn rebind_control(row: &str, vk: u8) -> Result<(String, PathBuf), String> {
     let (new, mut keys) = (vk_name(normalize_rebind_vk(vk)), keys_of(row));
     if !keys.contains(&new) {
-        if keys.is_empty() { keys.push(new) } else { keys[0] = new }
+        if keys.is_empty() { keys.push(new.clone()) } else { keys[0] = new.clone() }
     }
     let path = write(row, &keys)?;
+    leave_to(row, &new)?;
     Ok((joined(&keys), path))
 }
 
@@ -1117,9 +1138,10 @@ pub(crate) fn add_control_key(row: &str, vk: u8) -> Result<(String, PathBuf), St
         keys.clear();
     }
     if !keys.contains(&new) {
-        keys.push(new);
+        keys.push(new.clone());
     }
     let path = write(row, &keys)?;
+    leave_to(row, &new)?;
     Ok((joined(&keys), path))
 }
 
@@ -1447,6 +1469,24 @@ mod tests {
             }
         }
         assert_eq!(named("cover", true), "look.bind.cover");
+    }
+
+    /// A side button that gets something to do no longer does what it did from the start; a puzzle has it besides, and a row that has nothing else keeps it.
+    #[test]
+    fn a_side_button_does_what_it_was_given_alone() {
+        let keys = |row: &str| -> Vec<String> {
+            let keys: &[&str] = match row {
+                "focus" => &["CapsLock", "Mouse4"],
+                "cover" => &["Mouse5"],
+                _ => &[],
+            };
+            keys.iter().map(|&key| key.to_owned()).collect()
+        };
+        assert_eq!(gives_up("reload", "Mouse4", keys), Some(("focus", vec!["CapsLock".to_owned()])));
+        for (row, key) in [("focus", "Mouse4"), ("left_stick_drag", "Mouse4"), ("reload", "Mouse5"), ("reload", "R")] {
+            assert_eq!(gives_up(row, key, keys), None, "{row} {key}");
+        }
+        assert!(SPARE.iter().all(|(row, _)| line_of(row).is_some()) && PUZZLES.iter().all(|row| CONTROLS.iter().any(|m| m.key == *row)));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //!
 //! - `clancy_native.dll`, `clancy-native.exe` and Microsoft's `D3D12\D3D12Core.dll` are carried and written there ([`parts`]);
 //! - `render.pack` is made there once from the game's files ([`making`]);
-//! - `render.raw.pack` is made there for players who want raw reflections (`rr_raw`), beside the other, which stays as it is ([`raw`]);
+//! - `render.raw.pack` is made there for players who want raw reflections or shadows (`rr_raw`, `rr_raw_shadows`), beside the other, which stays as it is ([`raw`]);
 //! - `render.more.pack` is made there of programs the game asked for that its own files do not have, as mods bring them ([`more`]);
 //! - `render.pipelines`, the list of the engine's pipelines, is no part of the game's files: only the game having run says it. `clancy.exe` carries one,
 //!   and it is joined with what the engine created here ([`making::list`]), so a first start has everything made before play ([`prepare`]). A build
@@ -407,11 +407,21 @@ fn make(game: &Path, folder: &Path, build: &str, job: &prepare::Job) -> Result<b
     })
 }
 
-/// Whether the native program will take the raw forms of the programs behind the reflections: Ray Reconstruction and raw reflections are both on, by the
-/// environment or in the settings. (Its menu keeps them there.)
+/// Whether the native program will take raw forms of programs: Ray Reconstruction is on, and with it raw reflections or raw shadows, by the environment
+/// or in the settings. (Its menu keeps them there.)
 fn wants_raw(settings: Option<&Path>, asked: impl Fn(&str) -> Option<String>) -> bool {
     let kept = |key: &str| settings.and_then(|s| clancy_hle::settings::layer_value(s, key));
-    [("ray_reconstruction", "CLANCY_RR"), ("rr_raw", "CLANCY_RR_RAW")].iter().all(|(key, var)| is_on(asked(var).as_deref(), kept(key).as_deref()))
+    let on = |key: &str, var: &str| is_on(asked(var).as_deref(), kept(key).as_deref());
+    // (The shadows have two values beside off: the sun's, and all.)
+    let shadows = || {
+        let chosen = |text: Option<String>| match text?.trim().to_ascii_lowercase().as_str() {
+            "sun" | "all" | "1" | "2" => Some(true),
+            "off" | "0" => Some(false),
+            _ => None,
+        };
+        chosen(asked("CLANCY_RR_RAW_SHADOWS")).or_else(|| chosen(kept("rr_raw_shadows"))).unwrap_or(false)
+    };
+    on("ray_reconstruction", "CLANCY_RR") && (on("rr_raw", "CLANCY_RR_RAW") || shadows())
 }
 
 /// How the native program has the raw forms made if it finds them missing (`render/rr/made.rs` there): this program, the game's and what they are made
@@ -422,9 +432,9 @@ fn raw_by(own: &Path, game: &Path, build: &str) -> Option<String> {
     Some([own.to_str()?, game.to_str()?, build].join("|"))
 }
 
-/// Has the raw forms of the programs behind the reflections made.
+/// Has the raw forms of the programs behind the reflections and the shadows made.
 fn raw(game: &Path, folder: &Path, build: &str) -> Result<()> {
-    println!("native         made from the game's files now: the programs for raw reflections");
+    println!("native         made from the game's files now: the programs for raw reflections and shadows");
     unseen("native-raw", game, folder, build)
 }
 
@@ -614,6 +624,9 @@ mod tests {
         assert!(!wants("ray_reconstruction = on\nrr_raw = off\n", &[]) && !wants("ray_reconstruction = off\nrr_raw = on\n", &[]));
         assert!(!wants("ray_reconstruction = default\nrr_raw = on\n", &[]) && !wants("rr_raw = on\n", &[]));
         assert!(wants("rr_raw = on\n", &[("CLANCY_RR", "1")]) && !wants("ray_reconstruction = on\nrr_raw = on\n", &[("CLANCY_RR_RAW", "0")]));
+        assert!(wants("ray_reconstruction = on\nrr_raw_shadows = sun\n", &[]) && wants("ray_reconstruction = on\nrr_raw_shadows = all\n", &[]));
+        assert!(!wants("ray_reconstruction = on\nrr_raw_shadows = off\n", &[]) && !wants("rr_raw_shadows = all\n", &[]));
+        assert!(wants("ray_reconstruction = on\n", &[("CLANCY_RR_RAW_SHADOWS", "Sun")]) && !wants("ray_reconstruction = on\nrr_raw_shadows = all\n", &[("CLANCY_RR_RAW_SHADOWS", "off")]));
         std::fs::write(settings.with_file_name("menu_style.ini"), "ray_reconstruction = 1\nrr_raw = 1\n").unwrap();
         assert!(!wants("", &[]) && !wants_raw(None, |_| None));
     }

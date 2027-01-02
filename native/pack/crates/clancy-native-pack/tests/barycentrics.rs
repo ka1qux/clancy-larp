@@ -5,7 +5,7 @@ use clancy_native_shader::emit::{host_barycentrics, host_sparing_barycentrics};
 /// (A program of its own: what a card can do is set for the whole process.)
 #[test]
 fn the_converter_knows_whether_the_card_has_barycentrics() {
-    let arc = Card { nvidia: false, amd: false, rdna2: false, rdna3: false, lanes: 32, rays: true, barycentrics: false };
+    let arc = Card { nvidia: false, amd: false, rdna2: false, rdna3: false, navi33: false, lanes: 32, rays: true, barycentrics: false };
     let known = |card| {
         set_card(card);
         // Whether they are there, and whether those nobody reads are left out.

@@ -121,7 +121,7 @@ fn kind_of(maker: u32, number: u32, device: &ID3D12Device, rays: bool) -> Card {
     let left_out = std::env::var("CLANCY_NATIVE_BARYCENTRICS").is_ok_and(|v| v.trim() == "0");
     let barycentrics = said && third.BarycentricsSupported.as_bool() && !left_out;
     let amd = maker == 0x1002;
-    Card { nvidia: maker == 0x10de, amd, rdna2: amd && clancy_native_pack::is_rdna2(number), rdna3: amd && clancy_native_pack::is_rdna3(number), lanes: if known { waves.WaveLaneCountMax } else { 32 }, rays, barycentrics }
+    Card { nvidia: maker == 0x10de, amd, rdna2: amd && clancy_native_pack::is_rdna2(number), rdna3: amd && clancy_native_pack::is_rdna3(number), navi33: amd && clancy_native_pack::is_navi33(number), lanes: if known { waves.WaveLaneCountMax } else { 32 }, rays, barycentrics }
 }
 
 fn read(said: &str) -> Option<Result<String, Why>> {

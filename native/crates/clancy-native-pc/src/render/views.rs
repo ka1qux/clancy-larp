@@ -28,6 +28,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+pub(super) mod lines;
+#[path = "views_scenes.rs"]
+mod scenes;
+use scenes::Scenes;
+
 use super::apart::Apart;
 use super::cvv;
 use super::decode::{self, BufferView, Form, Why};
@@ -331,7 +336,19 @@ const OFTEN: u8 = 8;
 const CAME: u8 = 16;
 const COUNTED: u8 = u8::MAX / CAME + 1;
 
-/// A slot that shows a texture of the files' kind.
+/// How a slot stands that a program looks up by its number ([`Views::comes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Named {
+    /// It shows what it is to show.
+    There,
+    /// It was waited for, and came.
+    Came,
+    /// It was waited for, and is still on its way.
+    Late,
+    /// It shows nothing, and nothing is on its way.
+    Missing,
+}
+
 /// A view of a texture of ours nothing was done with yet: the slot shows nothing, in its turn `turn`.
 struct Unborn {
     slot: u32,
@@ -342,6 +359,7 @@ struct Unborn {
     unordered: bool,
 }
 
+/// A slot that shows a texture of the files' kind.
 struct Shown {
     /// Its object, or its address where the view has no object.
     what: u64,
@@ -427,6 +445,8 @@ pub(crate) struct Views {
     /// The words tables have for a persistent place, as they were written last: plain, and packed above.
     told: Box<[AtomicU64]>,
     places: Places,
+    /// Those that show a structure for rays.
+    scenes: Scenes,
     shapes: Shapes,
     described: Samplers,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
@@ -495,6 +515,7 @@ impl Views {
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
             told: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             places: Places::new(TITLE),
+            scenes: Scenes::new(),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
@@ -996,6 +1017,7 @@ impl Views {
         if Self::of_ring(slot) {
             return 0;
         }
+        self.no_scene(slot);
         let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let turn = self.turns.get(slot as usize).map_or(0, |t| t.fetch_add(1, Relaxed) + 1);
         if let Some(w) = self.waits.get(slot as usize) {
@@ -1040,6 +1062,7 @@ impl Views {
         // SAFETY: the caller's.
         let w = unsafe { get::<Words>(record as usize) };
         if place < TITLE
+            && !self.scenes.keeps_apart(&w)
             && let Some(lender) = records::origin(&w)
         {
             let making = self.places.making(place);
@@ -1141,6 +1164,7 @@ impl Views {
     pub(crate) unsafe fn given_back(&self, place: u32, record: u64) {
         // (Most show buffers, or a file's texture that is gone already.)
         let uav = match self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).get(&place) {
+            None if self.scenes.has(place) => None,
             None => return,
             Some(Keep::Ours(t, uav)) => {
                 if Arc::strong_count(t) == 1 {
@@ -1247,6 +1271,14 @@ impl Views {
                     }
                     None => {
                         self.turn(slot, None);
+                        if resource.object == 0
+                            && !unordered
+                            && let Some(d) = desc
+                            && d[1] == scenes::STRUCTURE
+                            && self.scene(slot, u64::from(d[4]) | u64::from(d[5]) << 32)
+                        {
+                            return;
+                        }
                         // (Without an object it is one of the engine's views of nothing.)
                         if resource.object != 0 {
                             self.why_of("a view of an object that is gone", || format!("slot {slot}: {:#x} as {desc:?}", resource.object));
@@ -1808,6 +1840,55 @@ impl Views {
                 tracing::info!("PC renderer: slot {slot} ({w:#x}) was waited for in vain: {}", self.files.said_of(slot));
             }
         }
+    }
+
+    /// The view in `slot` is about to be read by a program that looks it up by its number, for a picture that is made once and kept. Its own texture is
+    /// waited for until `until`. (A view may have been written before its texture was on its way: then the slot does not say that it waits for one, and
+    /// the books are asked.)
+    pub(crate) fn comes(&self, slot: u32, until: Instant) -> Named {
+        let Some(waits) = self.waits.get(slot as usize) else { return Named::There };
+        let coming = || waits.load(Acquire) & COMING != 0;
+        if !coming() {
+            let shown = {
+                let all = self.shows[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+                all.get(&slot).filter(|s| s.turn == self.turns[slot as usize].load(Relaxed)).map(|s| (s.what, s.says.clone()))
+            };
+            let handle = shown.and_then(|(what, says)| match says {
+                Says::Shader { resource, .. } => match resource.what() {
+                    Some(What::Texture { address, .. }) => Some(address),
+                    _ => None,
+                },
+                _ => Some(what),
+            });
+            if let Some(handle) = handle.filter(|&h| files::is_handle(h)) {
+                // (Whoever brings it writes the slot under this too, so it cannot come between the two.)
+                let _making = self.places.making(slot);
+                if self.files.comes_to(handle, slot, self.turns[slot as usize].load(Relaxed)) {
+                    waits.fetch_or(COMING | WORTH, Release);
+                }
+            }
+        }
+        if !coming() {
+            let empty = !self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&slot);
+            return if empty { Named::Missing } else { Named::There };
+        }
+        if waits.load(Acquire) & WORTH == 0 {
+            // (Somebody waited for it in vain.)
+            return Named::Late;
+        }
+        if waits.load(Acquire) & WRITTEN != 0 && !until.saturating_duration_since(Instant::now()).is_zero() {
+            // (One the title writes itself, maybe again and again.)
+            self.bring(slot);
+            return if self.is_coming(slot) || !coming() { Named::Came } else { Named::Late };
+        }
+        let limit = until.saturating_duration_since(Instant::now());
+        if !limit.is_zero() && self.files.wait(limit, &For::Slot(slot), || !coming()) {
+            return Named::Came;
+        }
+        if !limit.is_zero() {
+            waits.fetch_and(!WORTH, Release);
+        }
+        Named::Late
     }
 
     /// The engine wrote sampler `slot`.

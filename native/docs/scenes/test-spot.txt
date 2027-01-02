@@ -12,6 +12,18 @@
 #   wait SECONDS                nothing for that long
 #   ready SECONDS               until the PC renderer has every pipeline it asked for, at most that long
 #   measure NAME SECONDS        how many frames a second those seconds have (1 to 60), in the log
+#   ride NAME X Y Z HEADING SPEED SECONDS
+#                               the player goes straight on from there in a car of the title's, at SPEED metres a second (1 to 100) for SECONDS
+#                               (1 to 60), by the clock, so every build covers the same road; Z is the car's height (the road's and half a
+#                               metre), and stays so. A `go` to the place comes first (within 50 m). The car meets nothing and does not
+#                               fall, and neither can be hurt. The scene's `camera`, if one is up, goes along as far from the car as it stood
+#                               from X Y Z, and looks ahead and a little down; 3 m up it does not see the car. The steps go on as soon as the
+#                               car is on its way. The ride ends by itself, by `ride off`, a `go`, the end of the scene, or when somebody
+#                               touches the controls (then the car is theirs). The log says what the title itself read as the player's speed.
+#                               Time must run (`freeze off`)
+#   ride off                    ends it
+#   wait ride [SECONDS]         until the ride is that old (for a shot at the same spot of the road in every run), or until it is over
+#   measure NAME ride           the frames from now to the end of the ride, in the log when it ends; the next steps do not wait for it
 #   shot NAME                   a frame shown from now on, written in full size to NAME.png in the shots folder
 #   freeze [on|off]             stands the world still (time and wind stopped, the frame still drawn) or lets it run; it waits for a save
 #                               the title is writing

@@ -41,6 +41,8 @@ pub(crate) struct Ours {
     /// Of one that counts in the title's buffers of a format, `code` and `no_rays` with those counts through typed views, for an Intel card
     /// (`emit::typed_counts`).
     typed: [Option<&'static [u8]>; 2],
+    /// Its raw form alone is ours: the usual one is the translation.
+    raw_alone: bool,
 }
 
 /// Programs of which the ready pack has the plain translation, its views in the root signature, where our replacement opens each view through
@@ -85,7 +87,12 @@ fn name(stage: HwStage) -> &'static str {
 
 /// Ours for program `hash`, if there is one that this card's pack takes.
 pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
-    OURS.iter().find(|o| o.hash == hash && o.stage == name(stage) && has(hash))
+    OURS.iter().find(|o| o.hash == hash && o.stage == name(stage) && !o.raw_alone && has(hash))
+}
+
+/// Ours for the raw form of program `hash`, if there is one, whether or not the usual one is ours on this card.
+pub(crate) fn raw_of(hash: u64, stage: HwStage) -> Option<Ours> {
+    OURS.iter().find(|o| o.hash == hash && o.stage == name(stage))?.raw()
 }
 
 /// Those of [`TRANSLATED`] that trace rays. An AMD card takes the translation of these as well: cards of the RX 6000, RX 7000 and RX 9000
@@ -103,7 +110,7 @@ const RAY_WALKS: [u64; 7] = [
 /// Whether one of ours stands for program `hash` in this card's pack. (One that is there with its views at registers alone was written for the registers
 /// of NVIDIA's cards: [`Ours::alone`].)
 pub(crate) fn has(hash: u64) -> bool {
-    OURS.iter().any(|o| o.hash == hash && (!o.alone() || emit::fog_bursts())) && !(emit::lean() && TRANSLATED.contains(&hash)) && !(emit::host_amd() && RAY_WALKS.contains(&hash))
+    OURS.iter().any(|o| o.hash == hash && !o.raw_alone && (!o.alone() || emit::fog_bursts())) && !(emit::lean() && TRANSLATED.contains(&hash)) && !(emit::host_amd() && RAY_WALKS.contains(&hash))
 }
 
 /// Whether a compiled program asks for a card that traces rays out of it.
@@ -170,10 +177,10 @@ impl Ours {
         self.registers.is_some_and(|text| lines(text).any(|line| line == ["alone"]))
     }
 
-    /// The same with the code of its raw form; `None` where it has none.
-    pub(crate) fn raw(&self) -> Option<Self> {
+    /// The same with the code of its raw form; `None` where it has none. (Its other forms are of the usual one: they go.)
+    fn raw(&self) -> Option<Self> {
         let [code, tabled] = self.raw;
-        Some(Self { code: code?, tabled: self.tabled.and(tabled), raw: [None; 2], ..*self })
+        Some(Self { code: code?, tabled: self.tabled.and(tabled), raw: [None; 2], no_rays: None, sound: None, typed: [None; 2], ..*self })
     }
 
     /// Its code for this card.

@@ -106,6 +106,12 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `threads` | eight recording threads instead of five |
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
 | `job_share` | every job counts for a whole worker when the engine wakes them (`CLANCY_NATIVE_JOB_SHARE=0`: as the engine has it) |
+| `early_lists` | a group of eight finished lists or more goes to the card where the next job is not done yet, instead of waiting with it until there are 32 (`CLANCY_NATIVE_EARLY_LISTS=0`: as the engine has it) |
+| `ray_gather` | with ray tracing, the walk over all there is for what rays may hit is ours, with the engine's results byte for byte. Where the processor has room (12 logical processors, six fast cores) a thread of ours looks at blocks of it ahead, which the engine's job takes over in their order (`CLANCY_NATIVE_RAY_GATHER=alone`: without that thread; `=0`: the engine's own walk) |
+| `ray_rows` | what a structure of instances is built from is written a row at once, the same bytes (`CLANCY_NATIVE_RAY_ROWS=0`: the engine's loop) |
+| `shorter` | four loops of the engine's jobs in fewer steps, with the same results: the best of many weights, short sorts, the boxes of a body's children, what is seen and what is loaded (`CLANCY_NATIVE_JOB_WEIGHTS`, `CLANCY_NATIVE_JOB_LISTS`, `CLANCY_NATIVE_JOB_SEEN`, each `=0`: the engine's) |
+| `half_done` | a list of parts has its count once its records are there (`CLANCY_PART_LIST=0`), and a frame that is begun is not reset (`CLANCY_RESET_ORDER=0`) |
+| `pool_room` | more places for jobs and what is waited for (`CLANCY_JOB_ROOM=0`), and in the table of all models, without more of them being loaded (`CLANCY_MODEL_ROOM=0`) |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |
 | `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); probes twice as far apart at "ultra" in pictures so large that a ray's 16 bits cannot name them all (above 2560x1440 the lower part had no light but that of lamps); the dark edges when aiming |
@@ -234,7 +240,9 @@ Memory that came from somewhere else is still opened by its address, no more of 
 **Streamed resources.** The engine asks for a resource's chunks all at once and gives them back when it likes, in pieces if it likes: a chunk
 of 64 KiB may come back as 13 parts of 4 KiB and later 3 more. So the pool counts parts, not chunks. What is under 61,442 bytes shares a page with others
 of its side (processor or card), everything else gets pages of its own in blocks of a power of two. 256 MiB of what came back stays filled with
-what was in it, for it is often asked for again.
+what was in it, for it is often asked for again. On a PC with more than 20 GiB of memory 1,536 do (`stays.rs`; `CLANCY_NATIVE_POOL_KEPT=<MiB>` for another
+number, up to 4096), but 256 as soon as less than an eighth of it is free (2 to 6 GiB) or Windows can promise less than 6 GiB more. What is too much then goes
+by 8 MiB at a time. The log's line "streamed memory" says how much is kept, how much came new from Windows and how much went back.
 
 - The renderer hears of memory that goes back **before** anybody else can get it (`render::memory_goes`).
 - A place a read is still going to rests until the read has landed (`reads::into`).
@@ -363,7 +371,8 @@ engine's threads that record and send the drawing are as important as those of i
 `system/cores.rs`. A processor may be made of pieces with a cache each (a Ryzen 9's two chiplets), and Windows spreads the threads over all of them. The
 menu's row `cores` (`CLANCY_CORES=ccd`; `free`, the default: Windows decides) keeps the process to one piece, that with the largest cache, the first where they are
 alike: a wish with `SetProcessDefaultCpuSets`, not a mask, taken back at once when the row is off. The threads that make pipelines and read files are
-excepted. It is offered where two pieces have six cores or more. Nothing of the kind happens by itself: on processors of the same kind some players
+excepted. It is offered where two pieces have six cores or more. On a processor with fast and slow cores (Intel's from the 12th generation on) with six
+fast ones or more, the same row keeps the process to the fast ones. Nothing of the kind happens by itself: on processors of the same kind some players
 had fewer long frames with it, others more.
 
 ## The network

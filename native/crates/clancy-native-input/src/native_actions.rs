@@ -525,6 +525,8 @@ struct EngineState {
     minigame_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
     jump_ctl: Option<u16>,
+    /// The actions that tell a screen for mouse and keys by degrees ([`crate::hands`]), and where each is.
+    hand_ctls: Vec<(u32, u16)>,
     // Indexed by control id, refreshed only when the array or seat changes.
     layout_targets: Vec<Option<LayoutTarget>>,
     wanted: Vec<bool>,
@@ -756,6 +758,11 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 TRIGGER_CONTEXT.store(triggers as u8, Ordering::Release);
                 tracing::info!(?triggers, "native actions: trigger minigame context switched");
             }
+            let there = in_world && header.is_some() && triggers != TriggerContext::Drill && !crate::held_out();
+            let (count, controls) = header.unwrap_or_default();
+            crate::hands::look(base, there, |action| {
+                st.hand_ctls.iter().any(|&(hash, ctl)| hash == action && control_enabled(controls, count, ctl))
+            });
             if due_scan {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
             }
@@ -918,10 +925,16 @@ unsafe fn update_control_indices(header: Option<(usize, u64)>, st: &mut EngineSt
     st.minigame_ctls.clear();
     st.camera_look_ctls.clear();
     st.jump_ctl = None;
+    st.hand_ctls.clear();
     for i in 0..count {
         let h = unsafe { control_hash(cptr, i) };
         if h == HASH_JUMP {
             st.jump_ctl = u16::try_from(i).ok();
+        }
+        if let Ok(idx) = u16::try_from(i)
+            && crate::hands::asks(h)
+        {
+            st.hand_ctls.push((h, idx));
         }
         let target = layout_target(seat, h);
         let wanted = target.is_some() || slot_for_hash(h).is_some();

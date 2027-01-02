@@ -62,9 +62,9 @@ pub(super) const STEPS: [Step; 1] = [
     Step { file: "render.pack", tag: b"CLNPACK2", version: 5, nvidia: 6, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
 ];
 
-/// The raw forms of the programs behind the reflections, for players who want those (`rr_raw`): the program does without. The other pack stays as it
-/// is, so nobody waits for that again.
-const RAW: [Step; 1] = [Step { file: "render.raw.pack", tag: b"CLNPACK2", version: 2, nvidia: 2, label: "native.step.programs", room: 64 << 20, make: Some(super::programs::make_raw) }];
+/// The raw forms of the programs behind the reflections and the shadows, for players who want those (`rr_raw`, `rr_raw_shadows`): the program does
+/// without. The other pack stays as it is, so nobody waits for that again. (3: the sun's and the lamps' shadows.)
+const RAW: [Step; 1] = [Step { file: "render.raw.pack", tag: b"CLNPACK2", version: 3, nvidia: 3, label: "native.step.programs", room: 64 << 20, make: Some(super::programs::make_raw) }];
 
 /// Whether the raw forms are still to be made.
 pub(super) fn wants_raw(folder: &Path, build: &str) -> bool {

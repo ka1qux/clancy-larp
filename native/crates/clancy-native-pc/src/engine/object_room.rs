@@ -13,7 +13,8 @@
 //!
 //! A third ends at +0x5248f91: 55,000 objects of 192 bytes that the engine's worker threads take. A player's game (16 GB of
 //! memory, a card with 8) ended there after an hour and 24 minutes, with 55,000 of 55,000 in use and four workers at the empty pool at once. It has
-//! 100,000 now (8.4 MiB more), and all who use it go by its own number. Whether they were many or never given back the log says from now on.
+//! 100,000 now (8.4 MiB more), and all who use it go by its own number. Whether they were many or never given back the log says from now on. (They are the
+//! engine's models. The table all models have a place in grows with it: [`super::pool_room`].)
 //!
 //! A fourth ends at +0x3e42d40: the lists of files that something waits for are kept in pieces of up to four names, 48 bytes each, and there are 70,000 places
 //! for them with the smaller console's settings and 104,000 with the larger one's. Two players' games ended there. It has 200,000 now (6 MiB more at the
@@ -36,7 +37,7 @@ const NAMED_PLACES: u32 = 60_000;
 /// Where the engine asks for the third pool's, and how many there are now. (A place has 17 bits, too.)
 const TASKS_AT: usize = 0x05AB_B940;
 const TASKS_ASKS: [u8; 5] = [0xE8, 0xFB, 0x35, 0x61, 0xFF]; // call +0x50cef40
-const TASKS_PLACES: u32 = 100_000;
+pub(super) const TASKS_PLACES: u32 = 100_000;
 
 /// Where the engine asks for the fourth pool's, and how many there are now.
 const PIECES_AT: usize = 0x01D4_B890;
@@ -79,6 +80,7 @@ unsafe fn used(base: usize, pool: usize) -> Option<(u32, u32)> {
 
 /// Once a frame.
 pub(super) fn look() {
+    super::pool_room::look();
     let base = BASE.load(Relaxed);
     if base == 0 {
         return;
@@ -122,7 +124,7 @@ pub(crate) fn line() -> Option<String> {
         // SAFETY: as above.
         .filter_map(|(what, pool, ever)| unsafe { used(base, pool) }.map(|(now, of)| format!("; {what}: {now} of {of}, at most {}", ever.load(Relaxed).max(now))))
         .collect();
-    Some(format!("the world's objects there in full: {now} of {of}, at most {most} since the last line and {} in all{named}{tasks}{files}", EVER.load(Relaxed).max(most)))
+    Some(format!("the world's objects there in full: {now} of {of}, at most {most} since the last line and {} in all{named}{tasks}{files}{}", EVER.load(Relaxed).max(most), super::pool_room::line()))
 }
 
 /// The answer instead of the question.

@@ -16,6 +16,9 @@ use super::super::testgpu::Gpu;
 use super::super::textures::{DEPTH, TARGET, UNORDERED};
 use super::*;
 
+#[path = "painted_tests.rs"]
+mod painted_tests;
+
 const CONTEXT: usize = 0x4_8000;
 /// Where the tests' buffers lie in the title's space.
 const HIGH: u64 = 0x5_0000_0000;
@@ -419,6 +422,19 @@ fn only_the_far_windows_wait_unasked() {
     assert!(waits_for_windows(Some(0xa09d_cf11_2c93_45a7), indirect));
     assert!(!waits_for_windows(Some(0xa09d_cf11_2c93_45a7), Work::Vertices { count: 3, instances: 1, first: 0 }));
     assert!(!waits_for_windows(Some(0xa09d_cf11_2c93_45a6), indirect) && !waits_for_windows(None, indirect));
+}
+
+#[test]
+fn only_what_empties_the_lists_of_draws_waits_for_them() {
+    if std::env::var_os("CLANCY_NATIVE_LISTS_WAIT").is_none() {
+        assert!(empties_lists(Some(0x9146_291b_38ea_9ce1)));
+    }
+    assert!(!empties_lists(Some(0x3b47_1c12_2be7_9b3e)) && !empties_lists(None));
+}
+
+#[test]
+fn mesh_draws_are_held_back_only_when_asked() {
+    assert_eq!([None, Some("0"), Some(" 32 "), Some("many")].map(meshes_for), [0, 0, 32, 0]);
 }
 
 #[test]
@@ -1627,4 +1643,38 @@ fn what_nobody_bound_is_nought_wherever_a_program_looks_on_intels_cards() {
         assert_eq!(gpu.read_buffer(&nothing.resource, at, 16), [0; 16], "{at:#x}");
     }
     assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+/// Every kind of line, slots with nothing in them and bytes that still go to the card: a table is the same whether the objects it names were asked for ahead
+/// or not, and what waits is brought once.
+#[test]
+fn a_table_is_the_same_whether_its_objects_are_asked_for_ahead() {
+    let Some(mut d) = Desk::new("tables ahead", &[], &[]) else { return };
+    let layout = d.layout(9, &[(2, 0), (3, 4), (6, 1)], &[(5, 2), (7, 7)], &[(3, 3), (4, 8), (8, 5)]);
+    d.bind(0, 2, d.record(9));
+    d.bind(0, 3, d.record(TITLE - 1));
+    d.bind(1, 5, d.record(8));
+    d.constants(3, ARENA + 0x100, 64);
+    d.bind(2, 4, d.record(20));
+    let nulls = [0x1110u64, 0x2220, 0x3330];
+    d.r.engine.nulls.iter().zip(nulls).for_each(|(&at, null)| put(at, null));
+    let mut roots = Roots::default();
+    roots.tables[0] = (layout, TABLE_A);
+    let late = [at::SHADER_LAZY + 6, at::CONSTANT_LAZY + 6];
+    let made = [false, true].map(|ahead| {
+        d.rec.tables_ahead = ahead;
+        d.rec.tables[0][0] = Table::default();
+        late.iter().for_each(|&at| d.set(at, LATE_BYTES));
+        // SAFETY: the desk's context and layout, and objects that are there as long as it.
+        unsafe { d.rec.table(Pipe::Graphics, 0, 0, &roots) };
+        // SAFETY: places in the context.
+        assert_eq!(late.map(|at| unsafe { get::<u16>(d.ctx + at) }), [0; 2], "brought to the card");
+        let t = &d.rec.tables[0][0];
+        (t.run, t.cells.iter().map(|c| (c.record, c.slot, c.known)).collect::<Vec<_>>())
+    });
+    assert_eq!(made[0], made[1]);
+    let records: Vec<u64> = made[1].1.iter().map(|c| c.0).collect();
+    assert_eq!([1, 7, 5].map(|entry| records[entry]), nulls, "nothing is bound there");
+    assert_eq!([0, 4, 2, 8].map(|entry| records[entry]), [9, TITLE - 1, 8, 20].map(|place| d.record(place) as u64));
+    d.quiet();
 }

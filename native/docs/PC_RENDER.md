@@ -86,6 +86,10 @@ its start, so being late once does not add up; an event happens once a tick; and
 length is what the limit in the engine's settings says (`frame_rate`, `CLANCY_FRAME_RATE`), from the moment they become current, and not what the engine
 asks for: that is whole refreshes of a screen of 60, and for the limit before the last change, because it asks before it takes over new settings.
 
+`before_input.rs`: where a limit holds the pictures, most of that wait comes before the tick that makes them, so its input is newer. Ticks begin later by
+what the last pictures waited, and 2 to 4 ms are left for the turn itself. No tick waits where the card or the processor is the limit, nor where our own
+reckoning for the card or Intel's library holds the ticks already. `CLANCY_NATIVE_LIMIT_BEFORE_INPUT=0`: all of it is waited for at the turn.
+
 `stay_under_screen` (`frames.rs`) lowers that rate where the finished frames, generated ones too, would be more than the window's screen shows: a little
 under its rate (116 for 120 Hz, 138 for 144), divided by how many pictures there are to each of the engine's frames now, and never under 30. The screen's
 rate is what Windows says of the one the window is on, asked again when that changes. Off unless the player turns it on.
@@ -216,7 +220,8 @@ six frames after the last one went (frames that count, see below). It is card me
 * **One change at a time.** The next change of a setting goes to the engine when less than 512 MiB of the pictures before are left to go
   (`settings::asked`).
 * **Nobody waits for memory.** Memory of the card that the processor sees takes 0.35 ms for each MiB to make and 0.25 ms to give back, whatever
-  the size of the heap (a heap only the card sees: 0.2 ms). So a thread keeps 32 MiB ready and gives back what is not needed (`Space::work`).
+  the size of the heap (a heap only the card sees: 0.2 ms). So a thread keeps 32 MiB ready, or a quarter more than the most one frame took lately (up to 96,
+  `CLANCY_NATIVE_RENDER_RESERVE_FOLLOWS`), and gives back what is not needed (`Space::work`).
   Putting tiles behind addresses is work of a queue, done 0.1 ms later (`mapper.rs`). The processor needs none of it: it writes through the
   heap's own address. The card's queues wait for it before the next list, on the card, if it is not done yet (`Submission::run`).
 * **What is to be mapped goes to that queue in one go.** One call and its signal take 40 to 60 us, for one tile or a hundred, and until 12-23 each buffer had
@@ -381,6 +386,13 @@ missing at the beach, in two visits of ten). So a slot says that something is co
 read it waits (`Views::bring`), up to 50 ms, for one that is on its way; never for one that is not there at all.
 `CLANCY_NATIVE_RENDER_LATE_FILES=<ms>` makes all of them late, to see what depends on it.
 
+What is painted on a character (tattoos, dirt, badges) is work of that kind too, and `Views::bring` does not see it: the 332 programs that do it have no
+picture in a table. They look each up in the heap by a number: those underneath by numbers in the draw's constants, those of every layer by numbers in
+its record of 304 bytes. A slot whose picture was still on its way showed the one before, and a character was painted with that and kept it. So the
+recorder reads those numbers as the program does and waits for each slot before it records the draw (`render/painted.rs`), 250 ms in a frame at the most.
+The log counts the draws, their layers and pictures, and how many were on their way (`painted on characters`), and names the first 40 that were late or
+missing. `CLANCY_NATIVE_PAINT_WAITS=0`: it only counts.
+
 What somebody waits for goes before everything that is not on its way to the card yet (`Card::first`), with what it builds on: whatever comes before it
 for the same handle, and whatever fills a texture it takes levels from. A list takes 16 MiB or 256 textures at most, and no textures move together
 while somebody waits. A player's log had a frame of 51 ms with 25.7 of them in one such wait, where 432 textures came at once and others moved. In a
@@ -456,6 +468,11 @@ that (from a later second on the last one): Windows then moves out what it moves
 By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`SHORT`, `RESERVE`). `limit.rs` takes
 less than that as the whole: `CLANCY_CARD_BUDGET_MB`, or the menu's "Video memory limit" while the game runs. Everything that asks how much there is goes
 by it: whether a card counts as a small one (at the start only), when textures of the files are taken away, the figures, the log.
+
+A card of 8 GB is given some 750 MiB less as soon as another window is in front, whether anybody wants them or not. There the limit it had in front counts on
+while nothing of ours lies outside the card, and for five seconds after the game is in front again. With 64 MiB or more moved out, where Windows does not say how much is, or
+with a quarter less than in front, it is what Windows says. The log says when it begins and when it ends. `CLANCY_NATIVE_CARD_BEHIND=0`: always what Windows says. (Not under Wine,
+where nobody says what was moved out.)
 
 `CLANCY_RRB=1` (the menu's "Reverse ReBAR") is for a card that is too small for the textures of the files: when there is no more room, further heaps for
 them are made in the PC's memory, where the card reads them over the bus, instead of taking textures away. Only these textures go there: the card
@@ -731,6 +748,11 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   driver. The same numbers are reserved among the processor's addresses, with nothing behind them (`apart`): the engine names a file's structure by
   where the file lies until there is one of ours, and a file at a structure's number would pass for ours and never be built.
 * **The engine's arena.** Structures that change each frame lie in one stretch the engine deals out itself; it gets a stretch of the same buffer.
+  While a place loads it has some 100 MiB of pieces there, soon after 20 to 70, left all over the blocks that were full once. So each lies among all other structures
+  instead, in gaps between them (`Rays::instead_of_piece`), and goes as they do, or with the stretch: the engine takes that down only to make one of another size
+  (title+0x5b1a6e0), whatever lies in it. Its books of the stretch say then that all of it is free. Two places ask them whether a piece fits (title+0x292024, +0x4ee290d), each
+  behind the engine's own sum of bytes against its most, which is as it was, and so is the wait of new ones that goes by it. With less than 448 MiB of addresses left
+  the engine deals out pieces as ever.
 * **Structures of the game's files** are in the console's format. What we build comes from the geometry the file's record names, at the time the
   engine asks for the copy.
 * **Packed geometry.** Triangles packed by the console's tool and positions of 8 bytes are unpacked on the card before the build
@@ -743,6 +765,12 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 * **AMD's cards** (`Rays::may_be_updated`, `at_once`): a structure of instances is always built anew, never brought up to date, and so is one whose
   flag for a smaller copy is another than at its build; both can stop the card for good. On RX 6000 cards at most four builds run beside each other, and
   nothing of ours beside them.
+* **Structures looked up in the heap** (`views_scenes.rs`). Five programs for the lamps' shadows take the structure from the view heap, at the number in
+  the lamp's record (+0x60, 24 bits; 0: the pass's own, from its table). They send a ray only if the slot's entry in the list of shifts is 0x80. The
+  engine makes one such view for each of its scenes, once, at the start, and builds in the same place from then on. The slot gets the view and
+  the mark, but of the empty structure until the card is through with the first build, and again as soon as the structure is given back or one of
+  triangles lies there: what is written into the heap counts at once, for lists under way too, and a ray through memory without a structure can stop
+  the card. Each such place has a view of its own, never a borrowed one.
 * **What cannot be built** becomes an empty structure and is counted, so that rays come through.
 * **An entry's address says nothing about which structure it is.** The engine keeps its entries (one a structure) in two pairs of hash tables and
   carries those in use over from one half to the other each frame, so the place an entry stood in belongs to somebody else soon after. What was not
@@ -857,6 +885,18 @@ at once.
   where that wave was, held to what the rays around it say. The camera of the frame before stands in the engine's constants (at 0x1a0). Two pictures of 8
   bytes a point are kept for it. Not with Ray Reconstruction, which wants the rays as they are. With a ray for each point the engine uses another step
   (`441c0b3940ddfa2d`); that one is left alone.
+
+AMD's **Ray Regeneration** works the same way (`rayregen.rs`, `fsr_ray_regen`, `CLANCY_FSR_RAY_REGEN`; off by default). Its library is a model that
+takes the noise out of traced light, and wants that light as the rays brought it: without the colour of the surface, before any filter. So it gets the
+samples of the engine's reflections with how far each ray went, not the finished picture. The engine's filters run as ever: `63381c3250b287fa` and
+`71883e40620a567a` say where everything is, and right behind `6fad2980c2774c90`, the last of them, the library's reflections go over theirs, which the
+engine then shades with as with its own. A surface without a ray of its own gets the nearest one of its depth, or what the engine's filters made there. It
+begins anew after a jump, a quick turn or zoom of the camera, and after a picture without it. The context is made by a thread of its own. It needs an RX 9000,
+Windows 11, ray tracing and FSR as the upscaler; the row says which of them is missing. Whatever fails ends it for the run. The log, in this order:
+`FSR Ray Regeneration: context made` (the versions and memory), `it makes the engine's traced reflections` (at the first picture and at the 1000th, with how
+often it began anew); or `a picture keeps the engine's own reflections` and `off for the run`, with the reason. With the engine's other resolve of
+reflections (`0ffd3b911e35e7d0`, `6547aeeef562cc81`) it does nothing. Nobody here has an RX 9000: it was tried on Windows' own card, with a library that only looks at
+what it is given.
 
 What they take of the card at 2560x1440 (`what_the_filters_cost`, a measurement to run by name): 0.04 ms for fog, 0.05 ms for a picture without water, 1.1 ms
 where all of it is water. Neither has been looked at in the game yet.
@@ -1064,6 +1104,27 @@ compiled behind our back while the game ran.)
 Nothing slow happens under a lock that every draw needs: textures of the engine's are made outside the book's lock and only entered under it (two threads
 may make the same one at once; the first in stays), and each of the engine's shared tables has a lock of its own while it is written (`engine/tables.rs`).
 
+## New versions
+
+`render/taken_in.rs`. For minutes after pipelines were made NVIDIA's driver compiles their programs again behind the game, better fitted to how they are used. A
+new version counts from the next `SetPipelineState` on, and that call does the rest of the work, some milliseconds, on the thread that makes it. Where nobody times
+the calls such a frame is unexplained.
+
+So while the driver's threads work, a thread of ours sets the pipelines drawn with in the last second or two, every few milliseconds, in a list the card never gets.
+It only takes those some list has had already. Recording threads meet the same new version side by side all the time, so one more is nothing new; whoever wants one
+that is in hand waits for the rest of it, as before.
+
+The very first set of a new pipeline is such a call as well. Whoever made the pipeline does it, before anybody else has it (`Shared::set_once`), but not while the
+card's memory is short: a program that no draw may ever want is not to take any then. Neither is done while lists are looked into: written down, timed, or kept by the
+runtime.
+
+It is on by itself with NVIDIA's cards under Windows alone. No other driver is known to do this; `CLANCY_NATIVE_TAKEN_IN=1` is for finding out, `0` leaves
+both to whoever draws.
+
+The log says with the other lines what came of it, of calls over half a millisecond: `of those set before, beside the frame <n>, <ms> in all, the longest <ms>; by whoever
+drew ...; of new ones, by who made them ...; by whoever drew ...`. Those by whoever drew are counted with every card and every switch, and are in a long frame's line as
+`long calls of the driver`. So a player's log with `0` says whether there is anything to gain, and one without whether it was gained. That is not measured yet.
+
 ## Looking at it
 
 * Every `CLANCY_NATIVE_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
@@ -1117,6 +1178,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `CLANCY_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
 | `CLANCY_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
 | `CLANCY_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
+| `CLANCY_NATIVE_CARD_BEHIND=0` | a card of 8 GB goes by what Windows gives it behind another window too, some 750 MiB less, and not by what it had in front (`limit.rs`) |
+| `CLANCY_NATIVE_TAKEN_IN` | `0`: whoever draws does the work NVIDIA's driver leaves to who sets a pipeline, of a new one and of one it compiled anew, not its maker and a thread beside the frame; `1`: those do it with any card, not with NVIDIA's alone (`taken_in.rs`, "New versions") |
 | `CLANCY_NATIVE_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `CLANCY_NATIVE_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `CLANCY_NATIVE_RENDER_FRAMES_ON_CARD=0` | by copies, the card reads the frames' data that the processor reads too over the bus, and not in its own memory (`mirror.rs`); the pages of the next line too |
@@ -1134,6 +1197,10 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `CLANCY_ANISO=<0 to 16>`, `CLANCY_ANISOTROPY`, `CLANCY_ANISO_ALL=1` | samples for surfaces seen at a slant (0: the engine's own); the same from the launcher; also where the engine's sampler asks for one alone |
 | `CLANCY_NATIVE_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `CLANCY_NATIVE_RENDER_RAYS=0` | no structures for rays are built: all are empty |
+| `CLANCY_NATIVE_LIGHT_SCENES=0` | slots of the view heap show no structures for rays: rays of lamps that name theirs by its number hit nothing (`views_scenes.rs`) |
+| `CLANCY_NATIVE_LIGHT_SCENES_LOG=1` | the log says which slots the lamps' records name, and what those show (`lamp_scenes.rs`) |
+| `CLANCY_RT_LOCAL_SHADOWS=<low, medium, high, ultra>` | `rt_local_shadows` before the file's, also on AMD's cards |
+| `CLANCY_NATIVE_RAYS_AMONG=0` | the engine deals memory for the ray structures it makes itself out of its own stretch, where the few that are left after a place has loaded keep the memory of every block that was full once (without this each lies among all other structures, in gaps between them) |
 | `CLANCY_NATIVE_RAYS_WAIT=0` | new structures of files come into the frame however full the engine's room for structures is, also on a card that is short of memory, as they did (`rays_turns.rs`) |
 | `CLANCY_NATIVE_RAYS_PACK` | `1`: structures of files are made smaller after they are built, on any card; `0`: on none. By itself on cards of up to 9 GiB (`rays_packed.rs`) |
 | `CLANCY_NATIVE_RAYS_STEADY=0` | the engine's room for structures shrinks by what was given back and waits for some frames, as on the console (`hooks_rays.rs`, `keep_room`) |
@@ -1159,6 +1226,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `CLANCY_NATIVE_KILL_BY_DEPTH=<0 or 1>` | RX 7000 cards: which pixel programs behind a mesh program leave pixels out by a depth of 0 and not by `discard`, where such cards stop; without it those players' cards stopped in, `1` all that can, `0` none |
 | `CLANCY_NATIVE_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `CLANCY_NATIVE_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
+| `CLANCY_NATIVE_PAINT_WAITS=0` | what is painted on characters does not wait for its pictures; the log counts what it would have waited for |
 | `CLANCY_NATIVE_RENDER_LATE_FRAMES=<ms>` | the data of every frame is copied so much later (to find work that does not wait for it) |
 | `CLANCY_NATIVE_RENDER_LOOKS=1` | while a long frame goes on, the log gets the stacks of all threads ("Long frames") |
 | `CLANCY_NATIVE_RENDER_WATCH=<width>x<height>x<format>` | logs every call, in every frame, that writes a texture of this size and format of the card's |
@@ -1193,6 +1261,8 @@ list of ours where they stand.
 | `ray_reconstruction` | `CLANCY_RR` | DLSS takes the noise out of traced light too (`rr.rs`): `off` if not set |
 | `rr_preset` | `CLANCY_RR_PRESET` | the model for that, a letter: the library's own choice if not set |
 | `rr_raw` | `CLANCY_RR_RAW` | from the next start, with that: the five programs behind the reflections in their raw forms (`render.raw.pack`: random numbers of its own for every pixel and frame, no ray left out), and the picture cleaned for the library (`rr/light.rs`): `off` if not set |
+| `rr_raw_shadows` | `CLANCY_RR_RAW_SHADOWS` | from the next start, with that: the shadows of the sun (`sun`), or of the sun and the lamps (`all`), with no filter in front of the library (`rr/shadows.rs`, "Raw shadows" below): `off` if not set |
+| `path_tracing` | `CLANCY_PATH_TRACING` | from the next start, with Ray Reconstruction: traced sun shadows, contact shadows and a bounce of light (`pt.rs`, "Path tracing" below): `off` if not set |
 | `dlss_preset` | `CLANCY_DLSS_PRESET` | DLSS's model, a letter: M if not set, and K at the full size |
 | `fsr4_int8` | `CLANCY_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `fsr4-int8` in the Clancy folder (`CLANCY_HOME`, else `%LOCALAPPDATA%\clancy`), in a copy of AMD's folder, whichever of those below that is |
 | `upscaler_sharpening` | `CLANCY_SHARPENING` | how much the picture is sharpened after it (`sharpen.rs`), 0 to 1: 0.2 if not set. Nothing with the engine's own |
@@ -1246,8 +1316,8 @@ What the model gets besides, each found by a program of the engine's and each by
 * **Raw reflections** (`rr_raw`, "Beer RR", off by default). Five programs run in another form while the engine's filters are off
   (`rr::raw`): the three that begin rays take their two random numbers from a hash of the pixel and the frame in place of a table of 128 by 128 that repeats
   (`clancy-native-shader`, `emit/lower/raw_rays.rs`), the one that leaves rays out for the budget keeps all of them, and the one that says which points get a ray takes
-  those that are certain in place of a moving pattern (`clancy-native-pack`, `build.rs`). They bind what the usual ones bind. `clancy.exe` makes them into
-  `render.raw.pack` at the first start with both rows on, within seconds; `render.pack` stays. With them go twenty-one programs of the light
+  those that are certain in place of a moving pattern (`clancy-native-pack`, `build.rs`). They bind what the usual ones bind. `clancy-native.exe` makes them into
+  `render.raw.pack` at the first start with both rows on (`native-raw`), within seconds; `render.pack` stays. With them go twenty-one programs of the light
   (`emit/lower/raw_light.rs`). The engine's filters average its random places over many frames; without them the darkest corners and small shadows move by themselves,
   because a pixel draws from the same few places again and again. In the raw form the light's probes look at the 64 places of their tile one after another, sixteen
   in a round, and the table of random numbers moves on by some texels every eight frames, once each of its eight layers was read: nineteen programs get the count of
@@ -1256,6 +1326,33 @@ What the model gets besides, each found by a program of the engine's and each by
   card's driver has made them, the usual
   ones run. The picture goes to DLSS without values no light has, and with a mask of lone bright points, or the engine's own mask, whose earlier frames count for
   little (`rr/light.rs`, `rr_light.hlsl`). The log: `knows of a clean picture`. More rays cost time; how much, and how it looks, is not measured here.
+* **All rays of glass** (`rr/filters.rs`), with raw reflections alone: the engine's step that leaves rays out (`03e3e26783a5799b`) keeps between one and four of each
+  four rays of glass, by the angle it is seen at, the fewest straight on, and others in each frame. Its own filters fill in the rest; without them a pane that moves
+  in the picture falls into points. The raw form of that step keeps every ray by itself; until the card's driver has made it, or without the raw forms, the usual
+  one runs, and the numbers it goes by for glass are read from memory of ours, so that it keeps all of those too. Surfaces and water stay as they were. The log:
+  `no ray of glass is left out`. Nobody has yet seen the game run with it.
+* **Raw shadows** (`rr_raw_shadows`, off by default; `rr/shadows.rs`, `pack/shaders/replace/raw`). The engine makes the sun's mask and the lamps' shadows each
+  with a chain of compute programs: traces, then blurs over place and time. While Ray Reconstruction makes the pictures, the traces run in a form without history
+  that writes the final targets, and the passes that only blur and copy are left out. Which way a chain goes is asked where it begins, and holds to its end: raw if
+  Ray Reconstruction made the picture before, the surfaces it wants are new, and the driver has made all the raw programs of the chain; else the engine's own. While
+  path tracing is on the sun's stay the engine's, as its own mask takes their place. The forms are in `render.raw.pack`, with those of the reflections, and bind
+  what the usual ones bind; one made before they were added is made again. Off, nothing is prepared, and a dispatch asks one word in memory.
+  The sun's raw rays look through leaves close by where their pictures have holes. The log: `raw shadows:`,
+  `the sun's shadows:` and `the lamps' shadows:`. Nobody has yet seen the game run with it.
+* **Path tracing** (`path_tracing`, off by default; `pt.rs`, `pt/`, `shaders/pt`, and the engine's side in `engine/path_tracing.rs`). Three pictures are traced,
+  each by one program with ray queries (DXR 1.1, shader model 6.6) through the structures the engine has built anyway:
+  the sun's mask (two rays a pixel over the sun's disc; leaves and fences are cut out by their pictures; the clouds are laid in), the indirect light (two rays:
+  contact shadows, and what they strike gives back light of the engine's own cache of light), and how far mirrored light went where the engine traced no ray on a
+  smooth surface. Around the eye only, as far as the engine's nearer structure reaches; behind it the engine's own light goes on.
+  The first two go into targets of ours, made and let go of with the engine's own. The engine binds before it lights, so a target takes the place of the engine's
+  picture only behind a frame in which it was filled, and is then filled in any case, with the engine's picture if nothing could be traced. With the sun traced,
+  the engine is also told to keep all plants within 48 metres in the nearer structure, and to let them sway.
+  The places in the program are compared with what should be there before the first of them is changed (`engine/path_tracing/sites.rs`): one that differs, and
+  nothing is changed. Off at the start, nothing of the program is changed and nothing is made; a dispatch asks one word in memory.
+  It needs Ray Reconstruction, which takes the noise out. `CLANCY_PATH_TRACING_NOISY=1` traces without it, on any card that can: for tests, the picture crawls.
+  How what a ray struck is read: each record of the engine's names places of its heap, and a program is told of every place whether it shows bytes or a picture and
+  how much of it (`views/lines.rs`: 12 bytes for each of 606,782 places, 7 MiB for each frame on its way to the card; the processor looks over them once a frame).
+  The log: `path tracing:`. Not seen with Ray Reconstruction by those who wrote this, and not measured.
 
 Not here, though Classic has it: the smudges of glass, and how many rays a point gets by how far away or rough it is.
 Classic changes the engine's own programs for those as it translates them with Ray Reconstruction on. The pack is made without that, once for every player. For
@@ -1280,6 +1377,14 @@ the reason in the log; the other goes on only if none was named. A size a librar
 * Depth, movements and camera are gathered where the engine calls DLSS or FSR to make its picture as large as the screen; it does not matter which of the two. With
   `upscaler = off` the engine calls neither, so there is nothing to make pictures of: none are made, and the menu says why.
 * The interface is laid over each picture afterwards and does not go through a generator. At 3840x2160 the engine draws it into the picture: there it does.
+* The signs of the interface that go with the world (waypoints, what the map knows around the player) would jump with the engine's own frames, so they are drawn on their way in
+  the pictures between (`markers.rs`, `shaders/markers.hlsl`): the interface's parts are found on the card, each is looked for in the one of the frame before by its size, its
+  colours and where the camera's turn, its own way so far or nothing at all would have it, and half way back (at 2x) is where it is drawn. What is not found again, stands still or
+  is larger than 512 texels (the radar, a menu) lies where the engine drew it, and so does everything if more than 64 parts move. So does what leaves a doubt: what has another like
+  it nearby (unless the camera's turn says which is which, or it goes on as it did), what has a side that stands still or whose sides went differently (a number, a bar that fills),
+  what moves for the first time or turns back without the camera's turn saying so, and what goes up or down with another above it where the camera does not (a list). The log says
+  now and then how many there were, moved and were left. It rests in HDR (not tried), with Frame Warp (which turns the pictures under it) and with `CLANCY_NATIVE_FG_SIGNS=0`,
+  without work on the card then. Not at 3840x2160, where the interface is in the picture, and not for pictures made at the present (XeSS, Streamline).
 * The window shows them at even steps by a thread of ours, for both alike, unless Streamline makes DLSS's (`streamline.rs`). AMD's own swap chain and its pacing are not used.
 * With `frame_generator = fsr` at the start Streamline is not begun: the window would be its own. Changed to that while Streamline runs, it counts from the next start.
 * On a screen in HDR FSR is told that the picture is in PQ, up to 10000 nits.
@@ -1293,12 +1398,19 @@ the reason in the log; the other goes on only if none was named. A size a librar
   in this one. The road that comes out from under a car driving on is nearer than the car by then, so for FSR it had been before the car, and the car's back was drawn on
   it a second time. What stands still was where the two cameras say; what moved otherwise by its movement keeps its depth. Without a camera before it, it is the frame's own.
   A shadow under a car lies on the road, whose movement it has, but goes with the car: FSR drew it again behind the car, with the exhausts over it. So where the picture
-  before does not fit a standing place by its movement, and does by the movement of what drives above it (up to a fifth of the picture), the place gets that one. For
-  this the last picture is kept (8 MB at 1920x1080).
+  before does not fit a standing place by its movement, and does by the movement of what drives above it or above and beside it (up to a fifth of the picture), the place
+  gets that one. Only on the ground (its distance grows downwards alone, a guard rail's does not), near what drives, and where one of the two pictures has less than
+  0.7 of the other's light: stains on a road are not shadows, nor is the edge of a lamp's light, which was not at the same place of the picture before. A stripe of
+  paint is as light and dark as a shadow's edge, but keeps its light where the road goes, each place by its own movement. For this the last picture is kept (8 MB at 1920x1080).
+* FSR gets the picture without the engine's vignette, which stays with the screen while the street goes by. At the sides FSR has the older of two pictures alone, in which a place was
+  nearer to the middle and lighter, so a frame of light stood around the picture. How dark the rim is, is measured (`shaders/rim_measure.hlsl`, `rim_solve.hlsl`): what stands still
+  is in two pictures at two distances from the middle. What all of the picture got lighter or darker by is left out, so a fade is no rim. Where most places do not agree on one, or
+  nothing moves, it is given up within a few frames, and after a cut at once. `rim_lay.hlsl` takes it out of FSR's picture and lays it over the one FSR makes, by the middle of
+  the two curves it was taken out of the two pictures with. The engine's own pictures stay as they are. Not for HDR. It takes two more pictures of ten bits (16 MB at 1920x1080).
 * Frame Warp stands aside while FSR makes them.
 
 Tested for FSR: what the library is given, and, where `CLANCY_FSR_PATH` names a folder with it, that AMD's library puts a square that moves in the middle of its way and draws no
-second car on the road under one, and (`CLANCY_NATIVE_DLSSG=fsr`) that a window nobody sees gets its pictures between ours. That was on an NVIDIA card, not in HDR.
+second car on the road under one, leaves no trail of its shadow, drags no paint or guard rail beside it along, and leaves no frame of light at the sides, and (`CLANCY_NATIVE_DLSSG=fsr`) that a window nobody sees gets its pictures between ours. That was on an NVIDIA card, not in HDR.
 
 Tested for XeSS, with Intel's files of SDK 3.0.2 (`CLANCY_NATIVE_DLSSG=xess`, `CLANCY_XESS_PATH`), on an NVIDIA card: that a window nobody sees gets a picture to each of ours but the
 first after a pause, with black beside it too, that it can be chosen and left, and that Windows' debug layer has nothing to say. Not in HDR, and not on Intel's or AMD's cards.

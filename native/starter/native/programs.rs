@@ -106,7 +106,7 @@ pub(super) fn make_raw(task: &Task) -> Result<()> {
     }
     let made: usize = went.made.iter().sum();
     ensure!(made > 0, "none of the {} programs with a raw form could be converted", containers.len());
-    println!("native         {made} programs for raw reflections made for {card}");
+    println!("native         {made} programs for raw reflections and shadows made for {card}");
     Ok(())
 }
 

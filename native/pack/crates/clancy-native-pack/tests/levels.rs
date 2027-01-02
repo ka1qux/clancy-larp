@@ -4,7 +4,7 @@
 #[allow(dead_code)]
 mod page_boundary_input;
 
-use clancy_native_pack::{Card, make, program, set_card};
+use clancy_native_pack::{Card, Earlier, make, program, set_card};
 use clancy_native_shader::emit::layer_gradients;
 
 /// `image_sample`, and `image_sample_lz`, which says its level.
@@ -75,16 +75,16 @@ fn an_nvidia_card_alone_makes_anew_what_asks_a_quad_for_a_level() {
     }
     // (The second is made anew for nothing: it comes out as it was.)
     let programs = [(0x11, reads(ASKS, true)), (0x12, reads(ASKS, false)), (0x13, reads(SAYS, true)), (0x14, reads(SAYS, false))];
-    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, lanes: 32, rays: true, barycentrics: true };
+    let nvidia = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, navi33: false, lanes: 32, rays: true, barycentrics: true };
     let amd = Card { nvidia: false, amd: true, lanes: 64, ..nvidia };
     let other = Card { nvidia: false, ..nvidia };
     let at = std::env::temp_dir().join(format!("clancy-pack-levels-{}", std::process::id()));
     for card in [nvidia, Card { rays: false, ..nvidia }, other, Card { rdna3: true, ..amd }, amd] {
-        let of = |name: &str, before| {
+        let of = |name: &str, before: Option<&std::path::Path>| {
             let work = at.join(format!("work-{name}"));
             std::fs::create_dir_all(&work).unwrap();
             let out = at.join(name);
-            let went = make(&programs, card, before, &work, &out, 2, &|_| Ok(()), &|_, _| ()).unwrap();
+            let went = make(&programs, card, before.map(|pack| Earlier { pack, last: false }), &work, &out, 2, &|_| Ok(()), &|_, _| ()).unwrap();
             assert!(went.missing.is_empty(), "{card}: {}", went.missing.iter().map(|m| m.why.as_str()).collect::<Vec<_>>().join("; "));
             (out, went.taken)
         };

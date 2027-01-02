@@ -100,7 +100,7 @@ pub fn crash_hint(what: &str) -> &'static str {
     let w = what.to_ascii_lowercase();
     if ["0x887a0005", "0x887a0006", "0x887a0007", "device removed", "device_hung", "device hung"].iter().any(|k| w.contains(k)) {
         "hint_device_removed"
-    } else if w.contains("+0x23cf683") || w.contains("+0x2215c35") {
+    } else if ["+0x23cf683", "+0x2215c35", "+0x2215da9", "+0x258b000", "+0x29e0880", "+0x390e0c0", "+0x402ac70"].iter().any(|at| w.contains(at)) {
         "hint_load_crash"
     } else if w.contains("+0x4da6315") {
         // (the report's line on the read, which `newest_in` adds)

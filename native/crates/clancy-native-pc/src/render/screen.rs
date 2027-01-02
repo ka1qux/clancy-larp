@@ -34,6 +34,8 @@ use crate::title::get;
 
 #[path = "screen_generated.rs"]
 mod generated;
+#[path = "markers.rs"]
+mod markers;
 #[path = "screen_over.rs"]
 mod over;
 use generated::{Engines, Generated};
@@ -369,7 +371,7 @@ impl State {
             }
             let under = || Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright };
             if let Some((plain, view)) = &plain {
-                let laid = Laid { under: under(), over: None, white: chain.white };
+                let laid = Laid { under: under(), over: None, moves: None, white: chain.white };
                 target(&list, plain, true);
                 self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid, false)?;
                 target(&list, plain, false);
@@ -377,6 +379,7 @@ impl State {
             }
             barrier(&list, buffer, Use::Shown, Use::Target);
             let laid = Laid {
+                moves: None,
                 under: under(),
                 over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
                 white: chain.white,
@@ -1128,6 +1131,8 @@ struct Part<'a> {
 struct Laid<'a> {
     under: Part<'a>,
     over: Option<Part<'a>>,
+    /// What its signs move by in a generated picture ([`markers`]).
+    moves: Option<&'a ID3D12Resource>,
     /// On a screen in HDR: how bright white is that nobody made for it (nits). 0: the screen is none.
     white: f32,
 }
@@ -1141,13 +1146,16 @@ enum Draws {
     Pane,
 }
 
+/// The picture, the interface, and what the signs in that move by. (That one has a view and no place in the root signature, which the filters fill.)
+const VIEWS: u32 = 3;
+
 struct Pass {
     signature: ID3D12RootSignature,
     /// [`Self::signature`] with room for what the filters are given, once one was on.
     filters: Option<ID3D12RootSignature>,
     /// Their pipeline cannot be made for this format: the picture is shown without them.
     no_filters: Option<DXGI_FORMAT>,
-    /// Two views for each list.
+    /// So many views for each list ([`VIEWS`]).
     views: ID3D12DescriptorHeap,
     /// The pipelines for each format of a window.
     made: Vec<((DXGI_FORMAT, Draws), ID3D12PipelineState)>,
@@ -1211,7 +1219,7 @@ impl Pass {
         unsafe {
             let heap = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 2 * IN_THE_AIR as u32,
+                NumDescriptors: VIEWS * IN_THE_AIR as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             };
@@ -1338,13 +1346,14 @@ impl Pass {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
+        const MOVES: u32 = 8;
         let wanted = (self.wanted)();
         let filters = wanted.filters.as_ref().map(|f| f.of(picture, canvas.picture, laid.white, wanted.tint(laid.white > 0.0)));
         // (Its pipeline is made once: a moment at the first picture that has one on.)
         let filters = filters.filter(|_| self.has_filters(device, format));
         let draws = if filters.is_some() { Draws::Filtered } else { Draws::Picture };
         let (pipeline, signature) = (self.pipeline(device, format, draws)?, self.signature_of(device, draws)?);
-        let slot = 2 * (n % IN_THE_AIR as u32);
+        let slot = VIEWS * (n % IN_THE_AIR as u32);
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
             let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
@@ -1360,13 +1369,24 @@ impl Pass {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + step * (slot as usize + i) };
                 device.CreateShaderResourceView(part.texture, Some(&desc), at);
             }
+            if let Some(moves) = laid.moves {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV { NumElements: (moves.GetDesc().Width / 4) as u32, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+                    },
+                };
+                device.CreateShaderResourceView(moves, Some(&desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + step * (slot as usize + 2) });
+            }
             let bright = laid.white > 0.0;
             let mut what = 0;
             if bright && !laid.under.bright {
                 what |= UNDER_IS_PLAIN;
             }
             if let Some(over) = &laid.over {
-                what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
+                what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 } | if laid.moves.is_some() { MOVES } else { 0 };
             }
             let size = canvas.picture;
             let own = laid.over.as_ref().map_or(size, |over| {

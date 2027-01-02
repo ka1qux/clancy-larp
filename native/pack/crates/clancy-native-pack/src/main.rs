@@ -46,7 +46,7 @@ fn validator() -> Option<PathBuf> {
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let (mut raw, mut before, mut last) = (false, None, false);
-    let mut card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, lanes: 32, rays: true, barycentrics: true };
+    let mut card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, navi33: false, lanes: 32, rays: true, barycentrics: true };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
         match a.as_str() {
@@ -58,10 +58,11 @@ fn run() -> Result<(), String> {
             "--last" => last = true,
             "--before" => before = arguments.next().map(PathBuf::from),
             "--threads" => threads = arguments.next().and_then(|n| n.parse().ok()).ok_or("--threads wants a number")?,
-            "--amd" => card = Card { nvidia: false, amd: true, rdna2: false, rdna3: false, lanes: 64, ..card },
-            "--rdna2" => card = Card { nvidia: false, amd: true, rdna2: true, rdna3: false, lanes: 64, ..card },
-            "--rdna3" => card = Card { nvidia: false, amd: true, rdna2: false, rdna3: true, lanes: 64, ..card },
-            "--other" => card = Card { nvidia: false, amd: false, rdna2: false, rdna3: false, lanes: 32, ..card },
+            "--amd" => card = Card { nvidia: false, amd: true, rdna2: false, rdna3: false, navi33: false, lanes: 64, ..card },
+            "--rdna2" => card = Card { nvidia: false, amd: true, rdna2: true, rdna3: false, navi33: false, lanes: 64, ..card },
+            "--rdna3" => card = Card { nvidia: false, amd: true, rdna2: false, rdna3: true, navi33: false, lanes: 64, ..card },
+            "--navi33" => card = Card { nvidia: false, amd: true, rdna2: false, rdna3: true, navi33: true, lanes: 64, ..card },
+            "--other" => card = Card { nvidia: false, amd: false, rdna2: false, rdna3: false, navi33: false, lanes: 32, ..card },
             // (AMD's later cards with the clean-up of the RX 6000 kind, on trial.)
             "--cleaned" => clancy_native_pack::set_cleaned(true),
             "--no-rays" => card.rays = false,

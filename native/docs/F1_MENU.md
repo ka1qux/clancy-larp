@@ -73,6 +73,8 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Temporal anti-aliasing | `taa` | works |
 | Draw distance | `draw_distance` | works |
 | Car detail distance | `car_detail_distance` | works (`engine/car_detail.rs`) |
+| Detail changes without dots | `whole_details` | works (`render/whole.rs`) |
+| Fine hair | `fine_hair` | works under FSR, XeSS and DLSS (`render/hair.rs`) |
 
 ### World
 
@@ -89,6 +91,8 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Ray Reconstruction (DLSS) | menu `ray_reconstruction` | works; says what it does now, or why nothing |
 | Ray Reconstruction preset | menu `rr_preset` | works |
 | Raw reflections (Beer RR) | menu `rr_raw` | works, from the next start, with Ray Reconstruction on; says what becomes of it now. The start before it, or a start that finds it missing (`render/rr/made.rs`), makes `render.raw.pack` (the raw forms of the programs behind the reflections and the light), beside `render.pack`, which stays as it is |
+| Raw shadows | menu `rr_raw_shadows` | works, from the next start, with Ray Reconstruction on: off, the sun's, or the sun's and the lamps'; says what becomes of them now. Their programs are in the same `render.raw.pack`. Grey where the card has no Ray Reconstruction |
+| Path tracing | menu `path_tracing` | works, from the next start, with Ray Reconstruction on (so with an NVIDIA RTX card); says what becomes of it now, or why nothing |
 | Water reflections filter | menu `water_filter` | works (`rows::set`, at once): `CLANCY_WATER_FILTER`, `render/smooth/water.rs`; nothing while Ray Reconstruction makes the pictures |
 | Reflection quality | `reflection_quality` | works |
 | RT build (hardware) | menu `hw_rt_host` | works (one choice: there is one way) |
@@ -183,6 +187,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Gray shadow lift | menu `shadow_lift` | works |
 | Exposure | `exposure` | works |
 | Color temperature | `color_temperature` | works; not in Classic |
+| Weather tint | menu `weather_tint` | works (`rows::set`, at once): `CLANCY_WEATHER_TINT`, `engine/weather_tint.rs`; the one look of the title's that turns sunny days yellow |
 | Gamma | `gamma` | works |
 | Neutral probe light | menu `neutral_probe` | works |
 | Reflection estimate | menu `reflection_estimate` | works |
@@ -349,6 +354,7 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | WHAT LIMITS FPS (F2) | menu `what_limits_fps` | works (`rows::set`, at once): `CLANCY_WHAT_LIMITS_FPS`, F2, `panels/limits.rs` |
+| Compare a change | menu `compare`, not kept | works (`rows::set`, at once): `compare.rs`; one option goes on and off every 4.5 seconds, which of two turns is first is left to chance, and after six pairs (about a minute) a notice and the log say what it takes of a frame, give or take. Only options that count at once and make none of the engine's pictures anew. "Nothing" shows how exact it is. "All tests in a row" goes through every one, twelve pairs each (about 16 minutes), turns the row off and lists the results in the log. The title's idle camera is kept away meanwhile (`idle_camera.rs`), and the clock stands at 9:00 (`compare_clock.rs`); the hour that was there before comes back when the row is off. It measures behind other windows too, unless the game is minimized or the frame limit in the background holds; the log says what it waits for (`compare: waits: ...`). No file hears of the values that are tried out, and the menu finds the player's own |
 | FPS AT THE TOP (F4) | menu `fps_line` | works |
 | FPS AND STATS POSITION | menu `panel_corner` | works for the F9 panel (`panel_side`, two corners); nat-f3 for F3 |
 | Start-up advice | menu `advisor` | works (`rows::set`, next start): `CLANCY_ADVISOR=0` for none. Memory below its rated speed, and the driver's small room for shaders |
@@ -394,7 +400,7 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 | FRAME LIMIT IN THE BACKGROUND | menu `fps_behind` | works: OFF, 60 or 30 while another window is in front (`render/behind.rs`) |
 | IDLE POWER SAVER | menu `pause_idle` | works: fewer frames, nothing of the card's is touched |
 | RENDER THREAD PRIORITY BOOST | menu `record_side` | works |
-| One chiplet for the game | menu `cores` | works (`rows::set`, at once): `CLANCY_CORES`, `system/cores.rs`; dim on a processor that is not made of two pieces of six cores or more |
+| Best cores for the game | menu `cores` | works (`rows::set`, at once): `CLANCY_CORES`, `system/cores.rs`; off by default; dim on a processor that is neither made of two pieces of six cores or more nor has six fast cores beside slow ones |
 
 ### Achievements
 

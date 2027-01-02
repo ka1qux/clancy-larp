@@ -36,6 +36,12 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// For tests that lay the title out themselves: its block of data is the one
+/// at the first index, as in the game.
+pub fn taken_for_own_program() {
+    own_program();
+}
+
 /// The title is the process's own program ([`crate::own_program`]): Windows
 /// gave it the first index, as its code counts on.
 pub(crate) fn own_program() {

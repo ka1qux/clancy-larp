@@ -73,6 +73,16 @@ impl Hold {
         self.hidden = on;
     }
 
+    /// Time stands still, or would if nobody had the controls.
+    pub(super) fn frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Where the scene has its pictures taken from.
+    pub(super) fn camera(&self) -> Option<Pose> {
+        self.camera
+    }
+
     /// None: from the title's own cameras.
     pub(super) fn set_camera(&mut self, from: Option<Pose>) {
         self.camera = from;

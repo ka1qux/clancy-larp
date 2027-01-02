@@ -69,6 +69,10 @@ fn r12(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.R12
 }
 
+fn r14(ctx: &mut CONTEXT) -> &mut u64 {
+    &mut ctx.R14
+}
+
 /// `N` bytes of the title's at `at`, if they can be read.
 fn number<const N: usize>(at: u64) -> Option<[u8; N]> {
     let mut bytes = [0; N];
@@ -88,6 +92,8 @@ enum Fault {
     ReadsWhere { register: Register, field: u64, so: fn(&CONTEXT) -> bool },
     /// A read somewhere behind this register, which holds nothing.
     ReadsFrom(Register),
+    /// A write into a list that has no storage (this register), as its entry of this number (`[storage + number * 12 + 4]`).
+    Writes { storage: Register, number: Register },
     /// The call of an object's second function (`[rax + 8]`), where `rax` is no table of the title's.
     NoTable,
     /// A stop of the title's own (`int3`).
@@ -99,11 +105,16 @@ enum Fault {
 
 /// Bytes read in the place of an object that is not there, on a boundary any of the title's reads can ask for.
 #[repr(C, align(64))]
-struct Bytes([f32; 16]);
+struct Bytes([f32; 0x180 / 4]);
 
 /// Bounds, least and most, that hold nothing.
-static NO_ROOM: Bytes = Bytes([1., 1., 1., 0., -1., -1., -1., 0., 0., 0., 0., 0., 0., 0., 0., 0.]);
-static ZEROS: Bytes = Bytes([0.; 16]);
+static NO_ROOM: Bytes = {
+    let mut bounds = [0.; 0x180 / 4];
+    (bounds[0], bounds[1], bounds[2]) = (1., 1., 1.);
+    (bounds[4], bounds[5], bounds[6]) = (-1., -1., -1.);
+    Bytes(bounds)
+};
+static ZEROS: Bytes = Bytes([0.; 0x180 / 4]);
 
 /// The part with a vehicle's items as the title makes it new, before it fills it in from the vehicle's model: memory set to 0,
 /// and then what +0x32fc90 writes (the list at 0x320) and, called by it, +0xb9850 and +0xb98f0 (the rest). Of that, what the
@@ -129,6 +140,8 @@ enum Answer {
     AsNew,
     /// At this place, once the caller of the search for a name in a full set has been told that the name is not new.
     NameLeftOut(usize),
+    /// At this place, and the list (at 8 behind this register) has as many entries as before this one again, which is not in it.
+    EntryLeftOut { list: Register, number: Register, then: usize },
     /// At this place once this is so, which is asked for [`WAIT`] at the most; if it does not come, not at all.
     Wait { until: fn(&CONTEXT) -> bool, then: usize },
 }
@@ -214,7 +227,37 @@ const fn junction(at: usize, then: usize, code: &'static [(usize, Code)], what: 
     Place { name: "junction", at, fault: reads(rax, 0x8c), answer: Answer::At(then, None), code, what }
 }
 
-static PLACES: [Place; 41] = [
+/// One of an object's 36 parts whose own object has been cleared: its table of functions is nothing. It is passed over as an empty place is.
+const fn cleared(at: usize, field: u64, then: usize, code: &'static [(usize, Code)], what: &'static str) -> Place {
+    Place { name: "cleared", at, fault: reads(rax, field), answer: Answer::At(then, None), code, what }
+}
+
+/// Where a command goes that is for an empty one of those places.
+const COMMANDED: (usize, Code) = (0x4ee_e5ce, Code::new(16, 0x3231_d9df_f0a0_e548));
+const LEFT_OUT: &str = "a command was for one of an object's parts that had been cleared: left out";
+
+/// The code both reads of [`still`] go on into: up to the answer 0, and where the lock goes back.
+const STANDS: [(usize, Code); 3] = [
+    (0x26_e903, Code::new(21, 0xcef6_a12f_bbe9_7a73)),
+    (0x26_e9f8, Code::new(20, 0x3ad2_e482_bec7_8bb8)),
+    (0x26_ebd2, Code::new(18, 0xb7e6_50ec_7503_9344)),
+];
+
+/// A read of what is asked how fast it moves at a point: of an object of zeros the title says that it stands still.
+const fn still(at: usize, field: u64, code: &'static [(usize, Code)]) -> Place {
+    // (As far as the title reads of it.)
+    assert!(field as usize + 8 <= size_of::<Bytes>());
+    Place {
+        name: "still",
+        at,
+        fault: reads(r14, field),
+        answer: Answer::Instead(&ZEROS),
+        code,
+        what: "what was asked how fast it moves, as the ground under a wheel is, was gone: it stands still",
+    }
+}
+
+static PLACES: [Place; 55] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -529,6 +572,74 @@ static PLACES: [Place; 41] = [
         &[(0x4f4_a5ee, Code::new(55, 0xacb3_67ff_494c_009a)), (0x4f4_a742, Code::new(7, 0x5236_6b1c_4c91_b3f1))],
         "a vehicle's junction was gone as the vehicle set out for it: as one without a way in",
     ),
+    // How fast something moves at a point, which a vehicle asks of the ground under each wheel. It looks the ground up several times and tests all but the
+    // last look, before which another thread may let the ground go. An object of zeros is fixed to nothing, is no part of another and has no body: the title
+    // then answers 0 by its own way, as for a wheel on ground that does not move, and gives back the lock it took right before the first of the two reads.
+    // The second is the same read of a thread that had the lock already.
+    still(0x26_ea7a, 0x38, &[(0x26_ea77, Code::new(16, 0x61b5_f8c4_0dd4_8f6a)), STANDS[0], STANDS[1], STANDS[2]]),
+    still(0x26_e903, 0x156, &STANDS),
+    // An object has room for 36 parts. A place may be empty, and everybody looks for that; but a part may also be in its place still and have been cleared,
+    // as was met right after a pause of half an hour. For each who reads its table of functions it is then as an empty place: whether all are done passes
+    // over it, the update goes on to the next (the first of its two reads is in a function that has done nothing yet, and returns), what is called once all
+    // are done is not called, the one who takes it out empties the place, and a command is for nobody.
+    cleared(
+        0x4e5_984b,
+        0x40,
+        0x4e5_983d,
+        &[(0x4e5_9848, Code::new(12, 0x1c48_9ce0_5afb_e028)), (0x4e5_983d, Code::new(9, 0x54bc_0f9a_53cb_416c))],
+        "one of an object's parts had been cleared as it was asked whether all are done: passed over",
+    ),
+    cleared(
+        0x4e5_9bca,
+        0x50,
+        0x4e5_9bb4,
+        &[(0x4e5_9bc0, Code::new(17, 0x918f_417f_8ec7_4e31)), (0x4e5_9bb0, Code::new(5, 0x1908_678c_17bf_2bdc))],
+        "one of an object's parts had been cleared as they were updated: nothing to do",
+    ),
+    cleared(
+        0x4e5_9ae4,
+        0x48,
+        0x4e5_9aa0,
+        &[(0x4e5_9ae1, Code::new(12, 0x045d_2324_e345_d9f3)), (0x4e5_9aa0, Code::new(9, 0x1da0_cfa4_8198_46b0))],
+        "one of an object's parts had been cleared as they were updated: the next one",
+    ),
+    cleared(
+        0x4e5_978c,
+        0x18,
+        0x4e5_978f,
+        &[(0x4e5_9789, Code::new(6, 0xb867_af65_7a88_c788)), (0x4e5_978f, Code::new(2, 0x0a71_b407_b6d4_d1a0))],
+        "one of an object's parts had been cleared once all were done: the next one",
+    ),
+    cleared(
+        0x7_acf6,
+        0x20,
+        0x7_ad3d,
+        &[(0x7_acf3, Code::new(8, 0xf511_67f9_a0a2_3684)), (0x7_ad3d, Code::new(12, 0x2726_77f3_228d_9f35))],
+        "one of an object's parts had been cleared as it was to be taken out: its place is empty",
+    ),
+    cleared(0x4ee_e4ec, 0x28, COMMANDED.0, &[(0x4ee_e4da, Code::new(25, 0x1233_e6ab_5517_a400)), COMMANDED], LEFT_OUT),
+    cleared(0x4ee_e543, 0x30, COMMANDED.0, &[(0x4ee_e532, Code::new(24, 0xb620_0019_8f35_0815)), COMMANDED], LEFT_OUT),
+    cleared(0x4ee_e65a, 0x28, COMMANDED.0, &[(0x4ee_e64f, Code::new(18, 0x75c6_57e6_2989_15fc)), COMMANDED], LEFT_OUT),
+    cleared(0x4ee_e682, 0x30, COMMANDED.0, &[(0x4ee_e67d, Code::new(12, 0x1dd7_0baa_82e0_55f0)), COMMANDED], LEFT_OUT),
+    cleared(0x4ee_e6ed, 0x38, COMMANDED.0, &[(0x4ee_e6e3, Code::new(19, 0x4e0b_9cea_528b_8431)), COMMANDED], LEFT_OUT),
+    // A list that is written to, by way of a filter or not, before it has storage. The title has counted the entry already; the count goes back, so that who
+    // reads the list finds nothing in it.
+    Place {
+        name: "list",
+        at: 0x4db_9ad6,
+        fault: Fault::Writes { storage: rdx, number: r8 },
+        answer: Answer::EntryLeftOut { list: rcx, number: r8, then: 0x4db_9ae7 },
+        code: &[(0x4db_9ac3, Code::new(36, 0xa7f1_1b90_5709_1134)), (0x4db_9ae7, Code::new(14, 0x50b0_f783_e2c7_e579))],
+        what: "a list had no storage: the entry was left out",
+    },
+    Place {
+        name: "list",
+        at: 0x4db_9b52,
+        fault: Fault::Writes { storage: rcx, number: rdx },
+        answer: Answer::EntryLeftOut { list: r12, number: rdx, then: 0x4db_9b63 },
+        code: &[(0x4db_9b3b, Code::new(40, 0x805a_6975_83ef_d178)), (0x4db_9b63, Code::new(8, 0x53f8_4f49_f455_1953))],
+        what: "a list with a filter had no storage: the entry was left out",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -595,6 +706,13 @@ fn read_failed(fault: &EXCEPTION_RECORD, address: Option<usize>) -> bool {
         && address.is_none_or(|address| fault.ExceptionInformation[1] == address)
 }
 
+/// Whether a write at `address` is what failed.
+fn write_failed(fault: &EXCEPTION_RECORD, address: u64) -> bool {
+    fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && fault.NumberParameters == 2
+        && fault.ExceptionInformation[..2] == [1, address as usize]
+}
+
 /// Whether `fault` is what is wrong at a place of the image at `base`.
 fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     match *kind {
@@ -609,6 +727,7 @@ fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut C
             read_failed(fault, Some(field as usize)) && *register(ctx) == 0 && so(ctx)
         }
         Fault::ReadsFrom(register) => read_failed(fault, None) && *register(ctx) == 0,
+        Fault::Writes { storage, number } => *storage(ctx) == 0 && write_failed(fault, number(ctx).wrapping_mul(12).wrapping_add(4)),
         // (An address no pointer can have is told as the last one.)
         Fault::NoTable => {
             let slot = ctx.Rax.wrapping_add(8) as usize;
@@ -670,6 +789,17 @@ fn answer(
             said[12..16].copy_from_slice(&end);
             // SAFETY: the title's own place for it on this thread's stack, there a moment ago, which its next instructions fill in.
             unsafe { std::ptr::copy_nonoverlapping(said.as_ptr(), ctx.Rax as *mut u8, SAID) };
+            ctx.Rip = (base + then) as u64;
+        }
+        Answer::EntryLeftOut { list, number: entry, then } => {
+            const COUNT: u64 = 0x30;
+            let before = *entry(ctx) as u32;
+            let Some(list) = number(*list(ctx) + 8).map(u64::from_le_bytes) else { return false };
+            if number(list + COUNT) != Some(before.wrapping_add(1).to_le_bytes()) {
+                return false;
+            }
+            // SAFETY: the title's own count, which it wrote three instructions ago.
+            unsafe { ((list + COUNT) as *mut u32).write(before) };
             ctx.Rip = (base + then) as u64;
         }
         Answer::Wait { until, then } => {
@@ -812,6 +942,10 @@ mod tests {
                 fault.ExceptionInformation[1] = field as usize;
             }
             Fault::ReadsFrom(register) => *register(&mut ctx) = 0,
+            Fault::Writes { storage, number } => {
+                (*storage(&mut ctx), *number(&mut ctx)) = (0, 2);
+                fault.ExceptionInformation[..2].copy_from_slice(&[1, 2 * 12 + 4]);
+            }
             Fault::NoTable => (ctx.Rax, fault.ExceptionInformation[1]) = (0, 8),
             Fault::Stop => (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_BREAKPOINT, 1),
             Fault::NoneFree => {
@@ -920,6 +1054,51 @@ mod tests {
             }
             let (fault, mut ctx) = faulting(place);
             assert!(!answer(place, BASE_AT, &fault, &mut ctx, |_, _| false), "{at:#x}: other code");
+        }
+    }
+
+    /// A part that was cleared is passed over where an empty place is.
+    #[test]
+    fn a_cleared_part_is_as_an_empty_place() {
+        for (at, on) in [
+            (0x4e5_984b, 0x4e5_983d),
+            (0x4e5_9bca, 0x4e5_9bb4),
+            (0x4e5_9ae4, 0x4e5_9aa0),
+            (0x4e5_978c, 0x4e5_978f),
+            (0x7_acf6, 0x7_ad3d),
+            (0x4ee_e4ec, 0x4ee_e5ce),
+            (0x4ee_e543, 0x4ee_e5ce),
+            (0x4ee_e65a, 0x4ee_e5ce),
+            (0x4ee_e682, 0x4ee_e5ce),
+            (0x4ee_e6ed, 0x4ee_e5ce),
+        ] {
+            assert_eq!(goes_on(at), (on, 0));
+        }
+    }
+
+    /// A list without storage has as many entries after one is left out as before; one that has storage, or whose count is another, is a crash.
+    #[test]
+    fn a_list_without_storage_keeps_its_count() {
+        for (at, on) in [(0x4db_9ad6, 0x4db_9ae7), (0x4db_9b52, 0x4db_9b63)] {
+            let place = place(at);
+            let Answer::EntryLeftOut { list: owner_in, .. } = place.answer else { panic!("{at:#x}") };
+            let asked = |counted: u32, change: &dyn Fn(&mut EXCEPTION_RECORD, &mut CONTEXT)| {
+                let mut list = [7u32; 16];
+                list[0x30 / 4] = counted;
+                let owner = [0, list.as_mut_ptr() as u64];
+                let (mut fault, mut ctx) = faulting(place);
+                *owner_in(&mut ctx) = owner.as_ptr() as u64;
+                change(&mut fault, &mut ctx);
+                let goes = answer(place, BASE_AT, &fault, &mut ctx, there);
+                assert_eq!(ctx.Rip, (BASE_AT + if goes { on } else { at }) as u64);
+                // SAFETY: the list above.
+                (goes, unsafe { list.as_ptr().add(0x30 / 4).read_volatile() })
+            };
+            assert_eq!(asked(3, &|_, _| {}), (true, 2), "{at:#x}");
+            assert_eq!(asked(5, &|_, _| {}), (false, 5), "{at:#x}: another count");
+            assert_eq!(asked(3, &|fault, _| fault.ExceptionInformation[0] = 0), (false, 3), "{at:#x}: a read");
+            assert_eq!(asked(3, &|fault, _| fault.ExceptionInformation[1] += 8), (false, 3), "{at:#x}: elsewhere");
+            assert_eq!(asked(3, &|_, ctx| *owner_in(ctx) = 0), (false, 3), "{at:#x}: no list");
         }
     }
 
@@ -1104,7 +1283,7 @@ mod tests {
     #[test]
     fn any_other_fault_stays_a_crash() {
         // (Those that look at more of the title than registers have tests of their own.)
-        let alone = |place: &&Place| !matches!(place.fault, Fault::ReadsWhere { .. }) && place.name != "names";
+        let alone = |place: &&Place| !matches!(place.fault, Fault::ReadsWhere { .. }) && !["names", "list"].contains(&place.name);
         for place in PLACES.iter().filter(alone) {
             let (fault, ctx) = faulting(place);
             assert!(answer(place, BASE_AT, &fault, &mut { ctx }, there), "{:#x}", place.at);
@@ -1131,7 +1310,7 @@ mod tests {
                     refused(&|fault, _| fault.ExceptionInformation[1] += 8);
                     refused(&|_, ctx| *register(ctx) += 0x1000);
                 }
-                Fault::ReadsWhere { .. } => {}
+                Fault::ReadsWhere { .. } | Fault::Writes { .. } => {}
                 Fault::ReadsFrom(register) => refused(&|_, ctx| *register(ctx) += 0x1000),
                 Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
                 Fault::Stop => {}
@@ -1168,7 +1347,7 @@ mod tests {
                 Answer::At(at, _) => vec![*at],
                 Answer::ByAnswer(none, some) => vec![*none, *some],
                 Answer::Instead(_) | Answer::AsNew => vec![],
-                Answer::NameLeftOut(then) | Answer::Wait { then, .. } => vec![*then],
+                Answer::NameLeftOut(then) | Answer::Wait { then, .. } | Answer::EntryLeftOut { then, .. } => vec![*then],
             };
             on.push(place.at);
             for (at, code) in place.code {

@@ -18,7 +18,10 @@ fn awaited(at: usize, bytes: usize) -> bool {
 fn pool(bytes: usize, budget: usize) -> Pool {
     let figure = |value: usize| -> &'static AtomicU64 { Box::leak(Box::new(AtomicU64::new(value as u64))) };
     let starved = Box::leak(Box::new(AtomicU8::new(0)));
-    Pool::new(memory::range(bytes, 0, false).unwrap(), bytes, Figures { used: figure(0), most: figure(0), budget: figure(budget), starved }, awaited)
+    let mut pool = Pool::new(memory::range(bytes, 0, false).unwrap(), bytes, Figures { used: figure(0), most: figure(0), budget: figure(budget), starved }, awaited);
+    // (Not what this PC would keep.)
+    pool.stays = || super::super::stays::LITTLE;
+    pool
 }
 
 /// A list as the engine makes it.
@@ -232,6 +235,41 @@ fn memory_waits_a_while_for_the_next() {
     assert_eq!((gone.take(), kept.pages), (vec![(0, 64)], 0));
 }
 
+/// More stays where more may, so that the next has it without Windows; and where less may from now on, the rest goes a little at a time.
+#[test]
+fn as_much_stays_as_may_and_the_rest_goes_little_by_little() {
+    thread_local! { static STAYS: Cell<usize> = const { Cell::new(0) }; }
+    let mut p = pool(256 * MB, 256 * MB);
+    p.stays = || STAYS.get();
+    STAYS.set(64 * MB);
+    let kept = |p: &Pool| p.kept.pages as usize * PAGE / MB;
+    let round = |p: &mut Pool, n: usize| {
+        let mut all: Vec<Asks> = (0..n).map(|_| Asks::new(&[MB], &[])).collect();
+        all.iter_mut().for_each(|a| assert!(p.hand_out(a.list())));
+        all.iter_mut().for_each(|a| p.give_back(a.list()));
+    };
+    round(&mut p, 48);
+    assert_eq!((kept(&p), p.counts.new as usize * PAGE / MB, p.counts.gone), (48, 48, 0));
+    round(&mut p, 48);
+    assert_eq!((p.counts.new as usize * PAGE / MB, p.counts.gone), (48, 0), "the same again without Windows");
+    round(&mut p, 80);
+    assert_eq!((kept(&p), p.counts.gone as usize * PAGE / MB), (64, 16));
+    STAYS.set(16 * MB);
+    let mut before = kept(&p);
+    while before > 16 {
+        let gone = p.counts.gone;
+        round(&mut p, 1);
+        assert!((p.counts.gone - gone) as u32 <= AT_A_TIME + (MB / PAGE) as u32);
+        // (The one that came back may have been taken from what was kept.)
+        assert!([8, 9].iter().any(|less| kept(&p) == before.saturating_sub(*less).max(16)), "{before} MiB, then {}", kept(&p));
+        before = kept(&p);
+    }
+    STAYS.set(0);
+    round(&mut p, 1);
+    round(&mut p, 1);
+    assert_eq!(kept(&p), 0);
+}
+
 #[test]
 fn kept_pages_cross_words_without_releasing_live_neighbours() {
     let mut kept = Kept::new(320, 196);
@@ -371,7 +409,7 @@ fn all_kinds_of_lists_in_any_order() {
         let own: u32 = p.blocks.values().map(Block::pages).sum();
         assert_eq!(used(&p), (own as usize + p.shared.len()) * PAGE);
         assert!(used(&p) <= 48 * MB, "over the budget");
-        assert!(p.kept.pages as usize * PAGE <= KEPT, "too much kept");
+        assert!(p.kept.pages as usize * PAGE <= super::super::stays::LITTLE, "too much kept");
     }
     assert!(out > 1000 && refused > 100, "{out} out, {refused} refused");
     live.iter_mut().for_each(|(asks, _)| p.give_back(asks.list()));

@@ -669,12 +669,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     } else {
         None
     };
-    let regen = if super::rayregen::settle(asked.fsr.is_some()) {
-        rr::find_surfaces_and_camera(&renderer, render, &depth, jitter)
-    } else {
-        None
-    };
-    let used: Vec<_> = [&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(&bias).chain(found.iter().flat_map(|f| f.textures())).chain(regen.iter().flat_map(|(s, _)| s.iter())).cloned().collect();
+    let used: Vec<_> = [&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(&bias).chain(found.iter().flat_map(|f| f.textures())).cloned().collect();
     let mut done = Err("no list to be had".to_owned());
     let mut neural = None;
     let mut inputs = None;
@@ -690,6 +685,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
     let area = if vectors_at_output { output } else { render };
+    if super::rayregen::settle(asked.fsr.is_some()) {
+        let to_uv = super::rayregen::vectors_to_uv(said.vectors_scale, area);
+        super::rayregen::tell(super::rayregen::Told { to_uv, jittered: said.vectors_jittered, planes: said.planes, reset });
+    }
     let record = |list: &ID3D12GraphicsCommandList7| {
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
@@ -698,37 +697,12 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
             let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)]);
-            let denoised = regen.as_ref().and_then(|(surfaces, view)| {
-                let color_tex = clean[0].as_ref().unwrap_or(&color.resource);
-                let vec_tex = clean[1].as_ref().unwrap_or(&vectors.resource);
-                let color_fmt = super::passes::plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(color.format as i32));
-                let vec_fmt = super::passes::plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(vectors.format as i32));
-                super::rayregen::run(
-                    &renderer.device,
-                    list,
-                    &super::rayregen::Inputs {
-                        color: (color_tex, color_fmt),
-                        depth: &depth,
-                        vectors: (vec_tex, vec_fmt),
-                        surfaces,
-                        view: *view,
-                        render,
-                        upscale: output,
-                        vectors_scale: said.vectors_scale,
-                        vectors_at_output,
-                        vectors_jittered: said.vectors_jittered,
-                        jitter,
-                        planes: said.planes,
-                        reset,
-                    },
-                )
-            });
-            read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).chain(&denoised).for_each(|t| turn(list, t, Is::Home, Is::Read));
+            read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).for_each(|t| turn(list, t, Is::Home, Is::Read));
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
-            let (a, c) = (denoised.as_ref().or(clean[0].as_ref()).or(a), clean[1].as_ref().or(c));
+            let (a, c) = (clean[0].as_ref().or(a), clean[1].as_ref().or(c));
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
             done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength(), old) };
-            read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).chain(&denoised).for_each(|t| turn(list, t, Is::Read, Is::Home));
+            read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).for_each(|t| turn(list, t, Is::Read, Is::Home));
             turn(list, &out.resource, Is::Written, Is::Home);
             if done.is_ok() {
                 inputs = super::generate::copied(list, &depth, &vectors, said);
@@ -843,6 +817,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     let scale = [0x170, 0x174].map(|at| if number(at) == 0.0 { 1.0 } else { number(at) });
                     let before = asked.before.take().filter(|_| !reset && asked.last == Some(true));
                     let (guides, motion) = rr::guides(&renderer.device, list, found, render, &rr::Before { view: before.as_ref(), scale })?;
+                    if super::pt::is_on()
+                        && motion.is_none()
+                        && let Some(format) = depth.view_format(0, false, 0)
+                    {
+                        use windows::Win32::Graphics::Dxgi::Common::*;
+                        let seen = [(&depth.resource, DXGI_FORMAT(format as i32)), (&guides[2], DXGI_FORMAT_R16G16B16A16_FLOAT), (&guides[3], DXGI_FORMAT_R16_FLOAT)];
+                        super::pt::guide(&renderer, list, depth.id, seen, &found.view, render, jitter, said.inverted);
+                    }
                     if asked.rays.is_none() {
                         asked.rays = Some(feature(ngx, asked.flags, list.as_raw(), most, output, auto_exposure, true)?);
                     }
@@ -870,6 +852,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 match made {
                     Ok(()) => {
                         rr::made();
+                        rr::shadows::took(true, renderer.space.frames());
                         asked.last = Some(true);
                         asked.missed = 0;
                         asked.before = found.exact.then_some(found.view);
@@ -886,6 +869,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             if let Some(f) = &asked.feature {
                 tell_bias(f, bias.as_deref());
             }
+            rr::shadows::took(false, 0);
             asked.steady = None;
             let missed = asked.missed;
             asked.missed = missed.saturating_add(1);

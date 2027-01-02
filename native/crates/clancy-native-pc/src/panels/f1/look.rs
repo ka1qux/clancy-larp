@@ -261,9 +261,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "frame_rate", "menus_60", "reflex", "antilag2", "frame_warp", "frame_warp_reach", "+adapter"],
             ),
             ("look.section.upscaler", &["upscaler", "upscaler_mode", "scaling_mode", "+dlss_preset", "fsr4_model", "upscaler_sharpening", "+sharpener"]),
-            ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance"]),
+            ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance", "whole_details", "fine_hair"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
-            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "+rr_raw", "fsr_ray_regen", "+water_filter", "reflection_quality", "full_reflections", "reflection_sparkles", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "+rr_raw", "+rr_raw_shadows", "+path_tracing", "fsr_ray_regen", "+water_filter", "reflection_quality", "full_reflections", "reflection_sparkles", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
     ),
     (
@@ -289,6 +289,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "+shadow_lift",
                 "exposure",
                 "color_temperature",
+                "+weather_tint",
                 "gamma",
                 "+neutral_probe",
                 "+reflection_estimate",
@@ -325,7 +326,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             // Clancy's order: what is on the screen, then the window, the start and the rest.
-            ("look.section.indicators", &["+what_limits_fps", "+fps_line", "+panel_corner", "+advisor"]),
+            ("look.section.indicators", &["+what_limits_fps", "+compare", "+fps_line", "+panel_corner", "+advisor"]),
             ("look.section.hud", &["hud_placement", "hud_scale"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+display_mode", "+monitor", "+hdr", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
@@ -1486,6 +1487,13 @@ fn waiting(s: &State, i: usize) -> Option<&'static str> {
         let triggers = super::extra::start("ds_triggers")?;
         let shown = super::extra::STARTS[triggers].values.get(super::extra::shown(s, triggers))?.0;
         return (shown == "0").then_some("look.start.ds_speed_limiter.needs_triggers");
+    }
+    // (Chosen on another card before, it can still be put back.)
+    if key == "rr_raw_shadows"
+        && super::picture::current(s, i) == 0
+        && let Some(why) = crate::render::rr::shadows::not_here()
+    {
+        return Some(why);
     }
     if super::base::ready::start(key) {
         return None;
@@ -3671,6 +3679,12 @@ fn view(s: &State) -> View {
             }
             if o.key == "rr_raw" {
                 notes.push(format!("\t{}", crate::render::rr::raw_status()));
+            }
+            if o.key == "rr_raw_shadows" {
+                notes.push(format!("\t{}", crate::render::rr::shadows::status()));
+            }
+            if o.key == "path_tracing" {
+                notes.push(format!("\t{}", crate::render::pt::status()));
             }
             if o.key == "native_mouse" && !mouse::live_enabled() {
                 notes.push(t("look.native_mouse.needs_mnk").to_owned());

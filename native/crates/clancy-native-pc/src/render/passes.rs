@@ -132,6 +132,8 @@ impl Pass {
             ..Default::default()
         };
         let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reads, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, writes, reads)];
+        // (One of none is not allowed.)
+        let ranges: Vec<_> = ranges.into_iter().filter(|r| r.NumDescriptors > 0).collect();
         let mut parameters = vec![
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -140,7 +142,7 @@ impl Pass {
             },
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() } },
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: ranges.len() as u32, pDescriptorRanges: ranges.as_ptr() } },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
@@ -226,7 +228,10 @@ impl Pass {
                     Format: read.map_or(DXGI_FORMAT_R32_FLOAT, |r| r.1),
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+                    // (A stencil lies behind depth.)
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: u32::from(read.is_some_and(|r| r.1 == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)), ..Default::default() },
+                    },
                 };
                 device.CreateShaderResourceView(read.map(|r| r.0), Some(&desc), at(n));
             }

@@ -155,8 +155,8 @@ pub(super) struct Named {
 
 pub(super) const NONE: Named = Named { resource: std::ptr::null_mut(), kind: 0, format: 0, width: 0, height: 0, depth: 0, levels: 0, flags: 0, usage: 0, state: 0 };
 /// What a texture is at around the call.
-const WRITTEN: u32 = 1 << 1;
-const READ: u32 = 1 << 2;
+pub(super) const WRITTEN: u32 = 1 << 1;
+pub(super) const READ: u32 = 1 << 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

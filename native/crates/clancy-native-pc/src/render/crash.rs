@@ -95,6 +95,14 @@ pub(super) fn mark(open: &mut Open, name: String) {
     open.crumbs.push(Crumb { name, size: None });
 }
 
+/// The command of the last marker has these numbers, which the list itself says.
+pub(super) fn counts(open: &mut Open, says: std::fmt::Arguments<'_>) {
+    use std::fmt::Write;
+    if let Some(crumb) = open.crumbs.last_mut() {
+        let _ = write!(crumb.name, " {says}");
+    }
+}
+
 /// The numbers of the indirect draws and dispatches of the last frames.
 struct Sizes {
     at: *mut [u32; WORDS],

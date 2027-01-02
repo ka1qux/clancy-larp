@@ -84,6 +84,9 @@ extern "system" fn memory(bytes: u64, of_heap: u8) -> u64 {
             0
         });
     }
+    if let Some(at) = rays.instead_of_piece(bytes) {
+        return at;
+    }
     let at = original!(O_MEMORY, fn(u64, u8) -> u64, bytes, of_heap);
     if at == 0 || rays.piece(at, bytes) {
         return at;
@@ -416,6 +419,7 @@ unsafe fn keep_room(base: usize) -> Result<(), String> {
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: the caller's: the image's table of imports, and a call in its code.
     unsafe {
+        crate::engine::ray_rows::install(base, instance_flags);
         if let Err(why) = super::super::rays::room::install(base) {
             tracing::warn!("PC renderer: structures for rays keep the engine's room: {why}");
         }

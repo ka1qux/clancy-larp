@@ -77,12 +77,19 @@ pub(super) enum Native {
     SetCamRot,
     SetCamFov,
     SetCamActive,
+    SetEntityVelocity,
+    SetEntityAngularVelocity,
+    SetEntityCollision,
+    SetEntityAsNoLongerNeeded,
+    SetPedIntoVehicle,
+    GetVehiclePedIsUsing,
+    ClearPedTasksImmediately,
 }
 
 /// Each native: its slot, its name, the id its handler registers (`mov rcx,
 /// id`), and the handler's offset in the image. The last four of the engine's
 /// own teleport were read in their handlers, which have the usual shape.
-const NATIVES: [(Native, &str, u64, usize); 32] = [
+const NATIVES: [(Native, &str, u64, usize); 39] = [
     (Native::PlayerPedId, "PLAYER_PED_ID", 0x6471_F11F_F69D_8A77, 0x450_4480),
     (Native::GetEntityCoords, "GET_ENTITY_COORDS", 0x6C66_0BB2_5792_A0F9, 0x3c0_9d00),
     (Native::RequestCollisionAtCoord, "REQUEST_COLLISION_AT_COORD", 0x9D5F_CC36_F5C8_DF0E, 0x446_9e80),
@@ -130,6 +137,13 @@ const NATIVES: [(Native, &str, u64, usize); 32] = [
     (Native::SetCamRot, "SET_CAM_ROT", 0xF528_78E6_9C20_597E, 0x3CD_67E0),
     (Native::SetCamFov, "SET_CAM_FOV", 0x7726_2BD6_D899_91A6, 0x3CD_6640),
     (Native::SetCamActive, "SET_CAM_ACTIVE", 0x9EC7_FF37_78D6_A435, 0x3CD_64A0),
+    (Native::SetEntityVelocity, "SET_ENTITY_VELOCITY", 0x9169_2E90_E366_4484, 0x3C1_4F10),
+    (Native::SetEntityAngularVelocity, "SET_ENTITY_ANGULAR_VELOCITY", 0x6C02_4422_F1CA_C1EA, 0x3C1_2E90),
+    (Native::SetEntityCollision, "SET_ENTITY_COLLISION", 0xF6BA_C473_0990_7DF6, 0x3C1_34D0),
+    (Native::SetEntityAsNoLongerNeeded, "SET_ENTITY_AS_NO_LONGER_NEEDED", 0xE9D4_698B_B68E_2D07, 0x3C1_3010),
+    (Native::SetPedIntoVehicle, "SET_PED_INTO_VEHICLE", 0x61E3_F9C2_08A4_F29D, 0x4BF_8EA0),
+    (Native::GetVehiclePedIsUsing, "GET_VEHICLE_PED_IS_USING", 0xE5D1_5782_9F6B_52FE, 0x4BF_5050),
+    (Native::ClearPedTasksImmediately, "CLEAR_PED_TASKS_IMMEDIATELY", 0x834C_DF67_555C_B075, 0x44B_D5C0),
 ];
 
 /// The offsets `i` in `code` where `48 B9 <8-byte id>` (`mov rcx, id`) starts,
@@ -263,6 +277,13 @@ impl Natives<'_> {
         let f: extern "system" fn(*mut Context) = unsafe { std::mem::transmute(handler) };
         f(&mut context);
         ret
+    }
+
+    /// Whether the player rides, and how fast, as the title has it for itself once a frame.
+    pub(super) fn speed_read(&self) -> (bool, f32) {
+        use crate::engine::texture_wait::{RIDES, SPEED};
+        // SAFETY: two variables of the title's, in its image.
+        unsafe { (((self.0.base + RIDES) as *const u8).read_volatile() == 1, ((self.0.base + SPEED) as *const f32).read_volatile()) }
     }
 }
 
@@ -465,6 +486,16 @@ mod tests {
         assert_eq!(ids.len(), NATIVES.len(), "two natives share an id");
         assert_eq!(at.len(), NATIVES.len(), "two natives share a handler");
         assert!(NATIVES.iter().all(|n| n.3 % 16 == 0), "a handler starts on 16 bytes");
+    }
+
+    /// Each handler in the player's own copy registers the id it is known by. With `CLANCY_GAME_DIR`; skipped without.
+    #[test]
+    fn the_title_has_each_handler_where_it_is_looked_for() {
+        let Some(file) = crate::engine::title_code::player_copy() else { return };
+        for (_, name, id, at) in NATIVES {
+            let code = crate::engine::title_code::in_file(&file, at, 0x200).unwrap();
+            assert!(mov_rcx_id_sites(code).next().is_some_and(|i| code[i + 2..i + 10] == id.to_le_bytes()), "{name}");
+        }
     }
 
     #[test]

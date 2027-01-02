@@ -67,6 +67,55 @@ const SPAWN_REACH: f32 = 30.0;
 /// GET_CLOSEST_VEHICLE's flags as the title's scripts pass them (0 faults).
 const CLOSEST_FLAGS: u64 = 70;
 
+/// Where the spawn function looks for room, and what it does there: with fewer than
+/// [`ROOM_LEAST`] places left for vehicles it makes none, and says nothing.
+const ROOM_AT: usize = 0x5f;
+const ROOM_CODE: &str = "48 8B 05 ?? ?? ?? ?? 8B 48 0C 2B 48 10 83 F9 05";
+const ROOM_LEAST: u32 = 5;
+/// SET_ENTITY_HEADING: the entity, the heading in radians.
+const SET_HEADING: crate::scripthook::Native = crate::scripthook::Native { rva: 0x3c1_3b80, hash: 0xba3b_9ae4_30d4_63f9 };
+
+/// Where a vehicle asked for by a scene goes, and its heading in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Place {
+    pub at: [f32; 3],
+    pub radians: f32,
+}
+
+/// The vehicle a scene asked for.
+#[derive(Debug, Default, PartialEq)]
+pub(super) enum SceneCar {
+    #[default]
+    None,
+    /// Until the next script update.
+    Asked(u64, Place),
+    Making,
+    /// The player sits in it; or what said no.
+    Done(Result<[u64; 2], String>),
+}
+
+pub(super) static SCENE_CAR: std::sync::Mutex<SceneCar> = std::sync::Mutex::new(SceneCar::None);
+
+pub(super) fn scene_car() -> std::sync::MutexGuard<'static, SceneCar> {
+    SCENE_CAR.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl SceneCar {
+    /// What was asked for, taken up.
+    pub(super) fn take_up(&mut self) -> Option<(u64, Place)> {
+        let SceneCar::Asked(key, place) = *self else { return None };
+        *self = SceneCar::Making;
+        Some((key, place))
+    }
+
+    /// How it went, for the one who asked; nothing when nobody waits for it any more.
+    fn went(&mut self, how: Result<[u64; 2], String>) {
+        if *self == SceneCar::Making {
+            *self = SceneCar::Done(how);
+        }
+    }
+}
+
 /// The amounts the cash actions add.
 pub(super) const CASH: [(&str, u64); 3] = [("add_cash_10k", 10_000), ("add_cash_100k", 100_000), ("add_cash_1m", 1_000_000)];
 
@@ -84,6 +133,8 @@ pub(super) struct Spawning {
     /// The vehicle the player was in and the one nearest them when it was made: a vehicle
     /// other than these that turns up is the new one, whatever its model reads.
     before: (Option<[u64; 2]>, Option<[u64; 2]>),
+    /// Asked for by a scene: it goes there and not on the nearest road.
+    place: Option<Place>,
     logged: bool,
     until: Instant,
     next: Instant,
@@ -190,7 +241,7 @@ fn spawner() -> Option<Spawner> {
 
 /// Asks for a vehicle of model `key` (one of `super::vehicles::CLASSES`): its model is
 /// asked to load, and the vehicle made once it is in ([`frame`]).
-pub(super) fn spawn(t: &mut Thread, key: u64) -> &'static str {
+pub(super) fn spawn(t: &mut Thread, key: u64, place: Option<Place>) -> &'static str {
     check();
     let Some(sp) = CHEATS_OK.load(Ordering::Relaxed).then(spawner).flatten() else { return "trainer.done.not_matched" };
     if let Some(old) = t.spawning.take() {
@@ -198,7 +249,9 @@ pub(super) fn spawn(t: &mut Thread, key: u64) -> &'static str {
     }
     super::set_spawn_stage(None);
     // The tracker types looked for meanwhile, if they aren't known yet.
-    super::tracker::keys_known();
+    if place.is_none() {
+        super::tracker::keys_known();
+    }
     let mut index = NO_INDEX;
     // SAFETY: the functions the title's own spawn calls, found through its checked code,
     // called as it calls them; on the script thread.
@@ -212,9 +265,33 @@ pub(super) fn spawn(t: &mut Thread, key: u64) -> &'static str {
     let ask: extern "system" fn(*mut u64, u32) -> usize = unsafe { std::mem::transmute(sp.request) };
     ask(request.as_mut_ptr(), index);
     let now = Instant::now();
-    t.spawning = Some(Spawning { key, request: Some(request), before: (None, None), logged: false, until: now + LOAD_WAIT, next: now });
+    t.spawning = Some(Spawning { key, request: Some(request), before: (None, None), place, logged: false, until: now + LOAD_WAIT, next: now });
     super::set_spawn_stage(Some(super::SpawnStage::Loading));
     "trainer.done.spawning"
+}
+
+/// [`spawn`] for a scene, which is told what said no. Its vehicle's trackers stay on: the
+/// look for them reads all of the title's memory, in the middle of what the scene measures.
+pub(super) fn spawn_at(t: &mut Thread, key: u64, place: Place) {
+    let said = spawn(t, key, Some(place));
+    tracing::info!(model = format_args!("{key:#x}"), ?place, said, "trainer: vehicle asked for by the scene");
+    let why = match said {
+        "trainer.done.spawning" => return,
+        "trainer.done.not_matched" => "the title's own spawn is not where b99f876b has it".to_owned(),
+        "trainer.done.no_model" => format!("the title knows no model {key:#x}"),
+        other => other.to_owned(),
+    };
+    scene_car().went(Err(why));
+}
+
+/// How many more vehicles the title has places for; `None` where it isn't known.
+fn room(sp: Spawner) -> Option<u32> {
+    let at = sp.spawn + ROOM_AT;
+    if !code_at(at - base(), ROOM_CODE) {
+        return None;
+    }
+    let pool = read::<usize>((at + 7).wrapping_add_signed(read::<i32>(at + 3)? as isize))?;
+    Some(read::<u32>(pool + 0xc)?.wrapping_sub(read::<u32>(pool + 0x10)?))
 }
 
 /// The vehicle nearest the player (within [`SPAWN_REACH`]).
@@ -477,9 +554,28 @@ pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
         return;
     }
     s.next = now + Duration::from_millis(300);
+    let (key, place) = (s.key, s.place);
+    // What a scene is told; the log has the rest.
+    let refused = |why: String| {
+        if place.is_some() {
+            tracing::warn!("trainer: no vehicle for the scene: {why}");
+            scene_car().went(Err(why));
+        }
+    };
+    if place.is_some() && *scene_car() != SceneCar::Making {
+        // The scene does not want it any more.
+        let r = s.request.take();
+        t.spawning = None;
+        super::set_spawn_stage(None);
+        if let Some(sp) = spawner() {
+            release(sp, r);
+        }
+        return;
+    }
     if s.request.is_some() {
         let Some(sp) = spawner() else {
             t.spawning = None;
+            refused("the title's own spawn is not where it was".into());
             return;
         };
         let request = s.request.as_mut().map_or(std::ptr::null_mut(), |r| r.as_mut_ptr());
@@ -493,6 +589,7 @@ pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
                 super::set_spawn_stage(None);
                 tracing::info!("trainer: the vehicle's model did not load in time");
                 super::note("trainer.done.no_load".to_owned());
+                refused(format!("its model {key:#x} was not loaded in {} s", LOAD_WAIT.as_secs()));
             }
             return;
         }
@@ -500,12 +597,18 @@ pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
         // SAFETY: as in `spawn`.
         let make: extern "system" fn(u64) = unsafe { std::mem::transmute(sp.spawn) };
         s.before = (c.veh, nearest(c));
+        let room = room(sp);
         make(s.key);
         let r = s.request.take();
         release(sp, r);
         s.until = now + SPAWN_LOOK;
         super::set_spawn_stage(Some(super::SpawnStage::Placing));
-        tracing::info!("trainer: the vehicle's model is in; spawned");
+        tracing::info!(?room, "trainer: the vehicle's model is in; spawned");
+        if let Some(n) = room.filter(|&n| n < ROOM_LEAST) {
+            t.spawning = None;
+            super::set_spawn_stage(None);
+            refused(format!("the title has {n} places left for vehicles, and its own spawn wants {ROOM_LEAST}"));
+        }
         return;
     }
     let model = |v: [u64; 2]| ent(N::GetEntityModel, v, &[]).map_or(0, |r| r[0]);
@@ -546,18 +649,27 @@ pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
             super::set_spawn_stage(None);
             tracing::info!("trainer: the spawned vehicle was not found near the player");
             super::note("trainer.done.spawn_not_found".to_owned());
+            refused(format!("the title's own spawn was called, and {} s later GET_CLOSEST_VEHICLE has no new vehicle within {SPAWN_REACH} m of the player", SPAWN_LOOK.as_secs()));
         }
         return;
     };
     // The title's spawn leaves it up in the air, its physics asleep: on the road nearest the
     // player (when one is near), on its wheels, woken, and nudged down so that it lands.
-    if let Some(home) = super::more::coords(c.ped)
+    if let Some(place) = place {
+        super::put(v, place.at);
+        if crate::scripthook::check(&[SET_HEADING]) {
+            // SAFETY: just checked; on the script thread, after its update.
+            unsafe { crate::scripthook::call(SET_HEADING, &[v[0], v[1], super::f(place.radians)]) };
+        }
+    } else if let Some(home) = super::more::coords(c.ped)
         && let Some(n) = super::more::road_node(home)
         && (n[0] - home[0]).hypot(n[1] - home[1]) < ROAD_NEAR
     {
         super::put(v, [n[0], n[1], n[2] + 0.5]);
     }
-    ent(N::SetVehicleOnGroundProperly, v, &[0, 0, 0]);
+    if place.is_none() {
+        ent(N::SetVehicleOnGroundProperly, v, &[0, 0, 0]);
+    }
     ent(N::FreezeEntityPosition, v, &[0]);
     let down = super::v3([0.0, 0.0, -1.5]);
     ent(N::SetEntityVelocity, v, &[down[0], down[1]]);
@@ -569,7 +681,11 @@ pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
         call(N::SetPedIntoVehicle, &[c.ped[0], c.ped[1], v[0], v[1], u64::MAX]);
     }
     t.spawning = None;
-    t.untrack = Some((now + UNTRACK_FOR, now));
+    if place.is_some() {
+        scene_car().went(Ok(v));
+    } else {
+        t.untrack = Some((now + UNTRACK_FOR, now));
+    }
     super::set_spawn_stage(None);
     tracing::info!("trainer: the spawned vehicle is the player's");
     super::note("trainer.done.spawned".to_owned());
@@ -611,6 +727,8 @@ mod tests {
         check();
         let found = [&CASH_OK, &WEAPONS_OK, &CHEATS_OK].map(|ok| ok.load(Ordering::Relaxed));
         assert_eq!(found, [true; 3], "the wallet, the weapons, the vehicles");
+        assert!(crate::scripthook::check(&[SET_HEADING]), "the heading");
+        assert!(code_at(spawner().unwrap().spawn - base + ROOM_AT, ROOM_CODE), "the room for vehicles");
         assert!(UNCHECKED.iter().all(|u| code_at(u.fault, u.code) && code_at(u.reject, u.reject_code)));
         assert!(super::super::WIND_VECTOR_CODE.iter().all(|&(rva, code)| code_at(rva, code)));
         assert!(crate::engine::cutscene_bars::is_in(&image));
@@ -631,6 +749,22 @@ mod tests {
         assert_eq!(at(1, 0x4aa_d563, &ctx(9, 0)), None);
         assert_eq!(at(2, 0x4be_bb60, &ctx(0, 9)), None);
         assert_eq!(at(3, 0x4aa_d567, &ctx(0, 0)), None);
+    }
+
+    #[test]
+    fn a_scenes_car_is_taken_up_once_and_answered_only_while_it_is_wanted() {
+        let place = Place { at: [1.0, 2.0, 3.0], radians: 0.5 };
+        let mut car = SceneCar::Asked(7, place);
+        assert_eq!(car.take_up(), Some((7, place)));
+        assert_eq!(car.take_up(), None);
+        car.went(Ok([1, 2]));
+        assert_eq!(car, SceneCar::Done(Ok([1, 2])));
+        // The first answer stays, and one that comes too late is nobody's.
+        car.went(Err("no".into()));
+        assert_eq!(car, SceneCar::Done(Ok([1, 2])));
+        let mut car = SceneCar::None;
+        car.went(Ok([1, 2]));
+        assert_eq!(car, SceneCar::None);
     }
 
     #[test]

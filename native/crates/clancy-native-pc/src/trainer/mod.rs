@@ -468,6 +468,34 @@ pub fn spawn_vehicle(key: u64) {
     }
 }
 
+/// A scene asks for a vehicle of model `key` with the player in it, there, by the same way ([`car_there`] says how it went).
+/// Don't tempt me does not keep a scene from it.
+pub(crate) fn car_at(key: u64, at: [f32; 3], radians: f32) -> Result<(), String> {
+    if !ready() {
+        return Err("the trainer's functions did not match this build (its own line in the log says more)".into());
+    }
+    *direct::scene_car() = direct::SceneCar::Asked(key, direct::Place { at, radians });
+    SPAWN_KEY.store(key, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The vehicle a scene asked for, once the player sits in it, or what said no; told once.
+pub(crate) fn car_there() -> Option<Result<[u64; 2], String>> {
+    let mut car = direct::scene_car();
+    match std::mem::take(&mut *car) {
+        direct::SceneCar::Done(how) => Some(how),
+        other => {
+            *car = other;
+            None
+        }
+    }
+}
+
+/// The scene does not want the vehicle any more.
+pub(crate) fn car_off() {
+    *direct::scene_car() = direct::SceneCar::None;
+}
+
 /// Asks for weapon `id` (`WEAPON_CLASSES`) to be given to the player.
 pub fn give_weapon(id: u32) {
     if !locked() {
@@ -1605,6 +1633,7 @@ pub(crate) fn tick() {
     let asked = ASKED.swap(0);
     let asked = if locked() { 0 } else { asked };
     let spawn = SPAWN.swap(0, Ordering::Relaxed);
+    let scenes = matches!(*direct::scene_car(), direct::SceneCar::Asked(..));
     let give = GIVE.swap(0, Ordering::Relaxed);
     let loadout = LOADOUT.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let pick = WEATHER_PICK.swap(usize::MAX, Ordering::Relaxed);
@@ -1622,7 +1651,7 @@ pub(crate) fn tick() {
     t.waiting = later;
     ASKED.with(|b| *b |= later);
     (|mut t: &mut Thread| {
-        if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && !loadout && pick == usize::MAX {
+        if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && !scenes && give == 0 && !loadout && pick == usize::MAX {
             return;
         }
         let Some(p) = call(N::PlayerPedId, &[]) else { return };
@@ -1649,12 +1678,16 @@ pub(crate) fn tick() {
             }
         }
         if spawn != 0 {
-            let said = direct::spawn(&mut t, spawn);
+            let said = direct::spawn(&mut t, spawn, None);
             tracing::info!(model = format_args!("{spawn:#x}"), said, "trainer: vehicle asked for");
             if said != "trainer.done.spawning" {
                 set_spawn_stage(None);
             }
             note(said.to_owned());
+        }
+        let wanted = direct::scene_car().take_up();
+        if let Some((key, place)) = wanted {
+            direct::spawn_at(&mut t, key, place);
         }
         if give != 0 {
             note(direct::give_weapon(give).to_owned());
@@ -1847,6 +1880,8 @@ fn apply(key: &str, c: &Ctx, first: bool, slow: bool, on: u128) {
             }
         }
         // Every update: the title's clock runs far faster than the PC's.
+        // (While something is compared, the clock stands: `crate::compare_clock`.)
+        "sync_clock" if crate::compare_clock::holds() => {}
         "sync_clock" => {
             let (h, m, s) = pc_clock();
             call(N::SetClockTime, &[h, m, s, 0]);
@@ -2137,14 +2172,10 @@ fn must_put(held: Option<[f32; 3]>, at: [f32; 3], here: Option<[f32; 3]>) -> boo
     !(same && there)
 }
 
+/// The police let go of the player. Their incident is not deleted here (`DeleteIncident`): that destroys it at once, while the title's other threads go
+/// through the list it stands in, and a player's game ended in that list 6 ms after. Clearing the level has the title end it the way it does itself.
 fn clear_wanted(c: &Ctx) {
     let (p, law) = (c.ped, law());
-    if let Some(id) = ent(N::GetWantedIncidentForPed, p, &[0, 0]).map(|r| r[0] as u32 as i32)
-        && id != -1
-        && truthy(call(N::IsIncidentValid, &[id as u32 as u64, 0]))
-    {
-        call(N::DeleteIncident, &[id as u32 as u64]);
-    }
     ent(N::ClearPlayerWantedLevel, p, &[]);
     ent(N::ClearPedLawRecordsForFaction, p, &[law, 0, 1]);
     ent(N::DiscardCrimesOfPed, p, &[]);
@@ -2491,9 +2522,6 @@ enum N {
     AbsolvePedCrimes,
     ClearCrimeRecordForPed,
     AbsolvePedFromWitnesses,
-    GetWantedIncidentForPed,
-    IsIncidentValid,
-    DeleteIncident,
     ClearPedLawJurisdiction,
     AbsolvePedRecognition,
     SetEntityAlpha,
@@ -2587,7 +2615,7 @@ enum N {
     GetVehicleEngineHealth,
 }
 
-const COUNT: usize = 169;
+const COUNT: usize = 166;
 
 /// Each [`N`]'s RVA in b99f876b and the hash its guard names, in [`N`]'s order.
 const TABLE: [Native; COUNT] = [
@@ -2666,9 +2694,6 @@ const TABLE: [Native; COUNT] = [
     Native { rva: 0x3c040e0, hash: 0x86c2f731ea528e4d }, // AbsolvePedCrimes
     Native { rva: 0x3e82fa0, hash: 0xde5e897c76041647 }, // ClearCrimeRecordForPed
     Native { rva: 0x3c04150, hash: 0x18c604751d80ce34 }, // AbsolvePedFromWitnesses
-    Native { rva: 0x3e88160, hash: 0xc6083b9eaaa46238 }, // GetWantedIncidentForPed
-    Native { rva: 0x3e8bd90, hash: 0x2beddb95c60d4e45 }, // IsIncidentValid
-    Native { rva: 0x3e83ab0, hash: 0x9551f511a302f0f2 }, // DeleteIncident
     Native { rva: 0x3e831f0, hash: 0x0e31a388b1913533 }, // ClearPedLawJurisdiction
     Native { rva: 0x3c041b0, hash: 0x765eeacc6cbcdd50 }, // AbsolvePedRecognition
     Native { rva: 0x3c12e30, hash: 0xe2618458f20896d4 }, // SetEntityAlpha

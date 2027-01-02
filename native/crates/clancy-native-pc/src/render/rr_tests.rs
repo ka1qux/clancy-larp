@@ -258,10 +258,18 @@ fn mirrored_light_is_as_bright_as_the_engine_makes_it() {
     assert_eq!(spot(no_number).0, 0.0);
     endless.set(0.0);
     assert_eq!(spot(without_end).0, 0.0);
+    // No such light stays where no ray of this picture is behind a point either, the engine's own word is only left where it is a number.
+    for broken in [without_end, no_number] {
+        let picture = run(&move |x, y| if x < 2 && y == 9 { broken } else { grey(0) }, at);
+        assert_eq!([0, 1].map(|x| bright(picture(x, 9))), [0.0; 2]);
+        assert_eq!([(0, 8), (1, 8), (0, 10)].map(|(x, y)| picture(x, y)), [7; 3]);
+    }
     // Scales that are numbers and whose product is none: all of it is the engine's.
     fill(&gpu, &exposure, DXGI_FORMAT_R32_FLOAT, 4, |_, _| f32::MAX.to_bits());
     let none = run(&|_, _| grey(2), at);
     assert!((0..SIZE[1]).all(|y| (0..SIZE[0]).all(|x| none(x, y) == 7)));
+    let none = run(&|x, y| if (x, y) == (8, 8) { without_end } else { grey(2) }, at);
+    assert!((0..SIZE[1]).all(|y| (0..SIZE[0]).all(|x| bright(none(x, y)) == if (x, y) == (8, 8) { 0.0 } else { bright(7) })));
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 
@@ -650,4 +658,22 @@ fn the_light_under_skin_is_what_its_draws_added() {
     assert!(skin::guide(SIZE, 5).is_none(), "nobody told of a frame");
     assert!(scatters(Some(0xe070_816c_3b88_9df0)) && !scatters(Some(1)) && !scatters(None));
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// What the engine let go goes a few frames later, whoever was told of it: no list may be begun with it any more, however lately it was told.
+#[test]
+fn what_the_engine_let_go_is_in_no_picture() {
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    let [colour, facing, head_on] = [0x100usize, 0x200, 0x300].map(|o| Arc::downgrade(&made(&all, o, SIZE, 28, 5)));
+    let (depth, vectors) = (made(&all, 0x400, SIZE, 20, 2), made(&all, 0x500, SIZE, 34, 5));
+    let wanted = Wanted { render: SIZE, jitter: [0.0; 2], depth: &depth, vectors: &vectors, hdr: true, vectors_at_output: false };
+    let mut told = Told::default();
+    told.surfaces.push_back(Surfaces { frame: 100, depth: depth.id, size: SIZE, textures: [colour, facing.clone(), head_on] });
+    let why = |told: &Told| look(told, &wanted, 101, false).err().unwrap_or_default();
+    assert!(why(&told).contains("camera"), "{}", why(&told));
+    // (Another size at the same object: the one before is let go, and is still there for the frames until it goes.)
+    made(&all, 0x200, [64, 64], 28, 5);
+    assert!(facing.upgrade().is_some());
+    assert!(why(&told).contains("surfaces are gone"), "{}", why(&told));
 }

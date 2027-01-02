@@ -20,8 +20,9 @@ const SLOTS: u32 = (PAGE / SLOT) as u32;
 const LARGE: u64 = 61_442;
 /// The sizes of blocks: 1, 2, 4 … 2^20 pages.
 const ORDERS: usize = 21;
-/// How much of what came back keeps its memory for those who come next: Windows takes its time to give some and to take it.
-const KEPT: usize = 256 << 20;
+/// So much at the most goes back to Windows at a time, besides as much as just came back, once less may stay ([`super::stays`]): that takes its time, and the
+/// engine's threads wait for the pool meanwhile.
+const AT_A_TIME: u32 = ((8 << 20) / PAGE) as u32;
 /// So many entries of what came back and is in use again may always wait for their turn ([`Kept::order`]).
 const OVER: usize = 1024;
 /// How often in a row a list may be refused before the thread that asks waits for something to come back, and how long it does. (It asks again at
@@ -352,6 +353,8 @@ struct Pool {
     /// Whether something is being read into these bytes.
     awaited: fn(usize, usize) -> bool,
     refused_in_a_row: u32,
+    /// How much of what came back may keep its memory now, in bytes, for those who come next: Windows takes its time to give some and to take it.
+    stays: fn() -> usize,
     counts: Counts,
 }
 
@@ -362,6 +365,9 @@ struct Counts {
     over_budget: u64,
     no_room: u64,
     landed_late: u64,
+    /// Pages that had to come from Windows, and those that went back.
+    new: u64,
+    gone: u64,
 }
 
 impl Pool {
@@ -371,7 +377,7 @@ impl Pool {
             at,
             pages,
             free: Free::new(pages),
-            kept: Kept::new(pages, (KEPT / PAGE) as u32),
+            kept: Kept::new(pages, (super::stays::LITTLE / PAGE) as u32),
             blocks: BTreeMap::new(),
             shared: BTreeMap::new(),
             room: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
@@ -379,6 +385,7 @@ impl Pool {
             figures,
             awaited,
             refused_in_a_row: 0,
+            stays: super::stays::pool,
             counts: Counts::default(),
         }
     }
@@ -419,10 +426,13 @@ impl Pool {
             self.counts.no_room += 1;
             return None;
         };
-        if !self.kept.take(page, pages) && !memory::commit(self.address(page), pages as usize * PAGE) {
-            self.free.give(page, order);
-            self.counts.no_room += 1;
-            return None;
+        if !self.kept.take(page, pages) {
+            if !memory::commit(self.address(page), pages as usize * PAGE) {
+                self.free.give(page, order);
+                self.counts.no_room += 1;
+                return None;
+            }
+            self.counts.new += u64::from(pages);
         }
         self.charge(pages);
         Some(page)
@@ -440,8 +450,12 @@ impl Pool {
     }
 
     fn rest(&mut self, page: u32, order: usize, pages: u32) {
-        let at = self.at;
-        self.kept.give(page, pages, |page, pages| memory::empty(at + page as usize * PAGE, pages as usize * PAGE));
+        let (at, gone) = (self.at, &mut self.counts.gone);
+        self.kept.most = (((self.stays)() / PAGE) as u32).max(self.kept.pages.saturating_sub(AT_A_TIME));
+        self.kept.give(page, pages, |page, pages| {
+            *gone += u64::from(pages);
+            memory::empty(at + page as usize * PAGE, pages as usize * PAGE);
+        });
         self.free.give(page, order);
     }
 
@@ -705,6 +719,11 @@ pub(super) fn follow() {
         let least = AIM.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_none_or(|(aim, _)| aim.end() == Some(false));
         (crate::render::card_memory_left().map(|([left, _], _)| left), least)
     });
+    crate::engine::driving_textures::frame(|| {
+        let textures = |rva| of_kinds(rva)[TEXTURES].load(Relaxed);
+        (crate::render::card_memory_left().map(|([_, beside_kept], _)| beside_kept), [textures(place::OF_KINDS), textures(place::SHARES)])
+    });
+    crate::engine::texture_wait::frame();
     let mut aim = AIM.lock().unwrap_or_else(PoisonError::into_inner);
     let Some((aim, last)) = aim.as_mut().filter(|(_, last)| last.elapsed() >= Duration::from_secs(1)) else { return };
     *last = Instant::now();
@@ -791,12 +810,15 @@ pub(super) fn line() -> String {
         + &crate::engine::texture_relief::line().map_or_else(String::new, |line| format!(", {line}"));
     let mb = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
     format!(
-        "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept; since the last line {} lists out, {} back, {} refused for the budget and {} for want \
+        "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept of {} that may be; since the last line {} MiB new from Windows and {} gone back to it, {} lists out, {} back, {} refused for the budget and {} for want \
          of room, {} blocks came back before their data had arrived; {kinds}",
         mb(pool.figures.used),
         mb(pool.figures.budget),
         mb(pool.figures.most),
         pool.kept.pages as usize * PAGE >> 20,
+        (pool.stays)() >> 20,
+        counts.new as usize * PAGE >> 20,
+        counts.gone as usize * PAGE >> 20,
         counts.out,
         counts.back,
         counts.over_budget,

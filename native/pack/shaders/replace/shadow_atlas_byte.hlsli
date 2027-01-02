@@ -25,10 +25,11 @@
 // 0e64f14fae060d04, 002e93a6cc2aa355, dbdbf36298727135, 07c93bfb77fecebb, b1eb5db361c10621 and c07823591d4c66c0.
 // Change them together.
 //
-// Known gap: the two translated writers for lights whose shadows come from the screen alone (e6ac855a4cddb16d,
-// eb9a057a81d18c42) still store the packed byte, always of class 0. A dark pixel of theirs is 0, so they draw no tile
-// edges, but the lighting reads sqrt(v), and a tile that goes from them to a tracer starts from a history that is too
-// bright and counts as settled.
+// The two translated writers for lights whose shadows come from the screen alone (e6ac855a4cddb16d, eb9a057a81d18c42)
+// store the packed byte in the first atlas and, in the second, one of class 0 by a rule of the converter's
+// (`LAMP_BYTES` in emit/by_hash.rs; CLANCY_NATIVE_SHADER_LAMP_BYTE=0 leaves the packed byte in both). That is in the
+// pack, whatever CLANCY_NATIVE_PLAIN_LAMPS says: to compare with the lamps' shadows as they were, a pack made with that
+// switch off goes with CLANCY_NATIVE_LAMP_SHADOWS=0.
 
 #ifndef CLANCY_NATIVE_SHADOW_ATLAS_BYTE_HLSLI
 #define CLANCY_NATIVE_SHADOW_ATLAS_BYTE_HLSLI

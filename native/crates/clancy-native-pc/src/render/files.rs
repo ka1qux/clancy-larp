@@ -1982,6 +1982,14 @@ impl Files {
         Seen::Here { what: shown(&tex, words), coming }
     }
 
+    /// Whether something is on its way to the slot, which shows the handle in this turn, that is better than what it shows now.
+    pub(crate) fn comes_to(&self, handle: u64, slot: u32, turn: u32) -> bool {
+        let mut books = self.books();
+        let Some(r) = books.get(handle) else { return false };
+        let Some((_, words)) = r.slots.get(&slot).filter(|s| s.0 == turn) else { return false };
+        r.flying > 0 && r.shown.as_ref().is_none_or(|t| r.coming(words.as_ref(), t))
+    }
+
     /// What the books say of the textures a slot shows, for the log.
     pub(crate) fn said_of(&self, slot: u32) -> String {
         let books = self.books();

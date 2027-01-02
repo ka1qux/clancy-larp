@@ -20,10 +20,15 @@ const PACK_TAG: &[u8; 8] = b"CLNPACK2";
 /// Another number, and every player's pack is made again; what comes out the same is taken from the one before.
 /// (10: on NVIDIA's cards textures behind a branch at the level of the whole quad and endless light in reflections, on Intel's what their compiler wants
 /// otherwise, and on AMD's what kept cards from being lost: descriptors that are each lane's own, compares by dwords, and no ray without a place or a way.
-/// 11: the width of power cables, one program.)
-const PACK_VERSION: u32 = 11;
-/// That of AMD's RX 7000 kind, which had number 10 for its wider cables, and with 11 a program asks once whether a pixel is a helper.
-const PACK_VERSION_RDNA3: u32 = 12;
+/// 11: the width of power cables, one program. 12: corners held within what a card can clip, two programs of AMD's and two of NVIDIA's.)
+const PACK_VERSION: u32 = 12;
+/// That of AMD's RX 7000 kind, which had number 10 for its wider cables, with 11 a program asks once whether a pixel is a helper, and with 13 corners are held.
+const PACK_VERSION_RDNA3: u32 = 13;
+/// The raw forms of the programs behind the reflections and the shadows, a small pack beside the other, made only for who wants them ([`raw`]).
+const RAW: &str = "render.raw.pack";
+const RAW_FROM: &str = "render.raw.pack.from";
+/// Another number, and it is made again. (3: the sun's and the lamps' shadows.)
+const RAW_VERSION: u32 = 3;
 /// The oldest version anything is taken from. (With the fourth most programs for NVIDIA's cards came out otherwise, and two thousand for AMD's:
 /// packs from before it are of no use, whatever `clancy_native_pack` has in its lists.)
 const TAKEN_SINCE: u32 = 4;
@@ -150,6 +155,10 @@ fn all(game: &Path, far: &Far, stamp: &str, name: &str) -> Result<(), Refusal> {
     })?;
     println!("card: {card}");
     pack(folder, home, card::kind(&card), far)?;
+    // (Of another card or version: the game's program has it made anew if it is still wanted.)
+    if !raw_fits(folder, card::kind(&card)) {
+        forget_raw(folder);
+    }
     far.say("flushing", 1, 1);
     crate::make(game, &folder.join(PROGRAM), name).map_err(other)?;
     put(&folder.join(READY), stamp.as_bytes())?;
@@ -323,6 +332,60 @@ fn pack(folder: &Path, game: &Path, kind: &str, far: &Far) -> Result<(), Refusal
     Ok(())
 }
 
+/// Makes `render.raw.pack` in `folder`, unless it is there for this card already.
+pub fn raw(game: &Path, folder: &Path) -> i32 {
+    match make_raw(game, folder) {
+        Ok(()) => 0,
+        Err(refusal) => {
+            println!("refused\t{}\t{}", refusal.kind, refusal.why.replace(['\r', '\n', '\t'], " "));
+            REFUSED
+        }
+    }
+}
+
+fn make_raw(game: &Path, folder: &Path) -> Result<(), Refusal> {
+    let home = game.parent().ok_or_else(|| other("the game's folder"))?;
+    let card = card::ask().map_err(|why| match why {
+        card::Why::Lacks(why) => Refusal { kind: "card", why },
+        card::Why::Silent(why) => other(why),
+    })?;
+    let kind = card::kind(&card);
+    if raw_fits(folder, kind) {
+        return Ok(());
+    }
+    forget_raw(folder);
+    let card = kind.parse().map_err(|()| other(format!("no kind of card to make programs for: `{kind}`")))?;
+    // (Whoever waits for it gives up after a while: what was begun then is of no use.)
+    let work = folder.join("making-raw");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(of(&work))?;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
+    let containers = clancy_native_pack::of_game_raw(home, threads).map_err(of(home))?;
+    let out = folder.join("render.raw.pack.part");
+    let went = clancy_native_pack::make_raw(&containers, card, &work, &out, threads, &|_| Ok(()), &|_, _| {}).map_err(other)?;
+    let made: usize = went.made.iter().sum();
+    if made == 0 {
+        return Err(other(format!("none of the {} programs with a raw form could be converted", containers.len())));
+    }
+    println!("{made} raw programs made for {kind}, {} not", went.missing.len());
+    let bytes = whole(&out).ok_or_else(|| other("what was made is no pack"))?;
+    std::fs::rename(&out, folder.join(RAW)).map_err(of(&out))?;
+    put(&folder.join(RAW_FROM), note(kind, RAW_VERSION, bytes).as_bytes())?;
+    let _ = std::fs::remove_dir_all(&work);
+    Ok(())
+}
+
+fn raw_fits(folder: &Path, kind: &str) -> bool {
+    let said = std::fs::read_to_string(folder.join(RAW_FROM)).unwrap_or_default();
+    whole(&folder.join(RAW)).is_some_and(|bytes| said.trim() == note(kind, RAW_VERSION, bytes))
+}
+
+fn forget_raw(folder: &Path) {
+    for old in [RAW_FROM, RAW] {
+        let _ = std::fs::remove_file(folder.join(old));
+    }
+}
+
 fn size(folder: &Path) -> u64 {
     std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| if e.path().is_dir() { size(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) }).sum()
 }
@@ -352,6 +415,22 @@ mod tests {
         assert!(fits(&at, "amd-64-later", 1..=1) && !fits(&at, "amd-64-rdna2", 1..=1) && !fits(&at, "amd-64-later", 2..=2) && fits(&at, "amd-64-later", 1..=2));
         std::fs::write(at.join("render.pack.damaged"), b"").unwrap();
         assert!(!fits(&at, "amd-64-later", 1..=1));
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn the_raw_pack_of_another_card_or_version_goes() {
+        let at = std::env::temp_dir().join(format!("clancy-setup-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        assert!(!raw_fits(&at, "nvidia-32"));
+        std::fs::write(at.join(RAW), b"CLNPACK2 and more").unwrap();
+        assert!(!raw_fits(&at, "nvidia-32"), "without a note nobody knows whose it is");
+        std::fs::write(at.join(RAW_FROM), note("nvidia-32", RAW_VERSION, 17)).unwrap();
+        assert!(raw_fits(&at, "nvidia-32") && !raw_fits(&at, "amd-64-later"));
+        std::fs::write(at.join(RAW_FROM), note("nvidia-32", RAW_VERSION - 1, 17)).unwrap();
+        assert!(!raw_fits(&at, "nvidia-32"));
+        forget_raw(&at);
+        assert!(!at.join(RAW).exists() && !at.join(RAW_FROM).exists());
         let _ = std::fs::remove_dir_all(&at);
     }
 

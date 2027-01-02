@@ -50,11 +50,14 @@ pub static ROWS: &[Row] = &[
     now("audio_heap_lock", "CLANCY_AUDIO_HEAP_LOCK", &["0", "1"]),
     now("skip_title_asserts", "CLANCY_SKIP_TITLE_ASSERTS", &["0", "1"]),
     now("what_limits_fps", "CLANCY_WHAT_LIMITS_FPS", &["0", "1"]),
+    // (No variable, and no file keeps it: it ends with the game.)
+    Row { key: "compare", var: None, does: Does::Now(crate::compare::CHOICES) },
     now("advisor", "CLANCY_ADVISOR", &["1", "0"]),
     now("fps_line", "CLANCY_FPS_LINE", &["0", "1"]),
     now("cores", "CLANCY_CORES", &["free", "ccd"]),
     now("fog_filter", "CLANCY_FOG_FILTER", &["0", "1"]),
     now("water_filter", "CLANCY_WATER_FILTER", &["0", "1"]),
+    now("weather_tint", "CLANCY_WEATHER_TINT", &["100", "75", "50", "25", "0"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
     always("inplace_view", "The card reads the game's memory where it is; nothing is copied for it first."),
@@ -76,7 +79,7 @@ pub static ROWS: &[Row] = &[
 ];
 
 /// Which of its values each row has.
-static AT: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+static AT: [AtomicUsize; 48] = [const { AtomicUsize::new(0) }; 48];
 const _: () = assert!(ROWS.len() <= AT.len());
 /// Whether the start's advice is wanted, and what limits the frames is shown.
 static ADVICE: AtomicBool = AtomicBool::new(true);
@@ -137,6 +140,7 @@ pub fn set(key: &str, value: &str) -> bool {
         "cores" => cores::keep(value == "ccd"),
         "fog_filter" => render::smooth::ask_fog(on),
         "water_filter" => render::smooth::ask_water(on),
+        "weather_tint" => crate::engine::weather_tint::set(value.parse().unwrap_or(100)),
         "audio_heap_lock" => clancy_native_sound::stays(on),
         "skip_title_asserts" => {
             let Some(&(base, bytes)) = TITLE.get() else { return false };
@@ -146,6 +150,7 @@ pub fn set(key: &str, value: &str) -> bool {
             LIMITS.store(on, Relaxed);
             crate::panels::changed();
         }
+        "compare" => return crate::compare::choose(value),
         "advisor" => ADVICE.store(on, Relaxed),
         "fps_line" => {
             FPS_LINE.store(on, Relaxed);
@@ -155,6 +160,13 @@ pub fn set(key: &str, value: &str) -> bool {
     }
     tracing::info!("the menu's {key} is {}", if value.is_empty() { "as Windows has it" } else { value });
     true
+}
+
+/// Nothing is compared any more: the row says "off" again.
+pub(crate) fn compare_ended() {
+    if let Some(i) = find("compare") {
+        AT[i].store(0, Relaxed);
+    }
 }
 
 pub(crate) fn advice() -> bool {

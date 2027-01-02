@@ -45,6 +45,27 @@ fn a_stream_goes_round_as_the_engine_has_it() {
     end(0, std::ptr::null_mut());
 }
 
+/// A stream that is through still counts as handed in. What is added to it then is not there because somebody asks, and goes out once.
+#[test]
+fn reads_added_to_a_stream_that_is_through_are_not_lost_by_asking() {
+    threads();
+    let s = make(0, 0x100, 0, 0, 1);
+    let piece = word(2, Piece { stored: 16, step: 16, bytes: 16, packed: false });
+    for says in [*b"first read bytes", *b"other read bytes"] {
+        // (Through, and nobody has waited.)
+        assert_eq!((hand_in(0, s), done(0, s), count(s)), (1, 1, (0, true)));
+        let mut out = [0xCCu8; 16];
+        assert_eq!(read(0, s, says.as_ptr() as usize, 0, out.as_mut_ptr() as usize, 0, piece, 2), 1);
+        for _ in 0..2 {
+            assert_eq!((done(0, s), count(s)), (0, (1, true)));
+        }
+        assert_eq!(out, [0xCC; 16]);
+        assert_eq!((hand_in(0, s), wait(0, s), count(s)), (1, 1, (0, false)));
+        assert_eq!(out, says);
+    }
+    end(0, s);
+}
+
 /// The word that describes a piece of kind 2, 3 or 4.
 fn word(kind: u8, piece: Piece) -> u64 {
     let unused = u64::from(piece.step - piece.stored);

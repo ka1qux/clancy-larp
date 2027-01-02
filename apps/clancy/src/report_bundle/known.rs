@@ -40,7 +40,7 @@ pub(crate) const KNOWN: &[Known] = &[
         addressed_in: Some("2.0"),
     },
     Known {
-        place: Where::Game(&[0x2215c35, 0x23cf683]),
+        place: Where::Game(&[0x2215c35, 0x2215da9, 0x23cf683, 0x258b000, 0x29e0880, 0x390e0c0, 0x402ac70]),
         issues: "#1418, #1447, #1548",
         what: "the game stood still for 30 s and its own watchdog closed it: pipelines compiled while loading for the first time, or the graphics card stopped answering during play",
         addressed_in: None,

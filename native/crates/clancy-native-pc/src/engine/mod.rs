@@ -13,16 +13,23 @@ mod futex;
 mod spins;
 mod drawn_beside;
 mod hair;
-mod title_code;
+mod half_done;
+mod early_lists;
+pub(crate) mod title_code;
 mod wheel_contacts;
+mod wheel_turn;
 mod hotspots;
 mod detail_points;
 mod node_lock;
+mod not_there;
 mod spare_jobs;
 mod job_share;
 pub mod budget;
 pub mod car_detail;
+mod car_kit;
 mod child_guard;
+#[cfg(test)]
+mod cleared_parts_tests;
 pub mod crowds;
 pub mod cutscene_bars;
 pub(crate) mod cutscene_question;
@@ -33,34 +40,47 @@ mod entry_type;
 pub mod effects;
 mod fast_sim;
 pub mod first_person;
+mod image;
 mod instance_list;
 pub(crate) mod jobs;
 pub mod map_cursor;
 mod near_detail;
 pub(crate) mod object_room;
 pub(crate) mod order;
+pub(crate) mod path_tracing;
+mod lock_minigame;
+mod lost_reaction;
+pub(crate) mod weather_tint;
 mod phase_room;
 mod split;
 mod photo_mode;
 mod picture_fixes;
 mod pool_empty;
+pub(crate) mod pool_room;
 mod queue_put;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod ray_gather;
+pub(crate) mod ray_rows;
 mod ray_scene;
 mod record_guard;
 mod record_room;
 pub mod full_reflections;
 mod reflection_tiles;
 mod requests;
+mod save_wait;
+mod scripts;
 mod series_s_pool;
 pub mod shapes;
 mod shared_shader;
+mod shorter;
 mod slot_pools;
 mod small;
 mod tables;
+pub(crate) mod driving_textures;
 pub(crate) mod texture_relief;
+pub(crate) mod texture_wait;
 mod textures;
 pub mod threads;
 mod tree_fade;
@@ -154,6 +174,10 @@ pub(crate) fn stays_on(name: &str) -> bool {
 /// # Safety
 /// As [`install`], and nothing else is put in after it.
 pub unsafe fn finish(base: usize, info: &clancy_native_pe::ImageInfo) {
+    // (Before the two below, which change code it does the work of: with theirs in it, it would refuse.)
+    if crate::render::finds_with_rays() {
+        ray_gather::install(base);
+    }
     spins::install(base);
     hotspots::install(base, info);
 }
@@ -179,6 +203,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         waits::install(base)?;
         // (The lighting in parts comes with an order of its own.)
         if !split::active() {
+            early_lists::install(base);
             order::install(base, hooks)?;
         }
         effects::install(base)?;
@@ -193,6 +218,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         requests::install(base)?;
         uploads::install(base)?;
         object_room::install(base)?;
+        pool_room::install(base);
         shared_shader::install(base)?;
     }
     cutscene_bars::install(base);
@@ -200,6 +226,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     unsafe { cutscene_question::install(base) };
     // SAFETY: by contract.
     unsafe { finer::install(base) };
+    // SAFETY: by contract.
+    unsafe { weather_tint::install(base) };
+    // SAFETY: by contract.
+    unsafe { lost_reaction::install(base) };
     // (Ends of the game players met, kept from happening.)
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);
@@ -215,6 +245,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     instance_list::install(crate::title::BUILD, base);
     // SAFETY: all engine sites are still idle. Abort startup on a partial installation.
     unsafe { fast_sim::install(base)? };
+    // (Behind it: it compares one of the functions these change.)
+    // SAFETY: as above.
+    unsafe { shorter::install(base)? };
     // (The first only if it is asked for; the rain unless it is turned off.)
     weather::install(base);
     rain::install(base, weather::installed());
@@ -228,17 +261,73 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     slot_pools::install(crate::title::BUILD, base);
     vehicle_pool::install(crate::title::BUILD, base);
     wheel_contacts::install(crate::title::BUILD, base);
+    car_kit::install(crate::title::BUILD, base);
+    lock_minigame::install(crate::title::BUILD, base);
     queue_put::install(crate::title::BUILD, base);
     phase_room::install(crate::title::BUILD, base);
     node_lock::install(crate::title::BUILD, base);
+    half_done::install(crate::title::BUILD, base);
     detail_points::install(crate::title::BUILD, base);
     spare_jobs::install(crate::title::BUILD, base);
+    not_there::install(crate::title::BUILD, base);
+    save_wait::install(crate::title::BUILD, base);
+    scripts::install(crate::title::BUILD, base);
     // (Mistakes of the game's own in its picture; each has its switch.)
     picture_fixes::install(crate::title::BUILD, base);
     near_detail::install(crate::title::BUILD, base);
+    wheel_turn::install(crate::title::BUILD, base);
+    driving_textures::install(crate::title::BUILD, base);
+    texture_wait::install(crate::title::BUILD, base);
     drawn_beside::install(crate::title::BUILD, base);
     // SAFETY: image mapped at `base` and idle.
     unsafe { photo_mode::install(crate::title::BUILD, base) };
     tracing::info!("the engine: every change is in place");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every change goes in, in the order of the start, into a copy of the game's program: none finds its place taken by another, and those that stand back
+    /// quietly where the code is other code did not (needs `CLANCY_GAME_DIR`).
+    #[test]
+    fn the_changes_do_not_get_in_each_others_way() {
+        let Some(file) = super::title_code::player_copy() else { return };
+        if !super::title_exe::alone() {
+            return;
+        }
+        let base = super::title_exe::laid_out(&file);
+        clancy_native_loader::taken_for_own_program();
+        // SAFETY (all): a program laid out for the test, of which nothing runs.
+        let there = |at: usize, len: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec();
+        let places = [
+            ("early_lists", 0x2A_451D), ("half_done, the list", 0x545_9282), ("half_done, the frame", 0x23C_F554), ("pool_room", 0x50c_ef40),
+            ("shorter::weights", 0x4da_0a29), ("shorter::world, the sort", 0x503_AB58), ("shorter::world, the boxes", 0x538_3362),
+            ("shorter::visible, seen", 0x262_812C), ("shorter::visible, loaded", 0x258_B21B), ("ray_rows", 0x7_5802), ("ray_gather", 0x326_1FD0),
+            ("scripts", 0x299_4ACF), ("scripts, the frame", 0x29E_D097), ("scripts, a code", 0x655_4140), ("scripts, the other", 0x655_45D8),
+            ("not_there, a hit", 0x2B8_31E0), ("not_there, a later hit", 0x3BB_31A0), ("not_there, the reset", 0x577_D3C0), ("not_there, the model", 0x266_A214),
+            ("not_there, who leaves", 0x507_F889), ("not_there, the other kind", 0x540_25F9), ("save_wait", 0x142_0EEB), ("save_wait, the look", 0x259_67E7),
+            ("car_kit", 0x32E_8450), ("lock_minigame", 0x36F_45A4), ("lock_minigame, the question", 0x36F_1B04),
+            ("wheel_turn", 0x4F4_7A55), ("wheel_turn, the most", 0x4F4_9237),
+            ("driving_textures", 0x4FC_A73C), ("driving_textures, the last", 0x548_E81E), ("texture_wait", 0x4DA_B6BD), ("texture_wait, the jobs", 0x1B_2B56),
+        ];
+        let before = places.map(|(_, at)| there(at, 8));
+        extern "system" fn flags(of: u32) -> u64 {
+            of.into()
+        }
+        super::threads::recording_threads(base);
+        unsafe {
+            super::install(base).unwrap();
+            super::ray_rows::install(base, flags);
+            crate::system::memory_for_tests(base).unwrap();
+        }
+        super::ray_gather::install(base);
+        for ((what, at), was) in places.into_iter().zip(before) {
+            // (That one stays out where the processor has no room for it, and the first with the lighting in parts.)
+            let stays = what == "ray_gather" && !crate::render::has_room() || what == "early_lists" && super::split::active();
+            assert_eq!(there(at, 8) == was, stays, "{what}");
+        }
+        let heap = |n: usize| u64::from_le_bytes(there(super::pool_room::HEAP[n].0, 8).try_into().unwrap());
+        assert_eq!([heap(0), heap(1)], [0x2540_0000 + super::pool_room::heap_more(); 2]);
+        assert_ne!(super::pool_room::heap_more(), 0);
+    }
 }

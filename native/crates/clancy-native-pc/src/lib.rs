@@ -21,8 +21,11 @@ mod achievements;
 mod advice;
 #[cfg(feature = "bench-remote")]
 mod bench_remote;
+mod compare;
+mod compare_clock;
 pub mod d3d;
 pub mod engine;
+mod idle_camera;
 mod impulse;
 pub mod mods;
 pub mod panels;

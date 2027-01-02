@@ -76,7 +76,7 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
@@ -119,6 +119,17 @@ fn what_is_kept_beside_a_structure_follows_it() {
     r.given_back(stretch + 1024, "");
     assert!(r.piece(stretch + 1536, 1024));
     assert_eq!((place(stretch), place(stretch + 1024)), (UNKEPT, NOWHERE));
+    // A smaller one built at the beginning of what lay there stays, too, when the rest is dealt out.
+    let third = stretch + 4096;
+    assert!(r.piece(third, 2048));
+    r.built(third, is, 0, false);
+    r.given_back(third, "");
+    assert!(r.piece(third, 1024));
+    r.built(third, is, 0, false);
+    assert!(r.piece(third + 1024, 1024));
+    assert_eq!(place(third), UNKEPT, "the smaller one's");
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(place(third), UNKEPT);
     assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
 }
 
@@ -365,4 +376,71 @@ fn buffers_of_builds_are_freed_beside_the_frame() {
     drop(drops);
     let there = freed.try_iter().inspect(|by| assert_ne!(*by, me)).count();
     assert_eq!(here + there, DROPS_WAITING + 3);
+}
+
+/// What the engine would deal out of its stretch lies in the gaps of all others, goes as they do, and at the latest with the stretch.
+#[test]
+fn the_engines_own_pieces_fill_the_gaps_between_all_others() {
+    const PIECES: u64 = 150;
+    const STRETCH: u64 = 700 << 20;
+    let memory = |among: bool| {
+        let (gpu, mut r) = rays()?;
+        r.among = among;
+        assert_eq!(r.instead_of_piece(4096), None, "there is no stretch yet");
+        let small = r.take_stretch(WIDE - (1 << 20)).unwrap();
+        assert_eq!(r.instead_of_piece(4096), None, "a small one keeps its pieces");
+        assert!(r.given_back(small, ""));
+        (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+        let stretch = r.take_stretch(STRETCH).unwrap();
+        // Others, of which every second went long ago.
+        let others: Vec<u64> = (0..2 * PIECES).map(|_| r.take(90 << 10).unwrap()).collect();
+        others.iter().step_by(2).for_each(|&at| assert!(r.given_back(at, "")));
+        (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+        let before = r.structures.bytes().1;
+        let pieces: Vec<u64> = (0..PIECES)
+            .map(|n| {
+                r.instead_of_piece(80 << 10).unwrap_or_else(|| {
+                    let at = stretch + n * (80 << 10);
+                    assert!(r.piece(at, 80 << 10));
+                    at
+                })
+            })
+            .collect();
+        let (more, held) = (r.structures.bytes().1 - before, r.structures.bytes().0);
+        assert!(r.line().contains(if among { " 0 MiB in pieces of the engine's 700 MiB and 11 among all others" } else { " 11 MiB in pieces of the engine's 700 MiB and 0 among all others" }), "{}", r.line());
+        if among {
+            assert_eq!(r.instead_of_piece(0), None, "the engine has nothing for nothing");
+            assert!(pieces.iter().all(|at| !(stretch..stretch + (STRETCH)).contains(at)));
+            // One that is given back is ours to hear of alone, and nobody gets its place before no list can use it.
+            assert!(r.given_back(pieces[0], "") && r.at(pieces[0]).is_none());
+            let next = r.instead_of_piece(80 << 10).unwrap();
+            assert!(!pieces.contains(&next));
+            // The stretch takes along what was left, and none of the others.
+            assert!(r.given_back(stretch, ""));
+            assert!(pieces[1..].iter().chain([&next]).all(|&at| r.at(at).is_none()) && others.iter().skip(1).step_by(2).all(|&at| r.at(at).is_some()));
+            assert_eq!(r.instead_of_piece(4096), None);
+            (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+            assert_eq!(held - r.structures.bytes().0, (STRETCH) + PIECES * (80 << 10));
+        }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+        Some(more)
+    };
+    let (Some(own), Some(among)) = (memory(false), memory(true)) else { return };
+    assert!(own >= 10 << 20 && among == 0, "{own} bytes more, {among} among all others");
+}
+
+/// The files' structures keep their addresses: where few are left the engine deals out pieces as ever.
+#[test]
+fn what_takes_the_place_of_pieces_leaves_addresses_to_the_others() {
+    let Some((_gpu, mut r)) = rays() else { return };
+    r.among = true;
+    r.take_stretch(700 << 20).unwrap();
+    let most = SPAN - LEFT_TO_OTHERS - r.structures.bytes().0;
+    let held = r.structures.take_bare(most - (1 << 20)).unwrap();
+    let at = r.instead_of_piece(1 << 20).expect("just room enough");
+    assert_eq!(r.instead_of_piece(256), None);
+    assert!(r.take_for_a_file(1 << 20).is_some(), "a file's finds room");
+    assert!(r.given_back(at, ""));
+    r.structures.leave_bare(held, most - (1 << 20), 0);
 }

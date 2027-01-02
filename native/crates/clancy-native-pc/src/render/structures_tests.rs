@@ -113,7 +113,7 @@ impl Scene {
     }
 
     /// Instances (an identity moved along x, its number, its structure) and a structure of them, bound to the program.
-    fn top(&mut self, instances: &[(f32, u32, u64)]) {
+    fn top(&mut self, instances: &[(f32, u32, u64)]) -> u64 {
         for (i, &(x, number, of)) in instances.iter().enumerate() {
             let rows = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits);
             let mut words = rows.to_vec();
@@ -124,6 +124,7 @@ impl Scene {
         // SAFETY: records of the test's.
         unsafe { self.d.rec.build(&[record], &[to], &[]) };
         self.show(to);
+        to
     }
 
     /// The view of a structure, bound to the program.
@@ -358,4 +359,116 @@ fn rays_hit_the_same_in_a_files_structure_that_was_made_smaller() {
     assert!(line.contains("of files 2 packed"), "{line}");
     s.d.rec.segment();
     eprintln!("{line}");
+}
+
+#[path = "traced_tests.rs"]
+mod traced;
+
+/// The engine gives an address out again: its programs still name it, and there are triangles now.
+#[test]
+fn rays_do_not_go_through_a_structure_of_triangles() {
+    let Some(mut s) = Scene::new() else { return };
+    let plain = HIGH + 0x100;
+    s.d.write(plain, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let own = s.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+    let (a, at) = s.record(4, &[own], 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[a], &[at], &[0]) };
+    let (top, want) = (s.top(&[(0.0, 1, at)]), [hit(10000, 5.0, 1, 0.0), MISS]);
+    assert_eq!(s.hits()[..2], want);
+    assert!(s.d.r.whys.lock().unwrap().is_empty());
+    s.show(at);
+    assert!(s.hits().iter().all(|hit| *hit == MISS));
+    assert_eq!(std::mem::take(&mut *s.d.r.whys.lock().unwrap()).into_keys().collect::<Vec<_>>(), ["a structure of triangles where a program wants one of instances"]);
+    s.show(top);
+    assert_eq!(s.hits()[..2], want);
+    s.d.quiet();
+}
+
+/// A lamp's ray: through the structure in the heap slot it is told, if the slot has the mark (`trace_shadow_rays.hlsli`).
+const LAMP_RAY: &str = "
+    ByteAddressBuffer view_shifts : register(t253, space1);
+    RWByteAddressBuffer o : register(u4, space1);
+    [numthreads(1, 1, 1)] void main() {
+        uint slot = 40, mark = view_shifts.Load(4 * slot);
+        float far = 0;
+        if (mark == 0x80) {
+            RaytracingAccelerationStructure scene = ResourceDescriptorHeap[slot];
+            RayDesc ray = { float3(0.25, 0.25, -10), 0, float3(0, 0, 1), 1000 };
+            RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+            q.TraceRayInline(scene, 0, 0xff, ray);
+            q.Proceed();
+            if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) far = q.CommittedRayT();
+        }
+        o.Store2(0, uint2(mark, asuint(far)));
+    }";
+
+/// From the engine's view, written before anything is built, to what a lamp's ray hits.
+#[test]
+fn a_lamps_ray_goes_through_the_structure_in_its_slot() {
+    const LAMP: u64 = 0x1a3b;
+    let Some(code) = compiled("cs_6_6", LAMP_RAY) else { return };
+    let data = Data { stage: COMPUTE, roots: [vec![], vec![253], vec![ROOT_UAV]], ..Data::default() };
+    let triangle = HIGH + 0x100;
+    let object = Object { programs: vec![(5, LAMP)], parts: vec![] };
+    let Some(mut d) = Desk::new("lamps' rays", &[(LAMP, 3, 0, data.written(), code)], &[object]) else { return };
+    if !d.r.rays.on() {
+        return;
+    }
+    let table = d.layout(2, &[(3, 1)], &[], &[]);
+    let program = d.m.take(0x130);
+    put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
+    put(program + 0xe8 + 16, table);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    let mut s = Scene { d, program };
+    let ray = |s: &mut Scene| {
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { s.d.rec.dispatch([1, 1, 1], None) };
+        let got = s.d.results(2);
+        (got[0], f32::from_bits(got[1]))
+    };
+    let frames = |s: &Scene, n: u64| (0..n).for_each(|_| {
+        s.d.r.rays.frame();
+        s.d.r.views.scenes_now();
+    });
+
+    s.d.write(triangle, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let own = s.geometry([0, 6], [0, 3], 0, 0, triangle, 12);
+    let (a, a_at) = s.record(4, &[own], 0);
+    let rows = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits);
+    let mut words = rows.to_vec();
+    words.extend([1 | 0xff << 24, 0, a_at as u32, (a_at >> 32) as u32]);
+    s.d.write(INSTANCES, &words);
+    let (top, top_at) = s.record_of(Inputs::new(TOP, 8, 1, INSTANCES), 0);
+    // The engine's view of it, in its persistent heap.
+    let mut desc = [0u32; 10];
+    (desc[1], desc[2], desc[4], desc[5]) = (11, 0x1688, top_at as u32, (top_at >> 32) as u32);
+    put(s.d.record(40), records::of_object(false, Name::default(), Some(&desc), 40).expect("a view of a structure"));
+    // SAFETY: the record just written.
+    unsafe { s.d.r.views.record(40, s.d.record(40) as u64) };
+
+    // Nothing is built: the ray goes through the empty one, and the card lives.
+    assert_eq!(ray(&mut s), (0x80, 0.0));
+    // SAFETY: records of the test's.
+    unsafe {
+        s.d.rec.build(&[a], &[a_at], &[0]);
+        s.d.rec.build(&[top], &[top_at], &[0]);
+    }
+    assert_eq!(ray(&mut s), (0x80, 0.0), "the first build is not old enough");
+    frames(&s, crate::render::field::FRAMES);
+    assert_eq!(s.d.r.views.scene_in(40), Some((top_at, top_at)));
+    assert_eq!(ray(&mut s), (0x80, 15.0));
+    // Built anew in place, with the triangle further away.
+    words[11] = 2.0f32.to_bits();
+    s.d.write(INSTANCES, &words);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[top], &[top_at], &[0]) };
+    assert_eq!(ray(&mut s), (0x80, 17.0));
+    // Given back: nothing is hit from then on.
+    assert!(s.d.r.rays.given_back(top_at, ""));
+    assert_eq!(ray(&mut s), (0x80, 0.0));
+    s.d.quiet();
 }

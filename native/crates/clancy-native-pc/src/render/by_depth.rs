@@ -37,12 +37,14 @@ fn fits(g: &Graphics) -> bool {
 }
 
 /// The pixel programs RX 7000 cards were seen to stop in, in players' reports. All leave pixels out for the change between two levels of detail.
-const STOPPED: [u64; 7] = [
+const STOPPED: [u64; 9] = [
     0x271a_87c5_4ac6_48a5,
     0x6590_393e_d93f_f071,
+    0x74d0_1663_4e50_b80e,
     0xa565_0efa_ef27_41c6,
     0xb564_0b10_7548_3a54,
     0xd42a_2d8a_9d2c_954a,
+    0xedd1_598d_58e3_3e4f,
     0xee78_da68_6236_4ddd,
     0xf581_07b1_01e6_80fb,
 ];

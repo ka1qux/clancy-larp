@@ -140,9 +140,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         beside::asked(&device, places)
     };
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
-    super::rr::made::if_wanted(&places.programs.with_file_name("render.raw.pack"));
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("CLANCY_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()));
+    let raw = places.programs.with_file_name("render.raw.pack");
+    super::rr::made::if_wanted(&raw, || Pack::open(&raw).is_ok_and(|pack| super::rr::shadows::whole(|hash| pack.has(hash, super::desc::Stage::Compute))));
+    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("CLANCY_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&raw).with_more(&places.more()));
     super::rr::raw_is_there(pack.any_raw());
+    super::rr::shadows::begins(|hash| pack.has_raw(hash, super::desc::Stage::Compute));
     let most = std::env::var("CLANCY_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).without(broken(&device, folder.as_deref())).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
@@ -234,6 +236,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-pipelines".into(), Box::new(turns))?;
     }
     {
+        let (r, device) = (r.clone(), device.clone());
+        thread("pc-takes-in".into(), Box::new(move || super::taken_in::work(&device, &|| r.programs.pipelines.in_use())))?;
+    }
+    {
         let r = r.clone();
         let build = blake3::Hash::from_hex(crate::title::BUILD).ok();
         // SAFETY: the engine's own time of its last frame, eight bytes at an address of eight's multiple, there as long as the program is. It is only
@@ -274,6 +280,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
     // SAFETY: as above, and no code of the title runs yet.
+    unsafe { super::pt::install(base, &r.device, r.rays.on()) }.map_err(|e| format!("PC renderer: {e}"))?;
+    // SAFETY: the same.
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
     tracing::info!("PC renderer: it is in the engine's place");
     Ok(())

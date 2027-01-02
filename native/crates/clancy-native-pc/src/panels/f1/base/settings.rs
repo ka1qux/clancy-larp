@@ -44,6 +44,10 @@ pub enum Target {
     FastMenus,
     /// Fewer points that flash in reflections: 0 off, 1 on.
     ReflectionSparkles,
+    /// The least width of a strand of hair, as a part of the two pixels the title has, where an upscaler of ours makes the picture: 0 the usual.
+    FineHair,
+    /// Levels of detail change in one step, without a pattern of dots: 0 off, 1 on.
+    WholeDetails,
     /// Reflections for every pixel: 0 off, 1 on.
     FullReflections,
     /// What answers the title's upscaler (`crate::panels::f1::base::gpu::dlss`): 0 the
@@ -120,7 +124,7 @@ impl Target {
             Target::HudScale => Some("100%"),
             Target::Reflex | Target::AntiLag => Some("on"),
             Target::Fsr4Model => Some("AMD's own pick"),
-            Target::FullReflections | Target::ReflectionSparkles | Target::FastMenus | Target::FsrRayRegen => Some("off"),
+            Target::FullReflections | Target::ReflectionSparkles | Target::FastMenus | Target::FsrRayRegen | Target::FineHair | Target::WholeDetails => Some("off"),
             Target::Filter(of) => Some(of.usual()),
             Target::FrameGeneration => Some("off"),
             // (No other generator is in this program.)
@@ -150,6 +154,8 @@ impl Target {
             | Target::FullReflections
             | Target::FastMenus
             | Target::ReflectionSparkles
+            | Target::FineHair
+            | Target::WholeDetails
             | Target::Filter(_)
             | Target::Upscaler
             | Target::Sharpening
@@ -788,6 +794,26 @@ const CLANCYS: &[Setting] = &[
         env: Some("CLANCY_FULL_REFLECTIONS"),
     },
     Setting {
+        key: "fine_hair",
+        page: Page::Picture,
+        label: "Fine hair",
+        about: "With FSR or XeSS: no strand of hair is drawn narrower than this many pixels (the game has two), and hair close by is not blurred. Clearer hair that can shimmer as it moves. DLSS has it at one pixel already.",
+        target: Target::FineHair,
+        choices: &[c("off", 0.0), c("1 px", 0.5), c("1.5 px", 0.75)],
+        when: When::Now,
+        env: Some("CLANCY_FINE_HAIR"),
+    },
+    Setting {
+        key: "whole_details",
+        page: Page::Picture,
+        label: "Detail changes without dots",
+        about: "Things go from one level of detail to the next in one step, where the game mixes both in a pattern of dots. The step itself can be easier to see. Not for trees and grass whose programs make the dots themselves.",
+        target: Target::WholeDetails,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("CLANCY_WHOLE_DETAILS"),
+    },
+    Setting {
         key: "reflection_sparkles",
         page: Page::Picture,
         label: "Calmer reflections",
@@ -811,7 +837,7 @@ const CLANCYS: &[Setting] = &[
         key: "fsr_ray_regen",
         page: Page::Picture,
         label: "FSR Ray Regeneration (experimental)",
-        about: "Experimental, off by default: AMD's Ray Regeneration denoiser (amd_fidelityfx_denoiser_dx12.dll, beside FSR's files) cleans the picture before FSR upscales it, guided by the game's G-buffer, depth, motion and camera. Costs card time and card memory. AMD's library runs it on RX 9000 cards only, while FSR is the upscaler; dimmed elsewhere, with the reason. AMD cards.",
+        about: "Experimental, off by default: AMD's Ray Regeneration denoiser (amd_fidelityfx_denoiser_dx12.dll, beside FSR's files) makes ray-traced reflections in place of the game's own filters, from the rays themselves. Costs card time and card memory. Needs an RX 9000 card, Windows 11, ray tracing and FSR as the upscaler; dimmed elsewhere, with the reason. AMD cards.",
         target: Target::FsrRayRegen,
         choices: SWITCH,
         when: When::Now,

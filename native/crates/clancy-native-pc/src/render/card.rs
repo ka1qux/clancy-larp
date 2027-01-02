@@ -97,6 +97,7 @@ impl Intel {
 
 static INTEL: OnceLock<Option<Intel>> = OnceLock::new();
 static BLACKWELL: OnceLock<bool> = OnceLock::new();
+static NVIDIA: OnceLock<bool> = OnceLock::new();
 static RDNA4: OnceLock<bool> = OnceLock::new();
 
 #[cfg(test)]
@@ -114,6 +115,11 @@ pub(super) fn radeon() -> Option<Radeon> {
         return Some(kind);
     }
     RADEON.get().copied().flatten()
+}
+
+/// Whether the renderer's card is one of NVIDIA's.
+pub(super) fn nvidia() -> bool {
+    NVIDIA.get().copied().unwrap_or(false)
 }
 
 /// Whether the renderer's card is an NVIDIA RTX 50 (Blackwell) card.
@@ -275,6 +281,9 @@ static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
 pub(super) fn look() {
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
     let was = IS_SHORT.load(Relaxed);
+    if let Some([_, room]) = memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {
+        super::limit::given(room);
+    }
     let there = memory_used();
     IS_SHORT.store(refused || there.is_some_and(|[used, room]| is_short(was, used, room)), Relaxed);
     IS_FULL.store(refused || there.is_some_and(|[used, room]| is_full(used, room)), Relaxed);
@@ -540,11 +549,17 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
     device.ok_or_else(|| "no Direct3D 12 device".into())
 }
 
+/// The card a player has to hear of when another one draws: of those refused before it, with their memory, the largest, if it has more than that one. The
+/// game would only be slow on the other, for no reason that is seen (a Radeon without mesh shaders beside the graphics in the processor: 4 frames a second).
+fn passed_over<'a>(refused: &'a [(String, u64)], memory: u64) -> Option<&'a str> {
+    refused.iter().filter(|(_, own)| *own > memory).max_by_key(|(_, own)| *own).map(|(name, _)| name.as_str())
+}
+
 /// Makes the device of the first card that can do all it takes. An error says what each card lacks. Call once.
 pub(super) fn make() -> Result<(), String> {
     watched();
     cvv::ask_windows();
-    let mut refused = Vec::new();
+    let (mut refused, mut without) = (Vec::new(), Vec::new());
     for (card, said) in in_turn()? {
         let name = name_of(&said);
         if said.VendorId == driver_profile::NVIDIA {
@@ -556,6 +571,7 @@ pub(super) fn make() -> Result<(), String> {
             Ok(device) => device,
             Err(why) => {
                 refused.push(format!("{name}: {why}"));
+                without.push((name, said.DedicatedVideoMemory as u64));
                 continue;
             }
         };
@@ -568,6 +584,7 @@ pub(super) fn make() -> Result<(), String> {
         let lacks = can.lacks();
         if !lacks.is_empty() {
             refused.push(format!("{name} does not have {}", lacks.join(", ")));
+            without.push((name, said.DedicatedVideoMemory as u64));
             continue;
         }
         if !can.in_place && !crawl::by_copies() {
@@ -604,6 +621,13 @@ pub(super) fn make() -> Result<(), String> {
             }
         };
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
+        if !refused.is_empty() {
+            tracing::warn!("PC renderer: {name} draws because what came before it cannot: {}", refused.join("; "));
+        }
+        if let Some(better) = passed_over(&without, said.DedicatedVideoMemory as u64) {
+            use clancy_native_core::i18n;
+            crate::panels::lasting_notice(i18n::format("notice.card.refused", &[&better]), i18n::format("notice.card.refused.text", &[&name]));
+        }
         renewed::drawn_with(said.VendorId, &name, driver, crate::panels::on_wine());
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
@@ -615,6 +639,7 @@ pub(super) fn make() -> Result<(), String> {
         if let Some(kind) = *INTEL.get_or_init(|| Intel::of(said.VendorId, said.DeviceId).filter(|_| !crate::panels::on_wine())) {
             tracing::info!("PC renderer: one of Intel's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
+        NVIDIA.get_or_init(|| said.VendorId == driver_profile::NVIDIA);
         if *BLACKWELL.get_or_init(|| said.VendorId == 0x10DE && super::mfg::classify_adapter_description(&name) == super::mfg::Arch::Blackwell) {
             tracing::info!("PC renderer: NVIDIA Blackwell (RTX 50) detected: glass pass aad44729dfb5ab59 left out by default (CLANCY_RTX50_SKIP_GLASS=0 keeps it)");
         }
@@ -637,6 +662,14 @@ pub(super) fn make() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stronger_card_that_cannot_draw_is_named() {
+        let refused = [("weak".to_owned(), 1 << 30), ("strong".to_owned(), 8 << 30), ("middle".to_owned(), 4 << 30)];
+        assert_eq!(passed_over(&refused, 2 << 30), Some("strong"));
+        assert_eq!(passed_over(&refused, 8 << 30), None);
+        assert_eq!(passed_over(&[], 0), None);
+    }
 
     #[test]
     fn intels_cards_are_told_apart() {

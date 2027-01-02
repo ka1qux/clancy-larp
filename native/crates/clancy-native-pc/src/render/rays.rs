@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -276,7 +276,15 @@ pub(super) struct Built {
     pub(super) sum: u64,
     /// Made smaller since.
     pub(super) small: bool,
+    /// It is one of instances: the only kind a program can send rays through.
+    pub(super) top: bool,
 }
+
+/// So much of the structures' addresses stays free of what takes the place of the engine's pieces: for the files', and for the smaller copies.
+const LEFT_TO_OTHERS: u64 = 448 << 20;
+/// A stretch of the engine's that is smaller keeps its pieces. (The console's smaller kind has 250 MiB, the other 700. Measured with a city loaded: some 120 MiB
+/// of memory less for all structures with the large one, and 50 more with the small one.)
+const WIDE: u64 = 512 << 20;
 
 /// Memory of one structure.
 #[derive(Clone, Copy, Debug, Default)]
@@ -284,6 +292,8 @@ struct Taken {
     len: u64,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
+    /// It lies among all others in place of a piece of the stretch that begins there ([`Rays::instead_of_piece`]), and goes with that at the latest.
+    instead: Option<u64>,
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
@@ -292,6 +302,8 @@ struct Taken {
     when: u64,
     /// It is one of instances.
     top: bool,
+    /// Since which frame there has been one of instances here without a break.
+    top_since: Option<u64>,
     /// The smaller one made of it ([`packed`]).
     copy: Option<packed::Copy>,
 }
@@ -404,6 +416,8 @@ pub(crate) struct Rays {
     fading: Mutex<Vec<(u64, u64, u64)>>,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
+    /// See [`Self::instead_of_piece`].
+    among: bool,
     /// Which new ones of files the engine takes into a frame.
     turns: Turns,
     /// Files' structures are made smaller ([`packed`]).
@@ -427,6 +441,8 @@ pub(crate) struct Rays {
     drops: Drops<ID3D12Resource>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
+    /// Told when a structure of instances is there no longer ([`super::views::Views::scenes_now`]). Called with no lock of ours held.
+    on_end: OnceLock<Box<dyn Fn() + Send + Sync>>,
     pub(super) counts: Counts,
 }
 
@@ -575,6 +591,7 @@ impl Rays {
             taken: Mutex::default(),
             fading: Mutex::default(),
             dealt: Mutex::default(),
+            among: super::stays_on("CLANCY_NATIVE_RAYS_AMONG"),
             turns: Turns::new(new_ones_wait()),
             packing,
             signature,
@@ -583,6 +600,7 @@ impl Rays {
             old: Mutex::default(),
             drops: Drops::new(super::stays_on("CLANCY_NATIVE_RAYS_DROP")),
             past: Mutex::default(),
+            on_end: OnceLock::new(),
             counts: Counts::default(),
         })
     }
@@ -701,6 +719,24 @@ impl Rays {
         Some(self.structures.va + at)
     }
 
+    /// Memory among all other structures in place of a piece of the engine's stretch: its address. While a place loads the engine has some 100 MiB of pieces
+    /// there, soon after 20 to 70. Those are left all over the blocks that were full once, each of which keeps its memory, and nobody else may lie between
+    /// them. Among all others they fill gaps, and others fill theirs. It is given back as any other, and with the stretch at the latest: the engine takes that
+    /// down only to make one of another size, whatever lies in it. Its own books of the stretch say then that all of it is free. They only tell it whether a
+    /// piece fits; how much it has at all it counts itself. `None`: the engine is to deal out a piece as ever. (Origin: NOTICE.md.)
+    pub(crate) fn instead_of_piece(&self, bytes: u64) -> Option<u64> {
+        // (The engine has nothing for nothing. And its stretch keeps all its addresses, so what comes instead must not take the last of the others'.)
+        if !self.among || bytes == 0 || self.structures.bytes().0 + bytes + LEFT_TO_OTHERS > SPAN {
+            return None;
+        }
+        let stretch = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).last().filter(|s| s.1 >= WIDE)?.0;
+        let at = self.structures.take(bytes).ok()?;
+        self.counts.taken.fetch_add(1, Relaxed);
+        self.notes("taken for a piece", at, bytes);
+        self.taken().insert(at, Taken { len: bytes, instead: Some(stretch), ..Default::default() });
+        Some(self.structures.va + at)
+    }
+
     /// The engine dealt out a piece of its stretch. `false`: there is no memory for it.
     pub(crate) fn piece(&self, address: u64, bytes: u64) -> bool {
         if !self.holds(address) || bytes == 0 {
@@ -713,18 +749,25 @@ impl Rays {
         }
         self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
-        // (What lay there and began elsewhere is overwritten soon. One that begins at the same place gets a new entry when it is built.)
-        self.fading().retain(|&(_, from, len)| {
-            let over = from != at && from < at + bytes && at < from + len;
-            if over {
-                self.places.put((from / ALIGN) as u32, NOWHERE);
-            }
-            !over
-        });
+        // (What lay there and began elsewhere is overwritten soon. One that begins at the same place gets a new entry when it is built. Where a smaller
+        // one was built since at the beginning of what lay there, and this piece lies behind it, the entry is that one's.)
+        {
+            let taken = self.taken();
+            self.fading().retain(|&(_, from, len)| {
+                let over = from != at && from < at + bytes && at < from + len;
+                if over && taken.get(&from).is_none_or(|t| t.built.is_none()) {
+                    self.places.put((from / ALIGN) as u32, NOWHERE);
+                }
+                !over
+            });
+        }
         let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
+            if t.top_since.is_some() {
+                self.a_top_ended();
+            }
         }
         true
     }
@@ -742,14 +785,21 @@ impl Rays {
         let gone = self.taken().remove(&at);
         if let Some(t) = gone {
             self.leaves(at, &t, now);
+            if t.top_since.is_some() {
+                self.a_top_ended();
+            }
             return !t.dealt;
         }
         let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
+            let left: Vec<_> = self.taken().extract_if(|a, t| (at..at + bytes).contains(a) || t.instead == Some(at)).collect();
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
             self.structures.leave_bare(at, bytes, now);
+            drop(stretches);
+            if left.iter().any(|(_, t)| t.top_since.is_some()) {
+                self.a_top_ended();
+            }
             return true;
         }
         // (A piece nobody told us of is the engine's own to give back.)
@@ -801,6 +851,24 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
+    /// Whether rays may go through the structure at this address in any list, those under way too: it is one of instances, and the card is through
+    /// with the first build of it. (Later ones go to the same place, in lists that wait for what reads it.)
+    pub(super) fn may_be_walked(&self, address: u64) -> bool {
+        let now = self.frame.load(Relaxed);
+        let since = |t: &Taken| t.built.filter(|b| b.top).and(t.top_since);
+        self.holds(address) && self.taken().get(&(address - self.structures.va)).and_then(since).is_some_and(|since| since + super::field::FRAMES <= now)
+    }
+
+    pub(super) fn on_end_of_a_top(&self, tell: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.on_end.set(tell);
+    }
+
+    fn a_top_ended(&self) {
+        if let Some(tell) = self.on_end.get() {
+            tell();
+        }
+    }
+
     /// A program is given the structure of instances at this address.
     pub(super) fn used(&self, address: u64) {
         if let Some(t) = self.taken().get(&address.wrapping_sub(self.structures.va)) {
@@ -843,6 +911,8 @@ impl Rays {
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
         t.built = Some(built);
+        let ended = !built.top && t.top_since.is_some();
+        t.top_since = if built.top { t.top_since.or(Some(now)) } else { None };
         // (A copy on its way is of what lay here before.)
         if let Some(old) = t.copy.take() {
             self.leaves_copy(old, now);
@@ -852,6 +922,10 @@ impl Rays {
         // (That list says what an instance may name. A structure of instances is none of that, and only those vary: where one lies in the place of a
         // structure given back that some instance still names, the card's builder must not get it.)
         self.places.put((at / ALIGN) as u32, if varies { NOWHERE } else { place.unwrap_or(UNKEPT) });
+        drop(taken);
+        if ended {
+            self.a_top_ended();
+        }
         place.unwrap_or(NOWHERE)
     }
 
@@ -958,17 +1032,18 @@ impl Rays {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
+        let (mut alive, mut pieces, mut instead, mut built) = (0u64, 0u64, 0u64, 0u64);
         for t in self.taken().values() {
             alive += 1;
             pieces += if t.dealt { t.len } else { 0 };
+            instead += if t.instead.is_some() { t.len } else { 0 };
             built += u64::from(t.built.is_some());
         }
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
-             {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
+             {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB and {} among all others in place of such, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
              {} times a new one of files waited for room, at most {} in a frame; {} MiB of structures and {} of triangles given back and waiting their frames; \
@@ -984,6 +1059,7 @@ impl Rays {
             n(&c.triangles),
             pieces >> 20,
             stretch >> 20,
+            instead >> 20,
             taken >> 20,
             memory >> 20,
             kept >> 20,

@@ -49,7 +49,7 @@ impl Opt {
 
     /// Whether the player's choice waits: on AMD's cards the engine's own Low stays for the lamps' shadows by rays. Above it the engine takes them out of
     /// the shadow maps and into programs no console runs, and there the lamps of a whole street cast no shadow at all (seen on an RX 7800 XT, reported
-    /// from an RX 9070), and cards were lost in them. The environment variable goes through, for a trial. (Origin: NOTICE.md.)
+    /// from an RX 9070), and cards were lost in them. The environment variable (`CLANCY_RT_LOCAL_SHADOWS`) goes through, for a trial. (Origin: NOTICE.md.)
     fn held_low(&self) -> bool {
         self.def.key == LAMPS_BY_RAYS && self.env.is_none() && crate::render::card_is_radeon() && self.value().is_some_and(|v| v > 0.0)
     }
@@ -124,6 +124,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
     let text = text.trim();
     let word = text.to_ascii_lowercase();
     match of.target {
+        Target::Field { .. } if of.key == LAMPS_BY_RAYS => choice(of, text).flatten().map(|i| of.choices[i].value),
         // (Any rate, not only those of the menus.)
         Target::Field { .. } => text.parse::<u32>().ok().filter(|n| (1..=1000).contains(n)).map(f64::from),
         Target::DrawScale => part(text, 0.2, 1.5),
@@ -527,7 +528,11 @@ fn tell(o: &Opt) {
         Target::DlssPreset => crate::render::dlss::ask_model(value.map(|v| v as u32)),
         Target::RrPreset => crate::render::rr::ask_model(value.map_or(0, |v| v as u32)),
         Target::RrRaw => crate::render::rr::ask_raw(value == Some(1.0)),
+        Target::RrRawShadows => crate::render::rr::shadows::ask(value),
+        Target::PathTracing => crate::render::pt::ask(value == Some(1.0)),
         Target::Fsr4Int8 => crate::render::fsr::ask_own(value == Some(1.0)),
+        Target::FineHair => crate::render::hair::ask(value.unwrap_or(0.0) as f32),
+        Target::WholeDetails => crate::render::whole::ask(value == Some(1.0)),
         Target::ReflectionSparkles => crate::render::sparkles::ask(value == Some(1.0)),
         Target::FastMenus => crate::render::frames::set_menus_fast(value == Some(1.0)),
         Target::FullReflections => crate::engine::full_reflections::set(value == Some(1.0)),
@@ -682,6 +687,21 @@ pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
 /// An option gets another value until the game ends, as the file would name it. (For scenes.)
 pub(crate) fn try_out(key: &str, value: &str) -> Result<(), String> {
     take(key, named(key, value)?).map(|_| ())
+}
+
+/// The same by its number, as [`picked`] said it.
+pub(crate) fn try_pick(key: &str, pick: Option<usize>) -> Result<(), String> {
+    take(key, pick).map(|_| ())
+}
+
+/// What the player has chosen for an option (none: its default). An error: nobody can choose for it now.
+pub(crate) fn picked(key: &str) -> Result<Option<usize>, String> {
+    let guard = state();
+    let o = guard.as_ref().and_then(|s| s.opts.iter().find(|o| o.def.key == key)).ok_or("there is no such setting")?;
+    match o.def.env.filter(|_| o.env.is_some()) {
+        Some(by) => Err(format!("{by} in the environment says it")),
+        None => Ok(o.pick),
+    }
 }
 
 /// The choice of an option that the file would name so (none: its default).
@@ -1281,6 +1301,8 @@ mod tests {
         crate::render::card_for_test(true);
         assert_eq!((asked(high), asked("[picture]\nrt_local_shadows = low\n"), asked("")), (None, Some(0.0), None));
         // (A trial's goes through.)
+        let row = setting(LAMPS_BY_RAYS);
+        assert_eq!((row.env, meant(row, "high"), meant(row, "low")), (Some("CLANCY_RT_LOCAL_SHADOWS"), Some(2.0), Some(0.0)));
         let mut all = opts(high);
         opt(&mut all, LAMPS_BY_RAYS).env = Some(3.0);
         assert_eq!(opt(&mut all, LAMPS_BY_RAYS).for_engine(true), Some(3.0));

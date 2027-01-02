@@ -232,6 +232,11 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_KEYDOWN && wparam == IN_THE_MAKING {
         return open();
     }
+    // (The middle button of the mouse and those at its side may have been given what these keys do. They come as no key.)
+    if let Some((vk, down)) = mnk::spare_button(message, wparam) {
+        let asked = !mnk::capturing_rebind() && is_one_of_ours(vk);
+        return asked && self::message(if down { WM_KEYDOWN } else { WM_KEYUP }, vk, 0);
+    }
     let again = lparam & STILL_DOWN != 0;
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     let is_menu = mnk::is_menu_key(wparam);
@@ -307,6 +312,12 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether the key opens the menu, shows something of ours or takes a picture.
+fn is_one_of_ours(vk: usize) -> bool {
+    let ours = [mnk::hotkey_limits(), mnk::hotkey_overlay(), mnk::hotkey_fps(), mnk::hotkey_overlay_more()];
+    vk != 0 && (ours.iter().any(|&key| usize::from(key) == vk) || mnk::is_menu_key(vk) || screenshot::is_key(vk))
 }
 
 /// Words the player's input method has finished, for the box that takes text.
@@ -597,7 +608,15 @@ impl Panels {
         if !self.keys.is_empty() || new != 0 || by_pad {
             f1::from_pad(self.keys.is_empty());
         }
+        // (What is compared gets the player's own value back before the menu reads it.)
+        let aside = held & f1::TOGGLE != 0 && crate::compare::runs();
+        if aside {
+            crate::compare::aside(true);
+        }
         OPEN.store(f1::input_with_state(held, pads.buttons, &self.keys), Relaxed);
+        if aside {
+            crate::compare::aside(false);
+        }
         let typing = f1::takes_text();
         if std::mem::replace(&mut self.typing, typing) != typing {
             crate::system::window::takes_text(typing);

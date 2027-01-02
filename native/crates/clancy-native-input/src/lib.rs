@@ -21,6 +21,7 @@ pub mod flight;
 mod frame;
 mod generic;
 mod endpoint;
+mod hands;
 mod haptics;
 mod sony_gyro;
 mod speaker;
@@ -284,6 +285,11 @@ pub fn paused() -> bool {
 pub fn photo_mode() -> bool {
     // SAFETY: the program this library was installed in.
     HOST.get().is_some_and(|host| unsafe { mouselook::photo_mode(host.image.base()) })
+}
+
+/// The title's screen that is there in place of the world, if any: the map, a menu, a modal; `None` in the world (the weapon wheel included).
+pub fn menu_or_paused() -> Option<&'static str> {
+    mouselook::menu_or_paused()
 }
 
 /// Whether somebody presses something this very moment, whatever the frames do. (While they go on, [`untouched_for`] says it.)

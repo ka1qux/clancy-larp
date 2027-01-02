@@ -390,6 +390,10 @@ switches are those of today).
 `crates/clancy-native-pc/src/scene/camera.rs`:
 - Ported from PengVIn, GPL-3, crates/pengvin-loader/src/route/flight.rs (its camera flight), cut to a camera that stands still.
 
+`crates/clancy-native-pc/src/scene/ride.rs` and the natives it calls (a ride at one speed in a car of the title's, which the trainer's spawn makes):
+- After WingVIn by wingvindev (Radicle `rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho`, GPL-3.0-or-later; `8c886d3b`: `crates/pengvin-runtime/src/route/{downtown,rush_hour}.rs`,
+  `native_catalog.rs`), from PengVIn: that a car is moved by its velocity and never by its coordinates.
+
 `crates/clancy-native-pc/src/scene/go.rs`:
 - Ported from PengVIn, GPL-3, crates/pengvin-loader/src/route/tour.rs (its `Machine`, cut to what a scene's `go` uses: no spin, no aim, no weapon wheel, no route checkpoints).
 
@@ -796,6 +800,7 @@ switches are those of today).
 
 `pack/crates/clancy-native-shader/src/emit/bitcode/opt/more.rs` (`kills_by_depth`), `pack/crates/clancy-native-pack/src/lib.rs` (`BY_DEPTH`, `is_rdna3`), and `crates/clancy-native-pc/src/render/by_depth.rs` (replacing `discard` with depth-0 rejection for mesh+pixel draws on AMD RX 7000 / RDNA 3 cards, by default for the programs players' cards stopped in):
 - From VIctory Bogdy V3.4 / V3.4.1 (GPL-3.0-or-later; `545b6df`, `b7ba3a7`), after quiet_orbit and DominickDuh.
+- Two more programs of its list (`74d01663`, `edd1598d`): from Mandy by underlight3d (GPL-3.0-or-later; `03a479788`).
 
 `crates/clancy-native-pc/src/render/asleep.rs`, `textures.rs`, `views.rs`, `transfer.rs` (copying stale render targets to system RAM and evicting them from VRAM on small cards under pressure) and Intel Arc Resizable BAR warning in the launcher:
 - From Mandy by OreoFR (GPL-3.0-or-later; `4608200e9`, `d8a2f3bd5`, `1293c667f`, `f5e66c1cd`).
@@ -872,8 +877,8 @@ switches are those of today).
 - From Mandy by OreoFR (GPL-3.0-or-later; `5de450f92`, `b59ebd0b9`, `bf9cc3889`, `fc29ba4b7`); the output in 16 bits eight samples at a time after VODKA by skuza (GPL-3.0-or-later; `fcffdc1`).
 
 
-`pack/crates/clancy-native-shader/src/emit/by_hash.rs` (`CABLES`: a power cable keeps all of its pixels) and `by_hash/code.rs` ("the overhead cables' sun shadows"), with their tests:
-- From Mandy by OreoFR (GPL-3.0-or-later; `f6e329b8f`, `4fc9fdc39`); the noise that takes a thin cable's pixels away after WingVIn 0.1.17 (`246e034a`, GPL-3.0-or-later).
+`pack/crates/clancy-native-shader/src/emit/by_hash.rs` (`CABLES`, `CABLE_WIDTHS`: a power cable without the noise, thinner the farther it is) and `by_hash/code.rs` ("the overhead cables' sun shadows"), with their tests:
+- From Mandy by OreoFR (GPL-3.0-or-later; `f6e329b8f`, `4fc9fdc39`); the noise that takes a thin cable's pixels away after WingVIn 0.1.17 (`246e034a`, GPL-3.0-or-later); the distance from the middle in its place, after WingVIn 0.1.23 (`1298c470`, GPL-3.0-or-later), written anew for the Series program.
 
 
 `crates/clancy-native-pc/src/render/behind.rs` and its row in F10 (frame limit in the background), `src/screenshot.rs` (the names of screenshots) and `src/panels/overlay/look.rs` (`End`: the figures in the middle), with their texts:
@@ -978,9 +983,165 @@ group by the thread it holds):
 `crates/clancy-native-pc/src/settings/mod.rs` (`held_low`: the lamps' shadows by rays stay at Low on cards of AMD):
 - After yotikz by Kosko4578 (GPL-3.0; `4d730eb`).
 
+`pack/crates/clancy-native-shader/src/emit/by_hash.rs` (`LAMP_BYTES`: the two programs of the lamps' shadows from the screen alone give the lighting a
+plain share of the light):
+- After yotikz by Kosko4578 (GPL-3.0-or-later; `4d730eb`), in the byte of `shadow_atlas_byte.hlsli` and for the lighting's atlas alone.
+
 
 The pad of Sony's that is pressed takes over, a Bluetooth one rumbles without the sound in its grips, the mouse is taken back from an overlay
 (`clancy-native-input`), a chosen card or screen `#2` is read again (`settings/file.rs`), a window's missing buffers are made anew (`render/screen.rs`),
 what was saved goes to disk when Windows shuts down (`system/window.rs`), AltGr as a key (`panels/f1/menu.rs`):
 - From Mandy by OreoFR (GPL-3.0-or-later; `175b08e68`, `de96b8bf1`, `9c9ac15e3`, `eecca0854`, `d149c62a4`, `cbe382f9c`, `0e7e2f8d3`); the mouse after
   Vodka (GPL-3.0-or-later; `ff08ad6`, `e9debac`).
+`crates/clancy-native-pc/src/render/pt.rs`, `src/render/pt/`, `src/render/views/lines.rs`, `src/engine/path_tracing.rs`, `src/engine/path_tracing/`, and `shaders/pt/` (path tracing: the sun's shadows,
+contact shadows with a bounce of light, and how far mirrored light went):
+
+- From recompdev/tequila (GPL-3.0-or-later; `156812b6f3e60a0e2d64b6d2520353837cd9ad59`: `native/crates/tequila-pc/src/render/pt`, `shaders/pt`, `src/engine/pt`, `src/engine/pt_plants.rs`), which has it
+  from larp-more-better v0.9.0 (GPL-3.0-or-later), adapted to this renderer.
+
+`pack/crates/clancy-native-shader/src/emit/corners.rs` (the corners of four mesh programs held within what a card can clip):
+- After Mandy by OreoFR (GPL-3.0-or-later; `70078a3b4`, by underlight3d, who measured the lost software card), for the programs Radeon cards stopped at too.
+
+`crates/clancy-native-pc/src/render/textures.rs` (`Tex::still`: Ray Reconstruction takes no texture the game let go):
+- After Darner (GPL-3.0-or-later; `fdfb78aa`) and recompdev/tequila (GPL-3.0-or-later; `92369937`, by Ranyery Coutinho, with its test).
+
+`crates/clancy-native-pc/src/system/ending.rs` (`STOOD_STILL`: three more places where the game ends itself after standing still):
+- After Darner (GPL-3.0-or-later; `35ce526b`).
+
+`crates/clancy-native-pc/src/compare.rs`, `compare_clock.rs`, `idle_camera.rs`, and their parts of `rows.rs`, `settings/mod.rs` (`picked`, `try_pick`), `render/frames.rs`, `scene/mod.rs` and
+`system/window.rs` (one option goes on and off by itself and its cost is said; `aside` and the texts of the notices are written here):
+- From TrustNo1/Darner (GPL-3.0-or-later; `daf2a591`, `9d3f6d30`, `ef7b096a`; the keeper of the idle camera `64f5c6ac`, `e0704381`).
+
+
+`crates/clancy-native-pc/src/system/cores.rs` (`fast`: the fast cores of a processor that has slow ones too):
+- From TrustNo1/Darner (GPL-3.0-or-later; `9253c205`).
+
+`crates/clancy-native-pc/src/render/rays.rs`, `structures.rs` (rays never go through a structure of triangles; a smaller structure keeps its entry),
+`panels/overlay/temps.rs` (`crawls`: a card whose way to the PC is at the slowest speed):
+- From TrustNo1/Darner (GPL-3.0-or-later; `e4550527` after an audit by StayPRO, `3acef673` by Baphomet's agent, `7d0aec5d`).
+
+`pack/shaders/replace` (twelve programs without a table that was written and never read; `6d7fe7745ab9c6d8`: a vertex in one load):
+- From TrustNo1/Darner (GPL-3.0-or-later; `2769db70`, `9d465339`, by klm92).
+
+`crates/clancy-native-pc/src/engine/weather_tint.rs` (the yellow of sunny days can be made weaker), `render/card.rs` (`passed_over`), with their texts:
+- From TrustNo1/Darner (GPL-3.0-or-later; `67e872ad`, `88c22a42`, found and measured by Baphomet's agent; `2d182c00`).
+
+`crates/clancy-native-pc/src/engine/lost_reaction.rs` (a reaction for somebody who cannot have one is thrown away), `trainer/mod.rs` (`clear_wanted`):
+- From TrustNo1/Darner (GPL-3.0-or-later; `16d20f43`, `ccc2003d`).
+
+`crates/clancy-native-pc/src/render/fsr_generated.rs` (`Rim`), `shaders/earlier_depth.hlsl` and `shaders/rim_measure.hlsl`, `rim_solve.hlsl`, `rim_lay.hlsl` (FSR's generated pictures: no trail of a car's shadow,
+and no frame of light at the sides from the vignette):
+
+- From TrustNo1/Darner, by Avngr001 (GPL-3.0-or-later; PR #1456: `5339114f`, `d225b97b`, `7f1acdfc`, `a29fa2df`, `1900765c`, merged in `0139e5cb`).
+
+
+`crates/clancy-native-pc/src/render/markers.rs`, `shaders/markers.hlsl`, and `on_its_way` in `shaders/screen.hlsl` (the interface's signs that go with the world are on their way in generated pictures):
+
+- From TrustNo1/Darner, by Avngr001 (GPL-3.0-or-later; PR #1462: `a324549b`, `f2dfbb30`, merged in `b984fef9`; the log's line: `eca30a6d`).
+
+`crates/clancy-native-pc/src/render/rr/filters.rs` (`Read`, `glass_rays`) and `crates/clancy-native-game/src/lib.rs` (`ReadValue`, `glass_rays`): no ray of glass is left out:
+- From TrustNo1/Darner, by trustno1-coder (GPL-3.0-or-later; `a89d4bf3`).
+
+`crates/clancy-native-pc/shaders/rr_energy.hlsl` (`keep`: no endless sample stays where nothing is weighed):
+- After recompdev/tequila (GPL-3.0-or-later; `afdac31b`).
+
+`crates/clancy-native-pc/src/render/rr/shadows.rs` and `pack/shaders/replace/raw/` (the sun's and the lamps' shadows raw to Ray Reconstruction), with their parts of `render/recorder.rs`,
+`render/programs.rs` and `pack/crates/clancy-native-pack/build.rs`:
+- From recompdev/tequila (GPL-3.0-or-later; `9d4ca6ac`, `a7338909`, `1f10b307`: `native/crates/tequila-pc/src/render/raw_shadows.rs` and its programs), which has it from NEAT v0.2.0 by clemthohere
+  (GPL-3.0-or-later), adapted to this renderer. In the programs, the vector loads and kept shifts of `shadow_rays.hlsli` are by ZerefDragnee1l (larpcity/larp #3765) and the ballots before branches by
+  Hoernchen (larpcity/larp #3958), both by way of recompdev/tequila.
+
+`crates/clancy-native-pc/src/render/space.rs` (`with_what_it_touches`: what lies over the end of 64 KiB of the game's memory stays in one block):
+- After Mandy by OreoFR (GPL-3.0-or-later; `faaaa52de`), which has the cause and the test from hustler-amd by grumpyOrange (GPL-3.0-or-later; `eb4c78d`).
+
+`crates/clancy-native-pc/src/system/streams.rs` (`done`: reads added to a stream that is through are not thrown away):
+- After Mandy by OreoFR (GPL-3.0-or-later; `098fd181e`), which follows vodka-continued by Sinkleberg (GPL-3.0-or-later; `8ae467a1`).
+
+`crates/clancy-native-loader/src/title_faults.rs` (`still`: what is gone as it is asked how fast it moves stands still):
+- After Mandy by OreoFR (GPL-3.0-or-later; `f5542f61d`), which has from recompdev/tequila by napfkuchen1 (GPL-3.0-or-later; `39c5a145`) that the last look for the ground under a wheel is not tested.
+
+`crates/clancy-native-pc/src/engine/half_done.rs` (a list of parts has its count once its records are there; a frame that is begun is not reset):
+- After Mandy by OreoFR (GPL-3.0-or-later; `5d5b8ceff`), which has what goes wrong and the bytes from EngineHook 3.5.1 by the EngineHook authors (GPL-3.0-or-later; `d6218c2`).
+
+`crates/clancy-native-pc/src/engine/pool_room.rs` (the pools of jobs have four times as many places; the table of all models, what some have beside them and those of weapons have more):
+- After Mandy by OreoFR (GPL-3.0-or-later; `e5a912375`, `b1dc075bb`, `6bd6e789a`, `4c302a66c`); the jobs by way of recompdev/tequila (GPL-3.0-or-later; `eb283cfa`), which adapts
+  Darner by trustno1-coder (GPL-3.0-or-later; `284e2daf`).
+
+`crates/clancy-native-pc/src/render/limit.rs` (`ordinary_has_for_asleep`: old pictures leave a full card on a PC with 16 GB too):
+- After Mandy by OreoFR (GPL-3.0-or-later; `ea078ad03`), which has the sixteenth from Suspect 3.3.0 by DKSus17 (GPL-3.0-or-later; `12b1eae`).
+
+`crates/clancy-native-pc/src/engine/early_lists.rs` (finished lists go to the card before the render thread waits for a job):
+- After Mandy by OreoFR (GPL-3.0-or-later; `ca3010dab`), which has the code from recompdev/tequila (GPL-3.0-or-later; `6c821b9a`), and that from
+  LarpSandwich Native by MochaMishu (GPL-3.0-or-later).
+
+`crates/clancy-native-pc/src/render/written.rs` (`LIGHTS`: of the list of lights only what was written is copied):
+- After Mandy by OreoFR (GPL-3.0-or-later; `1aade9efa`).
+
+`crates/clancy-native-pc/src/render/recorder.rs` (`tables_ahead`: the objects a table names are asked for together):
+- After Mandy by OreoFR (GPL-3.0-or-later; `52255813d`), which has it from recompdev/tequila (GPL-3.0-or-later; `7e6f26e9`).
+
+`crates/clancy-native-pc/src/engine/ray_rows.rs` (what a structure of instances is built from is written a row at once):
+- After Mandy by OreoFR (GPL-3.0-or-later; `e3f9e431f`), which has it from recompdev/tequila (GPL-3.0-or-later; `13c014dc`), and that the rows from
+  EngineHook 3.2.0 by the EngineHook authors (GPL-3.0-or-later; `95b4ef9`).
+
+`crates/clancy-native-pc/src/render/space.rs` (`Taken` and `reserve_for`: the reserve of memory for buffers follows what single frames take):
+- After Mandy (GPL-3.0-or-later; `b9964a4ee`, underlight3d).
+
+`crates/clancy-native-pc/src/engine/shorter/` (four loops of the engine's jobs in fewer steps):
+- After Mandy by OreoFR (GPL-3.0-or-later; `1e38b29ea`), which has the code put into the engine's from recompdev/tequila (GPL-3.0-or-later; `0e589b03`,
+  `273698aa`, `aa3649cf`).
+
+`crates/clancy-native-pc/src/render/before_input.rs`, its tests in `render/pace.rs` (a limit of frames a second is waited for before the input is read):
+- After Mandy by OreoFR (GPL-3.0-or-later; `d82885dd1`), which has it from recompdev/tequila by thefrizzynero (GPL-3.0-or-later; `59c9a124`); that names EngineHook
+  by SavageCore (`d20f72b`) and EngineHook-Revamped by Volteone (`8246067`), both GPL-3.0-or-later.
+
+`crates/clancy-native-pc/src/engine/ray_gather/` (what rays may hit is gathered by two threads):
+- After Mandy by OreoFR (GPL-3.0-or-later; `03bbe3b92`), which has it from recompdev/tequila (GPL-3.0-or-later; `7f03634a`), and the walk from EngineHook 3.2.0 by the
+  EngineHook authors (GPL-3.0-or-later; `95b4ef9`, `dfd0ad8`).
+
+`crates/clancy-native-pc/src/engine/scripts/` (mistakes of the game's scripts put right, and their waits at every frame rate):
+- After EngineHook 3.5.1 by the EngineHook authors (GPL-3.0-or-later; `9c2af4a`, `dfd0ad8`), which has the places, the bytes and the rules of the clock.
+
+`crates/clancy-native-pc/src/engine/not_there.rs`, `save_wait.rs` (what the game uses without asking whether it is there; how long a save waits), and the wait behind
+the sums of the exposure in `render/recorder.rs`:
+- After EngineHook 3.5.1 by the EngineHook authors (GPL-3.0-or-later; `dfd0ad8`), which names who found them: Shiraz (the part, the reset, the one who leaves and
+  the exposure), Kelvaroq in Suspect 2.3.0 by way of Visix (the model), and Beer by way of Visix (the save), all GPL-3.0.
+
+`crates/clancy-native-pc/src/render/whole.rs` (levels of detail that change in one step) and, in `render/hair.rs`, narrow strands of a chosen width with FSR too:
+- After PengVIn 0.3.4 (GPL-3.0-or-later; `058be65`), whose hair is adapted from LarpSandwich Native (`c7ed371`).
+`crates/clancy-native-pc/src/render/rayregen.rs`, `shaders/rayregen_prep.hlsl` and `shaders/rayregen_put.hlsl` (AMD's Ray Regeneration in the place of the
+engine's own filters for traced reflections):
+
+- From Revive by VictoryX-dev (`github.com/VictoryX-dev/Revive`, GPL-3.0-or-later; `aadd725cf287f29267f594364b81dfd79c24ad94`,
+  `f239d24a344bea5ce20b23049358b2514f115104`: `runtime/crates/vx-gpu/src/draw/denoise_hook.rs`, `src/native_denoiser/ffx_pass.rs`): that the library gets the samples
+  and how far their rays went as one signal of indirect specular light, which of the engine's textures those are, and which surfaces take them. Written anew for
+  this renderer, behind the engine's filters and not instead of them.
+- From Mandy by OreoFR (GPL-3.0-or-later; `3c500cce1`): when the library begins anew, the context made by a thread of its own, the question for memory and for
+  Windows 11, and a change of distance that does not hide what was covered.
+
+`crates/clancy-native-pc/src/engine/car_kit.rs`, `engine/lock_minigame.rs`, `engine/wheel_turn.rs`, the places `cleared` and `list` in
+`crates/clancy-native-loader/src/title_faults.rs`, and `crates/clancy-native-input/src/hands.rs` (a kit of parts that is not there; the lock minigame that closes
+itself; rims told to turn backward; parts that were cleared and a list without memory; screens that want a stick or a trigger by degrees):
+- After WingVIn 0.1.23 by wingvindev (Radicle `rad:z3LpR11DDTA6XyYrPfBAXGt4DGCho`, GPL-3.0-or-later; `1298c470`: `crates/pengvin-game/src/vehicle_guards.rs`,
+  `title_guards.rs`, `key_minigame.rs`, `wheel_turn.rs`, `crates/rico/src/keyboard_events/{hands,gym}.rs`), written anew for the Series program. It names where it has them from:
+  the kit's search was found by Gtahub 42's reader of crash files and came by way of Kelvaroq-Resurrectum 0.4.0 (GPL-3.0-or-later); the cleared parts and the list are
+  from VIctory Bogdy 3.1.1 (`titleguards.rs`, `poolfull.rs`, GPL-3.0) by way of KittenSX 0.0.11 (GPL-3.0-or-later); which screen is which, and most of its feel, is from
+  JF PC Native Controls (GPL-3.0).
+
+`crates/clancy-native-pc/src/engine/driving_textures.rs` and `engine/texture_wait.rs` (textures keep their detail at speed while the card has room; how far they are
+behind what is wanted, for the log):
+- After WingVIn 0.1.23 by wingvindev (GPL-3.0-or-later; `1298c470`: `crates/pengvin-game/src/mips/{residency,hold,pace}.rs`), which found what the game's rule for a
+  fast ride does to textures in use, and has the places. When there is room is Clancy's own.
+
+`crates/clancy-native-pc/src/render/taken_in.rs`, and `in_use` and `set_once` in `render/pipelines.rs` (what the driver leaves to whoever sets a pipeline):
+- After Mandy by OreoFR (GPL-3.0-or-later; `61f2604dd`).
+
+`crates/clancy-native-pc/src/render/limit.rs` (`Front`: a card's limit behind another window):
+- After Mandy by OreoFR (GPL-3.0-or-later; `e7f2435d1`), which has it from recompdev/tequila by MagdalenaBaie (GPL-3.0-or-later; `8b53a4ae`).
+
+`crates/clancy-native-pc/src/render/rays.rs` (`instead_of_piece`: the engine's own ray structures lie among all others):
+- After Mandy by OreoFR (GPL-3.0-or-later; `f0ca89967`), which has it from recompdev/tequila (GPL-3.0-or-later; `13c014dc`, `render/rays/bvh_mem_eh.rs`), and that from
+  EngineHook by the EngineHook authors (GPL-3.0-or-later; `dfd0ad8`).
+
+`crates/clancy-native-pc/src/system/stays.rs`, and the counts of it in `system/streamed.rs` (more of what was streamed stays on a PC with much memory):
+- After Mandy by OreoFR (GPL-3.0-or-later; `bbd6b0c56`), which has the line between PCs from recompdev/tequila (GPL-3.0-or-later; `11402730`).

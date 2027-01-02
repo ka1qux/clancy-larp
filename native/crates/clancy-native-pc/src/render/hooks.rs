@@ -82,7 +82,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) const PARTS: usize = 35;
+    pub(super) const PARTS: usize = 36;
 
     /// The parts for this frame. `begins`: the lines are due again; what is left of the last ones comes before them then.
     pub(super) fn parts(&self, begins: bool, spread: bool) -> impl Iterator<Item = usize> + use<> {
@@ -165,6 +165,18 @@ pub(super) fn kept() -> Option<[u64; 2]> {
 /// Rays are traced through structures of ours.
 pub(super) fn rays() -> bool {
     STATE.get().is_some_and(|s| s.r.rays.on())
+}
+
+/// The place of a persistent record of the engine's.
+pub(super) fn place_of(record: u64) -> Option<u32> {
+    STATE.get()?.place(record as usize)
+}
+
+/// The address of the structure for rays that a persistent record shows, as the record has it.
+pub(super) fn structure(record: u64) -> Option<u64> {
+    place_of(record)?;
+    // SAFETY: one of the engine's records.
+    super::records::structure_of(&unsafe { get(record as usize) })
 }
 
 pub(super) fn draws(object: usize) -> bool {
@@ -946,15 +958,15 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     result
 }
 
-/// The engine's unlock takes the lock alone. Ours is told as well where it was called from, and what its caller has in rbx (`written.rs`).
+/// The engine's unlock takes the lock alone. Ours is told as well where it was called from, and what its caller has in rbx and rsi (`written.rs`).
 #[unsafe(naked)]
 extern "system" fn unlocked(lock: usize) -> u64 {
-    core::arch::naked_asm!("mov rdx, [rsp]", "mov r8, rbx", "jmp {to}", to = sym unlocked_from)
+    core::arch::naked_asm!("mov rdx, [rsp]", "mov r8, rbx", "mov r9, rsi", "jmp {to}", to = sym unlocked_from)
 }
 
-extern "system" fn unlocked_from(lock: usize, back: usize, rbx: usize) -> u64 {
+extern "system" fn unlocked_from(lock: usize, back: usize, rbx: usize, rsi: usize) -> u64 {
     // SAFETY: the engine's lock, still open; the title lies where it is.
-    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, rbx)) });
+    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, [rbx, rsi])) });
     original!(O_UNLOCK, fn(usize) -> u64, lock)
 }
 
@@ -1062,6 +1074,9 @@ extern "system" fn frame_ends() -> u64 {
             s.beds.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
+        if super::pt::is_there() {
+            super::pt::frame(&s.r);
+        }
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
         super::lead::ended();
@@ -1142,7 +1157,10 @@ impl State {
             18 => other(crate::system::others()),
             19 => other(crate::engine::order::line()),
             20 => other(crate::engine::bones::line()),
-            21 => other(crate::engine::object_room::line()),
+            21 => {
+                other(crate::engine::object_room::line());
+                other(super::taken_in::line());
+            }
             22 => other(super::reflex::line()),
             23 => other(super::antilag::line()),
             24 => other(super::lead::line()),
@@ -1154,8 +1172,9 @@ impl State {
             30 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             31 => self.say_unsaid(),
             32 => super::strangers::watch(),
+            33 => super::recorder::painted::line().into_iter().for_each(ours),
             // (Libraries of drivers and overlays load long after the start.)
-            33 => {
+            34 => {
                 if let Some(who) = clancy_native_loader::take_back_the_reports() {
                     tracing::info!("crashes were reported to {who}: they are written to crashes.log again");
                 }

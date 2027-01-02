@@ -377,6 +377,7 @@ pub(crate) mod tests {
         pub roots: [Vec<u8>; 3],
         pub indexed: Vec<[u32; 5]>,
         pub halves: Vec<[u32; 2]>,
+        pub constant_reads: Vec<[u32; 4]>,
         pub slot_views: Vec<[u32; 2]>,
         pub cbvs: Vec<[u32; 3]>,
         pub raw_srvs: Vec<[u32; 4]>,
@@ -426,7 +427,7 @@ pub(crate) mod tests {
             rows(&mut out, &self.indexed);
             rows(&mut out, &self.halves);
             out.extend([1u32, 2, 3].iter().flat_map(|w| w.to_le_bytes()));
-            rows(&mut out, &[[9u32; 4], [8; 4]]);
+            rows(&mut out, &[&[[9u32; 4], [8; 4]], &self.constant_reads[..]].concat());
             rows(&mut out, &self.slot_views);
             rows(&mut out, &self.cbvs);
             rows(&mut out, &self.raw_srvs);

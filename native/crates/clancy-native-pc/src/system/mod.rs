@@ -24,6 +24,7 @@ mod saves;
 pub(crate) mod screens;
 mod services;
 mod skip;
+mod stays;
 mod store;
 mod streamed;
 mod streams;
@@ -152,6 +153,16 @@ unsafe fn take(what: &str, base: usize, rva: usize, entry: &[u8], ours: usize) -
     Ok(())
 }
 
+/// [`memory::install`], for a test of all changes together.
+///
+/// # Safety
+/// As there.
+#[cfg(test)]
+pub(crate) unsafe fn memory_for_tests(base: usize) -> Result<(), String> {
+    // SAFETY: by contract.
+    unsafe { memory::install(base) }
+}
+
 /// What the program asks others for and gets from us.
 fn ours(base: usize) -> Vec<Ours> {
     let lists = [
@@ -248,6 +259,7 @@ fn small_card_beside_others(bytes: u64) -> Option<u64> {
 
 /// The engine begins a frame: once a second what it aims to have follows the room on the card, if that has little memory.
 pub(crate) fn frame() {
+    stays::frame();
     streamed::follow();
 }
 

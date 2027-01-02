@@ -93,6 +93,15 @@ bool traced(uint word) {
     return word != 0xffffffffu && (word & 0xa0000000u) != 0xa0000000u;
 }
 
+// A point that keeps what the engine wrote: unless its sample is no number or endless, which would stay in the picture for good.
+void keep(uint2 at, uint2 size) {
+    if (any(at >= size))
+        return;
+    float3 c = samples[at].rgb;
+    if (!all(isfinite(c)))
+        lit[at] = packed(select(isfinite(c), max(c, 0.0), 0.0));
+}
+
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
     uint width, height;
@@ -162,6 +171,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
 
     // (Nothing traced here: the engine's stays.)
     if (tile_has_traced == 0u) {
+        keep(dtid.xy, uint2(width, height));
         return;
     }
 
@@ -216,14 +226,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     GroupMemoryBarrierWithGroupSync();
 
     // The mean of the second over the window, and the point's own sample by its weights.
-    if (!valid_params || dtid.x >= width || dtid.y >= height)
+    if (dtid.x >= width || dtid.y >= height)
         return;
+    if (!valid_params) {
+        keep(dtid.xy, uint2(width, height));
+        return;
+    }
     uint lx = gtid.x + 8u;
     uint ly = gtid.y + 8u;
     uint wx = gtid.x + 4u;
     uint wy = gtid.y + 4u;
     float2 yr0 = tile_yr[ly * 32u + lx];
     if (yr0.y < 0.0) {
+        keep(dtid.xy, uint2(width, height));
         return;
     }
     float y0 = yr0.x;

@@ -41,6 +41,8 @@ pub(crate) struct Program {
     pub(crate) alone: bool,
     /// Whether its draws wait for the ones before them ([`in_turn`]).
     pub(crate) in_turn: InTurn,
+    /// It paints on a character, and its constants are at this entry ([`super::recorder::painted`]).
+    pub(crate) paints: Option<u32>,
 }
 
 /// The mesh programs of the plants a car throws up in a field, and of the shadows lamps give to power cables.
@@ -100,12 +102,22 @@ fn raw_form(of: &Pipeline) -> Pipeline {
     Pipeline { compute: of.compute.map(super::pack::raw_of), ..of.clone() }
 }
 
+/// The same of a compute program by its hash.
+fn raw_shadow(hash: u64) -> Pipeline {
+    Pipeline { compute: Some(super::pack::raw_of(hash)), mesh: None, vertex: None, pixel: None, graphics: None }
+}
+
+/// So much longer a draw waits for a second try of what the driver did not come back from.
+const HELP: Duration = Duration::from_secs(20);
+
 type Known = (Arc<[u8]>, Option<Arc<Program>>);
 
 pub(crate) struct Programs {
     pub(crate) pipelines: Pipelines,
-    /// Whether a compute program has a raw form.
+    /// Whether a compute program has a raw form that goes by [`super::rr::raw`].
     has_raw: Box<dyn Fn(u64) -> bool + Send + Sync>,
+    /// The raw forms of the sun's and the lamps' shadows, by the program's own hash, if this run has them ([`super::rr::shadows`]).
+    shadows: Vec<(u64, Arc<Made>)>,
     describe: Describe,
     by_object: RwLock<Map<usize, Known>>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
@@ -161,12 +173,16 @@ fn some_of(made: impl Iterator<Item = bool>, most: usize) -> usize {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs { pipelines, has_raw: Box::new(|_| false), shadows: Vec::new(), describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
     }
 
     /// With the raw forms of `pack`.
     pub(crate) fn with_raw_of(self, pack: Arc<super::pack::Pack>) -> Programs {
-        Programs { has_raw: Box::new(move |hash| pack.has_raw(hash, super::desc::Stage::Compute)), ..self }
+        let shadows: Vec<_> = super::rr::shadows::wanted().into_iter().map(|hash| (hash, self.pipelines.prepare_next(&raw_shadow(hash), false))).collect();
+        // (The file is there for the shadows alone: the reflections stay as they are.)
+        let reflections = shadows.is_empty() || super::rr::raw_asked();
+        let has_raw = move |hash| reflections && !super::rr::shadows::is(hash) && pack.has_raw(hash, super::desc::Stage::Compute);
+        Programs { has_raw: Box::new(has_raw), shadows, ..self }
     }
 
     /// Writes down from now on what is drawn with.
@@ -247,7 +263,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), bounded: super::runaway::bounds(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(of.mesh), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), bounded: super::runaway::bounds(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(of.mesh), paints: super::recorder::painted::paints(&whole.plan), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -257,6 +273,20 @@ impl Programs {
         };
         self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
         program
+    }
+
+    /// The raw form of a program of the sun's or the lamps' shadows, if this run has it and the driver has made it. It stays for a while then.
+    pub(crate) fn shadow(&self, hash: u64) -> Option<&Arc<Made>> {
+        let (_, made) = self.shadows.iter().find(|s| s.0 == hash)?;
+        if self.pipelines.want(made) {
+            return Some(made);
+        }
+        match made.failed() {
+            Some(why) => self.say(why),
+            // (Its state may have gone while nobody wanted it.)
+            None => drop(self.pipelines.get(&raw_shadow(hash), false)),
+        }
+        None
     }
 
     /// The pipeline to draw with now. `None`: not yet, or never (counted), or the player wants none of it.
@@ -291,6 +321,7 @@ impl Programs {
         }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
         let _ = self.pipelines.get(&p.of, quad);
+        self.pipelines.help(made);
         if let Some(of) = made.stuck() {
             self.counts.late.fetch_add(1, Relaxed);
             self.say(&format!("{of}: the driver has been compiling it for more than half a minute; what it draws is left out until it is there"));
@@ -298,7 +329,12 @@ impl Programs {
         }
         let began = Instant::now();
         self.counts.standing.fetch_add(1, Relaxed);
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let mut there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        // What the engine draws once only, such as what its light is read from, is gone for good when it is left out: so the second try is waited for.
+        if !there && !self.wait.is_zero() && made.failed().is_none() {
+            self.pipelines.help(made);
+            there = made.being_helped() && made.wait(HELP).is_some();
+        }
         self.counts.standing.fetch_sub(1, Relaxed);
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
@@ -308,6 +344,12 @@ impl Programs {
             self.counts.late.fetch_add(1, Relaxed);
         }
         there.then_some(made)
+    }
+
+    /// Why pipelines will not draw.
+    #[cfg(test)]
+    pub(crate) fn why(&self) -> Vec<String> {
+        self.failed.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn say(&self, why: &str) {
