@@ -620,6 +620,15 @@ fn is_mask_of(width: u64, height: u32, volume: bool, format: windows::Win32::Gra
     !volume && width >= u64::from(render[0]) && height >= render[1] && matches!(format, DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT)
 }
 
+/// Whether a texture can be an FSR transparency/composition mask for a picture of this size.
+fn is_fsr_mask(tex: &super::textures::Tex, render: [u32; 2]) -> bool {
+    is_fsr_mask_of(tex.title.width, tex.title.height, tex.title.volume(), plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(tex.format as i32)), render)
+}
+
+fn is_fsr_mask_of(width: u64, height: u32, volume: bool, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, render: [u32; 2]) -> bool {
+    !volume && width >= u64::from(render[0]) && height >= render[1] && fsr::supports_format(format)
+}
+
 /// The mask of this picture, or none: the one of the picture before must not stay.
 fn tell_bias(f: &Feature, mask: Option<&super::textures::Tex>) {
     Map(f.params as *mut Params).resource(c"DLSS.Input.Bias.Current.Color.Mask", mask.map_or(std::ptr::null_mut(), |m| m.resource.as_raw()));
@@ -647,7 +656,16 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let old = asked.at.replace(Instant::now()).is_some_and(|at| too_old(at.elapsed()));
     let reset = reset || old;
     // (Nought where the engine has no such mask. Ray Reconstruction takes the first, for raw reflections.)
-    let masks = if asked.fsr.is_some() || (rr::on() && rr::raw()) { [0xD8, 0x108].map(|offset| renderer.textures.get(at(offset))) } else { [None, None] };
+    let masks = if asked.fsr.is_some() {
+        [
+            renderer.textures.get(at(0xD8)).filter(|m| is_mask(m, render)),
+            renderer.textures.get(at(0x108)).filter(|m| is_fsr_mask(m, render)),
+        ]
+    } else if rr::on() && rr::raw() {
+        [0xD8, 0x108].map(|offset| renderer.textures.get(at(offset)))
+    } else {
+        [None, None]
+    };
     let bias = if asked.fsr.is_none() && asked.xess.is_none() && bias_wanted() { renderer.textures.get(at(0xD8)).filter(|m| is_mask(m, render)) } else { None };
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
     let fits = |f: &Feature, model: u32| f.model == model && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure);
@@ -697,7 +715,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
-            let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)]);
+            let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)], true);
             let denoised = regen.as_ref().and_then(|(surfaces, view)| {
                 let color_tex = clean[0].as_ref().unwrap_or(&color.resource);
                 let vec_tex = clean[1].as_ref().unwrap_or(&vectors.resource);
@@ -746,7 +764,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let mut read: Vec<_> = [&color, &depth, &vectors].into_iter().chain(&exposure).collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
-            let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)]);
+            let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)], false);
             read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).for_each(|t| turn(list, t, Is::Home, Is::Read));
             let picture = xess::Picture {
                 flags: asked.flags,
@@ -789,7 +807,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             turn(list, between, Is::Home, Is::Written);
         }
         let most = [asked.most[0].max(render[0]), asked.most[1].max(render[1])];
-        let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)]);
+        let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)], false);
         let seen = [clean[0].as_ref().unwrap_or(&color.resource), clean[1].as_ref().unwrap_or(&vectors.resource)];
         // What both of its kinds are told; the answer of the library.
         let make = |f: &Feature, fresh: bool, picture: &ID3D12Resource| {
@@ -953,6 +971,20 @@ mod tests {
         assert!(is(1280, 720, false, DXGI_FORMAT_R8_UNORM) && is(1920, 1080, false, DXGI_FORMAT_R16_FLOAT));
         assert!(!is(1279, 720, false, DXGI_FORMAT_R8_UNORM) && !is(1280, 719, false, DXGI_FORMAT_R8_UNORM));
         assert!(!is(1280, 720, true, DXGI_FORMAT_R8_UNORM) && !is(1280, 720, false, DXGI_FORMAT_R8G8B8A8_UNORM));
+    }
+
+    #[test]
+    fn fsr_mask_requires_2d_render_size_and_supported_format() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let is = |w, h, volume, format| is_fsr_mask_of(w, h, volume, format, [1280, 720]);
+        assert!(is(1280, 720, false, DXGI_FORMAT_R8_UNORM));
+        assert!(is(1920, 1080, false, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(is(1280, 720, false, DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert!(!is(1279, 720, false, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is(1280, 719, false, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is(1280, 720, true, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is(1280, 720, false, DXGI_FORMAT_UNKNOWN));
+        assert!(!is(1280, 720, false, DXGI_FORMAT_BC1_UNORM));
     }
 
     #[test]

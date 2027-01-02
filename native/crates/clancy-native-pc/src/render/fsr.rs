@@ -475,6 +475,7 @@ impl Context {
         for (n, (named, texture)) in picture.textures.iter_mut().zip(textures).enumerate() {
             *named = texture.map_or(NONE, |t| describe(t, if n == OUT { WRITTEN } else { READ }));
         }
+        picture.pre_exposure = sanitize_pre_exposure(picture.pre_exposure);
         (picture.sharpen, picture.sharpness) = (u8::from(sharpness > 0.0), sharpness);
         // SAFETY: by contract.
         match unsafe { (self.library.dispatch)(&mut self.made, &picture.header) } {
@@ -482,6 +483,16 @@ impl Context {
             said => Err(format!("the library refuses a picture ({said})")),
         }
     }
+}
+
+/// FidelityFX requires a finite, strictly positive pre-exposure; fall back to `1.0`.
+fn sanitize_pre_exposure(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 1.0 }
+}
+
+/// Whether the library knows a format (non-zero in [`number`]).
+pub(super) fn supports_format(format: DXGI_FORMAT) -> bool {
+    number(format) != 0
 }
 
 /// The library's number for a format (0: it has none).

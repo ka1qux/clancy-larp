@@ -68,17 +68,18 @@ fn once<T>(what: &str, done: Result<T, String>) -> Option<T> {
     .ok()
 }
 
-/// Records copies of the picture and of how it moved without what is no number, of these corners of them. None: it is read as it is. The textures
-/// are at home, and so are the copies.
-pub(super) fn clean(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: [(&Arc<Tex>, [u32; 2]); 2]) -> [Option<ID3D12Resource>; 2] {
+/// Records copies of the picture and of how it moved without what is no number, of these corners of them. With `clamp_negative`, negative colour
+/// channels are clamped to zero as well (for upscalers whose networks corrupt negative HDR inputs). None: it is read as it is. The textures are at
+/// home, and so are the copies.
+pub(super) fn clean(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: [(&Arc<Tex>, [u32; 2]); 2], clamp_negative: bool) -> [Option<ID3D12Resource>; 2] {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| !std::env::var("CLANCY_UPSCALER_CLEAN").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
         return [None, None];
     }
-    record(device, list, of)
+    record(device, list, of, clamp_negative)
 }
 
-fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: [(&Arc<Tex>, [u32; 2]); 2]) -> [Option<ID3D12Resource>; 2] {
+fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: [(&Arc<Tex>, [u32; 2]); 2], clamp_negative: bool) -> [Option<ID3D12Resource>; 2] {
     let mut made = held(&MADE);
     let made = made.get_or_insert_default();
     if made.clean.is_none() {
@@ -96,7 +97,7 @@ fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: [(&Arc<T
         let Some((copy, format)) = copy else { continue };
         let (tex, area) = of[i];
         // (A colour takes those around it: black in a bright place would be a dot. How the things around moved may be another thing's.)
-        let flags = if i == 0 { 2 } else { 0 };
+        let flags = if i == 0 { 2 | u32::from(clamp_negative) } else { 0 };
         let area = [area[0].min(tex.title.width as u32), area[1].min(tex.title.height)];
         pass.run(device, list, &[area[0], area[1], flags], &[Some((&tex.resource, *format))], &[(copy, *format)], area.map(|s| s.div_ceil(8)));
     }

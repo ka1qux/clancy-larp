@@ -54,7 +54,7 @@ unsafe extern "C" fn dispatch(_: *mut *mut c_void, desc: *const Header) -> u32 {
     // SAFETY: the picture under test.
     let picture = unsafe { &*desc.cast::<Picture>() };
     assert!(picture.header.next.is_null() && !picture.list.is_null());
-    assert_eq!((picture.render, picture.output, picture.sharpen, picture.sharpness), ([64, 32], [128, 64], 1, 0.5));
+    assert_eq!((picture.render, picture.output, picture.sharpen, picture.sharpness, picture.pre_exposure), ([64, 32], [128, 64], 1, 0.5, 1.0));
     *PICTURE.lock().unwrap() = picture.textures.iter().map(|t| (t.resource as usize, t.format, t.state)).collect();
     0
 }
@@ -98,6 +98,16 @@ fn the_engine_s_calls_go_on_with_our_device_list_and_textures() {
     assert_eq!(*PICTURE.lock().unwrap(), want);
     drop(context);
     assert_eq!(GONE.load(Relaxed), 0x77);
+}
+
+#[test]
+fn sanitize_pre_exposure_replaces_non_positive_or_non_finite_with_one() {
+    for bad in [0.0, -0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(sanitize_pre_exposure(bad), 1.0, "{bad:?}");
+    }
+    for good in [0.25, 1.0, 4.0] {
+        assert_eq!(sanitize_pre_exposure(good), good, "{good:?}");
+    }
 }
 
 #[test]

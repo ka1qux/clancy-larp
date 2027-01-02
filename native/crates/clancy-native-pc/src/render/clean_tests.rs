@@ -56,7 +56,7 @@ fn a_broken_texel_takes_those_around_it_and_a_broken_movement_is_none() {
     fill(&gpu, &color.resource, DXGI_FORMAT_R16G16B16A16_FLOAT, texel);
     fill(&gpu, &vectors.resource, DXGI_FORMAT_R16G16_FLOAT, |x, _| if x == 3 { [0, 0x7e, 0, 0xbc] } else { [0, 0xbc, 0, 0x3c] });
     let mut copies = [None, None];
-    gpu.run(|l| copies = record(&gpu.device, l, [(&color, SIZE), (&vectors, SIZE)]));
+    gpu.run(|l| copies = record(&gpu.device, l, [(&color, SIZE), (&vectors, SIZE)], false));
     let [Some(clean), Some(moved)] = copies else { panic!("no copies") };
     let (clean, moved) = (read(&gpu, &clean, DXGI_FORMAT_R16G16B16A16_FLOAT), read(&gpu, &moved, DXGI_FORMAT_R16G16_FLOAT));
     let at = |x: u32, y: u32| -> [u16; 3] { std::array::from_fn(|i| u16::from_le_bytes([clean[(y * PITCH + 8 * x) as usize + 2 * i], clean[(y * PITCH + 8 * x) as usize + 2 * i + 1]])) };
@@ -67,5 +67,32 @@ fn a_broken_texel_takes_those_around_it_and_a_broken_movement_is_none() {
     // (Too far inside for the ones around it.)
     assert!(at(31, 0) == [0; 3] && near(at(24, 4)), "{:x?}", at(24, 4));
     assert_eq!((&moved[12..16], &moved[16..20]), (&[0, 0, 0, 0xbc][..], &[0, 0xbc, 0, 0x3c][..]));
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn a_negative_colour_is_clamped_when_asked_while_positive_stays() {
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    let (color, vectors) = (made(&all, 0x300, 10), made(&all, 0x400, 34));
+    let texel = |x, y| match (x, y) {
+        (10, 8) => four([NONE, ONE, ONE, ONE]),
+        (11, 8) => four([TWO, TWO, TWO, ONE]),
+        (20, 8) => four([0xbc00, ONE, ONE, ONE]),
+        (24.., 0..8) => four([ENDLESS; 4]),
+        _ => four([ONE; 4]),
+    };
+    fill(&gpu, &color.resource, DXGI_FORMAT_R16G16B16A16_FLOAT, texel);
+    fill(&gpu, &vectors.resource, DXGI_FORMAT_R16G16_FLOAT, |x, _| if x == 3 { [0, 0x7e, 0, 0xbc] } else { [0, 0xbc, 0, 0x3c] });
+    let mut copies = [None, None];
+    gpu.run(|l| copies = record(&gpu.device, l, [(&color, SIZE), (&vectors, SIZE)], true));
+    let [Some(clean), Some(moved)] = copies else { panic!("no copies") };
+    let (clean, moved) = (read(&gpu, &clean, DXGI_FORMAT_R16G16B16A16_FLOAT), read(&gpu, &moved, DXGI_FORMAT_R16G16_FLOAT));
+    let at = |x: u32, y: u32| -> [u16; 3] { std::array::from_fn(|i| u16::from_le_bytes([clean[(y * PITCH + 8 * x) as usize + 2 * i], clean[(y * PITCH + 8 * x) as usize + 2 * i + 1]])) };
+    let near = |v: [u16; 3]| v.iter().all(|v| v.abs_diff(ONE) <= 1);
+    assert!(near(at(10, 8)), "{:x?}", at(10, 8));
+    assert_eq!((at(11, 8), at(20, 8), at(5, 5)), ([TWO; 3], [0x0000, ONE, ONE], [ONE; 3]), "negative colour clamped, positive stays");
+    assert!(at(31, 0) == [0; 3] && near(at(24, 4)), "{:x?}", at(24, 4));
+    assert_eq!((&moved[12..16], &moved[16..20]), (&[0, 0, 0, 0xbc][..], &[0, 0xbc, 0, 0x3c][..]), "signed motion vectors stay intact");
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
