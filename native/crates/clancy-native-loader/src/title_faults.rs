@@ -214,7 +214,7 @@ const fn junction(at: usize, then: usize, code: &'static [(usize, Code)], what: 
     Place { name: "junction", at, fault: reads(rax, 0x8c), answer: Answer::At(then, None), code, what }
 }
 
-static PLACES: [Place; 41] = [
+static PLACES: [Place; 42] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -529,6 +529,19 @@ static PLACES: [Place; 41] = [
         &[(0x4f4_a5ee, Code::new(55, 0xacb3_67ff_494c_009a)), (0x4f4_a742, Code::new(7, 0x5236_6b1c_4c91_b3f1))],
         "a vehicle's junction was gone as the vehicle set out for it: as one without a way in",
     ),
+    // A caller passes a null pointer in `rcx` to a helper that reads `[rcx + 0xc]` right after its early-exit flag
+    // check; jumping to the function's own epilogue unwinds the saved registers and returns cleanly (#2354, #2159).
+    Place {
+        name: "null_rcx_0c",
+        at: 0x4e9_b54a,
+        fault: reads(rcx, 0xc),
+        answer: Answer::At(0x4e9_b5fc, None),
+        code: &[
+            (0x4e9_b54a, Code::new(16, 0x75b5_14d8_3163_6e65)),
+            (0x4e9_b5fc, Code::new(12, 0x8093_7282_c26b_9ef8)),
+        ],
+        what: "a helper was called with a null object pointer (read at +0xc): returned cleanly",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
