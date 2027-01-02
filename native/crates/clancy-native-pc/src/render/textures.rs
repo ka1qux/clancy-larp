@@ -36,6 +36,9 @@ const FRAMES: u64 = 6;
 const MANY: u64 = 64;
 /// When so many bytes wait for their frames to pass, they go before the engine makes others ([`Textures::make_room`]).
 const WAITING: u64 = 256 << 20;
+/// Lower drain threshold used when VRAM is already short or Windows has demoted pages out of VRAM, preventing
+/// scene-change / menu `pictures anew` bursts from overflowing the card before old targets are freed.
+const WAITING_SHORT: u64 = 64 << 20;
 /// Minimum size of a stale render target to copy to system RAM and evict from VRAM.
 const RESTS: u64 = 1 << 20;
 /// Depth formats and the typeless ones shaders read them through.
@@ -1006,7 +1009,8 @@ impl Textures {
     /// The engine puts the new ones into the memory of the old, so at this moment nobody uses them any more, neither the card nor who records for it.
     /// (Later, when lists are begun again, there is no such moment: they may look at places that still show an old one.)
     pub(crate) fn make_room(&self) {
-        let much = || self.waiting.load(Relaxed) >= self.enough.load(Relaxed);
+        let limit = || make_room_threshold(self.enough.load(Relaxed), super::card::short(), super::strayed::bytes());
+        let much = || self.waiting.load(Relaxed) >= limit();
         if !much() {
             return;
         }
@@ -1233,6 +1237,15 @@ fn lies(all: &[(usize, Arc<Tex>)]) -> Vec<stale::Lies> {
         .collect()
 }
 
+/// Effective byte threshold for [`Textures::make_room`]: drains earlier under VRAM pressure or Windows demotion.
+fn make_room_threshold(configured: u64, short: bool, strayed_bytes: u64) -> u64 {
+    if short || strayed_bytes >= super::strayed::WORTH_A_WORD {
+        configured.min(WAITING_SHORT)
+    } else {
+        configured
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1453,5 +1466,15 @@ mod tests {
 
     fn cases_first() -> [u32; 14] {
         words(3, 256, 256, 1, 1, 10, 1, TARGET | UNORDERED)
+    }
+
+    #[test]
+    fn make_room_drains_earlier_when_vram_is_short_or_strayed() {
+        let worth = super::super::strayed::WORTH_A_WORD;
+        assert_eq!(make_room_threshold(WAITING, false, 0), WAITING);
+        assert_eq!(make_room_threshold(WAITING, false, worth - 1), WAITING);
+        assert_eq!(make_room_threshold(WAITING, true, 0), WAITING_SHORT);
+        assert_eq!(make_room_threshold(WAITING, false, worth), WAITING_SHORT);
+        assert_eq!(make_room_threshold(16 << 20, true, worth), 16 << 20, "respects a smaller configured threshold");
     }
 }
